@@ -26,6 +26,10 @@ futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
 indicatif = "0.18.6"
+# The system credential store: Secret Service (Linux, through libdbus,
+# built from source so release builds stay static), Windows Credential
+# Manager, macOS Keychain.
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -34,15 +38,21 @@ similar = "3.2.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 toml = "1.2.3"
+toml_edit = "0.25.21"
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Asks the session bus whether a Secret Service is running, without
+# starting one (see keystore.rs). Same libdbus as keyring's.
+dbus = { version = "0.9.12", features = ["vendored"] }
 landlock = "0.4.8"
 
 [target."cfg(windows)".dependencies]
+# Reading the key without echo in the Windows console (Unix uses termios).
+rpassword = "7.5.5"
 enable-ansi-support = "0.3.1"
 
 [dev-dependencies]
@@ -60,6 +70,9 @@ harness = false
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+embed-resource = "3.0.12"
 
 # Debian package, built by scripts/package-deb.sh with cargo-deb from the
 # static musl binary. The generated files come from scripts/lib.sh
@@ -107,4 +120,51 @@ assets = [
     "644",
   ],
   ["README.md", "usr/share/doc/chook/", "644"],
+  # App menu entry (opens chook in a terminal) and its icon.
+  ["packaging/linux/chook.desktop", "usr/share/applications/", "644"],
+  [
+    "packaging/icons/chook.svg",
+    "usr/share/icons/hicolor/scalable/apps/chook.svg",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-16.png",
+    "usr/share/icons/hicolor/16x16/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-24.png",
+    "usr/share/icons/hicolor/24x24/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-32.png",
+    "usr/share/icons/hicolor/32x32/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-48.png",
+    "usr/share/icons/hicolor/48x48/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-64.png",
+    "usr/share/icons/hicolor/64x64/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-128.png",
+    "usr/share/icons/hicolor/128x128/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-256.png",
+    "usr/share/icons/hicolor/256x256/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-512.png",
+    "usr/share/icons/hicolor/512x512/apps/chook.png",
+    "644",
+  ],
 ]

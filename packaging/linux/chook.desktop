@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=chook
+GenericName=AI Chat
+Comment=Chat with AI models from the terminal
+Exec=chook
+Icon=chook
+Terminal=true
+Categories=Utility;ConsoleOnly;
+Keywords=AI;LLM;chat;OpenAI;assistant;terminal;

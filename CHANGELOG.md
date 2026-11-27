@@ -8,6 +8,13 @@
 - The mascot now knows sixty chicken facts and sayings, and when the chat has been left alone for a few minutes it occasionally tells one in the status line for a few seconds. It never interrupts typing.
 - Setting `CHOOK_TRACE` to a file name records how long the input box takes for each key, to help track down a sluggish terminal.
 
+- Log in once instead of setting up environment variables: `chook --login` shows the services chook knows, you pick one and paste your API key. The key is not shown while you type it, chook checks it with the service right away (and lets you try again if the service turns it down), and then keeps it safe: in the Windows Credential Manager, the macOS Keychain, or the keyring of your Linux desktop, or, if no keyring is running, in a file only you can read. chook tells you where it went. Your key never ends up in the settings file.
+- `chook --login` also sets up any other service that speaks the OpenAI interface, such as a company gateway: give its web address and a short name, and chook adds it to the settings file. It can also make your choice the service chook uses by default.
+- In chat, `/login` (or `/api`) does the same without leaving the conversation, and then carries on with the new service and key. `/logout` and `chook --logout` forget a stored key again.
+- On Linux, chook never starts a keyring by itself, so logging in can never pop up a "create a new wallet" window on your desktop.
+- Keys you already set up keep working exactly as before; they take precedence over a stored key. `chook --providers` shows stored keys as "stored (keyring)" or "stored (file)" without revealing them.
+- In agent mode, `/login` uses the new key for the rest of the session; to keep it, run `chook --login` in a normal terminal (agent mode cannot change chook's settings, on purpose).
+- New setting `key_store` chooses where keys are kept: `auto` (the default), `keyring` or `file`.
 - A new look for the chat. You type into a framed box at the bottom of the window, with a status line underneath showing the model, whether the model may change files, helper agents at work, and what your key and this session have spent so far. The box grows as you type longer messages.
 - Answers no longer touch the edges of the window: everything keeps one column of space on the left and right, and long lines wrap between words. Continued lines of a list item or quote stay neatly indented, and long code lines are cut at the edge instead of running off.
 - Every part of the conversation is marked: your message is repeated above the answer with a `›`, each answer starts with a `●`, and each file the model reads or changes gets its own `●` line with the result underneath.
@@ -16,7 +23,6 @@
 - A bit of poultry: a chick hatches when the chat starts (any key skips it), a small chicken in the status line nods off when left alone, cheers after an answer and looks dizzy after an error, helper agents are counted as chicks, and the status line keeps count of the eggs laid today (one per answer). Stopping an answer with Ctrl+C gets a "BAWK!". `/cluck` tells a chicken fact. All of it can be switched off with `fun = false` in the settings file or `CHOOK_ANIMATIONS=off`.
 - For demos and recordings, `CHOOK_SEED=1` (any number) makes the silly words and facts come out the same way every time.
 - When chook's output goes into a file or another program, it is exactly as before: plain text without margins or markers.
-
 - Colours now also work in the classic Windows console window, not just in Windows Terminal.
 - While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
 - Work chook does itself, such as fetching the list of models, shows a moving line while it runs and a ✓ or ✗ when it is done.
@@ -47,6 +53,9 @@
 - Install packages for Debian and Ubuntu: `sudo apt install ./chook_<version>-1_amd64.deb` sets up chook, its manual page and tab completion in one step, and `sudo apt remove chook` takes it all away again. The same package works on every Debian and Ubuntu release. There is also a package for ARM64 computers, such as a Raspberry Pi running a 64-bit system.
 - A Windows installer (`.msi`). It installs chook just for you without needing administrator rights, or for everyone on the computer, and makes the `chook` command available in every newly opened terminal. Installing a newer version replaces the old one, and uninstalling from Settings removes everything, including the change to the command search path. IT departments can roll it out silently with Intune or similar tools.
 - The single-file Linux download is now also available for ARM64.
+- chook has an icon: a cheerful chicken in the colours of the psychotropic theme. It shows on `chook.exe`, in the Windows Start menu and installed apps list, and in Linux app menus.
+- The Windows installer adds a **chook** entry to the Start menu. It opens a terminal window with chook running, starting in your own folder, and the window stays open when chook ends, so messages can be read and chook started again. Uninstalling removes the entry.
+- The Debian and Ubuntu package adds chook to the desktop's app menu; it opens in a terminal.
 - The README explains how to check a download against the published checksums, and what to do when Windows shows "Windows protected your PC" (chook is not signed with a paid certificate).
 - The program file is about a third smaller than before.
 - A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.

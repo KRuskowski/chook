@@ -33,7 +33,8 @@ if [ -n "$(dpkg-divert --list /usr/bin/man)" ]; then
   dpkg-divert --quiet --local --remove --rename /usr/bin/man
 fi
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends man-db zsh fish > /dev/null
+apt-get install -y -qq --no-install-recommends man-db zsh fish \
+  desktop-file-utils > /dev/null
 apt-get install -y -qq --no-install-recommends "${deb}" > /dev/null
 echo "installed: $(dpkg-query -W -f "\${Package} \${Version} \${Architecture}" \
   chook)"
@@ -56,6 +57,17 @@ bash -c ". ${bash_c} && complete -p chook" > /dev/null
 zsh -n "${zsh_c}"
 fish --no-execute "${fish_c}"
 echo "completions (bash, zsh, fish) and docs: ok"
+
+desktop=/usr/share/applications/chook.desktop
+desktop-file-validate "${desktop}"
+grep -qx "Exec=chook" "${desktop}"
+grep -qx "Terminal=true" "${desktop}"
+icons=/usr/share/icons/hicolor
+for size in 16 24 32 48 64 128 256 512; do
+  test -s "${icons}/${size}x${size}/apps/chook.png"
+done
+test -s "${icons}/scalable/apps/chook.svg"
+echo "app menu entry and icons: ok"
 
 files="$(dpkg -L chook | while read -r p; do [ -f "${p}" ] && echo "${p}"; \
   done)"

@@ -66,9 +66,34 @@ crate_version() {
   echo "${version}"
 }
 
+# Prints the resource compiler that embeds the icon into chook.exe: GNU
+# windres from MinGW, or llvm-windres (which preprocesses with clang).
+find_windres() {
+  local candidate
+  for candidate in x86_64-w64-mingw32-windres llvm-windres; do
+    if command -v "${candidate}" > /dev/null; then
+      echo "${candidate}"
+      return
+    fi
+  done
+  # Debian and Ubuntu name it after the LLVM version; take the newest.
+  candidate="$(compgen -c llvm-windres- | sort -t- -k3 -n | tail -n 1)"
+  if [[ -n "${candidate}" ]]; then
+    echo "${candidate}"
+    return
+  fi
+  die "no resource compiler for the Windows icon; install llvm and clang" \
+    "(scripts/install-release-tools.sh does) or MinGW binutils"
+}
+
 # Cross-compiles the release binary for the Rust target $1.
 build_target() {
   require cargo cargo-zigbuild zig
+  if [[ "$1" == "${WINDOWS_TARGET}" ]]; then
+    # Read by embed-resource in build.rs.
+    RC_x86_64_pc_windows_gnu="$(find_windres)"
+    export RC_x86_64_pc_windows_gnu
+  fi
   cargo zigbuild --release --locked --target "$1"
 }
 

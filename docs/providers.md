@@ -13,7 +13,7 @@ chook -p groq -l         # list its models
 1. `-p NAME` on the command line
 2. else the environment variable `CHOOK_PROVIDER`
 3. else `default = "NAME"` in the config file
-4. else the first built-in provider whose key variable is set, in the order of the table below
+4. else the first built-in provider with a key (its key variable is set, or a key was stored with `chook --login`), in the order of the table below
 
 `--url URL` (or `CHOOK_URL`) skips all of this and sends the key from `CHOOK_API_KEY` as a Bearer token. Handy for a quick test:
 
@@ -23,9 +23,56 @@ CHOOK_API_KEY=... chook --url https://llm.example.com/v1 -m some-model "hi"
 
 `chook --providers` marks the provider in use with `*` and says which of these rules picked it.
 
+## Logging in
+
+The quickest way to set up a key: let chook ask for it and keep it.
+
+```sh
+chook --login              # pick a provider from a list
+chook --login mistral      # or name it
+chook --logout mistral     # forget the stored key again
+```
+
+`chook --login` lists the built-in providers and those in your config file, plus "another OpenAI-compatible server", which asks for the server's base URL and a short name (lowercase letters, digits, `-` and `_`) and adds a `[providers.<name>]` section to the config file. Naming a provider chook does not know (`chook --login work`) offers the same.
+
+The key is typed without being shown. It is never accepted on the command line, never logged, and never written into the config file. chook tries it right away with `GET <url>/models`, which costs nothing:
+
+- the provider accepts it: the key is stored;
+- the provider refuses it (HTTP 401 or 403): chook says so and offers to type it again;
+- the provider has no model list (HTTP 404): the key is stored with a note, and the first question shows whether it works;
+- the server cannot be reached, or answers with another error: chook explains and asks whether to store the key anyway.
+
+For a provider without a default model, chook asks for one (Enter skips) and writes it to the config file. Finally it offers to make the provider the default (`default = "<name>"`). Changes to the config file keep its comments and layout; if there is no config file yet, it is created from the commented template (`chook --init-config`).
+
+In the chat, `/login [provider]` (also `/api`) does the same, with the provider list in the chat's own picker (type to filter, Enter to choose, Escape to cancel), and then continues the conversation with that provider and key; `/logout [provider]` removes a stored key after asking.
+
+### Where the key is kept
+
+| System | Place |
+|---|---|
+| Windows | Windows Credential Manager (service `chook`, account = provider name) |
+| macOS | the login Keychain (service `chook`, account = provider name) |
+| Linux with a running Secret Service (GNOME Keyring, KWallet with its Secret Service, KeePassXC) | that keyring (attributes `service` = `chook`, `username` = provider name) |
+| Linux without one | the file `keys/<provider>` next to the config file, e.g. `~/.config/chook/keys/mistral`, readable only by you (folder 0700, file 0600) |
+
+On Linux chook only uses a Secret Service that is already running. It asks the session bus whether `org.freedesktop.secrets` has an owner, which never starts anything; it does not let D-Bus start a keyring for it, because that can open a "create a new wallet" window in the middle of your desktop. chook says where it put the key. A key stored in a file is found later even when a keyring runs by then.
+
+The `key_store` setting at the top of the config file chooses explicitly:
+
+```toml
+# "auto" (the default): the system keyring if one is available, else a file.
+# "keyring": only the system keyring (on Linux it must be running).
+# "file": only the key file, never the keyring.
+key_store = "file"
+```
+
+A stored key comes last: `key`, `key_env`, `key_file` and `key_cmd` win over it, so existing setups behave exactly as before. If `OPENAI_API_KEY` is set, `chook --login openai` stores the key but says that the variable is used first. `chook --providers` shows stored keys as `✓ stored (keyring)` or `✓ stored (file)`, without unlocking the keyring and without showing the key.
+
+In agent mode on Linux, chook locks itself into the project folder before the chat starts (see [agent.md](agent.md)), so it can no longer write its config folder. `/login` there uses the new key for the rest of the session only and tells you to run `chook --login` in a terminal to keep it; `/logout` asks you to do the same.
+
 ## Built-in providers
 
-These work with no config file at all, as soon as the key variable is set (`export OPENAI_API_KEY=...`).
+These work with no config file at all, as soon as the key variable is set (`export OPENAI_API_KEY=...`) or a key is stored with `chook --login`.
 
 | Name | Key variable | Default model | URL | Checked against |
 |---|---|---|---|---|
@@ -73,7 +120,7 @@ Fields of a provider section:
 | `key_cmd` | Command that prints the key, e.g. a password manager. Runs only when a request is made, never for `--providers`. |
 | `key` | The key itself. Works, but a file or a command keeps it out of the config. |
 
-If several key fields are set, the first that delivers wins, in the order `key`, `key_env`, `key_file`, `key_cmd` (a `key_file` that does not exist falls through to `key_cmd`). Setting any key field in a built-in provider's section replaces its key variable.
+If several key fields are set, the first that delivers wins, in the order `key`, `key_env`, `key_file`, `key_cmd` (a `key_file` that does not exist falls through to `key_cmd`), and then a key stored with `chook --login`. Setting any key field in a built-in provider's section replaces its key variable.
 
 ### How the key is sent (`auth`)
 

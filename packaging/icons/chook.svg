@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  chook icon: a chicken in the psychotropic theme colours. MIT, see
+  LICENSE. scripts/render-icons.sh renders the PNG and ICO files.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"
+     width="256" height="256">
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#101010"/>
+  <!-- tail feathers -->
+  <g fill="none" stroke-linecap="round" stroke-width="22">
+    <path d="M92 142 L44 70" stroke="#99da3d"/>
+    <path d="M86 152 L32 110" stroke="#7fd3a5"/>
+    <path d="M86 164 L34 152" stroke="#4DB9F4"/>
+  </g>
+  <!-- legs -->
+  <g stroke="#f09479" stroke-width="11" stroke-linecap="round" fill="none">
+    <path d="M112 200 V230 M100 232 H124"/>
+    <path d="M146 200 V230 M134 232 H158"/>
+  </g>
+  <!-- comb -->
+  <g fill="#f09479">
+    <circle cx="150" cy="64" r="15"/>
+    <circle cx="170" cy="54" r="16"/>
+    <circle cx="190" cy="64" r="14"/>
+  </g>
+  <!-- beak -->
+  <path d="M198 86 L236 101 L198 116 Z" fill="#99da3d" stroke="#99da3d"
+        stroke-width="6" stroke-linejoin="round"/>
+  <!-- body, neck and head -->
+  <g fill="#f9cb52">
+    <ellipse cx="128" cy="160" rx="72" ry="52"/>
+    <path d="M144 106 L204 104 L196 164 L120 150 Z"/>
+    <circle cx="172" cy="100" r="36"/>
+  </g>
+  <!-- wing -->
+  <path d="M96 150 C116 192 162 192 178 160 C150 172 120 168 96 150 Z"
+        fill="#de935f"/>
+  <!-- wattle -->
+  <ellipse cx="202" cy="124" rx="10" ry="14" fill="#f09479"/>
+  <!-- eye -->
+  <circle cx="180" cy="94" r="8" fill="#101010"/>
+</svg>

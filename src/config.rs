@@ -9,6 +9,9 @@
 //! `default` in the config file, else the first preset whose key is
 //! available. `--url` (or `CHOOK_URL`) skips all of this and talks to that
 //! URL directly, with the key from `CHOOK_API_KEY`.
+//!
+//! Keys stored with `chook --login` (see `keystore.rs`) come last: any key
+//! the config file or the environment provides for a provider wins.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +20,7 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
+use crate::keystore;
 use crate::presets;
 
 pub const PROVIDER_ENV: &str = "CHOOK_PROVIDER";
@@ -48,7 +52,8 @@ pub enum Auth {
   None,
 }
 
-/// Where the key comes from. The first one set wins, in this order.
+/// Where the key comes from. The first one set wins, in this order; a key
+/// stored with `chook --login` is used when none of them delivers one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeySource {
   /// The key itself (least safe; prefer the others).
@@ -59,6 +64,15 @@ pub struct KeySource {
   pub key_file: Option<String>,
   /// Command that prints the key, e.g. `pass show openai`.
   pub key_cmd: Option<String>,
+  /// Where to look for a key saved by `chook --login`.
+  pub stored: Option<StoredKey>,
+}
+
+/// A key saved by `chook --login`: the provider's name in the key store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredKey {
+  pub account: String,
+  pub store: keystore::Store,
 }
 
 /// What `--providers` can say about a key without running anything.
@@ -94,6 +108,7 @@ impl ProviderConfig {
       key_env: self.key_env.clone(),
       key_file: self.key_file.clone(),
       key_cmd: self.key_cmd.clone(),
+      stored: None,
     }
   }
 }
@@ -111,7 +126,7 @@ pub enum FooterMode {
   Never,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
   /// Provider used when none is chosen explicitly.
@@ -133,6 +148,8 @@ pub struct FileConfig {
   pub subagent_model: Option<String>,
   /// Minutes a helper agent may run before it is stopped.
   pub subagent_timeout: Option<u64>,
+  /// Where `chook --login` keeps keys: auto, keyring or file.
+  pub key_store: Option<keystore::Mode>,
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
 }
@@ -253,11 +270,23 @@ pub fn expand_tilde(path: &str) -> PathBuf {
   }
 }
 
+/// The config file as first read by this process.
+static FIRST_LOAD: std::sync::OnceLock<FileConfig> = std::sync::OnceLock::new();
+
 pub fn load_file_config() -> Result<FileConfig> {
-  match config_path() {
-    Some(path) => read_file_config(&path),
-    None => Ok(FileConfig::default()),
-  }
+  let file = match config_path() {
+    Some(path) => read_file_config(&path)?,
+    None => FileConfig::default(),
+  };
+  let _ = FIRST_LOAD.set(file.clone());
+  Ok(file)
+}
+
+/// The config file now, or as it was when this process first read it if
+/// it cannot be read any more (in agent mode, the kernel lock keeps chook
+/// out of the config folder).
+pub fn current_or_first_file_config() -> Result<FileConfig> {
+  load_file_config().or_else(|e| FIRST_LOAD.get().cloned().ok_or(e))
 }
 
 fn read_file_config(path: &Path) -> Result<FileConfig> {
@@ -500,24 +529,50 @@ impl KeySource {
     {
       return ok(format!("${var}"), None);
     }
-    if let Some(file) = &self.key_file {
-      if expand_tilde(file).is_file() {
-        return ok(file.clone(), None);
-      }
-      if self.key_cmd.is_none() {
-        return missing(file.clone(), "file not found");
-      }
+    if let Some(file) = &self.key_file
+      && expand_tilde(file).is_file()
+    {
+      return ok(file.clone(), None);
     }
     if let Some(cmd) = &self.key_cmd {
       return ok(format!("`{cmd}`"), Some("not run"));
+    }
+    if let Some(place) = self.stored_place() {
+      return ok(format!("stored ({})", place.label()), None);
+    }
+    if let Some(file) = &self.key_file {
+      return missing(file.clone(), "file not found");
     }
     if let Some(var) = &self.key_env {
       return missing(format!("${var}"), "not set");
     }
     missing(
       "no key configured".into(),
-      "set key_env, key_file or key_cmd",
+      "chook --login, or set key_env, key_file or key_cmd",
     )
+  }
+
+  /// Where the key saved by `chook --login` is, if there is one.
+  pub fn stored_place(&self) -> Option<keystore::Place> {
+    let stored = self.stored.as_ref()?;
+    stored.store.locate(&stored.account)
+  }
+
+  /// The key saved by `chook --login`, if any.
+  fn resolve_stored(&self) -> Result<Option<String>> {
+    match &self.stored {
+      Some(s) => Ok(s.store.get(&s.account)?.map(|(key, _)| key)),
+      None => Ok(None),
+    }
+  }
+
+  /// This source without the stored key: what the config file and the
+  /// environment provide.
+  pub fn configured(&self) -> KeySource {
+    KeySource {
+      stored: None,
+      ..self.clone()
+    }
   }
 
   /// True when a key can be obtained without running anything.
@@ -538,6 +593,10 @@ impl KeySource {
     }
     if let Some(file) = &self.key_file {
       let path = expand_tilde(file);
+      let missing = !path.is_file() && self.key_cmd.is_none();
+      if missing && let Some(key) = self.resolve_stored()? {
+        return Ok(Some(key));
+      }
       if path.is_file() || self.key_cmd.is_none() {
         let key = std::fs::read_to_string(&path).with_context(|| {
           format!("cannot read key file {}", path.display())
@@ -551,6 +610,9 @@ impl KeySource {
     }
     if let Some(cmd) = &self.key_cmd {
       return run_key_cmd(cmd).map(Some);
+    }
+    if let Some(key) = self.resolve_stored()? {
+      return Ok(Some(key));
     }
     if let Some(var) = &self.key_env {
       bail!("environment variable {var} is not set");
@@ -581,6 +643,19 @@ fn run_key_cmd(cmd: &str) -> Result<String> {
 
 /// Merges built-in presets with the config file's provider sections.
 pub fn all_providers(file: &FileConfig) -> Vec<ProviderDef> {
+  let mut defs = configured_providers(file);
+  let store = keystore::Store::from_config(file);
+  for def in &mut defs {
+    def.key.stored = Some(StoredKey {
+      account: def.name.clone(),
+      store: store.clone(),
+    });
+  }
+  defs
+}
+
+/// Like [`all_providers`], without stored keys.
+fn configured_providers(file: &FileConfig) -> Vec<ProviderDef> {
   let mut defs: Vec<ProviderDef> = presets::presets();
   for (name, cfg) in &file.providers {
     match defs.iter_mut().find(|d| &d.name == name) {
@@ -681,9 +756,10 @@ pub fn choose_provider(
       reason: Reason::Auto,
     }),
     None => bail!(
-      "no provider is set up. Set an API key variable ({}), or add a \
-       provider to the config file (`chook --init-config` writes a \
-       commented one); `chook --providers` shows what is available",
+      "no provider is set up. Run `chook --login` to enter an API key, set \
+       an API key variable ({}), or add a provider to the config file \
+       (`chook --init-config` writes a commented one); `chook --providers` \
+       shows what is available",
       preset_key_vars().join(", ")
     ),
   }
@@ -702,8 +778,9 @@ impl Provider {
       .with_context(|| format!("no key for provider `{}`", def.name))?;
     if key.is_none() && def.auth != Auth::None {
       bail!(
-        "provider `{}` needs a key: set key_env, key_file, key_cmd or key \
-         in its config section",
+        "provider `{}` needs a key: run `chook --login {}`, or set key_env, \
+         key_file, key_cmd or key in its config section",
+        def.name,
         def.name
       );
     }
@@ -759,7 +836,13 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # Minutes a helper may work before it is stopped:
 # subagent_timeout = 15
 
-# Keys: give one of key_env, key_file, key_cmd or key.
+# Where `chook --login` keeps keys: "auto" (the system keyring when one is
+# running, otherwise a file in the "keys" folder next to this file),
+# "keyring" or "file". Keys are never written into this file.
+# key_store = "auto"
+
+# Keys: `chook --login` asks for one and stores it. Or give one of key_env,
+# key_file, key_cmd or key; these win over a stored key.
 #
 # [providers.mistral]
 # key_file = "~/.config/chook/mistral-key"
@@ -789,6 +872,151 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # auth = "none"
 # model = "local-model"
 "#;
+
+/// Changes the config file at `path` with `edit`, keeping its comments
+/// and layout. A missing file starts out as the commented [`TEMPLATE`].
+/// The result must still be a valid config, or nothing is written.
+pub fn edit_config_at(
+  path: &Path,
+  edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+  let text = match std::fs::read_to_string(path) {
+    Ok(text) => text,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
+    Err(e) => {
+      return Err(e).with_context(|| format!("cannot read {}", path.display()));
+    }
+  };
+  let mut doc: toml_edit::DocumentMut = text
+    .parse()
+    .map_err(|e| anyhow!("config file {}: {e}", path.display()))?;
+  let new = if doc.as_table().is_empty() {
+    // Only comments (the template, or nothing set yet): toml_edit would
+    // put new settings above them, so they go below instead.
+    let mut fresh = toml_edit::DocumentMut::new();
+    edit(&mut fresh)?;
+    match text.trim_end() {
+      "" => fresh.to_string(),
+      comments => format!("{comments}\n\n{fresh}"),
+    }
+  } else {
+    edit(&mut doc)?;
+    doc.to_string()
+  };
+  parse_file_config(&new).map_err(|e| {
+    anyhow!("the changed config file would be invalid ({e:#}); not written")
+  })?;
+  if let Some(dir) = path.parent() {
+    std::fs::create_dir_all(dir)
+      .with_context(|| format!("cannot create {}", dir.display()))?;
+  }
+  // Written next to the file and renamed over it, keeping its permissions,
+  // so an interrupted write never leaves half a config behind.
+  let tmp = path.with_extension("toml.tmp");
+  let written = std::fs::write(&tmp, &new)
+    .and_then(|_| match std::fs::metadata(path) {
+      Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
+      Err(_) => Ok(()),
+    })
+    .and_then(|_| std::fs::rename(&tmp, path));
+  if written.is_err() {
+    let _ = std::fs::remove_file(&tmp);
+  }
+  written.with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Sets `default = "<name>"` at the top level.
+pub fn set_default(doc: &mut toml_edit::DocumentMut, name: &str) {
+  let first_setting = !doc.as_table().iter().any(|(_, item)| item.is_value());
+  doc["default"] = toml_edit::value(name);
+  if first_setting {
+    keep_file_comment_on_top(doc, "default");
+  }
+}
+
+/// A new first top-level setting is written above the first section, and
+/// so above the comments in front of it. Comments separated from the
+/// section by a blank line (a heading for the whole file) move above the
+/// setting instead, so they stay at the top.
+fn keep_file_comment_on_top(doc: &mut toml_edit::DocumentMut, key: &str) {
+  fn first_table(
+    table: &mut toml_edit::Table,
+  ) -> Option<&mut toml_edit::Table> {
+    let mut best: Option<&mut toml_edit::Table> = None;
+    for (_, item) in table.iter_mut() {
+      let Some(t) = item.as_table_mut() else {
+        continue;
+      };
+      let candidate = if t.is_implicit() {
+        first_table(t)
+      } else {
+        Some(t)
+      };
+      if let Some(c) = candidate {
+        let earlier = match &best {
+          Some(b) => {
+            c.position().unwrap_or(isize::MAX)
+              < b.position().unwrap_or(isize::MAX)
+          }
+          None => true,
+        };
+        if earlier {
+          best = Some(c);
+        }
+      }
+    }
+    best
+  }
+  let root = doc.as_table_mut();
+  let Some(table) = first_table(root) else {
+    return;
+  };
+  let prefix = table
+    .decor()
+    .prefix()
+    .and_then(|p| p.as_str())
+    .unwrap_or("")
+    .to_string();
+  let Some(split) = prefix.rfind("\n\n") else {
+    return;
+  };
+  let (head, tail) = prefix.split_at(split + 2);
+  let head = head.to_string();
+  table.decor_mut().set_prefix(format!("\n{tail}"));
+  if let Some(mut k) = root.key_mut(key) {
+    k.leaf_decor_mut().set_prefix(head);
+  }
+}
+
+/// Sets string fields of `[providers.<name>]`, creating the section if
+/// needed. `providers` itself stays implicit, so a new section is written
+/// as `[providers.<name>]`.
+pub fn set_provider_fields(
+  doc: &mut toml_edit::DocumentMut,
+  name: &str,
+  fields: &[(&str, &str)],
+) -> Result<()> {
+  let root = doc.as_table_mut();
+  if !root.contains_key("providers") {
+    let mut providers = toml_edit::Table::new();
+    providers.set_implicit(true);
+    root.insert("providers", toml_edit::Item::Table(providers));
+  }
+  let providers = root["providers"]
+    .as_table_like_mut()
+    .context("`providers` in the config file is not a table")?;
+  if providers.get(name).is_none() {
+    providers.insert(name, toml_edit::Item::Table(toml_edit::Table::new()));
+  }
+  let section = providers
+    .get_mut(name)
+    .and_then(|s| s.as_table_like_mut())
+    .with_context(|| format!("[providers.{name}] is not a table"))?;
+  for (key, value) in fields {
+    section.insert(key, toml_edit::value(*value));
+  }
+  Ok(())
+}
 
 /// Writes the commented template config. Refuses to overwrite.
 pub fn init_config() -> Result<PathBuf> {
@@ -1152,6 +1380,252 @@ mod tests {
     assert!(!st.available);
     assert_eq!(st.source, "$CHOOK_TEST_SURELY_UNSET");
     assert_eq!(st.note, Some("not set"));
+  }
+
+  /// A file store in a fresh temporary folder with a key for `work`.
+  fn store_with_work_key() -> (tempfile::TempDir, StoredKey) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = keystore::Store::files(&dir.path().join("keys"));
+    store.save("work", "sk-stored").unwrap();
+    let stored = StoredKey {
+      account: "work".into(),
+      store,
+    };
+    (dir, stored)
+  }
+
+  #[test]
+  fn stored_key_comes_after_every_configured_source() {
+    let (dir, stored) = store_with_work_key();
+    let with = |src: KeySource| KeySource {
+      stored: Some(stored.clone()),
+      ..src
+    };
+    let resolve = |src: KeySource| with(src).resolve().unwrap();
+
+    // Only the stored key.
+    let only = with(KeySource::default());
+    assert_eq!(only.resolve().unwrap().as_deref(), Some("sk-stored"));
+    let st = only.status();
+    assert!(st.available);
+    assert_eq!(st.source, "stored (file)");
+
+    // An unset variable (every preset has one) falls back to it.
+    let unset = KeySource {
+      key_env: Some("CHOOK_TEST_SURELY_UNSET".into()),
+      ..Default::default()
+    };
+    assert_eq!(resolve(unset.clone()).as_deref(), Some("sk-stored"));
+    assert_eq!(with(unset).status().source, "stored (file)");
+
+    // A set variable wins. PATH is always set.
+    let set = KeySource {
+      key_env: Some("PATH".into()),
+      ..Default::default()
+    };
+    let path = std::env::var("PATH").unwrap();
+    assert_eq!(resolve(set).as_deref(), Some(path.trim()));
+
+    // A key file wins; a missing one falls back to the stored key.
+    let file = dir.path().join("k");
+    std::fs::write(&file, "sk-file\n").unwrap();
+    let in_file = KeySource {
+      key_file: Some(file.display().to_string()),
+      ..Default::default()
+    };
+    assert_eq!(resolve(in_file).as_deref(), Some("sk-file"));
+    let missing = KeySource {
+      key_file: Some("/nonexistent/chook/key".into()),
+      ..Default::default()
+    };
+    assert_eq!(resolve(missing.clone()).as_deref(), Some("sk-stored"));
+    assert_eq!(with(missing).status().source, "stored (file)");
+
+    // The key in the config file wins.
+    let in_config = KeySource {
+      key: Some("sk-config".into()),
+      ..Default::default()
+    };
+    assert_eq!(resolve(in_config).as_deref(), Some("sk-config"));
+
+    if cfg!(unix) {
+      let cmd = KeySource {
+        key_cmd: Some("echo sk-cmd".into()),
+        ..Default::default()
+      };
+      assert_eq!(resolve(cmd).as_deref(), Some("sk-cmd"));
+    }
+  }
+
+  #[test]
+  fn without_a_stored_key_errors_stay_as_before() {
+    let (_dir, mut stored) = store_with_work_key();
+    stored.account = "other".into();
+    let unset = KeySource {
+      key_env: Some("CHOOK_TEST_SURELY_UNSET".into()),
+      stored: Some(stored.clone()),
+      ..Default::default()
+    };
+    let e = unset.resolve().unwrap_err().to_string();
+    assert_eq!(e, "environment variable CHOOK_TEST_SURELY_UNSET is not set");
+    assert_eq!(unset.status().note, Some("not set"));
+    let missing = KeySource {
+      key_file: Some("/nonexistent/chook/key".into()),
+      stored: Some(stored.clone()),
+      ..Default::default()
+    };
+    assert!(missing.resolve().is_err());
+    assert_eq!(missing.status().note, Some("file not found"));
+    let none = KeySource {
+      stored: Some(stored),
+      ..Default::default()
+    };
+    assert_eq!(none.resolve().unwrap(), None);
+    assert!(none.status().note.unwrap().contains("chook --login"));
+  }
+
+  #[test]
+  fn every_provider_looks_for_a_stored_key_under_its_name() {
+    let file = parse_file_config(
+      "key_store = \"file\"\n[providers.work]\nurl = \"http://x/v1\"\n\
+       key_file = \"/k\"\n",
+    )
+    .unwrap();
+    assert_eq!(file.key_store, Some(keystore::Mode::File));
+    for def in all_providers(&file) {
+      let stored = def.key.stored.as_ref().expect("stored key source");
+      assert_eq!(stored.account, def.name);
+      assert_eq!(stored.store.mode, keystore::Mode::File);
+    }
+    let work = all_providers(&file)
+      .into_iter()
+      .find(|d| d.name == "work")
+      .unwrap();
+    assert_eq!(work.key.configured().stored, None);
+    assert_eq!(work.key.configured().key_file.as_deref(), Some("/k"));
+    let e = err("key_store = \"wallet\"\n");
+    assert!(e.contains("unknown variant `wallet`"), "{e}");
+  }
+
+  const EXISTING: &str = "\
+# My settings.
+theme = \"ocean\"  # the blue one
+
+# Work stuff below.
+[providers.openai]
+# from pass
+key_cmd = \"pass show openai\"
+
+[providers.local]
+url = \"http://localhost:8080/v1\"
+auth = \"none\"
+";
+
+  #[test]
+  fn editing_keeps_comments_and_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, EXISTING).unwrap();
+    edit_config_at(&path, |doc| {
+      set_provider_fields(
+        doc,
+        "work",
+        &[("url", "https://llm.example.com/v1"), ("model", "m-1")],
+      )?;
+      set_provider_fields(doc, "openai", &[("model", "gpt-x")])?;
+      set_default(doc, "work");
+      Ok(())
+    })
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // Everything that was there is still there, in the same order.
+    let mut rest = text.as_str();
+    for line in EXISTING.lines().filter(|l| !l.is_empty()) {
+      let at = rest.find(line).unwrap_or_else(|| {
+        panic!("lost or moved {line:?}:\n{text}");
+      });
+      rest = &rest[at + line.len()..];
+    }
+    let cfg = parse_file_config(&text).unwrap();
+    assert_eq!(cfg.default.as_deref(), Some("work"));
+    assert_eq!(cfg.theme.as_deref(), Some("ocean"));
+    assert_eq!(
+      cfg.providers["work"].url.as_deref(),
+      Some("https://llm.example.com/v1")
+    );
+    assert_eq!(cfg.providers["work"].model.as_deref(), Some("m-1"));
+    assert_eq!(cfg.providers["openai"].model.as_deref(), Some("gpt-x"));
+    assert_eq!(
+      cfg.providers["openai"].key_cmd.as_deref(),
+      Some("pass show openai")
+    );
+    assert!(text.contains("[providers.work]"), "{text}");
+    assert!(!text.contains("[providers]\n"), "{text}");
+    // Top-level keys stay above the first section.
+    let default_at = text.find("default = \"work\"").unwrap();
+    assert!(default_at < text.find("[providers.").unwrap(), "{text}");
+  }
+
+  #[test]
+  fn editing_a_missing_file_starts_from_the_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub").join("config.toml");
+    edit_config_at(&path, |doc| {
+      set_provider_fields(doc, "work", &[("url", "http://h/v1")])?;
+      set_default(doc, "work");
+      Ok(())
+    })
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("# chook configuration."), "{text}");
+    let tail = text.split("# model = \"local-model\"").nth(1).unwrap();
+    assert_eq!(
+      tail,
+      "\n\ndefault = \"work\"\n\n[providers.work]\nurl = \"http://h/v1\"\n"
+    );
+    assert!(text.contains("# key_store = \"auto\""), "{text}");
+    let cfg = parse_file_config(&text).unwrap();
+    assert_eq!(cfg.default.as_deref(), Some("work"));
+    assert_eq!(cfg.providers["work"].url.as_deref(), Some("http://h/v1"));
+  }
+
+  #[test]
+  fn a_new_first_setting_goes_below_the_file_heading() {
+    let mut doc: toml_edit::DocumentMut =
+      "# Heading.\n\n# About gw.\n[providers.gw]\nurl = \"http://h\"\n"
+        .parse()
+        .unwrap();
+    set_default(&mut doc, "gw");
+    assert_eq!(
+      doc.to_string(),
+      "# Heading.\n\ndefault = \"gw\"\n\n# About gw.\n[providers.gw]\n\
+       url = \"http://h\"\n"
+    );
+    // A comment that belongs to the section stays with it.
+    let mut doc: toml_edit::DocumentMut =
+      "# About gw.\n[providers.gw]\nurl = \"http://h\"\n"
+        .parse()
+        .unwrap();
+    set_default(&mut doc, "gw");
+    assert_eq!(
+      doc.to_string(),
+      "default = \"gw\"\n# About gw.\n[providers.gw]\nurl = \"http://h\"\n"
+    );
+  }
+
+  #[test]
+  fn an_edit_that_breaks_the_config_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, EXISTING).unwrap();
+    let e = edit_config_at(&path, |doc| {
+      set_default(doc, "nonexistent");
+      Ok(())
+    })
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("not written"), "{e:#}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
   }
 
   #[test]

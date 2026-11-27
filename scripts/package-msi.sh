@@ -7,8 +7,9 @@
 # The package is packaging/windows/chook.wxs, compiled with wixl from
 # msitools (LGPL, runs on Linux). Without `wixl` on PATH, it runs in a
 # debian:trixie container through Docker, which is also what the GitHub
-# release workflow does. After building, the Environment table is checked
-# so that uninstalling removes the PATH entry again.
+# release workflow does. After building, the HKMU registry root is fixed
+# up and the Environment table is checked so that uninstalling removes the
+# PATH entry again.
 #
 # For testing upgrades, CHOOK_MSI_VERSION=0.0.9 builds the package with
 # another version (chook.exe itself is unchanged), and CHOOK_MSI_DIR (a
@@ -31,6 +32,14 @@ compile_msi() {
   local out="$2"
   wixl --arch x64 -D "Version=${msi_version}" -D "StageDir=${STAGE_DIR}" \
     --output "${out}" packaging/windows/chook.wxs
+  # wixl writes Root="HKMU" as 4; Windows Installer wants -1 (HKCU for
+  # per-user installs, HKLM for per-machine ones).
+  # shellcheck disable=SC2016  # backticks quote SQL names, not commands
+  msibuild "${out}" \
+    -q 'UPDATE `Registry` SET `Root` = -1 WHERE `Root` = 4'
+  if msiinfo export "${out}" Registry | cut -f 2 | grep -qx 4; then
+    die "registry root 4 left in ${out}"
+  fi
   local env_table
   env_table="$(msiinfo export "${out}" Environment)"
   # "=-" sets the entry and removes it on uninstall, "*" is the system PATH.
@@ -51,6 +60,7 @@ stage() {
   cp LICENSE "${STAGE_DIR}/LICENSE.txt"
   cp README.md CHANGELOG.md "${STAGE_DIR}/"
   cp "${GENERATED_DIR}/completions/_chook.ps1" "${STAGE_DIR}/completions/"
+  cp packaging/icons/chook.ico "${STAGE_DIR}/"
 }
 
 main() {
@@ -77,7 +87,8 @@ main() {
   mkdir -p "${out_dir}"
   rm -f "${out}"
 
-  if command -v wixl > /dev/null && command -v msiinfo > /dev/null; then
+  if command -v wixl > /dev/null && command -v msiinfo > /dev/null \
+    && command -v msibuild > /dev/null; then
     compile_msi "${msi_version}" "${out}"
   else
     require docker

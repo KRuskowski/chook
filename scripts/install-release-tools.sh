@@ -10,6 +10,10 @@
 #   zig             checked against its published SHA-256
 #   Rust targets    the two musl targets and Windows (MinGW, UCRT)
 #
+# With passwordless sudo on Debian or Ubuntu, it also installs llvm and
+# clang through apt when no resource compiler for the Windows icon is found
+# (llvm-windres, which preprocesses with clang).
+#
 # Not installed here: Docker (scripts/package-msi.sh runs wixl in a
 # debian:trixie container unless `wixl` is on PATH), tar, gzip, zip,
 # sha256sum, curl.
@@ -59,6 +63,22 @@ install_zig() {
   tar -C target/tools -xJf "${tarball}"
 }
 
+# Makes sure a resource compiler for chook.exe's icon is there.
+install_windres() {
+  if (find_windres > /dev/null 2>&1) && command -v clang > /dev/null; then
+    echo "resource compiler: $(find_windres)"
+    return
+  fi
+  if command -v apt-get > /dev/null && sudo -n true 2> /dev/null; then
+    sudo -n apt-get update -qq
+    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      --no-install-recommends llvm clang
+    echo "resource compiler: $(find_windres)"
+  else
+    die "install llvm and clang (for llvm-windres), or MinGW binutils"
+  fi
+}
+
 main() {
   enter_repo
   require cargo rustup curl sha256sum tar
@@ -71,6 +91,7 @@ main() {
   install_crate cargo-zigbuild "${CARGO_ZIGBUILD_VERSION}"
   install_crate cargo-deb "${CARGO_DEB_VERSION}"
   install_zig
+  install_windres
 }
 
 main "$@"
