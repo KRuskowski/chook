@@ -55,7 +55,7 @@ Every change is shown under its call as a summary and a coloured diff, followed 
    ⎿ Edited `src/parse.rs` (+1 -1 lines).
 ```
 
-In the chat, the input box steps aside while a change waits for your answer and comes back afterwards; the status line under it says `agent · asks before edits`, or `agent · auto-approve` after `--yes` or an `a`.
+In the chat, the question appears above the input box, which stays at the bottom of the window (inactive) while the change waits for your answer; the status line under it says `agent · asks before edits`, or `agent · auto-approve` after `--yes` or an `a`.
 
 - `y` applies the change.
 - `n` declines it. chook then asks for an optional reason, which the model gets to see ("use the existing helper instead"). You can also give it right away: `n: wrong file`.

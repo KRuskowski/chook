@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The input box and the status line now stay put at the bottom of the window. Answers, tool calls and approval questions scroll above them and into the terminal's normal scrollback, so nothing that was printed goes missing, and the box no longer disappears and reappears around every answer. Resizing the window, also in the middle of an answer, keeps everything in place, and leaving the chat gives the whole window back.
+- Typing in the box is much lighter on the terminal: each key now sends a few dozen bytes instead of redrawing the whole box, which removes the lag some terminals showed.
+- In the chat, the line with tokens, cost and time no longer follows every answer: the status line already shows what the session and your key have spent, and the last answer's tokens and time when there is room. A stopped answer still gets a short "stopped" line. One-shot answers (`chook "question"`) keep their line. The new setting `footer` changes this: `"always"` brings the line back after every answer in the chat, `"never"` hides it everywhere.
+- The mascot now knows sixty chicken facts and sayings, and when the chat has been left alone for a few minutes it occasionally tells one in the status line for a few seconds. It never interrupts typing.
+- Setting `CHOOK_TRACE` to a file name records how long the input box takes for each key, to help track down a sluggish terminal.
+
 - Log in once instead of setting up environment variables: `chook --login` shows the services chook knows, you pick one and paste your API key. The key is not shown while you type it, chook checks it with the service right away (and lets you try again if the service turns it down), and then keeps it safe: in the Windows Credential Manager, the macOS Keychain, or the keyring of your Linux desktop, or, if no keyring is running, in a file only you can read. chook tells you where it went. Your key never ends up in the settings file.
 - `chook --login` also sets up any other service that speaks the OpenAI interface, such as a company gateway: give its web address and a short name, and chook adds it to the settings file. It can also make your choice the service chook uses by default.
 - In chat, `/login` (or `/api`) does the same without leaving the conversation, and then carries on with the new service and key. `/logout` and `chook --logout` forget a stored key again.
@@ -49,6 +55,9 @@
 - Install packages for Debian and Ubuntu: `sudo apt install ./chook_<version>-1_amd64.deb` sets up chook, its manual page and tab completion in one step, and `sudo apt remove chook` takes it all away again. The same package works on every Debian and Ubuntu release. There is also a package for ARM64 computers, such as a Raspberry Pi running a 64-bit system.
 - A Windows installer (`.msi`). It installs chook just for you without needing administrator rights, or for everyone on the computer, and makes the `chook` command available in every newly opened terminal. Installing a newer version replaces the old one, and uninstalling from Settings removes everything, including the change to the command search path. IT departments can roll it out silently with Intune or similar tools.
 - The single-file Linux download is now also available for ARM64.
+- chook has an icon: a cheerful chicken in the colours of the psychotropic theme. It shows on `chook.exe`, in the Windows Start menu and installed apps list, and in Linux app menus.
+- The Windows installer adds a **chook** entry to the Start menu. It opens a terminal window with chook running, starting in your own folder, and the window stays open when chook ends, so messages can be read and chook started again. Uninstalling removes the entry.
+- The Debian and Ubuntu package adds chook to the desktop's app menu; it opens in a terminal.
 - The README explains how to check a download against the published checksums, and what to do when Windows shows "Windows protected your PC" (chook is not signed with a paid certificate).
 - The program file is about a third smaller than before.
 - A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.

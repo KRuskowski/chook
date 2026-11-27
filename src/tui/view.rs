@@ -102,13 +102,22 @@ impl Look {
   }
 }
 
+/// Something said in place of the status for a while.
+#[derive(Debug, Clone, Copy)]
+pub enum Hint<'a> {
+  /// A note about the last key, e.g. how to leave.
+  Note(&'a str),
+  /// The mascot's idle chicken fact.
+  Fact(&'a str),
+}
+
 /// The line under the box: the mascot's face, then the status (or a hint
 /// in its place).
 pub fn status_line(
   look: &Look,
   face: Option<&str>,
   status: &super::Status,
-  hint: Option<&str>,
+  hint: Option<Hint>,
 ) -> String {
   let t = theme::current();
   let room = look.columns.saturating_sub(4);
@@ -121,7 +130,13 @@ pub fn status_line(
   }
   let rest = room.saturating_sub(used);
   match hint {
-    Some(hint) => out.push_str(&look.paint(t.quote, &truncate(hint, rest))),
+    Some(Hint::Note(hint)) => {
+      out.push_str(&look.paint(t.quote, &truncate(hint, rest)))
+    }
+    Some(Hint::Fact(fact)) => {
+      let text = format!("Did you know: {fact}");
+      out.push_str(&look.paint(t.dim, &truncate(&text, rest)))
+    }
     None => out.push_str(&look.paint(t.dim, &status.line(rest))),
   }
   out
@@ -132,7 +147,7 @@ pub fn input(
   look: &Look,
   input: &mut Input,
   history: &History,
-  status_line: String,
+  status_line: Option<String>,
 ) -> View {
   let t = theme::current();
   let text_w = look.inner() - PROMPT_W;
@@ -214,10 +229,23 @@ pub fn input(
       ));
     }
   }
-  lines.push(status_line);
+  lines.extend(status_line);
   View {
     lines,
     cursor: Some(cursor),
+  }
+}
+
+/// The box while chook prints: inactive, with a dim `…`.
+pub fn idle(look: &Look, status_line: Option<String>) -> View {
+  let t = theme::current();
+  let mut lines = vec![look.top(None)];
+  lines.push(look.row(&format!("  {}", look.paint(t.dim, "…")), 3));
+  lines.push(look.bottom(None));
+  lines.extend(status_line);
+  View {
+    lines,
+    cursor: None,
   }
 }
 
@@ -241,7 +269,7 @@ pub fn picker(
   look: &Look,
   p: &mut Picker,
   frame: usize,
-  status_line: String,
+  status_line: Option<String>,
 ) -> View {
   let t = theme::current();
   let inner = look.inner();
@@ -332,7 +360,7 @@ pub fn picker(
     }
   }
   lines.push(look.bottom(Some(&label)));
-  lines.push(status_line);
+  lines.extend(status_line);
   View {
     lines,
     cursor: Some(cursor),
@@ -364,7 +392,8 @@ mod tests {
   fn empty_box_shows_the_placeholder() {
     let mut input = Input::new("");
     let status = status_line(&look(50), None, &Status::default(), None);
-    let v = super::input(&look(50), &mut input, &History::default(), status);
+    let v =
+      super::input(&look(50), &mut input, &History::default(), Some(status));
     assert_eq!(
       v.lines,
       [
@@ -381,8 +410,12 @@ mod tests {
   #[test]
   fn long_text_wraps_inside_the_box() {
     let mut input = Input::new("the quick brown fox jumps over the lazy dog");
-    let v =
-      super::input(&look(30), &mut input, &History::default(), "  ".into());
+    let v = super::input(
+      &look(30),
+      &mut input,
+      &History::default(),
+      Some("  ".into()),
+    );
     assert_eq!(
       v.lines[1..4],
       [
@@ -406,7 +439,12 @@ mod tests {
     };
     let line = status_line(&look(60), Some("(o>"), &status, None);
     assert_eq!(line, "  (o> gemini · work · chat · chicks: 2");
-    let line = status_line(&look(60), Some("(o>"), &status, Some("hi there"));
+    let line = status_line(
+      &look(60),
+      Some("(o>"),
+      &status,
+      Some(Hint::Note("hi there")),
+    );
     assert_eq!(line, "  (o> hi there");
   }
 
@@ -418,7 +456,7 @@ mod tests {
       Item::new("gemini", ""),
       Item::new("mistral-small", ""),
     ]);
-    let v = super::picker(&look(40), &mut p, 0, "  status".into());
+    let v = super::picker(&look(40), &mut p, 0, Some("  status".into()));
     assert_eq!(
       v.lines,
       [
@@ -437,7 +475,7 @@ mod tests {
   #[test]
   fn picker_while_loading() {
     let mut p = Picker::new("Select a model", "models", None);
-    let v = super::picker(&look(40), &mut p, 0, "".into());
+    let v = super::picker(&look(40), &mut p, 0, None);
     assert!(v.lines[2].contains("◜ loading models…"), "{:?}", v.lines);
   }
 }

@@ -48,6 +48,9 @@ pub struct Status {
   pub eggs: Option<u64>,
   /// Poultry words: helpers are chicks.
   pub fun: bool,
+  /// Tokens and time of the last answer (`last 211→108 · 1.5s`); the
+  /// first thing left out when space is short.
+  pub last: Option<String>,
 }
 
 impl Status {
@@ -73,6 +76,9 @@ impl Status {
     }
     if let Some(n) = self.eggs.filter(|_| self.fun) {
       parts.push((2, format!("eggs laid: {n}")));
+    }
+    if let Some(last) = &self.last {
+      parts.push((0, last.clone()));
     }
     parts
   }
@@ -116,6 +122,7 @@ mod tests {
       session_cost: Some(0.0042),
       eggs: None,
       fun: false,
+      last: None,
     }
   }
 
@@ -145,6 +152,17 @@ mod tests {
       s.line(80),
       "m · p · agent · auto-approve · 1 helper running"
     );
+  }
+
+  #[test]
+  fn the_last_answer_goes_first() {
+    let s = Status {
+      model: "m".into(),
+      last: Some("last 211→108 · 1.5s".into()),
+      ..Status::default()
+    };
+    assert_eq!(s.line(80), "m · chat · last 211→108 · 1.5s");
+    assert_eq!(s.line(20), "m · chat");
   }
 
   #[test]

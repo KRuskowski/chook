@@ -17,6 +17,18 @@ use crate::theme;
 use crate::ui;
 use crate::wrap::Wrap;
 
+static FOOTER: std::sync::OnceLock<crate::config::FooterMode> =
+  std::sync::OnceLock::new();
+
+/// `footer = ...` from the config file.
+pub fn set_footer_mode(mode: crate::config::FooterMode) {
+  let _ = FOOTER.set(mode);
+}
+
+pub fn footer_mode() -> crate::config::FooterMode {
+  FOOTER.get().copied().unwrap_or_default()
+}
+
 /// After this long without an answer, the spinner explains why.
 const SLOW_AFTER: Duration = Duration::from_secs(6);
 
@@ -361,6 +373,33 @@ fn footer_text(model: &str, turn: &Turn) -> String {
   parts.join(" · ")
 }
 
+/// Tokens and time of an answer, short, for the chat's status line:
+/// `last 211→108 · 1.5s`.
+pub fn last_text(turn: &Turn) -> String {
+  let mut parts = Vec::new();
+  if let (Some(p), Some(c)) = (turn.prompt_tokens, turn.completion_tokens) {
+    parts.push(format!("last {p}→{c}"));
+  } else {
+    parts.push("last".to_string());
+  }
+  parts.push(format!("{:.1}s", turn.elapsed.as_secs_f64()));
+  parts.join(" · ")
+}
+
+/// In the chat, instead of the footer: a short dim `stopped` line when an
+/// answer was cut off (with a BAWK when the poultry is on).
+pub fn print_stopped(session: &Session) {
+  if session.turn.quiet || !std::io::stderr().is_terminal() {
+    return;
+  }
+  let text = if crate::fun::enabled() {
+    "stopped · BAWK!"
+  } else {
+    "stopped"
+  };
+  ui::eline(theme::current().dim, text);
+}
+
 /// Prints the line with model, tokens, cost and time, unless quiet or
 /// stderr is not a terminal.
 pub fn print_footer(session: &Session, turn: &Turn) {
@@ -405,5 +444,21 @@ mod tests {
       ..Turn::default()
     };
     assert_eq!(footer_text("m", &turn), "m · 1.0s · stopped");
+  }
+
+  #[test]
+  fn last_answer_for_the_status_line() {
+    let turn = Turn {
+      prompt_tokens: Some(211),
+      completion_tokens: Some(108),
+      elapsed: Duration::from_millis(1500),
+      ..Turn::default()
+    };
+    assert_eq!(last_text(&turn), "last 211→108 · 1.5s");
+    let turn = Turn {
+      elapsed: Duration::from_millis(300),
+      ..Turn::default()
+    };
+    assert_eq!(last_text(&turn), "last · 0.3s");
   }
 }

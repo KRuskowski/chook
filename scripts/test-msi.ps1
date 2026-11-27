@@ -29,6 +29,7 @@ $UpgradeCode = '{4FA11303-5328-4C07-9645-012D08ED5754}'
 $DefaultDir = Join-Path $env:LOCALAPPDATA 'Programs\chook'
 $Dir = if ($InstallDir) { $InstallDir.TrimEnd('\') } else { $DefaultDir }
 $Installer = New-Object -ComObject WindowsInstaller.Installer
+$Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'chook.lnk'
 
 function Fail([string] $Message) {
   Write-Host "FAIL: $Message"
@@ -142,6 +143,31 @@ function Test-Installed([string] $Version, [string] $Expected) {
     Fail "chook --providers failed: $($run.Output)"
   }
   Pass 'chook --providers'
+
+  if (-not (Test-Path $Shortcut)) { Fail "no Start menu entry $Shortcut" }
+  $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
+  $comspec = [Environment]::GetEnvironmentVariable('ComSpec', 'Machine')
+  $comspec = [Environment]::ExpandEnvironmentVariables($comspec)
+  $exe = Join-Path $Dir 'chook.exe'
+  if ($lnk.TargetPath -ne $comspec) {
+    Fail "shortcut target $($lnk.TargetPath)"
+  }
+  $arguments = "/k cd /d `"%USERPROFILE%`" & `"$exe`""
+  if ($lnk.Arguments -ne $arguments) {
+    Fail "shortcut arguments $($lnk.Arguments)"
+  }
+  if (-not $lnk.IconLocation.StartsWith(
+      (Join-Path $env:APPDATA 'Microsoft\Installer'))) {
+    Fail "shortcut icon $($lnk.IconLocation)"
+  }
+  Pass ("Start menu: $Shortcut -> $($lnk.TargetPath) $($lnk.Arguments), " +
+    "icon $($lnk.IconLocation)")
+  $icon = [Environment]::ExpandEnvironmentVariables(
+    (Get-ProductInfo $code 'ProductIcon'))
+  if (-not $icon -or -not (Test-Path $icon)) {
+    Fail "no Add/Remove Programs icon ('$icon')"
+  }
+  Pass "Add/Remove Programs icon: $icon"
   return $code
 }
 
@@ -176,5 +202,9 @@ if (@(Get-ChookProducts).Count -ne 0) {
 if (Test-Path $Dir) { Fail "$Dir still exists" }
 if (@(Get-PathEntries).Count -ne 0) { Fail 'the PATH entry is still there' }
 if (Test-Path 'HKCU:\Software\chook') { Fail 'HKCU\Software\chook remains' }
-Pass 'uninstall removed the files, the folder, the PATH entry and the key'
+if (Test-Path $Shortcut) { Fail "the Start menu entry $Shortcut remains" }
+$iconCache = Join-Path $env:APPDATA "Microsoft\Installer\$code"
+if (Test-Path $iconCache) { Fail "the cached icons in $iconCache remain" }
+Pass ('uninstall removed the files, the folder, the PATH entry, the Start ' +
+  'menu entry, the cached icons and the key')
 Write-Host 'PASS'

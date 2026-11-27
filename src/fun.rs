@@ -286,6 +286,64 @@ pub fn banner(version: &str, details: &str, colors: bool, fun: bool) -> String {
   )
 }
 
+/// The mascot now and then tells a fact in the status line while the box
+/// sits idle: first after [`FACT_FIRST`] of idling, then at most every
+/// [`FACT_EVERY`], each for [`FACT_FOR`].
+pub const FACT_FIRST: Duration = Duration::from_secs(3 * 60);
+pub const FACT_EVERY: Duration = Duration::from_secs(10 * 60);
+pub const FACT_FOR: Duration = Duration::from_secs(12);
+
+/// When the mascot tells an idle fact; the clock is passed in.
+#[derive(Debug, Clone)]
+pub struct IdleFacts {
+  idle_since: Instant,
+  last: Option<Instant>,
+  showing: Option<(&'static str, Instant)>,
+}
+
+impl IdleFacts {
+  pub fn new(now: Instant) -> IdleFacts {
+    IdleFacts {
+      idle_since: now,
+      last: None,
+      showing: None,
+    }
+  }
+
+  /// The user did something: the idle time starts over and a fact on
+  /// show goes away.
+  pub fn poke(&mut self, now: Instant) {
+    self.idle_since = now;
+    self.showing = None;
+  }
+
+  /// The fact to show now, if any. `quiet` is true while the box has text
+  /// or helpers are at work: no fact then.
+  pub fn tick(&mut self, now: Instant, quiet: bool) -> Option<&'static str> {
+    if quiet {
+      self.showing = None;
+      return None;
+    }
+    if let Some((fact, until)) = self.showing {
+      if now < until {
+        return Some(fact);
+      }
+      self.showing = None;
+    }
+    let idle = now.saturating_duration_since(self.idle_since);
+    let rested = self
+      .last
+      .is_none_or(|l| now.saturating_duration_since(l) >= FACT_EVERY);
+    if idle >= FACT_FIRST && rested {
+      let fact = cluck();
+      self.last = Some(now);
+      self.showing = Some((fact, now + FACT_FOR));
+      return Some(fact);
+    }
+    None
+  }
+}
+
 /// Chicken facts and proverbs for `/cluck`.
 pub const FACTS: &[&str] = &[
   "A chook can remember more than a hundred faces, so be nice to it.",
@@ -309,6 +367,45 @@ pub const FACTS: &[&str] = &[
   "Chickens take dust baths to stay clean. Refactoring works the same way.",
   "Cross the road when the tests are green.",
   "If it walks like a duck and clucks, check the type annotations.",
+  "Chickens have a third eyelid. Handy for reading long stack traces.",
+  "Chickens can sleep with half the brain awake. So can whoever is on call.",
+  "Roosters close their ears while crowing. Consider it for stand-ups.",
+  "Chickens descend from the red junglefowl. Legacy code, basically.",
+  "A hen's body runs at about 41 °C. Hot takes are her natural state.",
+  "Hens lay with or without a rooster. Tests run with or without you.",
+  "Chickens swallow small stones to grind food. Every pipeline needs grit.",
+  "A hen's earlobe colour hints at her egg colour. Read the docs, too.",
+  "Chickens have over twenty distinct calls, including 'hawk overhead'.",
+  "Chicks can tell more from less days after hatching. So can a profiler.",
+  "Chickens yawn, and nobody knows exactly why. Same as most meetings.",
+  "A hen lays every 25 hours or so, so her schedule drifts. Like cron in DST.",
+  "Chickens can fly, just not far. Small releases still ship.",
+  "The longest recorded chicken flight lasted 13 seconds. Ship it anyway.",
+  "Chickens recognise their keeper. Your CI does not.",
+  "Some breeds have feathered feet. Not every unrequested feature is bad.",
+  "Silkies have black skin under white fluff. Never judge by the theme.",
+  "Ayam Cemani chickens are black inside and out. Psychotropic approves.",
+  "Chickens can't sweat; they pant to cool off. Your laptop sympathises.",
+  "Hens lay less in short winter days. Plan your sprints accordingly.",
+  "Yolk colour depends on what the hen eats. Output depends on input.",
+  "Brown and white eggs taste the same. So do tabs and spaces. Fight anyway.",
+  "Chickens have a few hundred taste buds, you about ten thousand. Be kind.",
+  "Fear of chickens is alektorophobia. Fear of merges has no name yet.",
+  "Early chickens were kept as curiosities, not food. Like side projects.",
+  "A rooster's comb gets redder when he's healthy. Watch your CI badge.",
+  "Double yolks come from two yolks released too close together. Race condition.",
+  "Hens prefer nests that already hold an egg. Copy-paste, basically.",
+  "A hen sings the 'egg song' after laying. Announce your releases.",
+  "Chickens dust-bathe, sunbathe and nap. Work-life balance: solved.",
+  "Don't put all your eggs in one basket. Or one region.",
+  "Old chook saying: never merge on a full moon or a Friday.",
+  "Old chook saying: a quiet coop means someone found the feed bin.",
+  "Old chook saying: measure twice, peck once.",
+  "Old chook saying: the fox reads your logs too. Don't log keys.",
+  "Old chook saying: if the build is green, take a dust bath.",
+  "Old chook saying: a hen that crows will be asked to explain herself.",
+  "Old chook saying: you can lead a chook to a linter, but you can't make it peck.",
+  "Old chook saying: the coop is only as safe as its loosest wire.",
 ];
 
 /// A random fact (fixed by `CHOOK_SEED`).
@@ -391,6 +488,30 @@ mod tests {
   }
 
   #[test]
+  fn idle_facts_are_rare() {
+    let t0 = Instant::now();
+    let mut f = IdleFacts::new(t0);
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    assert_eq!(f.tick(at(60), false), None);
+    assert_eq!(f.tick(at(179), false), None);
+    let fact = f.tick(at(180), false).expect("first fact after 3 minutes");
+    assert!(FACTS.contains(&fact));
+    assert_eq!(f.tick(at(191), false), Some(fact), "shown for 12 s");
+    assert_eq!(f.tick(at(192), false), None);
+    // Not again within ten minutes, however long the idling.
+    assert_eq!(f.tick(at(180 + 599), false), None);
+    assert!(f.tick(at(180 + 600), false).is_some());
+    // Typing or text in the box: gone at once, and the clock starts over.
+    f.tick(at(800), true);
+    assert_eq!(f.tick(at(800), true), None);
+    f.poke(at(2000));
+    assert_eq!(f.tick(at(2000 + 179), false), None);
+    assert!(f.tick(at(2000 + 180), false).is_some());
+    f.poke(at(2181));
+    assert_eq!(f.tick(at(2181), false), None, "a key hides the fact");
+  }
+
+  #[test]
   fn faces() {
     let t0 = Instant::now();
     let mut m = Mascot::new(t0);
@@ -465,7 +586,7 @@ mod tests {
     f.sort_unstable();
     f.dedup();
     assert_eq!(f.len(), FACTS.len());
-    assert!(FACTS.len() >= 20);
+    assert_eq!(FACTS.len(), 60);
     assert!(FACTS.iter().all(|f| f.chars().count() <= 90));
   }
 }

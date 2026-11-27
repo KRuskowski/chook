@@ -71,6 +71,9 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 # Debian package, built by scripts/package-deb.sh with cargo-deb from the
 # static musl binary. The generated files come from scripts/lib.sh
 # (generate_assets); cargo-deb gzips the man page and the changelog.
@@ -117,4 +120,51 @@ assets = [
     "644",
   ],
   ["README.md", "usr/share/doc/chook/", "644"],
+  # App menu entry (opens chook in a terminal) and its icon.
+  ["packaging/linux/chook.desktop", "usr/share/applications/", "644"],
+  [
+    "packaging/icons/chook.svg",
+    "usr/share/icons/hicolor/scalable/apps/chook.svg",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-16.png",
+    "usr/share/icons/hicolor/16x16/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-24.png",
+    "usr/share/icons/hicolor/24x24/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-32.png",
+    "usr/share/icons/hicolor/32x32/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-48.png",
+    "usr/share/icons/hicolor/48x48/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-64.png",
+    "usr/share/icons/hicolor/64x64/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-128.png",
+    "usr/share/icons/hicolor/128x128/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-256.png",
+    "usr/share/icons/hicolor/256x256/apps/chook.png",
+    "644",
+  ],
+  [
+    "packaging/icons/png/chook-512.png",
+    "usr/share/icons/hicolor/512x512/apps/chook.png",
+    "644",
+  ],
 ]
