@@ -2,6 +2,8 @@
 
 # chook
 
+<p align="center"><img src="docs/assets/demo.gif" alt="chook in action: a streamed answer, switching models, fixing a failing test in the folder, and two helper agents whose changes are merged after approval" width="840"></p>
+
 chook is a small, fast terminal client for large language models. It talks to any service that offers an OpenAI-compatible chat API: OpenAI itself, Mistral, Google Gemini, Anthropic, OpenRouter, a local Ollama or llama.cpp server, a LiteLLM gateway, or your own deployment. One static binary, no runtime to install, and it works the same on Linux, macOS and Windows.
 
 ```console

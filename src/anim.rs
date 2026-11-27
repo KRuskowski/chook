@@ -94,8 +94,15 @@ fn background() -> &'static Mutex<Background> {
   })
 }
 
+/// A background line, not drawn anywhere yet. A new bar draws itself on
+/// stderr as soon as its message is set, outside the [`MultiProgress`],
+/// which would leave a stray copy of the line on the screen; so it starts
+/// hidden and gets its place (and its tick) from [`background_set`].
 fn background_bar(label: &str) -> ProgressBar {
-  let pb = ProgressBar::new_spinner();
+  let pb = ProgressBar::with_draw_target(
+    None,
+    indicatif::ProgressDrawTarget::hidden(),
+  );
   let template = if stderr_colors() {
     " {spinner:.cyan} {msg:.dim} {elapsed:.dim}"
   } else {
@@ -112,7 +119,6 @@ fn background_bar(label: &str) -> ProgressBar {
       .tick_strings(&frames),
   );
   pb.set_message(label.to_string());
-  pb.enable_steady_tick(TICK);
   pb
 }
 
@@ -127,12 +133,8 @@ pub fn background_set(key: &str, label: &str) {
     return;
   }
   let pb = background_bar(label);
-  let pb = if bg.visible {
-    multi().add(pb)
-  } else {
-    pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-    pb
-  };
+  let pb = if bg.visible { multi().add(pb) } else { pb };
+  pb.enable_steady_tick(TICK);
   bg.bars.push((key.to_string(), pb));
 }
 
@@ -182,6 +184,11 @@ pub fn background_hide() {
   for (_, pb) in &bg.bars {
     multi().remove(pb);
   }
+  // Removing a bar does not wipe its line; without this, the lines would
+  // stay on the screen, frozen, above the answer that comes next.
+  if !bg.bars.is_empty() {
+    let _ = multi().clear();
+  }
 }
 
 /// True when final lines came while the background lines were hidden.
@@ -194,14 +201,19 @@ pub fn background_pending() -> bool {
 }
 
 /// Prints the final lines that came while hidden, e.g. before the next
-/// input prompt, without showing the running ones.
+/// input prompt, without showing the running ones. Each is a block of its
+/// own, like a tool call: a blank line comes before it.
 pub fn background_flush() {
   let pending = {
     let mut bg = background().lock().expect("background lines");
     std::mem::take(&mut bg.pending)
   };
   for line in pending {
-    eprint_line(&line);
+    suspend(|| {
+      ui::gap();
+      eprintln!("{line}");
+    });
+    ui::wrote();
   }
 }
 
@@ -249,8 +261,12 @@ impl Spinner {
         ticker: None,
       };
     }
-    ui::gap();
+    // Helper lines may be on screen: the blank line goes above them.
+    suspend(ui::gap);
     background_show();
+    // Otherwise the cursor sits at the end of the spinner's line, a block
+    // at the right edge of the window, for as long as chook waits.
+    let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Hide);
     let pb = multi().add(ProgressBar::new_spinner());
     pb.set_style(
       ProgressStyle::with_template(" {prefix} {msg} {elapsed:.dim}")
@@ -332,6 +348,7 @@ impl Spinner {
       multi().remove(&pb);
       // The answer streams in next: nothing may draw over it.
       background_hide();
+      let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
     }
   }
 }
@@ -376,7 +393,9 @@ impl Task {
       };
     }
     if !step {
-      ui::gap();
+      // Helper lines may be on screen; a newline written past them would
+      // leave a copy of them behind.
+      suspend(ui::gap);
     }
     let pb = multi().add(ProgressBar::new_spinner());
     let colors = stderr_colors();
