@@ -12,6 +12,7 @@ mod helpers;
 mod keystore;
 mod lockdown;
 mod login;
+mod memory;
 mod nvim_theme;
 mod permissions;
 mod presets;
@@ -231,6 +232,10 @@ pub struct Cli {
   /// List the workspaces of helper agents (all projects) and exit.
   #[arg(long, help_heading = "Files and permissions")]
   pub workspaces: bool,
+
+  /// The persistent memory: `export DIR`, `import DIR` or `stats`.
+  #[arg(long, value_name = "CMD", num_args = 1..=2, hide = true)]
+  pub memory: Vec<String>,
 }
 
 impl Cli {
@@ -409,6 +414,11 @@ fn start(cli: Cli) -> Result<ExitCode> {
   }
   if cli.permissions {
     return print_permissions(&cli);
+  }
+  if !cli.memory.is_empty() {
+    let data = config::data_dir().context("this system has no data folder")?;
+    println!("{}", memory::cli::run(&cli.memory, &data)?);
+    return Ok(ExitCode::SUCCESS);
   }
   let file_config = config::load_file_config()?;
   if cli.chat_only(&file_config) {
