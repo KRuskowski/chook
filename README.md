@@ -13,7 +13,7 @@ $ chook                      # interactive chat
 - **One-shot questions** straight from the shell: `chook "your question"`. The answer streams in as it is written.
 - **Readable answers**: headings, lists, quotes, bold and italic text and colour-highlighted code blocks are rendered in the terminal. `--raw` prints the Markdown exactly as received.
 - **Piping**: text piped in is added to the question, so `cat error.log | chook "what went wrong?"` works, and output piped onward stays plain text.
-- **Any OpenAI-compatible provider**: ready-made presets for OpenAI, Anthropic, Gemini, Mistral, OpenRouter and Ollama; anything else is one `--url` flag or a few lines of config.
+- **Any OpenAI-compatible provider**: ready-made presets for OpenAI, Anthropic, Gemini, Mistral, DeepSeek, Groq, xAI, OpenRouter, Together and Ollama; anything else is one `--url` flag or a few lines of config.
 - **Keys stay off the command line**: read from an environment variable, a file, a password-manager command, or the config file.
 - **Cost at a glance**: a short footer after each answer shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
 - **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off.
@@ -74,10 +74,10 @@ chook "explain the difference between TCP and UDP in three sentences"
 On Windows, store the key permanently for your user and open a new terminal:
 
 ```bat
-setx MISTRAL_API_KEY "your-key"
+setx MISTRAL_API_KEY "sk-..."
 ```
 
-or set it for the current PowerShell session only: `$env:MISTRAL_API_KEY = "your-key"`.
+or set it for the current PowerShell session only: `$env:MISTRAL_API_KEY = "sk-..."`.
 
 chook picks the first provider whose key it finds. To choose explicitly, or to see what is configured:
 
@@ -161,7 +161,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 
 | Variable | Meaning |
 |---|---|
-| `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` | keys for the built-in providers |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `TOGETHER_API_KEY` | keys for the built-in providers |
 | `CHOOK_PROVIDER` | provider to use when `-p` is not given |
 | `CHOOK_MODEL` | model to use when `-m` is not given |
 | `CHOOK_URL`, `CHOOK_API_KEY` | same as `--url`, and the key that goes with it |

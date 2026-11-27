@@ -21,14 +21,33 @@ clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
 dirs = "7.0.0"
 futures-util = "0.3.34"
+globset = "0.4.22"
+ignore = "0.4.35"
 indicatif = "0.18.6"
+regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
 rustyline = { version = "17", features = ["with-file-history", "derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+similar = "3.2.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 toml = "1.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# Restricts its own process with Landlock, so it runs without the test
+# harness as a single-threaded binary.
+[[test]]
+name = "landlock"
+harness = false
 
 # Small, fast release binaries. panic stays "unwind" (the default): Ctrl+C
 # is handled through tokio's signal handling and does not depend on it.

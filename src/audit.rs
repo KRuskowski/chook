@@ -1,0 +1,131 @@
+//! Append-only audit log of file tool calls, one JSON object per line.
+//!
+//! Every call the model makes through [`crate::sandbox::Sandbox`] ends up
+//! here: reads when they run, changes when they are applied, denied or fail.
+//! The default location is `audit.log` in chook's data directory; tests and
+//! callers can point it anywhere with [`AuditLog::new`].
+
+#![allow(dead_code)]
+
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+/// File name of the audit log inside chook's data directory.
+pub const FILE_NAME: &str = "audit.log";
+
+/// How a tool call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+  /// Ran: reads automatically, changes after the user approved them.
+  Approved,
+  /// The user declined the change.
+  Denied,
+  /// Refused by the sandbox or failed while running.
+  Error,
+}
+
+/// One line of the audit log.
+#[derive(Debug, Serialize)]
+pub struct Entry<'a> {
+  /// UTC time in RFC 3339 format with milliseconds.
+  pub time: String,
+  pub tool: &'a str,
+  /// Paths as the sandbox resolved them (relative to the root), or as the
+  /// model sent them when resolving failed.
+  pub paths: Vec<String>,
+  pub outcome: Outcome,
+  /// Bytes returned to the model (reads) or written to disk (changes).
+  pub bytes: u64,
+  /// Error message or the user's reason for declining.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub detail: Option<&'a str>,
+}
+
+impl<'a> Entry<'a> {
+  pub fn new(tool: &'a str, paths: Vec<String>, outcome: Outcome) -> Self {
+    Entry {
+      time: chrono::Utc::now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+      tool,
+      paths,
+      outcome,
+      bytes: 0,
+      detail: None,
+    }
+  }
+}
+
+/// Appends [`Entry`] lines to a file.
+#[derive(Debug, Clone)]
+pub struct AuditLog {
+  path: PathBuf,
+}
+
+impl AuditLog {
+  pub fn new(path: impl Into<PathBuf>) -> Self {
+    AuditLog { path: path.into() }
+  }
+
+  /// The log at [`FILE_NAME`] inside `dir` (usually `config::data_dir()`).
+  pub fn in_dir(dir: &Path) -> Self {
+    AuditLog::new(dir.join(FILE_NAME))
+  }
+
+  pub fn path(&self) -> &Path {
+    &self.path
+  }
+
+  /// Appends one line. The line is written with a single `write` call on a
+  /// file opened for appending, so concurrent writers do not interleave.
+  pub fn record(&self, entry: &Entry) -> io::Result<()> {
+    let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
+    line.push(b'\n');
+    if let Some(dir) = self.path.parent()
+      && !dir.as_os_str().is_empty()
+    {
+      std::fs::create_dir_all(dir)?;
+    }
+    let mut file = OpenOptions::new()
+      .create(true)
+      .append(true)
+      .open(&self.path)?;
+    file.write_all(&line)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn writes_one_json_object_per_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = AuditLog::in_dir(&dir.path().join("nested"));
+    let mut entry =
+      Entry::new("read_file", vec!["a.txt".into()], Outcome::Approved);
+    entry.bytes = 12;
+    log.record(&entry).unwrap();
+    let mut entry = Entry::new("write_file", vec![], Outcome::Denied);
+    entry.detail = Some("not now");
+    log.record(&entry).unwrap();
+
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let lines: Vec<serde_json::Value> = text
+      .lines()
+      .map(|l| serde_json::from_str(l).unwrap())
+      .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["tool"], "read_file");
+    assert_eq!(lines[0]["outcome"], "approved");
+    assert_eq!(lines[0]["bytes"], 12);
+    assert_eq!(lines[0]["paths"][0], "a.txt");
+    assert!(lines[0].get("detail").is_none());
+    assert_eq!(lines[1]["outcome"], "denied");
+    assert_eq!(lines[1]["detail"], "not now");
+    assert!(lines[1]["time"].as_str().unwrap().ends_with('Z'));
+  }
+}

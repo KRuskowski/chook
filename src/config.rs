@@ -14,13 +14,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::presets;
 
 pub const PROVIDER_ENV: &str = "CHOOK_PROVIDER";
 pub const API_KEY_ENV: &str = "CHOOK_API_KEY";
+/// Overrides the location of the config file.
+pub const CONFIG_ENV: &str = "CHOOK_CONFIG";
 
 /// How the key travels with each request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -38,8 +40,7 @@ pub enum Auth {
 }
 
 /// Where the key comes from. The first one set wins, in this order.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeySource {
   /// The key itself (least safe; prefer the others).
   pub key: Option<String>,
@@ -51,6 +52,17 @@ pub struct KeySource {
   pub key_cmd: Option<String>,
 }
 
+/// What `--providers` can say about a key without running anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyStatus {
+  /// A key can (probably) be obtained.
+  pub available: bool,
+  /// Where it comes from, e.g. `$OPENAI_API_KEY` or `~/.keys/x`.
+  pub source: String,
+  /// Why it is not available, or a caveat such as "not run".
+  pub note: Option<&'static str>,
+}
+
 /// One provider section as written in the config file. Every field is
 /// optional so a section can override just part of a preset.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -60,8 +72,21 @@ pub struct ProviderConfig {
   pub auth: Option<Auth>,
   pub model: Option<String>,
   pub system: Option<String>,
-  #[serde(flatten)]
-  pub key: KeySource,
+  pub key: Option<String>,
+  pub key_env: Option<String>,
+  pub key_file: Option<String>,
+  pub key_cmd: Option<String>,
+}
+
+impl ProviderConfig {
+  pub fn key_source(&self) -> KeySource {
+    KeySource {
+      key: self.key.clone(),
+      key_env: self.key_env.clone(),
+      key_file: self.key_file.clone(),
+      key_cmd: self.key_cmd.clone(),
+    }
+  }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -106,7 +131,45 @@ pub struct Overrides {
   pub system: Option<String>,
 }
 
+/// Why a provider was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+  /// `--url` or `CHOOK_URL`.
+  Url,
+  /// `-p/--provider`.
+  Flag,
+  /// `CHOOK_PROVIDER`.
+  Env,
+  /// `default` in the config file.
+  Config,
+  /// The first provider whose key is available.
+  Auto,
+}
+
+impl Reason {
+  pub fn describe(self) -> String {
+    match self {
+      Reason::Url => "--url or $CHOOK_URL".into(),
+      Reason::Flag => "-p/--provider".into(),
+      Reason::Env => format!("${PROVIDER_ENV}"),
+      Reason::Config => "default in the config file".into(),
+      Reason::Auto => "auto-detected: first provider with a key".into(),
+    }
+  }
+}
+
+/// The provider for this run and why it was picked.
+#[derive(Debug, Clone)]
+pub struct Selection {
+  pub def: ProviderDef,
+  pub reason: Reason,
+}
+
+/// The config file: `$CHOOK_CONFIG`, else `<config dir>/chook/config.toml`.
 pub fn config_path() -> Option<PathBuf> {
+  if let Some(path) = std::env::var_os(CONFIG_ENV).filter(|p| !p.is_empty()) {
+    return Some(expand_tilde(&path.to_string_lossy()));
+  }
   dirs::config_dir().map(|d| d.join("chook").join("config.toml"))
 }
 
@@ -133,7 +196,7 @@ pub fn load_file_config() -> Result<FileConfig> {
 fn read_file_config(path: &Path) -> Result<FileConfig> {
   match std::fs::read_to_string(path) {
     Ok(text) => parse_file_config(&text)
-      .with_context(|| format!("invalid config file {}", path.display())),
+      .map_err(|e| anyhow!("config file {}, {e:#}", path.display())),
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
       Ok(FileConfig::default())
     }
@@ -141,8 +204,184 @@ fn read_file_config(path: &Path) -> Result<FileConfig> {
   }
 }
 
+/// Parses and checks a config file. Errors name the line and the section,
+/// e.g. "line 5, in [providers.work]: unknown field `modle` ...".
 pub fn parse_file_config(text: &str) -> Result<FileConfig> {
-  Ok(toml::from_str(text)?)
+  let file: FileConfig =
+    toml::from_str(text).map_err(|e| anyhow!(describe_toml_error(text, &e)))?;
+  validate(text, &file)?;
+  Ok(file)
+}
+
+/// 1-based line of byte offset `pos`.
+fn line_of(text: &str, pos: usize) -> usize {
+  text[..pos.min(text.len())].matches('\n').count() + 1
+}
+
+/// The `[table]` header in force at byte offset `pos`, if any.
+fn section_at(text: &str, pos: usize) -> Option<String> {
+  text[..pos.min(text.len())]
+    .lines()
+    .rev()
+    .map(str::trim)
+    .find(|l| l.starts_with('[') && !l.starts_with("[["))
+    .map(|l| match l.find(']') {
+      Some(end) => l[..=end].to_string(),
+      None => l.to_string(),
+    })
+}
+
+/// Where a section is defined: "line 7, in [providers.work]" or just the
+/// section when its header cannot be found (inline tables, dotted keys).
+fn locate_section(text: &str, name: &str) -> String {
+  let headers = [
+    format!("[providers.{name}]"),
+    format!("[providers.\"{name}\"]"),
+    format!("[providers.'{name}']"),
+  ];
+  let mut offset = 0;
+  for line in text.split_inclusive('\n') {
+    if headers.iter().any(|h| line.trim() == h) {
+      return format!("line {}, in {}", line_of(text, offset), headers[0]);
+    }
+    offset += line.len();
+  }
+  format!("in {}", headers[0])
+}
+
+/// The names in backticks after the first one in a serde message such as
+/// "unknown field `modle`, expected one of `url`, `auth`".
+fn backticked(message: &str) -> Vec<&str> {
+  message.split('`').skip(1).step_by(2).collect()
+}
+
+fn describe_toml_error(text: &str, err: &toml::de::Error) -> String {
+  let message = err.message().trim();
+  let mut out = String::new();
+  if let Some(span) = err.span() {
+    out.push_str(&format!("line {}", line_of(text, span.start)));
+    if let Some(section) = section_at(text, span.start) {
+      out.push_str(&format!(", in {section}"));
+    }
+    out.push_str(": ");
+  }
+  let is_unknown = message.starts_with("unknown field")
+    || message.starts_with("unknown variant");
+  let names = backticked(message);
+  if is_unknown
+    && let Some((wrong, expected)) = names.split_first()
+    && let Some(right) = closest(wrong, expected.iter().copied())
+  {
+    let what = message.split('`').next().unwrap_or("").trim();
+    out.push_str(&format!("{what} `{wrong}`; did you mean `{right}`?"));
+  } else {
+    out.push_str(message);
+  }
+  out
+}
+
+/// Levenshtein distance, for "did you mean" hints.
+fn edit_distance(a: &str, b: &str) -> usize {
+  let b: Vec<char> = b.chars().collect();
+  let mut row: Vec<usize> = (0..=b.len()).collect();
+  for (i, ca) in a.chars().enumerate() {
+    let mut prev = row[0];
+    row[0] = i + 1;
+    for (j, cb) in b.iter().enumerate() {
+      let cur = row[j + 1];
+      row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+      prev = cur;
+    }
+  }
+  row[b.len()]
+}
+
+/// The candidate closest to `wrong`, if it is close enough to be a typo.
+pub fn closest<'a>(
+  wrong: &str,
+  candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+  let wrong = wrong.to_lowercase();
+  let limit = if wrong.chars().count() <= 4 { 1 } else { 2 };
+  candidates
+    .into_iter()
+    .map(|c| (edit_distance(&wrong, &c.to_lowercase()), c))
+    .filter(|(d, _)| *d <= limit)
+    .min_by_key(|(d, _)| *d)
+    .map(|(_, c)| c)
+}
+
+/// Checks what the TOML types cannot: sections that are neither a preset
+/// nor complete, bad URLs, empty header names, an unknown `default`.
+fn validate(text: &str, file: &FileConfig) -> Result<()> {
+  let preset_names: Vec<String> =
+    presets::presets().into_iter().map(|p| p.name).collect();
+  let is_preset = |n: &str| preset_names.iter().any(|p| p == n);
+  for (name, cfg) in &file.providers {
+    let at = || locate_section(text, name);
+    match &cfg.url {
+      None if !is_preset(name) => {
+        let hint = match closest(name, preset_names.iter().map(String::as_str))
+        {
+          Some(p) => format!(
+            "; did you mean [providers.{p}]? (built-in providers need no \
+             url)"
+          ),
+          None => "; add url = \"https://.../v1\", or use the name of a \
+                   built-in provider (see `chook --providers`)"
+            .into(),
+        };
+        bail!(
+          "{}: `{name}` is not a built-in provider and has no url{hint}",
+          at()
+        );
+      }
+      Some(url)
+        if !url.starts_with("http://") && !url.starts_with("https://") =>
+      {
+        bail!(
+          "{}: url must start with http:// or https:// (got `{url}`)",
+          at()
+        );
+      }
+      _ => {}
+    }
+    match &cfg.auth {
+      Some(Auth::Header(h))
+        if reqwest::header::HeaderName::from_bytes(h.as_bytes()).is_err() =>
+      {
+        bail!("{}: `{h}` is not a valid header name for auth", at());
+      }
+      Some(Auth::Query(q)) if q.trim().is_empty() => {
+        bail!("{}: auth query parameter name is empty", at());
+      }
+      _ => {}
+    }
+  }
+  if let Some(default) = &file.default
+    && !is_preset(default)
+    && !file.providers.contains_key(default)
+  {
+    let names = all_providers(file);
+    let hint = closest(default, names.iter().map(|d| d.name.as_str()))
+      .map(|n| format!("; did you mean `{n}`?"))
+      .unwrap_or_else(|| "; see `chook --providers`".into());
+    let line = text
+      .split_inclusive('\n')
+      .scan(0, |off, l| {
+        let start = *off;
+        *off += l.len();
+        Some((start, l))
+      })
+      .find(|(start, l)| {
+        l.trim_start().starts_with("default")
+          && section_at(text, *start).is_none()
+      })
+      .map(|(start, _)| format!("line {}: ", line_of(text, start)))
+      .unwrap_or_default();
+    bail!("{line}default names unknown provider `{default}`{hint}");
+  }
+  Ok(())
 }
 
 impl KeySource {
@@ -163,20 +402,50 @@ impl KeySource {
     }
   }
 
-  /// True when a key can be obtained without running anything.
-  pub fn looks_available(&self) -> bool {
-    if self.key.is_some() || self.key_cmd.is_some() {
-      return true;
+  /// Which source `resolve` would use and whether it looks usable,
+  /// without running `key_cmd`.
+  pub fn status(&self) -> KeyStatus {
+    let ok = |source: String, note| KeyStatus {
+      available: true,
+      source,
+      note,
+    };
+    let missing = |source: String, note| KeyStatus {
+      available: false,
+      source,
+      note: Some(note),
+    };
+    if self.key.is_some() {
+      return ok("key in config file".into(), None);
     }
     if let Some(var) = &self.key_env
       && std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
     {
-      return true;
+      return ok(format!("${var}"), None);
     }
     if let Some(file) = &self.key_file {
-      return expand_tilde(file).is_file();
+      if expand_tilde(file).is_file() {
+        return ok(file.clone(), None);
+      }
+      if self.key_cmd.is_none() {
+        return missing(file.clone(), "file not found");
+      }
     }
-    false
+    if let Some(cmd) = &self.key_cmd {
+      return ok(format!("`{cmd}`"), Some("not run"));
+    }
+    if let Some(var) = &self.key_env {
+      return missing(format!("${var}"), "not set");
+    }
+    missing(
+      "no key configured".into(),
+      "set key_env, key_file or key_cmd",
+    )
+  }
+
+  /// True when a key can be obtained without running anything.
+  pub fn looks_available(&self) -> bool {
+    self.status().available
   }
 
   /// Fetches the key. `Ok(None)` means no source is configured.
@@ -251,7 +520,7 @@ pub fn all_providers(file: &FileConfig) -> Vec<ProviderDef> {
         if cfg.system.is_some() {
           def.system = cfg.system.clone();
         }
-        def.key = def.key.overlay(&cfg.key);
+        def.key = def.key.overlay(&cfg.key_source());
       }
       None => defs.push(ProviderDef {
         name: name.clone(),
@@ -259,11 +528,19 @@ pub fn all_providers(file: &FileConfig) -> Vec<ProviderDef> {
         auth: cfg.auth.clone().unwrap_or_default(),
         model: cfg.model.clone(),
         system: cfg.system.clone(),
-        key: cfg.key.clone(),
+        key: cfg.key_source(),
       }),
     }
   }
   defs
+}
+
+/// The environment variables of the built-in providers, for hints.
+pub fn preset_key_vars() -> Vec<String> {
+  presets::presets()
+    .into_iter()
+    .filter_map(|p| p.key.key_env)
+    .collect()
 }
 
 /// Picks the provider for this run (without fetching its key).
@@ -271,36 +548,68 @@ pub fn select_provider(
   file: &FileConfig,
   overrides: &Overrides,
 ) -> Result<ProviderDef> {
+  choose_provider(file, overrides).map(|s| s.def)
+}
+
+/// Like `select_provider`, and also says why.
+pub fn choose_provider(
+  file: &FileConfig,
+  overrides: &Overrides,
+) -> Result<Selection> {
   if let Some(url) = &overrides.url {
-    return Ok(ProviderDef {
-      name: "custom".into(),
-      url: url.clone(),
-      auth: Auth::Bearer,
-      model: None,
-      system: None,
-      key: KeySource {
-        key_env: Some(API_KEY_ENV.into()),
-        ..KeySource::default()
+    return Ok(Selection {
+      def: ProviderDef {
+        name: "custom".into(),
+        url: url.clone(),
+        auth: Auth::Bearer,
+        model: None,
+        system: None,
+        key: KeySource {
+          key_env: Some(API_KEY_ENV.into()),
+          ..KeySource::default()
+        },
       },
+      reason: Reason::Url,
     });
   }
   let defs = all_providers(file);
-  let wanted = overrides
-    .provider
-    .clone()
-    .or_else(|| std::env::var(PROVIDER_ENV).ok().filter(|s| !s.is_empty()))
-    .or_else(|| file.default.clone());
-  if let Some(name) = wanted {
-    return defs.into_iter().find(|d| d.name == name).with_context(|| {
-      format!("unknown provider `{name}`; see `chook --providers`")
-    });
+  let env = std::env::var(PROVIDER_ENV).ok().filter(|s| !s.is_empty());
+  let wanted = match (&overrides.provider, env, &file.default) {
+    (Some(name), _, _) => Some((name.clone(), Reason::Flag)),
+    (None, Some(name), _) => Some((name, Reason::Env)),
+    (None, None, Some(name)) => Some((name.clone(), Reason::Config)),
+    (None, None, None) => None,
+  };
+  if let Some((name, reason)) = wanted {
+    let hint = closest(&name, defs.iter().map(|d| d.name.as_str()))
+      .map(|n| format!("; did you mean `{n}`?"))
+      .unwrap_or_else(|| "; see `chook --providers`".into());
+    let def =
+      defs
+        .iter()
+        .find(|d| d.name == name)
+        .cloned()
+        .with_context(|| {
+          format!(
+            "unknown provider `{name}` (from {}){hint}",
+            reason.describe()
+          )
+        })?;
+    return Ok(Selection { def, reason });
   }
   // Preset order is the preference order for auto-detection.
-  defs.into_iter().find(|d| d.key.looks_available()).context(
-    "no provider is set up. Set an API key variable such as \
-     OPENAI_API_KEY or MISTRAL_API_KEY, or run `chook --init-config`; \
-     `chook --providers` shows what is available",
-  )
+  match defs.into_iter().find(|d| d.key.looks_available()) {
+    Some(def) => Ok(Selection {
+      def,
+      reason: Reason::Auto,
+    }),
+    None => bail!(
+      "no provider is set up. Set an API key variable ({}), or add a \
+       provider to the config file (`chook --init-config` writes a \
+       commented one); `chook --providers` shows what is available",
+      preset_key_vars().join(", ")
+    ),
+  }
 }
 
 impl Provider {
@@ -336,9 +645,12 @@ impl Provider {
 pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # Built-in providers (see `chook --providers`) work without any entry here
-# as soon as their API key variable is set. A [providers.<name>] section
-# with a built-in name overrides just the fields you write; any other name
-# defines a new provider.
+# as soon as their API key variable is set: openai, anthropic, gemini,
+# mistral, deepseek, groq, xai, openrouter, together, ollama.
+# A [providers.<name>] section with a built-in name overrides just the
+# fields you write; any other name defines a new provider and needs a url.
+# More examples: docs/providers.md in the chook repository.
+# CHOOK_CONFIG=/some/file.toml makes chook read another file instead.
 
 # Provider used when you don't pass -p (otherwise: the first one with a key).
 # default = "openai"
@@ -346,7 +658,7 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # System prompt for every provider (a provider's own `system` wins).
 # system = "Answer briefly. Use metric units."
 
-# Keys: give exactly one of key_env, key_file, key_cmd or key.
+# Keys: give one of key_env, key_file, key_cmd or key.
 #
 # [providers.mistral]
 # key_file = "~/.config/chook/mistral-key"
@@ -354,25 +666,27 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # [providers.openai]
 # key_cmd = "pass show openai"
-# model = "gpt-4.1-mini"
+# model = "gpt-6.1-terra"
 #
-# Any OpenAI-compatible server:
+# Any OpenAI-compatible server, e.g. a LiteLLM proxy:
 # [providers.work]
 # url = "https://llm.example.com/v1"
 # key_env = "WORK_LLM_KEY"
 # model = "some-model"
 #
-# Google Vertex AI with an express-mode API key (sent as a header):
+# Google Vertex AI with an express-mode API key, sent as a header
+# (with auth = { query = "key" } it goes into the URL instead):
 # [providers.vertex]
 # url = "https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global/endpoints/openapi"
 # auth = { header = "x-goog-api-key" }
 # key_file = "~/.config/chook/vertex-key"
-# model = "google/gemini-2.5-flash"
+# model = "google/gemini-3.8-flash"
 #
-# A local server without a key:
+# A local server without a key (llama.cpp, vLLM, LM Studio, ...):
 # [providers.local]
 # url = "http://localhost:8080/v1"
 # auth = "none"
+# model = "local-model"
 "#;
 
 /// Writes the commented template config. Refuses to overwrite.
@@ -405,8 +719,14 @@ mod tests {
     let text: String = TEMPLATE
       .lines()
       .map(|l| l.strip_prefix("# ").unwrap_or(l))
-      .filter(|l| !l.starts_with('#') && !l.contains(" (") && !l.is_empty())
-      .filter(|l| l.contains('=') || l.starts_with('['))
+      // Only lines that are TOML: `[section]` or `name = value`.
+      .filter(|l| {
+        l.starts_with('[')
+          || l.split_once(" = ").is_some_and(|(k, _)| {
+            !k.is_empty()
+              && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+          })
+      })
       .collect::<Vec<_>>()
       .join("\n");
     let cfg = parse_file_config(&text).unwrap();
@@ -417,7 +737,7 @@ mod tests {
     );
     assert_eq!(cfg.providers["local"].auth, Some(Auth::None));
     assert_eq!(
-      cfg.providers["openai"].key.key_cmd.as_deref(),
+      cfg.providers["openai"].key_cmd.as_deref(),
       Some("pass show openai")
     );
   }
@@ -528,5 +848,217 @@ mod tests {
     let home = dirs::home_dir().unwrap();
     assert_eq!(expand_tilde("~/a/b"), home.join("a/b"));
     assert_eq!(expand_tilde("/abs"), PathBuf::from("/abs"));
+  }
+
+  fn err(text: &str) -> String {
+    format!("{:#}", parse_file_config(text).unwrap_err())
+  }
+
+  #[test]
+  fn unknown_field_names_line_section_and_suggestion() {
+    let e = err(
+      "default = \"work\"\n\n[providers.work]\nurl = \"http://x/v1\"\n\
+       modle = \"m\"\n",
+    );
+    assert_eq!(
+      e,
+      "line 5, in [providers.work]: unknown field `modle`; did you mean \
+       `model`?"
+    );
+  }
+
+  #[test]
+  fn unknown_top_level_field_is_located() {
+    let e = err("defualt = \"openai\"\n");
+    assert!(e.starts_with("line 1: unknown field `defualt`"), "{e}");
+    assert!(e.contains("did you mean `default`?"), "{e}");
+  }
+
+  #[test]
+  fn unknown_auth_variant_gets_a_suggestion() {
+    let e = err("[providers.openai]\nauth = \"bearr\"\n");
+    assert!(e.contains("in [providers.openai]"), "{e}");
+    assert!(e.contains("did you mean `bearer`?"), "{e}");
+  }
+
+  #[test]
+  fn field_without_a_close_match_lists_the_valid_ones() {
+    let e = err("[providers.openai]\ncolour = \"red\"\n");
+    assert!(e.contains("unknown field `colour`, expected one of"), "{e}");
+    assert!(e.contains("`key_cmd`"), "{e}");
+  }
+
+  #[test]
+  fn syntax_error_is_located() {
+    let e = err("[providers.openai]\nmodel = \n");
+    assert!(e.starts_with("line 2, in [providers.openai]:"), "{e}");
+  }
+
+  #[test]
+  fn misspelled_preset_section_gets_a_hint() {
+    let e = err("[providers.opeani]\nkey_env = \"K\"\n");
+    assert_eq!(
+      e,
+      "line 1, in [providers.opeani]: `opeani` is not a built-in provider \
+       and has no url; did you mean [providers.openai]? (built-in \
+       providers need no url)"
+    );
+  }
+
+  #[test]
+  fn custom_section_without_url_is_an_error() {
+    let e = err("\n[providers.mybox]\nmodel = \"m\"\n");
+    assert!(e.starts_with("line 2, in [providers.mybox]:"), "{e}");
+    assert!(e.contains("add url ="), "{e}");
+  }
+
+  #[test]
+  fn bad_url_and_auth_names_are_rejected() {
+    let e = err("[providers.a]\nurl = \"localhost:8080/v1\"\n");
+    assert!(e.contains("must start with http:// or https://"), "{e}");
+    let e =
+      err("[providers.a]\nurl = \"http://h\"\nauth = { header = \"a b\" }");
+    assert!(e.contains("not a valid header name"), "{e}");
+    let e = err("[providers.a]\nurl = \"http://h\"\nauth = { query = \"\" }");
+    assert!(e.contains("query parameter name is empty"), "{e}");
+  }
+
+  #[test]
+  fn unknown_default_gets_a_hint() {
+    let e = err("default = \"mistrall\"\n");
+    assert_eq!(
+      e,
+      "line 1: default names unknown provider `mistrall`; did you mean \
+       `mistral`?"
+    );
+    let file = parse_file_config(
+      "default = \"w\"\n[providers.w]\nurl = \"http://x/v1\"\n",
+    );
+    assert!(file.is_ok(), "a config-defined default is fine");
+  }
+
+  #[test]
+  fn read_errors_name_the_file() {
+    let dir =
+      std::env::temp_dir().join(format!("chook-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[providers.work]\nurl = \"http://x\"\nmodle = 1\n")
+      .unwrap();
+    let e = format!("{:#}", read_file_config(&path).unwrap_err());
+    assert!(
+      e.starts_with(&format!("config file {}, line 3", path.display())),
+      "{e}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn selection_reasons() {
+    let file = parse_file_config("default = \"mistral\"\n").unwrap();
+    let flag = Overrides {
+      provider: Some("groq".into()),
+      ..Default::default()
+    };
+    let s = choose_provider(&file, &flag).unwrap();
+    assert_eq!((s.def.name.as_str(), s.reason), ("groq", Reason::Flag));
+    if std::env::var_os(PROVIDER_ENV).is_none() {
+      let s = choose_provider(&file, &Overrides::default()).unwrap();
+      assert_eq!((s.def.name.as_str(), s.reason), ("mistral", Reason::Config));
+    }
+    let url = Overrides {
+      url: Some("http://h/v1".into()),
+      ..Default::default()
+    };
+    assert_eq!(choose_provider(&file, &url).unwrap().reason, Reason::Url);
+  }
+
+  #[test]
+  fn unknown_provider_from_flag_suggests_a_name() {
+    let o = Overrides {
+      provider: Some("antropic".into()),
+      ..Default::default()
+    };
+    let e = format!(
+      "{:#}",
+      select_provider(&FileConfig::default(), &o).unwrap_err()
+    );
+    assert_eq!(
+      e,
+      "unknown provider `antropic` (from -p/--provider); did you mean \
+       `anthropic`?"
+    );
+  }
+
+  #[test]
+  fn key_status_follows_resolve_order_without_running_commands() {
+    let marker =
+      std::env::temp_dir().join(format!("chook-status-{}", std::process::id()));
+    let cmd = KeySource {
+      key_cmd: Some(format!("touch {}", marker.display())),
+      ..Default::default()
+    };
+    let st = cmd.status();
+    assert!(st.available);
+    assert_eq!(st.note, Some("not run"));
+    assert!(!marker.exists(), "status must not run key_cmd");
+
+    let missing_file = KeySource {
+      key_file: Some("/nonexistent/chook/key".into()),
+      ..Default::default()
+    };
+    let st = missing_file.status();
+    assert!(!st.available);
+    assert_eq!(st.note, Some("file not found"));
+
+    // A missing file falls back to key_cmd, just like resolve().
+    let fallback = KeySource {
+      key_cmd: Some("echo k".into()),
+      ..missing_file.clone()
+    };
+    assert!(fallback.status().available);
+
+    let in_config = KeySource {
+      key: Some("k".into()),
+      key_env: Some("CHOOK_TEST_SURELY_UNSET".into()),
+      ..Default::default()
+    };
+    assert_eq!(in_config.status().source, "key in config file");
+
+    let unset_env = KeySource {
+      key_env: Some("CHOOK_TEST_SURELY_UNSET".into()),
+      ..Default::default()
+    };
+    let st = unset_env.status();
+    assert!(!st.available);
+    assert_eq!(st.source, "$CHOOK_TEST_SURELY_UNSET");
+    assert_eq!(st.note, Some("not set"));
+  }
+
+  #[test]
+  fn typo_matching() {
+    let names = ["openai", "gemini", "groq", "xai"];
+    assert_eq!(closest("opeani", names), Some("openai"));
+    assert_eq!(closest("OpenAI", names), Some("openai"));
+    assert_eq!(closest("gorq", names), None, "short names: 1 edit only");
+    assert_eq!(closest("grok", names), Some("groq"));
+    assert_eq!(closest("work", names), None);
+    assert_eq!(edit_distance("kitten", "sitting"), 3);
+  }
+
+  #[test]
+  fn documented_examples_parse() {
+    let doc = include_str!("../docs/providers.md");
+    let blocks: Vec<&str> = doc
+      .split("```toml\n")
+      .skip(1)
+      .map(|b| b.split("```").next().unwrap())
+      .collect();
+    assert!(blocks.len() >= 7, "found {} toml blocks", blocks.len());
+    for block in blocks {
+      if let Err(e) = parse_file_config(block) {
+        panic!("{e:#}\nin docs/providers.md block:\n{block}");
+      }
+    }
   }
 }

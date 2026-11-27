@@ -1,5 +1,10 @@
 //! Built-in providers. Order matters: when no provider is chosen, the first
 //! one whose key is available is used.
+//!
+//! Each entry was checked against the provider's own documentation (see
+//! docs/providers.md for the pages). Default models are a cheap, current
+//! model, preferably an alias that the provider moves forward itself.
+//! Aggregators (OpenRouter, Together) have no default: pick one with `-m`.
 
 use crate::config::{Auth, KeySource, ProviderDef};
 
@@ -30,21 +35,24 @@ pub fn presets() -> Vec<ProviderDef> {
       "https://api.openai.com/v1",
       Some("OPENAI_API_KEY"),
       Auth::Bearer,
-      Some("gpt-4.1-mini"),
+      Some("gpt-6-luna"),
     ),
+    // OpenAI-compatible layer of the Claude API; it accepts the key as a
+    // Bearer token, and so does its /v1/models.
     preset(
       "anthropic",
       "https://api.anthropic.com/v1",
       Some("ANTHROPIC_API_KEY"),
       Auth::Bearer,
-      None,
+      Some("claude-haiku-5-5"),
     ),
+    // `gemini-flash-latest` is moved to each new Flash release by Google.
     preset(
       "gemini",
       "https://generativelanguage.googleapis.com/v1beta/openai",
       Some("GEMINI_API_KEY"),
       Auth::Bearer,
-      Some("gemini-2.5-flash"),
+      Some("gemini-flash-latest"),
     ),
     preset(
       "mistral",
@@ -53,10 +61,39 @@ pub fn presets() -> Vec<ProviderDef> {
       Auth::Bearer,
       Some("mistral-small-latest"),
     ),
+    // DeepSeek documents its base URL without /v1.
+    preset(
+      "deepseek",
+      "https://api.deepseek.com",
+      Some("DEEPSEEK_API_KEY"),
+      Auth::Bearer,
+      Some("deepseek-flash"),
+    ),
+    preset(
+      "groq",
+      "https://api.groq.com/openai/v1",
+      Some("GROQ_API_KEY"),
+      Auth::Bearer,
+      Some("openai/gpt-oss-120b"),
+    ),
+    preset(
+      "xai",
+      "https://api.x.ai/v1",
+      Some("XAI_API_KEY"),
+      Auth::Bearer,
+      Some("grok-4.3"),
+    ),
     preset(
       "openrouter",
       "https://openrouter.ai/api/v1",
       Some("OPENROUTER_API_KEY"),
+      Auth::Bearer,
+      None,
+    ),
+    preset(
+      "together",
+      "https://api.together.ai/v1",
+      Some("TOGETHER_API_KEY"),
       Auth::Bearer,
       None,
     ),
@@ -89,5 +126,51 @@ mod tests {
     for p in presets() {
       assert!(!p.url.ends_with('/'), "{}", p.name);
     }
+  }
+
+  #[test]
+  fn every_preset_has_a_key_or_needs_none() {
+    for p in presets() {
+      assert_eq!(
+        p.key.key_env.is_none(),
+        p.auth == Auth::None,
+        "{}: key_env must be set exactly when a key is sent",
+        p.name
+      );
+      if let Some(var) = &p.key.key_env {
+        assert!(var.ends_with("_API_KEY"), "{}: {var}", p.name);
+      }
+    }
+  }
+
+  #[test]
+  fn hosted_presets_use_https() {
+    for p in presets().into_iter().filter(|p| p.auth != Auth::None) {
+      assert!(p.url.starts_with("https://"), "{}", p.name);
+    }
+  }
+
+  /// Network check that every hosted preset URL is the API (not a 404):
+  /// `GET <url>/models` with a made-up key must be refused (400/401/403),
+  /// or answered, for providers whose model list is public. Run with
+  /// `cargo test -- --ignored presets_answer`.
+  #[tokio::test]
+  #[ignore = "needs internet access"]
+  async fn presets_answer_unauthenticated() {
+    let http = reqwest::Client::new();
+    let mut bad = Vec::new();
+    for p in presets().into_iter().filter(|p| p.auth != Auth::None) {
+      let status = http
+        .get(format!("{}/models", p.url))
+        .bearer_auth("chook-invalid-key")
+        .send()
+        .await
+        .map(|r| r.status().as_u16());
+      println!("{:<11} {:?}", p.name, status);
+      if !matches!(status, Ok(200 | 400 | 401 | 403)) {
+        bad.push((p.name, status.map_err(|e| e.to_string())));
+      }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
   }
 }
