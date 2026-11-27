@@ -71,6 +71,7 @@ pub struct Options {
   pub max_tokens: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct Client {
   http: reqwest::Client,
   base: String,
