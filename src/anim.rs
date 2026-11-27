@@ -201,14 +201,19 @@ pub fn background_pending() -> bool {
 }
 
 /// Prints the final lines that came while hidden, e.g. before the next
-/// input prompt, without showing the running ones.
+/// input prompt, without showing the running ones. Each is a block of its
+/// own, like a tool call: a blank line comes before it.
 pub fn background_flush() {
   let pending = {
     let mut bg = background().lock().expect("background lines");
     std::mem::take(&mut bg.pending)
   };
   for line in pending {
-    eprint_line(&line);
+    suspend(|| {
+      ui::gap();
+      eprintln!("{line}");
+    });
+    ui::wrote();
   }
 }
 
@@ -259,6 +264,9 @@ impl Spinner {
     // Helper lines may be on screen: the blank line goes above them.
     suspend(ui::gap);
     background_show();
+    // Otherwise the cursor sits at the end of the spinner's line, a block
+    // at the right edge of the window, for as long as chook waits.
+    let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Hide);
     let pb = multi().add(ProgressBar::new_spinner());
     pb.set_style(
       ProgressStyle::with_template(" {prefix} {msg} {elapsed:.dim}")
@@ -340,6 +348,7 @@ impl Spinner {
       multi().remove(&pb);
       // The answer streams in next: nothing may draw over it.
       background_hide();
+      let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
     }
   }
 }
