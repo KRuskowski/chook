@@ -66,6 +66,17 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ("/retry", "", "drop the last answer and ask again"),
   ("/usage", "", "spend and budget of the key"),
   (
+    "/login",
+    "[provider]",
+    "enter an API key, keep it, and switch to that provider (also /api)",
+  ),
+  ("/api", "[provider]", ""),
+  (
+    "/logout",
+    "[provider]",
+    "remove a stored API key (asks first)",
+  ),
+  (
     "/save",
     "[file]",
     "save the conversation as a Markdown file",
@@ -169,6 +180,8 @@ enum Command {
   Agents,
   Merge(String),
   Drop(String),
+  Login(Option<String>),
+  Logout(Option<String>),
   Theme(Option<String>),
   Cluck,
   Egg,
@@ -271,6 +284,13 @@ fn parse_command(text: &str) -> Input {
         "use {name} NAME with the name of a helper (see /agents)"
       )),
     },
+    "/login" | "/api" | "/logout" => match arg {
+      Some(a) if a.contains(char::is_whitespace) => Input::Invalid(format!(
+        "use {name} or {name} PROVIDER (see chook --providers)"
+      )),
+      arg if name == "/logout" => Input::Command(Command::Logout(arg)),
+      arg => Input::Command(Command::Login(arg)),
+    },
     "/theme" => Input::Command(Command::Theme(arg)),
     "/cluck" => plain(Command::Cluck),
     // Not in the list on purpose.
@@ -345,15 +365,25 @@ enum ModelState {
 }
 
 struct Models {
-  client: Client,
+  client: Mutex<Client>,
   state: Mutex<ModelState>,
 }
 
 impl Models {
   fn new(client: Client) -> Models {
     Models {
-      client,
+      client: Mutex::new(client),
       state: Mutex::new(ModelState::Idle),
+    }
+  }
+
+  /// Forgets the list and asks `client` from now on (after /login).
+  fn reset(&self, client: Client) {
+    *self.client.lock().unwrap() = client;
+    if let ModelState::Loading(handle) =
+      std::mem::replace(&mut *self.state.lock().unwrap(), ModelState::Idle)
+    {
+      handle.abort();
     }
   }
 
@@ -378,7 +408,7 @@ impl Models {
         }
         ModelState::Loading(handle) => handle,
         ModelState::Idle | ModelState::Failed(_) => {
-          let client = self.client.clone();
+          let client = self.client.lock().unwrap().clone();
           tokio::spawn(async move {
             client.models().await.map_err(|e| format!("{e:#}"))
           })
@@ -410,7 +440,7 @@ impl Models {
       ModelState::Loading(_) | ModelState::Ready(_) => false,
     };
     if start {
-      let client = self.client.clone();
+      let client = self.client.lock().unwrap().clone();
       *state = ModelState::Loading(tokio::spawn(async move {
         client.models().await.map_err(|e| format!("{e:#}"))
       }));
@@ -1039,6 +1069,8 @@ impl Repl {
       Command::Agents => self.agents(),
       Command::Merge(name) => self.merge(name),
       Command::Drop(name) => self.drop_helper(name),
+      Command::Login(name) => self.login(name).await,
+      Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
       Command::Cluck => {
         let t = theme::current();
@@ -1133,6 +1165,80 @@ impl Repl {
         }
         print_error(&e);
       }
+    }
+  }
+
+  /// True while the kernel lock of agent mode is on: the config folder
+  /// cannot be written then.
+  fn locked(&self) -> bool {
+    self.session.agent.as_ref().is_some_and(|a| a.lock.active())
+  }
+
+  /// `/login [provider]` and `/api`: runs the login flow between two
+  /// input lines, then continues the conversation with the new provider.
+  async fn login(&mut self, wanted: Option<String>) {
+    let file = match config::current_or_first_file_config() {
+      Ok(file) => file,
+      Err(e) => return print_error(&e),
+    };
+    let env = crate::login::Env::system(&file, self.locked());
+    let watch = crate::login::watch_ctrl_c(false);
+    let result = {
+      let mut ui = ChatPrompter { repl: self };
+      crate::login::login(&file, wanted.as_deref(), &mut ui, &env).await
+    };
+    watch.abort();
+    match result {
+      Ok(Some(done)) => self.switch_provider(done.provider),
+      Ok(None) => note("nothing was changed"),
+      Err(e) => print_error(&e),
+    }
+  }
+
+  /// Continues the conversation with `provider` and its key.
+  fn switch_provider(&mut self, provider: config::Provider) {
+    let client = match Client::new(&provider) {
+      Ok(client) => client,
+      Err(e) => return print_error(&e),
+    };
+    self.models.reset(client.clone());
+    self.session.client = client;
+    match &provider.model {
+      Some(model) => self.session.model = model.clone(),
+      None => warn(format!(
+        "{} has no default model; still using the name {} (pick one with \
+         /model, /models lists them)",
+        provider.name, self.session.model
+      )),
+    }
+    self.conv.provider = provider.name.clone();
+    self.session.provider = provider;
+    note(format!(
+      "now chatting with {} via {}",
+      self.session.model, self.session.provider.name
+    ));
+  }
+
+  /// `/logout [provider]`.
+  fn logout(&mut self, wanted: Option<String>) {
+    let file = match config::current_or_first_file_config() {
+      Ok(file) => file,
+      Err(e) => return print_error(&e),
+    };
+    let env = crate::login::Env::system(&file, self.locked());
+    let current = self.session.provider.name.clone();
+    let removed = {
+      let mut ui = ChatPrompter { repl: self };
+      tokio::task::block_in_place(|| {
+        crate::login::logout(&file, wanted.as_deref(), &mut ui, &env, true)
+      })
+    };
+    match removed {
+      Ok(true) if wanted.as_deref() == Some(current.as_str()) => {
+        note("this chat keeps using the key until you leave")
+      }
+      Ok(_) => {}
+      Err(e) => print_error(&e),
     }
   }
 
@@ -1293,6 +1399,64 @@ impl Repl {
   }
 }
 
+/// The login flow's questions in the chat: lists in the chat's own
+/// picker, typed answers on the line below the conversation, messages in
+/// the chat's style.
+struct ChatPrompter<'a> {
+  repl: &'a mut Repl,
+}
+
+impl crate::login::Prompter for ChatPrompter<'_> {
+  fn pick(
+    &mut self,
+    title: &str,
+    choices: &[crate::login::Choice],
+  ) -> Result<Option<usize>> {
+    let mut picker = Picker::new(title, "providers", None);
+    picker.set_items(
+      choices
+        .iter()
+        .map(|c| Item::new(&c.name, &c.about))
+        .collect(),
+    );
+    let mut load = || None;
+    match self
+      .repl
+      .with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks))
+    {
+      Some(chosen) => {
+        Ok(chosen?.and_then(|name| choices.iter().position(|c| c.name == name)))
+      }
+      None => crate::login::Terminal.pick(title, choices),
+    }
+  }
+
+  fn line(&mut self, prompt: &str) -> Result<Option<String>> {
+    crate::login::Terminal.line(&format!("{}{prompt}", margin()))
+  }
+
+  fn secret(&mut self, prompt: &str) -> Result<Option<String>> {
+    crate::login::Terminal.secret(&format!("{}{prompt}", margin()))
+  }
+
+  fn confirm(&mut self, question: &str, default: bool) -> Result<bool> {
+    crate::login::Terminal.confirm(&format!("{}{question}", margin()), default)
+  }
+
+  fn say(&mut self, text: &str) {
+    note(text);
+  }
+
+  fn warn(&mut self, text: &str) {
+    warn(text);
+  }
+}
+
+/// The chat's left margin in front of a prompt, when there is one.
+fn margin() -> &'static str {
+  if ui::stderr_layout() { " " } else { "" }
+}
+
 /// Takes over the model and system prompt of a saved conversation, unless
 /// they were given on the command line.
 fn adopt(session: &mut Session, conv: &mut Conversation) {
@@ -1405,6 +1569,21 @@ mod tests {
     assert!(matches!(parse_input("/drop a b"), Input::Invalid(_)));
     assert_eq!(parse_input("/exit"), cmd(Command::Exit));
     assert_eq!(parse_input("/quit"), cmd(Command::Exit));
+    assert_eq!(parse_input("/login"), cmd(Command::Login(None)));
+    assert_eq!(
+      parse_input("/login mistral"),
+      cmd(Command::Login(Some("mistral".into())))
+    );
+    assert_eq!(
+      parse_input("/api work"),
+      cmd(Command::Login(Some("work".into())))
+    );
+    assert_eq!(parse_input("/logout"), cmd(Command::Logout(None)));
+    assert_eq!(
+      parse_input("/logout work"),
+      cmd(Command::Logout(Some("work".into())))
+    );
+    assert!(matches!(parse_input("/login a b"), Input::Invalid(_)));
   }
 
   #[test]

@@ -173,6 +173,39 @@ pub struct Options {
   pub whole: bool,
 }
 
+/// How long checking a key may take; a cold gateway can need ~40 s.
+const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What [`Client::check_key`] found out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyCheck {
+  /// The key works; these are the provider's models, sorted.
+  Works(Vec<String>),
+  /// 401 or 403: the provider refused the key.
+  Rejected(String),
+  /// 404 for /models: the provider has no model list, so the key could not
+  /// be tried this way.
+  NoModelList,
+  /// Some other answer, such as a server error.
+  Unexpected(String),
+  /// No answer: wrong address, no network, a timeout.
+  Unreachable(String),
+}
+
+/// The innermost cause of a failed request, e.g. "Connection refused".
+fn describe_send_error(e: &reqwest::Error) -> String {
+  let mut source: &dyn std::error::Error = e;
+  while let Some(next) = source.source() {
+    source = next;
+  }
+  let cause = source.to_string();
+  if cause == e.to_string() {
+    cause
+  } else {
+    format!("{e}: {cause}")
+  }
+}
+
 #[derive(Clone)]
 pub struct Client {
   http: reqwest::Client,
@@ -235,6 +268,48 @@ impl Client {
       .unwrap_or_default();
     names.sort();
     Ok(names)
+  }
+
+  /// Tries the key with `GET <url>/models`, the cheapest request every
+  /// OpenAI-compatible server answers, without spending anything.
+  pub async fn check_key(&self) -> KeyCheck {
+    let sent = self
+      .authed(self.http.get(format!("{}/models", self.base)))
+      .timeout(KEY_CHECK_TIMEOUT)
+      .send()
+      .await;
+    let resp = match sent {
+      Ok(resp) => resp,
+      Err(e) if e.is_timeout() => {
+        return KeyCheck::Unreachable(format!(
+          "no answer within {} s",
+          KEY_CHECK_TIMEOUT.as_secs()
+        ));
+      }
+      Err(e) => return KeyCheck::Unreachable(describe_send_error(&e)),
+    };
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    match status {
+      200..=299 => {
+        let models = serde_json::from_str::<Value>(&text)
+          .ok()
+          .and_then(|v| {
+            v["data"].as_array().map(|a| {
+              a.iter()
+                .filter_map(|m| m["id"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+            })
+          })
+          .unwrap_or_default();
+        let mut models = models;
+        models.sort();
+        KeyCheck::Works(models)
+      }
+      401 | 403 => KeyCheck::Rejected(status_line(status, &text)),
+      404 => KeyCheck::NoModelList,
+      _ => KeyCheck::Unexpected(status_line(status, &text)),
+    }
   }
 
   pub async fn key_info(&self) -> Result<KeyInfo> {
@@ -361,6 +436,20 @@ pub fn explain_error(status: u16, body: &str) -> String {
     );
   }
   format!("provider error (HTTP {status}): {}", first_line(&message))
+}
+
+/// "HTTP 401: <the provider's message>", for the key check.
+fn status_line(status: u16, body: &str) -> String {
+  let parsed: Option<Value> = serde_json::from_str(body).ok();
+  let message = parsed
+    .as_ref()
+    .and_then(|v| v["error"]["message"].as_str().or(v["message"].as_str()))
+    .unwrap_or(body)
+    .trim();
+  match first_line(message) {
+    "" => format!("HTTP {status}"),
+    line => format!("HTTP {status}: {line}"),
+  }
 }
 
 fn first_line(s: &str) -> &str {

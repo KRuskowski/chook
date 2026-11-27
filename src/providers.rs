@@ -265,8 +265,9 @@ fn render(report: &Report, colors: bool) -> String {
 fn nothing_set_up_hint() -> String {
   let vars = config::preset_key_vars();
   let mut out = String::from(
-    "No provider is ready yet. To use one of the providers above, set its\n\
-     key variable, for example:\n",
+    "No provider is ready yet. Run `chook --login` to enter a key for one of\n\
+     the providers above (or for another server), or set its key variable,\n\
+     for example:\n",
   );
   out.push_str(&format!(
     "  export {}=...\n",
@@ -320,6 +321,14 @@ mod tests {
         },
       ),
       row("ollama", None, KeyCell::NotNeeded),
+      row(
+        "mistral",
+        Some("mistral-small-latest"),
+        KeyCell::Ready {
+          source: "stored (keyring)".into(),
+          note: None,
+        },
+      ),
     ];
     rows[0].selected = true;
     Report {
@@ -378,6 +387,7 @@ mod tests {
     assert!(text.contains("✗ $ANTHROPIC_API_KEY (not set)"));
     assert!(text.contains("(not run)"), "key_cmd note kept: {text}");
     assert!(text.contains("✓ no key needed"));
+    assert!(text.contains("✓ stored (keyring)"), "{text}");
     assert!(text.contains("…"), "long values are shortened");
   }
 
@@ -401,6 +411,7 @@ mod tests {
     report.config = Some((PathBuf::from("/c/config.toml"), false));
     let text = render(&report, false);
     assert!(text.contains("No provider is ready yet"), "{text}");
+    assert!(text.contains("chook --login"), "{text}");
     assert!(text.contains("export OPENAI_API_KEY=..."));
     assert!(text.contains("chook --init-config"));
     assert!(text.contains("\n        not created yet;"));

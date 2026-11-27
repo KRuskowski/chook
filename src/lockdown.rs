@@ -16,7 +16,10 @@
 //! - use `/dev/null`, `/dev/tty`, `/dev/urandom` and `/dev/random`.
 //!
 //! Nothing can be executed afterwards (no `Execute` right anywhere), so a
-//! `key_cmd` must run before. Network access is not restricted, and neither
+//! `key_cmd` must run before, and so must reading a key stored with
+//! `chook --login`. The config folder, where stored key files live, stays
+//! out of reach: `/login` in a locked session keeps the new key in memory
+//! only (see `login.rs`). Network access is not restricted, and neither
 //! are connections to Unix sockets (Landlock can restrict those only from
 //! ABI 9, Linux 7.1; DNS through systemd-resolved or nscd and the Wayland
 //! clipboard need them, and the file tools cannot open sockets anyway).

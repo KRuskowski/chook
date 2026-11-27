@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Log in once instead of setting up environment variables: `chook --login` shows the services chook knows, you pick one and paste your API key. The key is not shown while you type it, chook checks it with the service right away (and lets you try again if the service turns it down), and then keeps it safe: in the Windows Credential Manager, the macOS Keychain, or the keyring of your Linux desktop, or, if no keyring is running, in a file only you can read. chook tells you where it went. Your key never ends up in the settings file.
+- `chook --login` also sets up any other service that speaks the OpenAI interface, such as a company gateway: give its web address and a short name, and chook adds it to the settings file. It can also make your choice the service chook uses by default.
+- In chat, `/login` (or `/api`) does the same without leaving the conversation, and then carries on with the new service and key. `/logout` and `chook --logout` forget a stored key again.
+- On Linux, chook never starts a keyring by itself, so logging in can never pop up a "create a new wallet" window on your desktop.
+- Keys you already set up keep working exactly as before; they take precedence over a stored key. `chook --providers` shows stored keys as "stored (keyring)" or "stored (file)" without revealing them.
+- In agent mode, `/login` uses the new key for the rest of the session; to keep it, run `chook --login` in a normal terminal (agent mode cannot change chook's settings, on purpose).
+- New setting `key_store` chooses where keys are kept: `auto` (the default), `keyring` or `file`.
 - A new look for the chat. You type into a framed box at the bottom of the window, with a status line underneath showing the model, whether the model may change files, helper agents at work, and what your key and this session have spent so far. The box grows as you type longer messages.
 - Answers no longer touch the edges of the window: everything keeps one column of space on the left and right, and long lines wrap between words. Continued lines of a list item or quote stay neatly indented, and long code lines are cut at the edge instead of running off.
 - Every part of the conversation is marked: your message is repeated above the answer with a `›`, each answer starts with a `●`, and each file the model reads or changes gets its own `●` line with the result underneath.
@@ -11,8 +18,7 @@
 - For demos and recordings, `CHOOK_SEED=1` (any number) makes the silly words and facts come out the same way every time.
 - When chook's output goes into a file or another program, it is exactly as before: plain text without margins or markers.
 - The README now opens with a short animation of chook at work: a question answered, a switch to another model, a failing test fixed in agent mode, and two helper agents whose changes are merged after a yes.
-- Fixed: while helper agents were starting, a copy of a helper's "working…" line could be left behind on the screen.
-
+- Fixed: the moving "working…" lines of helper agents could leave copies of themselves behind on the screen, or stay there frozen above the next answer.
 - Colours now also work in the classic Windows console window, not just in Windows Terminal.
 - While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
 - Work chook does itself, such as fetching the list of models, shows a moving line while it runs and a ✓ or ✗ when it is done.
