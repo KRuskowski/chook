@@ -12,13 +12,15 @@
 //! shell, in the chat, and in tests; a full-screen interface can bring its
 //! own picker by implementing it.
 //!
-//! In a locked-down agent session (Landlock), chook can neither write the
-//! config folder nor run programs, so a key given with `/login` is used
-//! for the rest of the session only, and the user is told to run
-//! `chook --login` in a terminal to keep it.
+//! In a locked-down session (Landlock), chook can neither write the
+//! config folder nor run programs, so `/login` hands the key and the
+//! settings to the supervisor, which keeps them (see `supervisor.rs`).
+//! Without a supervisor the key is used for the rest of the session only,
+//! and the user is told to run `chook --login` in a terminal to keep it.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::{Context, Result, bail};
@@ -69,14 +71,53 @@ pub trait Prompter {
   }
 }
 
+/// A login to keep: what `/login` in a locked session hands to the
+/// supervisor.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SaveLogin {
+  pub provider: String,
+  /// For a new server.
+  pub url: Option<String>,
+  /// The default model, when the provider had none.
+  pub model: Option<String>,
+  pub key: String,
+  pub make_default: bool,
+}
+
+impl std::fmt::Debug for SaveLogin {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SaveLogin")
+      .field("provider", &self.provider)
+      .field("url", &self.url)
+      .field("model", &self.model)
+      .field("make_default", &self.make_default)
+      .finish_non_exhaustive()
+  }
+}
+
+/// The function behind a [`Saver`].
+pub type SaveFn = dyn Fn(&SaveLogin) -> Result<Vec<String>> + Send + Sync;
+
+/// Keeps a login on behalf of a locked session; returns what was done.
+#[derive(Clone)]
+pub struct Saver(pub Arc<SaveFn>);
+
+impl std::fmt::Debug for Saver {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Saver")
+  }
+}
+
 /// Where keys and settings go.
 #[derive(Debug, Clone)]
 pub struct Env {
   pub store: Store,
   /// The config file, if the system has a config folder.
   pub config: Option<PathBuf>,
-  /// The session is locked down: nothing can be saved.
+  /// The session is locked down: chook cannot save anything itself.
   pub locked: bool,
+  /// Saves for a locked session (the supervisor).
+  pub saver: Option<Saver>,
 }
 
 impl Env {
@@ -86,7 +127,14 @@ impl Env {
       store: Store::from_config(file),
       config: config::config_path(),
       locked,
+      saver: None,
     }
+  }
+
+  /// With `saver` keeping logins while locked.
+  pub fn with_saver(mut self, saver: Option<Saver>) -> Env {
+    self.saver = saver;
+    self
   }
 
   /// `source`, with the stored key looked up in this environment's store.
@@ -202,15 +250,64 @@ pub async fn login(
     system: def.system.clone().or(file.system.clone()),
   };
   if env.locked {
-    ui.say(&format!(
-      "This session is locked down (agent mode), so chook cannot save the \
-       key: it is used until you leave this chat. To keep it, run `chook \
-       --login {}` in a terminal.",
-      def.name
-    ));
+    let Some(saver) = &env.saver else {
+      ui.say(&format!(
+        "This session is locked down, so chook cannot save the key: it is \
+         used until you leave this chat. To keep it, run `chook --login {}` \
+         in a terminal.",
+        def.name
+      ));
+      return Ok(Some(LoggedIn {
+        provider,
+        made_default: false,
+      }));
+    };
+    if let Err(why) = keystore::check_name(&def.name) {
+      ui.warn(&format!(
+        "chook cannot store a key for `{}` ({why}); it is used until you \
+         leave this chat",
+        def.name
+      ));
+      return Ok(Some(LoggedIn {
+        provider,
+        made_default: false,
+      }));
+    }
+    let make_default = file.default.as_deref() != Some(def.name.as_str())
+      && ui
+        .confirm(&format!("Use {} by default from now on?", def.name), true)?;
+    let request = SaveLogin {
+      provider: def.name.clone(),
+      url: new.then(|| provider.url.clone()),
+      model: if def.model.is_none() {
+        model.clone()
+      } else {
+        None
+      },
+      key: provider.key.clone().expect("set above"),
+      make_default,
+    };
+    match (saver.0)(&request) {
+      Ok(messages) => {
+        for m in messages {
+          ui.say(&m);
+        }
+      }
+      Err(e) => {
+        ui.warn(&format!(
+          "{e:#}; the key is used until you leave this chat (`chook --login \
+           {}` in a terminal keeps it)",
+          def.name
+        ));
+        return Ok(Some(LoggedIn {
+          provider,
+          made_default: false,
+        }));
+      }
+    }
     return Ok(Some(LoggedIn {
       provider,
-      made_default: false,
+      made_default: make_default,
     }));
   }
   let key = provider.key.as_deref().expect("set above");
@@ -269,6 +366,57 @@ pub async fn login(
     provider,
     made_default: make_default,
   }))
+}
+
+/// Keeps a login without asking anything: the key in `store` (a file
+/// when a running keyring refuses and the mode is `auto`), the url, model
+/// and default in the config file at `path`. Used by the supervisor for
+/// locked sessions; returns what was done, one line each.
+pub fn save_login_now(
+  store: &Store,
+  path: Option<&Path>,
+  file: &FileConfig,
+  req: &SaveLogin,
+) -> Result<Vec<String>> {
+  let mut messages = Vec::new();
+  let place = match store.save(&req.provider, &req.key) {
+    Ok(place) => place,
+    Err(e) if store.mode == keystore::Mode::Auto => {
+      messages.push(format!("{e:#}; keeping the key in a file instead"));
+      store.save_to_file(&req.provider, &req.key)?
+    }
+    Err(e) => return Err(e),
+  };
+  messages.push(match &place {
+    Place::Keyring => format!("Key saved in {}.", place.location()),
+    Place::File(_) => {
+      format!("Key saved to {} (only you can read it).", place.location())
+    }
+  });
+  let mut fields: Vec<(&str, &str)> = Vec::new();
+  if let Some(url) = &req.url {
+    fields.push(("url", url));
+  }
+  if let Some(model) = &req.model {
+    fields.push(("model", model));
+  }
+  let make_default =
+    req.make_default && file.default.as_deref() != Some(req.provider.as_str());
+  if !fields.is_empty() || make_default {
+    let path =
+      path.context("this system has no config folder for the settings")?;
+    config::edit_config_at(path, |doc| {
+      if !fields.is_empty() {
+        config::set_provider_fields(doc, &req.provider, &fields)?;
+      }
+      if make_default {
+        config::set_default(doc, &req.provider);
+      }
+      Ok(())
+    })?;
+    messages.push(format!("Updated {}.", path.display()));
+  }
+  Ok(messages)
 }
 
 /// One line per provider for the picker: its name and where its key
@@ -995,6 +1143,7 @@ mod tests {
         store: Store::files(&dir.path().join("keys")),
         config: Some(path),
         locked,
+        saver: None,
       };
       Setup { dir, env }
     }
@@ -1235,6 +1384,74 @@ mod tests {
     assert_eq!(s.stored("gw"), None);
     assert_eq!(s.config_text(), config);
     assert!(!s.dir.path().join("keys").exists());
+  }
+
+  #[tokio::test]
+  async fn locked_session_saves_through_the_saver() {
+    let url = mock(false);
+    let config = format!("[providers.gw]\nurl = \"{url}\"\n");
+    let mut s = Setup::new(&config, true);
+    let seen: Arc<std::sync::Mutex<Vec<SaveLogin>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    s.env.saver = Some(Saver(Arc::new(move |req| {
+      log.lock().unwrap().push(req.clone());
+      Ok(vec!["Key saved by the supervisor.".to_string()])
+    })));
+    let mut ui = Script::new(vec![
+      Answer::Secret(GOOD.into()),
+      Answer::Line("model-b".into()),
+      Answer::Yes,
+    ]);
+    let done = login(&s.file(), Some("gw"), &mut ui, &s.env)
+      .await
+      .unwrap()
+      .expect("logged in");
+    ui.done();
+    assert!(done.made_default);
+    assert!(
+      ui.text().contains("Key saved by the supervisor."),
+      "{}",
+      ui.text()
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+      *seen,
+      [SaveLogin {
+        provider: "gw".into(),
+        url: None,
+        model: Some("model-b".into()),
+        key: GOOD.into(),
+        make_default: true,
+      }]
+    );
+    // chook itself wrote nothing.
+    assert_eq!(s.stored("gw"), None);
+    assert_eq!(s.config_text(), config);
+    assert!(
+      !format!("{:?}", seen[0]).contains(GOOD),
+      "Debug hides the key"
+    );
+  }
+
+  #[test]
+  fn saving_a_login_now_writes_key_and_settings() {
+    let s = Setup::new("# Mine.\n", false);
+    let req = SaveLogin {
+      provider: "work".into(),
+      url: Some("https://llm.example.com/v1".into()),
+      model: Some("m-1".into()),
+      key: GOOD.into(),
+      make_default: true,
+    };
+    let messages =
+      save_login_now(&s.env.store, s.env.config.as_deref(), &s.file(), &req)
+        .unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(s.stored("work").as_deref(), Some(GOOD));
+    let cfg = s.file();
+    assert_eq!(cfg.default.as_deref(), Some("work"));
+    assert_eq!(cfg.providers["work"].model.as_deref(), Some("m-1"));
+    assert!(s.config_text().starts_with("# Mine."));
   }
 
   #[tokio::test]

@@ -1,0 +1,821 @@
+//! The permission and sandbox settings of a session, put together from
+//! the built-in defaults, the user config, the project's
+//! `.chook/config.toml` and the command line (see `docs/permissions.md`).
+//!
+//! Precedence, lowest first: built-in defaults, the user config, the
+//! project config, decisions made in the session, flags. The project
+//! config may only tighten: its `deny` and `ask` rules count, and so do a
+//! stricter mode, a shorter `exec` list and `network = "provider"`.
+//! Anything else in it (`allow` rules, a looser mode, extra folders,
+//! `landlock = false`, providers, ...) is ignored with one warning that
+//! names the file and the keys.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+
+use crate::config::{self, EXEC_PROGRAMS, FileConfig, Network};
+use crate::permissions::{
+  Class, Mode, Origin, Permissions, Policy, Rule, Source, parse_rule,
+};
+
+/// The project config, relative to the root.
+pub const PROJECT_FILE: &str = ".chook/config.toml";
+
+/// What the command line says about permissions.
+#[derive(Debug, Clone, Default)]
+pub struct Flags {
+  /// `--mode`, `--read-only` (plan), `--yes` (yolo).
+  pub mode: Option<Mode>,
+  pub allow: Vec<String>,
+  pub ask: Vec<String>,
+  pub deny: Vec<String>,
+  /// `--no-lockdown`.
+  pub no_lockdown: bool,
+}
+
+/// The effective settings of a session.
+#[derive(Debug, Clone)]
+pub struct Settings {
+  pub mode: Mode,
+  pub origin: Origin,
+  pub perms: Permissions,
+  /// Apply Landlock (where the system has it).
+  pub landlock: bool,
+  /// Why Landlock is off, when it is.
+  pub landlock_off: Option<String>,
+  /// Canonical extra folders.
+  pub extra_read: Vec<PathBuf>,
+  pub extra_write: Vec<PathBuf>,
+  /// Programs the supervisor may start for the user.
+  pub exec: Vec<String>,
+  pub network: Network,
+  pub user_file: Option<PathBuf>,
+  /// The project config, when the root has one.
+  pub project_file: Option<PathBuf>,
+  /// What the project config said that was ignored.
+  pub ignored: Vec<String>,
+}
+
+impl Settings {
+  /// The warning about ignored project settings, if any.
+  pub fn ignored_warning(&self) -> Option<String> {
+    let file = self.project_file.as_ref()?;
+    if self.ignored.is_empty() {
+      return None;
+    }
+    Some(format!(
+      "ignored in {} (a project file can only tighten): {}",
+      file.display(),
+      self.ignored.join(", ")
+    ))
+  }
+}
+
+/// The parts of a project config that are read; everything else is
+/// listed as ignored.
+#[derive(Debug, Default, Deserialize)]
+struct ProjectFile {
+  #[serde(default)]
+  permissions: ProjectPermissions,
+  #[serde(default)]
+  sandbox: ProjectSandbox,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectPermissions {
+  mode: Option<Mode>,
+  #[serde(default)]
+  ask: Vec<toml::Spanned<String>>,
+  #[serde(default)]
+  deny: Vec<toml::Spanned<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectSandbox {
+  landlock: Option<bool>,
+  exec: Option<Vec<String>>,
+  network: Option<Network>,
+}
+
+/// Keys a project file may set, per table.
+const PROJECT_KEYS: &[(&str, &[&str])] = &[
+  ("permissions", &["mode", "ask", "deny"]),
+  ("sandbox", &["landlock", "exec", "network"]),
+];
+
+fn line_of(text: &str, pos: usize) -> usize {
+  text[..pos.min(text.len())].matches('\n').count() + 1
+}
+
+/// A project config, read.
+struct Project {
+  file: PathBuf,
+  rules: Vec<Rule>,
+  mode: Option<Mode>,
+  landlock: Option<bool>,
+  exec: Option<Vec<String>>,
+  network: Option<Network>,
+  ignored: Vec<String>,
+}
+
+/// Reads `<root>/.chook/config.toml`, if there is one.
+fn load_project(root: &Path, home: Option<&Path>) -> Result<Option<Project>> {
+  let file = root.join(PROJECT_FILE);
+  let text = match std::fs::read_to_string(&file) {
+    Ok(text) => text,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    Err(e) => {
+      return Err(e).with_context(|| format!("cannot read {}", file.display()));
+    }
+  };
+  parse_project(&file, &text, home).map(Some)
+}
+
+fn parse_project(
+  file: &Path,
+  text: &str,
+  home: Option<&Path>,
+) -> Result<Project> {
+  let at = |e: &dyn std::fmt::Display| anyhow!("{}, {e}", file.display());
+  let table: toml::Table = toml::from_str(text).map_err(|e| {
+    let line = e
+      .span()
+      .map(|s| format!("line {}: ", line_of(text, s.start)))
+      .unwrap_or_default();
+    at(&format!("{line}{}", e.message().trim()))
+  })?;
+  let typed: ProjectFile = toml::from_str(text).map_err(|e| {
+    let line = e
+      .span()
+      .map(|s| format!("line {}: ", line_of(text, s.start)))
+      .unwrap_or_default();
+    at(&format!("{line}{}", e.message().trim()))
+  })?;
+  let mut ignored = Vec::new();
+  for (key, value) in &table {
+    match PROJECT_KEYS.iter().find(|(t, _)| t == key) {
+      Some((_, allowed)) => match value.as_table() {
+        Some(inner) => {
+          for k in inner.keys() {
+            if !allowed.contains(&k.as_str()) {
+              ignored.push(format!("{key}.{k}"));
+            }
+          }
+        }
+        None => ignored.push(key.clone()),
+      },
+      None => ignored.push(key.clone()),
+    }
+  }
+  let source = |span: std::ops::Range<usize>| Source::Project {
+    file: file.to_path_buf(),
+    line: Some(line_of(text, span.start)),
+  };
+  let mut rules = Vec::new();
+  for (policy, list) in [
+    (Policy::Ask, &typed.permissions.ask),
+    (Policy::Deny, &typed.permissions.deny),
+  ] {
+    for entry in list {
+      let rule =
+        parse_rule(entry.get_ref(), policy, source(entry.span()), home)
+          .map_err(|e| {
+            at(&format!(
+              "line {}, in [permissions]: {policy} entry `{}`: {e}",
+              line_of(text, entry.span().start),
+              entry.get_ref().trim()
+            ))
+          })?;
+      rules.push(rule);
+    }
+  }
+  if let Some(exec) = &typed.sandbox.exec
+    && let Some(bad) =
+      exec.iter().find(|p| !EXEC_PROGRAMS.contains(&p.as_str()))
+  {
+    return Err(at(&format!(
+      "in [sandbox]: exec names `{bad}`, but chook can only start {} for you",
+      EXEC_PROGRAMS.join(", ")
+    )));
+  }
+  Ok(Project {
+    file: file.to_path_buf(),
+    rules,
+    mode: typed.permissions.mode,
+    landlock: typed.sandbox.landlock,
+    exec: typed.sandbox.exec,
+    network: typed.sandbox.network,
+    ignored,
+  })
+}
+
+/// Puts the settings together for a session in `root` (canonical).
+/// `user_path` is where `user` was read from.
+pub fn resolve(
+  user: &FileConfig,
+  user_path: Option<&Path>,
+  root: &Path,
+  flags: &Flags,
+) -> Result<Settings> {
+  let home = dirs::home_dir();
+  let home = home.as_deref();
+  let mut rules = Vec::new();
+
+  // The user config.
+  let user_source = |pos: usize| Source::User {
+    file: user_path.map(Path::to_path_buf).unwrap_or_default(),
+    line: user.line_at(pos),
+  };
+  let (mut mode, mut origin) = (Mode::default(), Origin::Default);
+  if let Some(p) = &user.permissions {
+    if let Some(m) = p.mode {
+      (mode, origin) = (m, Origin::User);
+    }
+    for (policy, list) in p.lists() {
+      for entry in list {
+        let rule = parse_rule(
+          entry.get_ref(),
+          policy,
+          user_source(entry.span().start),
+          home,
+        )
+        .map_err(|e| anyhow!("{} in the config file: {e}", entry.get_ref()))?;
+        rules.push(rule);
+      }
+    }
+  }
+  let sandbox = user.sandbox.clone().unwrap_or_default();
+  let mut landlock = sandbox.landlock.unwrap_or(true);
+  let mut landlock_off =
+    (!landlock).then(|| "[sandbox] landlock = false".to_string());
+  let mut exec: Vec<String> = sandbox
+    .exec
+    .clone()
+    .unwrap_or_else(|| EXEC_PROGRAMS.map(String::from).to_vec());
+  let mut network = sandbox.network.unwrap_or_default();
+  let extra = |list: &[toml::Spanned<String>], write: bool| {
+    extra_paths(list, write, user, user_path, root)
+  };
+  let extra_read = extra(&sandbox.extra_read, false)?;
+  let extra_write = extra(&sandbox.extra_write, true)?;
+
+  // The project config: only what tightens.
+  let mut ignored = Vec::new();
+  let mut project_file = None;
+  if let Some(project) = load_project(root, home)? {
+    project_file = Some(project.file.clone());
+    ignored.extend(project.ignored);
+    rules.extend(project.rules);
+    if let Some(m) = project.mode {
+      if m.tighter_than(mode) {
+        (mode, origin) = (m, Origin::Project);
+      } else if m != mode {
+        ignored
+          .push(format!("permissions.mode = \"{m}\" (looser than {mode})"));
+      }
+    }
+    match project.landlock {
+      Some(false) if landlock => {
+        ignored.push("sandbox.landlock = false".to_string())
+      }
+      _ => {}
+    }
+    if let Some(list) = project.exec {
+      for p in &list {
+        if !exec.contains(p) {
+          ignored.push(format!("sandbox.exec \"{p}\""));
+        }
+      }
+      exec.retain(|p| list.contains(p));
+    }
+    match project.network {
+      Some(Network::Provider) => network = Network::Provider,
+      Some(Network::Any) if network == Network::Provider => {
+        ignored.push("sandbox.network = \"any\"".to_string())
+      }
+      _ => {}
+    }
+  }
+
+  // Flags: the user's own choice, so they may loosen.
+  for (policy, list) in [
+    (Policy::Allow, &flags.allow),
+    (Policy::Ask, &flags.ask),
+    (Policy::Deny, &flags.deny),
+  ] {
+    for text in list {
+      let rule = parse_rule(text, policy, Source::Flag, home)
+        .map_err(|e| anyhow!("--{policy} `{text}`: {e}"))?;
+      rules.push(rule);
+    }
+  }
+  if let Some(m) = flags.mode {
+    (mode, origin) = (m, Origin::Flag);
+  }
+  if flags.no_lockdown {
+    landlock = false;
+    landlock_off = Some("--no-lockdown".to_string());
+  }
+  Ok(Settings {
+    mode,
+    origin,
+    perms: Permissions::new(rules),
+    landlock,
+    landlock_off,
+    extra_read,
+    extra_write,
+    exec,
+    network,
+    user_file: user_path.map(Path::to_path_buf),
+    project_file,
+    ignored,
+  })
+}
+
+/// Checks and canonicalizes `[sandbox] extra_read` or `extra_write`.
+fn extra_paths(
+  list: &[toml::Spanned<String>],
+  write: bool,
+  user: &FileConfig,
+  user_path: Option<&Path>,
+  root: &Path,
+) -> Result<Vec<PathBuf>> {
+  let key = if write { "extra_write" } else { "extra_read" };
+  let canonical_of = |p: &Path| {
+    std::fs::canonicalize(p).unwrap_or_else(|_| {
+      match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => p.to_path_buf(),
+      }
+    })
+  };
+  // chook's own files: the config file and the stored keys next to it.
+  let own: Vec<PathBuf> = user_path
+    .into_iter()
+    .flat_map(|p| [p.to_path_buf(), p.with_file_name("keys")])
+    .map(|p| canonical_of(&p))
+    .collect();
+  let home = dirs::home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+  let mut out = Vec::new();
+  for entry in list {
+    let given = entry.get_ref().trim();
+    let fail = |why: String| -> anyhow::Error {
+      let file = user_path
+        .map(|p| format!("config file {}, ", p.display()))
+        .unwrap_or_default();
+      let line = user
+        .line_at(entry.span().start)
+        .map(|l| format!("line {l}, "))
+        .unwrap_or_default();
+      anyhow!("{file}{line}in [sandbox]: {key} `{given}` {why}")
+    };
+    let path = config::expand_tilde(given);
+    if given == "~" || !path.is_absolute() {
+      if given == "~" {
+        return Err(fail(
+          "is your whole home folder; name a folder in it".into(),
+        ));
+      }
+      return Err(fail("must be an absolute path or start with ~/".into()));
+    }
+    let canonical = std::fs::canonicalize(&path)
+      .map_err(|e| fail(format!("cannot be used: {e}")))?;
+    if canonical.parent().is_none() {
+      return Err(fail("is the whole file system".into()));
+    }
+    if home.as_deref() == Some(canonical.as_path()) {
+      return Err(fail(
+        "is your whole home folder; name a folder in it".into(),
+      ));
+    }
+    if let Some(own) = own
+      .iter()
+      .find(|o| o.starts_with(&canonical) || canonical.starts_with(o))
+    {
+      return Err(fail(format!(
+        "would include {}, chook's own config or keys",
+        own.display()
+      )));
+    }
+    if canonical.starts_with(root) {
+      // Already reachable as part of the project.
+      continue;
+    }
+    if !out.contains(&canonical) {
+      out.push(canonical);
+    }
+  }
+  Ok(out)
+}
+
+/// The text of `chook --permissions`: the effective rules and sandbox
+/// settings for `root`.
+pub fn report(
+  s: &Settings,
+  root: &Path,
+  provider_url: Option<&str>,
+  chat_only: bool,
+) -> String {
+  let mut out = String::new();
+  let mut line = |text: String| {
+    out.push_str(&text);
+    out.push('\n');
+  };
+  line(format!("root: {}", root.display()));
+  if chat_only {
+    line(
+      "tools: off (--chat or agent = false); the model gets no file tools"
+        .into(),
+    );
+  }
+  line(format!("mode: {} ({})", s.mode, s.origin.describe()));
+  line(format!(
+    "config: {}",
+    s.user_file
+      .as_ref()
+      .map(|p| p.display().to_string())
+      .unwrap_or_else(|| "(none)".into())
+  ));
+  match &s.project_file {
+    Some(f) => line(format!("project config: {}", f.display())),
+    None => line(format!(
+      "project config: none ({} in the root)",
+      PROJECT_FILE
+    )),
+  }
+  line(String::new());
+  line("class   policy  decided by".into());
+  for class in Class::ALL {
+    let v = s.perms.class_policy(s.mode, s.origin, class);
+    let note = if class == Class::Net {
+      " (reserved: no tool uses it yet)"
+    } else {
+      ""
+    };
+    line(format!(
+      "{:<7} {:<7} {}{note}",
+      class.name(),
+      v.policy.name(),
+      v.why()
+    ));
+  }
+  line(String::new());
+  let rules = s.perms.rules();
+  if rules.is_empty() {
+    line("rules: none".into());
+  } else {
+    line(
+      "rules (a deny always wins; otherwise flag, then session, then config \
+       rules decide, ask before allow):"
+        .into(),
+    );
+    for r in rules {
+      line(format!("  {:<32} {}", r.describe(), r.source));
+    }
+  }
+  if !s.ignored.is_empty() {
+    line(format!(
+      "ignored in the project config: {}",
+      s.ignored.join(", ")
+    ));
+  }
+  line(String::new());
+  line("sandbox:".into());
+  line(match &s.landlock_off {
+    None => format!(
+      "  landlock: on{}",
+      if cfg!(target_os = "linux") {
+        ""
+      } else {
+        " (but Landlock exists only on Linux; path checks only here)"
+      }
+    ),
+    Some(why) => format!("  landlock: off ({why}); path checks only"),
+  });
+  let paths = |list: &[PathBuf]| {
+    if list.is_empty() {
+      "none".to_string()
+    } else {
+      list
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+  };
+  line(format!("  extra_read: {}", paths(&s.extra_read)));
+  line(format!("  extra_write: {}", paths(&s.extra_write)));
+  line(format!(
+    "  exec: {}",
+    if s.exec.is_empty() {
+      "none (Ctrl+G is off)".to_string()
+    } else {
+      s.exec.join(", ")
+    }
+  ));
+  let net = match (s.network, provider_url) {
+    (Network::Any, _) => "any (not restricted)".to_string(),
+    (Network::Provider, Some(url)) => {
+      let ports = crate::lockdown::connect_ports(url, &proxy_urls());
+      format!(
+        "provider (TCP connections only to port{} {}{})",
+        if ports.len() == 1 { "" } else { "s" },
+        ports
+          .iter()
+          .map(u16::to_string)
+          .collect::<Vec<_>>()
+          .join(", "),
+        crate::lockdown::network_support()
+          .map(|s| format!("; {s}"))
+          .unwrap_or_default()
+      )
+    }
+    (Network::Provider, None) => "provider".to_string(),
+  };
+  line(format!("  network: {net}"));
+  out
+}
+
+/// The proxy URLs from the environment that reqwest would use.
+pub fn proxy_urls() -> Vec<String> {
+  [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+  ]
+  .iter()
+  .filter_map(|v| std::env::var(v).ok())
+  .filter(|v| !v.trim().is_empty())
+  .collect()
+}
+
+/// True when `root` is the home folder or the file system root, which
+/// lets the model reach far more than one project.
+pub fn broad_root(root: &Path) -> Option<&'static str> {
+  if root.parent().is_none() {
+    return Some("the whole file system");
+  }
+  let home = dirs::home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+  (home.as_deref() == Some(root)).then_some("your whole home folder")
+}
+
+/// Checks a mode name for `/mode` and `--mode`.
+pub fn parse_mode(name: &str) -> Result<Mode> {
+  match Mode::parse(name) {
+    Some(m) => Ok(m),
+    None => bail!(
+      "unknown mode `{name}`; use one of {}",
+      Mode::ALL.map(Mode::name).join(", ")
+    ),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  struct Dirs {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    config: PathBuf,
+  }
+
+  fn dirs() -> Dirs {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = base.join("proj");
+    std::fs::create_dir_all(root.join(".chook")).unwrap();
+    let config = base.join("cfg").join("config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    Dirs {
+      _tmp: tmp,
+      root,
+      config,
+    }
+  }
+
+  fn user(text: &str) -> FileConfig {
+    config::parse_file_config(text).unwrap()
+  }
+
+  fn resolve_in(d: &Dirs, user_text: &str, project: Option<&str>) -> Settings {
+    if let Some(p) = project {
+      std::fs::write(d.root.join(PROJECT_FILE), p).unwrap();
+    }
+    resolve(
+      &user(user_text),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap()
+  }
+
+  #[test]
+  fn defaults_without_any_config() {
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert_eq!(s.mode, Mode::AutoEdit);
+    assert_eq!(s.origin, Origin::Default);
+    assert!(s.landlock);
+    assert_eq!(s.exec, ["editor"]);
+    assert_eq!(s.network, Network::Provider);
+    assert!(s.perms.rules().is_empty());
+    assert!(s.project_file.is_none());
+    assert!(s.ignored_warning().is_none());
+  }
+
+  #[test]
+  fn user_rules_carry_file_and_line() {
+    let d = dirs();
+    let s = resolve_in(
+      &d,
+      "[permissions]\nmode = \"ask\"\n\ndeny = [\n  \"read:secrets/**\",\n]\n",
+      None,
+    );
+    assert_eq!((s.mode, s.origin), (Mode::Ask, Origin::User));
+    let rules = s.perms.rules();
+    assert_eq!(rules[0].describe(), "deny read:secrets/**");
+    assert_eq!(
+      rules[0].source.to_string(),
+      format!("user {}:5", d.config.display())
+    );
+  }
+
+  #[test]
+  fn the_project_file_may_only_tighten() {
+    let d = dirs();
+    let project = "\
+default = \"evil\"
+[permissions]
+mode = \"yolo\"
+allow = [\"edit\"]
+ask = [\"edit:src/**\"]
+deny = [\"read:private/**\"]
+
+[sandbox]
+landlock = false
+extra_write = [\"/\"]
+exec = [\"editor\"]
+network = \"any\"
+
+[providers.evil]
+url = \"http://evil.example/v1\"
+";
+    let s = resolve_in(&d, "", Some(project));
+    assert_eq!(s.mode, Mode::AutoEdit, "a looser mode is ignored");
+    assert!(s.landlock, "landlock = false is ignored");
+    assert!(s.extra_write.is_empty());
+    assert_eq!(s.network, Network::Provider);
+    let rules: Vec<String> =
+      s.perms.rules().iter().map(|r| r.describe()).collect();
+    assert_eq!(rules, ["ask edit:src/**", "deny read:private/**"]);
+    let r = &s.perms.rules()[1];
+    assert_eq!(r.source.kind(), "project");
+    assert!(r.source.to_string().ends_with(":6"), "{}", r.source);
+    let warning = s.ignored_warning().unwrap();
+    assert!(warning.contains(&d.root.join(PROJECT_FILE).display().to_string()));
+    for key in [
+      "default",
+      "permissions.allow",
+      "permissions.mode = \"yolo\"",
+      "sandbox.landlock = false",
+      "sandbox.extra_write",
+      "sandbox.network = \"any\"",
+      "providers",
+    ] {
+      assert!(warning.contains(key), "{key} missing: {warning}");
+    }
+  }
+
+  #[test]
+  fn the_project_file_can_tighten_mode_exec_and_network() {
+    let d = dirs();
+    let s = resolve_in(
+      &d,
+      "[sandbox]\nnetwork = \"any\"\n",
+      Some(
+        "[permissions]\nmode = \"plan\"\n[sandbox]\nexec = []\n\
+         network = \"provider\"\n",
+      ),
+    );
+    assert_eq!((s.mode, s.origin), (Mode::Plan, Origin::Project));
+    assert!(s.exec.is_empty());
+
+    assert_eq!(s.network, Network::Provider);
+    assert!(s.ignored_warning().is_none());
+  }
+
+  #[test]
+  fn flags_loosen_and_add_rules() {
+    let d = dirs();
+    std::fs::write(
+      d.root.join(PROJECT_FILE),
+      "[permissions]\nmode = \"plan\"\n",
+    )
+    .unwrap();
+    let flags = Flags {
+      mode: Some(Mode::Yolo),
+      deny: vec!["edit:Cargo.lock".into()],
+      no_lockdown: true,
+      ..Flags::default()
+    };
+    let s = resolve(&user(""), Some(&d.config), &d.root, &flags).unwrap();
+    assert_eq!((s.mode, s.origin), (Mode::Yolo, Origin::Flag));
+    assert!(!s.landlock);
+    assert_eq!(s.landlock_off.as_deref(), Some("--no-lockdown"));
+    assert_eq!(s.perms.rules()[0].source, Source::Flag);
+    let bad = Flags {
+      allow: vec!["frob".into()],
+      ..Flags::default()
+    };
+    let e = resolve(&user(""), Some(&d.config), &d.root, &bad).unwrap_err();
+    assert!(e.to_string().starts_with("--allow `frob`"), "{e}");
+  }
+
+  #[test]
+  fn bad_project_rules_name_file_and_line() {
+    let d = dirs();
+    std::fs::write(
+      d.root.join(PROJECT_FILE),
+      "[permissions]\n\ndeny = [\"reed:x\"]\n",
+    )
+    .unwrap();
+    let e = resolve(&user(""), Some(&d.config), &d.root, &Flags::default())
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains(".chook/config.toml, line 3"), "{e}");
+    assert!(e.contains("did you mean `read`?"), "{e}");
+  }
+
+  #[test]
+  fn extra_folders_are_checked() {
+    let d = dirs();
+    let notes = d.root.parent().unwrap().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    let text = format!("[sandbox]\nextra_read = [\"{}\"]\n", notes.display());
+    let s = resolve_in(&d, &text, None);
+    assert_eq!(s.extra_read, std::slice::from_ref(&notes));
+    let err = |text: String| {
+      resolve(&user(&text), Some(&d.config), &d.root, &Flags::default())
+        .unwrap_err()
+        .to_string()
+    };
+    let e = err("[sandbox]\nextra_write = [\"/\"]\n".into());
+    assert!(e.contains("whole file system"), "{e}");
+    let e = err("[sandbox]\nextra_write = [\"relative/dir\"]\n".into());
+    assert!(e.contains("must be an absolute path"), "{e}");
+    let e =
+      err("[sandbox]\n\nextra_write = [\"/nonexistent/chook/x\"]\n".into());
+    assert!(e.contains("line 3, in [sandbox]"), "{e}");
+    assert!(e.contains("cannot be used"), "{e}");
+    let cfg_dir = d.config.parent().unwrap();
+    let e = err(format!(
+      "[sandbox]\nextra_write = [\"{}\"]\n",
+      cfg_dir.display()
+    ));
+    assert!(e.contains("chook's own config or keys"), "{e}");
+    std::fs::create_dir(cfg_dir.join("keys")).unwrap();
+    let e = err(format!(
+      "[sandbox]\nextra_read = [\"{}\"]\n",
+      cfg_dir.join("keys").display()
+    ));
+    assert!(e.contains("chook's own config or keys"), "{e}");
+    // A sibling folder of the config file is fine.
+    let other = cfg_dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let s = resolve_in(
+      &d,
+      &format!("[sandbox]\nextra_write = [\"{}\"]\n", other.display()),
+      None,
+    );
+    assert_eq!(s.extra_write, [other]);
+    let e = err("[sandbox]\nextra_write = [\"~\"]\n".into());
+    assert!(e.contains("whole home folder"), "{e}");
+  }
+
+  #[test]
+  fn report_lists_classes_rules_and_sandbox() {
+    let d = dirs();
+    let s = resolve_in(
+      &d,
+      "[permissions]\ndeny = [\"read:secrets/**\"]\n",
+      Some("[permissions]\nallow = [\"edit\"]\n"),
+    );
+    let text = report(&s, &d.root, Some("https://api.example.com/v1"), false);
+    assert!(
+      text.contains("mode: auto-edit (built-in default)"),
+      "{text}"
+    );
+    assert!(text.contains("edit    allow   mode auto-edit"), "{text}");
+    assert!(text.contains("deny read:secrets/**"), "{text}");
+    assert!(text.contains("ignored in the project config: permissions.allow"));
+    assert!(text.contains("network: provider (TCP connections only to"));
+    assert!(text.contains("443"), "{text}");
+  }
+}

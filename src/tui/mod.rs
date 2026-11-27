@@ -43,7 +43,7 @@ use cells::{Cell, cells, diff_row, put_cursor};
 use history::History;
 use input::{Action, Input};
 pub use picker::{Item, Picked, Picker};
-pub use status::{Mode, Status};
+pub use status::Status;
 use view::{Look, View};
 
 /// How often the status line is checked for changes while waiting.
@@ -87,6 +87,8 @@ pub struct Hooks<'a> {
   /// Lines to print above the box (e.g. finished helpers), if any.
   pub pending: &'a dyn Fn() -> bool,
   pub print_pending: &'a dyn Fn(),
+  /// Shift+Tab: switches to the next mode; the text says what happened.
+  pub cycle_mode: &'a dyn Fn() -> String,
 }
 
 /// Writes `bytes` to the terminal in one go, with stdout and stderr held so
@@ -660,6 +662,7 @@ impl Tui {
       };
       match action {
         Action::None => {}
+        Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Submit(text) => break Read::Line(text),
         Action::Eof => break Read::Eof,
         Action::Editor(text) => break Read::Editor(text),
@@ -796,6 +799,7 @@ impl Tui {
       };
       match action {
         Action::None => {}
+        Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Submit(text) => break Read::Line(text),
         Action::Eof => break Read::Eof,
         Action::Editor(text) => break Read::Editor(text),

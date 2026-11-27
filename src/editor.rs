@@ -58,8 +58,19 @@ pub enum Edited {
 /// Writes `text` to a temporary `chook-prompt-*.md` file, opens it in
 /// `editor` and returns what was saved. The file is removed afterwards.
 pub fn edit(editor: &str, text: &str) -> Result<Edited> {
+  edit_with(editor, text, |_| Ok(()))
+}
+
+/// Like [`edit`], with `configure` setting up the editor's command (its
+/// terminal, its process group) before it starts.
+pub fn edit_with(
+  editor: &str,
+  text: &str,
+  configure: impl FnOnce(&mut Command) -> std::io::Result<()>,
+) -> Result<Edited> {
   let path = temp_file(text)?;
-  let status = command(editor, &path).status();
+  let mut cmd = command(editor, &path);
+  let status = configure(&mut cmd).and_then(|_| cmd.status());
   let saved = fs::read_to_string(&path);
   let _ = fs::remove_file(&path);
   let status =

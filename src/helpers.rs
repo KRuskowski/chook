@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::anim::{self, Outcome};
 use crate::config::Subagents;
 use crate::supervisor::{
-  Client, Confinement, DiffInfo, HELPER_ENV, Info, Reply, Request, Setup,
+  Client, Confinement, DiffInfo, HELPER_ENV, HelperSetup, Info, Reply, Request,
 };
 use crate::workspace::{self, State};
 
@@ -57,9 +57,9 @@ pub fn is_helper() -> bool {
   std::env::var_os(HELPER_ENV).is_some_and(|v| !v.is_empty())
 }
 
-/// Starts the supervisor, unless helpers cannot work here. Must run before
-/// the Landlock lock.
-pub fn start(plan: Plan) -> Result<Helpers, Unavailable> {
+/// The helper part of the supervisor's setup, unless helpers cannot work
+/// here (and why).
+pub fn setup(plan: &Plan) -> Result<HelperSetup, Unavailable> {
   let no = |why: &str| Err(Unavailable(why.to_string()));
   if is_helper() {
     return no("you are a helper agent yourself; helpers cannot start helpers");
@@ -78,31 +78,30 @@ pub fn start(plan: Plan) -> Result<Helpers, Unavailable> {
     .model
     .clone()
     .unwrap_or_else(|| plan.model.clone());
-  let setup = Setup {
-    root: plan.root.clone(),
-    workspaces_dir: dir.clone(),
+  Ok(HelperSetup {
+    workspaces_dir: dir,
     max_agents: plan.settings.max_agents,
     timeout_secs: plan.settings.timeout.as_secs(),
-    provider: plan.provider,
-    url: plan.url,
-    default_model: default_model.clone(),
-  };
-  let (client, ready) = match Client::spawn(&setup) {
-    Ok(started) => started,
-    Err(e) => return Err(Unavailable(format!("{e:#}"))),
-  };
-  let confinement = match ready {
-    Reply::Ready { confinement, .. } => confinement,
-    Reply::Error { message } => return Err(Unavailable(message)),
-    other => return Err(Unavailable(format!("unexpected answer {other:?}"))),
-  };
-  Ok(Helpers::new(
-    client,
+    provider: plan.provider.clone(),
+    url: plan.url.clone(),
     default_model,
+  })
+}
+
+/// The helpers of a session whose supervisor (`client`, set up with
+/// `setup`) is running.
+pub fn connect(
+  client: Arc<Mutex<Client>>,
+  setup: &HelperSetup,
+  confinement: Confinement,
+) -> Helpers {
+  Helpers::new(
+    client,
+    setup.default_model.clone(),
     setup.max_agents,
     confinement,
-    dir,
-  ))
+    setup.workspaces_dir.clone(),
+  )
 }
 
 /// True when `name` is one of the helper tools.
@@ -118,7 +117,7 @@ struct Watched {
 }
 
 struct Shared {
-  client: Mutex<Client>,
+  client: Arc<Mutex<Client>>,
   /// Helpers started in this session that have not been reported as
   /// finished yet.
   watched: Mutex<HashMap<String, Watched>>,
@@ -139,14 +138,14 @@ pub struct Helpers {
 
 impl Helpers {
   fn new(
-    client: Client,
+    client: Arc<Mutex<Client>>,
     default_model: String,
     max_agents: usize,
     confinement: Confinement,
     workspaces_dir: PathBuf,
   ) -> Helpers {
     let shared = Arc::new(Shared {
-      client: Mutex::new(client),
+      client,
       watched: Mutex::new(HashMap::new()),
       stop: AtomicBool::new(false),
     });

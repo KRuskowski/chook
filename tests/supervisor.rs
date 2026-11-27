@@ -67,7 +67,29 @@ impl Supervisor {
   /// Starts the supervisor with a clean environment (no global git
   /// configuration, no keys) and sends `setup`.
   fn start(f: &Fixture, setup: Value) -> (Supervisor, Value) {
+    Supervisor::start_with(f, setup, false)
+  }
+
+  /// With `detached`, in a new session without a controlling terminal.
+  fn start_with(
+    f: &Fixture,
+    setup: Value,
+    detached: bool,
+  ) -> (Supervisor, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    #[cfg(unix)]
+    if detached {
+      use std::os::unix::process::CommandExt;
+      // SAFETY: setsid is async-signal-safe and touches no memory.
+      unsafe {
+        cmd.pre_exec(|| {
+          libc::setsid();
+          Ok(())
+        });
+      }
+    }
+    #[cfg(not(unix))]
+    let _ = detached;
     cmd
       .arg("__supervisor")
       .env_clear()
@@ -134,12 +156,15 @@ impl Supervisor {
 fn setup(f: &Fixture, url: &str, max_agents: usize, timeout: u64) -> Value {
   json!({
     "root": f.root,
-    "workspaces_dir": f.workspaces,
-    "max_agents": max_agents,
-    "timeout_secs": timeout,
-    "provider": null,
-    "url": url,
-    "default_model": "mock-model",
+    "helpers": {
+      "workspaces_dir": f.workspaces,
+      "max_agents": max_agents,
+      "timeout_secs": timeout,
+      "provider": null,
+      "url": url,
+      "default_model": "mock-model",
+    },
+    "exec": ["editor"],
   })
 }
 
@@ -262,7 +287,7 @@ fn setup_outside_a_repository_is_refused() {
 
   // Nor a workspaces folder inside the project.
   let mut s = setup(&f, "http://127.0.0.1:9/v1", 1, 60);
-  s["workspaces_dir"] = json!(f.root.join("ws"));
+  s["helpers"]["workspaces_dir"] = json!(f.root.join("ws"));
   let (sup, reply) = Supervisor::start(&f, s);
   assert!(error_of(&reply).contains("inside the project"));
   sup.close();
@@ -371,4 +396,183 @@ fn running_helpers_are_interrupted_when_the_parent_goes_away() {
   )
   .unwrap();
   assert_eq!(meta["state"], "interrupted", "{meta}");
+}
+
+/// A setup without helpers: the supervisor only starts the editor and
+/// writes the user's config and keys.
+fn plain_setup(root: &Path, exec: &[&str]) -> Value {
+  json!({"root": root, "helpers": null, "exec": exec})
+}
+
+#[test]
+fn without_helpers_it_works_in_any_folder() {
+  let f = fixture();
+  let plain = f.tmp.path().join("plain");
+  std::fs::create_dir(&plain).unwrap();
+  let (mut sup, ready) =
+    Supervisor::start(&f, plain_setup(&plain, &["editor"]));
+  assert_eq!(ready["type"], "ready", "{ready}");
+  assert!(ready["git"].is_null(), "{ready}");
+  for op in [
+    json!({"op": "status"}),
+    json!({"op": "create_workspace", "task": "x"}),
+    json!({"op": "merge", "workspace": "plain-x"}),
+  ] {
+    let err = error_of(&sup.send(&op));
+    assert!(err.contains("helper agents are not available"), "{err}");
+  }
+  // Only programs chook knows may be allowed.
+  let (sup2, reply) = Supervisor::start(&f, plain_setup(&plain, &["sh"]));
+  assert!(error_of(&reply).contains("cannot start `sh`"));
+  sup2.close();
+  assert_eq!(sup.send(&json!({"op": "shutdown"}))["type"], "bye");
+  assert!(sup.close().success());
+}
+
+#[test]
+fn add_rule_appends_to_the_user_config_only() {
+  let f = fixture();
+  let config = f.tmp.path().join("config.toml");
+  std::fs::write(
+    &config,
+    "# My settings.\ntheme = \"ocean\"  # blue\n\n[permissions]\n\
+     # careful\ndeny = [\"read:secrets/**\"]\n",
+  )
+  .unwrap();
+  let (mut sup, _) = Supervisor::start(&f, plain_setup(&f.root, &[]));
+  let added = sup.send(&json!({
+    "op": "add_rule", "class": "edit", "glob": "~/proj/src/main.rs",
+    "policy": "allow"
+  }));
+  assert_eq!(added["type"], "rule_added", "{added}");
+  assert_eq!(added["rule"], "allow = [\"edit:~/proj/src/main.rs\"]");
+  assert_eq!(added["already"], false);
+  assert_eq!(added["file"], json!(config));
+  let again = sup.send(&json!({
+    "op": "add_rule", "class": "edit", "glob": "~/proj/src/main.rs",
+    "policy": "allow"
+  }));
+  assert_eq!(again["already"], true, "{again}");
+  let spawn = sup.send(&json!({
+    "op": "add_rule", "class": "spawn", "policy": "ask"
+  }));
+  assert_eq!(spawn["type"], "rule_added", "{spawn}");
+  let text = std::fs::read_to_string(&config).unwrap();
+  for kept in ["# My settings.", "theme = \"ocean\"  # blue", "# careful"] {
+    assert!(text.contains(kept), "lost {kept:?}:\n{text}");
+  }
+  assert!(
+    text.contains("allow = [\"edit:~/proj/src/main.rs\"]"),
+    "{text}"
+  );
+  assert!(text.contains("ask = [\"spawn\"]"), "{text}");
+  assert!(text.contains("deny = [\"read:secrets/**\"]"), "{text}");
+  // Nothing else is accepted.
+  for (bad, why) in [
+    (
+      json!({"op": "add_rule", "class": "frob", "policy": "allow"}),
+      "not a permission class",
+    ),
+    (
+      json!({"op": "add_rule", "class": "edit", "glob": "../x",
+             "policy": "allow"}),
+      "`..`",
+    ),
+    (
+      json!({"op": "add_rule", "class": "edit", "glob": "a\nb",
+             "policy": "allow"}),
+      "control character",
+    ),
+    (
+      json!({"op": "add_rule", "class": "edit", "policy": "maybe"}),
+      "unknown policy",
+    ),
+    (
+      json!({"op": "add_rule", "class": "edit", "policy": "allow",
+             "file": "/etc/passwd"}),
+      "unknown request",
+    ),
+  ] {
+    let err = error_of(&sup.send(&bad));
+    assert!(err.contains(why), "{bad}: {err}");
+  }
+  assert_eq!(
+    std::fs::read_to_string(&config).unwrap(),
+    text,
+    "refused requests changed nothing"
+  );
+  sup.close();
+}
+
+#[test]
+fn save_login_keeps_the_key_and_the_settings() {
+  let f = fixture();
+  let config = f.tmp.path().join("config.toml");
+  std::fs::write(&config, "# Mine.\nkey_store = \"file\"\n").unwrap();
+  let (mut sup, _) = Supervisor::start(&f, plain_setup(&f.root, &[]));
+  let saved = sup.send(&json!({
+    "op": "save_login", "provider": "gw", "url": "https://gw.example/v1",
+    "model": "m-1", "key": "sk-kept", "make_default": true
+  }));
+  assert_eq!(saved["type"], "login_saved", "{saved}");
+  let key_file = f.tmp.path().join("keys").join("gw");
+  assert_eq!(
+    std::fs::read_to_string(&key_file).unwrap().trim(),
+    "sk-kept"
+  );
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+  }
+  let text = std::fs::read_to_string(&config).unwrap();
+  assert!(text.starts_with("# Mine."), "{text}");
+  assert!(text.contains("default = \"gw\""), "{text}");
+  assert!(text.contains("[providers.gw]"), "{text}");
+  assert!(text.contains("url = \"https://gw.example/v1\""), "{text}");
+  assert!(text.contains("model = \"m-1\""), "{text}");
+  assert!(
+    !text.contains("sk-kept"),
+    "the key never goes into the config"
+  );
+  for (bad, why) in [
+    (
+      json!({"op": "save_login", "provider": "../x", "key": "k"}),
+      "bad provider name",
+    ),
+    (
+      json!({"op": "save_login", "provider": "a", "url": "file:///etc",
+             "key": "k"}),
+      "bad url",
+    ),
+    (
+      json!({"op": "save_login", "provider": "a", "key": "k\nx"}),
+      "bad key",
+    ),
+    (
+      json!({"op": "save_login", "provider": "a", "key": "k", "model": "-rf"}),
+      "not a valid model name",
+    ),
+  ] {
+    let err = error_of(&sup.send(&bad));
+    assert!(err.contains(why), "{bad}: {err}");
+  }
+  sup.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_editor_needs_exec_and_a_terminal() {
+  let f = fixture();
+  let (mut sup, _) =
+    Supervisor::start_with(&f, plain_setup(&f.root, &[]), true);
+  let err = error_of(&sup.send(&json!({"op": "run_editor", "text": "x"})));
+  assert!(err.contains("switched off ([sandbox] exec)"), "{err}");
+  sup.close();
+  let (mut sup, _) =
+    Supervisor::start_with(&f, plain_setup(&f.root, &["editor"]), true);
+  let err = error_of(&sup.send(&json!({"op": "run_editor", "text": "x"})));
+  assert!(err.contains("no terminal for the editor"), "{err}");
+  sup.close();
 }

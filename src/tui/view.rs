@@ -296,7 +296,10 @@ pub fn picker(
     look.row(&format!("  {}", look.paint(style, &text)), w + 2)
   };
   let matches = p.matches();
-  let mut label = "↑↓ choose · Enter select · Esc cancel".to_string();
+  let mut label = p
+    .label
+    .clone()
+    .unwrap_or_else(|| "↑↓ choose · Enter select · Esc cancel".to_string());
   if p.loading {
     let glyph = crate::anim::FRAMES[frame % crate::anim::FRAMES.len()];
     lines.push(note(&format!("{glyph} loading {}…", p.what), t.dim));
@@ -391,7 +394,11 @@ mod tests {
   #[test]
   fn empty_box_shows_the_placeholder() {
     let mut input = Input::new("");
-    let status = status_line(&look(50), None, &Status::default(), None);
+    let chat = Status {
+      mode: "chat".into(),
+      ..Status::default()
+    };
+    let status = status_line(&look(50), None, &chat, None);
     let v =
       super::input(&look(50), &mut input, &History::default(), Some(status));
     assert_eq!(
@@ -435,6 +442,7 @@ mod tests {
       provider: "work".into(),
       helpers: 2,
       fun: true,
+      mode: "chat".into(),
       ..Status::default()
     };
     let line = status_line(&look(60), Some("(o>"), &status, None);

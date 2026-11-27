@@ -28,6 +28,23 @@ pub enum Outcome {
   Error,
 }
 
+/// Why a call was allowed, asked about or refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Decision {
+  /// `allow`, `ask` or `deny`.
+  pub decision: String,
+  /// The rule that decided, e.g. `deny read:secrets/**`; absent when the
+  /// mode's default decided.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub rule: Option<String>,
+  /// Where the rule came from (`user <file>:<line>`, `project ...`,
+  /// `session`, `flag`), or the mode (`mode auto-edit (built-in default)`).
+  pub source: String,
+  /// The user's answer when they were asked: `y`, `s`, `p`, `n`, `d`, `q`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub answer: Option<String>,
+}
+
 /// One line of the audit log.
 #[derive(Debug, Serialize)]
 pub struct Entry<'a> {
@@ -43,6 +60,9 @@ pub struct Entry<'a> {
   /// Error message or the user's reason for declining.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub detail: Option<&'a str>,
+  /// The permission decision, for calls that needed one.
+  #[serde(flatten)]
+  pub decision: Option<Decision>,
 }
 
 impl<'a> Entry<'a> {
@@ -55,6 +75,7 @@ impl<'a> Entry<'a> {
       outcome,
       bytes: 0,
       detail: None,
+      decision: None,
     }
   }
 }
@@ -127,5 +148,26 @@ mod tests {
     assert_eq!(lines[1]["outcome"], "denied");
     assert_eq!(lines[1]["detail"], "not now");
     assert!(lines[1]["time"].as_str().unwrap().ends_with('Z'));
+    assert!(lines[0].get("decision").is_none());
+  }
+
+  #[test]
+  fn decisions_name_rule_and_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = AuditLog::in_dir(dir.path());
+    let mut entry = Entry::new("read_file", vec!["k".into()], Outcome::Denied);
+    entry.decision = Some(Decision {
+      decision: "deny".into(),
+      rule: Some("deny read:secrets/**".into()),
+      source: "user /c/config.toml:3".into(),
+      answer: None,
+    });
+    log.record(&entry).unwrap();
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(line["decision"], "deny");
+    assert_eq!(line["rule"], "deny read:secrets/**");
+    assert_eq!(line["source"], "user /c/config.toml:3");
+    assert!(line.get("answer").is_none());
   }
 }

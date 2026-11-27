@@ -4,6 +4,12 @@
 //! single-threaded, restricts itself exactly as chook will, and checks
 //! what still works; the parent prepares and removes the temporary files.
 //!
+//! Three children run, each locked in its own way: the file system rules
+//! and the file tools; the network rules (`network = "provider"`: TCP only
+//! to one port, skipped where the kernel's Landlock ABI is older than 4);
+//! and the supervisor doing for a locked process what it may not do
+//! itself (writing the user's config and keys).
+//!
 //! It needs network access for the HTTPS check; set `CHOOK_TEST_OFFLINE=1`
 //! to skip that part.
 
@@ -27,6 +33,13 @@ const HTTPS_PROBE: &str = "https://www.google.com/generate_204";
 
 /// Set in the child process to the base folder it works in.
 const CHILD_ENV: &str = "CHOOK_LANDLOCK_CHILD";
+/// Which checks the child runs: `files` (the default), `net` or
+/// `supervisor`.
+const MODE_ENV: &str = "CHOOK_LANDLOCK_MODE";
+/// For the `net` child: the port it may connect to, and one it may not.
+const ALLOWED_ENV: &str = "CHOOK_LANDLOCK_ALLOWED";
+const DENIED_ENV: &str = "CHOOK_LANDLOCK_DENIED";
+const UDP_ENV: &str = "CHOOK_LANDLOCK_UDP";
 
 /// Exit code of the child when the kernel does not enforce Landlock (no
 /// support, disabled, or blocked by seccomp as in some containers). The
@@ -39,8 +52,17 @@ fn main() -> ExitCode {
     return ExitCode::SUCCESS;
   }
   let result = match std::env::var_os(CHILD_ENV) {
-    Some(base) => child(std::path::Path::new(&base)),
-    None => parent(),
+    Some(base) => {
+      let base = std::path::Path::new(&base);
+      match std::env::var(MODE_ENV).as_deref() {
+        Ok("net") => net_child(base),
+        Ok("supervisor") => supervisor_child(base),
+        _ => child(base),
+      }
+    }
+    None => parent()
+      .and_then(|()| net_parent())
+      .and_then(|()| supervisor_parent()),
   };
   match result {
     Ok(()) => ExitCode::SUCCESS,
@@ -305,5 +327,241 @@ fn child(base: &std::path::Path) -> Result<(), String> {
 
 #[cfg(not(target_os = "linux"))]
 fn child(_: &std::path::Path) -> Result<(), String> {
+  Ok(())
+}
+
+/// Runs the `net` child against two local TCP listeners: one on the port
+/// it may connect to, one on a port it may not.
+fn net_parent() -> Result<(), String> {
+  use std::net::{TcpListener, UdpSocket};
+  let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+  let base = std::fs::canonicalize(temp.path()).map_err(|e| e.to_string())?;
+  std::fs::create_dir_all(base.join("root")).map_err(|e| e.to_string())?;
+  let allowed = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+  let denied = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+  let udp = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+  let port = |l: &TcpListener| l.local_addr().map(|a| a.port()).unwrap_or(0);
+  let (a, d) = (port(&allowed), port(&denied));
+  let u = udp.local_addr().map(|a| a.port()).unwrap_or(0);
+  for listener in [allowed, denied] {
+    std::thread::spawn(move || {
+      for stream in listener.incoming() {
+        drop(stream);
+      }
+    });
+  }
+  let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+  let status = std::process::Command::new(exe)
+    .env(CHILD_ENV, &base)
+    .env(MODE_ENV, "net")
+    .env(ALLOWED_ENV, a.to_string())
+    .env(DENIED_ENV, d.to_string())
+    .env(UDP_ENV, u.to_string())
+    .status()
+    .map_err(|e| format!("cannot start the net child: {e}"))?;
+  if status.code() == Some(SKIPPED_EXIT) {
+    println!("landlock network: SKIPPED, the kernel cannot restrict TCP");
+    return Ok(());
+  }
+  ensure!(status.success(), "the network child failed: {status}");
+  let mut buf = [0u8; 16];
+  udp
+    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+    .map_err(|e| e.to_string())?;
+  let got = udp
+    .recv(&mut buf)
+    .map_err(|e| format!("no UDP datagram: {e}"))?;
+  ensure!(&buf[..got] == b"dns?", "UDP datagram: {:?}", &buf[..got]);
+  println!("landlock network: all checks passed");
+  Ok(())
+}
+
+/// Locks itself in with TCP connections allowed only to one port.
+#[cfg(target_os = "linux")]
+fn net_child(base: &std::path::Path) -> Result<(), String> {
+  use std::io::ErrorKind;
+  use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+
+  let num = |name: &str| -> Result<u16, String> {
+    std::env::var(name)
+      .ok()
+      .and_then(|v| v.parse().ok())
+      .ok_or_else(|| format!("{name} is not set"))
+  };
+  let (allowed, denied, udp) =
+    (num(ALLOWED_ENV)?, num(DENIED_ENV)?, num(UDP_ENV)?);
+  let provider = format!("http://127.0.0.1:{allowed}/v1");
+  let ports = lockdown::connect_ports(&provider, &[]);
+  ensure!(ports == [allowed, 53], "ports from the URL: {ports:?}");
+  let rules =
+    lockdown::Rules::for_session(&base.join("root"), &base.join("data"))
+      .with_connect(Some(ports));
+  let report =
+    lockdown::restrict_with(&rules).map_err(|e| format!("restrict: {e:#}"))?;
+  println!("{} · {}", report.summary(), report.network.describe());
+  println!("kernel Landlock ABI: {:?}", lockdown::kernel_abi());
+  match &report.network {
+    lockdown::Net::Restricted(_) => {}
+    lockdown::Net::Unavailable(why) => {
+      println!("network not restricted: {why}");
+      std::process::exit(SKIPPED_EXIT);
+    }
+    lockdown::Net::Any => return Err("the network was not restricted".into()),
+  }
+  if report.level == lockdown::Level::NotEnforced {
+    std::process::exit(SKIPPED_EXIT);
+  }
+  TcpStream::connect(("127.0.0.1", allowed))
+    .map_err(|e| format!("connect to the provider port {allowed}: {e}"))?;
+  println!("connect to the provider port {allowed}: ok");
+  match TcpStream::connect(("127.0.0.1", denied)) {
+    Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+      println!("kernel refused connecting to port {denied}: {e}");
+    }
+    Err(e) => return Err(format!("port {denied}: expected EACCES, got {e}")),
+    Ok(_) => return Err(format!("connected to port {denied}")),
+  }
+  match std::net::TcpListener::bind("127.0.0.1:0") {
+    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+      println!("kernel refused binding a TCP port: {e}");
+    }
+    Err(e) => return Err(format!("bind: expected EACCES, got {e}")),
+    Ok(_) => return Err("bound a TCP port".into()),
+  }
+  // UDP is not restricted (no UDP rules before ABI 10), which is what
+  // keeps ordinary DNS lookups working.
+  let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+  socket
+    .send_to(b"dns?", ("127.0.0.1", udp))
+    .map_err(|e| format!("UDP send: {e}"))?;
+  println!("UDP datagram to port {udp}: sent (UDP is not restricted)");
+  let local = ("localhost", 80)
+    .to_socket_addrs()
+    .map_err(|e| format!("resolving localhost: {e}"))?
+    .count();
+  println!("resolving localhost: {local} addresses");
+  if std::env::var_os("CHOOK_TEST_OFFLINE").is_none() {
+    match ("example.com", 443).to_socket_addrs() {
+      Ok(addrs) => println!(
+        "DNS lookup of example.com under the restriction: {} addresses",
+        addrs.count()
+      ),
+      Err(e) => return Err(format!("DNS lookup under the restriction: {e}")),
+    }
+  }
+  Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn net_child(_: &std::path::Path) -> Result<(), String> {
+  Ok(())
+}
+
+/// Runs the `supervisor` child, then checks from outside that the
+/// supervisor wrote the user's config and key.
+fn supervisor_parent() -> Result<(), String> {
+  use std::fs;
+  let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+  let base = fs::canonicalize(temp.path()).map_err(|e| e.to_string())?;
+  for dir in ["root", "cfg"] {
+    fs::create_dir_all(base.join(dir)).map_err(|e| e.to_string())?;
+  }
+  let config = base.join("cfg/config.toml");
+  fs::write(&config, "# Mine.\nkey_store = \"file\"\n")
+    .map_err(|e| e.to_string())?;
+  let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+  let status = std::process::Command::new(exe)
+    .env(CHILD_ENV, &base)
+    .env(MODE_ENV, "supervisor")
+    .status()
+    .map_err(|e| format!("cannot start the supervisor child: {e}"))?;
+  if status.code() == Some(SKIPPED_EXIT) {
+    println!("landlock supervisor: SKIPPED, not enforced on this kernel");
+    return Ok(());
+  }
+  ensure!(status.success(), "the supervisor child failed: {status}");
+  let text = fs::read_to_string(&config).map_err(|e| e.to_string())?;
+  ensure!(
+    text.starts_with("# Mine."),
+    "config lost its comment: {text}"
+  );
+  ensure!(
+    text.contains("allow = [\"edit:src/main.rs\"]"),
+    "rule missing: {text}"
+  );
+  ensure!(text.contains("default = \"gw\""), "default missing: {text}");
+  let key = fs::read_to_string(base.join("cfg/keys/gw"))
+    .map_err(|e| format!("key file: {e}"))?;
+  ensure!(key.trim() == "sk-kept", "key file holds {key:?}");
+  println!("landlock supervisor: all checks passed");
+  Ok(())
+}
+
+/// Starts the supervisor, locks itself in, and has the supervisor write
+/// what the lock keeps it from writing.
+#[cfg(target_os = "linux")]
+fn supervisor_child(base: &std::path::Path) -> Result<(), String> {
+  use std::io::{BufRead, BufReader, Write};
+  use std::process::{Command, Stdio};
+
+  let root = base.join("root");
+  let config = base.join("cfg/config.toml");
+  let mut child = Command::new(env!("CARGO_BIN_EXE_chook"))
+    .arg("__supervisor")
+    .env("CHOOK_CONFIG", &config)
+    .env("HOME", base)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit())
+    .spawn()
+    .map_err(|e| format!("cannot start the supervisor: {e}"))?;
+  let mut stdin = child.stdin.take().ok_or("no stdin")?;
+  let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+  let mut send =
+    |line: serde_json::Value| -> Result<serde_json::Value, String> {
+      writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
+      stdin.flush().map_err(|e| e.to_string())?;
+      let mut answer = String::new();
+      stdout.read_line(&mut answer).map_err(|e| e.to_string())?;
+      serde_json::from_str(&answer).map_err(|e| format!("{answer:?}: {e}"))
+    };
+  let ready = send(serde_json::json!({
+    "root": root, "helpers": null, "exec": []
+  }))?;
+  ensure!(ready["type"] == "ready", "supervisor: {ready}");
+
+  let report = lockdown::restrict_session(&root, &base.join("data"))
+    .map_err(|e| format!("restrict_session: {e:#}"))?;
+  if report.level == lockdown::Level::NotEnforced {
+    std::process::exit(SKIPPED_EXIT);
+  }
+  match std::fs::write(base.join("cfg/direct.txt"), "x") {
+    Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+      println!("kernel refused writing the config folder directly: {e}");
+    }
+    other => {
+      return Err(format!("direct write: expected EACCES, got {other:?}"));
+    }
+  }
+  let added = send(serde_json::json!({
+    "op": "add_rule", "class": "edit", "glob": "src/main.rs",
+    "policy": "allow"
+  }))?;
+  ensure!(added["type"] == "rule_added", "add_rule: {added}");
+  println!("add_rule through the supervisor: {}", added["rule"]);
+  let saved = send(serde_json::json!({
+    "op": "save_login", "provider": "gw", "url": "https://gw.example/v1",
+    "key": "sk-kept", "make_default": true
+  }))?;
+  ensure!(saved["type"] == "login_saved", "save_login: {saved}");
+  println!("save_login through the supervisor: {}", saved["messages"]);
+  let bye = send(serde_json::json!({"op": "shutdown"}))?;
+  ensure!(bye["type"] == "bye", "shutdown: {bye}");
+  let _ = child.wait();
+  Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn supervisor_child(_: &std::path::Path) -> Result<(), String> {
   Ok(())
 }

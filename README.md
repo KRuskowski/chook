@@ -7,7 +7,8 @@ chook is a small, fast terminal client for large language models. It talks to an
 ```console
 $ chook "what does HTTP status 418 mean?"
 $ git diff | chook "review this"
-$ chook                      # interactive chat
+$ chook                      # interactive chat, with the files of this folder
+$ chook --chat               # a plain chat, no file tools
 ```
 
 ## Features
@@ -19,7 +20,7 @@ $ chook                      # interactive chat
 - **Keys stay off the command line**: read from an environment variable, a file, a password-manager command, or the config file.
 - **Cost at a glance**: in the chat, the status line under the input box shows what the session and your key have spent; after a one-shot answer, a short footer line shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
 - **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off. Ctrl+G opens your message in `$EDITOR`.
-- **Agent mode** (`-a`): the model can list, read, search, write and edit files in one folder. Every change is shown as a diff and needs your OK; on Linux the kernel (Landlock) locks chook into that folder. See [docs/agent.md](docs/agent.md).
+- **Works with your files**, on by default: the model can list, read, search, write and edit the files of the folder chook starts in. Five modes, switched with Shift+Tab, decide how much it may do without asking, from read-only `plan` to `yolo`; by default (`auto-edit`) changes inside the folder apply right away and you see every diff. Rules in your config allow, ask about or deny reads and changes per path, a project can add stricter rules of its own, and on Linux the kernel (Landlock) locks chook into the folder and to your provider's network port. `--chat` gives a plain chat. See [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
 - **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
 - **Ctrl+C** stops an answer without killing your terminal session.
 - **Shell completions** for bash, zsh, fish and PowerShell, and a man page.
@@ -196,7 +197,7 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
   (•> gemini · work · chat · session $0.00002 · eggs laid: 1
 ```
 
-The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model and provider, whether the model may change files (`chat`, `agent · asks before edits`, `agent · auto-approve`, `agent · read-only`), helper agents at work, what the key and this session have spent, and the tokens and time of the last answer when there is room. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
+The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model and provider, the mode (`chat`, `plan`, `ask`, `auto-edit` or `yolo`; Shift+Tab switches it), helper agents at work, what the key and this session have spent, and the tokens and time of the last answer when there is room. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
 
 | Command | What it does |
 |---|---|
@@ -207,7 +208,8 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/retry` | ask for a new answer to the last question |
 | `/save` | save the conversation |
 | `/copy` | copy the last answer to the clipboard |
-| `/agent` | show or toggle agent mode (when started with `-a`) |
+| `/mode` | how much the model may do without asking (Shift+Tab steps through the modes) |
+| `/permissions` | what the model may do: classes, rules and their sources; change a class for this session |
 | `/help` | list all commands |
 
 Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the box for you to send. Up and Down bring back earlier messages, Ctrl+R searches them, Tab completes commands and model names, Ctrl+C empties the box, Ctrl+L clears the screen, and Ctrl+D leaves.
@@ -216,16 +218,30 @@ There is some poultry: a chick hatches when the chat starts, a small chicken in 
 
 When the output is not a terminal (piped into a file or another program), answers are printed exactly as before: plain text, no margins, no markers.
 
-## Agent mode
+## Working with files
 
 ```sh
-chook -a "the tests in tests/parse.rs fail, find out why and fix it"
-chook --read-only -a "explain how the config file is loaded"
+chook "the tests in tests/parse.rs fail, find out why and fix it"
+chook --mode plan "explain how the config file is loaded"
+chook --mode ask "tidy up the README"
+chook --chat "just a question"
 ```
 
-With `-a` the model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`). Paths outside it, `.git/` and files that look like secrets are refused. Each change is shown as a coloured diff and applied only after you answer `y` (or `a` for the rest of the session; `--yes` approves everything). On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock), so even a bug in chook could not escape it; on Windows and macOS only chook's own checks apply. Every tool call is recorded in `audit.log` next to the saved conversations. chook has no tool for running commands, on purpose.
+The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
 
-Details: [docs/agent.md](docs/agent.md).
+| Mode | What the model may do |
+|------|-----------------------|
+| `chat` | nothing: a plain chat |
+| `plan` | read only |
+| `ask` | read; every change asks you first |
+| `auto-edit` | the default: changes inside the folder apply without asking (each diff is shown); helper agents ask |
+| `yolo` | everything without asking |
+
+Rules win over the mode, for example `deny = ["edit:Cargo.lock"]` or `ask = ["write"]` under `[permissions]` in the config file. When a change needs your yes, answer `y` (yes), `s` (yes to this file for the session), `p` (yes, and add a permanent rule), `n` (no), `d` (no, with a reason for the model) or `q` (stop). A project can bring a `.chook/config.toml` with stricter rules of its own; it can never loosen yours. `chook --permissions` prints what applies in the current folder.
+
+On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock) and, on Linux 6.7 and later, every network connection except to your provider, so even a bug in chook could not escape; on Windows and macOS chook's own checks apply. Every tool call is recorded, with the rule that decided it, in `audit.log` next to the saved conversations. chook has no tool for running commands, on purpose.
+
+Details: [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
 
 `chook -c` continues the most recent conversation, and `chook -c "and in German?"` asks a follow-up in it without opening the chat.
 

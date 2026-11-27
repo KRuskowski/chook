@@ -126,9 +126,72 @@ pub enum FooterMode {
   Never,
 }
 
+/// Which network connections a locked session may open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+  /// TCP connections only to the provider's port (and DNS), where
+  /// Landlock can restrict the network (ABI 4, Linux 6.7).
+  #[default]
+  Provider,
+  /// Not restricted.
+  Any,
+}
+
+/// Programs the supervisor may start for the user (`[sandbox] exec`).
+pub const EXEC_PROGRAMS: [&str; 1] = ["editor"];
+
+/// `[permissions]`: the mode and the rules.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionsConfig {
+  /// chat, plan, ask, auto-edit or yolo.
+  pub mode: Option<crate::permissions::Mode>,
+  #[serde(default)]
+  pub allow: Vec<toml::Spanned<String>>,
+  #[serde(default)]
+  pub ask: Vec<toml::Spanned<String>>,
+  #[serde(default)]
+  pub deny: Vec<toml::Spanned<String>>,
+}
+
+impl PermissionsConfig {
+  /// The three lists with their policy.
+  pub fn lists(
+    &self,
+  ) -> [(crate::permissions::Policy, &[toml::Spanned<String>]); 3] {
+    use crate::permissions::Policy;
+    [
+      (Policy::Allow, &self.allow),
+      (Policy::Ask, &self.ask),
+      (Policy::Deny, &self.deny),
+    ]
+  }
+}
+
+/// `[sandbox]`: the kernel lock and what it lets through.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+  /// Apply Landlock (Linux); false leaves only the path checks.
+  pub landlock: Option<bool>,
+  /// More folders the tools may read (absolute or `~/`).
+  #[serde(default)]
+  pub extra_read: Vec<toml::Spanned<String>>,
+  /// More folders the tools may read and change.
+  #[serde(default)]
+  pub extra_write: Vec<toml::Spanned<String>>,
+  /// Programs the supervisor may start for the user (default `["editor"]`).
+  pub exec: Option<Vec<String>>,
+  /// "provider" (default) or "any".
+  pub network: Option<Network>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+  /// File tools in every session (default), or a plain chat (`false`).
+  pub agent: Option<bool>,
   /// Provider used when none is chosen explicitly.
   pub default: Option<String>,
   /// System prompt for every provider unless the provider sets its own.
@@ -152,6 +215,11 @@ pub struct FileConfig {
   pub key_store: Option<keystore::Mode>,
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
+  pub permissions: Option<PermissionsConfig>,
+  pub sandbox: Option<SandboxConfig>,
+  /// The text the file was parsed from, for line numbers.
+  #[serde(skip)]
+  pub text: Option<std::sync::Arc<str>>,
 }
 
 /// Settings for helper agents, with defaults filled in.
@@ -165,6 +233,11 @@ pub struct Subagents {
 }
 
 impl FileConfig {
+  /// The 1-based line of byte offset `pos` in the parsed text.
+  pub fn line_at(&self, pos: usize) -> Option<usize> {
+    self.text.as_deref().map(|t| line_of(t, pos))
+  }
+
   pub fn subagents(&self) -> Subagents {
     Subagents {
       workspaces_dir: match &self.workspaces_dir {
@@ -303,9 +376,10 @@ fn read_file_config(path: &Path) -> Result<FileConfig> {
 /// Parses and checks a config file. Errors name the line and the section,
 /// e.g. "line 5, in [providers.work]: unknown field `modle` ...".
 pub fn parse_file_config(text: &str) -> Result<FileConfig> {
-  let file: FileConfig =
+  let mut file: FileConfig =
     toml::from_str(text).map_err(|e| anyhow!(describe_toml_error(text, &e)))?;
   validate(text, &file)?;
+  file.text = Some(text.into());
   Ok(file)
 }
 
@@ -464,6 +538,21 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
       bail!("{key} must be between 1 and {max} (got {value})");
     }
   }
+  validate_permissions(text, file.permissions.as_ref())?;
+  if let Some(sandbox) = &file.sandbox {
+    for program in sandbox.exec.iter().flatten() {
+      if !EXEC_PROGRAMS.contains(&program.as_str()) {
+        let at = key_line(text, "exec", Some("[sandbox]"))
+          .map(|l| format!("line {l}, "))
+          .unwrap_or_default();
+        bail!(
+          "{at}in [sandbox]: exec names `{program}`, but chook can only \
+           start {} for you",
+          EXEC_PROGRAMS.join(", ")
+        );
+      }
+    }
+  }
   if let Some(default) = &file.default
     && !is_preset(default)
     && !file.providers.contains_key(default)
@@ -488,6 +577,49 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
     bail!("{line}default names unknown provider `{default}`{hint}");
   }
   Ok(())
+}
+
+/// Checks every rule of `[permissions]`; errors name the line.
+pub fn validate_permissions(
+  text: &str,
+  permissions: Option<&PermissionsConfig>,
+) -> Result<()> {
+  use crate::permissions::{Source, parse_rule};
+  let Some(permissions) = permissions else {
+    return Ok(());
+  };
+  let home = dirs::home_dir();
+  for (policy, list) in permissions.lists() {
+    for entry in list {
+      if let Err(e) =
+        parse_rule(entry.get_ref(), policy, Source::Flag, home.as_deref())
+      {
+        bail!(
+          "line {}, in [permissions]: {policy} entry `{}`: {e}",
+          line_of(text, entry.span().start),
+          entry.get_ref().trim()
+        );
+      }
+    }
+  }
+  Ok(())
+}
+
+/// The line of `key = ...` inside `section` (or at the top level).
+fn key_line(text: &str, key: &str, section: Option<&str>) -> Option<usize> {
+  let mut offset = 0;
+  for line in text.split_inclusive('\n') {
+    let here = section_at(text, offset);
+    let trimmed = line.trim_start();
+    if here.as_deref() == section
+      && trimmed.starts_with(key)
+      && trimmed[key.len()..].trim_start().starts_with('=')
+    {
+      return Some(line_of(text, offset));
+    }
+    offset += line.len();
+  }
+  None
 }
 
 impl KeySource {
@@ -809,6 +941,11 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # Provider used when you don't pass -p (otherwise: the first one with a key).
 # default = "openai"
 
+# The model can read and change the files of the folder chook starts in
+# (see [permissions] below). Set this to false for a plain chat without
+# file tools, like `chook --chat`.
+# agent = true
+
 # System prompt for every provider (a provider's own `system` wins).
 # system = "Answer briefly. Use metric units."
 
@@ -840,6 +977,36 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # running, otherwise a file in the "keys" folder next to this file),
 # "keyring" or "file". Keys are never written into this file.
 # key_store = "auto"
+
+# What the model may do (docs/permissions.md). The mode is the starting
+# point: "chat" (no file tools), "plan" (read-only), "ask" (every change
+# asks), "auto-edit" (the default: changes inside the folder apply without
+# asking, helper agents ask) or "yolo" (nothing asks). Shift+Tab in the
+# chat switches it. Rules win over the mode: "<class>" or "<class>:<glob>"
+# with the classes read, write, edit, spawn, merge, exec and net. Globs
+# are relative to the folder, or absolute ("~/notes/**"). A deny always
+# wins, then ask, then allow. A project can add rules of its own in
+# .chook/config.toml, but only deny and ask: it can never loosen these.
+#
+# [permissions]
+# mode = "auto-edit"
+# allow = ["edit:src/**"]
+# ask = ["write"]
+# deny = ["read:secrets/**", "edit:Cargo.lock"]
+
+# The sandbox. On Linux the Landlock kernel lock keeps chook inside the
+# folder; false leaves only chook's own path checks. Extra folders are
+# absolute or start with ~/; the tools see them under their full path.
+# exec lists what chook may start for you while locked ([] switches off
+# Ctrl+G). network = "provider" lets a locked chook connect only to the
+# provider's port (Linux 6.7 and later); "any" does not restrict it.
+#
+# [sandbox]
+# landlock = true
+# extra_read = ["~/notes"]
+# extra_write = ["~/scratch"]
+# exec = ["editor"]
+# network = "provider"
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -1016,6 +1183,52 @@ pub fn set_provider_fields(
     section.insert(key, toml_edit::value(*value));
   }
   Ok(())
+}
+
+/// Adds `rule` to its list in `[permissions]` (creating both if needed).
+/// False when the list has it already.
+pub fn add_rule_to_doc(
+  doc: &mut toml_edit::DocumentMut,
+  rule: &crate::permissions::Rule,
+) -> Result<bool> {
+  let root = doc.as_table_mut();
+  if !root.contains_key("permissions") {
+    root.insert(
+      "permissions",
+      toml_edit::Item::Table(toml_edit::Table::new()),
+    );
+  }
+  let table = root["permissions"]
+    .as_table_like_mut()
+    .context("`permissions` in the config file is not a table")?;
+  let key = rule.policy.name();
+  if table.get(key).is_none() {
+    table.insert(key, toml_edit::value(toml_edit::Array::new()));
+  }
+  let list = table
+    .get_mut(key)
+    .and_then(|i| i.as_array_mut())
+    .with_context(|| format!("`permissions.{key}` is not a list"))?;
+  let text = rule.text();
+  if list.iter().any(|v| v.as_str() == Some(text.as_str())) {
+    return Ok(false);
+  }
+  list.push(text);
+  Ok(true)
+}
+
+/// Appends `rule` to the config file at `path`, keeping its comments.
+/// False when it was there already.
+pub fn add_rule_at(
+  path: &Path,
+  rule: &crate::permissions::Rule,
+) -> Result<bool> {
+  let mut added = false;
+  edit_config_at(path, |doc| {
+    added = add_rule_to_doc(doc, rule)?;
+    Ok(())
+  })?;
+  Ok(added)
 }
 
 /// Writes the commented template config. Refuses to overwrite.
@@ -1629,6 +1842,87 @@ auth = \"none\"
   }
 
   #[test]
+  fn permission_rules_are_checked_with_their_line() {
+    let e = err(
+      "theme = \"ocean\"\n[permissions]\nallow = [\n  \"edit:src/**\",\n  \
+       \"wirte:x\",\n]\n",
+    );
+    assert_eq!(
+      e,
+      "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
+       permission class; did you mean `write`? use one of read, write, \
+       edit, spawn, merge, exec, net"
+    );
+    let e = err("[permissions]\ndeny = [\"edit:../up\"]\n");
+    assert!(e.starts_with("line 2, in [permissions]: deny entry"), "{e}");
+    assert!(e.contains("`..` is not allowed"), "{e}");
+    let e = err("[permissions]\nmode = \"autoedit\"\n");
+    assert!(e.contains("did you mean `auto-edit`?"), "{e}");
+    let e = err("[sandbox]\nexec = [\"editor\", \"sh\"]\n");
+    assert!(
+      e.starts_with("line 2, in [sandbox]: exec names `sh`"),
+      "{e}"
+    );
+    let e = err("[sandbox]\nnetwork = \"none\"\n");
+    assert!(e.contains("unknown variant `none`"), "{e}");
+    let ok = parse_file_config(
+      "agent = false\n[permissions]\nmode = \"plan\"\nask = [\"write\"]\n\
+       [sandbox]\nlandlock = false\nexec = []\nnetwork = \"any\"\n",
+    )
+    .unwrap();
+    assert_eq!(ok.agent, Some(false));
+    let p = ok.permissions.unwrap();
+    assert_eq!(p.mode, Some(crate::permissions::Mode::Plan));
+    assert_eq!(p.ask[0].get_ref(), "write");
+    let s = ok.sandbox.unwrap();
+    assert_eq!(s.network, Some(Network::Any));
+    assert_eq!(s.exec, Some(Vec::new()));
+  }
+
+  #[test]
+  fn permanent_rules_are_appended_keeping_comments() {
+    use crate::permissions::{Policy, Source, parse_rule};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, EXISTING).unwrap();
+    let rule = |text: &str, policy| {
+      parse_rule(text, policy, Source::Session, Some(Path::new("/h"))).unwrap()
+    };
+    assert!(
+      add_rule_at(&path, &rule("edit:src/main.rs", Policy::Allow)).unwrap()
+    );
+    assert!(
+      !add_rule_at(&path, &rule("edit:src/main.rs", Policy::Allow)).unwrap()
+    );
+    assert!(add_rule_at(&path, &rule("spawn", Policy::Allow)).unwrap());
+    assert!(add_rule_at(&path, &rule("read:secrets", Policy::Deny)).unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut rest = text.as_str();
+    for line in EXISTING.lines().filter(|l| !l.is_empty()) {
+      let at = rest.find(line).unwrap_or_else(|| {
+        panic!("lost or moved {line:?}:\n{text}");
+      });
+      rest = &rest[at + line.len()..];
+    }
+    let cfg = parse_file_config(&text).unwrap();
+    let p = cfg.permissions.unwrap();
+    let texts = |l: &[toml::Spanned<String>]| {
+      l.iter().map(|e| e.get_ref().clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&p.allow), ["edit:src/main.rs", "spawn"]);
+    assert_eq!(texts(&p.deny), ["read:secrets"]);
+    // A missing file starts from the template, rule at the end.
+    let fresh = dir.path().join("new.toml");
+    add_rule_at(&fresh, &rule("write", Policy::Ask)).unwrap();
+    let text = std::fs::read_to_string(&fresh).unwrap();
+    assert!(text.starts_with("# chook configuration."), "{text}");
+    assert!(
+      text.ends_with("[permissions]\nask = [\"write\"]\n"),
+      "{text}"
+    );
+  }
+
+  #[test]
   fn typo_matching() {
     let names = ["openai", "gemini", "groq", "xai"];
     assert_eq!(closest("opeani", names), Some("openai"));
@@ -1637,6 +1931,22 @@ auth = \"none\"
     assert_eq!(closest("grok", names), Some("groq"));
     assert_eq!(closest("work", names), None);
     assert_eq!(edit_distance("kitten", "sitting"), 3);
+  }
+
+  #[test]
+  fn permission_examples_in_the_docs_parse() {
+    let doc = include_str!("../docs/permissions.md");
+    let blocks: Vec<&str> = doc
+      .split("```toml\n")
+      .skip(1)
+      .map(|b| b.split("```").next().unwrap())
+      .collect();
+    assert!(blocks.len() >= 2, "found {} toml blocks", blocks.len());
+    for block in blocks {
+      if let Err(e) = parse_file_config(block) {
+        panic!("{e:#}\nin docs/permissions.md block:\n{block}");
+      }
+    }
   }
 
   #[test]

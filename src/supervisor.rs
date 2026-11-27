@@ -1,11 +1,13 @@
-//! The helper supervisor: a second chook process that does what the locked
-//! agent process may not, namely run git and start helper agents.
+//! The supervisor: a second chook process that does what the locked
+//! session may not: run git and start helper agents, start the user's
+//! editor, and write the user's config and key store.
 //!
-//! In agent mode Landlock forbids executing anything (see
-//! [`crate::lockdown`]). So before the lock goes on, `main` starts the same
-//! binary as `chook __supervisor` with piped stdin and stdout, and keeps
-//! the pipes. The supervisor is not locked, which is why it accepts only a
-//! small fixed set of requests, one JSON object per line:
+//! With file tools, Landlock forbids executing anything and writing
+//! outside the project (see [`crate::lockdown`]). So before the lock goes
+//! on, `main` starts the same binary as `chook __supervisor` with piped
+//! stdin and stdout, and keeps the pipes. The supervisor is not locked,
+//! which is why it accepts only a small fixed set of requests, one JSON
+//! object per line:
 //!
 //! ```text
 //! {"op":"create_workspace","task":"...","name_hint":"..."}
@@ -14,19 +16,32 @@
 //! {"op":"diff","workspace":"..."}
 //! {"op":"merge","workspace":"..."}
 //! {"op":"delete","workspace":"..."}
+//! {"op":"run_editor","text":"..."}
+//! {"op":"save_login","provider":"...","url":null,"model":null,
+//!  "key":"...","make_default":false}
+//! {"op":"add_rule","class":"edit","glob":"src/main.rs","policy":"allow"}
 //! {"op":"shutdown"}
 //! ```
 //!
 //! and answers each with one [`Reply`] line, in order. The very first line
 //! from the parent is the [`Setup`]; the supervisor answers it with
-//! [`Reply::Ready`] or an error and then exits.
+//! [`Reply::Ready`] or an error and then exits. The setup is sent before
+//! the parent locks itself, so what it says (the project, whether helpers
+//! exist, which programs may be started) is the unlocked chook's word.
 //!
 //! The supervisor never runs a shell or a command made from model text:
 //! git gets argument vectors, workspace names and model names are checked
 //! (see [`crate::workspace`]), every path is derived from a checked name
 //! below the workspaces folder or from the root, and helpers get their task
-//! on stdin. It exits when the parent's end of the pipe closes, stopping
-//! the helpers that still run.
+//! on stdin. The editor is the user's own `$VISUAL`/`$EDITOR`, started only
+//! when `[sandbox] exec` lists `editor`, with the text in a file. Logins
+//! and rules are checked (provider and model names, URLs, rule syntax, no
+//! `..`) and written only to the user's config file and key store, whose
+//! locations the supervisor finds itself. It exits when the parent's end
+//! of the pipe closes, stopping the helpers that still run.
+//!
+//! The helper requests need a project at the top of a git repository; the
+//! others work in any folder.
 //!
 //! Helpers are started through a [`Launcher`]. On Linux the helper locks
 //! itself in with Landlock at startup like any agent-mode chook, so the
@@ -63,8 +78,19 @@ const POLL: Duration = Duration::from_millis(100);
 /// What the parent tells the supervisor once, first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Setup {
-  /// The project (top of a git repository).
+  /// The project.
   pub root: PathBuf,
+  /// Helper agents, when the project is the top of a git repository.
+  #[serde(default)]
+  pub helpers: Option<HelperSetup>,
+  /// Programs the supervisor may start for the user (`[sandbox] exec`).
+  #[serde(default)]
+  pub exec: Vec<String>,
+}
+
+/// The helper part of [`Setup`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelperSetup {
   pub workspaces_dir: PathBuf,
   pub max_agents: usize,
   pub timeout_secs: u64,
@@ -76,9 +102,10 @@ pub struct Setup {
   pub default_model: String,
 }
 
-/// A request from the parent.
+/// A request from the parent. Fields it does not know make a request
+/// invalid rather than being ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
   CreateWorkspace {
     task: String,
@@ -104,7 +131,44 @@ pub enum Request {
   Delete {
     workspace: String,
   },
+  /// Ctrl+G: edit `text` in the user's editor, on the user's terminal.
+  RunEditor {
+    text: String,
+  },
+  /// `/login` in a locked session: keep the key and settings.
+  SaveLogin {
+    provider: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    key: String,
+    #[serde(default)]
+    make_default: bool,
+  },
+  /// `p` at an approval prompt: a permanent rule in the user config.
+  AddRule {
+    class: String,
+    #[serde(default)]
+    glob: Option<String>,
+    policy: String,
+  },
   Shutdown,
+}
+
+impl Request {
+  /// True for the requests that need helper agents.
+  fn needs_helpers(&self) -> bool {
+    matches!(
+      self,
+      Request::CreateWorkspace { .. }
+        | Request::StartAgent { .. }
+        | Request::Status { .. }
+        | Request::Diff { .. }
+        | Request::Merge { .. }
+        | Request::Delete { .. }
+    )
+  }
 }
 
 /// How helpers are confined on this system.
@@ -150,7 +214,9 @@ pub struct DiffInfo {
 pub enum Reply {
   Ready {
     confinement: Confinement,
-    git: String,
+    /// git's version, when helpers are set up.
+    #[serde(default)]
+    git: Option<String>,
   },
   Created {
     workspace: String,
@@ -176,6 +242,24 @@ pub enum Reply {
   },
   Deleted {
     workspace: String,
+  },
+  /// The editor ended: the new text, or why the input stays as it was.
+  Edited {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+  },
+  LoginSaved {
+    /// What was done, one line each.
+    messages: Vec<String>,
+  },
+  RuleAdded {
+    /// As written, e.g. `allow = ["edit:src/main.rs"]`.
+    rule: String,
+    file: PathBuf,
+    /// The rule was there already.
+    already: bool,
   },
   Bye,
   Error {
@@ -290,7 +374,8 @@ struct Sched {
 
 struct Supervisor {
   setup: Setup,
-  ws: Workspaces,
+  /// The workspaces, when helpers are set up.
+  ws_opt: Option<Workspaces>,
   launcher: Box<dyn Launcher>,
   exe: PathBuf,
   sched: Mutex<Sched>,
@@ -319,20 +404,24 @@ pub fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
-  let ready = match workspace::git_version() {
-    Ok(git) => Reply::Ready {
-      confinement: sup.launcher.confinement(),
-      git,
-    },
-    Err(e) => {
+  let git = match sup.ws_opt.is_some().then(workspace::git_version) {
+    None => None,
+    Some(Ok(git)) => Some(git),
+    Some(Err(e)) => {
       let _ = send(&mut out, &error(e));
       return ExitCode::FAILURE;
     }
   };
+  let ready = Reply::Ready {
+    confinement: sup.launcher.confinement(),
+    git,
+  };
   if send(&mut out, &ready).is_err() {
     return ExitCode::FAILURE;
   }
-  sup.mark_leftovers();
+  if sup.ws_opt.is_some() {
+    sup.mark_leftovers();
+  }
   loop {
     line.clear();
     match input.read_line(&mut line) {
@@ -373,26 +462,41 @@ fn error(e: anyhow::Error) -> Reply {
 
 impl Supervisor {
   fn new(setup: Setup) -> Result<Supervisor> {
-    if setup.max_agents == 0 {
-      bail!("max_agents must be at least 1");
+    for program in &setup.exec {
+      if !crate::config::EXEC_PROGRAMS.contains(&program.as_str()) {
+        bail!("chook cannot start `{program}`");
+      }
     }
-    if let Some(p) = &setup.provider
-      && (p.starts_with('-') || p.contains('\n'))
-    {
-      bail!("bad provider name");
-    }
-    if let Some(u) = &setup.url
-      && !(u.starts_with("http://") || u.starts_with("https://"))
-    {
-      bail!("bad url");
-    }
-    workspace::validate_model(&setup.default_model)?;
-    workspace::is_repo_top(&setup.root)?;
-    let ws = Workspaces::open(&setup.root, &setup.workspaces_dir)?;
+    let ws = match &setup.helpers {
+      None => {
+        if !setup.root.is_dir() {
+          bail!("{} is not a folder", setup.root.display());
+        }
+        None
+      }
+      Some(h) => {
+        if h.max_agents == 0 {
+          bail!("max_agents must be at least 1");
+        }
+        if let Some(p) = &h.provider
+          && (p.starts_with('-') || p.contains('\n'))
+        {
+          bail!("bad provider name");
+        }
+        if let Some(u) = &h.url
+          && !(u.starts_with("http://") || u.starts_with("https://"))
+        {
+          bail!("bad url");
+        }
+        workspace::validate_model(&h.default_model)?;
+        workspace::is_repo_top(&setup.root)?;
+        Some(Workspaces::open(&setup.root, &h.workspaces_dir)?)
+      }
+    };
     let exe = std::env::current_exe().context("cannot find chook itself")?;
     Ok(Supervisor {
       setup,
-      ws,
+      ws_opt: ws,
       launcher: platform_launcher(),
       exe,
       sched: Mutex::new(Sched {
@@ -407,20 +511,35 @@ impl Supervisor {
     })
   }
 
+  /// The workspaces; only called once [`Request::needs_helpers`] passed.
+  fn ws(&self) -> &Workspaces {
+    self.ws_opt.as_ref().expect("helpers are set up")
+  }
+
+  fn hs(&self) -> &HelperSetup {
+    self.setup.helpers.as_ref().expect("helpers are set up")
+  }
+
   /// Workspaces left queued or running by an earlier session that ended
   /// abruptly are interrupted: no helper works in them any more.
   fn mark_leftovers(&self) {
     let _guard = self.meta_lock.lock().unwrap();
-    for mut meta in self.ws.list() {
+    for mut meta in self.ws().list() {
       if meta.state.active() {
         meta.state = State::Interrupted;
         meta.error = Some("chook stopped before the helper finished".into());
-        let _ = self.ws.save(&meta);
+        let _ = self.ws().save(&meta);
       }
     }
   }
 
   fn handle(self: &Arc<Self>, request: Request) -> Reply {
+    if request.needs_helpers() && self.ws_opt.is_none() {
+      return error(anyhow!(
+        "helper agents are not available in this session (the project is \
+         not the top of a git repository)"
+      ));
+    }
     let result = match request {
       Request::CreateWorkspace { task, name_hint } => {
         self.create(&task, name_hint.as_deref())
@@ -434,16 +553,56 @@ impl Supervisor {
       Request::Diff { workspace } => self.diff(&workspace),
       Request::Merge { workspace } => self.merge(&workspace),
       Request::Delete { workspace } => self.delete(&workspace),
+      Request::RunEditor { text } => self.run_editor(&text),
+      Request::SaveLogin {
+        provider,
+        url,
+        model,
+        key,
+        make_default,
+      } => save_login(&crate::login::SaveLogin {
+        provider,
+        url,
+        model,
+        key,
+        make_default,
+      }),
+      Request::AddRule {
+        class,
+        glob,
+        policy,
+      } => add_rule(&class, glob.as_deref(), &policy),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
+  }
+
+  /// Ctrl+G under the lock: the user's editor on the user's terminal.
+  fn run_editor(&self, text: &str) -> Result<Reply> {
+    if !self.setup.exec.iter().any(|p| p == "editor") {
+      bail!("starting the editor is switched off ([sandbox] exec)");
+    }
+    if text.len() > EDIT_LIMIT {
+      bail!("the text is too long for the editor");
+    }
+    let editor = crate::editor::editor();
+    match edit_on_terminal(&editor, text)? {
+      crate::editor::Edited::Text(text) => Ok(Reply::Edited {
+        text: Some(text),
+        note: None,
+      }),
+      crate::editor::Edited::Kept(note) => Ok(Reply::Edited {
+        text: None,
+        note: Some(note),
+      }),
+    }
   }
 
   fn create(&self, task: &str, hint: Option<&str>) -> Result<Reply> {
     if task.trim().is_empty() {
       bail!("the task is empty");
     }
-    let meta = self.ws.create(task, hint)?;
+    let meta = self.ws().create(task, hint)?;
     Ok(Reply::Created {
       workspace: meta.name,
       branch: meta.branch,
@@ -463,11 +622,11 @@ impl Supervisor {
     }
     let model = model
       .filter(|m| !m.trim().is_empty())
-      .unwrap_or_else(|| self.setup.default_model.clone());
+      .unwrap_or_else(|| self.hs().default_model.clone());
     workspace::validate_model(&model)?;
     let queued = {
       let _guard = self.meta_lock.lock().unwrap();
-      let mut meta = self.ws.load(name)?;
+      let mut meta = self.ws().load(name)?;
       if meta.state != State::Created {
         bail!(
           "`{name}` already had a helper ({}); create a new workspace",
@@ -479,13 +638,13 @@ impl Supervisor {
         bail!("chook is shutting down");
       }
       let queued =
-        sched.running >= self.setup.max_agents || !sched.queue.is_empty();
+        sched.running >= self.hs().max_agents || !sched.queue.is_empty();
       sched.queue.push_back(name.to_string());
       sched.runs.insert(name.to_string(), Run { stop: false });
       meta.task = task.to_string();
       meta.model = Some(model.clone());
       meta.state = State::Queued;
-      self.ws.save(&meta)?;
+      self.ws().save(&meta)?;
       queued
     };
     let sup = Arc::clone(self);
@@ -500,7 +659,7 @@ impl Supervisor {
   }
 
   fn info(&self, meta: Meta) -> Info {
-    let base = self.ws.dir.join(&meta.name);
+    let base = self.ws().dir.join(&meta.name);
     Info {
       elapsed_secs: meta.elapsed_secs(),
       path: base.join(&meta.repo),
@@ -512,8 +671,8 @@ impl Supervisor {
   fn status(&self, name: Option<&str>) -> Result<Reply> {
     let _guard = self.meta_lock.lock().unwrap();
     let metas = match name {
-      Some(name) => vec![self.ws.load(name)?],
-      None => self.ws.list(),
+      Some(name) => vec![self.ws().load(name)?],
+      None => self.ws().list(),
     };
     Ok(Reply::Status {
       workspaces: metas.into_iter().map(|m| self.info(m)).collect(),
@@ -523,7 +682,7 @@ impl Supervisor {
   fn finished_meta(&self, name: &str, what: &str) -> Result<Meta> {
     let meta = {
       let _guard = self.meta_lock.lock().unwrap();
-      self.ws.load(name)?
+      self.ws().load(name)?
     };
     if meta.state.active() {
       bail!(
@@ -536,12 +695,12 @@ impl Supervisor {
 
   fn diff(&self, name: &str) -> Result<Reply> {
     let meta = self.finished_meta(name, "looking at its changes")?;
-    let diff = self.ws.diff(&meta)?;
-    let blocking = self.ws.blocking_files(&diff.files)?;
+    let diff = self.ws().diff(&meta)?;
+    let blocking = self.ws().blocking_files(&diff.files)?;
     Ok(Reply::Diff(DiffInfo {
       workspace: meta.name.clone(),
       diff,
-      into: self.ws.root_branch(),
+      into: self.ws().root_branch(),
       blocking,
       task: meta.task,
       model: meta.model,
@@ -553,12 +712,12 @@ impl Supervisor {
     if meta.state == State::Merged {
       bail!("`{name}` was merged already");
     }
-    let merged = self.ws.merge(&meta)?;
+    let merged = self.ws().merge(&meta)?;
     {
       let _guard = self.meta_lock.lock().unwrap();
-      if let Ok(mut meta) = self.ws.load(name) {
+      if let Ok(mut meta) = self.ws().load(name) {
         meta.state = State::Merged;
-        let _ = self.ws.save(&meta);
+        let _ = self.ws().save(&meta);
       }
     }
     Ok(Reply::Merged {
@@ -572,7 +731,7 @@ impl Supervisor {
   fn delete(&self, name: &str) -> Result<Reply> {
     let meta = {
       let _guard = self.meta_lock.lock().unwrap();
-      self.ws.load(name)?
+      self.ws().load(name)?
     };
     if meta.state.active() {
       bail!(
@@ -580,7 +739,7 @@ impl Supervisor {
         meta.state.name()
       );
     }
-    self.ws.delete(name)?;
+    self.ws().delete(name)?;
     Ok(Reply::Deleted {
       workspace: name.to_string(),
     })
@@ -611,9 +770,9 @@ impl Supervisor {
 
   fn update(&self, name: &str, change: impl FnOnce(&mut Meta)) {
     let _guard = self.meta_lock.lock().unwrap();
-    if let Ok(mut meta) = self.ws.load(name) {
+    if let Ok(mut meta) = self.ws().load(name) {
       change(&mut meta);
-      let _ = self.ws.save(&meta);
+      let _ = self.ws().save(&meta);
     }
   }
 
@@ -638,7 +797,7 @@ impl Supervisor {
           return;
         }
         if sched.queue.front().map(String::as_str) == Some(name)
-          && sched.running < self.setup.max_agents
+          && sched.running < self.hs().max_agents
         {
           sched.queue.pop_front();
           sched.running += 1;
@@ -660,15 +819,15 @@ impl Supervisor {
   }
 
   fn spec(&self, meta: &Meta) -> Result<LaunchSpec> {
-    let root = self.ws.repo_path(meta)?;
-    let data_dir = self.ws.data_path(&meta.name)?;
+    let root = self.ws().repo_path(meta)?;
+    let data_dir = self.ws().data_path(&meta.name)?;
     std::fs::create_dir_all(&data_dir)?;
     let model = meta.model.clone().unwrap_or_default();
     workspace::validate_model(&model)?;
     let mut args: Vec<OsString> = Vec::new();
-    if let Some(url) = &self.setup.url {
+    if let Some(url) = &self.hs().url {
       args.push(format!("--url={url}").into());
-    } else if let Some(provider) = &self.setup.provider {
+    } else if let Some(provider) = &self.hs().provider {
       args.push(format!("--provider={provider}").into());
     }
     args.push(format!("--model={model}").into());
@@ -696,7 +855,7 @@ impl Supervisor {
   fn execute(&self, name: &str) -> Outcome {
     let meta = {
       let _guard = self.meta_lock.lock().unwrap();
-      match self.ws.load(name) {
+      match self.ws().load(name) {
         Ok(meta) => meta,
         Err(e) => return Outcome::failed(format!("{e:#}")),
       }
@@ -728,7 +887,7 @@ impl Supervisor {
       })
     });
     let deadline =
-      Instant::now() + Duration::from_secs(self.setup.timeout_secs.max(1));
+      Instant::now() + Duration::from_secs(self.hs().timeout_secs.max(1));
     let status = loop {
       match child.try_wait() {
         Ok(Some(status)) => break Some(status),
@@ -747,7 +906,7 @@ impl Supervisor {
       if Instant::now() >= deadline {
         let _ = child.kill();
         let _ = child.wait();
-        let mins = self.setup.timeout_secs.div_ceil(60);
+        let mins = self.hs().timeout_secs.div_ceil(60);
         return Outcome {
           state: State::Timeout,
           summary: None,
@@ -789,7 +948,7 @@ impl Supervisor {
   fn finish(&self, name: &str, outcome: Outcome) {
     let meta = {
       let _guard = self.meta_lock.lock().unwrap();
-      self.ws.load(name).ok()
+      self.ws().load(name).ok()
     };
     let Some(meta) = meta else { return };
     let model = meta.model.clone().unwrap_or_default();
@@ -801,9 +960,9 @@ impl Supervisor {
       message
         .push_str(&format!("\n\nThe helper ended: {}.", outcome.state.name()));
     }
-    let commit_error = self.ws.commit_changes(&meta, &message).err();
-    let files = self.ws.changed_files(&meta).ok().map(|f| f.len());
-    let lock = lock_line(&self.ws.data_path(name).unwrap_or_default());
+    let commit_error = self.ws().commit_changes(&meta, &message).err();
+    let files = self.ws().changed_files(&meta).ok().map(|f| f.len());
+    let lock = lock_line(&self.ws().data_path(name).unwrap_or_default());
     self.update(name, |m| {
       m.state = outcome.state;
       m.finished = Some(Local::now());
@@ -859,6 +1018,95 @@ fn last_error(log: &Path) -> Option<String> {
     .rev()
     .find_map(|l| l.strip_prefix("error: "))
     .map(|e| clip(e.trim(), 300))
+}
+
+/// Most bytes of text that go to the editor.
+const EDIT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Runs the editor with the terminal as its stdin, stdout and stderr, in
+/// the parent's process group, which is the one in the foreground: the
+/// supervisor's own group is in the background, where reading the
+/// terminal or switching it to raw mode would stop the editor.
+#[cfg(unix)]
+fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
+  use std::os::unix::process::CommandExt;
+  let tty = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open("/dev/tty")
+    .context("there is no terminal for the editor")?;
+  // SAFETY: getppid and getpgid only read process information.
+  let group = unsafe { libc::getpgid(libc::getppid()) };
+  crate::editor::edit_with(editor, text, |cmd| {
+    cmd
+      .stdin(Stdio::from(tty.try_clone()?))
+      .stdout(Stdio::from(tty.try_clone()?))
+      .stderr(Stdio::from(tty.try_clone()?));
+    if group > 0 {
+      cmd.process_group(group);
+    }
+    Ok(())
+  })
+}
+
+#[cfg(not(unix))]
+fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
+  crate::editor::edit(editor, text)
+}
+
+/// Keeps a login: the key in the key store, the settings in the user
+/// config. Everything is checked first.
+fn save_login(req: &crate::login::SaveLogin) -> Result<Reply> {
+  crate::keystore::check_name(&req.provider)
+    .map_err(|why| anyhow!("bad provider name: {why}"))?;
+  if let Some(url) = &req.url {
+    crate::login::check_url(url).map_err(|why| anyhow!("bad url: {why}"))?;
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+      bail!("bad url");
+    }
+  }
+  if let Some(model) = &req.model {
+    workspace::validate_model(model)?;
+  }
+  if req.key.trim().is_empty()
+    || req.key.len() > 8192
+    || req.key.chars().any(char::is_control)
+  {
+    bail!("bad key");
+  }
+  let file = crate::config::load_file_config()?;
+  let store = crate::keystore::Store::from_config(&file);
+  let path = crate::config::config_path();
+  let messages =
+    crate::login::save_login_now(&store, path.as_deref(), &file, req)?;
+  Ok(Reply::LoginSaved { messages })
+}
+
+/// Appends a permanent rule to the user config, after checking it.
+fn add_rule(class: &str, glob: Option<&str>, policy: &str) -> Result<Reply> {
+  use crate::permissions::{Policy, Source, parse_rule};
+  let policy = Policy::parse(policy)
+    .ok_or_else(|| anyhow!("unknown policy `{policy}`"))?;
+  let text = match glob {
+    Some(g) => format!("{class}:{g}"),
+    None => class.to_string(),
+  };
+  if let Some(g) = glob
+    && g.split(['/', '\\']).any(|c| c == "..")
+  {
+    bail!("`..` is not allowed in a rule");
+  }
+  let rule =
+    parse_rule(&text, policy, Source::Session, dirs::home_dir().as_deref())
+      .map_err(|e| anyhow!("{e}"))?;
+  let path =
+    crate::config::config_path().context("this system has no config folder")?;
+  let already = !crate::config::add_rule_at(&path, &rule)?;
+  Ok(Reply::RuleAdded {
+    rule: rule.as_toml(),
+    file: path,
+    already,
+  })
 }
 
 /// How the helper says it was confined, from its startup line
@@ -945,6 +1193,58 @@ impl Client {
     }
   }
 
+  /// Ctrl+G: the edited text, or why the input stays as it was.
+  pub fn run_editor(&mut self, text: &str) -> Result<Result<String, String>> {
+    match self.call(&Request::RunEditor {
+      text: text.to_string(),
+    })? {
+      Reply::Edited {
+        text: Some(text), ..
+      } => Ok(Ok(text)),
+      Reply::Edited { note, .. } => Ok(Err(
+        note.unwrap_or_else(|| "your input is unchanged".into()),
+      )),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Keeps a login; the lines say what was done.
+  pub fn save_login(
+    &mut self,
+    req: &crate::login::SaveLogin,
+  ) -> Result<Vec<String>> {
+    match self.call(&Request::SaveLogin {
+      provider: req.provider.clone(),
+      url: req.url.clone(),
+      model: req.model.clone(),
+      key: req.key.clone(),
+      make_default: req.make_default,
+    })? {
+      Reply::LoginSaved { messages } => Ok(messages),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Appends a rule to the user config: (the rule as written, the file,
+  /// whether it was there already).
+  pub fn add_rule(
+    &mut self,
+    rule: &crate::permissions::Rule,
+  ) -> Result<(String, PathBuf, bool)> {
+    match self.call(&Request::AddRule {
+      class: rule.class.name().to_string(),
+      glob: rule.glob.clone(),
+      policy: rule.policy.name().to_string(),
+    })? {
+      Reply::RuleAdded {
+        rule,
+        file,
+        already,
+      } => Ok((rule, file, already)),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Asks the supervisor to stop its helpers and exit, and waits a little
   /// for it.
   pub fn shutdown(&mut self) {
@@ -994,6 +1294,21 @@ mod tests {
       },
       Request::Delete {
         workspace: "p-fix".into(),
+      },
+      Request::RunEditor {
+        text: "draft\nmore".into(),
+      },
+      Request::SaveLogin {
+        provider: "gw".into(),
+        url: Some("https://gw.example/v1".into()),
+        model: None,
+        key: "sk-x".into(),
+        make_default: true,
+      },
+      Request::AddRule {
+        class: "edit".into(),
+        glob: Some("src/main.rs".into()),
+        policy: "allow".into(),
       },
       Request::Shutdown,
     ];

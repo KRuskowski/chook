@@ -17,6 +17,8 @@ pub enum Action {
   Editor(String),
   /// Clear the screen (Ctrl+L).
   ClearScreen,
+  /// Switch to the next permission mode (Shift+Tab).
+  CycleMode,
 }
 
 /// Completion candidates shown under the box.
@@ -104,14 +106,22 @@ impl Input {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    // Tab cycles through completions; any other key ends that.
+    // Tab cycles through completions (Shift+Tab backwards); any other
+    // key ends that. Without completions, Shift+Tab switches the mode.
+    // Terminals send Shift+Tab as BackTab; some, through the keyboard
+    // protocol, as Tab with Shift.
+    let back_tab =
+      key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift);
     match key.code {
-      KeyCode::Tab => {
-        self.tab(complete, 1);
+      _ if back_tab && self.completion.is_none() => {
+        return Action::CycleMode;
+      }
+      _ if back_tab => {
+        self.tab(complete, -1);
         return Action::None;
       }
-      KeyCode::BackTab => {
-        self.tab(complete, -1);
+      KeyCode::Tab => {
+        self.tab(complete, 1);
         return Action::None;
       }
       KeyCode::Esc if self.completion.is_some() => {
@@ -493,6 +503,26 @@ mod tests {
     b.typed(" ");
     assert!(b.input.completion.is_none());
     assert_eq!(b.text(), "/model ");
+  }
+
+  #[test]
+  fn shift_tab_switches_the_mode_unless_completing() {
+    let mut b = Box::new(&[]);
+    b.typed("draft");
+    let back = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(b.press(back), Action::CycleMode);
+    // The keyboard protocol path: Tab with Shift.
+    let shift_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+    assert_eq!(b.press(shift_tab), Action::CycleMode);
+    assert_eq!(b.text(), "draft", "the text stays");
+    // While completions are shown, it goes back through them.
+    b.press(ctrl('u'));
+    b.typed("/mo");
+    b.press(key(KeyCode::Tab));
+    b.press(key(KeyCode::Tab));
+    assert_eq!(b.text(), "/model");
+    assert_eq!(b.press(back), Action::None);
+    assert_eq!(b.text(), "/models");
   }
 
   #[test]

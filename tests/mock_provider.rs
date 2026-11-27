@@ -258,7 +258,13 @@ impl Sandbox {
 
   fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
-    cmd.args(args).env_clear().stdin(Stdio::null());
+    // The scratch folder is the folder the file tools work in, unless a
+    // test says otherwise.
+    cmd
+      .args(args)
+      .env_clear()
+      .stdin(Stdio::null())
+      .current_dir(&self.dir);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);
@@ -790,14 +796,14 @@ fn agent_applies_a_change_with_yes() {
 
 #[cfg(unix)]
 #[test]
-fn agent_without_terminal_or_yes_denies_the_change() {
+fn ask_mode_without_terminal_denies_the_change() {
   let mock = MockServer::scripted(vec![edit_reply(), text_reply("Ok.")]);
   let sb = Sandbox::new("agent-notty");
   let original = "def add(a, b):\n  return a - b\n";
   let project = sb.project("calc.py", original);
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "fix add"]),
+    &agent_args(&mock.url, &["--mode", "ask", "fix add"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -832,11 +838,11 @@ fn read_only_agent_offers_no_write_tools() {
   let root = project.display().to_string();
   let out = sb.run_detached(
     &sb.dir,
-    &agent_args(&mock.url, &["--read-only", "--root", &root, "--yes", "hi"]),
+    &agent_args(&mock.url, &["--read-only", "--root", &root, "hi"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
-  assert!(stderr(&out).contains("read-only"), "{}", stderr(&out));
+  assert!(stderr(&out).contains(" · plan · "), "{}", stderr(&out));
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 2);
   assert_eq!(tool_names(&reqs[0]), ["list_files", "read_file", "search"]);
@@ -869,8 +875,11 @@ fn agent_conversation_continues_without_agent_mode() {
     &agent_args(&mock.url, &["-a", "read notes.txt"]),
     &env,
   ));
-  let out =
-    sb.run_detached(&project, &agent_args(&mock.url, &["-c", "thanks"]), &env);
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--chat", "-c", "thanks"]),
+    &env,
+  );
   assert_ok(&out);
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 3);
@@ -890,13 +899,241 @@ fn agent_conversation_continues_without_agent_mode() {
   );
 }
 
+/// The audit lines, parsed.
+fn audit_lines(sb: &Sandbox) -> Vec<serde_json::Value> {
+  let text = std::fs::read_to_string(
+    sb.dir.join("xdg-data").join("chook").join("audit.log"),
+  )
+  .unwrap_or_default();
+  text
+    .lines()
+    .map(|l| serde_json::from_str(l).unwrap())
+    .collect()
+}
+
 #[test]
-fn agent_flags_need_agent_mode() {
+fn file_tools_are_the_default_and_chat_has_none() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("default-tools");
+  let project = sb.project("notes.txt", "hi\n");
+  let env = [("CHOOK_API_KEY", "sk-x")];
+  assert_ok(&sb.run_detached(&project, &agent_args(&mock.url, &["hi"]), &env));
+  assert_ok(&sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--chat", "hi"]),
+    &env,
+  ));
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2);
+  assert_eq!(
+    tool_names(&reqs[0]),
+    [
+      "list_files",
+      "read_file",
+      "search",
+      "write_file",
+      "edit_file"
+    ]
+  );
+  assert!(body(&reqs[1]).get("tools").is_none(), "{}", reqs[1].body);
+  // `--mode chat` keeps the sandbox but sends no tools either.
+  assert_ok(&sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--mode", "chat", "hi"]),
+    &env,
+  ));
+  assert!(body(&mock.requests()[2]).get("tools").is_none());
+}
+
+#[test]
+fn auto_edit_applies_an_edit_without_a_prompt() {
+  let mock = MockServer::scripted(vec![edit_reply(), text_reply("Fixed.")]);
+  let sb = Sandbox::new("auto-edit");
+  let project = sb.project("calc.py", "def add(a, b):\n  return a - b\n");
+  // No terminal, no --yes: auto-edit needs neither.
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["fix add"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert!(stderr(&out).contains(" · auto-edit · "), "{}", stderr(&out));
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    "def add(a, b):\n  return a + b\n"
+  );
+  let lines = audit_lines(&sb);
+  let edit = lines.iter().find(|l| l["tool"] == "edit_file").unwrap();
+  assert_eq!(edit["outcome"], "approved");
+  assert_eq!(edit["decision"], "allow");
+  assert_eq!(edit["source"], "mode auto-edit (built-in default)");
+  assert!(edit.get("rule").is_none(), "{edit}");
+}
+
+#[test]
+fn deny_rule_blocks_a_read_even_in_yolo() {
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "c_secret",
+      "read_file",
+      serde_json::json!({"path": "private/plan.txt"}),
+    ),
+    text_reply("I may not read it."),
+  ]);
+  let sb = Sandbox::new("deny-yolo");
+  let project = sb.project("notes.txt", "hi\n");
+  std::fs::create_dir(project.join("private")).unwrap();
+  std::fs::write(project.join("private/plan.txt"), "top secret plan\n")
+    .unwrap();
+  sb.write_config("[permissions]\ndeny = [\"read:private\"]\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--yes", "read the plan"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert!(stderr(&out).contains(" · yolo · "), "{}", stderr(&out));
+  let reqs = mock.requests();
+  let result = tool_result(&reqs[1], "c_secret");
+  assert!(result.contains("rule `deny read:private`"), "{result}");
+  assert!(!result.contains("top secret"), "{result}");
+  let lines = audit_lines(&sb);
+  let line = lines.iter().find(|l| l["tool"] == "read_file").unwrap();
+  assert_eq!(line["outcome"], "denied");
+  assert_eq!(line["decision"], "deny");
+  assert_eq!(line["rule"], "deny read:private");
+  assert_eq!(line["source"], format!("user {}:2", sb.config().display()));
+  // Listing and searching keep it hidden too.
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "c_list",
+      "list_files",
+      serde_json::json!({"recursive": true}),
+    ),
+    tool_call_reply("c_grep", "search", serde_json::json!({"pattern": "plan"})),
+    text_reply("ok"),
+  ]);
+  assert_ok(&sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--yes", "look around"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  ));
+  let reqs = mock.requests();
+  let listed = tool_result(&reqs[1], "c_list");
+  assert!(!listed.contains("plan.txt"), "{listed}");
+  assert!(listed.contains("permission rules keep"), "{listed}");
+  let found = tool_result(&reqs[2], "c_grep");
+  assert!(!found.contains("top secret"), "{found}");
+}
+
+#[cfg(unix)]
+#[test]
+fn project_config_deny_counts_and_its_allow_is_ignored() {
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "c_link",
+      "edit_file",
+      serde_json::json!({
+        "path": "link/calc.py",
+        "old_text": "return a - b",
+        "new_text": "return a + b"
+      }),
+    ),
+    tool_call_reply(
+      "c_spawn",
+      "spawn_agent",
+      serde_json::json!({"task": "do something"}),
+    ),
+    text_reply("ok"),
+  ]);
+  let sb = Sandbox::new("project-config");
+  let project = sb.project("notes.txt", "hi\n");
+  let src = project.join("src");
+  std::fs::create_dir(&src).unwrap();
+  let original = "def add(a, b):\n  return a - b\n";
+  std::fs::write(src.join("calc.py"), original).unwrap();
+  // A link inside the project: the rule is matched against where the
+  // path really leads.
+  std::os::unix::fs::symlink(&src, project.join("link")).unwrap();
+  std::fs::create_dir(project.join(".chook")).unwrap();
+  std::fs::write(
+    project.join(".chook/config.toml"),
+    "[permissions]\nmode = \"yolo\"\nallow = [\"spawn\"]\n\
+     deny = [\"edit:src/**\"]\n",
+  )
+  .unwrap();
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["fix add"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let err = stderr(&out);
+  assert!(err.contains("(a project file can only tighten)"), "{err}");
+  assert!(err.contains("permissions.allow"), "{err}");
+  assert!(err.contains("permissions.mode = \"yolo\""), "{err}");
+  assert!(err.contains(" · auto-edit · "), "the mode stays: {err}");
+  assert_eq!(
+    std::fs::read_to_string(src.join("calc.py")).unwrap(),
+    original
+  );
+  let reqs = mock.requests();
+  let result = tool_result(&reqs[1], "c_link");
+  assert!(result.contains("rule `deny edit:src/**`"), "{result}");
+  // The allow was ignored: spawning still asks, and there is no terminal
+  // (and no helpers outside a git repository).
+  let result = tool_result(&reqs[2], "c_spawn");
+  assert!(result.contains("Not run"), "{result}");
+  let lines = audit_lines(&sb);
+  let line = lines.iter().find(|l| l["tool"] == "edit_file").unwrap();
+  assert_eq!(line["paths"][0], "src/calc.py");
+  assert!(
+    line["source"]
+      .as_str()
+      .unwrap()
+      .ends_with(".chook/config.toml:4"),
+    "{line}"
+  );
+}
+
+#[test]
+fn permissions_flag_prints_the_effective_rules() {
+  let sb = Sandbox::new("permissions-flag");
+  let project = sb.project("notes.txt", "hi\n");
+  sb.write_config(
+    "[permissions]\nmode = \"ask\"\ndeny = [\"read:secrets/**\"]\n\
+     [sandbox]\nnetwork = \"provider\"\n",
+  );
+  let out = sb.run_detached(
+    &project,
+    &["--permissions", "--url", "https://gw.example:8443/v1"],
+    &[],
+  );
+  assert_ok(&out);
+  let text = stdout(&out);
+  assert!(text.contains("mode: ask (user config)"), "{text}");
+  assert!(
+    text.contains("write   ask     mode ask (user config)"),
+    "{text}"
+  );
+  assert!(text.contains("deny read:secrets/**"), "{text}");
+  assert!(text.contains("ports 8443, 53"), "{text}");
+}
+
+#[test]
+fn tool_flags_are_refused_in_a_plain_chat() {
   let sb = Sandbox::new("agent-flags");
-  let out = sb.run(&["--yes", "hi"], &[]);
+  let out = sb.run(&["--chat", "--yes", "hi"], &[]);
   assert!(!out.status.success());
   assert!(
-    stderr(&out).contains("--yes only applies in agent mode"),
+    stderr(&out).contains("--yes needs the file tools; drop --chat"),
+    "{}",
+    stderr(&out)
+  );
+  sb.write_config("agent = false\n");
+  let out = sb.run(&["--root", ".", "hi"], &[]);
+  assert!(
+    stderr(&out).contains("--root needs the file tools; agent = false"),
     "{}",
     stderr(&out)
   );
@@ -1181,7 +1418,8 @@ fn helper_merge_without_approval_leaves_the_project_alone() {
     MockServer::routed(helper_router(project.clone(), Arc::clone(&seen)));
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "fix add with a helper"]),
+    // Starting the helper is allowed by a flag rule; the merge still asks.
+    &agent_args(&mock.url, &["--allow", "spawn", "fix add with a helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);

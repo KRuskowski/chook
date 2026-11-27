@@ -1,0 +1,1213 @@
+//! Permissions: what the model may do without asking, what needs a yes,
+//! and what is never allowed.
+//!
+//! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
+//! `edit`, `spawn`, `merge`, `exec` (programs started on the user's
+//! behalf, such as the editor) and `net` (reserved for a future web tool).
+//! The session's *mode* ([`Mode`]) gives every class a default policy
+//! (allow, ask or deny); *rules* override it for a whole class or for
+//! paths matching a glob.
+//!
+//! A rule is written `"<class>"` or `"<class>:<glob>"` and sits in one of
+//! the lists `allow`, `ask` or `deny`. Path globs are relative to the
+//! project folder (`src/**`), or absolute (`/srv/data/**`, `~/notes/**`)
+//! for the extra folders of `[sandbox]`. `*` and `?` stay within one path
+//! component, `**` spans any number of them, and a glob also covers
+//! everything below a folder it matches. Globs are always matched against
+//! the canonical path the sandbox resolved (links followed), never against
+//! what the model wrote. For `spawn` and `merge` the glob is matched
+//! against the helper's name, for `exec` against the program (`editor`).
+//!
+//! How a call is decided ([`Permissions::decide`]):
+//!
+//! 1. A matching `deny` rule from any source refuses it.
+//! 2. Otherwise the first layer with a matching rule decides, in this
+//!    order: rules given as flags, rules from this session (an `s` at a
+//!    prompt, the `/permissions` dialog), then the config files (user and
+//!    project together). Within a layer `ask` beats `allow`.
+//! 3. Otherwise the mode's default applies (see [`Mode::default_policy`]).
+//!
+//! So a session or flag rule can loosen an `ask` from a config file (that
+//! is what answering `s` does), but nothing loosens a `deny`.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use clap::ValueEnum;
+use globset::{GlobBuilder, GlobMatcher};
+use serde::Deserialize;
+
+/// Longest rule accepted, in bytes.
+const RULE_MAX: usize = 1024;
+
+/// What a tool call does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+  /// `read_file`, `list_files`, `search`.
+  Read,
+  /// `write_file`.
+  Write,
+  /// `edit_file`.
+  Edit,
+  /// `spawn_agent`.
+  Spawn,
+  /// `request_merge`.
+  Merge,
+  /// Programs the supervisor starts on the user's behalf (the editor).
+  Exec,
+  /// Reserved for a future web tool.
+  Net,
+}
+
+impl Class {
+  pub const ALL: [Class; 7] = [
+    Class::Read,
+    Class::Write,
+    Class::Edit,
+    Class::Spawn,
+    Class::Merge,
+    Class::Exec,
+    Class::Net,
+  ];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      Class::Read => "read",
+      Class::Write => "write",
+      Class::Edit => "edit",
+      Class::Spawn => "spawn",
+      Class::Merge => "merge",
+      Class::Exec => "exec",
+      Class::Net => "net",
+    }
+  }
+
+  pub fn parse(name: &str) -> Option<Class> {
+    Class::ALL.into_iter().find(|c| c.name() == name)
+  }
+
+  /// The class of a tool; `None` for tools that need no permission
+  /// (`agent_status`, `wait_agents`, `agent_diff`).
+  pub fn of_tool(tool: &str) -> Option<Class> {
+    match tool {
+      "read_file" | "list_files" | "search" => Some(Class::Read),
+      "write_file" => Some(Class::Write),
+      "edit_file" => Some(Class::Edit),
+      "spawn_agent" => Some(Class::Spawn),
+      "request_merge" => Some(Class::Merge),
+      _ => None,
+    }
+  }
+
+  /// True when the class's globs are paths (otherwise names).
+  pub fn has_paths(self) -> bool {
+    matches!(self, Class::Read | Class::Write | Class::Edit)
+  }
+
+  /// What the class covers, for help texts.
+  pub fn about(self) -> &'static str {
+    match self {
+      Class::Read => "read_file, list_files, search",
+      Class::Write => "write_file",
+      Class::Edit => "edit_file",
+      Class::Spawn => "spawn_agent (helper agents)",
+      Class::Merge => "request_merge (merging a helper's work)",
+      Class::Exec => "programs chook starts for you (the editor)",
+      Class::Net => "reserved for a future web tool",
+    }
+  }
+}
+
+impl fmt::Display for Class {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.name())
+  }
+}
+
+/// What happens to a call.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+  Allow,
+  Ask,
+  Deny,
+}
+
+impl Policy {
+  pub const ALL: [Policy; 3] = [Policy::Allow, Policy::Ask, Policy::Deny];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      Policy::Allow => "allow",
+      Policy::Ask => "ask",
+      Policy::Deny => "deny",
+    }
+  }
+
+  pub fn parse(name: &str) -> Option<Policy> {
+    Policy::ALL.into_iter().find(|p| p.name() == name)
+  }
+}
+
+impl fmt::Display for Policy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.name())
+  }
+}
+
+/// How much the model may do without asking.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+  /// No tools are sent: a plain chat.
+  Chat,
+  /// Read-only: list, read and search.
+  Plan,
+  /// Reads inside the project are free; every change asks.
+  Ask,
+  /// Changes inside the project apply without asking; helpers and
+  /// merges still ask.
+  #[default]
+  AutoEdit,
+  /// Everything without asking (the sandbox still applies).
+  Yolo,
+}
+
+impl Mode {
+  pub const ALL: [Mode; 5] = [
+    Mode::Chat,
+    Mode::Plan,
+    Mode::Ask,
+    Mode::AutoEdit,
+    Mode::Yolo,
+  ];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      Mode::Chat => "chat",
+      Mode::Plan => "plan",
+      Mode::Ask => "ask",
+      Mode::AutoEdit => "auto-edit",
+      Mode::Yolo => "yolo",
+    }
+  }
+
+  pub fn parse(name: &str) -> Option<Mode> {
+    let name = name.trim().to_ascii_lowercase().replace('_', "-");
+    match name.as_str() {
+      "autoedit" | "auto" => Some(Mode::AutoEdit),
+      other => Mode::ALL.into_iter().find(|m| m.name() == other),
+    }
+  }
+
+  /// One line about the mode.
+  pub fn about(self) -> &'static str {
+    match self {
+      Mode::Chat => "no file tools, a plain chat",
+      Mode::Plan => "read-only: list, read and search",
+      Mode::Ask => "reads are free, every change asks",
+      Mode::AutoEdit => {
+        "changes inside the folder apply without asking; helpers ask"
+      }
+      Mode::Yolo => "everything without asking (the sandbox still applies)",
+    }
+  }
+
+  /// 0 for the strictest mode.
+  fn rank(self) -> u8 {
+    match self {
+      Mode::Chat => 0,
+      Mode::Plan => 1,
+      Mode::Ask => 2,
+      Mode::AutoEdit => 3,
+      Mode::Yolo => 4,
+    }
+  }
+
+  /// True when `self` allows less than `other`.
+  pub fn tighter_than(self, other: Mode) -> bool {
+    self.rank() < other.rank()
+  }
+
+  /// The next mode for Shift+Tab: towards stricter modes first, so one
+  /// stray key press never makes the session more permissive; after
+  /// `chat` comes `yolo`, then `auto-edit` again.
+  pub fn next(self) -> Mode {
+    match self {
+      Mode::AutoEdit => Mode::Ask,
+      Mode::Ask => Mode::Plan,
+      Mode::Plan => Mode::Chat,
+      Mode::Chat => Mode::Yolo,
+      Mode::Yolo => Mode::AutoEdit,
+    }
+  }
+
+  /// The policy for `class` when no rule matches. `outside` is true for
+  /// paths in an extra folder of `[sandbox]` rather than the project.
+  pub fn default_policy(self, class: Class, outside: bool) -> Policy {
+    use Policy::{Allow, Ask, Deny};
+    match (self, class) {
+      // The user's own actions (Ctrl+G) are never the model's.
+      (_, Class::Exec) => Allow,
+      (Mode::Chat, _) => Deny,
+      (Mode::Yolo, _) => Allow,
+      (Mode::Plan, Class::Read) => Allow,
+      (Mode::Plan, _) => Deny,
+      (Mode::Ask, Class::Read) if outside => Ask,
+      (Mode::Ask, Class::Read) => Allow,
+      (Mode::Ask, _) => Ask,
+      (Mode::AutoEdit, Class::Read) => Allow,
+      (Mode::AutoEdit, Class::Write | Class::Edit) if outside => Ask,
+      (Mode::AutoEdit, Class::Write | Class::Edit) => Allow,
+      (Mode::AutoEdit, _) => Ask,
+    }
+  }
+}
+
+impl fmt::Display for Mode {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.name())
+  }
+}
+
+/// Where the session's mode came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+  /// Nothing chose one: `auto-edit`.
+  Default,
+  /// `[permissions] mode` in the user config.
+  User,
+  /// `[permissions] mode` in the project's `.chook/config.toml`.
+  Project,
+  /// `--mode`, `--read-only`, `--yes` or `--chat`.
+  Flag,
+  /// Shift+Tab, `/mode` or `/agent` in this session.
+  Session,
+}
+
+impl Origin {
+  pub fn describe(self) -> &'static str {
+    match self {
+      Origin::Default => "built-in default",
+      Origin::User => "user config",
+      Origin::Project => "project config",
+      Origin::Flag => "command line",
+      Origin::Session => "set in this session",
+    }
+  }
+}
+
+/// Where a rule came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+  /// The user config file, with the line of the rule.
+  User { file: PathBuf, line: Option<usize> },
+  /// The project's `.chook/config.toml`.
+  Project { file: PathBuf, line: Option<usize> },
+  /// An answer at a prompt or the `/permissions` dialog.
+  Session,
+  /// `--allow`, `--ask` or `--deny`.
+  Flag,
+}
+
+impl Source {
+  /// `user`, `project`, `session` or `flag`.
+  pub fn kind(&self) -> &'static str {
+    match self {
+      Source::User { .. } => "user",
+      Source::Project { .. } => "project",
+      Source::Session => "session",
+      Source::Flag => "flag",
+    }
+  }
+
+  /// 0 for flags, 1 for this session, 2 for the config files.
+  fn layer(&self) -> usize {
+    match self {
+      Source::Flag => 0,
+      Source::Session => 1,
+      Source::User { .. } | Source::Project { .. } => 2,
+    }
+  }
+}
+
+impl fmt::Display for Source {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Source::User { file, line } | Source::Project { file, line } => {
+        write!(f, "{} {}", self.kind(), file.display())?;
+        if let Some(line) = line {
+          write!(f, ":{line}")?;
+        }
+        Ok(())
+      }
+      Source::Session => f.write_str("session"),
+      Source::Flag => f.write_str("flag"),
+    }
+  }
+}
+
+/// A compiled glob of a rule.
+#[derive(Debug, Clone)]
+enum Pattern {
+  /// Relative to the project folder.
+  Relative(GlobMatcher),
+  /// An absolute path glob (also `~/...`), already expanded.
+  Absolute(GlobMatcher),
+  /// A helper or program name.
+  Name(GlobMatcher),
+}
+
+/// One `allow`, `ask` or `deny` entry.
+#[derive(Debug, Clone)]
+pub struct Rule {
+  pub policy: Policy,
+  pub class: Class,
+  /// The glob as written, if any.
+  pub glob: Option<String>,
+  pattern: Option<Pattern>,
+  pub source: Source,
+}
+
+impl Rule {
+  /// `edit:src/**` or `spawn`, as written in a config file.
+  pub fn text(&self) -> String {
+    match &self.glob {
+      Some(glob) => format!("{}:{glob}", self.class),
+      None => self.class.to_string(),
+    }
+  }
+
+  /// `deny read:secrets/**`.
+  pub fn describe(&self) -> String {
+    format!("{} {}", self.policy, self.text())
+  }
+
+  /// How the rule looks in a config file: `allow = ["edit:src/main.rs"]`.
+  pub fn as_toml(&self) -> String {
+    format!(
+      "{} = [{}]",
+      self.policy,
+      toml_edit::Value::from(self.text()).to_string().trim()
+    )
+  }
+
+  /// True when the rule has no glob and so covers the whole class.
+  pub fn class_wide(&self) -> bool {
+    self.pattern.is_none()
+  }
+
+  fn matches(&self, class: Class, subject: &Subject) -> bool {
+    if self.class != class {
+      return false;
+    }
+    let Some(pattern) = &self.pattern else {
+      return true;
+    };
+    match (pattern, subject) {
+      (Pattern::Relative(m), Subject::Path { rel: Some(rel), .. }) => {
+        matches_or_ancestor(m, rel)
+      }
+      (Pattern::Absolute(m), Subject::Path { abs, .. }) => {
+        matches_or_ancestor(m, &slashed(abs))
+      }
+      (Pattern::Name(m), Subject::Name(name)) => m.is_match(name),
+      _ => false,
+    }
+  }
+}
+
+/// True when `m` matches `path` or one of the folders above it, so that
+/// `secrets` covers `secrets/a/b.txt`.
+fn matches_or_ancestor(m: &GlobMatcher, path: &str) -> bool {
+  let mut current = path;
+  loop {
+    if m.is_match(current) {
+      return true;
+    }
+    match current.rfind('/') {
+      Some(0) if current.len() > 1 => current = "/",
+      Some(i) if i > 0 => current = &current[..i],
+      _ => return false,
+    }
+  }
+}
+
+/// A path as a `/`-separated string.
+fn slashed(path: &Path) -> String {
+  let text = path.to_string_lossy();
+  if cfg!(windows) {
+    // Canonical paths on Windows carry the verbatim prefix `\\?\`.
+    let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
+    text.replace('\\', "/")
+  } else {
+    text.into_owned()
+  }
+}
+
+/// What a call touches.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject<'a> {
+  /// Nothing in particular (a whole class).
+  None,
+  /// A canonical path; `rel` is its path relative to the project folder
+  /// (with `/`), or `None` when it lies in an extra folder.
+  Path { rel: Option<&'a str>, abs: &'a Path },
+  /// A helper or program name.
+  Name(&'a str),
+}
+
+impl Subject<'_> {
+  fn outside(&self) -> bool {
+    matches!(self, Subject::Path { rel: None, .. })
+  }
+}
+
+/// The outcome of [`Permissions::decide`], with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+  pub policy: Policy,
+  /// The rule that decided, e.g. `deny read:secrets/**`; `None` for the
+  /// mode's default.
+  pub rule: Option<String>,
+  /// Where that rule came from (`user /home/me/.config/chook/config.toml:4`,
+  /// `session`), or the mode and where it came from (`mode auto-edit
+  /// (built-in default)`).
+  pub source: String,
+}
+
+impl Verdict {
+  /// `rule deny read:secrets/** (user ~/.config/chook/config.toml:4)` or
+  /// `mode auto-edit (built-in default)`.
+  pub fn why(&self) -> String {
+    match &self.rule {
+      Some(rule) => format!("rule `{rule}` ({})", self.source),
+      None => self.source.clone(),
+    }
+  }
+}
+
+/// A rule that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleError(pub String);
+
+impl fmt::Display for RuleError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl std::error::Error for RuleError {}
+
+/// Parses one rule (`"edit:src/**"`). `home` expands `~/`.
+pub fn parse_rule(
+  text: &str,
+  policy: Policy,
+  source: Source,
+  home: Option<&Path>,
+) -> Result<Rule, RuleError> {
+  let err = |m: String| Err(RuleError(m));
+  let text = text.trim();
+  if text.is_empty() {
+    return err(
+      "the rule is empty; write \"<class>\" or \"<class>:<glob>\"".into(),
+    );
+  }
+  if text.len() > RULE_MAX {
+    return err(format!("the rule is longer than {RULE_MAX} bytes"));
+  }
+  if text.chars().any(char::is_control) {
+    return err("the rule contains a control character".into());
+  }
+  let (class_name, glob) = match text.split_once(':') {
+    Some((c, g)) => (c.trim(), Some(g.trim())),
+    None => (text, None),
+  };
+  let Some(class) = Class::parse(class_name) else {
+    let names = Class::ALL.map(Class::name);
+    let hint = crate::config::closest(class_name, names)
+      .map(|n| format!("did you mean `{n}`? "))
+      .unwrap_or_default();
+    return err(format!(
+      "`{class_name}` is not a permission class; {hint}use one of {}",
+      names.join(", ")
+    ));
+  };
+  let Some(glob) = glob else {
+    return Ok(Rule {
+      policy,
+      class,
+      glob: None,
+      pattern: None,
+      source,
+    });
+  };
+  if glob.is_empty() {
+    return err(format!(
+      "nothing after `{class_name}:`; write `{class_name}` for the whole \
+       class"
+    ));
+  }
+  let pattern = if class.has_paths() {
+    path_pattern(glob, home)?
+  } else {
+    if glob.contains('/') || glob.contains('\\') {
+      return err(format!(
+        "`{class_name}` rules match names, not paths (got `{glob}`)"
+      ));
+    }
+    Pattern::Name(compile(glob, false)?)
+  };
+  Ok(Rule {
+    policy,
+    class,
+    glob: Some(glob.to_string()),
+    pattern: Some(pattern),
+    source,
+  })
+}
+
+fn compile(glob: &str, paths: bool) -> Result<GlobMatcher, RuleError> {
+  GlobBuilder::new(glob)
+    .literal_separator(paths)
+    .build()
+    .map(|g| g.compile_matcher())
+    .map_err(|e| RuleError(format!("bad glob `{glob}`: {}", e.kind())))
+}
+
+/// True for `/x`, `C:/x`, `C:\x` and `\\server\x`.
+fn is_absolute(glob: &str) -> bool {
+  let b = glob.as_bytes();
+  glob.starts_with('/')
+    || (cfg!(windows)
+      && (glob.starts_with("\\\\")
+        || (b.len() > 2
+          && b[0].is_ascii_alphabetic()
+          && b[1] == b':'
+          && (b[2] == b'/' || b[2] == b'\\'))))
+}
+
+fn path_pattern(glob: &str, home: Option<&Path>) -> Result<Pattern, RuleError> {
+  let glob = if cfg!(windows) {
+    glob.replace('\\', "/")
+  } else {
+    glob.to_string()
+  };
+  let expanded = if glob == "~" || glob.starts_with("~/") {
+    let Some(home) = home else {
+      return Err(RuleError(
+        "`~` cannot be expanded: this system has no home folder".into(),
+      ));
+    };
+    let home = std::fs::canonicalize(home).unwrap_or(home.to_path_buf());
+    let rest = glob.trim_start_matches('~').trim_start_matches('/');
+    let mut text = slashed(&home);
+    if !rest.is_empty() {
+      text = format!("{}/{rest}", text.trim_end_matches('/'));
+    }
+    Some(text)
+  } else if is_absolute(&glob) {
+    Some(canonical_prefix(&glob))
+  } else {
+    None
+  };
+  match expanded {
+    Some(abs) => Ok(Pattern::Absolute(compile(&abs, true)?)),
+    None => {
+      let rel = glob.strip_prefix("./").unwrap_or(&glob);
+      if rel.split('/').any(|c| c == "..") {
+        return Err(RuleError(format!(
+          "`{glob}`: `..` is not allowed; path globs are relative to the \
+           project folder, or absolute (`/...`, `~/...`)"
+        )));
+      }
+      Ok(Pattern::Relative(compile(rel, true)?))
+    }
+  }
+}
+
+/// `glob` with its leading folders that contain no glob characters
+/// replaced by their canonical form, so that `/home/me/x/**` still
+/// matches when `/home` is a link.
+fn canonical_prefix(glob: &str) -> String {
+  let special = |c: char| "*?[]{}\\".contains(c);
+  let parts: Vec<&str> = glob.split('/').collect();
+  let literal = parts.iter().take_while(|p| !p.contains(special)).count();
+  for n in (1..=literal).rev() {
+    let prefix = parts[..n].join("/");
+    let prefix = if prefix.is_empty() { "/" } else { &prefix };
+    if let Ok(canonical) = std::fs::canonicalize(prefix) {
+      let mut out = slashed(&canonical);
+      for rest in &parts[n..] {
+        if !out.ends_with('/') {
+          out.push('/');
+        }
+        out.push_str(rest);
+      }
+      return out;
+    }
+  }
+  glob.to_string()
+}
+
+/// `text` with every glob character made literal (`[*]`).
+pub fn escape_glob(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for c in text.chars() {
+    match c {
+      '*' | '?' | '[' | ']' | '{' | '}' => {
+        out.push('[');
+        out.push(c);
+        out.push(']');
+      }
+      '\\' if !cfg!(windows) => out.push_str("\\\\"),
+      c => out.push(c),
+    }
+  }
+  out
+}
+
+/// The glob for exactly this path: relative when it is inside the
+/// project, else `~/...` below the home folder, else absolute.
+pub fn exact_glob(
+  rel: Option<&str>,
+  abs: &Path,
+  home: Option<&Path>,
+) -> String {
+  if let Some(rel) = rel {
+    return escape_glob(rel);
+  }
+  if let Some(home) = home {
+    let home = std::fs::canonicalize(home).unwrap_or(home.to_path_buf());
+    if let Ok(rest) = abs.strip_prefix(&home)
+      && rest.components().next().is_some()
+    {
+      return format!("~/{}", escape_glob(&slashed(rest)));
+    }
+  }
+  escape_glob(&slashed(abs))
+}
+
+/// The glob for this path anywhere, for a rule kept in the user config
+/// (which applies to every project): `~/...` or absolute.
+pub fn absolute_glob(abs: &Path, home: Option<&Path>) -> String {
+  exact_glob(None, abs, home)
+}
+
+/// All rules of a session, by source.
+#[derive(Debug, Clone, Default)]
+pub struct Permissions {
+  rules: Vec<Rule>,
+}
+
+impl Permissions {
+  pub fn new(rules: Vec<Rule>) -> Permissions {
+    Permissions { rules }
+  }
+
+  /// Every rule: flags, session, then the config files.
+  pub fn rules(&self) -> Vec<&Rule> {
+    let mut all: Vec<&Rule> = self.rules.iter().collect();
+    all.sort_by_key(|r| r.source.layer());
+    all
+  }
+
+  pub fn add(&mut self, rule: Rule) {
+    let duplicate = self.rules.iter().any(|r| {
+      r.source == rule.source
+        && r.policy == rule.policy
+        && r.class == rule.class
+        && r.glob == rule.glob
+    });
+    if !duplicate {
+      self.rules.push(rule);
+    }
+  }
+
+  /// Removes the session rule whose [`Rule::describe`] is `text`.
+  pub fn remove_session(&mut self, text: &str) -> bool {
+    let before = self.rules.len();
+    self
+      .rules
+      .retain(|r| !(r.source == Source::Session && r.describe() == text));
+    self.rules.len() != before
+  }
+
+  /// The class-wide session rule for `class`, if any.
+  pub fn session_class(&self, class: Class) -> Option<Policy> {
+    self
+      .rules
+      .iter()
+      .find(|r| {
+        r.source == Source::Session && r.class == class && r.class_wide()
+      })
+      .map(|r| r.policy)
+  }
+
+  /// Sets (or with `None` removes) the class-wide session rule.
+  pub fn set_session_class(&mut self, class: Class, policy: Option<Policy>) {
+    self.rules.retain(|r| {
+      !(r.source == Source::Session && r.class == class && r.class_wide())
+    });
+    if let Some(policy) = policy {
+      self.rules.push(Rule {
+        policy,
+        class,
+        glob: None,
+        pattern: None,
+        source: Source::Session,
+      });
+    }
+  }
+
+  /// Decides a call of `class` on `subject` in `mode` (see the module
+  /// docs). `origin` is where the mode came from, for the reason.
+  pub fn decide(
+    &self,
+    mode: Mode,
+    origin: Origin,
+    class: Class,
+    subject: &Subject,
+  ) -> Verdict {
+    let matching: Vec<&Rule> = self
+      .rules()
+      .into_iter()
+      .filter(|r| r.matches(class, subject))
+      .collect();
+    let verdict = |r: &Rule| Verdict {
+      policy: r.policy,
+      rule: Some(r.describe()),
+      source: r.source.to_string(),
+    };
+    if let Some(r) = matching.iter().find(|r| r.policy == Policy::Deny) {
+      return verdict(r);
+    }
+    for layer in 0..3 {
+      let in_layer = || matching.iter().filter(|r| r.source.layer() == layer);
+      if let Some(r) = in_layer().find(|r| r.policy == Policy::Ask) {
+        return verdict(r);
+      }
+      if let Some(r) = in_layer().find(|r| r.policy == Policy::Allow) {
+        return verdict(r);
+      }
+    }
+    Verdict {
+      policy: mode.default_policy(class, subject.outside()),
+      rule: None,
+      source: format!("mode {mode} ({})", origin.describe()),
+    }
+  }
+
+  /// The policy for a call of `class` that no path or name rule matches.
+  pub fn class_policy(
+    &self,
+    mode: Mode,
+    origin: Origin,
+    class: Class,
+  ) -> Verdict {
+    self.decide(mode, origin, class, &Subject::None)
+  }
+
+  /// Whether to offer the model the tools of `class` at all: not when the
+  /// whole class is denied and no rule could allow a part of it.
+  pub fn offered(&self, mode: Mode, origin: Origin, class: Class) -> bool {
+    if self.class_policy(mode, origin, class).policy != Policy::Deny {
+      return true;
+    }
+    self
+      .rules
+      .iter()
+      .any(|r| r.class == class && !r.class_wide() && r.policy != Policy::Deny)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn rule(text: &str, policy: Policy, source: Source) -> Rule {
+    parse_rule(text, policy, source, Some(Path::new("/home/u"))).unwrap()
+  }
+
+  fn user(line: usize) -> Source {
+    Source::User {
+      file: PathBuf::from("/c/config.toml"),
+      line: Some(line),
+    }
+  }
+
+  fn project() -> Source {
+    Source::Project {
+      file: PathBuf::from("/p/.chook/config.toml"),
+      line: Some(1),
+    }
+  }
+
+  fn path<'a>(rel: &'a str, abs: &'a Path) -> Subject<'a> {
+    Subject::Path {
+      rel: Some(rel),
+      abs,
+    }
+  }
+
+  fn decide(p: &Permissions, mode: Mode, class: Class, rel: &str) -> Verdict {
+    let abs = PathBuf::from("/p").join(rel);
+    p.decide(mode, Origin::Default, class, &path(rel, &abs))
+  }
+
+  #[test]
+  fn rules_parse_with_and_without_globs() {
+    let r = rule("edit:src/**", Policy::Allow, Source::Session);
+    assert_eq!(r.class, Class::Edit);
+    assert_eq!(r.glob.as_deref(), Some("src/**"));
+    assert_eq!(r.text(), "edit:src/**");
+    assert_eq!(r.describe(), "allow edit:src/**");
+    assert_eq!(r.as_toml(), "allow = [\"edit:src/**\"]");
+    let r = rule(" spawn ", Policy::Ask, Source::Flag);
+    assert!(r.class_wide());
+    assert_eq!(r.text(), "spawn");
+    let r = rule("net", Policy::Deny, Source::Flag);
+    assert_eq!(r.class, Class::Net);
+  }
+
+  #[test]
+  fn bad_rules_say_why() {
+    let e = |t: &str| {
+      parse_rule(t, Policy::Allow, Source::Flag, None)
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(e("").contains("empty"));
+    assert!(
+      e("reed:src").contains("did you mean `read`?"),
+      "{}",
+      e("reed")
+    );
+    assert!(
+      e("frob").contains("use one of read, write"),
+      "{}",
+      e("frob")
+    );
+    assert!(e("edit:").contains("nothing after `edit:`"));
+    assert!(e("edit:../x").contains("`..` is not allowed"));
+    assert!(e("read:a/../../b").contains("`..` is not allowed"));
+    assert!(e("edit:src/[").contains("bad glob"));
+    assert!(e("spawn:a/b").contains("match names, not paths"));
+    assert!(e("edit:a\nb").contains("control character"));
+    assert!(e("read:~/x").contains("no home folder"));
+    assert!(e(&format!("read:{}", "a".repeat(2000))).contains("longer"));
+  }
+
+  #[test]
+  fn globs_match_root_relative_paths_and_folders() {
+    let p = Permissions::new(vec![
+      rule("read:secrets", Policy::Deny, user(1)),
+      rule("edit:src/*.rs", Policy::Ask, user(2)),
+      rule("write:docs/**/*.md", Policy::Deny, user(3)),
+    ]);
+    let m = Mode::Yolo;
+    let d = |c, rel| decide(&p, m, c, rel).policy;
+    // A folder rule covers everything below it.
+    assert_eq!(d(Class::Read, "secrets"), Policy::Deny);
+    assert_eq!(d(Class::Read, "secrets/a/b.txt"), Policy::Deny);
+    assert_eq!(d(Class::Read, "secrets.txt"), Policy::Allow);
+    assert_eq!(d(Class::Read, "x/secrets"), Policy::Allow);
+    // `*` stays within a component.
+    assert_eq!(d(Class::Edit, "src/main.rs"), Policy::Ask);
+    assert_eq!(d(Class::Edit, "src/a/main.rs"), Policy::Allow);
+    // `**` spans components, also none.
+    assert_eq!(d(Class::Write, "docs/a.md"), Policy::Deny);
+    assert_eq!(d(Class::Write, "docs/x/y/a.md"), Policy::Deny);
+    assert_eq!(d(Class::Write, "docs/a.txt"), Policy::Allow);
+    // Rules only apply to their class.
+    assert_eq!(d(Class::Edit, "secrets/a"), Policy::Allow);
+  }
+
+  #[test]
+  fn absolute_and_home_globs_match_absolute_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = std::fs::canonicalize(home.path()).unwrap();
+    let notes = home_path.join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    let r = parse_rule(
+      "read:~/notes/private/**",
+      Policy::Deny,
+      user(1),
+      Some(&home_path),
+    )
+    .unwrap();
+    let abs_rule = parse_rule(
+      &format!("write:{}/**", notes.display()),
+      Policy::Ask,
+      user(2),
+      None,
+    )
+    .unwrap();
+    let p = Permissions::new(vec![r, abs_rule]);
+    let inside = notes.join("private/a.txt");
+    let outside = Subject::Path {
+      rel: None,
+      abs: &inside,
+    };
+    let v = p.decide(Mode::Yolo, Origin::Default, Class::Read, &outside);
+    assert_eq!(v.policy, Policy::Deny);
+    let v = p.decide(Mode::Yolo, Origin::Default, Class::Write, &outside);
+    assert_eq!(v.policy, Policy::Ask);
+    let other = notes.join("public.txt");
+    let s = Subject::Path {
+      rel: None,
+      abs: &other,
+    };
+    let v = p.decide(Mode::Yolo, Origin::Default, Class::Read, &s);
+    assert_eq!(v.policy, Policy::Allow);
+    // A relative rule never matches a path outside the project.
+    let p = Permissions::new(vec![rule("read:**", Policy::Deny, user(1))]);
+    let v = p.decide(Mode::Yolo, Origin::Default, Class::Read, &s);
+    assert_eq!(v.policy, Policy::Allow);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn absolute_globs_follow_links_in_their_literal_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let r = parse_rule(
+      &format!("read:{}/**", link.display()),
+      Policy::Deny,
+      user(1),
+      None,
+    )
+    .unwrap();
+    let p = Permissions::new(vec![r]);
+    let target = real.join("f.txt");
+    let s = Subject::Path {
+      rel: None,
+      abs: &target,
+    };
+    let v = p.decide(Mode::Yolo, Origin::Default, Class::Read, &s);
+    assert_eq!(v.policy, Policy::Deny);
+  }
+
+  #[test]
+  fn name_rules_match_helper_and_program_names() {
+    let p = Permissions::new(vec![
+      rule("spawn:docs-*", Policy::Allow, user(1)),
+      rule("exec:editor", Policy::Deny, user(2)),
+    ]);
+    let m = Mode::AutoEdit;
+    let o = Origin::Default;
+    let v = p.decide(m, o, Class::Spawn, &Subject::Name("docs-fix"));
+    assert_eq!(v.policy, Policy::Allow);
+    let v = p.decide(m, o, Class::Spawn, &Subject::Name("code-fix"));
+    assert_eq!(v.policy, Policy::Ask);
+    let v = p.decide(m, o, Class::Exec, &Subject::Name("editor"));
+    assert_eq!(v.policy, Policy::Deny);
+  }
+
+  #[test]
+  fn deny_beats_ask_beats_allow_beats_the_mode() {
+    let src = |p| rule("edit:src/**", p, user(1));
+    let all = |p| rule("edit", p, user(2));
+    let m = Mode::Ask;
+    // Same layer: deny > ask > allow.
+    let p = Permissions::new(vec![
+      src(Policy::Allow),
+      all(Policy::Ask),
+      src(Policy::Deny),
+    ]);
+    let v = decide(&p, m, Class::Edit, "src/a.rs");
+    assert_eq!(v.policy, Policy::Deny);
+    assert_eq!(v.rule.as_deref(), Some("deny edit:src/**"));
+    let p = Permissions::new(vec![src(Policy::Allow), all(Policy::Ask)]);
+    assert_eq!(decide(&p, m, Class::Edit, "src/a.rs").policy, Policy::Ask);
+    let p = Permissions::new(vec![src(Policy::Allow)]);
+    assert_eq!(decide(&p, m, Class::Edit, "src/a.rs").policy, Policy::Allow);
+    // No rule: the mode decides, and says so.
+    let v = decide(&p, m, Class::Edit, "lib/a.rs");
+    assert_eq!(v.policy, Policy::Ask);
+    assert_eq!(v.rule, None);
+    assert_eq!(v.source, "mode ask (built-in default)");
+    // A deny from any layer wins over flags and session rules.
+    let p = Permissions::new(vec![
+      rule("edit", Policy::Allow, Source::Flag),
+      rule("edit", Policy::Allow, Source::Session),
+      src(Policy::Deny),
+    ]);
+    let v = decide(&p, Mode::Yolo, Class::Edit, "src/a.rs");
+    assert_eq!(v.policy, Policy::Deny);
+    assert_eq!(v.source, "user /c/config.toml:1");
+  }
+
+  #[test]
+  fn session_and_flag_rules_loosen_an_ask_from_a_config_file() {
+    let mut p = Permissions::new(vec![rule("edit", Policy::Ask, user(1))]);
+    assert_eq!(
+      decide(&p, Mode::Yolo, Class::Edit, "src/a.rs").policy,
+      Policy::Ask
+    );
+    // What `s` at a prompt adds.
+    p.add(rule("edit:src/a.rs", Policy::Allow, Source::Session));
+    let v = decide(&p, Mode::Yolo, Class::Edit, "src/a.rs");
+    assert_eq!(v.policy, Policy::Allow);
+    assert_eq!(v.source, "session");
+    assert_eq!(
+      decide(&p, Mode::Yolo, Class::Edit, "src/b.rs").policy,
+      Policy::Ask
+    );
+    // A flag rule beats a session rule.
+    p.add(rule("edit:src/**", Policy::Ask, Source::Flag));
+    assert_eq!(
+      decide(&p, Mode::Yolo, Class::Edit, "src/a.rs").policy,
+      Policy::Ask
+    );
+  }
+
+  #[test]
+  fn project_rules_tighten_alongside_user_rules() {
+    // Same layer: a project ask beats a user allow, a user deny beats
+    // a project ask.
+    let p = Permissions::new(vec![
+      rule("edit", Policy::Allow, user(1)),
+      rule("edit:src/**", Policy::Ask, project()),
+      rule("read:src/gen/**", Policy::Ask, project()),
+      rule("read:src/gen", Policy::Deny, user(2)),
+    ]);
+    assert_eq!(
+      decide(&p, Mode::AutoEdit, Class::Edit, "src/a.rs").policy,
+      Policy::Ask
+    );
+    let v = decide(&p, Mode::AutoEdit, Class::Read, "src/gen/x.rs");
+    assert_eq!(v.policy, Policy::Deny);
+  }
+
+  #[test]
+  fn mode_defaults_per_class() {
+    use Policy::{Allow as A, Ask as K, Deny as D};
+    // read, write, edit, spawn, merge, exec, net (inside the project).
+    let table: [(Mode, [Policy; 7]); 5] = [
+      (Mode::Chat, [D, D, D, D, D, A, D]),
+      (Mode::Plan, [A, D, D, D, D, A, D]),
+      (Mode::Ask, [A, K, K, K, K, A, K]),
+      (Mode::AutoEdit, [A, A, A, K, K, A, K]),
+      (Mode::Yolo, [A, A, A, A, A, A, A]),
+    ];
+    for (mode, expected) in table {
+      for (class, want) in Class::ALL.into_iter().zip(expected) {
+        assert_eq!(mode.default_policy(class, false), want, "{mode} {class}");
+      }
+    }
+    // Outside the project (extra folders) some ask instead.
+    assert_eq!(Mode::Ask.default_policy(Class::Read, true), K);
+    assert_eq!(Mode::AutoEdit.default_policy(Class::Read, true), A);
+    assert_eq!(Mode::AutoEdit.default_policy(Class::Edit, true), K);
+    assert_eq!(Mode::AutoEdit.default_policy(Class::Write, true), K);
+    assert_eq!(Mode::Yolo.default_policy(Class::Write, true), A);
+    assert_eq!(Mode::Plan.default_policy(Class::Read, true), A);
+  }
+
+  #[test]
+  fn shift_tab_cycles_through_every_mode_stricter_first() {
+    let mut seen = vec![Mode::AutoEdit];
+    let mut m = Mode::AutoEdit;
+    for _ in 0..4 {
+      m = m.next();
+      seen.push(m);
+    }
+    assert_eq!(
+      seen,
+      [
+        Mode::AutoEdit,
+        Mode::Ask,
+        Mode::Plan,
+        Mode::Chat,
+        Mode::Yolo
+      ]
+    );
+    assert_eq!(m.next(), Mode::AutoEdit);
+    assert!(Mode::AutoEdit.next().tighter_than(Mode::AutoEdit));
+  }
+
+  #[test]
+  fn modes_parse_and_order() {
+    assert_eq!(Mode::parse("auto-edit"), Some(Mode::AutoEdit));
+    assert_eq!(Mode::parse("Auto_Edit"), Some(Mode::AutoEdit));
+    assert_eq!(Mode::parse("YOLO"), Some(Mode::Yolo));
+    assert_eq!(Mode::parse("nope"), None);
+    assert!(Mode::Plan.tighter_than(Mode::Ask));
+    assert!(Mode::Chat.tighter_than(Mode::Plan));
+    assert!(!Mode::Yolo.tighter_than(Mode::AutoEdit));
+    assert_eq!(Mode::default(), Mode::AutoEdit);
+  }
+
+  #[test]
+  fn session_class_rules_are_set_and_removed() {
+    let mut p = Permissions::default();
+    p.set_session_class(Class::Edit, Some(Policy::Deny));
+    assert_eq!(p.session_class(Class::Edit), Some(Policy::Deny));
+    p.set_session_class(Class::Edit, Some(Policy::Allow));
+    assert_eq!(p.rules().len(), 1);
+    assert_eq!(p.session_class(Class::Edit), Some(Policy::Allow));
+    p.add(rule("read:a.txt", Policy::Allow, Source::Session));
+    assert!(p.remove_session("allow read:a.txt"));
+    assert!(!p.remove_session("allow read:a.txt"));
+    p.set_session_class(Class::Edit, None);
+    assert!(p.rules().is_empty());
+  }
+
+  #[test]
+  fn denied_classes_are_not_offered_unless_a_rule_allows_part() {
+    let p = Permissions::default();
+    let o = Origin::Default;
+    assert!(!p.offered(Mode::Plan, o, Class::Edit));
+    assert!(p.offered(Mode::Plan, o, Class::Read));
+    let p =
+      Permissions::new(vec![rule("edit:docs/**", Policy::Allow, user(1))]);
+    assert!(p.offered(Mode::Plan, o, Class::Edit));
+    let p = Permissions::new(vec![rule("write", Policy::Deny, user(1))]);
+    assert!(!p.offered(Mode::Yolo, o, Class::Write));
+  }
+
+  #[test]
+  fn exact_globs_escape_glob_characters() {
+    let g = escape_glob("src/[a]*?{b}.rs");
+    assert_eq!(g, "src/[[]a[]][*][?][{]b[}].rs");
+    let r = rule(&format!("edit:{g}"), Policy::Allow, Source::Session);
+    let p = Permissions::new(vec![r]);
+    assert_eq!(
+      decide(&p, Mode::Ask, Class::Edit, "src/[a]*?{b}.rs").policy,
+      Policy::Allow
+    );
+    assert_eq!(
+      decide(&p, Mode::Ask, Class::Edit, "src/axyb.rs").policy,
+      Policy::Ask
+    );
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let abs = home.join("proj/src/main.rs");
+    assert_eq!(exact_glob(None, &abs, Some(&home)), "~/proj/src/main.rs");
+    assert_eq!(
+      exact_glob(Some("src/main.rs"), &abs, Some(&home)),
+      "src/main.rs"
+    );
+    assert_eq!(
+      absolute_glob(Path::new("/srv/x.txt"), Some(&home)),
+      "/srv/x.txt"
+    );
+  }
+
+  #[test]
+  fn verdicts_explain_themselves() {
+    let p = Permissions::new(vec![rule("read:secret", Policy::Deny, user(7))]);
+    let v = decide(&p, Mode::AutoEdit, Class::Read, "secret/k");
+    assert_eq!(v.why(), "rule `deny read:secret` (user /c/config.toml:7)");
+    let v = p.decide(Mode::Plan, Origin::Flag, Class::Write, &Subject::None);
+    assert_eq!(v.why(), "mode plan (command line)");
+  }
+}

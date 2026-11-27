@@ -3,40 +3,13 @@
 use crate::chat::format_cost;
 use crate::wrap;
 
-/// What the model may do in this session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Mode {
-  /// No file tools.
-  #[default]
-  Chat,
-  /// Agent mode, switched off with `/agent off`.
-  AgentOff,
-  /// Agent mode; every change is shown and needs a yes.
-  Asks,
-  /// Agent mode with `--yes`, or after answering `a`.
-  AutoApprove,
-  /// Agent mode with `--read-only`.
-  ReadOnly,
-}
-
-impl Mode {
-  pub fn label(self) -> &'static str {
-    match self {
-      Mode::Chat => "chat",
-      Mode::AgentOff => "agent off",
-      Mode::Asks => "agent · asks before edits",
-      Mode::AutoApprove => "agent · auto-approve",
-      Mode::ReadOnly => "agent · read-only",
-    }
-  }
-}
-
 /// Everything the status line shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
   pub model: String,
   pub provider: String,
-  pub mode: Mode,
+  /// The permission mode: `chat`, `plan`, `ask`, `auto-edit`, `yolo`.
+  pub mode: String,
   /// Helper agents queued or running; nothing is shown for 0.
   pub helpers: usize,
   /// Spend and budget of the key in dollars, from the last answer.
@@ -61,7 +34,9 @@ impl Status {
     if !self.provider.is_empty() {
       parts.push((1, self.provider.clone()));
     }
-    parts.push((6, self.mode.label().to_string()));
+    if !self.mode.is_empty() {
+      parts.push((6, self.mode.clone()));
+    }
     match (self.helpers, self.fun) {
       (0, _) => {}
       (n, true) => parts.push((7, format!("chicks: {n}"))),
@@ -115,7 +90,7 @@ mod tests {
     Status {
       model: "gemini".into(),
       provider: "gateway".into(),
-      mode: Mode::Asks,
+      mode: "ask".into(),
       helpers: 2,
       spend: Some(1.5),
       budget: Some(50.0),
@@ -130,8 +105,8 @@ mod tests {
   fn everything_fits_on_a_wide_terminal() {
     assert_eq!(
       full().line(200),
-      "gemini · gateway · agent · asks before edits · 2 helpers running · \
-       $1.50 of $50.00 · session $0.00420"
+      "gemini · gateway · ask · 2 helpers running · $1.50 of $50.00 · \
+       session $0.00420"
     );
   }
 
@@ -140,24 +115,23 @@ mod tests {
     let s = Status {
       model: "m".into(),
       provider: "p".into(),
+      mode: "chat".into(),
       ..Status::default()
     };
     assert_eq!(s.line(80), "m · p · chat");
     let s = Status {
       helpers: 1,
-      mode: Mode::AutoApprove,
+      mode: "auto-edit".into(),
       ..s
     };
-    assert_eq!(
-      s.line(80),
-      "m · p · agent · auto-approve · 1 helper running"
-    );
+    assert_eq!(s.line(80), "m · p · auto-edit · 1 helper running");
   }
 
   #[test]
   fn the_last_answer_goes_first() {
     let s = Status {
       model: "m".into(),
+      mode: "chat".into(),
       last: Some("last 211→108 · 1.5s".into()),
       ..Status::default()
     };
@@ -169,6 +143,7 @@ mod tests {
   fn helpers_are_chicks_and_answers_eggs_for_fun() {
     let s = Status {
       model: "m".into(),
+      mode: "chat".into(),
       helpers: 3,
       eggs: Some(7),
       fun: true,
@@ -183,20 +158,15 @@ mod tests {
   fn narrow_terminals_drop_the_least_important_parts() {
     // The provider goes first, then the session cost, then the budget.
     assert_eq!(
-      full().line(91),
-      "gemini · agent · asks before edits · 2 helpers running · $1.50 of \
-       $50.00 · session $0.00420"
-    );
-    assert_eq!(
       full().line(72),
-      "gemini · agent · asks before edits · 2 helpers running · $1.50 of \
-       $50.00"
+      "gemini · ask · 2 helpers running · $1.50 of $50.00 · session $0.00420"
     );
     assert_eq!(
-      full().line(56),
-      "gemini · agent · asks before edits · 2 helpers running"
+      full().line(53),
+      "gemini · ask · 2 helpers running · $1.50 of $50.00"
     );
-    assert_eq!(full().line(30), "gemini · 2 helpers running");
+    assert_eq!(full().line(34), "gemini · ask · 2 helpers running");
+    assert_eq!(full().line(27), "gemini · 2 helpers running");
     assert_eq!(full().line(12), "gemini");
     let long = Status {
       model: "a-very-long-model-name".into(),

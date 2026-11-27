@@ -15,14 +15,22 @@
 //!   name resolution, time zones and the CPU count;
 //! - use `/dev/null`, `/dev/tty`, `/dev/urandom` and `/dev/random`.
 //!
+//! - read the extra folders of `[sandbox] extra_read`, and read and write
+//!   those of `extra_write`;
+//! - with `network = "provider"` and Landlock ABI 4 (Linux 6.7) or later,
+//!   open TCP connections only to the ports from [`connect_ports`]: the
+//!   provider's, DNS over TCP (53) and a configured proxy's. Binding TCP
+//!   ports is refused. UDP is not restricted (Landlock has no UDP rules
+//!   before ABI 10), so ordinary DNS lookups keep working.
+//!
 //! Nothing can be executed afterwards (no `Execute` right anywhere), so a
 //! `key_cmd` must run before, and so must reading a key stored with
 //! `chook --login`. The config folder, where stored key files live, stays
-//! out of reach: `/login` in a locked session keeps the new key in memory
-//! only (see `login.rs`). Network access is not restricted, and neither
-//! are connections to Unix sockets (Landlock can restrict those only from
-//! ABI 9, Linux 7.1; DNS through systemd-resolved or nscd and the Wayland
-//! clipboard need them, and the file tools cannot open sockets anyway).
+//! out of reach: `/login`, Ctrl+G and permanent rules go through the
+//! supervisor (see `supervisor.rs`). Connections to Unix sockets are not
+//! restricted (Landlock can restrict those only from ABI 9, Linux 7.1; DNS
+//! through systemd-resolved or nscd and the Wayland clipboard need them,
+//! and the file tools cannot open sockets anyway).
 //!
 //! # Call it before any thread starts
 //!
@@ -125,6 +133,8 @@ pub struct Rules {
   pub read_only: Vec<PathBuf>,
   /// Device files: read, write, truncate and ioctl.
   pub devices: Vec<PathBuf>,
+  /// TCP ports that may be connected to; `None` leaves the network alone.
+  pub connect: Option<Vec<u16>>,
 }
 
 impl Rules {
@@ -157,6 +167,97 @@ impl Rules {
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .collect(),
+      connect: None,
+    }
+  }
+
+  /// Adds the extra folders of `[sandbox]`.
+  pub fn with_extra(mut self, read: &[PathBuf], write: &[PathBuf]) -> Rules {
+    self.read_only.extend(read.iter().cloned());
+    self.read_write.extend(write.iter().cloned());
+    self
+  }
+
+  /// Restricts TCP connections to `ports` (where the kernel can).
+  pub fn with_connect(mut self, ports: Option<Vec<u16>>) -> Rules {
+    self.connect = ports;
+    self
+  }
+}
+
+/// The TCP ports a session talking to `url` needs: the provider's port
+/// (from the URL, else 443 for https and 80 for http), 53 for DNS
+/// lookups that fall back to TCP, and the port of every proxy in
+/// `proxies` (HTTPS_PROXY and friends).
+pub fn connect_ports(url: &str, proxies: &[String]) -> Vec<u16> {
+  let port = |u: &str| {
+    let with_scheme = if u.contains("://") {
+      u.to_string()
+    } else {
+      format!("http://{u}")
+    };
+    reqwest::Url::parse(&with_scheme)
+      .ok()
+      .and_then(|u| u.port_or_known_default())
+  };
+  let mut ports = vec![port(url).unwrap_or(443), 53];
+  for p in proxies.iter().filter_map(|p| port(p)) {
+    if !ports.contains(&p) {
+      ports.push(p);
+    }
+  }
+  ports
+}
+
+/// The Landlock ABI of the running kernel, if it has Landlock.
+pub fn kernel_abi() -> Option<i32> {
+  imp::kernel_abi()
+}
+
+/// Whether this kernel can restrict the network, for reports.
+pub fn network_support() -> Option<String> {
+  if !cfg!(target_os = "linux") {
+    return Some("not restricted: Landlock exists only on Linux".into());
+  }
+  match kernel_abi() {
+    Some(abi) if abi >= NET_ABI => None,
+    Some(abi) => Some(format!(
+      "not restricted on this kernel: Landlock ABI {abi} has no network \
+       rules (ABI {NET_ABI}, Linux 6.7, has)"
+    )),
+    None => Some("not restricted: this kernel has no Landlock".into()),
+  }
+}
+
+/// The first Landlock ABI with TCP rules.
+pub const NET_ABI: i32 = 4;
+
+/// What became of the network restriction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Net {
+  /// Not asked for (`network = "any"`).
+  Any,
+  /// TCP connections only to these ports.
+  Restricted(Vec<u16>),
+  /// Asked for, but not possible here; the text says why.
+  Unavailable(String),
+}
+
+impl Net {
+  /// For the status line: `network: TCP only to ports 443, 53`.
+  pub fn describe(&self) -> String {
+    match self {
+      Net::Any => "network not restricted (network = \"any\")".to_string(),
+      Net::Restricted(ports) => format!(
+        "network: TCP only to port{} {}",
+        if ports.len() == 1 { "" } else { "s" },
+        ports
+          .iter()
+          .map(u16::to_string)
+          .collect::<Vec<_>>()
+          .join(", ")
+      ),
+      Net::Unavailable(why) => format!("network {why}"),
     }
   }
 }
@@ -171,6 +272,8 @@ pub struct Report {
   /// Paths that could not be opened and got no rule (so they are
   /// inaccessible), with the reason.
   pub skipped: Vec<(PathBuf, String)>,
+  /// The network restriction.
+  pub network: Net,
 }
 
 impl Report {
@@ -199,6 +302,16 @@ pub fn restrict_session(root: &Path, data_dir: &Path) -> Result<Report> {
   restrict(&Rules::for_session(root, data_dir))
 }
 
+/// Creates the data folder in `rules` (its second read-write entry) and
+/// restricts the process.
+pub fn restrict_with(rules: &Rules) -> Result<Report> {
+  if let Some(data_dir) = rules.read_write.get(1) {
+    std::fs::create_dir_all(data_dir)
+      .with_context(|| format!("cannot create {}", data_dir.display()))?;
+  }
+  restrict(rules)
+}
+
 /// Restricts the whole process to `rules`, irreversibly. Fails when the
 /// process already has more than one thread (see the module docs). On
 /// systems without Landlock this returns a report with
@@ -211,11 +324,29 @@ pub fn restrict(rules: &Rules) -> Result<Report> {
 mod imp {
   use anyhow::{Result, bail};
   use landlock::{
-    ABI, Access, AccessFs, BitFlags, LandlockStatus, PathBeneath, PathFd,
-    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+    ABI, Access, AccessFs, AccessNet, BitFlags, LandlockStatus, NetPort,
+    PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetStatus,
   };
 
-  use super::{Level, Report, Rules};
+  use super::{Level, NET_ABI, Net, Report, Rules};
+
+  /// Asks the kernel for its Landlock ABI version.
+  pub fn kernel_abi() -> Option<i32> {
+    // LANDLOCK_CREATE_RULESET_VERSION: no ruleset, just the version.
+    const VERSION: libc::c_uint = 1;
+    // SAFETY: with a null attribute pointer, size 0 and the version flag,
+    // the call only returns a number; it touches no memory.
+    let v = unsafe {
+      libc::syscall(
+        libc::SYS_landlock_create_ruleset,
+        std::ptr::null::<libc::c_void>(),
+        0usize,
+        VERSION,
+      )
+    };
+    (v > 0).then_some(v as i32)
+  }
 
   /// Highest ABI whose file system rights are handled. ABI 9 adds
   /// `ResolveUnix` (Unix socket connections), which is deliberately left
@@ -241,7 +372,34 @@ mod imp {
       | AccessFs::Truncate
       | AccessFs::IoctlDev;
 
-    let mut ruleset = Ruleset::default().handle_access(all)?.create()?;
+    // Network rules only where the kernel has them, so that an older
+    // kernel does not turn the file system lock into a partial one.
+    let abi = kernel_abi();
+    let network = match &rules.connect {
+      None => Net::Any,
+      Some(_) if abi.is_some_and(|a| a >= NET_ABI) => {
+        Net::Restricted(Vec::new())
+      }
+      Some(_) => Net::Unavailable(
+        super::network_support()
+          .unwrap_or_else(|| "not restricted on this kernel".into()),
+      ),
+    };
+    let mut ruleset = Ruleset::default().handle_access(all)?;
+    if matches!(network, Net::Restricted(_)) {
+      ruleset = ruleset.handle_access(AccessNet::from_all(ABI::V4))?;
+    }
+    let mut ruleset = ruleset.create()?;
+    let network = match (network, &rules.connect) {
+      (Net::Restricted(_), Some(ports)) => {
+        for &port in ports {
+          ruleset =
+            ruleset.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
+        }
+        Net::Restricted(ports.clone())
+      }
+      (other, _) => other,
+    };
     let mut skipped = Vec::new();
     for (paths, access) in [
       (&rules.read_write, read_write),
@@ -289,11 +447,18 @@ mod imp {
         "this kernel has no Landlock support".to_string()
       }
     };
+    let network = match (level, network) {
+      (Level::NotEnforced, Net::Restricted(_)) => {
+        Net::Unavailable("not restricted: Landlock is not enforced".into())
+      }
+      (_, n) => n,
+    };
     Ok(Report {
       level,
       detail,
       rules: rules.clone(),
       skipped,
+      network,
     })
   }
 
@@ -307,7 +472,11 @@ mod imp {
 mod imp {
   use anyhow::Result;
 
-  use super::{Level, Report, Rules};
+  use super::{Level, Net, Report, Rules};
+
+  pub fn kernel_abi() -> Option<i32> {
+    None
+  }
 
   pub fn restrict(rules: &Rules) -> Result<Report> {
     Ok(Report {
@@ -315,6 +484,12 @@ mod imp {
       detail: "Landlock exists only on Linux".to_string(),
       rules: rules.clone(),
       skipped: Vec::new(),
+      network: match rules.connect {
+        None => Net::Any,
+        Some(_) => Net::Unavailable(
+          "not restricted: Landlock exists only on Linux".to_string(),
+        ),
+      },
     })
   }
 }
@@ -329,6 +504,47 @@ mod tests {
     assert_eq!(rules.read_write, [PathBuf::from("/r"), PathBuf::from("/d")]);
     assert!(rules.read_only.iter().all(|p| p.exists()));
     assert!(!rules.read_only.iter().any(|p| p == Path::new("/home")));
+  }
+
+  #[test]
+  fn connect_ports_come_from_the_provider_url_and_proxies() {
+    assert_eq!(connect_ports("https://api.openai.com/v1", &[]), [443, 53]);
+    assert_eq!(connect_ports("http://localhost:11434/v1", &[]), [11434, 53]);
+    assert_eq!(connect_ports("http://gw.example/v1", &[]), [80, 53]);
+    assert_eq!(connect_ports("https://gw.example:8443", &[]), [8443, 53]);
+    assert_eq!(
+      connect_ports(
+        "https://api.example.com/v1",
+        &["http://proxy.local:3128".into(), "proxy2:8080".into()]
+      ),
+      [443, 53, 3128, 8080]
+    );
+    // Duplicates are listed once; nonsense falls back to 443.
+    assert_eq!(
+      connect_ports("not a url", &["https://p.example".into()]),
+      [443, 53]
+    );
+  }
+
+  #[test]
+  fn extra_folders_and_ports_join_the_rules() {
+    let rules = Rules::for_session(Path::new("/r"), Path::new("/d"))
+      .with_extra(&[PathBuf::from("/x")], &[PathBuf::from("/w")])
+      .with_connect(Some(vec![443]));
+    assert_eq!(
+      rules.read_write,
+      [
+        PathBuf::from("/r"),
+        PathBuf::from("/d"),
+        PathBuf::from("/w")
+      ]
+    );
+    assert!(rules.read_only.contains(&PathBuf::from("/x")));
+    assert_eq!(rules.connect, Some(vec![443]));
+    assert_eq!(
+      Net::Restricted(vec![443, 53]).describe(),
+      "network: TCP only to ports 443, 53"
+    );
   }
 
   #[test]

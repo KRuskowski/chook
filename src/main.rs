@@ -13,11 +13,13 @@ mod keystore;
 mod lockdown;
 mod login;
 mod nvim_theme;
+mod permissions;
 mod presets;
 mod providers;
 mod render;
 mod repl;
 mod sandbox;
+mod settings;
 mod store;
 mod supervisor;
 mod theme;
@@ -32,6 +34,7 @@ mod wrap;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use anstyle::{AnsiColor, Effects, Style};
 use anyhow::{Context, Result, bail};
@@ -42,7 +45,8 @@ use agent::{Agent, Lock};
 use audit::AuditLog;
 use chat::{Session, TurnOptions, stderr_colors, stdout_colors};
 use client::{Client, Options};
-use config::{Overrides, Provider};
+use config::{FileConfig, Network, Overrides, Provider};
+use permissions::Mode;
 use sandbox::{Access, Sandbox};
 
 const EXAMPLES: &str = "\
@@ -53,7 +57,10 @@ Examples:
   chook -p openai \"hi\"               pick a provider
   git diff | chook \"review this\"     piped input is added to the question
   chook -c \"and in German?\"          continue the last conversation
-  chook -a \"fix the failing test\"    let the model read and edit files here
+  chook \"fix the failing test\"       the model reads and edits files here
+  chook --mode ask \"tidy up\"         ... asking before every change
+  chook --chat \"hi\"                  a plain chat without file tools
+  chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
   chook --login                      enter an API key and keep it";
 
@@ -149,41 +156,113 @@ pub struct Cli {
   #[arg(long, value_name = "DIR", hide = true)]
   pub generate_man: Option<std::path::PathBuf>,
 
-  /// Agent mode: the model may read files in the current folder and
-  /// change them after you approve each change.
-  #[arg(short, long, help_heading = "Agent mode")]
+  /// A plain chat: the model gets no file tools (like `agent = false` in
+  /// the config).
+  #[arg(long, help_heading = "Files and permissions")]
+  pub chat: bool,
+
+  /// File tools; the default, kept for compatibility (it overrides
+  /// `agent = false` in the config).
+  #[arg(short, long, help_heading = "Files and permissions")]
   pub agent: bool,
 
-  /// The folder the model works in (implies --agent; default: the
-  /// current folder).
-  #[arg(long, value_name = "DIR", help_heading = "Agent mode")]
+  /// What the model may do without asking: chat, plan, ask, auto-edit
+  /// (the default) or yolo. Shift+Tab switches it in the chat.
+  #[arg(
+    long,
+    value_enum,
+    value_name = "MODE",
+    help_heading = "Files and permissions",
+    conflicts_with_all = ["read_only", "yes"]
+  )]
+  pub mode: Option<Mode>,
+
+  /// The folder the model works in (default: the current folder).
+  #[arg(long, value_name = "DIR", help_heading = "Files and permissions")]
   pub root: Option<PathBuf>,
 
-  /// The model may only read files (implies --agent).
-  #[arg(long, help_heading = "Agent mode")]
+  /// The model may only read files: the same as --mode plan.
+  #[arg(long, help_heading = "Files and permissions", conflicts_with = "yes")]
   pub read_only: bool,
 
-  /// Apply the model's file changes without asking.
-  #[arg(short, long, help_heading = "Agent mode")]
+  /// Nothing asks: the same as --mode yolo (deny rules and the sandbox
+  /// still apply).
+  #[arg(short, long, help_heading = "Files and permissions")]
   pub yes: bool,
 
+  /// Allow without asking, e.g. `edit:src/**` (repeatable).
+  #[arg(
+    long = "allow",
+    value_name = "RULE",
+    help_heading = "Files and permissions"
+  )]
+  pub allow_rules: Vec<String>,
+
+  /// Ask first, e.g. `write` (repeatable).
+  #[arg(
+    long = "ask",
+    value_name = "RULE",
+    help_heading = "Files and permissions"
+  )]
+  pub ask_rules: Vec<String>,
+
+  /// Never allow, e.g. `read:secrets/**` (repeatable).
+  #[arg(
+    long = "deny",
+    value_name = "RULE",
+    help_heading = "Files and permissions"
+  )]
+  pub deny_rules: Vec<String>,
+
+  /// Print the effective permissions and sandbox settings for the folder
+  /// and exit.
+  #[arg(long, help_heading = "Files and permissions")]
+  pub permissions: bool,
+
   /// Let the model read files that look like secrets (.env, keys, ...).
-  #[arg(long, help_heading = "Agent mode")]
+  #[arg(long, help_heading = "Files and permissions")]
   pub allow_secrets: bool,
 
   /// Do not apply the Linux kernel lock (Landlock); for debugging. The
   /// path checks still apply.
-  #[arg(long, help_heading = "Agent mode")]
+  #[arg(long, help_heading = "Files and permissions")]
   pub no_lockdown: bool,
 
   /// List the workspaces of helper agents (all projects) and exit.
-  #[arg(long, help_heading = "Agent mode")]
+  #[arg(long, help_heading = "Files and permissions")]
   pub workspaces: bool,
 }
 
 impl Cli {
-  fn agent_mode(&self) -> bool {
-    self.agent || self.root.is_some() || self.read_only
+  /// The mode the command line asks for.
+  fn mode_flag(&self) -> Option<Mode> {
+    self
+      .mode
+      .or(self.read_only.then_some(Mode::Plan))
+      .or(self.yes.then_some(Mode::Yolo))
+  }
+
+  /// No file tools at all: `--chat`, or `agent = false` without `-a`.
+  fn chat_only(&self, file: &FileConfig) -> bool {
+    self.chat || (file.agent == Some(false) && !self.agent)
+  }
+
+  fn settings_flags(&self) -> settings::Flags {
+    settings::Flags {
+      mode: self.mode_flag(),
+      allow: self.allow_rules.clone(),
+      ask: self.ask_rules.clone(),
+      deny: self.deny_rules.clone(),
+      no_lockdown: self.no_lockdown,
+    }
+  }
+
+  /// The folder the tools work in.
+  fn root_dir(&self) -> Result<PathBuf> {
+    match &self.root {
+      Some(dir) => Ok(dir.clone()),
+      None => std::env::current_dir().context("cannot find the current folder"),
+    }
   }
 }
 
@@ -328,14 +407,29 @@ fn start(cli: Cli) -> Result<ExitCode> {
     }
     return Ok(ExitCode::SUCCESS);
   }
-  if !cli.agent_mode() {
+  if cli.permissions {
+    return print_permissions(&cli);
+  }
+  let file_config = config::load_file_config()?;
+  if cli.chat_only(&file_config) {
+    let why = if cli.chat {
+      "drop --chat"
+    } else {
+      "agent = false in the config file turns them off; add -a"
+    };
     for (given, flag) in [
       (cli.yes, "--yes"),
+      (cli.read_only, "--read-only"),
+      (cli.mode.is_some_and(|m| m != Mode::Chat), "--mode"),
+      (cli.root.is_some(), "--root"),
+      (!cli.allow_rules.is_empty(), "--allow"),
+      (!cli.ask_rules.is_empty(), "--ask"),
+      (!cli.deny_rules.is_empty(), "--deny"),
       (cli.allow_secrets, "--allow-secrets"),
       (cli.no_lockdown, "--no-lockdown"),
     ] {
       if given {
-        bail!("{flag} only applies in agent mode; add -a");
+        bail!("{flag} needs the file tools; {why}");
       }
     }
   }
@@ -345,7 +439,6 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if theme::run(&cli.theme)? {
     return Ok(ExitCode::SUCCESS);
   }
-  let file_config = config::load_file_config()?;
   fun::set_enabled(file_config.fun != Some(false));
   chat::set_footer_mode(file_config.footer.unwrap_or_default());
 
@@ -380,72 +473,200 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if !interactive && !cli.continue_last && prompt.trim().is_empty() {
     bail!("nothing to ask: give a question or pipe some text in");
   }
-  let agent = if cli.agent_mode() {
-    Some(start_agent(&cli, &provider, &model)?)
-  } else {
+  let agent = if cli.chat_only(&file_config) {
     None
+  } else {
+    Some(start_tools(&cli, &provider, &model, &file_config)?)
   };
   runtime()?.block_on(run(cli, provider, model, prompt, interactive, agent))
 }
 
-/// Sets up the sandbox, starts the helper supervisor (in a git repository)
-/// and, unless --no-lockdown, restricts the whole process to the project
-/// folder and chook's data folder. Must run while the process has a single
-/// thread.
-fn start_agent(cli: &Cli, provider: &Provider, model: &str) -> Result<Agent> {
-  let root = match &cli.root {
-    Some(dir) => dir.clone(),
-    None => {
-      std::env::current_dir().context("cannot find the current folder")?
-    }
-  };
-  let data = config::data_dir().context(
-    "this system has no data folder for chook; agent mode needs one for \
-     its audit log",
-  )?;
-  let access = if cli.read_only {
-    Access::ReadOnly
+fn dim_note(text: &str) {
+  let dim = Style::new().effects(Effects::DIMMED);
+  if stderr_colors() {
+    eprintln!("{}{text}{}", dim.render(), dim.render_reset());
   } else {
-    Access::ReadWrite
+    eprintln!("{text}");
+  }
+}
+
+/// `chook --permissions`: the effective rules and sandbox settings for the
+/// folder, as plain text.
+fn print_permissions(cli: &Cli) -> Result<ExitCode> {
+  let file = config::load_file_config()?;
+  let root = cli.root_dir()?;
+  let root = std::fs::canonicalize(&root)
+    .with_context(|| format!("cannot use {} as the folder", root.display()))?;
+  let user_path = config::config_path();
+  let s = settings::resolve(
+    &file,
+    user_path.as_deref(),
+    &root,
+    &cli.settings_flags(),
+  )?;
+  let overrides = Overrides {
+    provider: cli.provider.clone(),
+    url: cli.url.clone(),
+    ..Overrides::default()
   };
-  let sandbox = Sandbox::new(&root, access)
-    .with_context(|| format!("cannot use {} as the folder", root.display()))?
+  let url = config::choose_provider(&file, &overrides)
+    .ok()
+    .map(|sel| sel.def.url);
+  print!(
+    "{}",
+    settings::report(&s, &root, url.as_deref(), cli.chat_only(&file))
+  );
+  Ok(ExitCode::SUCCESS)
+}
+
+/// Starts the supervisor for `setup`; without helpers when it refuses
+/// them and `fallback` (the editor and the config still need it). The
+/// connection and the helpers' confinement, and why helpers are not
+/// available, if they are not.
+type Started = (
+  Option<(Arc<Mutex<supervisor::Client>>, supervisor::Confinement)>,
+  Option<String>,
+);
+
+fn start_supervisor(mut setup: supervisor::Setup, fallback: bool) -> Started {
+  let mut helpers_error = None;
+  loop {
+    match supervisor::Client::spawn(&setup) {
+      Ok((client, supervisor::Reply::Ready { confinement, .. })) => {
+        return (
+          Some((Arc::new(Mutex::new(client)), confinement)),
+          helpers_error,
+        );
+      }
+      Ok((_, reply)) => {
+        let why = match reply {
+          supervisor::Reply::Error { message } => message,
+          other => format!("unexpected answer {other:?}"),
+        };
+        if setup.helpers.take().is_some() {
+          helpers_error = Some(why);
+          if fallback {
+            continue;
+          }
+        } else {
+          dim_note(&format!("the supervisor did not start: {why}"));
+        }
+        return (None, helpers_error);
+      }
+      Err(e) => {
+        dim_note(&format!("the supervisor did not start: {e:#}"));
+        return (None, Some(format!("{e:#}")));
+      }
+    }
+  }
+}
+
+/// Sets up the sandbox and the permissions, starts the supervisor (when
+/// the lock goes on, or for helpers in a git repository) and, unless
+/// switched off, restricts the whole process to the project folder,
+/// chook's data folder and the extra folders. Must run while the process
+/// has a single thread.
+fn start_tools(
+  cli: &Cli,
+  provider: &Provider,
+  model: &str,
+  file: &FileConfig,
+) -> Result<Agent> {
+  let root = cli.root_dir()?;
+  let data = config::data_dir().context(
+    "this system has no data folder for chook; the file tools need one for \
+     their audit log",
+  )?;
+  let sandbox = Sandbox::new(&root, Access::ReadWrite)
+    .with_context(|| format!("cannot use {} as the folder", root.display()))?;
+  let root = sandbox.root().to_path_buf();
+  let user_path = config::config_path();
+  let settings = settings::resolve(
+    file,
+    user_path.as_deref(),
+    &root,
+    &cli.settings_flags(),
+  )?;
+  if let Some(warning) = settings.ignored_warning() {
+    dim_note(&warning);
+  }
+  if let Some(what) = settings::broad_root(&root) {
+    dim_note(&format!(
+      "note: the folder is {what} ({}); the model can reach all of it",
+      root.display()
+    ));
+  }
+  // chook's own files: the config (rules), stored keys, the data folder
+  // (audit log, conversations).
+  let mut protected = vec![data.clone()];
+  protected.extend(user_path.clone());
+  protected.extend(keystore::default_dir());
+  let sandbox = sandbox
+    .with_extra(&settings.extra_read, &settings.extra_write)
+    .protect(&protected)
     .with_audit_log(AuditLog::in_dir(&data))
     .allow_secrets(cli.allow_secrets);
-  // Starting the supervisor runs a program, which the lock forbids.
-  let helpers = if cli.read_only {
-    Err(helpers::Unavailable(
-      "this session is read-only, so nothing could be merged".into(),
-    ))
-  } else {
-    helpers::start(helpers::Plan {
-      root: sandbox.root().to_path_buf(),
-      settings: config::load_file_config()?.subagents(),
-      provider: cli.url.is_none().then(|| provider.name.clone()),
-      url: cli.url.as_ref().map(|_| provider.url.clone()),
-      model: model.to_string(),
-    })
+
+  // The supervisor: started before the lock, which forbids starting
+  // programs.
+  let lock_planned = settings.landlock && lockdown::kernel_abi().is_some();
+  let helper_setup = helpers::setup(&helpers::Plan {
+    root: root.clone(),
+    settings: file.subagents(),
+    provider: cli.url.is_none().then(|| provider.name.clone()),
+    url: cli.url.as_ref().map(|_| provider.url.clone()),
+    model: model.to_string(),
+  });
+  let (supervisor, helpers_error) =
+    if !helpers::is_helper() && (lock_planned || helper_setup.is_ok()) {
+      start_supervisor(
+        supervisor::Setup {
+          root: root.clone(),
+          helpers: helper_setup.as_ref().ok().cloned(),
+          exec: settings.exec.clone(),
+        },
+        lock_planned,
+      )
+    } else {
+      (None, None)
+    };
+  let helpers = match (&helper_setup, &supervisor, helpers_error) {
+    (Err(u), _, _) => Err(u.clone()),
+    (Ok(_), _, Some(why)) => Err(helpers::Unavailable(why)),
+    (Ok(hs), Some((client, confinement)), None) => {
+      Ok(helpers::connect(Arc::clone(client), hs, *confinement))
+    }
+    (Ok(_), None, None) => {
+      Err(helpers::Unavailable("the supervisor is not running".into()))
+    }
   };
   if let Ok(h) = &helpers
     && h.confinement == supervisor::Confinement::None
   {
-    let dim = Style::new().effects(Effects::DIMMED);
-    if stderr_colors() {
-      eprintln!(
-        "{}helpers are not kernel-sandboxed on this system{}",
-        dim.render(),
-        dim.render_reset()
-      );
-    } else {
-      eprintln!("helpers are not kernel-sandboxed on this system");
-    }
+    dim_note("helpers are not kernel-sandboxed on this system");
   }
-  let lock = if cli.no_lockdown {
-    Lock::Skipped
+  let lock = if settings.landlock {
+    let ports = (settings.network == Network::Provider)
+      .then(|| lockdown::connect_ports(&provider.url, &settings::proxy_urls()));
+    let rules = lockdown::Rules::for_session(&root, &data)
+      .with_extra(&settings.extra_read, &settings.extra_write)
+      .with_connect(ports);
+    Lock::Applied(lockdown::restrict_with(&rules)?)
   } else {
-    Lock::Applied(lockdown::restrict_session(sandbox.root(), &data)?)
+    Lock::Skipped(
+      settings
+        .landlock_off
+        .clone()
+        .unwrap_or_else(|| "switched off".into()),
+    )
   };
-  Ok(Agent::new(sandbox, cli.yes, lock, helpers))
+  Ok(Agent::new(
+    sandbox,
+    &settings,
+    lock,
+    helpers,
+    supervisor.map(|(client, _)| client),
+  ))
 }
 
 /// `chook --login [PROVIDER]`.

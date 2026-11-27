@@ -21,9 +21,10 @@ use crate::client::{Client, Message};
 use crate::config;
 use crate::editor::{self, Edited};
 use crate::fun;
+use crate::permissions::{Class, Mode, Policy, Source, Subject};
 use crate::store::{Conversation, Entry, Store};
 use crate::theme;
-use crate::tui::{self, Hooks, Item, Mode, Picker, Read, Status, Tui};
+use crate::tui::{self, Hooks, Item, Picker, Read, Status, Tui};
 use crate::ui;
 
 const DIM: Style = Style::new().effects(Effects::DIMMED);
@@ -88,9 +89,19 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "switch the colour theme (a list without a name)",
   ),
   (
+    "/mode",
+    "[name]",
+    "chat, plan, ask, auto-edit or yolo (a list without a name)",
+  ),
+  (
+    "/permissions",
+    "",
+    "what the model may do: classes, rules, session settings",
+  ),
+  (
     "/agent",
     "[on|off]",
-    "agent mode status; off/on stops or resumes offering the file tools",
+    "file tools status; off is /mode chat, on goes back",
   ),
   (
     "/agents",
@@ -115,6 +126,10 @@ const KEYS: &[(&str, &str)] = &[
      Ctrl+J); or start a block with \"\"\" and end it with \"\"\"",
   ),
   ("Tab", "complete commands, and model names after /model"),
+  (
+    "Shift+Tab",
+    "next mode: auto-edit, ask, plan, chat, yolo (shown in the status line)",
+  ),
   (
     "Ctrl+G",
     "edit the input in your text editor ($VISUAL or $EDITOR)",
@@ -177,6 +192,8 @@ enum Command {
   Save(Option<String>),
   Copy,
   Agent(Option<bool>),
+  Mode(Option<String>),
+  Permissions,
   Agents,
   Merge(String),
   Drop(String),
@@ -272,6 +289,8 @@ fn parse_command(text: &str) -> Input {
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
     },
     "/agents" => plain(Command::Agents),
+    "/mode" => Input::Command(Command::Mode(arg)),
+    "/permissions" => plain(Command::Permissions),
     "/merge" | "/drop" => match arg {
       Some(a) if !a.contains(char::is_whitespace) => {
         Input::Command(if name == "/merge" {
@@ -604,13 +623,8 @@ impl Repl {
   /// What the status line under the input box shows.
   fn status(&self) -> Status {
     let mode = match &self.session.agent {
-      None => Mode::Chat,
-      Some(a) if !a.enabled => Mode::AgentOff,
-      Some(a) if a.sandbox.access() == crate::sandbox::Access::ReadOnly => {
-        Mode::ReadOnly
-      }
-      Some(a) if a.approve_all => Mode::AutoApprove,
-      Some(_) => Mode::Asks,
+      None => Mode::Chat.name().to_string(),
+      Some(a) => a.mode().name().to_string(),
     };
     Status {
       model: self.session.model.clone(),
@@ -698,7 +712,7 @@ impl Repl {
     let mut total: Option<Turn> = None;
     let mut rounds = 0;
     let end = loop {
-      let tools = self.session.agent.as_ref().and_then(|a| a.tools()).cloned();
+      let tools = self.session.agent.as_ref().and_then(|a| a.tools());
       let request = self.request(tools.is_some());
       let mut turn =
         match chat::run_turn(&self.session, &request, tools.as_ref()).await {
@@ -752,7 +766,12 @@ impl Repl {
         &model,
         calls.clone(),
       ));
-      let ran = match self.session.agent.as_mut().filter(|a| a.enabled) {
+      let ran = match self
+        .session
+        .agent
+        .as_mut()
+        .filter(|a| a.mode() != Mode::Chat)
+      {
         Some(agent) => tokio::task::block_in_place(|| agent.run_calls(&calls)),
         None => crate::agent::Ran {
           results: calls
@@ -973,6 +992,7 @@ impl Repl {
         })
       };
       let status = || self.status();
+      let cycle_mode = || self.cycle_mode();
       let pending = crate::anim::background_pending;
       let print_pending = crate::anim::background_flush;
       let hooks = Hooks {
@@ -981,6 +1001,7 @@ impl Repl {
         sendable: input_complete,
         pending: &pending,
         print_pending: &print_pending,
+        cycle_mode: &cycle_mode,
       };
       tokio::task::block_in_place(|| f(&mut tui, &hooks))
     };
@@ -1080,6 +1101,8 @@ impl Repl {
       Command::Save(file) => self.save_markdown(file),
       Command::Copy => self.copy(),
       Command::Agent(on) => self.agent(on),
+      Command::Mode(name) => self.mode(name),
+      Command::Permissions => self.permissions(),
       Command::Agents => self.agents(),
       Command::Merge(name) => self.merge(name),
       Command::Drop(name) => self.drop_helper(name),
@@ -1195,7 +1218,8 @@ impl Repl {
       Ok(file) => file,
       Err(e) => return print_error(&e),
     };
-    let env = crate::login::Env::system(&file, self.locked());
+    let saver = self.session.agent.as_ref().and_then(|a| a.login_saver());
+    let env = crate::login::Env::system(&file, self.locked()).with_saver(saver);
     let watch = crate::login::watch_ctrl_c(false);
     let result = {
       let mut ui = ChatPrompter { repl: self };
@@ -1256,29 +1280,210 @@ impl Repl {
     }
   }
 
-  /// `/agent`, `/agent on`, `/agent off`.
+  /// What a chat without file tools says when asked to switch modes.
+  const NO_TOOLS: &'static str = "this chat was started without file \
+    tools (--chat, or agent = false in the config); the sandbox can only \
+    be set up when chook starts, so restart chook without them to use \
+    another mode";
+
+  /// Shift+Tab in the input box: the next mode; the text is shown in
+  /// place of the status line.
+  fn cycle_mode(&self) -> String {
+    match &self.session.agent {
+      None => Self::NO_TOOLS.to_string(),
+      Some(agent) => {
+        let mode = agent.cycle_mode();
+        format!("mode {mode}: {}", mode.about())
+      }
+    }
+  }
+
+  /// `/agent`, `/agent on`, `/agent off`: `off` is `/mode chat`, `on`
+  /// goes back to the mode before.
   fn agent(&mut self, on: Option<bool>) {
     let Some(agent) = self.session.agent.as_mut() else {
-      note(
-        "agent mode is off. Restart with `chook -a` to let the model read \
-         and edit the files in this folder; the sandbox lock can only be \
-         set up when chook starts.",
-      );
+      note(Self::NO_TOOLS);
       return;
     };
     match on {
       None => {}
-      Some(true) if agent.enabled => note("agent mode is already on"),
-      Some(false) if !agent.enabled => note("agent mode is already off"),
-      Some(on) => agent.enabled = on,
+      Some(true) if agent.mode() != Mode::Chat => {
+        note("the file tools are already on")
+      }
+      Some(false) if agent.mode() == Mode::Chat => {
+        note("the file tools are already off")
+      }
+      Some(true) => agent.set_mode(agent.last_tool_mode()),
+      Some(false) => agent.set_mode(Mode::Chat),
     }
     note(agent.status());
+  }
+
+  /// `/mode` and `/mode NAME`.
+  fn mode(&mut self, name: Option<String>) {
+    let current = match &self.session.agent {
+      Some(agent) => agent.mode(),
+      None => {
+        match name.as_deref().map(crate::settings::parse_mode) {
+          Some(Ok(Mode::Chat)) | None => {
+            note("mode chat: this chat has no file tools")
+          }
+          _ => note(Self::NO_TOOLS),
+        }
+        return;
+      }
+    };
+    let name = match name {
+      Some(name) => name,
+      None => {
+        let mut picker =
+          Picker::new("Choose a mode", "modes", Some(current.name()));
+        picker.set_items(
+          Mode::ALL
+            .iter()
+            .map(|m| Item::new(m.name(), m.about()))
+            .collect(),
+        );
+        let mut load = || None;
+        match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+          Some(Ok(Some(name))) => name,
+          Some(Ok(None)) => {
+            note(format!("still in mode {current}"));
+            return;
+          }
+          Some(Err(e)) => {
+            print_error(&e.into());
+            return;
+          }
+          None => {
+            for m in Mode::ALL {
+              let mark = if m == current { "*" } else { " " };
+              ui::print_text(
+                &format!("{mark} {:<10}{}", m.name(), m.about()),
+                "",
+              );
+            }
+            return;
+          }
+        }
+      }
+    };
+    match crate::settings::parse_mode(&name) {
+      Ok(mode) => {
+        let agent = self.session.agent.as_ref().expect("checked above");
+        agent.set_mode(mode);
+        note(format!("mode {mode}: {}", mode.about()));
+      }
+      Err(e) => warn(format!("{e:#}")),
+    }
+  }
+
+  /// `/permissions`: the classes with their policy and the rules with
+  /// their source, in the footer's list. Enter on a class switches its
+  /// session policy (none, allow, ask, deny); Enter on a session rule
+  /// removes it.
+  fn permissions(&mut self) {
+    if self.session.agent.is_none() {
+      note(
+        "this chat has no file tools (--chat); `chook --permissions` shows \
+         what a session with them would allow",
+      );
+      return;
+    }
+    let mut current: Option<String> = None;
+    loop {
+      let agent = self.session.agent.as_ref().expect("checked above");
+      let mode = agent.mode();
+      let rows = agent.class_rows();
+      let rules = agent.rules();
+      let mut items = Vec::new();
+      for row in &rows {
+        let mut about =
+          format!("{:<5}  {}", row.verdict.policy.name(), row.verdict.why());
+        if row.narrower > 0 {
+          about.push_str(&format!(
+            " · {} rule{} for parts of it",
+            row.narrower,
+            if row.narrower == 1 { "" } else { "s" }
+          ));
+        }
+        if row.class == Class::Net {
+          about.push_str(" · reserved");
+        }
+        items.push(Item::new(row.class.name(), &about));
+      }
+      for rule in &rules {
+        let about = if rule.source == Source::Session {
+          "session · Enter removes it".to_string()
+        } else {
+          rule.source.to_string()
+        };
+        items.push(Item::new(&format!("› {}", rule.describe()), &about));
+      }
+      if self.tui.is_none() {
+        for item in &items {
+          ui::print_text(&format!("  {:<28} {}", item.name, item.about), "");
+        }
+        return;
+      }
+      let mut picker = Picker::new(
+        &format!("Permissions · mode {mode}"),
+        "classes and rules",
+        current.as_deref(),
+      );
+      picker.label = Some(
+        "Enter: class policy for this session / remove a session rule · Esc \
+         closes"
+          .to_string(),
+      );
+      picker.set_items(items);
+      // The selection stays where it was; no "current" mark.
+      picker.current = None;
+      let mut load = || None;
+      let chosen =
+        match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+          Some(Ok(Some(name))) => name,
+          Some(Ok(None)) | None => return,
+          Some(Err(e)) => {
+            print_error(&e.into());
+            return;
+          }
+        };
+      let agent = self.session.agent.as_ref().expect("checked above");
+      if let Some(class) = Class::parse(&chosen) {
+        let row = rows.iter().find(|r| r.class == class).expect("listed");
+        let next = match row.session {
+          None => Some(Policy::Allow),
+          Some(Policy::Allow) => Some(Policy::Ask),
+          Some(Policy::Ask) => Some(Policy::Deny),
+          Some(Policy::Deny) => None,
+        };
+        agent.set_session_class(class, next);
+        match next {
+          Some(p) => note(format!("{class}: {p} for the rest of this session")),
+          None => note(format!("{class}: back to the mode and the config")),
+        }
+      } else if let Some(text) = chosen.strip_prefix("› ") {
+        let rule = rules.iter().find(|r| r.describe() == text);
+        match rule {
+          Some(r) if r.source == Source::Session => {
+            agent.remove_session_rule(text);
+            note(format!("removed the session rule {text}"));
+          }
+          Some(r) => {
+            note(format!("{text} comes from {}; change it there", r.source))
+          }
+          None => {}
+        }
+      }
+      current = Some(chosen);
+    }
   }
 
   /// `/agents`.
   fn agents(&mut self) {
     let Some(agent) = self.session.agent.as_ref() else {
-      note("helpers exist only in agent mode (chook -a in a git repository)");
+      note("helpers need the file tools (this chat was started with --chat)");
       return;
     };
     let h = match &agent.helpers {
@@ -1308,10 +1513,11 @@ impl Repl {
   /// `/merge NAME`: the same approval as the model's request_merge.
   fn merge(&mut self, name: String) {
     let Some(agent) = self.session.agent.as_mut() else {
-      note("helpers exist only in agent mode (chook -a in a git repository)");
+      note("helpers need the file tools (this chat was started with --chat)");
       return;
     };
-    let (result, _) = tokio::task::block_in_place(|| agent.merge_helper(&name));
+    let (result, _) =
+      tokio::task::block_in_place(|| agent.merge_helper(&name, true));
     if result.starts_with("Merged") {
       self.mascot(true);
     } else {
@@ -1322,7 +1528,7 @@ impl Repl {
   /// `/drop NAME`.
   fn drop_helper(&mut self, name: String) {
     let Some(agent) = self.session.agent.as_mut() else {
-      note("helpers exist only in agent mode (chook -a in a git repository)");
+      note("helpers need the file tools (this chat was started with --chat)");
       return;
     };
     match tokio::task::block_in_place(|| agent.drop_helper(&name)) {
@@ -1332,14 +1538,55 @@ impl Repl {
   }
 
   /// Ctrl+G: edits `text` in the external editor and returns the text to
-  /// put back on the input line.
+  /// put back on the input line. While the sandbox lock is on, the
+  /// supervisor starts the editor (chook itself may not start programs).
   fn open_editor(&self, text: String) -> String {
-    if self.session.agent.as_ref().is_some_and(|a| a.lock.active()) {
-      warn(
-        "the external editor can't start while the sandbox lock is on; \
-         start with --no-lockdown to use it",
-      );
+    let exec = match &self.session.agent {
+      Some(agent) => agent.exec.clone(),
+      None => config::current_or_first_file_config()
+        .ok()
+        .and_then(|f| f.sandbox.and_then(|s| s.exec))
+        .unwrap_or_else(|| config::EXEC_PROGRAMS.map(String::from).to_vec()),
+    };
+    if !exec.iter().any(|p| p == "editor") {
+      warn("Ctrl+G is switched off: [sandbox] exec does not list \"editor\"");
       return text;
+    }
+    if let Some(agent) = &self.session.agent {
+      let verdict = agent.decide(Class::Exec, &Subject::Name("editor"));
+      match verdict.policy {
+        Policy::Deny => {
+          warn(format!(
+            "starting the editor is not allowed: {}",
+            verdict.why()
+          ));
+          return text;
+        }
+        Policy::Ask => {
+          let question = format!("{}start your editor?", margin());
+          use crate::login::Prompter;
+          if !crate::login::Terminal
+            .confirm(&question, true)
+            .unwrap_or(false)
+          {
+            return text;
+          }
+        }
+        Policy::Allow => {}
+      }
+      if agent.lock.active() {
+        return match agent.run_editor(&text) {
+          Ok(Ok(new)) => new,
+          Ok(Err(why)) => {
+            note(why);
+            text
+          }
+          Err(e) => {
+            print_error(&e);
+            text
+          }
+        };
+      }
     }
     match editor::edit(&editor::editor(), &text) {
       Ok(Edited::Text(new)) => new,
@@ -1374,9 +1621,9 @@ impl Repl {
       {
         let agent = self.session.agent.as_ref().expect("checked above");
         warn(format!(
-          "cannot write {}: in agent mode chook can only write inside {} \
-           (and its own data folder); save there instead, e.g. /save \
-           chat.md",
+          "cannot write {}: while the sandbox lock is on, chook can only \
+           write inside {} (and its own data folder); save there instead, \
+           e.g. /save chat.md",
           path.display(),
           agent.sandbox.root().display()
         ))
@@ -1610,7 +1857,10 @@ mod tests {
       panic!("expected an error");
     };
     assert!(msg.contains("unknown command /mod."), "{msg}");
-    assert!(msg.contains("Did you mean /model or /models?"), "{msg}");
+    assert!(
+      msg.contains("Did you mean /model or /models or /mode?"),
+      "{msg}"
+    );
     let Input::Invalid(msg) = parse_input("/frobnicate x") else {
       panic!("expected an error");
     };
@@ -1654,7 +1904,7 @@ mod tests {
   fn completes_commands() {
     let (start, found) = complete_input("/mo", 3, || panic!("not needed"));
     assert_eq!(start, 0);
-    assert_eq!(found, vec!["/model", "/models"]);
+    assert_eq!(found, vec!["/model", "/models", "/mode"]);
     let (_, found) = complete_input("/he", 3, Vec::new);
     assert_eq!(found, vec!["/help"]);
     let (_, found) = complete_input("hello", 5, || panic!("not needed"));

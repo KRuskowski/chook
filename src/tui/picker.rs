@@ -48,6 +48,8 @@ pub struct Picker {
   pub error: Option<String>,
   /// Enter takes the typed text when nothing matches.
   pub custom: bool,
+  /// The keys line under the list, instead of the usual one.
+  pub label: Option<String>,
 }
 
 impl Picker {
@@ -64,6 +66,7 @@ impl Picker {
       loading: true,
       error: None,
       custom: false,
+      label: None,
     }
   }
 

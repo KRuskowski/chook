@@ -43,7 +43,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::audit::{AuditLog, Entry, Outcome};
+use std::sync::Arc;
+
+use crate::audit::{AuditLog, Decision, Entry, Outcome};
 use crate::tools::{self, Change, Plan, PlanKind, ToolCall, ToolError};
 
 /// What the model may do with the files.
@@ -69,12 +71,50 @@ pub(crate) enum Intent {
 /// A model path after confinement checks.
 #[derive(Debug)]
 pub(crate) struct Resolved {
-  /// Canonical absolute path (inside the root).
+  /// Canonical absolute path (inside the root or an extra folder).
   pub abs: PathBuf,
-  /// Path relative to the root with `/` separators; `.` for the root.
+  /// Path relative to the root with `/` separators (`.` for the root), or
+  /// the absolute path for one in an extra folder: what the model sees.
   pub rel: String,
   /// Metadata of the target (links followed), when it exists.
   pub meta: Option<fs::Metadata>,
+}
+
+/// Where a path the model sent leads, before any check of what is there
+/// (see [`Sandbox::locate`]): what permission rules are matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located {
+  /// Canonical absolute path.
+  pub abs: PathBuf,
+  /// Relative to the root with `/` separators, when inside it.
+  pub rel: Option<String>,
+  /// What the model sees: `rel`, or the absolute path.
+  pub shown: String,
+}
+
+/// Whether a file found while listing or searching may be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+  Shown,
+  /// Listed, but its content needs the user's approval: not searched.
+  NeedsApproval,
+  /// Neither listed nor searched.
+  Hidden,
+}
+
+/// Decides [`Visibility`] from the canonical path and the path the model
+/// sees (see [`Sandbox::with_visibility`]).
+pub type VisibilityFn = Arc<dyn Fn(&Path, &str) -> Visibility + Send + Sync>;
+
+/// The part of the file system a path lies in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Area {
+  Root,
+  /// An extra folder of `[sandbox]`.
+  Extra {
+    base: PathBuf,
+    writable: bool,
+  },
 }
 
 /// File names that are skipped by walks and never shown to the model when
@@ -83,7 +123,6 @@ pub(crate) const SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
 /// The folder the model is locked into, with its access level and audit
 /// log. Cheap to share by reference; all methods take `&self`.
-#[derive(Debug)]
 pub struct Sandbox {
   root: PathBuf,
   /// The root as given (made absolute but not canonical), used only to word
@@ -91,8 +130,25 @@ pub struct Sandbox {
   lexical_root: PathBuf,
   access: Access,
   allow_secrets: bool,
+  /// Extra folders (canonical) and whether they may be written.
+  extra: Vec<(PathBuf, bool)>,
+  /// chook's own folders (canonical), never touched by the tools.
+  protected: Vec<PathBuf>,
+  visibility: Option<VisibilityFn>,
   audit: Option<AuditLog>,
   audit_error: Mutex<Option<String>>,
+  /// The permission decision of the call being run, for its audit lines.
+  decision: Mutex<Option<Decision>>,
+}
+
+impl std::fmt::Debug for Sandbox {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Sandbox")
+      .field("root", &self.root)
+      .field("access", &self.access)
+      .field("extra", &self.extra)
+      .finish_non_exhaustive()
+  }
 }
 
 impl Sandbox {
@@ -112,9 +168,106 @@ impl Sandbox {
       lexical_root,
       access,
       allow_secrets: false,
+      extra: Vec::new(),
+      protected: Vec::new(),
+      visibility: None,
       audit: None,
       audit_error: Mutex::new(None),
+      decision: Mutex::new(None),
     })
+  }
+
+  /// Lets the tools read the folders in `read` and read and write those
+  /// in `write` (canonical paths), shown to the model by their absolute
+  /// path.
+  pub fn with_extra(mut self, read: &[PathBuf], write: &[PathBuf]) -> Self {
+    for (paths, writable) in [(write, true), (read, false)] {
+      for p in paths {
+        if !self.extra.iter().any(|(e, _)| e == p) {
+          self.extra.push((p.clone(), writable));
+        }
+      }
+    }
+    self
+  }
+
+  /// Keeps the tools out of `paths` (chook's config file, key folder and
+  /// data folder), also when they lie inside the root. Paths that do not
+  /// exist yet are protected by the canonical form of their folder.
+  pub fn protect(mut self, paths: &[PathBuf]) -> Self {
+    for p in paths {
+      let p = fs::canonicalize(p).unwrap_or_else(|_| {
+        match (p.parent().map(fs::canonicalize), p.file_name()) {
+          (Some(Ok(dir)), Some(name)) => dir.join(name),
+          _ => p.clone(),
+        }
+      });
+      if !self.protected.contains(&p) {
+        self.protected.push(p);
+      }
+    }
+    self
+  }
+
+  /// Asks `f` which files a listing or search may show (permission rules
+  /// for reading).
+  pub fn with_visibility(mut self, f: VisibilityFn) -> Self {
+    self.visibility = Some(f);
+    self
+  }
+
+  /// Sets the permission decision that the audit lines of the next calls
+  /// record (`None` to clear it).
+  pub fn set_decision(&self, decision: Option<Decision>) {
+    if let Ok(mut slot) = self.decision.lock() {
+      *slot = decision;
+    }
+  }
+
+  /// Whether a file found while walking may be shown.
+  pub(crate) fn visible(&self, abs: &Path, shown: &str) -> Visibility {
+    if self.protected.iter().any(|p| abs.starts_with(p)) {
+      return Visibility::Hidden;
+    }
+    match &self.visibility {
+      Some(f) => f(abs, shown),
+      None => Visibility::Shown,
+    }
+  }
+
+  /// What the model sees for a canonical path: relative to the root, or
+  /// absolute in an extra folder.
+  pub(crate) fn display_of(&self, abs: &Path) -> String {
+    if abs.starts_with(&self.root) {
+      rel_of(&self.root, abs)
+    } else {
+      slashed(abs)
+    }
+  }
+
+  /// The folder whose ignore files apply to `abs`: the root or the extra
+  /// folder it lies in.
+  pub(crate) fn base_of(&self, abs: &Path) -> PathBuf {
+    if abs.starts_with(&self.root) {
+      return self.root.clone();
+    }
+    self
+      .extra
+      .iter()
+      .map(|(e, _)| e)
+      .find(|e| abs.starts_with(e))
+      .cloned()
+      .unwrap_or_else(|| abs.to_path_buf())
+  }
+
+  /// True when the session has extra folders.
+  pub fn has_extra(&self) -> bool {
+    !self.extra.is_empty()
+  }
+
+  /// The extra folders and whether they may be written.
+  pub fn extra(&self) -> &[(PathBuf, bool)] {
+    &self.extra
   }
 
   /// Records every tool call in `log`.
@@ -220,6 +373,18 @@ impl Sandbox {
     self.audit_error.lock().ok()?.take()
   }
 
+  /// Writes an audit line for a call that did not get to [`Sandbox::plan`]
+  /// (refused by a permission rule, a helper tool).
+  pub fn record(
+    &self,
+    tool: &str,
+    paths: Vec<String>,
+    outcome: Outcome,
+    detail: Option<&str>,
+  ) {
+    self.log(tool, paths, outcome, 0, detail);
+  }
+
   fn log(
     &self,
     tool: &str,
@@ -233,6 +398,7 @@ impl Sandbox {
     let mut entry = Entry::new(&tool, paths, outcome);
     entry.bytes = bytes;
     entry.detail = detail;
+    entry.decision = self.decision.lock().ok().and_then(|d| d.clone());
     if let Err(e) = audit.record(&entry)
       && let Ok(mut slot) = self.audit_error.lock()
     {
@@ -243,12 +409,26 @@ impl Sandbox {
     }
   }
 
-  /// Resolves a model path and applies the policy for `intent`.
-  pub(crate) fn resolve(
+  /// Where `input` leads, after the confinement checks but before any
+  /// check of what is there (existence, secrets): permission rules are
+  /// matched against this. `write` refuses read-only extra folders.
+  pub fn locate(&self, input: &str, write: bool) -> Result<Located, ToolError> {
+    let intent = if write { Intent::Write } else { Intent::List };
+    let c = self.confine(input, intent)?;
+    Ok(Located {
+      rel: (c.area == Area::Root).then(|| c.rel.clone()),
+      shown: c.rel,
+      abs: c.abs,
+    })
+  }
+
+  /// Resolves `input` to a canonical path inside the root or an extra
+  /// folder (see the module docs).
+  fn confine(
     &self,
     input: &str,
     intent: Intent,
-  ) -> Result<Resolved, ToolError> {
+  ) -> Result<Confined, ToolError> {
     let trimmed = input.trim();
     let input = match trimmed {
       "" if intent == Intent::Write => {
@@ -275,8 +455,10 @@ impl Sandbox {
       self.root.join(path)
     };
     let normal = normalize(&joined);
-    let lexically_inside =
-      normal.starts_with(&self.root) || normal.starts_with(&self.lexical_root);
+    let lexical_extra = self.extra.iter().any(|(e, _)| normal.starts_with(e));
+    let lexically_inside = normal.starts_with(&self.root)
+      || normal.starts_with(&self.lexical_root)
+      || lexical_extra;
 
     let (existing, missing) = split_existing(&normal).map_err(|e| {
       if e.kind() == io::ErrorKind::NotADirectory {
@@ -294,32 +476,88 @@ impl Sandbox {
         ToolError::new(format!("Cannot access `{input}`: {e}"))
       }
     })?;
-    if !canonical.starts_with(&self.root) {
+    let area = if canonical.starts_with(&self.root) {
+      Area::Root
+    } else if let Some((base, writable)) =
+      self.extra.iter().find(|(e, _)| canonical.starts_with(e))
+    {
+      Area::Extra {
+        base: base.clone(),
+        writable: *writable,
+      }
+    } else {
+      let extra = if self.extra.is_empty() {
+        ""
+      } else {
+        " or one of the extra folders"
+      };
       return Err(ToolError::new(if lexically_inside {
         format!(
           "Access denied: `{input}` leads through a symbolic link to a \
-           location outside the project folder."
+           location outside the project folder{extra}."
         )
       } else {
         format!(
-          "Access denied: `{input}` is outside the project folder. Use paths \
-           relative to the project folder."
+          "Access denied: `{input}` is outside the project folder{extra}. \
+           Use paths relative to the project folder."
         )
       }));
-    }
+    };
     let mut abs = canonical;
     for name in missing.iter().rev() {
       abs.push(name);
     }
-    let rel = rel_of(&self.root, &abs);
+    if let Area::Extra {
+      writable: false, ..
+    } = &area
+      && intent == Intent::Write
+    {
+      return Err(ToolError::new(format!(
+        "Access denied: `{input}` is in a folder chook may only read \
+         ([sandbox] extra_read)."
+      )));
+    }
+    if self.protected.iter().any(|p| abs.starts_with(p)) {
+      return Err(ToolError::new(format!(
+        "Access denied: `{input}` is inside chook's own settings or data \
+         folder, which the tools never touch."
+      )));
+    }
+    let rel = self.display_of(&abs);
     // The lexical form as well, so that a link named `.env` or a path
     // through `.git` is caught even when its target looks harmless.
-    let lexical_rel = normal
-      .strip_prefix(&self.root)
-      .or_else(|_| normal.strip_prefix(&self.lexical_root))
-      .ok()
-      .map(|r| rel_of(Path::new(""), r));
+    let lexical_rel = match &area {
+      Area::Root => normal
+        .strip_prefix(&self.root)
+        .or_else(|_| normal.strip_prefix(&self.lexical_root))
+        .ok()
+        .map(|r| rel_of(Path::new(""), r)),
+      Area::Extra { .. } => Some(slashed(&normal)),
+    };
+    Ok(Confined {
+      abs,
+      rel,
+      lexical_rel,
+      area,
+    })
+  }
 
+  /// Resolves a model path and applies the policy for `intent`.
+  pub(crate) fn resolve(
+    &self,
+    input: &str,
+    intent: Intent,
+  ) -> Result<Resolved, ToolError> {
+    let Confined {
+      abs,
+      rel,
+      lexical_rel,
+      area,
+    } = self.confine(input, intent)?;
+    let input = match input.trim() {
+      "" => ".",
+      other => other,
+    };
     let meta = fs::metadata(&abs).ok();
     if intent != Intent::List && !self.allow_secrets {
       for candidate in std::iter::once(&rel).chain(lexical_rel.as_ref()) {
@@ -367,8 +605,10 @@ impl Sandbox {
             )));
           }
         }
-        if abs == self.root {
-          return Err(ToolError::new("That is the project folder itself."));
+        if abs == self.root
+          || matches!(&area, Area::Extra { base, .. } if *base == abs)
+        {
+          return Err(ToolError::new("That is a folder, not a file."));
         }
         if let Some(m) = &meta
           && !m.is_file()
@@ -453,6 +693,25 @@ impl Sandbox {
       ),
     };
     Ok((message, new.len() as u64))
+  }
+}
+
+/// A path after [`Sandbox::confine`].
+struct Confined {
+  abs: PathBuf,
+  rel: String,
+  lexical_rel: Option<String>,
+  area: Area,
+}
+
+/// A path as a `/`-separated string.
+pub(crate) fn slashed(path: &Path) -> String {
+  let text = path.to_string_lossy();
+  if cfg!(windows) {
+    let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
+    text.replace('\\', "/")
+  } else {
+    text.into_owned()
   }
 }
 
@@ -654,6 +913,61 @@ mod tests {
     ] {
       assert!(!is_secret(path), "{path} should not count as secret");
     }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn locate_resolves_links_to_the_canonical_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap().join("root");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "x").unwrap();
+    std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+    let outside = root.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+    let sb = Sandbox::new(&root, Access::ReadWrite).unwrap();
+    let l = sb.locate("link/a.rs", false).unwrap();
+    assert_eq!(l.rel.as_deref(), Some("src/a.rs"));
+    assert_eq!(l.abs, root.join("src/a.rs"));
+    let l = sb.locate("./src/../link/new.rs", true).unwrap();
+    assert_eq!(l.rel.as_deref(), Some("src/new.rs"));
+    // Through a link to the outside: refused, unless it is an extra
+    // folder, which is shown by its absolute path.
+    assert!(sb.locate("out/x", false).is_err());
+    let sb = sb.with_extra(std::slice::from_ref(&outside), &[]);
+    let l = sb.locate("out/x", false).unwrap();
+    assert_eq!(l.rel, None);
+    assert_eq!(l.shown, slashed(&outside.join("x")));
+    let e = sb.locate("out/x", true).unwrap_err().to_string();
+    assert!(e.contains("may only read"), "{e}");
+  }
+
+  #[test]
+  fn protected_paths_are_refused_even_inside_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    fs::write(root.join("config.toml"), "").unwrap();
+    let sb = Sandbox::new(&root, Access::ReadWrite).unwrap().protect(&[
+      root.join("data"),
+      root.join("config.toml"),
+      root.join("keys"),
+    ]);
+    for (path, write) in [
+      ("config.toml", true),
+      ("config.toml", false),
+      ("data/audit.log", false),
+      ("keys/gw", true),
+    ] {
+      let e = sb.locate(path, write).unwrap_err().to_string();
+      assert!(e.contains("chook's own settings"), "{path}: {e}");
+    }
+    assert!(sb.locate("other.txt", true).is_ok());
+    assert_eq!(
+      sb.visible(&root.join("data/x"), "data/x"),
+      Visibility::Hidden
+    );
   }
 
   #[test]

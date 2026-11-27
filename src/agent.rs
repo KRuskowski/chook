@@ -1,26 +1,38 @@
-//! Agent mode: the model reads and edits files in one folder through the
-//! tools in [`crate::tools`], and the user approves every change.
+//! The file tools of a session: the model reads and edits files in one
+//! folder through the tools in [`crate::tools`], as far as the session's
+//! mode and permission rules allow (see [`crate::permissions`]).
 //!
 //! The loop itself lives in the chat loop (`repl::Repl::ask`): it sends the
 //! conversation with the tool definitions, and when an answer ends with tool
 //! calls it hands them to [`Agent::run_calls`], appends the results and asks
-//! the model again. This module runs the calls: reads go straight through
-//! and print one dim line each; changes show a summary and a coloured diff
-//! and wait for an answer typed on the terminal device (`/dev/tty`, or
-//! `CONIN$` on Windows), so approval works with piped stdin, in one-shot
-//! mode and inside the interactive chat alike.
+//! the model again. This module runs the calls. Each call is located first
+//! (where its path leads, canonical), then decided: denied calls are
+//! refused with the reason, allowed ones run, and the ones that need a yes
+//! show what they would do and wait for an answer typed on the terminal
+//! device (`/dev/tty`, or `CONIN$` on Windows), so approval works with
+//! piped stdin, in one-shot mode and inside the interactive chat alike.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::anim::{self, Outcome, Task};
+use crate::audit::{self, Decision as AuditDecision};
 use crate::chat::{colors_enabled, stderr_colors};
 use crate::client::ToolCall;
 use crate::helpers::{self, Helpers, Unavailable};
 use crate::lockdown::{Level, Report};
-use crate::sandbox::{Access, Sandbox};
+use crate::permissions::{
+  self, Class, Mode, Origin, Permissions, Policy, Rule, Source, Subject,
+  Verdict,
+};
+use crate::sandbox::{Located, Sandbox, Visibility, VisibilityFn};
+use crate::settings::Settings;
+use crate::supervisor;
 use crate::theme;
 use crate::tools;
 use crate::ui::{self, BULLET, RESULT};
@@ -32,7 +44,8 @@ use crate::wrap::{self, Wrap};
 pub const MAX_ROUNDS: usize = 30;
 
 /// What the model is told when a change cannot be approved.
-pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes";
+pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes \
+                               (or --mode auto-edit for changes)";
 
 const BOLD: Style = Style::new().effects(Effects::BOLD);
 const YELLOW: Style =
@@ -42,8 +55,9 @@ const CYAN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
 /// How the kernel lock was set up at startup.
 #[derive(Debug, Clone)]
 pub enum Lock {
-  /// `--no-lockdown`: only the path checks apply.
-  Skipped,
+  /// `--no-lockdown` or `[sandbox] landlock = false`: only the path checks
+  /// apply. The text says which.
+  Skipped(String),
   /// Landlock was requested; the report says how much of it holds.
   Applied(Report),
 }
@@ -58,7 +72,7 @@ impl Lock {
   /// For the status line, e.g. `Landlock fully enforced (ABI 7)`.
   pub fn describe(&self) -> String {
     match self {
-      Lock::Skipped => "Landlock off (--no-lockdown)".to_string(),
+      Lock::Skipped(why) => format!("Landlock off ({why})"),
       Lock::Applied(report) => {
         let summary = report.summary();
         let rest = summary.strip_prefix("Landlock: ").unwrap_or(&summary);
@@ -68,21 +82,27 @@ impl Lock {
   }
 }
 
-/// The user's answer to `apply?`.
+/// The user's answer at an approval prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
+  /// `y`: yes, this once.
   Yes,
-  /// No, with an optional reason the model gets to see.
+  /// `s`: yes, and to this class on this file for the rest of the session.
+  Session,
+  /// `p`: yes, and add a permanent rule to the user config.
+  Permanent,
+  /// `n`: no (a reason may follow right away: `n: wrong file`).
   No(Option<String>),
-  /// Yes, and to every further change in this session.
-  All,
-  /// No, and stop the whole answer.
+  /// `d`: no, and tell the model why (asked for when not given).
+  Reason(Option<String>),
+  /// `q`: no, and stop the whole answer.
   Quit,
 }
 
-/// Reads an answer like `y`, `yes`, `n`, `n: too risky`, `no, use X`, `a`,
-/// `all`, `q`, `quit` (any case). `None` when the answer is not one of
-/// them, including an empty line.
+/// Reads an answer like `y`, `s`, `p`, `n`, `n: too risky`, `d use X`,
+/// `q` (any case, also spelled out: `yes`, `session`, `always`, `no`,
+/// `quit`). `None` when the answer is not one of them, including an empty
+/// line.
 pub fn parse_answer(line: &str) -> Option<Answer> {
   let line = line.trim();
   let split = line
@@ -92,13 +112,14 @@ pub fn parse_answer(line: &str) -> Option<Answer> {
   let rest = rest
     .trim_start_matches(|c: char| c.is_whitespace() || ":,;-—".contains(c))
     .trim();
+  let reason = (!rest.is_empty()).then(|| rest.to_string());
   match word.to_lowercase().as_str() {
     "y" | "yes" => Some(Answer::Yes),
-    "a" | "all" => Some(Answer::All),
+    "s" | "session" => Some(Answer::Session),
+    "p" | "always" | "permanent" => Some(Answer::Permanent),
     "q" | "quit" => Some(Answer::Quit),
-    "n" | "no" => {
-      Some(Answer::No((!rest.is_empty()).then(|| rest.to_string())))
-    }
+    "n" | "no" => Some(Answer::No(reason)),
+    "d" | "decline" => Some(Answer::Reason(reason)),
     _ => None,
   }
 }
@@ -114,80 +135,271 @@ pub struct Ran {
   pub stopped: bool,
 }
 
-/// What the user decided about a change shown to them.
-enum Decision {
-  /// Yes; `all` when they also said yes to every further change.
-  Apply { all: bool },
-  /// There is no terminal to ask on, and no `--yes`.
+/// What the user decided about a call shown to them.
+enum Approval {
+  /// Yes; the answer key (`y`, `s` or `p`).
+  Yes(&'static str),
+  /// There is no terminal to ask on.
   NoTerminal,
-  /// No, with an optional reason for the model.
-  Declined(Option<String>),
+  /// No, with an optional reason for the model; the answer key.
+  Declined(Option<String>, &'static str),
   /// No, and stop the whole answer.
   Quit,
 }
 
-/// The file tools of a session in agent mode.
+/// A call waiting for a yes.
+struct Pending<'a> {
+  /// The call, e.g. `edit_file calc.py`.
+  title: &'a str,
+  /// e.g. `Edit calc.py (+1 -1)`.
+  summary: &'a str,
+  /// The diff, or other text to show under the summary.
+  body: &'a str,
+  /// The question, e.g. `apply?`.
+  verb: &'a str,
+  class: Class,
+  /// The path, for `s` and `p` rules.
+  located: Option<&'a Located>,
+}
+
+/// The mode and rules of a session; shared with the sandbox, which asks
+/// them which files a listing may show.
+#[derive(Debug)]
+struct State {
+  perms: Permissions,
+  mode: Mode,
+  origin: Origin,
+  /// The mode `/agent on` goes back to.
+  last_tools: Mode,
+}
+
+/// One row of the `/permissions` dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassRow {
+  pub class: Class,
+  /// What applies to the class as a whole.
+  pub verdict: Verdict,
+  /// The class-wide session rule, if any.
+  pub session: Option<Policy>,
+  /// Rules for parts of the class (paths, names).
+  pub narrower: usize,
+}
+
+/// The file tools of a session.
 pub struct Agent {
   pub sandbox: Sandbox,
-  /// Tools are offered to the model (`/agent off` turns this off).
-  pub enabled: bool,
-  /// Apply changes without asking (`--yes`, or `a` at a prompt).
-  pub approve_all: bool,
+  state: Arc<Mutex<State>>,
   pub lock: Lock,
   /// Helper agents, or why there are none.
   pub helpers: Result<Helpers, Unavailable>,
-  definitions: Value,
+  /// The supervisor, when one runs (it starts the editor, saves logins
+  /// and rules while the lock is on, and runs the helpers).
+  pub supervisor: Option<Arc<Mutex<supervisor::Client>>>,
+  /// Programs the supervisor may start for the user.
+  pub exec: Vec<String>,
+  /// The user config file.
+  pub user_file: Option<PathBuf>,
+  home: Option<PathBuf>,
+  /// The answer keys were explained at a prompt already.
+  legend_shown: bool,
 }
 
 impl Agent {
   pub fn new(
     sandbox: Sandbox,
-    approve_all: bool,
+    settings: &Settings,
     lock: Lock,
     helpers: Result<Helpers, Unavailable>,
+    supervisor: Option<Arc<Mutex<supervisor::Client>>>,
   ) -> Agent {
-    let mut definitions = sandbox.definitions();
-    if let (Ok(h), Some(list)) = (&helpers, definitions.as_array_mut()) {
-      list.extend(h.definitions());
-    }
+    let state = Arc::new(Mutex::new(State {
+      perms: settings.perms.clone(),
+      mode: settings.mode,
+      origin: settings.origin,
+      last_tools: if settings.mode == Mode::Chat {
+        Mode::AutoEdit
+      } else {
+        settings.mode
+      },
+    }));
+    let shared = Arc::clone(&state);
+    let root = sandbox.root().to_path_buf();
+    let visibility: VisibilityFn = Arc::new(move |abs: &Path, shown: &str| {
+      let Ok(s) = shared.lock() else {
+        return Visibility::Hidden;
+      };
+      let rel = abs.starts_with(&root).then_some(shown);
+      let subject = Subject::Path { rel, abs };
+      match s
+        .perms
+        .decide(s.mode, s.origin, Class::Read, &subject)
+        .policy
+      {
+        Policy::Allow => Visibility::Shown,
+        Policy::Ask => Visibility::NeedsApproval,
+        Policy::Deny => Visibility::Hidden,
+      }
+    });
     Agent {
-      sandbox,
-      enabled: true,
-      approve_all,
+      sandbox: sandbox.with_visibility(visibility),
+      state,
       lock,
       helpers,
-      definitions,
+      supervisor,
+      exec: settings.exec.clone(),
+      user_file: settings.user_file.clone(),
+      home: dirs::home_dir(),
+      legend_shown: false,
     }
   }
 
-  /// The tool definitions to send, unless agent mode is switched off.
-  pub fn tools(&self) -> Option<&Value> {
-    self.enabled.then_some(&self.definitions)
+  fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    self.state.lock().expect("permission state")
   }
 
-  fn access_name(&self) -> &'static str {
-    match self.sandbox.access() {
-      Access::ReadOnly => "read-only",
-      Access::ReadWrite => "read-write",
+  pub fn mode(&self) -> Mode {
+    self.state().mode
+  }
+
+  /// Switches the mode for the rest of the session.
+  pub fn set_mode(&self, mode: Mode) {
+    let mut s = self.state();
+    s.mode = mode;
+    s.origin = Origin::Session;
+    if mode != Mode::Chat {
+      s.last_tools = mode;
     }
   }
 
-  /// One line such as
-  /// `agent mode · root /src/app · read-write · Landlock fully enforced
-  /// (ABI 7)`.
+  /// Shift+Tab: the next mode (see [`Mode::next`]).
+  pub fn cycle_mode(&self) -> Mode {
+    let next = self.mode().next();
+    self.set_mode(next);
+    next
+  }
+
+  /// The mode `/agent on` returns to.
+  pub fn last_tool_mode(&self) -> Mode {
+    self.state().last_tools
+  }
+
+  /// Decides a call of `class` on `subject` in the current mode.
+  pub fn decide(&self, class: Class, subject: &Subject) -> Verdict {
+    let s = self.state();
+    s.perms.decide(s.mode, s.origin, class, subject)
+  }
+
+  /// The rows of the `/permissions` dialog.
+  pub fn class_rows(&self) -> Vec<ClassRow> {
+    let s = self.state();
+    Class::ALL
+      .into_iter()
+      .map(|class| ClassRow {
+        class,
+        verdict: s.perms.class_policy(s.mode, s.origin, class),
+        session: s.perms.session_class(class),
+        narrower: s
+          .perms
+          .rules()
+          .iter()
+          .filter(|r| r.class == class && !r.class_wide())
+          .count(),
+      })
+      .collect()
+  }
+
+  /// Every rule with its source, for `/permissions`.
+  pub fn rules(&self) -> Vec<Rule> {
+    self.state().perms.rules().into_iter().cloned().collect()
+  }
+
+  /// Sets (or removes) the class-wide session rule for `class`.
+  pub fn set_session_class(&self, class: Class, policy: Option<Policy>) {
+    self.state().perms.set_session_class(class, policy);
+  }
+
+  /// Removes a session rule, by its [`Rule::describe`] text.
+  pub fn remove_session_rule(&self, text: &str) -> bool {
+    self.state().perms.remove_session(text)
+  }
+
+  /// The tool definitions to send in the current mode; `None` in `chat`.
+  pub fn tools(&self) -> Option<Value> {
+    let (mode, offered) = {
+      let s = self.state();
+      let offered = |c: Class| s.perms.offered(s.mode, s.origin, c);
+      (
+        s.mode,
+        [
+          offered(Class::Read),
+          offered(Class::Write),
+          offered(Class::Edit),
+          offered(Class::Spawn),
+          offered(Class::Merge),
+        ],
+      )
+    };
+    if mode == Mode::Chat {
+      return None;
+    }
+    let [read, write, edit, spawn, merge] = offered;
+    let mut list: Vec<Value> = Vec::new();
+    let all = tools::definitions(crate::sandbox::Access::ReadWrite);
+    for def in all.as_array().into_iter().flatten() {
+      let name = def["function"]["name"].as_str().unwrap_or("");
+      let keep = match name {
+        "write_file" => write,
+        "edit_file" => edit,
+        _ => read,
+      };
+      if keep {
+        list.push(def.clone());
+      }
+    }
+    if let Ok(h) = &self.helpers {
+      for def in h.definitions() {
+        let keep = match def["function"]["name"].as_str().unwrap_or("") {
+          "spawn_agent" => spawn,
+          "request_merge" => merge,
+          _ => true,
+        };
+        if keep {
+          list.push(def);
+        }
+      }
+    }
+    Some(Value::Array(list))
+  }
+
+  /// One line such as `agent mode · root /src/app · auto-edit · Landlock
+  /// fully enforced (ABI 7) · network: TCP only to ports 443, 53`.
   pub fn status(&self) -> String {
+    let mode = self.mode();
     let mut parts = vec![
-      if self.enabled {
-        "agent mode".to_string()
-      } else {
-        "agent mode off (tools not offered; /agent on)".to_string()
-      },
+      "agent mode".to_string(),
       format!("root {}", self.sandbox.root().display()),
-      self.access_name().to_string(),
+      if mode == Mode::Chat {
+        "chat (no tools offered; Shift+Tab or /mode switches)".to_string()
+      } else {
+        mode.name().to_string()
+      },
       self.lock.describe(),
     ];
-    if self.approve_all && self.sandbox.access() == Access::ReadWrite {
-      parts.push("changes applied without asking".to_string());
+    if let Lock::Applied(report) = &self.lock
+      && report.level != Level::NotEnforced
+    {
+      parts.push(report.network.describe());
+    }
+    for (path, writable) in self.sandbox.extra() {
+      parts.push(format!(
+        "{} {}",
+        if *writable {
+          "also writes"
+        } else {
+          "also reads"
+        },
+        path.display()
+      ));
     }
     if let Ok(h) = &self.helpers {
       parts.push(h.status());
@@ -210,21 +422,60 @@ impl Agent {
        that runs commands. Look at the files (list_files, search, \
        read_file) before answering questions about them."
     );
-    match self.sandbox.access() {
-      Access::ReadWrite => text.push_str(
-        " Read a file before you change it. Prefer edit_file for small \
-         changes and use write_file for new files or complete rewrites. \
-         When the user asks for a change, make it with the tools instead \
-         of only showing it: chook shows every change to the user and asks \
-         for approval, so do not ask for permission in your answer first. \
-         When a change is declined, do not repeat it unless the user asks \
-         you to; take their reason into account. Never claim that you \
-         changed a file unless a tool result confirmed it.",
+    let extra = self.sandbox.extra();
+    if !extra.is_empty() {
+      let list = |w: bool| {
+        extra
+          .iter()
+          .filter(|(_, writable)| *writable == w)
+          .map(|(p, _)| format!("`{}`", p.display()))
+          .collect::<Vec<_>>()
+      };
+      let (write, read) = (list(true), list(false));
+      if !read.is_empty() {
+        text.push_str(&format!(
+          " You may also read these folders by their absolute path: {}.",
+          read.join(", ")
+        ));
+      }
+      if !write.is_empty() {
+        text.push_str(&format!(
+          " You may also read and change these folders by their absolute \
+           path: {}.",
+          write.join(", ")
+        ));
+      }
+    }
+    match self.mode() {
+      Mode::Plan => text.push_str(
+        " This session is in plan mode, which is read-only: you cannot \
+         change any file, so describe changes and plans instead of claiming \
+         to make them.",
       ),
-      Access::ReadOnly => text.push_str(
-        " This session is read-only: you cannot change any file, so \
-         describe changes instead of claiming to make them.",
-      ),
+      mode => {
+        text.push_str(
+          " Read a file before you change it. Prefer edit_file for small \
+           changes and use write_file for new files or complete rewrites. \
+           When the user asks for a change, make it with the tools instead \
+           of only showing it; do not ask for permission in your answer \
+           first: chook checks every call against the user's permission \
+           settings and asks them itself where needed.",
+        );
+        text.push_str(match mode {
+          Mode::Ask => " Every change is shown to the user for approval.",
+          Mode::Yolo => " Changes are applied without asking the user.",
+          _ => {
+            " Changes inside the project folder are applied without asking \
+             the user; they see each one."
+          }
+        });
+        text.push_str(
+          " When a change is declined or not allowed, do not repeat it \
+           unless the user asks you to; take their reason into account. \
+           Never claim that you changed a file unless a tool result \
+           confirmed it.",
+        );
+      }
     }
     if helpers::is_helper() {
       text.push_str(helpers::HELPER_PROMPT);
@@ -256,6 +507,7 @@ impl Agent {
         continue;
       }
       let result = self.run_call(call, &mut ran.stopped);
+      self.sandbox.set_decision(None);
       if let Some(e) = self.sandbox.take_audit_error() {
         warn(&e);
       }
@@ -264,9 +516,46 @@ impl Agent {
     ran
   }
 
+  /// Where a file tool call leads; `None` when the call has no usable
+  /// path (planning it then explains the problem).
+  fn locate(
+    &self,
+    call: &ToolCall,
+  ) -> Result<Option<Located>, tools::ToolError> {
+    let args: Value = match serde_json::from_str(&call.arguments) {
+      Ok(Value::Object(m)) => Value::Object(m),
+      Ok(_) | Err(_) if call.arguments.trim().is_empty() => Value::Null,
+      _ => return Ok(None),
+    };
+    let path = args.get("path").and_then(Value::as_str);
+    let (path, write) = match call.name.as_str() {
+      "list_files" | "search" => (path.unwrap_or("."), false),
+      "read_file" => match path {
+        Some(p) => (p, false),
+        None => return Ok(None),
+      },
+      "write_file" | "edit_file" => match path {
+        Some(p) => (p, true),
+        None => return Ok(None),
+      },
+      _ => return Ok(None),
+    };
+    self.sandbox.locate(path, write).map(Some)
+  }
+
+  fn subject<'a>(located: Option<&'a Located>) -> Subject<'a> {
+    match located {
+      Some(l) => Subject::Path {
+        rel: l.rel.as_deref(),
+        abs: &l.abs,
+      },
+      None => Subject::None,
+    }
+  }
+
   /// Runs one call. Each call gets a task line on stderr: animated while
   /// it is planned or written, then `✓`, `✗` or `–` (not applied). No
-  /// animation runs while the diff is shown and the answer is awaited.
+  /// animation runs while a change is shown and the answer is awaited.
   fn run_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
     if helpers::is_tool(&call.name) {
       return self.run_helper_call(call, stopped);
@@ -277,6 +566,79 @@ impl Agent {
       arguments: call.arguments.clone(),
     };
     let task = Task::start(&working_label(call));
+    let class = Class::of_tool(&call.name);
+    let located = match class.map(|_| self.locate(call)).transpose() {
+      Ok(l) => l.flatten(),
+      Err(err) => {
+        let text = err.to_string();
+        let paths = requested_path(call).into_iter().collect();
+        self.sandbox.record(
+          &call.name,
+          paths,
+          audit::Outcome::Error,
+          Some(&text),
+        );
+        task.finish(
+          Outcome::Failed,
+          Some(&describe(call, None)),
+          Some(&first_line(&text)),
+        );
+        return text;
+      }
+    };
+    let mut verdict =
+      class.map(|c| self.decide(c, &Self::subject(located.as_ref())));
+    if let Some(v) = &verdict {
+      self.sandbox.set_decision(Some(audit_decision(v, None)));
+    }
+    let title = describe(call, located.as_ref().map(|l| &l.shown));
+    if let (Some(class), Some(v)) = (class, &verdict)
+      && v.policy == Policy::Deny
+    {
+      let text = self.refusal(&call.name, class, v);
+      let paths = located.iter().map(|l| l.shown.clone()).collect();
+      self.sandbox.record(
+        &call.name,
+        paths,
+        audit::Outcome::Denied,
+        Some(&text),
+      );
+      task.finish(Outcome::Failed, Some(&title), Some(&first_line(&text)));
+      return text;
+    }
+    // A read that needs a yes is asked before it runs.
+    if class == Some(Class::Read)
+      && let Some(v) = &verdict
+      && v.policy == Policy::Ask
+    {
+      drop(task);
+      let pending = Pending {
+        title: &title,
+        summary: "",
+        body: "",
+        verb: "read?",
+        class: Class::Read,
+        located: located.as_ref(),
+      };
+      let answer = match self.approve(&pending) {
+        Approval::Yes(key) => {
+          self
+            .sandbox
+            .set_decision(Some(audit_decision(v, Some(key))));
+          key
+        }
+        other => {
+          return self.not_done(
+            &call.name,
+            located.as_ref(),
+            v,
+            other,
+            stopped,
+          );
+        }
+      };
+      return self.plan_and_show(call, &tc, &title, Some(answer));
+    }
     let plan = match self.sandbox.plan(&tc) {
       Ok(plan) => plan,
       Err(err) => {
@@ -296,33 +658,92 @@ impl Agent {
       task.finish(Outcome::Done, Some(&title), summary.as_deref());
       return result;
     }
+    // The change resolved to another path than located (a race): decide
+    // again on the path it will write, and keep the stricter verdict.
+    if let (Some(class), Some(l), Some(first)) =
+      (class, located.as_ref(), plan.paths().first())
+      && *first != l.shown
+      && let Ok(now) = self.sandbox.locate(first, true)
+    {
+      let again = self.decide(class, &Self::subject(Some(&now)));
+      if verdict.as_ref().is_none_or(|v| again.policy > v.policy) {
+        self
+          .sandbox
+          .set_decision(Some(audit_decision(&again, None)));
+        verdict = Some(again);
+      }
+    }
     // Clears the line before the diff appears.
     drop(task);
     let summary = plan.summary();
     let diff = plan.diff().unwrap_or("").to_string();
     let path = plan.paths().first().cloned().unwrap_or_default();
-    match self.decide(&title, &summary, &diff) {
-      Decision::Apply { all: false } => self.write(plan, &path, ""),
-      Decision::Apply { all: true } => {
-        self.write(plan, &path, " (further changes are applied without asking)")
+    let v = verdict.unwrap_or(Verdict {
+      policy: Policy::Ask,
+      rule: None,
+      source: "unknown tool".into(),
+    });
+    let change = Change {
+      title: &title,
+      summary: &summary,
+      diff: &diff,
+    };
+    match v.policy {
+      Policy::Deny => {
+        let text = self.refusal(&call.name, class.unwrap_or(Class::Write), &v);
+        declined(&format!("{path}: not applied, {}", first_line(&text)));
+        return self.sandbox.deny(plan, Some(&text));
       }
-      Decision::NoTerminal => {
+      Policy::Allow => {
+        let on_stderr = ui::stderr_layout().then(ui::columns);
+        change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
+        return self.write(plan, &path, "");
+      }
+      Policy::Ask => {}
+    }
+    let pending = Pending {
+      title: &title,
+      summary: &summary,
+      body: &diff,
+      verb: "apply?",
+      class: class.unwrap_or(Class::Write),
+      located: located.as_ref(),
+    };
+    match self.approve(&pending) {
+      Approval::Yes(key) => {
+        self
+          .sandbox
+          .set_decision(Some(audit_decision(&v, Some(key))));
+        let suffix = match key {
+          "s" => " (allowed for this session)",
+          "p" => " (allowed from now on)",
+          _ => "",
+        };
+        self.write(plan, &path, suffix)
+      }
+      Approval::NoTerminal => {
         declined(&format!(
           "{path}: not applied, there is no terminal to ask on; rerun with \
-           --yes to apply changes without asking"
+           --yes or --mode auto-edit to apply changes without asking"
         ));
         self.sandbox.deny(plan, Some(NO_APPROVAL));
         format!(
           "Not applied: {NO_APPROVAL}. `{path}` was not changed. The user \
-           has to run chook again with --yes to allow changes without being \
-           asked."
+           has to run chook again in a mode that allows the change without \
+           being asked."
         )
       }
-      Decision::Declined(reason) => {
+      Approval::Declined(reason, key) => {
+        self
+          .sandbox
+          .set_decision(Some(audit_decision(&v, Some(key))));
         declined(&format!("{path}: not applied, declined"));
         self.sandbox.deny(plan, reason.as_deref())
       }
-      Decision::Quit => {
+      Approval::Quit => {
+        self
+          .sandbox
+          .set_decision(Some(audit_decision(&v, Some("q"))));
         *stopped = true;
         declined(&format!("{path}: not applied, stopping this answer"));
         self
@@ -332,93 +753,390 @@ impl Agent {
     }
   }
 
-  /// Shows a change (summary and coloured diff) and asks whether to apply
-  /// it: on the terminal device, or not at all with `--yes`. Helper lines
-  /// are off the screen meanwhile.
-  fn decide(&mut self, title: &str, summary: &str, diff: &str) -> Decision {
-    anim::background_hide();
-    let change = Change {
-      title,
-      summary,
-      diff,
-    };
-    let decision = self.ask(&change);
-    anim::background_show();
-    decision
+  /// Plans and runs a read the user approved.
+  fn plan_and_show(
+    &mut self,
+    call: &ToolCall,
+    tc: &tools::ToolCall,
+    title: &str,
+    answer: Option<&str>,
+  ) -> String {
+    let task = Task::step(&working_label(call));
+    match self.sandbox.plan(tc) {
+      Ok(plan) => {
+        let result = self.sandbox.apply(plan);
+        let mut summary = result_summary(&call.name, &result);
+        if answer == Some("s") {
+          summary = summary.map(|s| format!("{s} (allowed for this session)"));
+        }
+        task.finish(Outcome::Done, Some(title), summary.as_deref());
+        result
+      }
+      Err(err) => {
+        let text = err.to_string();
+        task.finish(Outcome::Failed, Some(title), Some(&first_line(&text)));
+        text
+      }
+    }
   }
 
-  fn ask(&mut self, change: &Change) -> Decision {
-    let on_stderr = ui::stderr_layout().then(ui::columns);
-    if self.approve_all {
-      change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
-      return Decision::Apply { all: false };
+  /// The result for a call that was asked about and not approved.
+  fn not_done(
+    &mut self,
+    tool: &str,
+    located: Option<&Located>,
+    v: &Verdict,
+    approval: Approval,
+    stopped: &mut bool,
+  ) -> String {
+    let what = located.map(|l| l.shown.clone()).unwrap_or_default();
+    let paths: Vec<String> = located.iter().map(|l| l.shown.clone()).collect();
+    let (key, reason, text) = match approval {
+      Approval::NoTerminal => {
+        declined(&format!("{what}: not run, there is no terminal to ask on"));
+        (
+          None,
+          Some(NO_APPROVAL.to_string()),
+          format!("Not run: {NO_APPROVAL}."),
+        )
+      }
+      Approval::Declined(reason, key) => {
+        declined(&format!("{what}: not run, declined"));
+        let mut text =
+          format!("The user declined the {tool} call on `{what}`.");
+        if let Some(r) =
+          reason.as_deref().map(str::trim).filter(|r| !r.is_empty())
+        {
+          text.push_str(&format!(" Their reason: {r}"));
+        }
+        (Some(key), reason, text)
+      }
+      Approval::Quit => {
+        *stopped = true;
+        declined(&format!("{what}: not run, stopping this answer"));
+        (
+          Some("q"),
+          Some("the user stopped this answer".to_string()),
+          "Not run: the user stopped this answer.".to_string(),
+        )
+      }
+      Approval::Yes(_) => unreachable!("approved calls run"),
+    };
+    self.sandbox.set_decision(Some(audit_decision(v, key)));
+    self
+      .sandbox
+      .record(tool, paths, audit::Outcome::Denied, reason.as_deref());
+    text
+  }
+
+  /// What the model is told about a call that is not allowed.
+  fn refusal(&self, tool: &str, class: Class, v: &Verdict) -> String {
+    match &v.rule {
+      Some(rule) => format!(
+        "Not allowed: the user's permission rule `{rule}` ({}) refuses this \
+         {tool} call. Do not try to get around it; tell the user if the \
+         task needs it.",
+        v.source
+      ),
+      None => {
+        let mode = self.mode();
+        let why = match mode {
+          Mode::Plan => "plan mode is read-only".to_string(),
+          Mode::Chat => "chat mode has no file tools".to_string(),
+          _ => format!("{mode} mode does not allow {class} calls"),
+        };
+        format!(
+          "Not allowed: {why}, so the {tool} call was not run. Describe what \
+           you would do instead; the user can switch the mode (Shift+Tab or \
+           /mode)."
+        )
+      }
     }
+  }
+
+  /// Shows a pending call and asks about it: on the terminal device, or
+  /// not at all without one. Helper lines are off the screen meanwhile.
+  fn approve(&mut self, pending: &Pending) -> Approval {
+    anim::background_hide();
+    let approval = self.approve_inner(pending);
+    anim::background_show();
+    approval
+  }
+
+  fn approve_inner(&mut self, p: &Pending) -> Approval {
+    let change = Change {
+      title: p.title,
+      summary: p.summary,
+      diff: p.body,
+    };
     let Some(mut tty) = Terminal::open() else {
+      let on_stderr = ui::stderr_layout().then(ui::columns);
       change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
-      return Decision::NoTerminal;
+      return Approval::NoTerminal;
     };
     let colors = colors_enabled();
     // The terminal device is a terminal, so it always gets the layout.
     change.show(&mut tty, Some(ui::columns()), colors);
     let indent = "   ";
-    let answer = loop {
-      let prompt = if colors {
-        format!(
-          "{indent}{BOLD}apply?{Reset} [y]es / [n]o / [a]ll for this \
-           session / [q]uit: "
-        )
-      } else {
-        format!(
-          "{indent}apply? [y]es / [n]o / [a]ll for this session / [q]uit: "
-        )
-      };
-      match tty.read_line(&prompt) {
-        Line::Text(text) => match parse_answer(&text) {
-          Some(answer) => break answer,
-          None => tty.say(&format!("{indent}please answer y, n, a or q")),
-        },
-        Line::Interrupted | Line::Eof => break Answer::Quit,
-      }
+    let target = match p.located {
+      Some(l) if p.class.has_paths() => format!("{} of {}", p.class, l.shown),
+      _ => format!("{} calls", p.class),
     };
-    let answer = match answer {
-      Answer::No(None) => match tty.read_line(&format!(
-        "{indent}reason for the model (optional, Enter to skip): "
-      )) {
-        Line::Text(reason) => Answer::No(Some(reason)),
-        Line::Interrupted | Line::Eof => Answer::Quit,
-      },
-      other => other,
-    };
-    match answer {
-      Answer::Yes => Decision::Apply { all: false },
-      Answer::All => {
-        self.approve_all = true;
-        Decision::Apply { all: true }
-      }
-      Answer::No(reason) => {
-        Decision::Declined(reason.filter(|r| !r.trim().is_empty()))
-      }
-      Answer::Quit => Decision::Quit,
+    if !self.legend_shown {
+      self.legend_shown = true;
+      let legend = format!(
+        "y yes · s yes to every {target} this session · p yes, and always \
+         (adds a rule to your config) · n no · d no, and tell the model why \
+         · q stop this answer"
+      );
+      let legend = ui::paint(theme::current().dim, &legend, colors);
+      let text = wrap::block(&legend, indent, indent, ui::columns(), colors);
+      let _ = write!(tty, "{text}");
     }
+    loop {
+      let prompt = if colors {
+        format!("{indent}{BOLD}{}{Reset} [y/s/p/n/d/q] ", p.verb)
+      } else {
+        format!("{indent}{} [y/s/p/n/d/q] ", p.verb)
+      };
+      let answer = match tty.read_line(&prompt) {
+        Line::Text(text) => parse_answer(&text),
+        Line::Interrupted | Line::Eof => return Approval::Quit,
+      };
+      match answer {
+        Some(Answer::Yes) => return Approval::Yes("y"),
+        Some(Answer::Session) => {
+          let rule = self.rule_for(p, Source::Session, false);
+          tty.say(&format!(
+            "{indent}allowed for this session: {}",
+            rule.describe()
+          ));
+          self.state().perms.add(rule);
+          return Approval::Yes("s");
+        }
+        Some(Answer::Permanent) => {
+          if self.permanent(&mut tty, p) {
+            return Approval::Yes("p");
+          }
+        }
+        Some(Answer::No(reason)) => {
+          return Approval::Declined(
+            reason.filter(|r| !r.trim().is_empty()),
+            "n",
+          );
+        }
+        Some(Answer::Reason(reason)) => {
+          let reason = match reason {
+            Some(r) => r,
+            None => {
+              match tty.read_line(&format!("{indent}tell the model why: ")) {
+                Line::Text(r) => r,
+                Line::Interrupted | Line::Eof => return Approval::Quit,
+              }
+            }
+          };
+          return Approval::Declined(
+            Some(reason).filter(|r| !r.trim().is_empty()),
+            "d",
+          );
+        }
+        Some(Answer::Quit) => return Approval::Quit,
+        None => tty.say(&format!("{indent}please answer y, s, p, n, d or q")),
+      }
+    }
+  }
+
+  /// The `allow` rule an `s` or `p` answer adds: this class on exactly
+  /// this path (relative for the session, absolute for the user config,
+  /// which applies to every project), or the whole class for helpers.
+  fn rule_for(&self, p: &Pending, source: Source, permanent: bool) -> Rule {
+    let glob = match p.located {
+      Some(l) if p.class.has_paths() => Some(if permanent {
+        permissions::absolute_glob(&l.abs, self.home.as_deref())
+      } else {
+        permissions::exact_glob(l.rel.as_deref(), &l.abs, self.home.as_deref())
+      }),
+      _ => None,
+    };
+    let text = match &glob {
+      Some(g) => format!("{}:{g}", p.class),
+      None => p.class.to_string(),
+    };
+    permissions::parse_rule(
+      &text,
+      Policy::Allow,
+      source.clone(),
+      self.home.as_deref(),
+    )
+    .unwrap_or_else(|_| {
+      // A path no glob can express exactly: the session rule covers
+      // nothing more than this class on this one call's file name.
+      permissions::parse_rule(
+        p.class.name(),
+        Policy::Allow,
+        source,
+        self.home.as_deref(),
+      )
+      .expect("a bare class is a valid rule")
+    })
+  }
+
+  /// `p`: shows the rule, asks to confirm, and writes it to the user
+  /// config. True when the call may go ahead.
+  fn permanent(&mut self, tty: &mut Terminal, p: &Pending) -> bool {
+    let indent = "   ";
+    let file = self
+      .user_file
+      .clone()
+      .unwrap_or_else(|| PathBuf::from("the config file"));
+    let rule = self.rule_for(
+      p,
+      Source::User {
+        file: file.clone(),
+        line: None,
+      },
+      true,
+    );
+    let question = format!(
+      "{indent}add to {}: {} - ok? [y/N] ",
+      file.display(),
+      rule.as_toml()
+    );
+    match tty.read_line(&question) {
+      Line::Text(t) if matches!(parse_answer(&t), Some(Answer::Yes)) => {}
+      _ => return false,
+    }
+    match self.save_rule(&rule) {
+      Ok((text, path, already)) => {
+        tty.say(&format!(
+          "{indent}{} {text} in {}",
+          if already { "already had" } else { "added" },
+          path.display()
+        ));
+        self.state().perms.add(rule);
+        true
+      }
+      Err(e) => {
+        tty.say(&format!("{indent}could not save the rule: {e:#}"));
+        false
+      }
+    }
+  }
+
+  /// Writes a permanent rule to the user config: through the supervisor
+  /// while the lock keeps chook out of the config folder.
+  fn save_rule(&self, rule: &Rule) -> Result<(String, PathBuf, bool)> {
+    if self.lock.active() {
+      let sup = self.supervisor.as_ref().context(
+        "the sandbox lock keeps chook out of its config folder and the \
+         supervisor is not running",
+      )?;
+      return sup
+        .lock()
+        .map_err(|_| anyhow!("the supervisor is not available"))?
+        .add_rule(rule);
+    }
+    let path = crate::config::config_path()
+      .context("this system has no config folder")?;
+    let added = crate::config::add_rule_at(&path, rule)?;
+    Ok((rule.as_toml(), path, !added))
+  }
+
+  /// Ctrl+G while the lock is on: the supervisor starts the editor. The
+  /// edited text, or why the input stays.
+  pub fn run_editor(&self, text: &str) -> Result<Result<String, String>> {
+    let verdict = self.decide(Class::Exec, &Subject::Name("editor"));
+    if verdict.policy == Policy::Deny {
+      return Ok(Err(format!(
+        "starting the editor is not allowed: {}",
+        verdict.why()
+      )));
+    }
+    let sup = self
+      .supervisor
+      .as_ref()
+      .context("the supervisor is not running, so the editor cannot start")?;
+    sup
+      .lock()
+      .map_err(|_| anyhow!("the supervisor is not available"))?
+      .run_editor(text)
+  }
+
+  /// The saver `/login` uses while the lock is on.
+  pub fn login_saver(&self) -> Option<crate::login::Saver> {
+    if !self.lock.active() {
+      return None;
+    }
+    let sup = Arc::clone(self.supervisor.as_ref()?);
+    Some(crate::login::Saver(Arc::new(move |req| {
+      sup
+        .lock()
+        .map_err(|_| anyhow!("the supervisor is not available"))?
+        .save_login(req)
+    })))
   }
 
   /// `spawn_agent`, `agent_status`, `wait_agents`, `agent_diff` and
   /// `request_merge`.
   fn run_helper_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
-    let h = match &self.helpers {
-      Ok(h) => h,
-      Err(Unavailable(why)) => {
-        skipped(&format!("{}: helpers are not available", call.name));
-        return format!("Not run: helper agents are not available: {why}.");
-      }
-    };
+    if let Err(Unavailable(why)) = &self.helpers {
+      skipped(&format!("{}: helpers are not available", call.name));
+      return format!("Not run: helper agents are not available: {why}.");
+    }
     let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
     let name = args["name"].as_str().unwrap_or("").trim().to_string();
     if call.name == "request_merge" {
-      let (result, stop) = self.merge_helper(&name);
+      let (result, stop) = self.merge_helper(&name, false);
       *stopped |= stop;
       return result;
     }
+    if call.name == "spawn_agent" {
+      let subject = if name.is_empty() {
+        Subject::None
+      } else {
+        Subject::Name(&name)
+      };
+      let v = self.decide(Class::Spawn, &subject);
+      self.sandbox.set_decision(Some(audit_decision(&v, None)));
+      let paths = vec![name.clone()];
+      match v.policy {
+        Policy::Deny => {
+          let text = self.refusal(&call.name, Class::Spawn, &v);
+          skipped(&format!("spawn_agent: {}", first_line(&text)));
+          self.sandbox.record(
+            &call.name,
+            paths,
+            audit::Outcome::Denied,
+            Some(&text),
+          );
+          return text;
+        }
+        Policy::Ask => {
+          let task = args["task"].as_str().unwrap_or("").trim().to_string();
+          let summary = "Start a helper agent with this task:".to_string();
+          let pending = Pending {
+            title: "spawn_agent",
+            summary: &summary,
+            body: &task,
+            verb: "start it?",
+            class: Class::Spawn,
+            located: None,
+          };
+          match self.approve(&pending) {
+            Approval::Yes(key) => {
+              self
+                .sandbox
+                .set_decision(Some(audit_decision(&v, Some(key))));
+            }
+            other => {
+              return self.not_done(&call.name, None, &v, other, stopped);
+            }
+          }
+        }
+        Policy::Allow => {}
+      }
+    }
+    let h = self.helpers.as_ref().expect("checked above");
     let label = match call.name.as_str() {
       "spawn_agent" => "starting a helper".to_string(),
       "wait_agents" => "waiting for helpers".to_string(),
@@ -447,6 +1165,17 @@ impl Agent {
         _ => "checked on helpers".to_string(),
       })
     };
+    if call.name == "spawn_agent" {
+      let outcome = if line.is_ok() {
+        audit::Outcome::Approved
+      } else {
+        audit::Outcome::Error
+      };
+      let started = result.split('`').nth(1).unwrap_or(&name).to_string();
+      self
+        .sandbox
+        .record(&call.name, vec![started], outcome, None);
+    }
     let task = task.unwrap_or_else(|| Task::start(&label));
     match line {
       Ok(text) => task.done(&text),
@@ -456,9 +1185,10 @@ impl Agent {
   }
 
   /// Shows a finished helper's changes and merges them into the project
-  /// when the user approves (`request_merge` and `/merge`). Returns the
-  /// result for the model and whether the user chose to stop.
-  pub fn merge_helper(&mut self, name: &str) -> (String, bool) {
+  /// when allowed (`request_merge`) or when the user says yes (`/merge`,
+  /// `by_user`, always asks). Returns the result for the model and
+  /// whether the user chose to stop.
+  pub fn merge_helper(&mut self, name: &str, by_user: bool) -> (String, bool) {
     let h = match &self.helpers {
       Ok(h) => h,
       Err(Unavailable(why)) => {
@@ -471,6 +1201,27 @@ impl Agent {
     if let Err(e) = workspace::validate_name(name) {
       let text = format!("Not merged: {e:#}");
       skipped(&text);
+      return (text, false);
+    }
+    let v = if by_user {
+      Verdict {
+        policy: Policy::Ask,
+        rule: None,
+        source: "/merge typed by the user".into(),
+      }
+    } else {
+      self.decide(Class::Merge, &Subject::Name(name))
+    };
+    self.sandbox.set_decision(Some(audit_decision(&v, None)));
+    if v.policy == Policy::Deny {
+      let text = self.refusal("request_merge", Class::Merge, &v);
+      skipped(&format!("{name}: not merged, {}", first_line(&text)));
+      self.sandbox.record(
+        "request_merge",
+        vec![name.to_string()],
+        audit::Outcome::Denied,
+        Some(&text),
+      );
       return (text, false);
     }
     let task = Task::start(&format!("preparing the merge of {name}"));
@@ -511,18 +1262,47 @@ impl Agent {
       d.diff.removed
     );
     let title = format!("merge helper {name}");
-    match self.decide(&title, &summary, &d.diff.patch) {
-      Decision::Apply { all } => {
+    let approval = if v.policy == Policy::Allow {
+      let change = Change {
+        title: &title,
+        summary: &summary,
+        diff: &d.diff.patch,
+      };
+      let on_stderr = ui::stderr_layout().then(ui::columns);
+      change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
+      Approval::Yes("y")
+    } else {
+      let pending = Pending {
+        title: &title,
+        summary: &summary,
+        body: &d.diff.patch,
+        verb: "merge?",
+        class: Class::Merge,
+        located: None,
+      };
+      self.approve(&pending)
+    };
+    let record = |sb: &Sandbox, outcome, detail: Option<&str>| {
+      sb.record("request_merge", vec![name.to_string()], outcome, detail);
+    };
+    match approval {
+      Approval::Yes(key) => {
+        if v.policy == Policy::Ask {
+          self
+            .sandbox
+            .set_decision(Some(audit_decision(&v, Some(key))));
+        }
         let task = Task::step(&format!("merging {name}"));
         let h = self.helpers.as_ref().expect("checked above");
         match h.merge(name) {
           Ok((commit, branch, files)) => {
+            record(&self.sandbox, audit::Outcome::Approved, None);
             let into = branch.unwrap_or_else(|| "the current commit".into());
             let short = commit.get(..10).unwrap_or(&commit);
             let line = format!(
               "merged {name} into {into} ({short}){}",
-              if all {
-                " (further changes are applied without asking)"
+              if key == "s" {
+                " (merges allowed for this session)"
               } else {
                 ""
               }
@@ -540,12 +1320,14 @@ impl Agent {
           }
           Err(e) => {
             let text = format!("Not merged: {e:#}");
+            record(&self.sandbox, audit::Outcome::Error, Some(&text));
             task.finish(Outcome::Failed, None, Some(&first_line(&text)));
             (text, false)
           }
         }
       }
-      Decision::NoTerminal => {
+      Approval::NoTerminal => {
+        record(&self.sandbox, audit::Outcome::Denied, Some(NO_APPROVAL));
         declined(&format!(
           "{name}: not merged, there is no terminal to ask on; rerun with \
            --yes to merge without asking"
@@ -558,7 +1340,11 @@ impl Agent {
           false,
         )
       }
-      Decision::Declined(reason) => {
+      Approval::Declined(reason, key) => {
+        self
+          .sandbox
+          .set_decision(Some(audit_decision(&v, Some(key))));
+        record(&self.sandbox, audit::Outcome::Denied, reason.as_deref());
         declined(&format!("{name}: not merged, declined"));
         let mut text = format!(
           "The user declined merging `{name}`; the project was not changed."
@@ -568,7 +1354,8 @@ impl Agent {
         }
         (text, false)
       }
-      Decision::Quit => {
+      Approval::Quit => {
+        record(&self.sandbox, audit::Outcome::Denied, Some("stopped"));
         declined(&format!("{name}: not merged, stopping this answer"));
         (
           format!(
@@ -645,6 +1432,26 @@ impl Agent {
     task.finish(outcome, None, Some(&line));
     result
   }
+}
+
+/// The audit form of a verdict, with the user's answer if they were
+/// asked.
+fn audit_decision(v: &Verdict, answer: Option<&str>) -> AuditDecision {
+  AuditDecision {
+    decision: v.policy.name().to_string(),
+    rule: v.rule.clone(),
+    source: v.source.clone(),
+    answer: answer.map(str::to_string),
+  }
+}
+
+/// The `path` argument of a call, as sent.
+fn requested_path(call: &ToolCall) -> Option<String> {
+  serde_json::from_str::<Value>(&call.arguments)
+    .ok()?
+    .get("path")?
+    .as_str()
+    .map(str::to_string)
 }
 
 /// What a task line says while a call runs, e.g. `reading src/main.rs`.
@@ -1080,8 +1887,10 @@ mod tests {
   fn answers_parse() {
     assert_eq!(parse_answer("y"), Some(Answer::Yes));
     assert_eq!(parse_answer(" YES "), Some(Answer::Yes));
-    assert_eq!(parse_answer("a"), Some(Answer::All));
-    assert_eq!(parse_answer("All"), Some(Answer::All));
+    assert_eq!(parse_answer("s"), Some(Answer::Session));
+    assert_eq!(parse_answer("Session"), Some(Answer::Session));
+    assert_eq!(parse_answer("p"), Some(Answer::Permanent));
+    assert_eq!(parse_answer("always"), Some(Answer::Permanent));
     assert_eq!(parse_answer("q"), Some(Answer::Quit));
     assert_eq!(parse_answer("quit"), Some(Answer::Quit));
     assert_eq!(parse_answer("n"), Some(Answer::No(None)));
@@ -1094,15 +1903,16 @@ mod tests {
       parse_answer("no, use tabs"),
       Some(Answer::No(Some("use tabs".into())))
     );
+    assert_eq!(parse_answer("d"), Some(Answer::Reason(None)));
     assert_eq!(
-      parse_answer("n wrong file"),
-      Some(Answer::No(Some("wrong file".into())))
+      parse_answer("d wrong file"),
+      Some(Answer::Reason(Some("wrong file".into())))
     );
   }
 
   #[test]
   fn unclear_answers_are_asked_again() {
-    for line in ["", "   ", "maybe", "yep", "nope", "1", "?"] {
+    for line in ["", "   ", "maybe", "yep", "nope", "1", "?", "a", "all"] {
       assert_eq!(parse_answer(line), None, "{line:?}");
     }
   }

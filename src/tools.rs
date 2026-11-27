@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 
 use crate::sandbox::{
-  Access, Intent, Resolved, SKIP_DIRS, Sandbox, is_secret, rel_of,
+  Access, Intent, Resolved, SKIP_DIRS, Sandbox, Visibility, is_secret, rel_of,
 };
 
 /// Most bytes `read_file` returns in one call.
@@ -581,8 +581,13 @@ fn list_files(
   }
   let mut lines = Vec::new();
   let mut total = 0usize;
-  for entry in walk(sb.root(), &target.abs, recursive) {
-    let rel = rel_of(sb.root(), &entry.path);
+  let mut hidden = 0usize;
+  for entry in walk(&sb.base_of(&target.abs), &target.abs, recursive) {
+    let rel = sb.display_of(&entry.path);
+    if sb.visible(&entry.path, &rel) == Visibility::Hidden {
+      hidden += 1;
+      continue;
+    }
     if let Some(glob) = &glob {
       let below = rel_of(&target.abs, &entry.path);
       if entry.kind == Kind::Dir || !glob_matches(glob, &below) {
@@ -615,6 +620,12 @@ fn list_files(
       "\n[Truncated: showing {} of {total} entries. Narrow it down with \
        path or glob.]",
       lines.len()
+    ));
+  }
+  if hidden > 0 {
+    text.push_str(&format!(
+      "\n[{hidden} entries are not shown: the user's permission rules keep \
+       them from you.]"
     ));
   }
   Ok((target.rel, text))
@@ -771,7 +782,7 @@ fn search(
     let checked = sb.resolve(&target.rel, Intent::Read)?;
     vec![checked.abs]
   } else {
-    walk(sb.root(), &target.abs, true)
+    walk(&sb.base_of(&target.abs), &target.abs, true)
       .into_iter()
       .filter(|e| e.kind == Kind::File)
       .map(|e| e.path)
@@ -782,9 +793,11 @@ fn search(
   let mut files_with_matches = 0usize;
   let mut skipped_secret = 0usize;
   let mut skipped_large = 0usize;
+  let mut skipped_rules = 0usize;
+  let mut skipped_ask = 0usize;
   let mut truncated = false;
   'files: for path in &files {
-    let rel = rel_of(sb.root(), path);
+    let rel = sb.display_of(path);
     if let Some(glob) = &glob
       && !glob_matches(glob, &rel_of(&target.abs, path))
     {
@@ -793,6 +806,17 @@ fn search(
     if !sb.secrets_allowed() && is_secret(&rel) {
       skipped_secret += 1;
       continue;
+    }
+    match sb.visible(path, &rel) {
+      Visibility::Shown => {}
+      Visibility::NeedsApproval => {
+        skipped_ask += 1;
+        continue;
+      }
+      Visibility::Hidden => {
+        skipped_rules += 1;
+        continue;
+      }
     }
     let Ok(mut file) = open_for_read(path) else {
       continue;
@@ -854,6 +878,18 @@ fn search(
   if skipped_large > 0 {
     text.push_str(&format!(
       "\n[{skipped_large} files larger than 4 MiB were not searched.]"
+    ));
+  }
+  if skipped_rules > 0 {
+    text.push_str(&format!(
+      "\n[{skipped_rules} files were not searched: the user's permission \
+       rules keep them from you.]"
+    ));
+  }
+  if skipped_ask > 0 {
+    text.push_str(&format!(
+      "\n[{skipped_ask} files were not searched because reading them needs \
+       the user's approval; read one with read_file to ask.]"
     ));
   }
   Ok((target.rel, text))
