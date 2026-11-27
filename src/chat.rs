@@ -116,7 +116,7 @@ impl Spinner {
       ProgressStyle::with_template("{spinner:.cyan} {msg:.dim} {elapsed:.dim}")
         .expect("valid template"),
     );
-    pb.set_message(format!("asking {model}"));
+    pb.set_message(format!("{}… ({model})", crate::verbs::random()));
     pb.enable_steady_tick(Duration::from_millis(90));
     Spinner(Some(pb))
   }

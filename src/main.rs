@@ -14,6 +14,7 @@ mod sandbox;
 mod store;
 mod theme;
 mod tools;
+mod verbs;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
