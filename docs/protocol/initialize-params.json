@@ -15,6 +15,11 @@
         "null"
       ]
     },
+    "list_models": {
+      "default": true,
+      "description": "Ask the provider for its models for the result (the default). A\nclient that does not need them (the supervisor starting a helper)\nsays false and gets its answer without that request.",
+      "type": "boolean"
+    },
     "protocol_version": {
       "description": "The version the client speaks; the server refuses other major\nversions.",
       "format": "uint32",

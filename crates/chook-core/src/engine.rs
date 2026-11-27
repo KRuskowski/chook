@@ -562,7 +562,7 @@ impl Engine {
         let m = &info.meta;
         HelperInfo {
           workspace: m.name.clone(),
-          short_name: None,
+          short_name: m.short_name.clone(),
           state: m.state.into(),
           model: m.model.clone(),
           task: m.task.clone(),
@@ -589,6 +589,17 @@ impl Engine {
         self.shared.helpers_error.as_deref().unwrap_or("unknown")
       )
     })
+  }
+
+  /// A message for a running helper; it answers in a turn of its own.
+  pub fn send_to_helper(&self, name: &str, text: &str) -> Result<()> {
+    self.helpers()?.message(name, text)
+  }
+
+  /// Stops a queued or running helper; its changes so far are committed
+  /// in its workspace.
+  pub fn cancel_helper(&self, name: &str) -> Result<()> {
+    self.helpers()?.cancel(name)
   }
 
   /// Deletes a finished helper's workspace. The client asks first.

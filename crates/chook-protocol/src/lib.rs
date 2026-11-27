@@ -725,7 +725,7 @@ pub enum Event {
 
 // Parameters and results.
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct InitializeParams {
   /// The version the client speaks; the server refuses other major
@@ -735,6 +735,15 @@ pub struct InitializeParams {
   pub client_name: Option<String>,
   #[serde(default)]
   pub client_version: Option<String>,
+  /// Ask the provider for its models for the result (the default). A
+  /// client that does not need them (the supervisor starting a helper)
+  /// says false and gets its answer without that request.
+  #[serde(default = "yes")]
+  pub list_models: bool,
+}
+
+fn yes() -> bool {
+  true
 }
 
 /// How the engine process is confined.

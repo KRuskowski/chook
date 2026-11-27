@@ -354,11 +354,14 @@ async fn serve(
       return Err(e);
     }
   };
-  let (models, models_error) =
+  let (models, models_error) = if !params.list_models {
+    (Vec::new(), None)
+  } else {
     match engine.list_models(false, MODELS_WAIT).await {
       Ok(list) => (list.models, None),
       Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-    };
+    }
+  };
   let sandbox = engine.sandbox();
   let result = p::InitializeResult {
     protocol_version: PROTOCOL_VERSION,
@@ -549,6 +552,22 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))
     }
+    method::HELPERS_SEND => with_params!(p::HelperMessageParams, |p| {
+      ready(
+        engine
+          .send_to_helper(&p.name, &p.text)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
+    method::HELPERS_CANCEL => with_params!(p::HelperParams, |p| {
+      ready(
+        engine
+          .cancel_helper(&p.name)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
     method::HELPERS_MERGE => with_params!(p::HelperParams, |p| {
       let fut = engine.merge_helper(p.name);
       Box::pin(

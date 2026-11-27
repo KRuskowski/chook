@@ -10,8 +10,10 @@
 //! object per line:
 //!
 //! ```text
-//! {"op":"create_workspace","task":"...","name_hint":"..."}
+//! {"op":"create_workspace","task":"...","name_hint":"...","short_name":"..."}
 //! {"op":"start_agent","workspace":"...","task":"...","model":"..."}
+//! {"op":"helper_message","workspace":"...","text":"..."}
+//! {"op":"cancel_helper","workspace":"..."}
 //! {"op":"status","workspace":null}
 //! {"op":"diff","workspace":"..."}
 //! {"op":"merge","workspace":"..."}
@@ -43,6 +45,16 @@
 //! The helper requests need a project at the top of a git repository; the
 //! others work in any folder.
 //!
+//! Helpers run as `chook serve --stdio` (see docs/protocol.md): the
+//! supervisor initializes each, sends the task as its first message,
+//! answers approval requests with `unavailable` (a helper runs with
+//! `--yes`, nobody watches its prompts), forwards `helper_message`
+//! requests as further messages, and asks it to shut down once its last
+//! turn is over. The helper's answers make up its summary. With `events`
+//! in the setup, every event of every helper is relayed to the parent as
+//! a `{"type":"helper_event","workspace":...,"event":{...}}` line between
+//! the replies, which the parent's [`Client`] sorts out.
+//!
 //! Helpers are started through a [`Launcher`]. On Linux the helper locks
 //! itself in with Landlock at startup like any agent-mode chook, so the
 //! launcher has nothing to add. Windows (AppContainer plus a job object)
@@ -53,13 +65,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use chook_protocol as p;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +99,9 @@ pub struct Setup {
   /// Programs the supervisor may start for the user (`[sandbox] exec`).
   #[serde(default)]
   pub exec: Vec<String>,
+  /// Relay the helpers' events as `helper_event` lines.
+  #[serde(default)]
+  pub events: bool,
 }
 
 /// The helper part of [`Setup`].
@@ -111,6 +127,9 @@ pub enum Request {
     task: String,
     #[serde(default)]
     name_hint: Option<String>,
+    /// What the model calls the helper (`login`); unique per session.
+    #[serde(default)]
+    short_name: Option<String>,
   },
   StartAgent {
     workspace: String,
@@ -129,6 +148,15 @@ pub enum Request {
     workspace: String,
   },
   Delete {
+    workspace: String,
+  },
+  /// A message for a running helper, answered in a turn of its own.
+  HelperMessage {
+    workspace: String,
+    text: String,
+  },
+  /// Stops a queued or running helper.
+  CancelHelper {
     workspace: String,
   },
   /// Ctrl+G: edit `text` in the user's editor, on the user's terminal.
@@ -167,6 +195,8 @@ impl Request {
         | Request::Diff { .. }
         | Request::Merge { .. }
         | Request::Delete { .. }
+        | Request::HelperMessage { .. }
+        | Request::CancelHelper { .. }
     )
   }
 }
@@ -223,6 +253,8 @@ pub enum Reply {
     branch: String,
     base_commit: String,
     base_branch: Option<String>,
+    #[serde(default)]
+    short_name: Option<String>,
   },
   Started {
     workspace: String,
@@ -242,6 +274,20 @@ pub enum Reply {
   },
   Deleted {
     workspace: String,
+  },
+  /// The message went to the helper.
+  Sent {
+    workspace: String,
+  },
+  /// The helper is being stopped.
+  Cancelled {
+    workspace: String,
+  },
+  /// Not a reply: an event of a running helper, relayed between the
+  /// replies when the setup asked for `events`.
+  HelperEvent {
+    workspace: String,
+    event: p::Event,
   },
   /// The editor ended: the new text, or why the input stays as it was.
   Edited {
@@ -361,8 +407,133 @@ pub fn platform_launcher() -> Box<dyn Launcher> {
 // The supervisor process.
 
 struct Run {
-  /// Set by `shutdown` or `delete`: the helper thread kills the process.
+  /// Set by `shutdown` or `cancel_helper`: the helper thread kills the
+  /// process.
   stop: bool,
+  /// Stopped by `cancel_helper` rather than by the end of the session.
+  cancelled: bool,
+  /// The way to the running helper's engine.
+  link: Option<Arc<Mutex<Link>>>,
+}
+
+/// The supervisor's end of a helper's JSON-RPC connection.
+struct Link {
+  /// None once the helper was asked to shut down.
+  stdin: Option<ChildStdin>,
+  /// Turns sent and not finished yet.
+  turns: usize,
+  next_id: i64,
+}
+
+impl Link {
+  fn request(&mut self, method: &str, params: serde_json::Value) -> Result<()> {
+    let stdin = self
+      .stdin
+      .as_mut()
+      .context("the helper takes no more messages")?;
+    let id = self.next_id;
+    self.next_id += 1;
+    let line = serde_json::to_string(&p::Request::new(
+      p::Id::Number(id),
+      method,
+      params,
+    ))?;
+    writeln!(stdin, "{line}")?;
+    stdin.flush()?;
+    Ok(())
+  }
+
+  /// A new turn with `text` as the user's message.
+  fn send(&mut self, text: &str) -> Result<()> {
+    self.request(p::method::TURN_SEND, serde_json::json!({ "text": text }))?;
+    self.turns += 1;
+    Ok(())
+  }
+
+  /// Asks the helper to end; it gets nothing after this.
+  fn close(&mut self) {
+    let _ = self.request(p::method::SHUTDOWN, serde_json::Value::Null);
+    self.stdin = None;
+  }
+}
+
+/// Where a helper's relayed events go.
+type Relay = Box<dyn Fn(p::Event) + Send>;
+
+/// What a helper said, read from its JSON-RPC stream.
+#[derive(Default)]
+struct Followed {
+  /// Its answers, as a one-shot run would have printed them.
+  answer: String,
+  /// Why its last failed turn failed.
+  error: Option<String>,
+}
+
+/// Reads a helper's messages until it closes stdout: answers approval
+/// requests, closes the connection after the last turn, collects the
+/// answer and relays every event.
+fn follow(
+  stdout: ChildStdout,
+  link: &Mutex<Link>,
+  relay: Option<Relay>,
+) -> Followed {
+  let mut out = Followed::default();
+  let mut wrote = false;
+  for line in BufReader::new(stdout).lines() {
+    let Ok(line) = line else { break };
+    let Ok(msg) = serde_json::from_str::<p::Message>(&line) else {
+      continue;
+    };
+    let event = match msg {
+      p::Message::Notification(n) if n.method == p::method::EVENT => {
+        match serde_json::from_value::<p::Event>(n.params) {
+          Ok(e) => e,
+          Err(_) => continue,
+        }
+      }
+      p::Message::Response(r) => {
+        if let Some(e) = r.error {
+          out.error = Some(e.message);
+          link.lock().unwrap().close();
+        }
+        continue;
+      }
+      _ => continue,
+    };
+    match &event {
+      p::Event::AssistantDelta { text } => {
+        out.answer.push_str(text);
+        wrote = true;
+      }
+      p::Event::RequestFinished { .. } => {
+        if wrote && !out.answer.ends_with('\n') {
+          out.answer.push('\n');
+        }
+        wrote = false;
+      }
+      p::Event::ApprovalRequested(r) => {
+        let _ = link.lock().unwrap().request(
+          p::method::APPROVAL_ANSWER,
+          serde_json::json!({"id": r.id, "decision": "unavailable"}),
+        );
+      }
+      p::Event::TurnFinished(t) => {
+        if let Some(e) = &t.error {
+          out.error = Some(e.clone());
+        }
+        let mut l = link.lock().unwrap();
+        l.turns = l.turns.saturating_sub(1);
+        if l.turns == 0 {
+          l.close();
+        }
+      }
+      _ => {}
+    }
+    if let Some(relay) = &relay {
+      relay(event);
+    }
+  }
+  out
 }
 
 struct Sched {
@@ -372,8 +543,14 @@ struct Sched {
   shutting_down: bool,
 }
 
+/// The supervisor's stdout, shared by the replies and the relayed events.
+type Out = Arc<Mutex<std::io::Stdout>>;
+
 struct Supervisor {
   setup: Setup,
+  out: Out,
+  /// Short names given in this session.
+  short_names: Mutex<std::collections::HashSet<String>>,
   /// The workspaces, when helpers are set up.
   ws_opt: Option<Workspaces>,
   launcher: Box<dyn Launcher>,
@@ -389,18 +566,18 @@ struct Supervisor {
 pub fn main() -> ExitCode {
   let stdin = std::io::stdin();
   let mut input = stdin.lock();
-  let mut out = std::io::stdout().lock();
+  let out: Out = Arc::new(Mutex::new(std::io::stdout()));
   let mut line = String::new();
   if input.read_line(&mut line).unwrap_or(0) == 0 {
     return ExitCode::FAILURE;
   }
   let sup = match serde_json::from_str::<Setup>(&line)
     .context("bad setup line")
-    .and_then(Supervisor::new)
+    .and_then(|setup| Supervisor::new(setup, Arc::clone(&out)))
   {
     Ok(sup) => Arc::new(sup),
     Err(e) => {
-      let _ = send(&mut out, &error(e));
+      let _ = send(&out, &error(e));
       return ExitCode::FAILURE;
     }
   };
@@ -408,7 +585,7 @@ pub fn main() -> ExitCode {
     None => None,
     Some(Ok(git)) => Some(git),
     Some(Err(e)) => {
-      let _ = send(&mut out, &error(e));
+      let _ = send(&out, &error(e));
       return ExitCode::FAILURE;
     }
   };
@@ -416,7 +593,7 @@ pub fn main() -> ExitCode {
     confinement: sup.launcher.confinement(),
     git,
   };
-  if send(&mut out, &ready).is_err() {
+  if send(&out, &ready).is_err() {
     return ExitCode::FAILURE;
   }
   if sup.ws_opt.is_some() {
@@ -434,13 +611,13 @@ pub fn main() -> ExitCode {
     let reply = match serde_json::from_str::<Request>(&line) {
       Ok(Request::Shutdown) => {
         sup.shutdown();
-        let _ = send(&mut out, &Reply::Bye);
+        let _ = send(&out, &Reply::Bye);
         return ExitCode::SUCCESS;
       }
       Ok(request) => sup.handle(request),
       Err(e) => error(anyhow!("unknown request: {e}")),
     };
-    if send(&mut out, &reply).is_err() {
+    if send(&out, &reply).is_err() {
       break;
     }
   }
@@ -448,8 +625,9 @@ pub fn main() -> ExitCode {
   ExitCode::SUCCESS
 }
 
-fn send(out: &mut impl Write, reply: &Reply) -> std::io::Result<()> {
+fn send(out: &Out, reply: &Reply) -> std::io::Result<()> {
   let text = serde_json::to_string(reply).map_err(std::io::Error::other)?;
+  let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
   writeln!(out, "{text}")?;
   out.flush()
 }
@@ -461,7 +639,7 @@ fn error(e: anyhow::Error) -> Reply {
 }
 
 impl Supervisor {
-  fn new(setup: Setup) -> Result<Supervisor> {
+  fn new(setup: Setup, out: Out) -> Result<Supervisor> {
     for program in &setup.exec {
       if !crate::config::EXEC_PROGRAMS.contains(&program.as_str()) {
         bail!("chook cannot start `{program}`");
@@ -496,6 +674,8 @@ impl Supervisor {
     let exe = std::env::current_exe().context("cannot find chook itself")?;
     Ok(Supervisor {
       setup,
+      out,
+      short_names: Mutex::new(std::collections::HashSet::new()),
       ws_opt: ws,
       launcher: platform_launcher(),
       exe,
@@ -541,9 +721,11 @@ impl Supervisor {
       ));
     }
     let result = match request {
-      Request::CreateWorkspace { task, name_hint } => {
-        self.create(&task, name_hint.as_deref())
-      }
+      Request::CreateWorkspace {
+        task,
+        name_hint,
+        short_name,
+      } => self.create(&task, name_hint.as_deref(), short_name),
       Request::StartAgent {
         workspace,
         task,
@@ -553,6 +735,10 @@ impl Supervisor {
       Request::Diff { workspace } => self.diff(&workspace),
       Request::Merge { workspace } => self.merge(&workspace),
       Request::Delete { workspace } => self.delete(&workspace),
+      Request::HelperMessage { workspace, text } => {
+        self.message(&workspace, &text)
+      }
+      Request::CancelHelper { workspace } => self.cancel(&workspace),
       Request::RunEditor { text } => self.run_editor(&text),
       Request::SaveLogin {
         provider,
@@ -598,16 +784,89 @@ impl Supervisor {
     }
   }
 
-  fn create(&self, task: &str, hint: Option<&str>) -> Result<Reply> {
+  fn create(
+    &self,
+    task: &str,
+    hint: Option<&str>,
+    short_name: Option<String>,
+  ) -> Result<Reply> {
     if task.trim().is_empty() {
       bail!("the task is empty");
     }
-    let meta = self.ws().create(task, hint)?;
+    if let Some(s) = &short_name {
+      workspace::validate_short_name(s)?;
+      if !self.short_names.lock().unwrap().insert(s.clone()) {
+        bail!("there is a helper named `{s}` in this session already");
+      }
+    }
+    let created = self.ws().create(task, hint);
+    let mut meta = match created {
+      Ok(meta) => meta,
+      Err(e) => {
+        if let Some(s) = &short_name {
+          self.short_names.lock().unwrap().remove(s);
+        }
+        return Err(e);
+      }
+    };
+    if short_name.is_some() {
+      let _guard = self.meta_lock.lock().unwrap();
+      meta.short_name = short_name.clone();
+      self.ws().save(&meta)?;
+    }
     Ok(Reply::Created {
       workspace: meta.name,
       branch: meta.branch,
       base_commit: meta.base_commit,
       base_branch: meta.base_branch,
+      short_name,
+    })
+  }
+
+  /// A message for a running helper.
+  fn message(&self, name: &str, text: &str) -> Result<Reply> {
+    workspace::validate_name(name)?;
+    if text.trim().is_empty() {
+      bail!("the message is empty");
+    }
+    if text.len() > EDIT_LIMIT {
+      bail!("the message is too long");
+    }
+    let link = {
+      let sched = self.sched.lock().unwrap();
+      match sched.runs.get(name) {
+        None => bail!("the helper in `{name}` is not running"),
+        Some(run) => run.link.clone().with_context(|| {
+          format!("the helper in `{name}` is queued and has not started yet")
+        })?,
+      }
+    };
+    let mut link = link.lock().unwrap();
+    if link.stdin.is_none() {
+      bail!("the helper in `{name}` has finished; it takes no more messages");
+    }
+    link.send(text)?;
+    Ok(Reply::Sent {
+      workspace: name.to_string(),
+    })
+  }
+
+  /// Stops a queued or running helper; its changes so far are committed.
+  fn cancel(&self, name: &str) -> Result<Reply> {
+    workspace::validate_name(name)?;
+    {
+      let mut sched = self.sched.lock().unwrap();
+      match sched.runs.get_mut(name) {
+        None => bail!("the helper in `{name}` is not running"),
+        Some(run) => {
+          run.stop = true;
+          run.cancelled = true;
+        }
+      }
+    }
+    self.wake.notify_all();
+    Ok(Reply::Cancelled {
+      workspace: name.to_string(),
     })
   }
 
@@ -640,7 +899,14 @@ impl Supervisor {
       let queued =
         sched.running >= self.hs().max_agents || !sched.queue.is_empty();
       sched.queue.push_back(name.to_string());
-      sched.runs.insert(name.to_string(), Run { stop: false });
+      sched.runs.insert(
+        name.to_string(),
+        Run {
+          stop: false,
+          cancelled: false,
+          link: None,
+        },
+      );
       meta.task = task.to_string();
       meta.model = Some(model.clone());
       meta.state = State::Queued;
@@ -781,6 +1047,29 @@ impl Supervisor {
     sched.shutting_down || sched.runs.get(name).is_none_or(|r| r.stop)
   }
 
+  fn cancelled(&self, name: &str) -> bool {
+    let sched = self.sched.lock().unwrap();
+    sched.runs.get(name).is_some_and(|r| r.cancelled)
+  }
+
+  /// Where the events of the helper in `name` go, if anywhere.
+  fn relay(&self, name: &str) -> Option<Relay> {
+    if !self.setup.events {
+      return None;
+    }
+    let out = Arc::clone(&self.out);
+    let workspace = name.to_string();
+    Some(Box::new(move |event| {
+      let _ = send(
+        &out,
+        &Reply::HelperEvent {
+          workspace: workspace.clone(),
+          event,
+        },
+      );
+    }))
+  }
+
   /// A helper's whole life: wait for a slot, run, commit, record.
   fn run_helper(&self, name: &str) {
     // Wait for a free slot, in order.
@@ -793,6 +1082,17 @@ impl Supervisor {
           self.update(name, |m| {
             m.state = State::Interrupted;
             m.error = Some("chook stopped before the helper started".into());
+          });
+          return;
+        }
+        if sched.runs.get(name).is_some_and(|r| r.cancelled) {
+          sched.queue.retain(|n| n != name);
+          sched.runs.remove(name);
+          drop(sched);
+          self.wake.notify_all();
+          self.update(name, |m| {
+            m.state = State::Interrupted;
+            m.error = Some("stopped by the user before it started".into());
           });
           return;
         }
@@ -824,7 +1124,7 @@ impl Supervisor {
     std::fs::create_dir_all(&data_dir)?;
     let model = meta.model.clone().unwrap_or_default();
     workspace::validate_model(&model)?;
-    let mut args: Vec<OsString> = Vec::new();
+    let mut args: Vec<OsString> = vec!["serve".into(), "--stdio".into()];
     if let Some(url) = &self.hs().url {
       args.push(format!("--url={url}").into());
     } else if let Some(provider) = &self.hs().provider {
@@ -835,7 +1135,6 @@ impl Supervisor {
     root_arg.push(&root);
     args.push(root_arg);
     args.push("--yes".into());
-    args.push("--quiet".into());
     let env = vec![
       (HELPER_ENV.into(), "1".into()),
       ("CHOOK_ANIMATIONS".into(), "off".into()),
@@ -872,19 +1171,33 @@ impl Supervisor {
       m.state = State::Running;
       m.started = Some(Local::now());
     });
-    // The task goes in on stdin, never on the command line.
-    if let Some(mut stdin) = child.stdin.take() {
-      let task = meta.task.clone();
-      std::thread::spawn(move || {
-        let _ = stdin.write_all(task.as_bytes());
-      });
+    // The task goes in as the first message, never on the command line.
+    let link = Arc::new(Mutex::new(Link {
+      stdin: child.stdin.take(),
+      turns: 0,
+      next_id: 1,
+    }));
+    {
+      let mut l = link.lock().unwrap();
+      let init = l.request(
+        p::method::INITIALIZE,
+        serde_json::json!({
+          "protocol_version": p::PROTOCOL_VERSION,
+          "client_name": "chook supervisor",
+          "list_models": false,
+        }),
+      );
+      if init.and_then(|()| l.send(&meta.task)).is_err() {
+        l.stdin = None;
+      }
     }
-    let reader = child.stdout.take().map(|mut stdout| {
-      std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-      })
+    if let Some(run) = self.sched.lock().unwrap().runs.get_mut(name) {
+      run.link = Some(Arc::clone(&link));
+    }
+    let reader = child.stdout.take().map(|stdout| {
+      let link = Arc::clone(&link);
+      let relay = self.relay(name);
+      std::thread::spawn(move || follow(stdout, &link, relay))
     });
     let deadline =
       Instant::now() + Duration::from_secs(self.hs().timeout_secs.max(1));
@@ -900,7 +1213,11 @@ impl Supervisor {
         return Outcome {
           state: State::Interrupted,
           summary: None,
-          error: Some("stopped when chook ended".into()),
+          error: Some(if self.cancelled(name) {
+            "stopped by the user".into()
+          } else {
+            "stopped when chook ended".into()
+          }),
         };
       }
       if Instant::now() >= deadline {
@@ -915,17 +1232,20 @@ impl Supervisor {
       }
       std::thread::sleep(POLL);
     };
-    let answer = reader
-      .and_then(|r| r.join().ok())
-      .unwrap_or_default()
-      .trim()
-      .to_string();
+    link.lock().unwrap().stdin = None;
+    let followed = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    let answer = followed.answer.trim().to_string();
     let summary = (!answer.is_empty()).then(|| clip(&answer, SUMMARY_LIMIT));
     match status {
-      Some(s) if s.success() => Outcome {
+      Some(s) if s.success() && followed.error.is_none() => Outcome {
         state: State::Done,
         summary,
         error: None,
+      },
+      Some(s) if s.success() => Outcome {
+        state: State::Failed,
+        summary,
+        error: followed.error.map(|e| clip(&e, 300)),
       },
       other => Outcome {
         state: State::Failed,
@@ -1125,10 +1445,21 @@ fn lock_line(data_dir: &Path) -> Option<String> {
 
 /// The parent's connection to its supervisor. Requests are answered in
 /// order, one at a time.
+/// Where the parent puts the helpers' relayed events: the workspace and
+/// the event.
+pub type EventSink = Arc<dyn Fn(String, p::Event) + Send + Sync>;
+
 pub struct Client {
   child: Child,
   stdin: Option<ChildStdin>,
-  stdout: BufReader<ChildStdout>,
+  /// Read directly until the reader thread takes it over.
+  stdout: Option<BufReader<ChildStdout>>,
+  /// The replies, from the reader thread, which sorts out the relayed
+  /// helper events.
+  replies: Option<std::sync::mpsc::Receiver<String>>,
+  /// Setup has been answered: later lines may carry events.
+  ready: bool,
+  sink: Arc<Mutex<Option<EventSink>>>,
 }
 
 impl Client {
@@ -1162,11 +1493,63 @@ impl Client {
     let mut client = Client {
       child,
       stdin: Some(stdin),
-      stdout,
+      stdout: Some(stdout),
+      replies: None,
+      ready: false,
+      sink: Arc::new(Mutex::new(None)),
     };
     let line = serde_json::to_string(setup)?;
     let ready = client.exchange(&line)?;
+    client.ready = true;
     Ok((client, ready))
+  }
+
+  /// Where relayed helper events go (asked for with `events` in the
+  /// setup).
+  pub fn set_event_sink(&mut self, sink: EventSink) {
+    *self.sink.lock().unwrap() = Some(sink);
+  }
+
+  /// The next reply line. After the setup, a thread reads the
+  /// supervisor's output: it passes events to the sink and replies to
+  /// here. It starts with the first request after the setup, which comes
+  /// after the Landlock lock (threads started before it would not be
+  /// covered by it).
+  fn read_reply(&mut self) -> Option<String> {
+    if !self.ready {
+      let mut answer = String::new();
+      let stdout = self.stdout.as_mut()?;
+      return (stdout.read_line(&mut answer).unwrap_or(0) > 0)
+        .then_some(answer);
+    }
+    if self.replies.is_none() {
+      let mut stdout = self.stdout.take()?;
+      let sink = Arc::clone(&self.sink);
+      let (tx, rx) = std::sync::mpsc::channel();
+      std::thread::spawn(move || {
+        loop {
+          let mut line = String::new();
+          if stdout.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+          }
+          if line.starts_with(r#"{"type":"helper_event""#)
+            && let Ok(Reply::HelperEvent { workspace, event }) =
+              serde_json::from_str::<Reply>(&line)
+          {
+            let sink = sink.lock().unwrap().clone();
+            if let Some(sink) = sink {
+              sink(workspace, event);
+            }
+            continue;
+          }
+          if tx.send(line).is_err() {
+            break;
+          }
+        }
+      });
+      self.replies = Some(rx);
+    }
+    self.replies.as_ref()?.recv().ok()
   }
 
   fn exchange(&mut self, line: &str) -> Result<Reply> {
@@ -1177,10 +1560,9 @@ impl Client {
     writeln!(stdin, "{line}")
       .and_then(|_| stdin.flush())
       .map_err(|_| anyhow!("the helper supervisor has stopped"))?;
-    let mut answer = String::new();
-    if self.stdout.read_line(&mut answer).unwrap_or(0) == 0 {
+    let Some(answer) = self.read_reply() else {
       bail!("the helper supervisor has stopped");
-    }
+    };
     serde_json::from_str(&answer).context("bad answer from the supervisor")
   }
 
@@ -1279,6 +1661,14 @@ mod tests {
       Request::CreateWorkspace {
         task: "fix it".into(),
         name_hint: Some("fix".into()),
+        short_name: Some("fix".into()),
+      },
+      Request::HelperMessage {
+        workspace: "p-fix".into(),
+        text: "also the docs".into(),
+      },
+      Request::CancelHelper {
+        workspace: "p-fix".into(),
       },
       Request::StartAgent {
         workspace: "p-fix".into(),

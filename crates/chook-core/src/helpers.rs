@@ -234,10 +234,30 @@ impl Helpers {
     self.shared.client.lock().expect("supervisor").call(request)
   }
 
-  /// Where helper events go, and what stops a wait.
+  /// Where helper events go, and what stops a wait. The supervisor's
+  /// relayed events become [`Event::Helper`].
   pub fn connect(&self, events: SharedSink, interrupt: Arc<Interrupt>) {
     *self.shared.events.lock().expect("events") = events.clone();
     *self.shared.interrupt.lock().expect("interrupt") = interrupt;
+    let shared = Arc::downgrade(&self.shared);
+    let relay: crate::supervisor::EventSink =
+      Arc::new(move |workspace: String, event: Event| {
+        let name = match shared.upgrade() {
+          Some(s) => s.display_name(&workspace),
+          None => workspace.clone(),
+        };
+        events.emit(Event::Helper {
+          name,
+          workspace,
+          event: Box::new(event),
+        });
+      });
+    self
+      .shared
+      .client
+      .lock()
+      .expect("supervisor")
+      .set_event_sink(relay);
   }
 
   /// The workspace a name given by the model or the user stands for: a
@@ -257,6 +277,32 @@ impl Helpers {
   /// Workspaces started in this session.
   pub fn session_names(&self) -> Vec<String> {
     self.shared.started.lock().expect("started").clone()
+  }
+
+  /// A message for a running helper.
+  pub fn message(&self, name: &str, text: &str) -> Result<()> {
+    let workspace = self.resolve(name);
+    workspace::validate_name(&workspace)?;
+    if text.trim().is_empty() {
+      bail!("the message is empty");
+    }
+    match self.call(&Request::HelperMessage {
+      workspace,
+      text: text.to_string(),
+    })? {
+      Reply::Sent { .. } => Ok(()),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Stops a running helper.
+  pub fn cancel(&self, name: &str) -> Result<()> {
+    let workspace = self.resolve(name);
+    workspace::validate_name(&workspace)?;
+    match self.call(&Request::CancelHelper { workspace })? {
+      Reply::Cancelled { .. } => Ok(()),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
   }
 
   /// Deletes the workspace of a helper that is not running; the
@@ -319,7 +365,9 @@ impl Helpers {
     };
     let result = match name {
       "spawn_agent" => match text("task") {
-        Some(task) => self.spawn(&task, text("name"), text("model"), None),
+        Some(task) => {
+          self.spawn(&task, text("name"), text("model"), text("short_name"))
+        }
         None => Err(anyhow!("spawn_agent needs a task")),
       },
       "agent_status" => {
@@ -356,6 +404,9 @@ impl Helpers {
     model: Option<String>,
     short_name: Option<String>,
   ) -> Result<String> {
+    if let Some(s) = &short_name {
+      workspace::validate_short_name(s)?;
+    }
     if let Some(s) = &short_name
       && self
         .shared
@@ -369,6 +420,7 @@ impl Helpers {
     let created = self.call(&Request::CreateWorkspace {
       task: task.to_string(),
       name_hint: hint,
+      short_name: short_name.clone(),
     })?;
     let Reply::Created {
       workspace,
@@ -942,6 +994,17 @@ pub fn definitions(max_agents: usize) -> Vec<Value> {
           "type": "string",
           "description": "A few words for the workspace name, e.g. \
                           `fix-parser`. Optional."
+        },
+        "short_name": {
+          "type": "string",
+          "description": "A short name to refer to the helper by, e.g. \
+                          `login` or `docs`: lower-case letters, digits \
+                          and dashes, starting with a letter, at most 24 \
+                          characters, not used by another helper of this \
+                          session. The user sees it in the helper's lines \
+                          and can watch and message the helper by it; the \
+                          other helper tools accept it in place of the \
+                          workspace name. Optional."
         },
         "model": {
           "type": "string",

@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -574,5 +575,242 @@ fn the_editor_needs_exec_and_a_terminal() {
     Supervisor::start_with(&f, plain_setup(&f.root, &["editor"]), true);
   let err = error_of(&sup.send(&json!({"op": "run_editor", "text": "x"})));
   assert!(err.contains("no terminal for the editor"), "{err}");
+  sup.close();
+}
+
+/// A provider whose first answer takes a while (so a message can reach
+/// the helper during its first turn) and which repeats the last user
+/// message in every answer. Records the last user message of each chat
+/// request.
+fn echo_provider(delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let log = Arc::clone(&seen);
+  std::thread::spawn(move || {
+    for mut stream in listener.incoming().flatten() {
+      let log = Arc::clone(&log);
+      std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        let _ = reader.read_line(&mut first);
+        let mut len = 0;
+        loop {
+          let mut h = String::new();
+          if reader.read_line(&mut h).unwrap_or(0) == 0 {
+            return;
+          }
+          let h = h.trim_end().to_string();
+          if h.is_empty() {
+            break;
+          }
+          if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+          {
+            len = v.trim().parse().unwrap_or(0);
+          }
+        }
+        let mut body = vec![0; len];
+        let _ = std::io::Read::read_exact(&mut reader, &mut body);
+        let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let last = req["messages"]
+          .as_array()
+          .and_then(|m| m.iter().rev().find(|m| m["role"] == "user"))
+          .and_then(|m| m["content"].as_str())
+          .unwrap_or("")
+          .to_string();
+        let n = {
+          let mut log = log.lock().unwrap();
+          log.push(last.clone());
+          log.len()
+        };
+        if n == 1 {
+          std::thread::sleep(delay);
+        }
+        let chunk = json!({"choices": [{"index": 0,
+          "delta": {"content": format!("answer to {last}")}}]});
+        let _ = write!(
+          stream,
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+           Connection: close\r\n\r\ndata: {chunk}\n\n\
+           data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1,\
+           \"completion_tokens\":2}}}}\n\ndata: [DONE]\n\n"
+        );
+      });
+    }
+  });
+  (url, seen)
+}
+
+impl Supervisor {
+  /// Like `send`, keeping the relayed helper events that come first.
+  fn send_keeping(
+    &mut self,
+    request: &Value,
+    events: &mut Vec<Value>,
+  ) -> Value {
+    let stdin = self.stdin.as_mut().unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    stdin.flush().unwrap();
+    loop {
+      let mut answer = String::new();
+      assert!(self.stdout.read_line(&mut answer).unwrap() > 0, "closed");
+      let v: Value = serde_json::from_str(&answer)
+        .unwrap_or_else(|e| panic!("bad line {answer:?}: {e}"));
+      if v["type"] == "helper_event" {
+        events.push(v);
+      } else {
+        return v;
+      }
+    }
+  }
+
+  fn wait_keeping(
+    &mut self,
+    name: &str,
+    state: &str,
+    events: &mut Vec<Value>,
+  ) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+      let reply = self.send_keeping(&json!({"op": "status"}), events);
+      let all = reply["workspaces"].as_array().unwrap().clone();
+      if let Some(w) = all.iter().find(|w| w["name"] == name)
+        && w["state"] == state
+      {
+        return w.clone();
+      }
+      assert!(Instant::now() < deadline, "{name} never became {state}");
+      std::thread::sleep(Duration::from_millis(100));
+    }
+  }
+}
+
+#[test]
+fn helpers_stream_their_events_and_take_messages() {
+  let f = fixture();
+  let (url, seen) = echo_provider(Duration::from_millis(2500));
+  let mut s = setup(&f, &url, 2, 60);
+  s["events"] = json!(true);
+  let (mut sup, ready) = Supervisor::start(&f, s);
+  assert_eq!(ready["type"], "ready", "{ready}");
+  let mut events = Vec::new();
+  let created = sup.send_keeping(
+    &json!({"op": "create_workspace", "task": "FIRST: write docs",
+            "name_hint": "docs", "short_name": "docs"}),
+    &mut events,
+  );
+  assert_eq!(created["short_name"], "docs", "{created}");
+  let name = created["workspace"].as_str().unwrap().to_string();
+  // A short name is given once per session, and must be a plain word.
+  let again = sup.send_keeping(
+    &json!({"op": "create_workspace", "task": "x", "short_name": "docs"}),
+    &mut events,
+  );
+  assert!(error_of(&again).contains("already"), "{again}");
+  let bad = sup.send_keeping(
+    &json!({"op": "create_workspace", "task": "x", "short_name": "../x"}),
+    &mut events,
+  );
+  assert!(error_of(&bad).contains("not a valid short name"), "{bad}");
+  // Messages need a running helper.
+  let early = sup.send_keeping(
+    &json!({"op": "helper_message", "workspace": name, "text": "hi"}),
+    &mut events,
+  );
+  assert!(error_of(&early).contains("not running"), "{early}");
+
+  let started = sup.send_keeping(
+    &json!({"op": "start_agent", "workspace": name,
+            "task": "FIRST: write docs"}),
+    &mut events,
+  );
+  assert_eq!(started["type"], "started", "{started}");
+  // While the first answer is slow, a second message goes in.
+  let deadline = Instant::now() + Duration::from_secs(20);
+  while seen.lock().unwrap().is_empty() {
+    assert!(Instant::now() < deadline, "the helper never asked");
+    sup.send_keeping(&json!({"op": "status"}), &mut events);
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  let sent = sup.send_keeping(
+    &json!({"op": "helper_message", "workspace": name,
+            "text": "SECOND: and a changelog line"}),
+    &mut events,
+  );
+  assert_eq!(sent["type"], "sent", "{sent}");
+  let done = sup.wait_keeping(&name, "done", &mut events);
+  assert_eq!(done["short_name"], "docs", "{done}");
+  let summary = done["summary"].as_str().unwrap();
+  assert!(summary.contains("answer to FIRST: write docs"), "{summary}");
+  assert!(
+    summary.contains("answer to SECOND: and a changelog line"),
+    "{summary}"
+  );
+  assert_eq!(
+    *seen.lock().unwrap(),
+    ["FIRST: write docs", "SECOND: and a changelog line"]
+  );
+  // The helper's engine reported its work, tagged with the workspace.
+  assert!(events.iter().all(|e| e["workspace"] == name.as_str()));
+  let kinds: Vec<&str> = events
+    .iter()
+    .map(|e| e["event"]["type"].as_str().unwrap())
+    .collect();
+  assert_eq!(kinds[0], "session_started", "{kinds:?}");
+  assert_eq!(
+    kinds.iter().filter(|k| **k == "turn_finished").count(),
+    2,
+    "{kinds:?}"
+  );
+  assert!(
+    events
+      .iter()
+      .any(|e| e["event"]["type"] == "assistant_delta"
+        && e["event"]["text"] == "answer to SECOND: and a changelog line"),
+    "{events:#?}"
+  );
+  // A finished helper takes no more messages and cannot be cancelled.
+  let late = sup.send_keeping(
+    &json!({"op": "helper_message", "workspace": name, "text": "more"}),
+    &mut events,
+  );
+  assert!(error_of(&late).contains("not running"), "{late}");
+  let cancel = sup.send_keeping(
+    &json!({"op": "cancel_helper", "workspace": name}),
+    &mut events,
+  );
+  assert!(error_of(&cancel).contains("not running"), "{cancel}");
+  sup.close();
+}
+
+#[test]
+fn a_cancelled_helper_is_stopped_and_its_workspace_kept() {
+  let f = fixture();
+  let (url, _listener) = silent_provider();
+  let (mut sup, _) = Supervisor::start(&f, setup(&f, &url, 1, 600));
+  let mut names = Vec::new();
+  for hint in ["busy", "waiting"] {
+    let created = sup.send(&json!({
+      "op": "create_workspace", "task": "wait", "name_hint": hint
+    }));
+    let name = created["workspace"].as_str().unwrap().to_string();
+    sup.send(&json!({"op": "start_agent", "workspace": name, "task": "w"}));
+    names.push(name);
+  }
+  wait_for_state(&mut sup, &names[0], "running");
+  // The queued one is taken out of the queue ...
+  let cancelled =
+    sup.send(&json!({"op": "cancel_helper", "workspace": names[1]}));
+  assert_eq!(cancelled["type"], "cancelled", "{cancelled}");
+  let w = wait_for_state(&mut sup, &names[1], "interrupted");
+  assert!(w["error"].as_str().unwrap().contains("before it started"));
+  // ... and the running one stopped.
+  let started = Instant::now();
+  sup.send(&json!({"op": "cancel_helper", "workspace": names[0]}));
+  let w = wait_for_state(&mut sup, &names[0], "interrupted");
+  assert!(started.elapsed() < Duration::from_secs(15));
+  assert_eq!(w["error"], "stopped by the user", "{w}");
+  assert!(f.workspaces.join(&names[0]).is_dir());
   sup.close();
 }

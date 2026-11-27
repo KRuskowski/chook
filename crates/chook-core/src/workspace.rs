@@ -116,6 +116,10 @@ pub struct Meta {
   /// How the helper was confined, from its own startup line.
   #[serde(default)]
   pub lock: Option<String>,
+  /// The short name the model gave the helper (`login`), unique in the
+  /// session that started it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub short_name: Option<String>,
 }
 
 impl Meta {
@@ -210,6 +214,32 @@ pub fn validate_name(name: &str) -> Result<()> {
       "`{}` is not a valid workspace name (lower-case letters, digits, - \
        and _, at most {MAX_NAME} characters)",
       name.chars().take(80).collect::<String>()
+    );
+  }
+  Ok(())
+}
+
+/// Most characters of a helper's short name.
+pub const MAX_SHORT_NAME: usize = 24;
+
+/// Checks a helper's short name, which the model chooses: lower-case
+/// ASCII letters, digits and single dashes, starting with a letter, at
+/// most [`MAX_SHORT_NAME`] characters (`login`, `fix-docs`).
+pub fn validate_short_name(name: &str) -> Result<()> {
+  let ok = !name.is_empty()
+    && name.len() <= MAX_SHORT_NAME
+    && name.starts_with(|c: char| c.is_ascii_lowercase())
+    && !name.ends_with('-')
+    && !name.contains("--")
+    && name
+      .chars()
+      .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+  if !ok {
+    bail!(
+      "`{}` is not a valid short name for a helper (lower-case letters, \
+       digits and dashes, starting with a letter, at most {MAX_SHORT_NAME} \
+       characters, e.g. `login`)",
+      name.chars().take(40).collect::<String>()
     );
   }
   Ok(())
@@ -539,6 +569,7 @@ impl Workspaces {
       error: None,
       files_changed: None,
       lock: None,
+      short_name: None,
     };
     if let Err(e) = self.save(&meta) {
       let _ = std::fs::remove_dir_all(&folder);
@@ -899,6 +930,33 @@ fn clip_lines(text: &str, max: usize) -> String {
     lines[..max].join("\n"),
     lines.len() - max
   )
+}
+
+#[cfg(test)]
+mod short_name_tests {
+  use super::*;
+
+  #[test]
+  fn short_names_are_plain_words() {
+    for good in ["login", "docs", "fix-parser", "a1", "x"] {
+      assert!(validate_short_name(good).is_ok(), "{good}");
+    }
+    for bad in [
+      "",
+      "Login",
+      "1st",
+      "-x",
+      "x-",
+      "a--b",
+      "a b",
+      "a/b",
+      "../x",
+      "a_b",
+      "abcdefghijklmnopqrstuvwxyz",
+    ] {
+      assert!(validate_short_name(bad).is_err(), "{bad}");
+    }
+  }
 }
 
 #[cfg(test)]

@@ -1407,6 +1407,99 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
   assert!(stdout(&listed).contains("merged"), "{}", stdout(&listed));
 }
 
+#[test]
+fn helpers_have_short_names_the_tools_accept() {
+  let sb = Sandbox::new("helpers-short");
+  let project = sb.git_project("calc.py", CALC_BEFORE);
+  let mock = MockServer::routed(|req| {
+    if req.target != "/v1/chat/completions" {
+      return None;
+    }
+    if is_helper_request(req) {
+      return Some(match tool_results(req) {
+        0 => tool_call_reply(
+          "h_edit",
+          "edit_file",
+          serde_json::json!({
+            "path": "calc.py",
+            "old_text": "return a - b",
+            "new_text": "return a + b"
+          }),
+        ),
+        _ => text_reply("Changed calc.py."),
+      });
+    }
+    Some(match tool_results(req) {
+      0 => tool_call_reply(
+        "p_spawn",
+        "spawn_agent",
+        serde_json::json!({"task": HELPER_TASK, "name": "fix add",
+                           "short_name": "fixer"}),
+      ),
+      1 => tool_call_reply(
+        "p_wait",
+        "wait_agents",
+        serde_json::json!({"names": ["fixer"]}),
+      ),
+      2 => tool_call_reply(
+        "p_diff",
+        "agent_diff",
+        serde_json::json!({"name": "fixer"}),
+      ),
+      _ => text_reply("Looked at fixer's work."),
+    })
+  });
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "--yes", "use a helper"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let err = stderr(&out);
+  let parent: Vec<Request> = mock
+    .requests()
+    .into_iter()
+    .filter(|r| !is_helper_request(r))
+    .collect();
+  assert_eq!(parent.len(), 4, "{err}");
+  // The model is told about short names, uses one, and the tools take it.
+  let spawn_tool = body(&parent[0])["tools"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|t| t["function"]["name"] == "spawn_agent")
+    .unwrap()
+    .clone();
+  assert!(
+    spawn_tool["function"]["parameters"]["properties"]["short_name"]
+      .is_object(),
+    "{spawn_tool}"
+  );
+  let spawned = tool_result(&parent[1], "p_spawn");
+  assert!(
+    spawned.starts_with("Helper `project-fix-add` (short name `fixer`"),
+    "{spawned}"
+  );
+  let waited = tool_result(&parent[2], "p_wait");
+  assert!(waited.contains("`project-fix-add`: done"), "{waited}");
+  let diff = tool_result(&parent[3], "p_diff");
+  assert!(diff.contains("`project-fix-add` changed 1 file"), "{diff}");
+  let meta: serde_json::Value = serde_json::from_str(
+    &std::fs::read_to_string(
+      sb.workspaces()
+        .join("project-fix-add")
+        .join("workspace.json"),
+    )
+    .unwrap(),
+  )
+  .unwrap();
+  assert_eq!(meta["short_name"], "fixer", "{meta}");
+  assert!(
+    err.contains("✓ project-fix-add finished · 1 file changed"),
+    "{err}"
+  );
+}
+
 #[cfg(unix)]
 #[test]
 fn helper_merge_without_approval_leaves_the_project_alone() {

@@ -682,6 +682,7 @@ fn start_tools(
           root: root.clone(),
           helpers: helper_setup.as_ref().ok().cloned(),
           exec: settings.exec.clone(),
+          events: true,
         },
         lock_planned,
       )
