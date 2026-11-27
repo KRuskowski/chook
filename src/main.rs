@@ -7,12 +7,14 @@ mod client;
 mod config;
 mod editor;
 mod lockdown;
+mod nvim_theme;
 mod presets;
 mod providers;
 mod render;
 mod repl;
 mod sandbox;
 mod store;
+mod theme;
 mod tools;
 
 use std::io::{IsTerminal, Read};
@@ -117,6 +119,13 @@ pub struct Cli {
   /// Print shell completions (bash, zsh, fish, powershell, elvish).
   #[arg(long, value_name = "SHELL")]
   pub completions: Option<Shell>,
+
+  #[command(flatten)]
+  pub theme: theme::ThemeArgs,
+
+  /// Write the man page chook.1 into this directory (for packaging).
+  #[arg(long, value_name = "DIR", hide = true)]
+  pub generate_man: Option<std::path::PathBuf>,
 
   /// Agent mode: the model may read files in the current folder and
   /// change them after you approve each change.
@@ -231,6 +240,13 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 fn start(cli: Cli) -> Result<ExitCode> {
+  if let Some(dir) = &cli.generate_man {
+    let path = dir.join("chook.1");
+    let mut file = std::fs::File::create(&path)
+      .with_context(|| format!("cannot write {}", path.display()))?;
+    clap_mangen::Man::new(Cli::command()).render(&mut file)?;
+    return Ok(ExitCode::SUCCESS);
+  }
   if let Some(shell) = cli.completions {
     clap_complete::generate(
       shell,
@@ -263,6 +279,12 @@ fn start(cli: Cli) -> Result<ExitCode> {
         bail!("{flag} only applies in agent mode; add -a");
       }
     }
+  }
+
+  // Reads theme files, and may run Neovim for --import-theme: before the
+  // lockdown, like everything else that needs files outside the folder.
+  if theme::run(&cli.theme)? {
+    return Ok(ExitCode::SUCCESS);
   }
 
   // Runs key_cmd, if any: impossible after the lockdown.
@@ -388,6 +410,18 @@ mod tests {
   #[test]
   fn cli_definition_is_valid() {
     Cli::command().debug_assert();
+  }
+
+  #[test]
+  fn man_page_renders_without_hidden_flags() {
+    let mut page = Vec::new();
+    clap_mangen::Man::new(Cli::command())
+      .render(&mut page)
+      .unwrap();
+    let page = String::from_utf8(page).unwrap();
+    assert!(page.contains("completions"));
+    assert!(!page.contains("generate\\-man"));
+    assert!(!page.contains("generate-man"));
   }
 
   #[test]

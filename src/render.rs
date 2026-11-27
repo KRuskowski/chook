@@ -9,27 +9,14 @@
 use std::io::{self, Write};
 use std::sync::LazyLock;
 
-use anstyle::{AnsiColor, Effects, Reset, Style};
+use anstyle::{Effects, Reset, Style};
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
-use syntect::util::as_24_bit_terminal_escaped;
+
+use crate::theme::{self, Theme};
 
 static SYNTAXES: LazyLock<SyntaxSet> =
   LazyLock::new(SyntaxSet::load_defaults_newlines);
-static THEME: LazyLock<Theme> = LazyLock::new(|| {
-  let mut themes = ThemeSet::load_defaults().themes;
-  themes.remove("base16-ocean.dark").expect("bundled theme")
-});
-
-const HEADING: Style = Style::new()
-  .fg_color(Some(anstyle::Color::Ansi(AnsiColor::BrightBlue)))
-  .effects(Effects::BOLD);
-const INLINE_CODE: Style =
-  Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Yellow)));
-const MARKER: Style =
-  Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Cyan)));
-const DIM: Style = Style::new().effects(Effects::DIMMED);
 
 enum Line {
   /// At the start of a line, collecting characters until it is clear what
@@ -43,6 +30,7 @@ enum Line {
 
 pub struct Renderer<W: Write> {
   out: W,
+  theme: &'static Theme,
   line: Line,
   heading: bool,
   quote: bool,
@@ -54,9 +42,15 @@ pub struct Renderer<W: Write> {
 }
 
 impl<W: Write> Renderer<W> {
+  /// A renderer in the active theme (see `theme::current`).
   pub fn new(out: W) -> Renderer<W> {
+    Renderer::with_theme(out, theme::current())
+  }
+
+  pub fn with_theme(out: W, theme: &'static Theme) -> Renderer<W> {
     Renderer {
       out,
+      theme,
       line: Line::Start(String::new()),
       heading: false,
       quote: false,
@@ -79,7 +73,9 @@ impl<W: Write> Renderer<W> {
   pub fn finish(&mut self) -> io::Result<()> {
     match std::mem::replace(&mut self.line, Line::Text) {
       Line::Start(head) if self.code.is_some() => {
-        if !head.is_empty() {
+        if head.trim_start().starts_with("```") {
+          self.fence(&head)?;
+        } else if !head.is_empty() {
           self.code_line(&head)?;
         }
       }
@@ -88,7 +84,7 @@ impl<W: Write> Renderer<W> {
           self.inline(c)?;
         }
       }
-      Line::Fence(buf) => write!(self.out, "{DIM}{buf}{Reset}")?,
+      Line::Fence(buf) => write!(self.out, "{}{buf}{Reset}", self.theme.dim)?,
       Line::Text => {}
     }
     if self.pending_star {
@@ -115,15 +111,19 @@ impl<W: Write> Renderer<W> {
   }
 
   fn style(&self) -> Style {
+    let t = self.theme;
     if self.code_span {
-      return INLINE_CODE;
+      return t.inline_code;
     }
-    let mut s = if self.heading { HEADING } else { Style::new() };
+    let mut s = if self.heading {
+      t.heading
+    } else if self.quote {
+      t.quote
+    } else {
+      Style::new()
+    };
     if self.bold {
       s = s.effects(s.get_effects() | Effects::BOLD);
-    }
-    if self.quote {
-      s = s.effects(s.get_effects() | Effects::ITALIC);
     }
     s
   }
@@ -218,7 +218,7 @@ impl<W: Write> Renderer<W> {
     if let Some(rest) =
       ["- ", "* ", "+ "].iter().find_map(|m| body.strip_prefix(m))
     {
-      write!(self.out, "{indent}{MARKER}•{Reset} ")?;
+      write!(self.out, "{indent}{}•{Reset} ", self.theme.list_marker)?;
       self.at_line_start = false;
       self.line = Line::Text;
       for c in rest.chars() {
@@ -230,7 +230,7 @@ impl<W: Write> Renderer<W> {
       return Ok(());
     }
     if let Some(rest) = body.strip_prefix("> ").or(body.strip_prefix('>')) {
-      write!(self.out, "{indent}{DIM}│{Reset} ")?;
+      write!(self.out, "{indent}{}│{Reset} ", self.theme.dim)?;
       self.at_line_start = false;
       self.quote = true;
       self.line = Line::Text;
@@ -285,14 +285,14 @@ impl<W: Write> Renderer<W> {
 
   /// Prints a ``` line dimmed and opens or closes a code block.
   fn fence(&mut self, line: &str) -> io::Result<()> {
-    write!(self.out, "{DIM}{line}{Reset}")?;
+    write!(self.out, "{}{line}{Reset}", self.theme.dim)?;
     self.at_line_start = false;
     if self.code.take().is_none() {
       let lang = line.trim().trim_start_matches('`').trim();
       let syntax = SYNTAXES
         .find_syntax_by_token(lang)
         .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
-      self.code = Some(HighlightLines::new(syntax, &THEME));
+      self.code = Some(HighlightLines::new(syntax, &self.theme.code));
     }
     Ok(())
   }
@@ -302,8 +302,13 @@ impl<W: Write> Renderer<W> {
     let with_nl = format!("{line}\n");
     match hl.highlight_line(&with_nl, &SYNTAXES) {
       Ok(ranges) => {
-        let escaped = as_24_bit_terminal_escaped(&ranges, false);
-        write!(self.out, "{}{Reset}", escaped.trim_end_matches('\n'))?;
+        for (style, text) in ranges {
+          let text = text.trim_end_matches('\n');
+          if !text.is_empty() {
+            let style = self.theme.code_style(&style);
+            write!(self.out, "{style}{text}{Reset}")?;
+          }
+        }
       }
       Err(_) => write!(self.out, "{line}")?,
     }
@@ -379,7 +384,25 @@ mod tests {
   fn bold_and_code_are_styled() {
     let out = render("a **b** `c`");
     assert!(out.contains(&format!("{}", Style::new().bold())));
-    assert!(out.contains(&format!("{INLINE_CODE}")));
+    assert!(out.contains(&format!("{}", theme::current().inline_code)));
+  }
+
+  #[test]
+  fn colours_come_from_the_theme() {
+    // The default theme is psychotropic.
+    let out = render("# T\n- i\n```python\nreturn 1  # c\n```");
+    let t = theme::current();
+    assert!(out.contains(&format!("{}T", t.heading)));
+    assert!(out.contains(&format!("{}•", t.list_marker)));
+    // Code keeps the theme's bold and italics, not just its colours.
+    assert!(
+      out.contains("\x1b[1m\x1b[38;2;153;218;61mreturn"),
+      "{out:?}"
+    );
+    assert!(out.contains("\x1b[3m\x1b[38;2;158;158;158m c"), "{out:?}");
+    // A closing fence at the very end is a fence, not code.
+    assert!(out.ends_with(&format!("{}```{Reset}{Reset}\n", t.dim)));
+    assert!(!out.contains("\x1b[48;"), "no backgrounds: {out:?}");
   }
 
   #[test]

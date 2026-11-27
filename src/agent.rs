@@ -19,6 +19,7 @@ use crate::chat::{colors_enabled, stderr_colors};
 use crate::client::ToolCall;
 use crate::lockdown::{Level, Report};
 use crate::sandbox::{Access, Sandbox};
+use crate::theme;
 use crate::tools;
 
 /// Most rounds of tool calls for one question before chook stops asking
@@ -28,12 +29,9 @@ pub const MAX_ROUNDS: usize = 30;
 /// What the model is told when a change cannot be approved.
 pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes";
 
-const DIM: Style = Style::new().effects(Effects::DIMMED);
 const BOLD: Style = Style::new().effects(Effects::BOLD);
 const YELLOW: Style =
   Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
-const GREEN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
-const RED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
 const CYAN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
 
 /// How the kernel lock was set up at startup.
@@ -394,7 +392,7 @@ fn styled_line(style: Style, text: &str) {
 }
 
 fn note(text: &str) {
-  styled_line(DIM, text);
+  styled_line(theme::current().dim, text);
 }
 
 fn warn(text: &str) {
@@ -408,6 +406,7 @@ fn show_change(out: &mut dyn Write, summary: &str, diff: &str, colors: bool) {
 }
 
 fn render_change(summary: &str, diff: &str, colors: bool) -> String {
+  let t = theme::current();
   let mut out = String::new();
   if colors {
     out.push_str(&format!("{BOLD}{summary}{Reset}\n"));
@@ -418,13 +417,13 @@ fn render_change(summary: &str, diff: &str, colors: bool) -> String {
     let style = if line.starts_with("+++") || line.starts_with("---") {
       BOLD
     } else if line.starts_with('+') {
-      GREEN
+      t.diff_added
     } else if line.starts_with('-') {
-      RED
+      t.diff_removed
     } else if line.starts_with("@@") {
       CYAN
     } else {
-      DIM
+      t.dim
     };
     if colors {
       out.push_str(&format!("{style}{line}{Reset}\n"));
@@ -720,8 +719,9 @@ mod tests {
     let plain = render_change("Edit x (+1 -1)", diff, false);
     assert_eq!(plain, format!("Edit x (+1 -1)\n{diff}"));
     let coloured = render_change("Edit x (+1 -1)", diff, true);
-    assert!(coloured.contains(&format!("{GREEN}+new{Reset}")));
-    assert!(coloured.contains(&format!("{RED}-old{Reset}")));
+    let t = theme::current();
+    assert!(coloured.contains(&format!("{}+new{Reset}", t.diff_added)));
+    assert!(coloured.contains(&format!("{}-old{Reset}", t.diff_removed)));
     assert!(coloured.contains(&format!("{BOLD}+++ b/x{Reset}")));
   }
 }
