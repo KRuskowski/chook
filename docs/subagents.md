@@ -1,0 +1,141 @@
+# Helper agents
+
+In [agent mode](agent.md) inside a git repository, the model can hand work to *helper agents*. A helper is another chook session with the same file tools, running in the background in its own copy of the project. Several can work at the same time. Nothing a helper does reaches your project until you have seen the changes and said yes.
+
+```sh
+cd ~/src/my-project            # a git repository
+chook -a "the README and the CLI help disagree about the flags; \
+          have one helper fix the README and one the help text"
+```
+
+A typical run looks like this:
+
+```
+agent mode · root /home/me/src/my-project · read-write · Landlock fully enforced (ABI 7) · helpers: up to 3 at once · gemini · each locked in with Landlock
+✓ started helper my-project-fix-readme
+✓ started helper my-project-fix-help
+◝ my-project-fix-readme (gemini) working… 41s
+◝ my-project-fix-help (gemini) working… 38s
+✓ my-project-fix-help finished · 1 file changed
+✓ my-project-fix-readme finished · 1 file changed
+✓ waited for helpers
+✓ looked at the changes of my-project-fix-readme
+Merge helper my-project-fix-readme into main (1 file, +3 -3)
+diff --git a/README.md b/README.md
+...
+apply? [y]es / [n]o / [a]ll for this session / [q]uit: y
+✓ merged my-project-fix-readme into main (4f1c2a9e0b)
+```
+
+## What the model can do
+
+When helpers are available, the model gets five more tools:
+
+| Tool | What it does |
+|------|--------------|
+| `spawn_agent` | Start a helper on a task (optionally with a short name and a model). Returns at once; the helper works in the background. |
+| `agent_status` | State of one helper or all of them: queued, running, done, failed, timeout, interrupted or merged; how long it ran, how many files it changed, and its final answer. |
+| `wait_agents` | Wait until helpers have finished (all running ones, or the ones named; optionally with a time limit). Ctrl+C stops the wait; the helpers keep working. |
+| `agent_diff` | The changes of a finished helper: a summary per file and the patch (long patches are cut for the model; you always see all of it). |
+| `request_merge` | Ask you to merge a finished helper's changes into your project. |
+
+The model is told that helpers cannot see the conversation, so it should give each one a complete task, use them for independent pieces of work that touch different files, and look at the changes with `agent_diff` before asking to merge.
+
+Helpers cannot start helpers of their own.
+
+## Workspaces
+
+Workspaces follow the layout of the takt workspace tool: your project is the *root*, and each helper gets a separate folder with its own `git clone --local` of it. Git worktrees are deliberately not used.
+
+```
+<workspaces_dir>/
+  my-project-fix-readme/        one folder per helper
+    workspace.json              task, model, state, times, the commit it started from
+    .chook/                     the helper's own chook data: conversation, audit log, helper.log
+    my-project/                 the clone; the helper works only in here
+  my-project-fix-help/
+    ...
+```
+
+- The folder name is `<project>-<a few words of the task>`, where *project* is the name of your project folder, so workspaces of different projects never get mixed up. Names contain only lower-case letters, digits, `-` and `_`; a second workspace for the same words gets `-2`, `-3`, and so on.
+- The clone starts at your current commit and gets a branch named like the workspace. **Uncommitted changes in your project are not in it**: commit first if the helper needs them.
+- The clone uses your git name and e-mail (copied from your project's git settings), and its `origin` is your project.
+- `workspaces_dir` defaults to the `workspaces` folder in chook's data folder (`~/.local/share/chook/workspaces` on Linux). It must not be inside your project.
+- Workspaces stay after chook ends, also after a merge, until you delete them with `/drop NAME`. `chook --workspaces` lists the workspaces of all projects without starting a chat.
+
+## Merging
+
+When a helper finishes, chook commits whatever it changed in its clone, with the message `<first line of the task> (chook subagent, <model>)`. These commits are never signed: the branch is internal, and several helpers asking for a GPG passphrase at once would be no fun.
+
+`request_merge` (or `/merge NAME` in the chat) shows you the full diff with the same question as any other change, `apply? [y]es / [n]o / [a]ll / [q]uit`; `--yes` answers yes. When you agree, chook merges the helper's branch into your project's current branch with `git merge --no-ff`, so the history shows a merge commit `Merge chook helper <name>` whose second parent is the helper's commit. No branch is left behind in your project.
+
+The merge runs with **your own git settings**: if you sign your commits, the merge commit is signed, with your key, exactly as if you had typed `git merge` yourself; your hooks run too. chook tries exactly once. If the merge fails, because of a conflict, because signing failed (for example a locked key), or for any other reason, chook runs `git merge --abort`, so your project is as it was, and tells you and the model what went wrong. It never retries on its own.
+
+chook refuses to merge when your project has uncommitted changes to files the merge would touch (including untracked files in the way), and when another merge is in progress. Uncommitted changes to other files are fine.
+
+## In the chat
+
+| Command | What it does |
+|---------|--------------|
+| `/agents` | The helper workspaces of this project, with state, model, time and changed files. |
+| `/merge NAME` | Review a helper's changes and merge them, as described above. |
+| `/drop NAME` | Delete a helper's workspace (the clone, its branch and its log). Asks first. |
+
+A helper's line moves while chook is busy (waiting for the model, running tools, or waiting for helpers). While an answer is being written, or while chook waits for your input, the lines are hidden so nothing is overwritten; a helper that finished meanwhile is reported before your next prompt.
+
+When chook ends while helpers still work (for example after a one-shot question whose answer did not wait for them), the helpers are stopped, whatever they changed so far is committed in their workspace, and the workspace is marked *interrupted*.
+
+## How it works
+
+### Why a supervisor
+
+On Linux, agent mode locks chook in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [agent.md](agent.md#3-landlock-on-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. The supervisor is not locked, which is why it is kept small and strict:
+
+- It accepts only seven requests, one JSON line each: `create_workspace{task, name_hint}`, `start_agent{workspace, task, model}`, `status{workspace?}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}` and `shutdown`. Anything else gets an error.
+- It never runs a shell or a command made from the model's text. Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`); every path it touches is a checked name below the workspaces folder, or your project.
+- A helper gets its task on standard input, never on the command line.
+- It only works on workspaces that belong to the project it was started for.
+- In workspaces, git runs with hooks and the file system monitor switched off, so a file planted in a clone cannot make the supervisor start a program. (The file tools refuse to write inside `.git` in the first place.)
+- It runs in its own process group, so Ctrl+C in the terminal stops the answer but not the helpers.
+- It exits when chook does (when the pipe closes), stopping the helpers that still run.
+
+The supervisor only starts in agent mode, without `--read-only`, when the folder is the top of a git repository. Otherwise there are no helper tools, and the model is told why.
+
+### Helpers
+
+A helper is `chook` started by the supervisor in one-shot agent mode with `--root <its clone> --yes --quiet`, the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. Its final answer becomes the helper's summary; what it prints to stderr is kept in `.chook/helper.log`, starting with its own status line.
+
+A helper applies its changes without asking: it works on a copy, and you review everything at the merge.
+
+### What is confined, per system
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Your chook session | Landlock: project folder and data folder only, no programs | path checks | path checks |
+| Supervisor | not confined; fixed requests only (see above) | same | same |
+| Each helper | Landlock: its clone and its `.chook` folder only, no programs | path checks only | path checks only |
+
+On Linux each helper locks itself in at startup exactly like `chook -a` does; its log starts with a line such as `agent mode · root …/my-project · read-write · Landlock fully enforced (ABI 7)`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or its own `workspace.json`.
+
+Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like agent mode itself does there.
+
+Not confined anywhere: network access (helpers talk to the model provider), and the supervisor itself.
+
+## Settings
+
+In the config file (`chook --init-config` writes a commented one):
+
+```toml
+# Where workspaces live (default: the "workspaces" folder in chook's data folder).
+workspaces_dir = "~/chook-workspaces"
+# How many helpers run at once; more wait in a queue (1 to 16, default 3).
+max_agents = 3
+# The helpers' model (default: the model you are chatting with).
+subagent_model = "mistral-small"
+# Minutes a helper may work before it is stopped (default 15).
+subagent_timeout = 15
+```
+
+The model can still pick another model for a single helper. A helper that runs out of time is stopped; what it changed until then is committed in its workspace and can be looked at and merged like any other.
+
+`CHOOK_DATA_DIR` moves chook's data folder (conversations, history, audit log, and the default workspaces folder) for any chook session, not just helpers.

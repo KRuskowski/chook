@@ -6,6 +6,13 @@
 //! - [`Task`]: one line per piece of work chook does itself (e.g. an agent
 //!   reading a file). Animated while running, then replaced by a final
 //!   `✓ summary` / `✗ error` / `– skipped` line.
+//! - Background lines ([`background_set`]): work that goes on for a while
+//!   beside the conversation, such as helper agents. Several at once, all
+//!   drawn together with the spinner and task lines through one
+//!   [`MultiProgress`], so they never overwrite each other. They are only
+//!   on screen while chook itself is busy (waiting for the model, running
+//!   tools); while an answer streams in or chook waits for input they are
+//!   hidden, and their final lines are printed at the next chance.
 //!
 //! Everything goes to stderr. Nothing animates when stderr is not a terminal
 //! (task results are still printed, plainly); NO_COLOR removes colour, and
@@ -13,12 +20,12 @@
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anstyle::{Effects, Reset, Style};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
 use crate::chat::stderr_colors;
 use crate::theme;
@@ -44,6 +51,145 @@ pub fn animations_wanted() -> bool {
 
 fn live() -> bool {
   std::io::stderr().is_terminal()
+}
+
+/// All animated lines are drawn through this, so they stack instead of
+/// overwriting each other.
+pub fn multi() -> &'static MultiProgress {
+  static MULTI: OnceLock<MultiProgress> = OnceLock::new();
+  MULTI.get_or_init(MultiProgress::new)
+}
+
+/// Prints a line on stderr without disturbing the animated lines.
+pub fn eprint_line(text: &str) {
+  multi().suspend(|| eprintln!("{text}"));
+}
+
+/// Runs `f`, which writes to the terminal, with the animated lines out of
+/// the way.
+pub fn suspend<R>(f: impl FnOnce() -> R) -> R {
+  multi().suspend(f)
+}
+
+struct Background {
+  visible: bool,
+  /// Key, bar; in the order they were added.
+  bars: Vec<(String, ProgressBar)>,
+  /// Final lines that came while hidden.
+  pending: Vec<String>,
+}
+
+fn background() -> &'static Mutex<Background> {
+  static BG: OnceLock<Mutex<Background>> = OnceLock::new();
+  BG.get_or_init(|| {
+    Mutex::new(Background {
+      visible: false,
+      bars: Vec::new(),
+      pending: Vec::new(),
+    })
+  })
+}
+
+fn background_bar(label: &str) -> ProgressBar {
+  let pb = ProgressBar::new_spinner();
+  let template = if stderr_colors() {
+    "{spinner:.cyan} {msg:.dim} {elapsed:.dim}"
+  } else {
+    "{spinner} {msg} {elapsed}"
+  };
+  let frames: Vec<&str> = if animations_wanted() {
+    FRAMES.iter().copied().chain(["✓"]).collect()
+  } else {
+    vec!["◌", "◌", "✓"]
+  };
+  pb.set_style(
+    ProgressStyle::with_template(template)
+      .expect("valid template")
+      .tick_strings(&frames),
+  );
+  pb.set_message(label.to_string());
+  pb.enable_steady_tick(TICK);
+  pb
+}
+
+/// Adds the background line `key`, or changes its text.
+pub fn background_set(key: &str, label: &str) {
+  if !live() {
+    return;
+  }
+  let mut bg = background().lock().expect("background lines");
+  if let Some((_, pb)) = bg.bars.iter().find(|(k, _)| k == key) {
+    pb.set_message(label.to_string());
+    return;
+  }
+  let pb = background_bar(label);
+  let pb = if bg.visible {
+    multi().add(pb)
+  } else {
+    pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    pb
+  };
+  bg.bars.push((key.to_string(), pb));
+}
+
+/// Ends the background line `key` (if any) with a final line, printed now
+/// when the lines are on screen and at the next chance otherwise.
+pub fn background_finish(key: &str, outcome: Outcome, text: &str) {
+  let line = final_line(outcome, text, stderr_colors());
+  let mut bg = background().lock().expect("background lines");
+  if let Some(i) = bg.bars.iter().position(|(k, _)| k == key) {
+    let (_, pb) = bg.bars.remove(i);
+    pb.finish_and_clear();
+    multi().remove(&pb);
+  }
+  if bg.visible {
+    drop(bg);
+    eprint_line(&line);
+  } else {
+    bg.pending.push(line);
+  }
+}
+
+/// Puts the background lines on screen (chook is busy now) and prints the
+/// final lines that came while they were hidden.
+pub fn background_show() {
+  let mut bg = background().lock().expect("background lines");
+  if bg.visible {
+    return;
+  }
+  bg.visible = true;
+  let pending = std::mem::take(&mut bg.pending);
+  for line in pending {
+    multi().suspend(|| eprintln!("{line}"));
+  }
+  for (_, pb) in &bg.bars {
+    multi().add(pb.clone());
+  }
+}
+
+/// Takes the background lines off the screen (an answer streams in, or
+/// chook waits for input).
+pub fn background_hide() {
+  let mut bg = background().lock().expect("background lines");
+  if !bg.visible {
+    return;
+  }
+  bg.visible = false;
+  for (_, pb) in &bg.bars {
+    multi().remove(pb);
+  }
+}
+
+/// Prints the final lines that came while hidden, e.g. before the next
+/// input prompt, without showing the running ones.
+pub fn background_flush() {
+  let pending = {
+    let mut bg = background().lock().expect("background lines");
+    std::mem::take(&mut bg.pending)
+  };
+  for line in pending {
+    eprint_line(&line);
+  }
 }
 
 /// The verb with a band of brighter letters at `pos` (may be off either
@@ -90,7 +236,8 @@ impl Spinner {
         ticker: None,
       };
     }
-    let pb = ProgressBar::new_spinner();
+    background_show();
+    let pb = multi().add(ProgressBar::new_spinner());
     pb.set_style(
       ProgressStyle::with_template("{prefix} {msg} {elapsed:.dim}")
         .expect("valid template"),
@@ -165,6 +312,9 @@ impl Spinner {
     }
     if let Some(pb) = self.pb.take() {
       pb.finish_and_clear();
+      multi().remove(&pb);
+      // The answer streams in next: nothing may draw over it.
+      background_hide();
     }
   }
 }
@@ -197,7 +347,7 @@ impl Task {
         finished: false,
       };
     }
-    let pb = ProgressBar::new_spinner();
+    let pb = multi().add(ProgressBar::new_spinner());
     let colors = stderr_colors();
     let template = if colors {
       "{spinner:.cyan} {msg:.dim}"
@@ -227,8 +377,9 @@ impl Task {
     self.finished = true;
     if let Some(pb) = self.pb.take() {
       pb.finish_and_clear();
+      multi().remove(&pb);
     }
-    eprintln!("{}", final_line(outcome, text, stderr_colors()));
+    eprint_line(&final_line(outcome, text, stderr_colors()));
   }
 
   pub fn done(self, summary: &str) {
@@ -250,6 +401,7 @@ impl Drop for Task {
       && let Some(pb) = self.pb.take()
     {
       pb.finish_and_clear();
+      multi().remove(&pb);
     }
   }
 }

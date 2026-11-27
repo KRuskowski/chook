@@ -1,0 +1,928 @@
+//! Helper agents, the parent's side: the tools the model gets
+//! (`spawn_agent`, `agent_status`, `wait_agents`, `agent_diff`,
+//! `request_merge`), the lines that show running helpers, and the
+//! connection to the supervisor process that does the actual work (see
+//! [`crate::supervisor`] and [`crate::workspace`]).
+//!
+//! `request_merge` needs the user's approval, so it runs in
+//! [`crate::agent`]; everything else is here.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::anim::{self, Outcome};
+use crate::config::Subagents;
+use crate::supervisor::{
+  Client, Confinement, DiffInfo, HELPER_ENV, Info, Reply, Request, Setup,
+};
+use crate::workspace::{self, State};
+
+/// Names of the helper tools.
+pub const TOOLS: [&str; 5] = [
+  "spawn_agent",
+  "agent_status",
+  "wait_agents",
+  "agent_diff",
+  "request_merge",
+];
+/// Most bytes of a patch `agent_diff` sends to the model.
+const PATCH_LIMIT: usize = 48 * 1024;
+/// How often running helpers are checked.
+const POLL: Duration = Duration::from_millis(400);
+/// `wait_agents` without a timeout waits at most this long.
+const WAIT_DEFAULT: Duration = Duration::from_secs(30 * 60);
+
+/// What the parent needs to start a supervisor.
+pub struct Plan {
+  pub root: PathBuf,
+  pub settings: Subagents,
+  pub provider: Option<String>,
+  pub url: Option<String>,
+  /// The session's model, used when `subagent_model` is not set.
+  pub model: String,
+}
+
+/// Why helpers are not available, for the model and the user.
+#[derive(Debug, Clone)]
+pub struct Unavailable(pub String);
+
+/// True when this process is itself a helper.
+pub fn is_helper() -> bool {
+  std::env::var_os(HELPER_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// Starts the supervisor, unless helpers cannot work here. Must run before
+/// the Landlock lock.
+pub fn start(plan: Plan) -> Result<Helpers, Unavailable> {
+  let no = |why: &str| Err(Unavailable(why.to_string()));
+  if is_helper() {
+    return no("you are a helper agent yourself; helpers cannot start helpers");
+  }
+  if !plan.root.join(".git").exists() {
+    return no(
+      "the project folder is not the top of a git repository (helpers work \
+       in git clones of it)",
+    );
+  }
+  let Some(dir) = plan.settings.workspaces_dir.clone() else {
+    return no("this system has no data folder for helper workspaces");
+  };
+  let default_model = plan
+    .settings
+    .model
+    .clone()
+    .unwrap_or_else(|| plan.model.clone());
+  let setup = Setup {
+    root: plan.root.clone(),
+    workspaces_dir: dir.clone(),
+    max_agents: plan.settings.max_agents,
+    timeout_secs: plan.settings.timeout.as_secs(),
+    provider: plan.provider,
+    url: plan.url,
+    default_model: default_model.clone(),
+  };
+  let (client, ready) = match Client::spawn(&setup) {
+    Ok(started) => started,
+    Err(e) => return Err(Unavailable(format!("{e:#}"))),
+  };
+  let confinement = match ready {
+    Reply::Ready { confinement, .. } => confinement,
+    Reply::Error { message } => return Err(Unavailable(message)),
+    other => return Err(Unavailable(format!("unexpected answer {other:?}"))),
+  };
+  Ok(Helpers::new(
+    client,
+    default_model,
+    setup.max_agents,
+    confinement,
+    dir,
+  ))
+}
+
+/// True when `name` is one of the helper tools.
+pub fn is_tool(name: &str) -> bool {
+  TOOLS.contains(&name)
+}
+
+/// What the background poller knows about a helper.
+#[derive(Clone)]
+struct Watched {
+  model: String,
+  state: State,
+}
+
+struct Shared {
+  client: Mutex<Client>,
+  /// Helpers started in this session that have not been reported as
+  /// finished yet.
+  watched: Mutex<HashMap<String, Watched>>,
+  stop: AtomicBool,
+}
+
+/// Helper agents of one session.
+pub struct Helpers {
+  shared: Arc<Shared>,
+  pub default_model: String,
+  pub max_agents: usize,
+  pub confinement: Confinement,
+  pub workspaces_dir: PathBuf,
+  /// Started with the first helper: threads may only start after the
+  /// Landlock lock, which `start` comes before.
+  poller: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Helpers {
+  fn new(
+    client: Client,
+    default_model: String,
+    max_agents: usize,
+    confinement: Confinement,
+    workspaces_dir: PathBuf,
+  ) -> Helpers {
+    let shared = Arc::new(Shared {
+      client: Mutex::new(client),
+      watched: Mutex::new(HashMap::new()),
+      stop: AtomicBool::new(false),
+    });
+    Helpers {
+      shared,
+      default_model,
+      max_agents,
+      confinement,
+      workspaces_dir,
+      poller: Mutex::new(None),
+    }
+  }
+
+  fn start_poller(&self) {
+    let mut poller = self.poller.lock().expect("poller");
+    if poller.is_none() {
+      let shared = Arc::clone(&self.shared);
+      *poller = Some(std::thread::spawn(move || poll_loop(&shared)));
+    }
+  }
+
+  fn call(&self, request: &Request) -> Result<Reply> {
+    self.shared.client.lock().expect("supervisor").call(request)
+  }
+
+  /// One line for the status: `helpers: up to 3 at once · gemini ·
+  /// Landlock`.
+  pub fn status(&self) -> String {
+    let lock = match self.confinement {
+      Confinement::Landlock => "each locked in with Landlock",
+      Confinement::None => "not kernel-sandboxed on this system",
+    };
+    format!(
+      "helpers: up to {} at once · {} · {lock}",
+      self.max_agents, self.default_model
+    )
+  }
+
+  /// Tool definitions for the request.
+  pub fn definitions(&self) -> Vec<Value> {
+    definitions(self.max_agents)
+  }
+
+  /// Runs a helper tool other than `request_merge`; `None` when `name` is
+  /// not one.
+  pub fn run(&self, name: &str, arguments: &str) -> Option<String> {
+    let args: Value = match serde_json::from_str(arguments) {
+      Ok(Value::Object(map)) => Value::Object(map),
+      Ok(_) | Err(_) if arguments.trim().is_empty() => json!({}),
+      _ => {
+        return Some(format!(
+          "The arguments of {name} are not a JSON object: {}",
+          clip(arguments, 200)
+        ));
+      }
+    };
+    let text = |key: &str| {
+      args[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    };
+    let result = match name {
+      "spawn_agent" => match text("task") {
+        Some(task) => self.spawn(&task, text("name"), text("model")),
+        None => Err(anyhow!("spawn_agent needs a task")),
+      },
+      "agent_status" => self.describe_status(text("name").as_deref()),
+      "wait_agents" => {
+        let names = args["names"].as_array().map(|a| {
+          a.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+        });
+        let timeout = args["timeout_s"]
+          .as_f64()
+          .filter(|t| *t > 0.0)
+          .map(Duration::from_secs_f64);
+        self.wait(names, timeout)
+      }
+      "agent_diff" => match text("name") {
+        Some(name) => self.describe_diff(&name),
+        None => Err(anyhow!("agent_diff needs a name")),
+      },
+      _ => return None,
+    };
+    Some(result.unwrap_or_else(|e| format!("Error: {e:#}")))
+  }
+
+  /// Creates a workspace and starts a helper in it.
+  pub fn spawn(
+    &self,
+    task: &str,
+    hint: Option<String>,
+    model: Option<String>,
+  ) -> Result<String> {
+    let created = self.call(&Request::CreateWorkspace {
+      task: task.to_string(),
+      name_hint: hint,
+    })?;
+    let Reply::Created {
+      workspace,
+      base_commit,
+      base_branch,
+      ..
+    } = created
+    else {
+      bail!("unexpected answer from the supervisor");
+    };
+    let started = self.call(&Request::StartAgent {
+      workspace: workspace.clone(),
+      task: task.to_string(),
+      model,
+    });
+    let (model, queued) = match started {
+      Ok(Reply::Started { model, queued, .. }) => (model, queued),
+      Ok(_) => bail!("unexpected answer from the supervisor"),
+      Err(e) => {
+        let _ = self.call(&Request::Delete {
+          workspace: workspace.clone(),
+        });
+        return Err(e);
+      }
+    };
+    self.shared.watched.lock().expect("watched").insert(
+      workspace.clone(),
+      Watched {
+        model: model.clone(),
+        state: if queued {
+          State::Queued
+        } else {
+          State::Running
+        },
+      },
+    );
+    anim::background_set(
+      &workspace,
+      &running_label(&workspace, &model, queued),
+    );
+    self.start_poller();
+    let base = match &base_branch {
+      Some(b) => format!("`{b}` at {}", short(&base_commit)),
+      None => format!("commit {}", short(&base_commit)),
+    };
+    Ok(format!(
+      "Helper `{workspace}` {} with model {model}, in its own copy of the \
+       project made from {base} (uncommitted changes in the project are \
+       not in it), on branch `{workspace}`. It runs in the background: \
+       call wait_agents to wait for it or agent_status to check on it, \
+       then agent_diff to review its changes and request_merge to bring \
+       them into the project.",
+      if queued {
+        format!("is queued ({} helpers already run)", self.max_agents)
+      } else {
+        "started".to_string()
+      }
+    ))
+  }
+
+  /// Workspaces of this project, or one of them.
+  pub fn list(&self, name: Option<&str>) -> Result<Vec<Info>> {
+    match self.call(&Request::Status {
+      workspace: name.map(str::to_string),
+    })? {
+      Reply::Status { workspaces } => Ok(workspaces),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  fn describe_status(&self, name: Option<&str>) -> Result<String> {
+    let infos = self.list(name)?;
+    if infos.is_empty() {
+      return Ok("There are no helper workspaces for this project.".into());
+    }
+    Ok(
+      infos
+        .iter()
+        .map(describe_info)
+        .collect::<Vec<_>>()
+        .join("\n\n"),
+    )
+  }
+
+  /// Blocks until the helpers named (default: all queued or running ones
+  /// of this project) have finished, `timeout` passes, or Ctrl+C.
+  fn wait(
+    &self,
+    names: Option<Vec<String>>,
+    timeout: Option<Duration>,
+  ) -> Result<String> {
+    let names = match names.filter(|n| !n.is_empty()) {
+      Some(names) => {
+        for n in &names {
+          workspace::validate_name(n)?;
+        }
+        names
+      }
+      None => self
+        .list(None)?
+        .into_iter()
+        .filter(|i| i.meta.state.active())
+        .map(|i| i.meta.name)
+        .collect(),
+    };
+    if names.is_empty() {
+      return Ok(
+        "No helper is queued or running. ".to_string()
+          + &self.describe_status(None)?,
+      );
+    }
+    let deadline = Instant::now() + timeout.unwrap_or(WAIT_DEFAULT);
+    let waited = tokio::runtime::Handle::try_current().map(|handle| {
+      handle.block_on(async {
+        tokio::select! {
+          r = self.wait_until_done(&names, deadline) => r,
+          _ = tokio::signal::ctrl_c() => Ok(Waited::Interrupted),
+        }
+      })
+    });
+    let waited = match waited {
+      Ok(r) => r?,
+      Err(_) => {
+        // Without a runtime (tests): plain polling.
+        loop {
+          if let Some(w) = self.check_done(&names, deadline)? {
+            break w;
+          }
+          std::thread::sleep(POLL);
+        }
+      }
+    };
+    // Let the poller print the final lines first.
+    self.report_finished();
+    let infos: Vec<Info> = names
+      .iter()
+      .map(|n| self.list(Some(n)).map(|mut v| v.remove(0)))
+      .collect::<Result<_>>()?;
+    let head = match waited {
+      Waited::Done => "All of them have finished.",
+      Waited::Timeout => "Stopped waiting (timeout); some are still busy.",
+      Waited::Interrupted => {
+        "The user stopped the wait (Ctrl+C); the helpers keep running."
+      }
+    };
+    Ok(format!(
+      "{head}\n\n{}",
+      infos
+        .iter()
+        .map(describe_info)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    ))
+  }
+
+  async fn wait_until_done(
+    &self,
+    names: &[String],
+    deadline: Instant,
+  ) -> Result<Waited> {
+    loop {
+      if let Some(w) = self.check_done(names, deadline)? {
+        return Ok(w);
+      }
+      tokio::time::sleep(POLL).await;
+    }
+  }
+
+  fn check_done(
+    &self,
+    names: &[String],
+    deadline: Instant,
+  ) -> Result<Option<Waited>> {
+    let infos = self.list(None)?;
+    let busy = names.iter().any(|n| {
+      infos
+        .iter()
+        .any(|i| &i.meta.name == n && i.meta.state.active())
+    });
+    if !busy {
+      return Ok(Some(Waited::Done));
+    }
+    if Instant::now() >= deadline {
+      return Ok(Some(Waited::Timeout));
+    }
+    Ok(None)
+  }
+
+  /// The changes of a finished helper.
+  pub fn diff(&self, name: &str) -> Result<DiffInfo> {
+    match self.call(&Request::Diff {
+      workspace: name.to_string(),
+    })? {
+      Reply::Diff(info) => Ok(info),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  fn describe_diff(&self, name: &str) -> Result<String> {
+    let d = self.diff(name)?;
+    if d.diff.files.is_empty() {
+      return Ok(format!("`{name}` changed nothing."));
+    }
+    let mut out = format!(
+      "`{name}` changed {} file{} (+{} -{}):\n{}\n",
+      d.diff.files.len(),
+      if d.diff.files.len() == 1 { "" } else { "s" },
+      d.diff.added,
+      d.diff.removed,
+      d.diff.stat
+    );
+    if !d.blocking.is_empty() {
+      out.push_str(&format!(
+        "\nNote: a merge is not possible right now, the project has \
+         uncommitted changes to {}.\n",
+        workspace::list_files(&d.blocking)
+      ));
+    }
+    out.push('\n');
+    if d.diff.patch.len() > PATCH_LIMIT {
+      let mut end = PATCH_LIMIT;
+      while !d.diff.patch.is_char_boundary(end) {
+        end -= 1;
+      }
+      out.push_str(&d.diff.patch[..end]);
+      out.push_str(&format!(
+        "\n[… patch cut after {PATCH_LIMIT} bytes of {}; the user sees all \
+         of it when you call request_merge]",
+        d.diff.patch.len()
+      ));
+    } else {
+      out.push_str(&d.diff.patch);
+    }
+    Ok(out)
+  }
+
+  /// Merges a finished helper's branch into the project (after approval).
+  pub fn merge(&self, name: &str) -> Result<(String, Option<String>, usize)> {
+    match self.call(&Request::Merge {
+      workspace: name.to_string(),
+    })? {
+      Reply::Merged {
+        commit,
+        branch,
+        files,
+        ..
+      } => Ok((commit, branch, files)),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  pub fn delete(&self, name: &str) -> Result<()> {
+    match self.call(&Request::Delete {
+      workspace: name.to_string(),
+    })? {
+      Reply::Deleted { .. } => {
+        self.shared.watched.lock().expect("watched").remove(name);
+        Ok(())
+      }
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Updates the lines of running helpers and prints final lines for the
+  /// ones that finished.
+  pub fn report_finished(&self) {
+    poll_once(&self.shared);
+  }
+
+  /// Helpers of this session still queued or running.
+  pub fn busy(&self) -> Vec<String> {
+    let watched = self.shared.watched.lock().expect("watched");
+    let mut names: Vec<String> = watched.keys().cloned().collect();
+    names.sort();
+    names
+  }
+}
+
+impl Drop for Helpers {
+  fn drop(&mut self) {
+    self.shared.stop.store(true, Ordering::Relaxed);
+    if let Some(p) = self.poller.lock().ok().and_then(|mut p| p.take()) {
+      let _ = p.join();
+    }
+    let busy = self.busy();
+    if !busy.is_empty() {
+      anim::background_flush();
+      let names = busy
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+      anim::eprint_line(&format!(
+        "stopping helpers that still run: {names}; their workspaces stay \
+         (chook --workspaces lists them)"
+      ));
+    }
+    for name in &busy {
+      anim::background_finish(
+        name,
+        Outcome::Skipped,
+        &format!("{name} stopped"),
+      );
+    }
+    if let Ok(mut client) = self.shared.client.lock() {
+      client.shutdown();
+    }
+  }
+}
+
+enum Waited {
+  Done,
+  Timeout,
+  Interrupted,
+}
+
+fn poll_loop(shared: &Shared) {
+  while !shared.stop.load(Ordering::Relaxed) {
+    std::thread::sleep(POLL);
+    if shared.stop.load(Ordering::Relaxed) {
+      break;
+    }
+    poll_once(shared);
+  }
+}
+
+/// One status round: the lines of running helpers follow their state;
+/// finished ones get their final line.
+fn poll_once(shared: &Shared) {
+  let watched: HashMap<String, Watched> =
+    shared.watched.lock().expect("watched").clone();
+  if watched.is_empty() {
+    return;
+  }
+  let infos = {
+    let Ok(mut client) = shared.client.lock() else {
+      return;
+    };
+    match client.call(&Request::Status { workspace: None }) {
+      Ok(Reply::Status { workspaces }) => workspaces,
+      _ => return,
+    }
+  };
+  for (name, w) in watched {
+    let Some(info) = infos.iter().find(|i| i.meta.name == name) else {
+      continue;
+    };
+    let state = info.meta.state;
+    if state.active() {
+      if state != w.state {
+        anim::background_set(
+          &name,
+          &running_label(&name, &w.model, state == State::Queued),
+        );
+        if let Some(entry) =
+          shared.watched.lock().expect("watched").get_mut(&name)
+        {
+          entry.state = state;
+        }
+      }
+      continue;
+    }
+    // The poller and a wait can both see it finish; one reports it.
+    if shared
+      .watched
+      .lock()
+      .expect("watched")
+      .remove(&name)
+      .is_none()
+    {
+      continue;
+    }
+    let (outcome, text) = final_text(info);
+    anim::background_finish(&name, outcome, &text);
+  }
+}
+
+fn running_label(name: &str, model: &str, queued: bool) -> String {
+  if queued {
+    format!("{name} ({model}) queued")
+  } else {
+    format!("{name} ({model}) working…")
+  }
+}
+
+/// `✓ name finished · 2 files changed`, `✗ name failed: ...`.
+fn final_text(info: &Info) -> (Outcome, String) {
+  let m = &info.meta;
+  let files = match m.files_changed {
+    Some(1) => "1 file changed".to_string(),
+    Some(n) => format!("{n} files changed"),
+    None => "changes unknown".to_string(),
+  };
+  match m.state {
+    State::Done => (Outcome::Done, format!("{} finished · {files}", m.name)),
+    State::Timeout => (
+      Outcome::Failed,
+      format!(
+        "{} timed out: {} · {files}",
+        m.name,
+        m.error.as_deref().unwrap_or("stopped")
+      ),
+    ),
+    State::Merged => (Outcome::Done, format!("{} merged", m.name)),
+    _ => (
+      Outcome::Failed,
+      format!(
+        "{} {}: {}",
+        m.name,
+        m.state.name(),
+        clip(m.error.as_deref().unwrap_or("no details"), 200)
+      ),
+    ),
+  }
+}
+
+/// A workspace for the model.
+fn describe_info(info: &Info) -> String {
+  let m = &info.meta;
+  let mut lines = vec![format!(
+    "`{}`: {}{}",
+    m.name,
+    m.state.name(),
+    m.model
+      .as_deref()
+      .map(|model| format!(" (model {model})"))
+      .unwrap_or_default()
+  )];
+  lines.push(format!("task: {}", clip(&m.task, 300)));
+  if let Some(secs) = info.elapsed_secs {
+    lines.push(format!("elapsed: {}", duration(secs)));
+  }
+  if let Some(n) = m.files_changed {
+    lines.push(format!("files changed: {n}"));
+  }
+  if let Some(e) = &m.error {
+    lines.push(format!("error: {e}"));
+  }
+  if let Some(s) = &m.summary {
+    lines.push(format!("its final answer:\n{s}"));
+  }
+  lines.join("\n")
+}
+
+pub fn duration(secs: i64) -> String {
+  match secs {
+    s if s < 60 => format!("{s}s"),
+    s if s < 3600 => format!("{}m{:02}s", s / 60, s % 60),
+    s => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
+  }
+}
+
+fn short(commit: &str) -> &str {
+  commit.get(..10).unwrap_or(commit)
+}
+
+fn clip(s: &str, max: usize) -> String {
+  match s.char_indices().nth(max) {
+    Some((i, _)) => format!("{}…", &s[..i]),
+    None => s.to_string(),
+  }
+}
+
+/// One line per workspace for `/agents` and `--workspaces`.
+pub fn table_line(meta: &workspace::Meta, elapsed: Option<i64>) -> String {
+  let mut parts = vec![
+    format!("{:<36}", meta.name),
+    format!("{:<11}", meta.state.name()),
+  ];
+  parts.push(format!("{:<14}", meta.model.as_deref().unwrap_or("-")));
+  if let Some(secs) = elapsed {
+    parts.push(duration(secs));
+  }
+  if let Some(n) = meta.files_changed {
+    parts.push(format!("{n} file{}", if n == 1 { "" } else { "s" }));
+  }
+  parts.push(workspace::task_summary(&meta.task));
+  parts.join("  ")
+}
+
+/// `chook --workspaces`: every workspace in the folder, of any project,
+/// from the metadata alone (no git, no supervisor).
+pub fn print_workspaces(dir: &Path) {
+  let all = workspace::list_dir(dir);
+  if all.is_empty() {
+    println!("no helper workspaces in {}", dir.display());
+    return;
+  }
+  let mut roots: Vec<&PathBuf> = all.iter().map(|m| &m.root).collect();
+  roots.sort();
+  roots.dedup();
+  for root in roots {
+    println!("{}", root.display());
+    for meta in all.iter().filter(|m| &m.root == root) {
+      println!("  {}", table_line(meta, meta.elapsed_secs()));
+    }
+  }
+  println!("({})", dir.display());
+}
+
+/// The tool definitions.
+pub fn definitions(max_agents: usize) -> Vec<Value> {
+  let function =
+    |name: &str, description: String, properties: Value, required: &[&str]| {
+      json!({
+        "type": "function",
+        "function": {
+          "name": name,
+          "description": description,
+          "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+          }
+        }
+      })
+    };
+  vec![
+    function(
+      "spawn_agent",
+      format!(
+        "Start a helper agent on a self-contained task. It works in its own \
+         copy of the project (a git clone on its own branch) with the same \
+         file tools, in the background, and cannot see this conversation. \
+         Returns at once with the helper's name. Up to {max_agents} run at \
+         once; more are queued."
+      ),
+      json!({
+        "task": {
+          "type": "string",
+          "description": "Complete instructions: what to change, in which \
+                          files, and how the helper knows it is done."
+        },
+        "name": {
+          "type": "string",
+          "description": "A few words for the workspace name, e.g. \
+                          `fix-parser`. Optional."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model for the helper. Optional; default: \
+                          the configured helper model."
+        }
+      }),
+      &["task"],
+    ),
+    function(
+      "agent_status",
+      "State of one helper (queued, running, done, failed, timeout, \
+       interrupted, merged), how long it ran, files changed and its final \
+       answer; without a name, all helpers of this project."
+        .to_string(),
+      json!({
+        "name": {"type": "string", "description": "The helper's name."}
+      }),
+      &[],
+    ),
+    function(
+      "wait_agents",
+      "Wait until helpers have finished and return their status. Without \
+       names, waits for all queued or running helpers."
+        .to_string(),
+      json!({
+        "names": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Helpers to wait for. Optional."
+        },
+        "timeout_s": {
+          "type": "number",
+          "description": "Stop waiting after this many seconds. Optional."
+        }
+      }),
+      &[],
+    ),
+    function(
+      "agent_diff",
+      "The changes a finished helper made: a summary per file and the \
+       patch (long patches are cut). Review them before request_merge."
+        .to_string(),
+      json!({
+        "name": {"type": "string", "description": "The helper's name."}
+      }),
+      &["name"],
+    ),
+    function(
+      "request_merge",
+      "Ask the user to merge a finished helper's changes into the project. \
+       chook shows them the full diff; if they approve, the helper's \
+       branch is merged into the project's current branch."
+        .to_string(),
+      json!({
+        "name": {"type": "string", "description": "The helper's name."}
+      }),
+      &["name"],
+    ),
+  ]
+}
+
+/// What the model is told about helpers in the agent instructions.
+pub fn system_prompt(available: Result<&Helpers, &Unavailable>) -> String {
+  match available {
+    Ok(h) => format!(
+      " You can also delegate work to helper agents with spawn_agent. A \
+       helper is another model session with the same file tools, working \
+       in its own isolated copy of the project (a git clone on its own \
+       branch) in the background; up to {} run at once. Helpers suit \
+       independent subtasks that touch different files; do small or \
+       tightly coupled changes yourself. A helper cannot see this \
+       conversation, so give it a complete, self-contained task: which \
+       files, what to change, and how it knows it is done. Helpers start \
+       from the last commit; uncommitted changes in the project are not in \
+       their copy. After starting helpers, call wait_agents (or \
+       agent_status), review each result with agent_diff, and only then \
+       call request_merge, which shows the changes to the user and merges \
+       them into the project if they approve.",
+      h.max_agents
+    ),
+    Err(Unavailable(why)) => {
+      format!(" Helper agents (spawn_agent) are not available here: {why}.")
+    }
+  }
+}
+
+/// What a helper is told about its role.
+pub const HELPER_PROMPT: &str = " You are a helper agent: another agent \
+  delegated the task in the user message to you. You work alone in an \
+  isolated copy of the project; your changes are applied without asking \
+  and reviewed later by the agent that started you. Do the task with the \
+  file tools and stay within its scope. Nobody can answer questions, so \
+  do not ask any. End with a short summary of what you changed (which \
+  files) and anything you could not do.";
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn tool_definitions_are_well_formed() {
+    let defs = definitions(3);
+    let names: Vec<&str> = defs
+      .iter()
+      .map(|d| d["function"]["name"].as_str().unwrap())
+      .collect();
+    assert_eq!(names, TOOLS);
+    for d in &defs {
+      assert_eq!(d["type"], "function");
+      assert_eq!(d["function"]["parameters"]["type"], "object");
+      for r in d["function"]["parameters"]["required"].as_array().unwrap() {
+        let key = r.as_str().unwrap();
+        assert!(
+          d["function"]["parameters"]["properties"].get(key).is_some(),
+          "{key}"
+        );
+      }
+    }
+    assert!(
+      defs[0]["function"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("Up to 3")
+    );
+  }
+
+  #[test]
+  fn durations_read_naturally() {
+    assert_eq!(duration(5), "5s");
+    assert_eq!(duration(75), "1m15s");
+    assert_eq!(duration(3700), "1h01m");
+  }
+
+  #[test]
+  fn unavailable_helpers_are_explained() {
+    let why = Unavailable("the folder is not a git repository".into());
+    let text = system_prompt(Err(&why));
+    assert!(text.contains("not available here"), "{text}");
+    assert!(text.contains("not a git repository"), "{text}");
+  }
+}
