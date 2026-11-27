@@ -20,6 +20,7 @@ mod store;
 mod supervisor;
 mod theme;
 mod tools;
+mod trace;
 mod tui;
 mod ui;
 mod verbs;
@@ -205,6 +206,7 @@ fn main() -> ExitCode {
     unsafe { std::env::set_var("NO_COLOR", "1") };
   }
   let cli = Cli::parse();
+  trace::init();
   match start(cli) {
     Ok(code) => code,
     Err(e) => {
@@ -322,7 +324,9 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if theme::run(&cli.theme)? {
     return Ok(ExitCode::SUCCESS);
   }
-  fun::set_enabled(config::load_file_config()?.fun != Some(false));
+  let file_config = config::load_file_config()?;
+  fun::set_enabled(file_config.fun != Some(false));
+  chat::set_footer_mode(file_config.footer.unwrap_or_default());
 
   // Runs key_cmd, if any: impossible after the lockdown.
   let provider = Provider::load(Overrides {

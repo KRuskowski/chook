@@ -98,6 +98,19 @@ impl ProviderConfig {
   }
 }
 
+/// When the line with tokens, cost and time follows an answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FooterMode {
+  /// After one-shot answers only; the chat has the status line.
+  #[default]
+  Oneshot,
+  /// After every answer, in the chat too.
+  Always,
+  /// Never.
+  Never,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -110,6 +123,8 @@ pub struct FileConfig {
   /// Playful touches: the hatching chick at the start, the mascot in the
   /// status line, chicks and eggs (default true).
   pub fun: Option<bool>,
+  /// When the line with tokens, cost and time follows an answer.
+  pub footer: Option<FooterMode>,
   /// Where helper agents' workspaces live (default: `<data dir>/workspaces`).
   pub workspaces_dir: Option<String>,
   /// Most helper agents running at once; more are queued.
@@ -727,6 +742,11 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # The hatching chick at the start, the mascot in the status line and the
 # other poultry. Off with fun = false (or CHOOK_ANIMATIONS=off).
 # fun = false
+
+# The line with tokens, cost and time after an answer: "oneshot" (the
+# default: after `chook "question"`; the chat shows the same in its status
+# line), "always" (after every answer in the chat too) or "never".
+# footer = "always"
 
 # Helper agents (agent mode in a git repository; see docs/subagents.md).
 # Where their workspaces live (default: the "workspaces" folder in chook's

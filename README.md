@@ -15,7 +15,7 @@ $ chook                      # interactive chat
 - **Piping**: text piped in is added to the question, so `cat error.log | chook "what went wrong?"` works, and output piped onward stays plain text.
 - **Any OpenAI-compatible provider**: ready-made presets for OpenAI, Anthropic, Gemini, Mistral, DeepSeek, Groq, xAI, OpenRouter, Together and Ollama; anything else is one `--url` flag or a few lines of config.
 - **Keys stay off the command line**: read from an environment variable, a file, a password-manager command, or the config file.
-- **Cost at a glance**: a short footer after each answer shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
+- **Cost at a glance**: in the chat, the status line under the input box shows what the session and your key have spent; after a one-shot answer, a short footer line shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
 - **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off. Ctrl+G opens your message in `$EDITOR`.
 - **Agent mode** (`-a`): the model can list, read, search, write and edit files in one folder. Every change is shown as a diff and needs your OK; on Linux the kernel (Landlock) locks chook into that folder. See [docs/agent.md](docs/agent.md).
 - **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
@@ -186,7 +186,6 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
  › what is a chook?
 
  ● Australian slang for a chicken.
- gemini · 12→9 tokens · $0.00002 · 0.8s
 
  ╭──────────────────────────────────────────────────────────╮
  │ > Ask anything · /help for commands                      │
@@ -194,7 +193,7 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
   (•> gemini · work · chat · session $0.00002 · eggs laid: 1
 ```
 
-You type into the box at the bottom; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model and provider, whether the model may change files (`chat`, `agent · asks before edits`, `agent · auto-approve`, `agent · read-only`), helper agents at work, and what the key and this session have spent. Inside the chat:
+The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model and provider, whether the model may change files (`chat`, `agent · asks before edits`, `agent · auto-approve`, `agent · read-only`), helper agents at work, what the key and this session have spent, and the tokens and time of the last answer when there is room. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
 
 | Command | What it does |
 |---|---|
@@ -245,7 +244,13 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | Config file | `~/.config/chook/config.toml` (or `$XDG_CONFIG_HOME/chook/`) | `~/Library/Application Support/chook/config.toml` | `%APPDATA%\chook\config.toml` |
 | Saved conversations | `~/.local/share/chook/` (or `$XDG_DATA_HOME/chook/`) | `~/Library/Application Support/chook/` | `%APPDATA%\chook\` |
 
-`chook --providers` prints the config path on your system.
+`chook --providers` prints the config path on your system. A few settings in the config file that change how chook looks:
+
+| Setting | Meaning |
+|---|---|
+| `theme = "ocean"` | colour theme (see [docs/themes.md](docs/themes.md)) |
+| `footer = "oneshot"` | the line with tokens, cost and time after an answer: `"oneshot"` (default: after `chook "question"` only; the chat shows it in its status line), `"always"`, or `"never"` |
+| `fun = false` | no hatching chick, mascot, chicks, eggs or idle chicken facts |
 
 | Variable | Meaning |
 |---|---|
@@ -257,6 +262,8 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `CHOOK_THEME` | colour theme (see [docs/themes.md](docs/themes.md)) |
 | `CHOOK_ANIMATIONS` | `off` for a still spinner without animation |
 | `CHOOK_CONFIG` | use this config file instead of the default location |
+| `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
+| `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
 
 ## Troubleshooting

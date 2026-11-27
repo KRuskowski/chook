@@ -517,6 +517,8 @@ struct Repl {
   budget: crate::client::Budget,
   /// Answers today, for the status line.
   eggs: Option<u64>,
+  /// Tokens and time of the last answer, for the status line.
+  last: Option<String>,
 }
 
 impl Repl {
@@ -565,6 +567,7 @@ impl Repl {
       session_cost: None,
       budget: crate::client::Budget::default(),
       eggs: None,
+      last: None,
     })
   }
 
@@ -589,6 +592,7 @@ impl Repl {
       session_cost: self.session_cost,
       eggs: self.eggs,
       fun: fun::enabled(),
+      last: self.last.clone(),
     }
   }
 
@@ -605,6 +609,9 @@ impl Repl {
   fn account(&mut self, total: &Turn) {
     if let Some(cost) = total.cost {
       *self.session_cost.get_or_insert(0.0) += cost;
+    }
+    if !total.interrupted {
+      self.last = Some(chat::last_text(total));
     }
     if let (Some(spend), Some(max)) = (total.budget.spend, total.budget.max) {
       self.budget = crate::client::Budget {
@@ -747,7 +754,14 @@ impl Repl {
     if let Some(total) = &total
       && (added || total.interrupted)
     {
-      chat::print_footer(&self.session, total);
+      use crate::config::FooterMode;
+      match (chat::footer_mode(), self.tui.is_some()) {
+        (FooterMode::Always, _) | (FooterMode::Oneshot, false) => {
+          chat::print_footer(&self.session, total)
+        }
+        (_, true) if total.interrupted => chat::print_stopped(&self.session),
+        _ => {}
+      }
       self.account(total);
     }
     if added {

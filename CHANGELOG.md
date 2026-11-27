@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The input box and the status line now stay put at the bottom of the window. Answers, tool calls and approval questions scroll above them and into the terminal's normal scrollback, so nothing that was printed goes missing, and the box no longer disappears and reappears around every answer. Resizing the window, also in the middle of an answer, keeps everything in place, and leaving the chat gives the whole window back.
+- Typing in the box is much lighter on the terminal: each key now sends a few dozen bytes instead of redrawing the whole box, which removes the lag some terminals showed.
+- In the chat, the line with tokens, cost and time no longer follows every answer: the status line already shows what the session and your key have spent, and the last answer's tokens and time when there is room. A stopped answer still gets a short "stopped" line. One-shot answers (`chook "question"`) keep their line. The new setting `footer` changes this: `"always"` brings the line back after every answer in the chat, `"never"` hides it everywhere.
+- The mascot now knows sixty chicken facts and sayings, and when the chat has been left alone for a few minutes it occasionally tells one in the status line for a few seconds. It never interrupts typing.
+- Setting `CHOOK_TRACE` to a file name records how long the input box takes for each key, to help track down a sluggish terminal.
+
 - A new look for the chat. You type into a framed box at the bottom of the window, with a status line underneath showing the model, whether the model may change files, helper agents at work, and what your key and this session have spent so far. The box grows as you type longer messages.
 - Answers no longer touch the edges of the window: everything keeps one column of space on the left and right, and long lines wrap between words. Continued lines of a list item or quote stay neatly indented, and long code lines are cut at the edge instead of running off.
 - Every part of the conversation is marked: your message is repeated above the answer with a `›`, each answer starts with a `●`, and each file the model reads or changes gets its own `●` line with the result underneath.

@@ -116,6 +116,7 @@ pub fn echo(text: &str) {
   if !stdout_layout() {
     return;
   }
+  gap();
   let colors = stdout_colors();
   let dim = theme::current().dim;
   let marker = paint(dim, &format!("{PROMPT} "), colors);
