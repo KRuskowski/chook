@@ -9,3 +9,7 @@
 - After each answer, a short line shows the model, the number of words processed (tokens), what the answer cost, and how much of your budget is used.
 - Ctrl+C stops an answer without closing the terminal.
 - Clear messages for the common problems: wrong key, budget used up, unknown model, service unreachable.
+- Ready-to-use downloads: a single file for Linux that runs on any distribution without installing anything else, and a `chook.exe` for Windows 10 and 11. Each download includes the manual page, tab completion for bash, zsh, fish and PowerShell, and a checksum file to confirm the download is intact.
+- A manual page (`man chook`) describing every option.
+- The program file is about a third smaller than before.
+- A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.
