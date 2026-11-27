@@ -7,8 +7,11 @@ mod chat;
 mod client;
 mod config;
 mod editor;
+mod fun;
 mod helpers;
+mod keystore;
 mod lockdown;
+mod login;
 mod nvim_theme;
 mod presets;
 mod providers;
@@ -19,8 +22,11 @@ mod store;
 mod supervisor;
 mod theme;
 mod tools;
+mod tui;
+mod ui;
 mod verbs;
 mod workspace;
+mod wrap;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -47,7 +53,8 @@ Examples:
   git diff | chook \"review this\"     piped input is added to the question
   chook -c \"and in German?\"          continue the last conversation
   chook -a \"fix the failing test\"    let the model read and edit files here
-  chook --providers                  what is configured, and which keys exist";
+  chook --providers                  what is configured, and which keys exist
+  chook --login                      enter an API key and keep it";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -120,6 +127,15 @@ pub struct Cli {
   /// Write a commented config file to start from.
   #[arg(long)]
   pub init_config: bool,
+
+  /// Enter an API key for a provider (asks which one if not given), check
+  /// it and keep it in the system keyring or a private file.
+  #[arg(long, value_name = "PROVIDER", conflicts_with = "logout")]
+  pub login: Option<Option<String>>,
+
+  /// Remove a key stored with --login.
+  #[arg(long, value_name = "PROVIDER")]
+  pub logout: Option<Option<String>>,
 
   /// Print shell completions (bash, zsh, fish, powershell, elvish).
   #[arg(long, value_name = "SHELL")]
@@ -285,6 +301,15 @@ fn start(cli: Cli) -> Result<ExitCode> {
     println!("wrote {}", path.display());
     return Ok(ExitCode::SUCCESS);
   }
+  if let Some(wanted) = &cli.login {
+    return runtime()?.block_on(login_command(wanted.as_deref()));
+  }
+  if let Some(wanted) = &cli.logout {
+    let file = config::load_file_config()?;
+    let env = login::Env::system(&file, false);
+    login::logout(&file, wanted.as_deref(), &mut login::Terminal, &env, false)?;
+    return Ok(ExitCode::SUCCESS);
+  }
   if cli.providers {
     providers::print(
       cli.provider.as_deref(),
@@ -318,6 +343,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if theme::run(&cli.theme)? {
     return Ok(ExitCode::SUCCESS);
   }
+  fun::set_enabled(config::load_file_config()?.fun != Some(false));
 
   // Runs key_cmd, if any: impossible after the lockdown.
   let provider = Provider::load(Overrides {
@@ -418,6 +444,29 @@ fn start_agent(cli: &Cli, provider: &Provider, model: &str) -> Result<Agent> {
   Ok(Agent::new(sandbox, cli.yes, lock, helpers))
 }
 
+/// `chook --login [PROVIDER]`.
+async fn login_command(wanted: Option<&str>) -> Result<ExitCode> {
+  let file = config::load_file_config()?;
+  let env = login::Env::system(&file, false);
+  // Ctrl+C while the key is typed must not leave the terminal silent.
+  let watch = login::watch_ctrl_c(true);
+  let result = login::login(&file, wanted, &mut login::Terminal, &env).await;
+  watch.abort();
+  let Some(done) = result? else {
+    eprintln!("Nothing was changed.");
+    return Ok(ExitCode::from(1));
+  };
+  let name = &done.provider.name;
+  let chosen_anyway =
+    done.made_default || file.default.as_deref() == Some(name);
+  if chosen_anyway {
+    eprintln!("Ready: chook \"your question\"");
+  } else {
+    eprintln!("Ready: chook -p {name} \"your question\"");
+  }
+  Ok(ExitCode::SUCCESS)
+}
+
 /// `--list-models` and `--usage`.
 async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
   let client = Client::new(&provider)?;
@@ -428,7 +477,7 @@ async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
       Ok(names) => {
         task.done(&format!("{} models from {}", names.len(), provider.name));
         for name in names {
-          println!("{name}");
+          ui::print_text(&name, "");
         }
       }
       Err(e) => {

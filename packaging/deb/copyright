@@ -10,7 +10,10 @@ Comment:
  /usr/bin/chook is statically linked. It also contains code from the Rust
  crates listed in Cargo.lock in the source, each under its own permissive
  license (mostly MIT and/or Apache-2.0, some ISC, BSD-3-Clause, Zlib,
- Unicode-3.0 or MPL-2.0), and the musl C library (MIT).
+ Unicode-3.0 or MPL-2.0), the musl C library (MIT), and libdbus from the
+ D-Bus project, used to reach the desktop keyring (Academic Free License
+ 2.1 or GPL-2.0-or-later; distributed here under the Academic Free License
+ 2.1).
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a

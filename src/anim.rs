@@ -4,7 +4,9 @@
 //!   verb with a highlight sweeping across it, what we are waiting for, an
 //!   optional note, and the elapsed time. On long waits the verb changes.
 //! - [`Task`]: one line per piece of work chook does itself (e.g. an agent
-//!   reading a file). Animated while running, then replaced by a final
+//!   reading a file). Animated while running, then replaced by its final
+//!   form: on a terminal `● title` with the outcome in the bullet's colour
+//!   and an optional `⎿ detail` line below; otherwise the plain
 //!   `✓ summary` / `✗ error` / `– skipped` line.
 //! - Background lines ([`background_set`]): work that goes on for a while
 //!   beside the conversation, such as helper agents. Several at once, all
@@ -29,9 +31,11 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
 use crate::chat::stderr_colors;
 use crate::theme;
+use crate::ui::{self, BULLET, RESULT};
 use crate::verbs;
+use crate::wrap;
 
-const FRAMES: &[&str] = &["◜", "◠", "◝", "◞", "◡", "◟"];
+pub const FRAMES: &[&str] = &["◜", "◠", "◝", "◞", "◡", "◟"];
 const TICK: Duration = Duration::from_millis(80);
 /// On long waits, a new verb this often.
 const NEW_VERB_EVERY: Duration = Duration::from_secs(12);
@@ -93,9 +97,9 @@ fn background() -> &'static Mutex<Background> {
 fn background_bar(label: &str) -> ProgressBar {
   let pb = ProgressBar::new_spinner();
   let template = if stderr_colors() {
-    "{spinner:.cyan} {msg:.dim} {elapsed:.dim}"
+    " {spinner:.cyan} {msg:.dim} {elapsed:.dim}"
   } else {
-    "{spinner} {msg} {elapsed}"
+    " {spinner} {msg} {elapsed}"
   };
   let frames: Vec<&str> = if animations_wanted() {
     FRAMES.iter().copied().chain(["✓"]).collect()
@@ -135,7 +139,7 @@ pub fn background_set(key: &str, label: &str) {
 /// Ends the background line `key` (if any) with a final line, printed now
 /// when the lines are on screen and at the next chance otherwise.
 pub fn background_finish(key: &str, outcome: Outcome, text: &str) {
-  let line = final_line(outcome, text, stderr_colors());
+  let line = final_text(outcome, Some(text), None);
   let mut bg = background().lock().expect("background lines");
   if let Some(i) = bg.bars.iter().position(|(k, _)| k == key) {
     let (_, pb) = bg.bars.remove(i);
@@ -178,6 +182,15 @@ pub fn background_hide() {
   for (_, pb) in &bg.bars {
     multi().remove(pb);
   }
+}
+
+/// True when final lines came while the background lines were hidden.
+pub fn background_pending() -> bool {
+  !background()
+    .lock()
+    .expect("background lines")
+    .pending
+    .is_empty()
 }
 
 /// Prints the final lines that came while hidden, e.g. before the next
@@ -236,14 +249,16 @@ impl Spinner {
         ticker: None,
       };
     }
+    ui::gap();
     background_show();
     let pb = multi().add(ProgressBar::new_spinner());
     pb.set_style(
-      ProgressStyle::with_template("{prefix} {msg} {elapsed:.dim}")
+      ProgressStyle::with_template(" {prefix} {msg} {elapsed:.dim}")
         .expect("valid template"),
     );
     let colors = stderr_colors();
     let animate = animations_wanted();
+    let fun = crate::fun::enabled();
     let th = theme::current();
     let (glyph, base, bright) = if colors {
       (th.list_marker, th.dim, th.heading.effects(Effects::BOLD))
@@ -279,10 +294,12 @@ impl Spinner {
             }
             msg
           };
-          let g = if animate {
-            FRAMES[frame % FRAMES.len()]
+          let g = if animate && fun {
+            crate::fun::pecking(frame, crate::fun::ascii(colors))
+          } else if animate {
+            FRAMES[frame % FRAMES.len()].to_string()
           } else {
-            "◌"
+            "◌".to_string()
           };
           pb.set_prefix(format!("{glyph}{g}{Reset}"));
           pb.set_message(msg);
@@ -340,19 +357,34 @@ pub struct Task {
 }
 
 impl Task {
+  /// A new block, e.g. a tool call.
   pub fn start(label: &str) -> Task {
+    Task::begin(label, false)
+  }
+
+  /// A step under the block before, e.g. writing an approved change. Its
+  /// final line has no title, only the detail.
+  pub fn step(label: &str) -> Task {
+    Task::begin(label, true)
+  }
+
+  fn begin(label: &str, step: bool) -> Task {
     if !live() {
       return Task {
         pb: None,
         finished: false,
       };
     }
+    if !step {
+      ui::gap();
+    }
     let pb = multi().add(ProgressBar::new_spinner());
     let colors = stderr_colors();
-    let template = if colors {
-      "{spinner:.cyan} {msg:.dim}"
-    } else {
-      "{spinner} {msg}"
+    let template = match (colors, step) {
+      (true, false) => " {spinner:.cyan} {msg:.dim}",
+      (true, true) => "   {spinner:.cyan} {msg:.dim}",
+      (false, false) => " {spinner} {msg}",
+      (false, true) => "   {spinner} {msg}",
     };
     let frames: Vec<&str> = if animations_wanted() {
       FRAMES.iter().copied().chain(["✓"]).collect()
@@ -364,7 +396,8 @@ impl Task {
         .expect("valid template")
         .tick_strings(&frames),
     );
-    pb.set_message(label.to_string());
+    let room = ui::columns().saturating_sub(8);
+    pb.set_message(wrap::truncate(label, room));
     pb.enable_steady_tick(TICK);
     Task {
       pb: Some(pb),
@@ -372,26 +405,64 @@ impl Task {
     }
   }
 
-  /// Replaces the animated line with its final form.
-  pub fn finish(mut self, outcome: Outcome, text: &str) {
+  /// Replaces the animated line with its final form: `title`, and
+  /// `detail` below it on a terminal (after a colon otherwise, unless the
+  /// work succeeded).
+  pub fn finish(
+    mut self,
+    outcome: Outcome,
+    title: Option<&str>,
+    detail: Option<&str>,
+  ) {
     self.finished = true;
     if let Some(pb) = self.pb.take() {
       pb.finish_and_clear();
       multi().remove(&pb);
     }
-    eprint_line(&final_line(outcome, text, stderr_colors()));
+    eprint_line(&final_text(outcome, title, detail));
   }
 
   pub fn done(self, summary: &str) {
-    self.finish(Outcome::Done, summary);
+    self.finish(Outcome::Done, Some(summary), None);
   }
 
   pub fn fail(self, error: &str) {
-    self.finish(Outcome::Failed, error);
+    self.finish(Outcome::Failed, Some(error), None);
   }
 
   pub fn skip(self, why: &str) {
-    self.finish(Outcome::Skipped, why);
+    self.finish(Outcome::Skipped, Some(why), None);
+  }
+}
+
+/// The final line(s) of a piece of work, for stderr: laid out on a
+/// terminal, plain otherwise. Without the last line break.
+pub fn final_text(
+  outcome: Outcome,
+  title: Option<&str>,
+  detail: Option<&str>,
+) -> String {
+  if ui::stderr_layout() {
+    ui::wrote();
+    let text =
+      final_lines(outcome, title, detail, ui::columns(), stderr_colors());
+    text.trim_end_matches('\n').to_string()
+  } else {
+    final_line(outcome, &plain_text(outcome, title, detail))
+  }
+}
+
+/// The text of a final line where there is no room for a detail line.
+fn plain_text(
+  outcome: Outcome,
+  title: Option<&str>,
+  detail: Option<&str>,
+) -> String {
+  match (title, detail) {
+    (Some(t), Some(d)) if outcome != Outcome::Done => format!("{t}: {d}"),
+    (Some(t), _) => t.to_string(),
+    (None, Some(d)) => d.to_string(),
+    (None, None) => String::new(),
   }
 }
 
@@ -406,22 +477,44 @@ impl Drop for Task {
   }
 }
 
-pub fn final_line(outcome: Outcome, text: &str, colors: bool) -> String {
+/// The final line where stderr is not a terminal: `✓ text`, `✗ text` or
+/// `– text`.
+pub fn final_line(outcome: Outcome, text: &str) -> String {
   let mark = match outcome {
     Outcome::Done => "✓",
     Outcome::Failed => "✗",
     Outcome::Skipped => "–",
   };
-  if !colors {
-    return format!("{mark} {text}");
-  }
+  format!("{mark} {text}")
+}
+
+/// The final lines on a terminal `columns` wide: `● title`, the bullet in
+/// the colour of the outcome, and `⎿ detail` below.
+pub fn final_lines(
+  outcome: Outcome,
+  title: Option<&str>,
+  detail: Option<&str>,
+  columns: usize,
+  colors: bool,
+) -> String {
   let th = theme::current();
-  let (mark_style, text_style) = match outcome {
-    Outcome::Done => (th.diff_added, th.dim),
-    Outcome::Failed => (th.diff_removed, Style::new()),
-    Outcome::Skipped => (th.dim, th.dim),
+  let (mark_style, title_style, detail_style) = match outcome {
+    Outcome::Done => (th.diff_added, Style::new(), th.dim),
+    Outcome::Failed => (th.diff_removed, Style::new(), th.diff_removed),
+    Outcome::Skipped => (th.dim, th.dim, th.dim),
   };
-  format!("{mark_style}{mark}{Reset} {text_style}{text}{Reset}")
+  let mut out = String::new();
+  if let Some(title) = title {
+    let marker = ui::paint(mark_style, &format!("{BULLET} "), colors);
+    let text = ui::paint(title_style, title, colors);
+    out.push_str(&wrap::block(&text, &marker, "  ", columns, colors));
+  }
+  if let Some(detail) = detail {
+    let marker = format!("  {} ", ui::paint(th.dim, RESULT, colors));
+    let text = ui::paint(detail_style, detail, colors);
+    out.push_str(&wrap::block(&text, &marker, "    ", columns, colors));
+  }
+  out
 }
 
 #[cfg(test)]
@@ -455,11 +548,52 @@ mod tests {
   }
 
   #[test]
-  fn final_lines() {
-    assert_eq!(final_line(Outcome::Done, "read a.rs", false), "✓ read a.rs");
-    assert_eq!(final_line(Outcome::Failed, "nope", false), "✗ nope");
-    assert_eq!(final_line(Outcome::Skipped, "denied", false), "– denied");
-    assert!(final_line(Outcome::Done, "x", true).contains('\x1b'));
+  fn plain_final_lines() {
+    assert_eq!(final_line(Outcome::Done, "read a.rs"), "✓ read a.rs");
+    assert_eq!(final_line(Outcome::Failed, "nope"), "✗ nope");
+    assert_eq!(final_line(Outcome::Skipped, "denied"), "– denied");
+    let text = |o, t, d| plain_text(o, t, d);
+    assert_eq!(
+      text(Outcome::Done, Some("read a"), Some("3 lines")),
+      "read a"
+    );
+    assert_eq!(
+      text(Outcome::Failed, Some("read a"), Some("no such file")),
+      "read a: no such file"
+    );
+    assert_eq!(
+      text(Outcome::Done, None, Some("Edited `a`.")),
+      "Edited `a`."
+    );
+  }
+
+  #[test]
+  fn terminal_final_lines() {
+    let out = final_lines(
+      Outcome::Done,
+      Some("read src/main.rs"),
+      Some("120 lines"),
+      40,
+      false,
+    );
+    assert_eq!(out, " ● read src/main.rs\n   ⎿ 120 lines\n");
+    let out = final_lines(
+      Outcome::Skipped,
+      None,
+      Some("calc.py: not applied, declined by the user today"),
+      30,
+      false,
+    );
+    assert_eq!(
+      out,
+      "   ⎿ calc.py: not applied,\n     declined by the user\n     today\n"
+    );
+    let coloured = final_lines(Outcome::Failed, Some("x"), None, 40, true);
+    let red = theme::current().diff_removed;
+    assert!(
+      coloured.contains(&format!("{red}{BULLET} ")),
+      "{coloured:?}"
+    );
   }
 
   #[test]
