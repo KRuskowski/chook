@@ -26,7 +26,6 @@ futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
 indicatif = "0.18.6"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }
