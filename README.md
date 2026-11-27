@@ -19,6 +19,7 @@ $ chook --chat               # a plain chat, no file tools
 - **Readable answers**: headings, lists, quotes, bold and italic text and colour-highlighted code blocks are rendered in the terminal. `--raw` prints the Markdown exactly as received.
 - **Piping**: text piped in is added to the question, so `cat error.log | chook "what went wrong?"` works, and output piped onward stays plain text.
 - **Any OpenAI-compatible provider**: ready-made presets for OpenAI, Anthropic, Gemini, Mistral, DeepSeek, Groq, xAI, OpenRouter, Together and Ollama; anything else is one `--url` flag or a few lines of config.
+- **Claude in its own protocol**: the `anthropic` preset speaks the Claude Messages API directly, with prompt caching, preserved thinking and effort ([docs/providers.md](docs/providers.md#claude-native)).
 - **Keys stay off the command line**: read from an environment variable, a file, a password-manager command, or the config file.
 - **Cost at a glance**: in the chat, the status line under the input box shows what the session and your key have spent; after a one-shot answer, a short footer line shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
 - **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off. Ctrl+G opens your message in `$EDITOR`.

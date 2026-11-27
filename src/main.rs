@@ -1,12 +1,15 @@
-//! chook: talk to LLMs from the terminal through any OpenAI-compatible API.
+//! chook: talk to LLMs from the terminal through any OpenAI-compatible API
+//! or the Claude Messages API.
 
 mod agent;
 mod anim;
+mod anthropic;
 mod audit;
 mod chat;
 mod client;
 mod config;
 mod editor;
+mod effort;
 mod fun;
 mod helpers;
 mod keystore;
@@ -68,7 +71,8 @@ Examples:
 #[command(
   name = "chook",
   version,
-  about = "Talk to LLMs from the terminal through any OpenAI-compatible API",
+  about = "Talk to LLMs from the terminal through OpenAI-compatible APIs and \
+           the Claude API",
   after_help = EXAMPLES
 )]
 pub struct Cli {
@@ -725,6 +729,15 @@ async fn run(
   agent: Option<Agent>,
 ) -> Result<ExitCode> {
   let client = Client::new(&provider)?;
+  if cli.temperature.is_some()
+    && provider.protocol == config::Protocol::Anthropic
+  {
+    eprintln!(
+      "note: --temperature is not sent to {}: the Claude API no longer \
+       accepts it",
+      provider.name
+    );
+  }
   let session = Session {
     client,
     system: provider.system.clone(),
@@ -737,6 +750,8 @@ async fn run(
       request: Options {
         temperature: cli.temperature,
         max_tokens: cli.max_tokens,
+        effort: None,
+        reasoning: cli.reasoning,
         whole: false,
       },
     },

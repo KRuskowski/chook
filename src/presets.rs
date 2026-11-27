@@ -6,7 +6,9 @@
 //! model, preferably an alias that the provider moves forward itself.
 //! Aggregators (OpenRouter, Together) have no default: pick one with `-m`.
 
-use crate::config::{Auth, KeySource, ProviderDef};
+use crate::config::{
+  ANTHROPIC_KEY_HEADER, Auth, KeySource, Protocol, ProviderDef,
+};
 
 fn preset(
   name: &str,
@@ -18,7 +20,9 @@ fn preset(
   ProviderDef {
     name: name.into(),
     url: url.into(),
+    protocol: Protocol::OpenAi,
     auth,
+    headers: Default::default(),
     model: model.map(Into::into),
     system: None,
     key: KeySource {
@@ -37,15 +41,19 @@ pub fn presets() -> Vec<ProviderDef> {
       Auth::Bearer,
       Some("gpt-6-luna"),
     ),
-    // OpenAI-compatible layer of the Claude API; it accepts the key as a
-    // Bearer token, and so does its /v1/models.
-    preset(
-      "anthropic",
-      "https://api.anthropic.com/v1",
-      Some("ANTHROPIC_API_KEY"),
-      Auth::Bearer,
-      Some("claude-haiku-5-5"),
-    ),
+    // The Claude API in its own protocol (the Messages API): the root
+    // URL, to which the client appends /v1/messages and /v1/models. API
+    // keys go in the x-api-key header, as in Anthropic's examples.
+    ProviderDef {
+      protocol: Protocol::Anthropic,
+      ..preset(
+        "anthropic",
+        "https://api.anthropic.com",
+        Some("ANTHROPIC_API_KEY"),
+        Auth::Header(ANTHROPIC_KEY_HEADER.into()),
+        Some("claude-opus-5-5"),
+      )
+    },
     // `gemini-flash-latest` is moved to each new Flash release by Google.
     preset(
       "gemini",
@@ -159,7 +167,10 @@ mod tests {
   async fn presets_answer_unauthenticated() {
     let http = reqwest::Client::new();
     let mut bad = Vec::new();
-    for p in presets().into_iter().filter(|p| p.auth != Auth::None) {
+    for p in presets()
+      .into_iter()
+      .filter(|p| p.auth != Auth::None && p.protocol == Protocol::OpenAi)
+    {
       let status = http
         .get(format!("{}/models", p.url))
         .bearer_auth("chook-invalid-key")
