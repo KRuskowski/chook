@@ -6,9 +6,11 @@ mod client;
 mod config;
 mod lockdown;
 mod presets;
+mod providers;
 mod render;
 mod repl;
 mod sandbox;
+mod store;
 mod tools;
 
 use std::io::{IsTerminal, Read};
@@ -20,7 +22,7 @@ use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
 
 use chat::{Session, TurnOptions, stderr_colors, stdout_colors};
-use client::{Client, Message, Options};
+use client::{Client, Options};
 use config::{Overrides, Provider};
 
 const EXAMPLES: &str = "\
@@ -194,7 +196,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     return Ok(ExitCode::SUCCESS);
   }
   if cli.providers {
-    print_providers(&cli)?;
+    providers::print(
+      cli.provider.as_deref(),
+      cli.url.as_deref(),
+      stdout_colors(),
+    )?;
     return Ok(ExitCode::SUCCESS);
   }
 
@@ -213,11 +219,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     return Ok(ExitCode::SUCCESS);
   }
   if cli.usage {
-    print_usage(&client).await?;
+    chat::print_usage(&client).await?;
     return Ok(ExitCode::SUCCESS);
   }
 
-  let Some(model) = provider.model.clone() else {
+  // A continued conversation brings its own model.
+  let model = provider.model.clone().or_else(|| {
+    cli
+      .continue_last
+      .then(|| store::last_model(&provider.name))
+      .flatten()
+  });
+  let Some(model) = model else {
     bail!(
       "provider `{}` has no default model; pass -m (see `chook -l`)",
       provider.name
@@ -239,114 +252,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         max_tokens: cli.max_tokens,
       },
     },
+    model_given: cli.model.is_some(),
+    system_given: cli.system.is_some(),
   };
 
   let interactive = cli.interactive
     || (prompt.trim().is_empty() && std::io::stdin().is_terminal());
-  if interactive || cli.continue_last {
-    return repl::run(session, prompt, interactive, cli.continue_last).await;
-  }
-  if prompt.trim().is_empty() {
+  if !interactive && !cli.continue_last && prompt.trim().is_empty() {
     bail!("nothing to ask: give a question or pipe some text in");
   }
-  let mut messages = Vec::new();
-  if let Some(system) = &session.system {
-    messages.push(Message::new("system", system.clone()));
-  }
-  messages.push(Message::new("user", prompt));
-  let turn = chat::run_turn(&session, &messages).await?;
-  Ok(if turn.interrupted {
-    ExitCode::from(130)
-  } else {
-    ExitCode::SUCCESS
-  })
-}
-
-fn print_providers(cli: &Cli) -> Result<()> {
-  let file = config::load_file_config()?;
-  let chosen = config::select_provider(
-    &file,
-    &Overrides {
-      provider: cli.provider.clone(),
-      url: cli.url.clone(),
-      ..Overrides::default()
-    },
-  )
-  .ok()
-  .map(|d| d.name);
-  let (ok, missing) = if stdout_colors() {
-    ("\x1b[32m✓\x1b[0m", "\x1b[2m✗\x1b[0m")
-  } else {
-    ("✓", "✗")
-  };
-  for def in config::all_providers(&file) {
-    let mark = if chosen.as_deref() == Some(def.name.as_str()) {
-      "*"
-    } else {
-      " "
-    };
-    let key = if def.auth == config::Auth::None {
-      format!("{ok} no key needed")
-    } else if def.key.looks_available() {
-      format!("{ok} {}", describe_key(&def.key))
-    } else {
-      format!("{missing} {}", describe_key(&def.key))
-    };
-    println!(
-      "{mark} {:<11} {:<22} {}  {}",
-      def.name,
-      def.model.as_deref().unwrap_or("-"),
-      key,
-      def.url
-    );
-  }
-  if let Some(path) = config::config_path() {
-    println!("\nconfig: {}", path.display());
-  }
-  Ok(())
-}
-
-fn describe_key(src: &config::KeySource) -> String {
-  if src.key.is_some() {
-    "key in config".into()
-  } else if let Some(var) = &src.key_env {
-    format!("${var}")
-  } else if let Some(file) = &src.key_file {
-    file.clone()
-  } else if let Some(cmd) = &src.key_cmd {
-    format!("`{cmd}`")
-  } else {
-    "no key configured".into()
-  }
-}
-
-async fn print_usage(client: &Client) -> Result<()> {
-  let info = client.key_info().await.context(
-    "this provider does not report usage (only LiteLLM gateways do)",
-  )?;
-  let name = info.key_alias.as_deref().unwrap_or("this key");
-  match info.max_budget {
-    Some(max) if max > 0.0 => {
-      let frac = (info.spend / max).clamp(0.0, 1.0);
-      let filled = (frac * 20.0).round() as usize;
-      let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-      println!(
-        "{name}: {} of ${max:.2}{}  {bar} {:.0}%",
-        chat::format_cost(info.spend),
-        info
-          .budget_duration
-          .as_deref()
-          .map(|d| format!(" per {d}"))
-          .unwrap_or_default(),
-        frac * 100.0
-      );
-    }
-    _ => println!("{name}: {} spent, no budget limit", info.spend),
-  }
-  if let Some(reset) = info.budget_reset_at.as_deref() {
-    println!("resets {}", reset.get(..10).unwrap_or(reset));
-  }
-  Ok(())
+  // One-shot questions go through the chat loop too, so they are saved and
+  // `chook -c` can continue them.
+  repl::run(session, prompt, interactive, cli.continue_last).await
 }
 
 #[cfg(test)]

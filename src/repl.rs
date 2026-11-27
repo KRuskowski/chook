@@ -1,20 +1,1019 @@
-//! Interactive chat. Placeholder until the chook-repl workspace lands.
+//! Interactive chat: line editing with history, slash commands, multi-line
+//! input, and conversations that are saved after every answer.
+//!
+//! One-shot questions go through here too, so that `chook "q"` followed by
+//! `chook -c "follow-up"` continues the same conversation.
 
+use std::borrow::Cow;
+use std::fmt::Display;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::{Result, bail};
+use rustyline::completion::{Completer, Pair};
+use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::history::FileHistory;
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::{
+  Cmd, ColorMode, CompletionType, Config, Context, Editor, EventHandler,
+  Helper, Hinter, KeyCode, KeyEvent, Modifiers,
+};
+use tokio::task::JoinHandle;
 
-use crate::chat::Session;
+use crate::chat::{self, Session, stderr_colors, stdout_colors};
+use crate::client::Client;
+use crate::config;
+use crate::store::{Conversation, Entry, Store};
+
+const DIM: Style = Style::new().effects(Effects::DIMMED);
+const YELLOW: Style =
+  Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+const RED: Style = Style::new()
+  .fg_color(Some(Color::Ansi(AnsiColor::Red)))
+  .effects(Effects::BOLD);
+const PROMPT_MODEL: Style =
+  Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
+const PROMPT_ARROW: Style = Style::new()
+  .fg_color(Some(Color::Ansi(AnsiColor::Magenta)))
+  .effects(Effects::BOLD);
+const COMMAND: Style =
+  Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
+
+const PROMPT_END: &str = " ❯ ";
+const BLOCK: &str = "\"\"\"";
+
+/// How long Tab waits for the model list before giving up for now.
+const COMPLETION_WAIT: Duration = Duration::from_secs(5);
+/// How long `/model <name>` waits for the list to check the name.
+const CHECK_WAIT: Duration = Duration::from_secs(3);
+/// `/models` waits this long; a cold gateway can take ~40 s to answer.
+const LIST_WAIT: Duration = Duration::from_secs(90);
+
+/// Slash commands for help and completion: name, arguments, description.
+const COMMANDS: &[(&str, &str, &str)] = &[
+  ("/help", "", "this list"),
+  (
+    "/model",
+    "[name]",
+    "show the model, or switch (the conversation stays)",
+  ),
+  ("/models", "", "list the provider's models"),
+  (
+    "/system",
+    "[text|off]",
+    "show, set or remove the system prompt",
+  ),
+  (
+    "/clear",
+    "",
+    "start a new conversation (the old one stays saved)",
+  ),
+  ("/retry", "", "drop the last answer and ask again"),
+  ("/usage", "", "spend and budget of the key"),
+  (
+    "/save",
+    "[file]",
+    "save the conversation as a Markdown file",
+  ),
+  ("/copy", "", "copy the last answer to the clipboard"),
+  ("/exit", "", "leave (also /quit or Ctrl+D)"),
+  ("/quit", "", ""),
+];
+
+const KEYS: &[(&str, &str)] = &[
+  (
+    "Alt+Enter",
+    "new line; or start a block with \"\"\" and end it with \"\"\"",
+  ),
+  ("Tab", "complete commands, and model names after /model"),
+  ("Up, Ctrl+R", "earlier input; Ctrl+R searches it"),
+  ("Ctrl+C", "clear the line, or stop an answer"),
+  ("Ctrl+D", "leave"),
+];
 
 /// Runs the interactive chat. `first` is a question to answer before the
 /// first prompt (may be empty). With `continue_last`, the most recent saved
 /// conversation is loaded first. With `interactive` false, answer `first`
 /// in the loaded conversation and exit.
 pub async fn run(
-  _session: Session,
-  _first: String,
-  _interactive: bool,
-  _continue_last: bool,
+  session: Session,
+  first: String,
+  interactive: bool,
+  continue_last: bool,
 ) -> Result<ExitCode> {
-  bail!("interactive chat and --continue are not implemented yet")
+  let one_shot = !interactive && !first.trim().is_empty();
+  let mut repl = Repl::new(session, continue_last, one_shot)?;
+  if one_shot {
+    return Ok(match repl.ask_question(first.trim().to_string()).await {
+      Asked::Answer => ExitCode::SUCCESS,
+      Asked::Partial | Asked::Nothing => ExitCode::from(130),
+      Asked::Error(e) => return Err(e),
+    });
+  }
+  if !first.trim().is_empty()
+    && let Asked::Error(e) = repl.ask_question(first.trim().to_string()).await
+  {
+    print_error(&e);
+  }
+  repl.interact().await?;
+  Ok(ExitCode::SUCCESS)
+}
+
+// Input parsing.
+
+#[derive(Debug, PartialEq)]
+enum SystemArg {
+  Show,
+  Off,
+  Set(String),
+}
+
+#[derive(Debug, PartialEq)]
+enum Command {
+  Help,
+  Model(Option<String>),
+  Models,
+  System(SystemArg),
+  Clear,
+  Retry,
+  Usage,
+  Save(Option<String>),
+  Copy,
+  Exit,
+}
+
+#[derive(Debug, PartialEq)]
+enum Input {
+  Empty,
+  /// A message for the model.
+  Text(String),
+  Command(Command),
+  /// A slash command that cannot run; the text says why.
+  Invalid(String),
+}
+
+/// True unless `input` opens a `"""` block that is not closed yet.
+fn input_complete(input: &str) -> bool {
+  match input.trim_start().strip_prefix(BLOCK) {
+    Some(rest) => rest.trim_end().ends_with(BLOCK),
+    None => true,
+  }
+}
+
+/// The text inside a complete `"""` block, without the quotes and the line
+/// breaks right after the opening and before the closing quotes.
+fn unwrap_block(input: &str) -> Option<String> {
+  let inner = input
+    .trim()
+    .strip_prefix(BLOCK)?
+    .strip_suffix(BLOCK)
+    .unwrap_or("");
+  let inner = inner.strip_prefix("\r\n").unwrap_or(inner);
+  let inner = inner.strip_prefix('\n').unwrap_or(inner);
+  let inner = inner.strip_suffix('\n').unwrap_or(inner);
+  let inner = inner.strip_suffix('\r').unwrap_or(inner);
+  Some(inner.to_string())
+}
+
+fn parse_input(line: &str) -> Input {
+  if let Some(block) = unwrap_block(line) {
+    return if block.trim().is_empty() {
+      Input::Empty
+    } else {
+      Input::Text(block)
+    };
+  }
+  let text = line.trim();
+  if text.is_empty() {
+    Input::Empty
+  } else if let Some(escaped) = text.strip_prefix("//") {
+    Input::Text(format!("/{escaped}"))
+  } else if text.starts_with('/') {
+    parse_command(text)
+  } else {
+    Input::Text(text.to_string())
+  }
+}
+
+fn parse_command(text: &str) -> Input {
+  let (name, arg) = match text.split_once(char::is_whitespace) {
+    Some((name, arg)) => (name, arg.trim()),
+    None => (text, ""),
+  };
+  let arg = (!arg.is_empty()).then(|| arg.to_string());
+  let plain = |command| match &arg {
+    Some(_) => Input::Invalid(format!("{name} takes no arguments")),
+    None => Input::Command(command),
+  };
+  match name {
+    "/help" | "/?" => plain(Command::Help),
+    "/model" => Input::Command(Command::Model(arg)),
+    "/models" => plain(Command::Models),
+    "/system" => Input::Command(Command::System(match arg {
+      None => SystemArg::Show,
+      Some(a) if a == "off" => SystemArg::Off,
+      Some(a) => SystemArg::Set(a),
+    })),
+    "/clear" | "/new" => plain(Command::Clear),
+    "/retry" => plain(Command::Retry),
+    "/usage" => plain(Command::Usage),
+    "/save" => Input::Command(Command::Save(arg)),
+    "/copy" => plain(Command::Copy),
+    "/exit" | "/quit" => plain(Command::Exit),
+    _ => Input::Invalid(unknown_command(name)),
+  }
+}
+
+fn unknown_command(name: &str) -> String {
+  let close: Vec<&str> = COMMANDS
+    .iter()
+    .map(|c| c.0)
+    .filter(|c| c.starts_with(name) || name.starts_with(c))
+    .collect();
+  let hint = match close.as_slice() {
+    [] => String::new(),
+    [one] => format!(" Did you mean {one}?"),
+    many => format!(" Did you mean {}?", many.join(" or ")),
+  };
+  format!(
+    "unknown command {name}.{hint} /help lists the commands; to send a \
+     message that starts with /, write // instead."
+  )
+}
+
+/// Completion candidates for `line` with the cursor at `pos`: the position
+/// they replace from, and the candidates. `models` is only called when
+/// model names are needed.
+fn complete_input(
+  line: &str,
+  pos: usize,
+  models: impl FnOnce() -> Vec<String>,
+) -> (usize, Vec<String>) {
+  let before = &line[..pos];
+  if !before.starts_with('/') {
+    return (pos, Vec::new());
+  }
+  let Some((name, rest)) = before.split_once(char::is_whitespace) else {
+    let names = COMMANDS
+      .iter()
+      .map(|c| c.0)
+      .filter(|c| c.starts_with(before))
+      .map(str::to_string)
+      .collect();
+    return (0, names);
+  };
+  let word = rest.trim_start();
+  if name != "/model" || word.contains(char::is_whitespace) {
+    return (pos, Vec::new());
+  }
+  let all = models();
+  let mut found: Vec<String> = all
+    .iter()
+    .filter(|m| m.starts_with(word))
+    .cloned()
+    .collect();
+  if found.is_empty() {
+    // `/model small<Tab>` finds `mistral-small`.
+    found = all.into_iter().filter(|m| m.contains(word)).collect();
+  }
+  (pos - word.len(), found)
+}
+
+// The model list, fetched once in the background on first use.
+
+enum ModelState {
+  Idle,
+  Loading(JoinHandle<Result<Vec<String>, String>>),
+  Ready(Vec<String>),
+  Failed(String),
+}
+
+struct Models {
+  client: Client,
+  state: Mutex<ModelState>,
+}
+
+impl Models {
+  fn new(client: Client) -> Models {
+    Models {
+      client,
+      state: Mutex::new(ModelState::Idle),
+    }
+  }
+
+  /// The provider's models. Starts the request on first use and waits up
+  /// to `wait` for it; a request still running is kept for the next call.
+  /// After a failure, only `retry` asks again.
+  async fn get(
+    &self,
+    wait: Duration,
+    retry: bool,
+  ) -> Result<Vec<String>, String> {
+    let mut handle = {
+      let mut state = self.state.lock().unwrap();
+      match std::mem::replace(&mut *state, ModelState::Idle) {
+        ModelState::Ready(names) => {
+          *state = ModelState::Ready(names.clone());
+          return Ok(names);
+        }
+        ModelState::Failed(e) if !retry => {
+          *state = ModelState::Failed(e.clone());
+          return Err(e);
+        }
+        ModelState::Loading(handle) => handle,
+        ModelState::Idle | ModelState::Failed(_) => {
+          let client = self.client.clone();
+          tokio::spawn(async move {
+            client.models().await.map_err(|e| format!("{e:#}"))
+          })
+        }
+      }
+    };
+    let result = match tokio::time::timeout(wait, &mut handle).await {
+      Ok(Ok(result)) => result,
+      Ok(Err(e)) => Err(format!("cannot list models: {e}")),
+      Err(_) => {
+        *self.state.lock().unwrap() = ModelState::Loading(handle);
+        return Err("the provider has not sent its model list yet".into());
+      }
+    };
+    *self.state.lock().unwrap() = match &result {
+      Ok(names) => ModelState::Ready(names.clone()),
+      Err(e) => ModelState::Failed(e.clone()),
+    };
+    result
+  }
+}
+
+// Line editor helper: completion, prompt colours, multi-line blocks.
+
+#[derive(Helper, Hinter)]
+struct ReplHelper {
+  models: Arc<Models>,
+}
+
+impl Completer for ReplHelper {
+  type Candidate = Pair;
+
+  fn complete(
+    &self,
+    line: &str,
+    pos: usize,
+    _ctx: &Context<'_>,
+  ) -> rustyline::Result<(usize, Vec<Pair>)> {
+    let models = || {
+      // Runs inside block_in_place (see `read_line`), where blocking on
+      // the runtime is allowed.
+      tokio::runtime::Handle::current()
+        .block_on(self.models.get(COMPLETION_WAIT, false))
+        .unwrap_or_default()
+    };
+    let (start, found) = complete_input(line, pos, models);
+    let pairs = found
+      .into_iter()
+      .map(|c| Pair {
+        display: c.clone(),
+        replacement: c,
+      })
+      .collect();
+    Ok((start, pairs))
+  }
+}
+
+impl Highlighter for ReplHelper {
+  fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+    &'s self,
+    prompt: &'p str,
+    _default: bool,
+  ) -> Cow<'b, str> {
+    match prompt.strip_suffix(PROMPT_END) {
+      Some(model) => Cow::Owned(format!(
+        "{PROMPT_MODEL}{model}{Reset} {PROMPT_ARROW}❯{Reset} "
+      )),
+      None => Cow::Borrowed(prompt),
+    }
+  }
+
+  fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+    let name = line.split(char::is_whitespace).next().unwrap_or("");
+    if COMMANDS.iter().any(|c| c.0 == name) {
+      Cow::Owned(format!("{COMMAND}{name}{Reset}{}", &line[name.len()..]))
+    } else {
+      Cow::Borrowed(line)
+    }
+  }
+
+  fn highlight_char(
+    &self,
+    line: &str,
+    _pos: usize,
+    _kind: rustyline::highlight::CmdKind,
+  ) -> bool {
+    line.starts_with('/')
+  }
+}
+
+impl Validator for ReplHelper {
+  fn validate(
+    &self,
+    ctx: &mut ValidationContext<'_>,
+  ) -> rustyline::Result<ValidationResult> {
+    Ok(if input_complete(ctx.input()) {
+      ValidationResult::Valid(None)
+    } else {
+      ValidationResult::Incomplete
+    })
+  }
+}
+
+// Output helpers. Status messages go to stderr; answers and lists that were
+// asked for go to stdout.
+
+fn styled(style: Style, text: impl Display) {
+  if stderr_colors() {
+    eprintln!("{style}{text}{Reset}");
+  } else {
+    eprintln!("{text}");
+  }
+}
+
+fn note(text: impl Display) {
+  styled(DIM, text);
+}
+
+fn warn(text: impl Display) {
+  styled(YELLOW, text);
+}
+
+fn print_error(e: &anyhow::Error) {
+  if stderr_colors() {
+    eprintln!("{RED}error:{Reset} {e:#}");
+  } else {
+    eprintln!("error: {e:#}");
+  }
+}
+
+/// Runs `fut` unless Ctrl+C comes first.
+async fn cancellable<T>(fut: impl Future<Output = T>) -> Option<T> {
+  tokio::select! {
+    v = fut => Some(v),
+    _ = tokio::signal::ctrl_c() => None,
+  }
+}
+
+fn preview(text: &str, max: usize) -> String {
+  let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+  let line = line.trim();
+  match line.char_indices().nth(max) {
+    Some((i, _)) => format!("{}…", &line[..i]),
+    None if text.trim().lines().count() > 1 => format!("{line} …"),
+    None => line.to_string(),
+  }
+}
+
+/// What became of a question.
+enum Asked {
+  Answer,
+  /// Stopped with Ctrl+C after part of the answer arrived; kept.
+  Partial,
+  /// Stopped with Ctrl+C before anything arrived; nothing kept.
+  Nothing,
+  Error(anyhow::Error),
+}
+
+struct Repl {
+  session: Session,
+  conv: Conversation,
+  store: Option<Store>,
+  models: Arc<Models>,
+  /// Created on first /copy and kept: on Wayland the copied text lives
+  /// only as long as this object.
+  clipboard: Option<arboard::Clipboard>,
+  save_warned: bool,
+  /// Answer one question and exit (no line editor, no /commands).
+  one_shot: bool,
+  /// Text to put on the next input line (a question that got no answer).
+  prefill: String,
+}
+
+impl Repl {
+  fn new(
+    mut session: Session,
+    continue_last: bool,
+    one_shot: bool,
+  ) -> Result<Repl> {
+    let store = Store::open();
+    let fresh = |s: &Session| {
+      Conversation::new(&s.provider.name, &s.model, s.system.clone())
+    };
+    let conv = if continue_last {
+      let loaded = match &store {
+        Some(store) => store.load_last()?,
+        None => None,
+      };
+      match loaded {
+        Some(mut conv) => {
+          adopt(&mut session, &mut conv);
+          if !one_shot {
+            recap(&conv, &session);
+          }
+          conv
+        }
+        None if one_shot => bail!("there is no saved conversation to continue"),
+        None => {
+          note("no saved conversation yet; starting a new one");
+          fresh(&session)
+        }
+      }
+    } else {
+      fresh(&session)
+    };
+    let models = Arc::new(Models::new(session.client.clone()));
+    Ok(Repl {
+      session,
+      conv,
+      store,
+      models,
+      clipboard: None,
+      save_warned: false,
+      one_shot,
+      prefill: String::new(),
+    })
+  }
+
+  fn save(&mut self) {
+    let Some(store) = &self.store else { return };
+    self.conv.model = self.session.model.clone();
+    if let Err(e) = store.save(&mut self.conv)
+      && !self.save_warned
+    {
+      warn(format!("cannot save the conversation: {e:#}"));
+      self.save_warned = true;
+    }
+  }
+
+  /// Sends the conversation, which ends with a question, and records the
+  /// answer.
+  async fn ask(&mut self) -> Asked {
+    let request = self.conv.request();
+    match chat::run_turn(&self.session, &request).await {
+      Ok(turn) if turn.interrupted && turn.content.trim().is_empty() => {
+        Asked::Nothing
+      }
+      Ok(turn) => {
+        let model = &self.session.model;
+        let entry = Entry::assistant(turn.content, model, turn.interrupted);
+        self.conv.messages.push(entry);
+        self.save();
+        if turn.interrupted {
+          note(if self.one_shot {
+            "answer stopped; the part above was saved (chook -c continues)"
+          } else {
+            "answer stopped; the part above stays in the conversation \
+             (/retry asks again)"
+          });
+          Asked::Partial
+        } else {
+          Asked::Answer
+        }
+      }
+      Err(e) => Asked::Error(e),
+    }
+  }
+
+  /// Asks a new question. Without an answer, the question is taken back
+  /// out of the conversation and offered again on the next input line.
+  async fn ask_question(&mut self, text: String) -> Asked {
+    self.conv.messages.push(Entry::user(text.clone()));
+    let asked = self.ask().await;
+    if matches!(asked, Asked::Nothing | Asked::Error(_)) {
+      self.conv.messages.pop();
+      self.prefill = text;
+      if matches!(asked, Asked::Nothing) {
+        note("stopped before the answer began; the question was not kept");
+      }
+    }
+    asked
+  }
+
+  async fn interact(&mut self) -> Result<()> {
+    let colors = stdout_colors();
+    let config = Config::builder()
+      .auto_add_history(false)
+      .history_ignore_dups(true)?
+      .history_ignore_space(true)
+      .max_history_size(5000)?
+      .completion_type(CompletionType::List)
+      .color_mode(if colors {
+        ColorMode::Enabled
+      } else {
+        ColorMode::Disabled
+      })
+      .build();
+    let mut rl: Editor<ReplHelper, FileHistory> = Editor::with_config(config)?;
+    rl.set_helper(Some(ReplHelper {
+      models: self.models.clone(),
+    }));
+    rl.bind_sequence(
+      KeyEvent(KeyCode::Enter, Modifiers::ALT),
+      EventHandler::Simple(Cmd::Newline),
+    );
+    let history = self.store.as_ref().map(|s| s.root().join("history.txt"));
+    if let Some(path) = &history {
+      // A missing file is normal on first use.
+      let _ = rl.load_history(path);
+    }
+    let mut history_warned = false;
+    note(format!(
+      "chatting with {} via {} · /help for commands · Ctrl+D to leave",
+      self.session.model, self.session.provider.name
+    ));
+    loop {
+      let prompt = format!("{}{PROMPT_END}", self.session.model);
+      let prefill = std::mem::take(&mut self.prefill);
+      let line = tokio::task::block_in_place(|| {
+        rl.readline_with_initial(&prompt, (&prefill, ""))
+      });
+      let line = match line {
+        Ok(line) => line,
+        Err(ReadlineError::Interrupted) => continue,
+        Err(ReadlineError::Eof) => break,
+        Err(e) => return Err(e.into()),
+      };
+      if !line.trim().is_empty() {
+        let _ = rl.add_history_entry(line.as_str());
+        if let Some(path) = &history {
+          let saved = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Ok(rl.append_history(path)?));
+          if let Err(e) = saved
+            && !history_warned
+          {
+            warn(format!("cannot save input history: {e:#}"));
+            history_warned = true;
+          }
+        }
+      }
+      match parse_input(&line) {
+        Input::Empty => {}
+        Input::Text(text) => {
+          if let Asked::Error(e) = self.ask_question(text).await {
+            print_error(&e);
+          }
+        }
+        Input::Command(Command::Exit) => break,
+        Input::Command(command) => self.command(command).await,
+        Input::Invalid(msg) => warn(msg),
+      }
+    }
+    Ok(())
+  }
+
+  async fn command(&mut self, command: Command) {
+    match command {
+      Command::Help => print_help(),
+      Command::Model(None) => println!(
+        "{} (provider {})",
+        self.session.model, self.session.provider.name
+      ),
+      Command::Model(Some(name)) => self.switch_model(name).await,
+      Command::Models => self.list_models().await,
+      Command::System(arg) => self.system(arg),
+      Command::Clear => {
+        self.conv = Conversation::new(
+          &self.session.provider.name,
+          &self.session.model,
+          self.conv.system.clone(),
+        );
+        note("new conversation");
+      }
+      Command::Retry => self.retry().await,
+      Command::Usage => {
+        let usage = chat::print_usage(&self.session.client);
+        if let Some(Err(e)) = cancellable(usage).await {
+          print_error(&e);
+        }
+      }
+      Command::Save(file) => self.save_markdown(file),
+      Command::Copy => self.copy(),
+      Command::Exit => {}
+    }
+  }
+
+  async fn switch_model(&mut self, name: String) {
+    if name == self.session.model {
+      note(format!("already using {name}"));
+      return;
+    }
+    if let Ok(names) = self.models.get(CHECK_WAIT, false).await
+      && !names.contains(&name)
+    {
+      warn(format!(
+        "{name} is not in the provider's model list; if the next answer \
+         fails, see /models"
+      ));
+    }
+    self.session.model = name;
+    if self.conv.messages.is_empty() {
+      note(format!("now using {}", self.session.model));
+    } else {
+      note(format!(
+        "now using {}; the conversation so far goes with the next question",
+        self.session.model
+      ));
+    }
+  }
+
+  async fn list_models(&mut self) {
+    match cancellable(self.models.get(LIST_WAIT, true)).await {
+      Some(Ok(names)) if names.is_empty() => {
+        note("the provider lists no models")
+      }
+      Some(Ok(names)) => {
+        for name in names {
+          let mark = if name == self.session.model { "*" } else { " " };
+          println!("{mark} {name}");
+        }
+      }
+      Some(Err(e)) => warn(e),
+      None => {}
+    }
+  }
+
+  fn system(&mut self, arg: SystemArg) {
+    match arg {
+      SystemArg::Show => match &self.conv.system {
+        Some(text) => println!("{text}"),
+        None => note("no system prompt"),
+      },
+      SystemArg::Off => {
+        self.conv.system = None;
+        note("system prompt removed");
+      }
+      SystemArg::Set(text) => {
+        self.conv.system = Some(text);
+        note("system prompt set; it applies from the next answer on");
+      }
+    }
+  }
+
+  async fn retry(&mut self) {
+    let Some(last) = self.conv.messages.last() else {
+      note("nothing to retry yet");
+      return;
+    };
+    if last.role != "assistant" {
+      note("nothing to retry yet");
+      return;
+    }
+    let old = self.conv.messages.pop();
+    match self.ask().await {
+      Asked::Answer | Asked::Partial => {}
+      Asked::Nothing => {
+        self.conv.messages.extend(old);
+        note("stopped before the new answer began; the old one is kept");
+      }
+      Asked::Error(e) => {
+        self.conv.messages.extend(old);
+        print_error(&e);
+      }
+    }
+  }
+
+  fn save_markdown(&self, file: Option<String>) {
+    if self.conv.messages.is_empty() {
+      note("nothing to save yet");
+      return;
+    }
+    let path = match file {
+      Some(name) => config::expand_tilde(&name),
+      None => PathBuf::from(format!(
+        "chook-{}.md",
+        chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
+      )),
+    };
+    match std::fs::write(&path, self.conv.to_markdown()) {
+      Ok(()) => note(format!("saved to {}", path.display())),
+      Err(e) => print_error(
+        &anyhow::Error::from(e)
+          .context(format!("cannot write {}", path.display())),
+      ),
+    }
+  }
+
+  fn copy(&mut self) {
+    let Some(answer) = self.conv.last_answer() else {
+      note("no answer to copy yet");
+      return;
+    };
+    let text = answer.content.clone();
+    if self.clipboard.is_none() {
+      match arboard::Clipboard::new() {
+        Ok(clipboard) => self.clipboard = Some(clipboard),
+        Err(e) => {
+          warn(format!(
+            "no clipboard here ({e}); over SSH, use /save instead"
+          ));
+          return;
+        }
+      }
+    }
+    let clipboard = self.clipboard.as_mut().expect("set above");
+    match clipboard.set_text(text) {
+      Ok(()) => note("copied the last answer"),
+      Err(e) => warn(format!("cannot copy: {e}")),
+    }
+  }
+}
+
+/// Takes over the model and system prompt of a saved conversation, unless
+/// they were given on the command line.
+fn adopt(session: &mut Session, conv: &mut Conversation) {
+  if conv.provider == session.provider.name {
+    if !session.model_given {
+      session.model = conv.model.clone();
+    }
+  } else {
+    note(format!(
+      "this conversation was with {} ({}); continuing with {} ({})",
+      conv.provider, conv.model, session.provider.name, session.model
+    ));
+  }
+  if session.system_given {
+    conv.system = session.system.clone();
+  }
+}
+
+fn recap(conv: &Conversation, session: &Session) {
+  let n = conv.messages.len();
+  note(format!(
+    "continuing the conversation from {} · {n} earlier message{} · {}",
+    conv.created.format("%Y-%m-%d %H:%M"),
+    if n == 1 { "" } else { "s" },
+    session.model
+  ));
+  if let Some(q) = conv.messages.iter().rev().find(|e| e.role == "user") {
+    note(format!("last question: {}", preview(&q.content, 70)));
+  }
+}
+
+fn print_help() {
+  let colors = stdout_colors();
+  let (on, off) = if colors {
+    (format!("{COMMAND}"), format!("{Reset}"))
+  } else {
+    (String::new(), String::new())
+  };
+  for (name, args, what) in COMMANDS.iter().filter(|c| !c.2.is_empty()) {
+    let usage = format!("{name} {args}");
+    println!("  {on}{usage:<20}{off}{what}");
+  }
+  println!();
+  for (key, what) in KEYS {
+    println!("  {on}{key:<20}{off}{what}");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn cmd(c: Command) -> Input {
+    Input::Command(c)
+  }
+
+  #[test]
+  fn plain_text_is_a_message() {
+    assert_eq!(parse_input("  hello  "), Input::Text("hello".into()));
+    assert_eq!(parse_input("   "), Input::Empty);
+    assert_eq!(
+      parse_input("//etc/hosts?"),
+      Input::Text("/etc/hosts?".into())
+    );
+  }
+
+  #[test]
+  fn commands_parse() {
+    assert_eq!(parse_input("/help"), cmd(Command::Help));
+    assert_eq!(parse_input("/model"), cmd(Command::Model(None)));
+    assert_eq!(
+      parse_input("/model  mistral-small "),
+      cmd(Command::Model(Some("mistral-small".into())))
+    );
+    assert_eq!(parse_input("/models"), cmd(Command::Models));
+    assert_eq!(
+      parse_input("/system"),
+      cmd(Command::System(SystemArg::Show))
+    );
+    assert_eq!(
+      parse_input("/system off"),
+      cmd(Command::System(SystemArg::Off))
+    );
+    assert_eq!(
+      parse_input("/system Be brief.\nUse metric."),
+      cmd(Command::System(SystemArg::Set(
+        "Be brief.\nUse metric.".into()
+      )))
+    );
+    assert_eq!(parse_input("/clear"), cmd(Command::Clear));
+    assert_eq!(parse_input("/retry"), cmd(Command::Retry));
+    assert_eq!(parse_input("/usage"), cmd(Command::Usage));
+    assert_eq!(parse_input("/save"), cmd(Command::Save(None)));
+    assert_eq!(
+      parse_input("/save ~/chat.md"),
+      cmd(Command::Save(Some("~/chat.md".into())))
+    );
+    assert_eq!(parse_input("/copy"), cmd(Command::Copy));
+    assert_eq!(parse_input("/exit"), cmd(Command::Exit));
+    assert_eq!(parse_input("/quit"), cmd(Command::Exit));
+  }
+
+  #[test]
+  fn bad_commands_are_never_messages() {
+    let Input::Invalid(msg) = parse_input("/clear everything") else {
+      panic!("expected an error");
+    };
+    assert_eq!(msg, "/clear takes no arguments");
+    let Input::Invalid(msg) = parse_input("/mod") else {
+      panic!("expected an error");
+    };
+    assert!(msg.contains("unknown command /mod."), "{msg}");
+    assert!(msg.contains("Did you mean /model or /models?"), "{msg}");
+    let Input::Invalid(msg) = parse_input("/frobnicate x") else {
+      panic!("expected an error");
+    };
+    assert!(!msg.contains("Did you mean"), "{msg}");
+  }
+
+  #[test]
+  fn block_validation() {
+    assert!(input_complete("hello"));
+    assert!(input_complete(""));
+    assert!(!input_complete("\"\"\""));
+    assert!(!input_complete("\"\"\"\nfirst line"));
+    assert!(!input_complete("  \"\"\"\nfirst\nsecond  "));
+    assert!(input_complete("\"\"\"\nfirst\nsecond\n\"\"\""));
+    assert!(input_complete("\"\"\"\nfirst\nlast line\"\"\"  "));
+    assert!(input_complete("\"\"\"one line\"\"\""));
+    // Quotes in the middle of ordinary text do not open a block.
+    assert!(input_complete("say \"\"\" please"));
+  }
+
+  #[test]
+  fn blocks_become_messages() {
+    assert_eq!(
+      parse_input("\"\"\"\n/not a command\n  indented\n\"\"\""),
+      Input::Text("/not a command\n  indented".into())
+    );
+    assert_eq!(
+      parse_input("\"\"\"inline\"\"\""),
+      Input::Text("inline".into())
+    );
+    assert_eq!(parse_input("\"\"\"\n\n\"\"\""), Input::Empty);
+  }
+
+  fn models() -> Vec<String> {
+    ["gemini", "mistral-medium", "mistral-small"]
+      .map(String::from)
+      .to_vec()
+  }
+
+  #[test]
+  fn completes_commands() {
+    let (start, found) = complete_input("/mo", 3, || panic!("not needed"));
+    assert_eq!(start, 0);
+    assert_eq!(found, vec!["/model", "/models"]);
+    let (_, found) = complete_input("/he", 3, Vec::new);
+    assert_eq!(found, vec!["/help"]);
+    let (_, found) = complete_input("hello", 5, || panic!("not needed"));
+    assert!(found.is_empty());
+  }
+
+  #[test]
+  fn completes_model_names() {
+    let line = "/model mis";
+    let (start, found) = complete_input(line, line.len(), models);
+    assert_eq!(start, 7);
+    assert_eq!(found, vec!["mistral-medium", "mistral-small"]);
+    let line = "/model small";
+    let (start, found) = complete_input(line, line.len(), models);
+    assert_eq!(start, 7);
+    assert_eq!(found, vec!["mistral-small"]);
+    let line = "/save mis";
+    let (_, found) = complete_input(line, line.len(), || panic!("no"));
+    assert!(found.is_empty());
+  }
+
+  #[test]
+  fn previews_are_short() {
+    assert_eq!(preview("short", 10), "short");
+    assert_eq!(preview("\nfirst\nsecond", 10), "first …");
+    assert_eq!(preview("abcdefghijkl", 5), "abcde…");
+  }
 }
