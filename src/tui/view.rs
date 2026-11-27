@@ -6,6 +6,7 @@ use anstyle::Style;
 use super::history::History;
 use super::input::Input;
 use super::picker::Picker;
+use crate::models::Tier;
 use crate::theme;
 use crate::ui::paint;
 use crate::wrap::{self, truncate};
@@ -90,6 +91,34 @@ impl Look {
     out
   }
 
+  /// `segments` as one row of `width` columns: cut to fit and padded,
+  /// each in its style, all on the row's background when it has one.
+  fn segments(&self, row: &Row, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let bg = row.background.filter(|_| self.colors);
+    for (style, text) in &row.segments {
+      let room = width.saturating_sub(used);
+      if room == 0 {
+        break;
+      }
+      let text = if wrap::width(text) > room {
+        truncate(text, room)
+      } else {
+        text.clone()
+      };
+      used += wrap::width(&text);
+      out.push_str(&self.paint(style.bg_color(bg), &text));
+    }
+    let pad = " ".repeat(width.saturating_sub(used));
+    if bg.is_some() {
+      out.push_str(&self.paint(Style::new().bg_color(bg), &pad));
+    } else {
+      out.push_str(&pad);
+    }
+    out
+  }
+
   /// `│ content   │`; `content` is styled and `width` columns wide.
   fn row(&self, content: &str, width: usize) -> String {
     let b = self.border();
@@ -137,7 +166,7 @@ pub fn status_line(
       let text = format!("Did you know: {fact}");
       out.push_str(&look.paint(t.dim, &truncate(&text, rest)))
     }
-    None => out.push_str(&look.paint(t.dim, &status.line(rest))),
+    None => out.push_str(&status.styled(rest, look.colors)),
   }
   out
 }
@@ -264,6 +293,83 @@ fn truncate_plain(text: &str, width: usize) -> String {
   out
 }
 
+/// One row of a list: styled pieces of text, and the background of the
+/// highlighted row.
+#[derive(Debug, Default)]
+pub struct Row {
+  pub segments: Vec<(Style, String)>,
+  pub background: Option<anstyle::Color>,
+}
+
+impl Row {
+  fn push(&mut self, style: Style, text: impl Into<String>) {
+    self.segments.push((style, text.into()));
+  }
+}
+
+/// Width of the tier column in `/model`: `frontier`.
+const TIER_W: usize = 8;
+/// Width of the effort column in `/model`: `▂▄▆█ xhigh`.
+const METER_W: usize = 10;
+
+/// One row of the picker: the cursor, the `●` of the item in use, the
+/// name (padded to `name_w`), then for models the tier badge and effort
+/// meter, and the description, dim.
+pub fn picker_row(
+  item: &super::picker::Item,
+  current: bool,
+  selected: bool,
+  models: bool,
+  name_w: usize,
+) -> Row {
+  let t = theme::current();
+  let ui = &t.ui;
+  let mut row = Row {
+    background: if selected { ui.selection } else { None },
+    ..Row::default()
+  };
+  let pad =
+    |text: &str, w: usize| " ".repeat(w.saturating_sub(wrap::width(text)));
+  if selected {
+    row.push(t.heading, "❯ ");
+  } else {
+    row.push(Style::new(), "  ");
+  }
+  if current {
+    row.push(ui.current, "● ");
+  } else {
+    row.push(Style::new(), "  ");
+  }
+  let name = truncate(&item.name, name_w.max(1));
+  let name_style = if current {
+    Style::new().bold()
+  } else {
+    Style::new()
+  };
+  row.push(name_style, name.clone());
+  row.push(Style::new(), format!("{}  ", pad(&name, name_w)));
+  if models {
+    let (style, badge) = match item.tier {
+      Some(tier @ Tier::Light) => (ui.tier_light, tier.badge()),
+      Some(tier @ Tier::Standard) => (ui.tier_standard, tier.badge()),
+      Some(tier @ Tier::Frontier) => (ui.tier_frontier, tier.badge()),
+      None => (t.dim, "–"),
+    };
+    row.push(style, badge);
+    row.push(Style::new(), format!("{}  ", pad(badge, TIER_W)));
+    let meter = match item.effort() {
+      Some(e) => (e.style(t), e.meter()),
+      None => (t.dim, "–".to_string()),
+    };
+    row.push(meter.0, meter.1.clone());
+    row.push(Style::new(), format!("{}  ", pad(&meter.1, METER_W)));
+  }
+  if !item.about.is_empty() {
+    row.push(t.dim, item.about.clone());
+  }
+  row
+}
+
 /// The picker: a filter line, the matching items, and help in the border.
 pub fn picker(
   look: &Look,
@@ -282,7 +388,7 @@ pub fn picker(
     let w = wrap::width(&hint);
     (look.paint(t.dim, &hint), w)
   } else {
-    (filter.clone(), filter_w)
+    (look.paint(t.inline_code, &filter), filter_w)
   };
   lines.push(look.row(
     &format!("{}{}", look.paint(t.heading, "> "), shown.0),
@@ -329,37 +435,9 @@ pub fn picker(
       .min(inner / 2);
     for m in window {
       let item = &p.items()[matches[m]];
-      let is_current = p.current.as_deref() == Some(item.name.as_str());
-      let marker = if m == selected {
-        look.paint(t.heading, "❯ ")
-      } else {
-        "  ".to_string()
-      };
-      let name = truncate(&item.name, inner - 2);
-      let mut w = 2 + wrap::width(&name);
-      let mut text = if m == selected {
-        look.paint(t.heading, &name)
-      } else {
-        name.clone()
-      };
-      let mut extra = Vec::new();
-      if is_current {
-        extra.push("current".to_string());
-      }
-      if !item.about.is_empty() {
-        extra.push(item.about.clone());
-      }
-      if !extra.is_empty() {
-        let pad = name_w.saturating_sub(wrap::width(&name));
-        let room = inner.saturating_sub(w + pad + 2);
-        let about = truncate(&extra.join(", "), room);
-        if room > 3 {
-          text.push_str(&" ".repeat(pad + 2));
-          text.push_str(&look.paint(t.dim, &about));
-          w += pad + 2 + wrap::width(&about);
-        }
-      }
-      lines.push(look.row(&format!("{marker}{text}"), w));
+      let is_current = p.current.as_deref() == Some(item.id.as_str());
+      let row = picker_row(item, is_current, m == selected, p.models, name_w);
+      lines.push(look.row(&look.segments(&row, inner), inner));
     }
   }
   lines.push(look.bottom(Some(&label)));
@@ -375,6 +453,7 @@ mod tests {
   use super::*;
   use crate::tui::Status;
   use crate::tui::picker::Item;
+  use anstyle::Reset;
 
   fn look(columns: usize) -> Look {
     Look {
@@ -470,14 +549,147 @@ mod tests {
       [
         " ╭─ Select a model ───────────────────╮",
         " │ > type to filter models            │",
-        " │   gpt-oss                          │",
-        " │ ❯ gemini         current           │",
-        " │   mistral-small                    │",
+        " │     gpt-oss                        │",
+        " │ ❯ ● gemini                         │",
+        " │     mistral-small                  │",
         " ╰─ ↑↓ choose · Enter select · Esc … ─╯",
         "  status",
       ]
     );
     assert_layout(&v, 40);
+  }
+
+  #[test]
+  fn model_rows_have_tier_meter_and_price_columns() {
+    use crate::effort::Effort::*;
+    use crate::models::Tier;
+    let mut p = Picker::new("Select a model", "models", Some("gemini-pro"));
+    p.models = true;
+    p.label = Some("↑↓ model · ←→ effort · Enter select · Esc cancel".into());
+    p.set_items(vec![
+      Item::new("gemini-pro", "").with_model(
+        Some(Tier::Frontier),
+        vec![Low, Medium, High],
+        Some(High),
+      ),
+      Item::new("opus", "$4/$20").with_model(
+        Some(Tier::Frontier),
+        vec![Low, Medium, High, XHigh, Max],
+        Some(XHigh),
+      ),
+      Item::new("haiku", "$0.10/$0.50").with_model(
+        Some(Tier::Light),
+        vec![Low, Max],
+        Some(Low),
+      ),
+      Item::new("llama", "").with_model(Some(Tier::Standard), vec![], None),
+      Item::new("mystery", ""),
+    ]);
+    let v = super::picker(&look(66), &mut p, 0, None);
+    assert_eq!(
+      v.lines[2..7],
+      [
+        " │ ❯ ● gemini-pro  frontier  ▂▄▆ high                           │",
+        " │     opus        frontier  ▂▄▆█ xhigh  $4/$20                 │",
+        " │     haiku       light     ▂ low       $0.10/$0.50            │",
+        " │     llama       std       –                                  │",
+        " │     mystery     –         –                                  │",
+      ]
+    );
+    assert!(v.lines[7].contains("↑↓ model · ←→ effort"), "{:?}", v.lines);
+    assert_layout(&v, 66);
+    // ←→ change the meter of the highlighted row in place.
+    p.key(crossterm::event::KeyEvent::new(
+      crossterm::event::KeyCode::Left,
+      crossterm::event::KeyModifiers::NONE,
+    ));
+    let v = super::picker(&look(66), &mut p, 0, None);
+    assert!(v.lines[2].contains("▂▄ medium "), "{:?}", v.lines[2]);
+  }
+
+  #[test]
+  fn picker_colours_come_from_the_theme() {
+    use crate::effort::Effort::*;
+    use crate::models::Tier;
+    let t = theme::current();
+    let mut p = Picker::new("Select a model", "models", Some("pro"));
+    p.models = true;
+    p.set_items(vec![
+      Item::new("pro", "").with_model(
+        Some(Tier::Frontier),
+        vec![High],
+        Some(High),
+      ),
+      Item::new("haiku", "$0.10/$0.50").with_model(
+        Some(Tier::Light),
+        vec![Max],
+        Some(Max),
+      ),
+      Item::new("llama", "").with_model(Some(Tier::Standard), vec![], None),
+    ]);
+    p.filter.clear();
+    let colored = Look {
+      columns: 66,
+      rows: 24,
+      colors: true,
+    };
+    let v = super::picker(&colored, &mut p, 0, None);
+    let bg = t.ui.selection;
+    assert!(bg.is_some(), "psychotropic has a selection colour");
+    let on = |s: anstyle::Style| s.bg_color(bg);
+    let paint = |s: anstyle::Style, text: &str| format!("{s}{text}{}", Reset);
+    let selected = &v.lines[2];
+    assert!(
+      selected.contains(&paint(on(t.heading), "❯ ")),
+      "{selected:?}"
+    );
+    assert!(selected.contains(&paint(on(t.ui.current), "● ")));
+    assert!(selected.contains(&paint(on(Style::new().bold()), "pro")));
+    assert!(selected.contains(&paint(on(t.ui.tier_frontier), "frontier")));
+    assert!(selected.contains(&paint(on(t.ui.effort[2]), "▂▄▆ high")));
+    let other = &v.lines[3];
+    assert!(!other.contains("48;2"), "no background: {other:?}");
+    assert!(other.contains(&paint(t.ui.tier_light, "light")));
+    assert!(other.contains(&paint(t.ui.effort[4], "▂▄▆█ max")));
+    assert!(other.contains(&paint(t.dim, "$0.10/$0.50")));
+    assert!(v.lines[4].contains(&paint(t.ui.tier_standard, "std")));
+    assert!(v.lines[4].contains(&paint(t.dim, "–")));
+    assert!(v.lines[0].contains(&paint(t.heading, "Select a model")));
+    // The typed filter is khaki.
+    p.filter = "pro".into();
+    let v = super::picker(&colored, &mut p, 0, None);
+    assert!(v.lines[1].contains(&paint(t.inline_code, "pro")), "{v:?}");
+    // Without colour: the same text, no escapes at all.
+    p.filter.clear();
+    let plain = super::picker(&look(66), &mut p, 0, None);
+    let v = super::picker(&colored, &mut p, 0, None);
+    for (a, b) in plain.lines.iter().zip(&v.lines) {
+      assert!(!a.contains('\x1b'));
+      assert_eq!(&wrap::strip_ansi(b), a);
+    }
+  }
+
+  #[test]
+  fn status_line_is_coloured_by_part() {
+    let t = theme::current();
+    let status = Status {
+      model: "gemini".into(),
+      mode: "yolo".into(),
+      ..Status::default()
+    };
+    let colored = Look {
+      columns: 60,
+      rows: 24,
+      colors: true,
+    };
+    let line = status_line(&colored, Some("(•>"), &status, None);
+    assert!(
+      line.contains(&format!("{}gemini{Reset}", t.heading)),
+      "{line:?}"
+    );
+    assert!(line.contains(&format!("{}yolo{Reset}", t.diff_removed.bold())));
+    let plain = status_line(&look(60), Some("(o>"), &status, None);
+    assert_eq!(plain, "  (o> gemini · yolo");
   }
 
   #[test]

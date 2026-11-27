@@ -171,6 +171,9 @@ pub struct Options {
   /// Ask for the whole answer at once instead of a stream. The result is
   /// still delivered as a [`ChatStream`].
   pub whole: bool,
+  /// How hard the model should think; already moved to a level the model
+  /// takes, and None for models without one (nothing is sent then).
+  pub effort: Option<crate::effort::Effort>,
 }
 
 /// How long checking a key may take; a cold gateway can need ~40 s.
@@ -348,6 +351,9 @@ impl Client {
     }
     if let Some(n) = opts.max_tokens {
       body["max_tokens"] = json!(n);
+    }
+    if let Some(effort) = opts.effort {
+      body["reasoning_effort"] = json!(effort.name());
     }
     let resp = self
       .authed(self.http.post(format!("{}/chat/completions", self.base)))

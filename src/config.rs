@@ -95,6 +95,8 @@ pub struct ProviderConfig {
   pub auth: Option<Auth>,
   pub model: Option<String>,
   pub system: Option<String>,
+  /// Effort level for this provider's models (see [`crate::effort`]).
+  pub effort: Option<crate::effort::Effort>,
   pub key: Option<String>,
   pub key_env: Option<String>,
   pub key_file: Option<String>,
@@ -198,9 +200,13 @@ pub struct FileConfig {
   pub system: Option<String>,
   /// Colour theme (see `chook --themes`).
   pub theme: Option<String>,
-  /// Playful touches: the hatching chick at the start, the mascot in the
-  /// status line, chicks and eggs (default true).
+  /// Playful touches: the hatching chick at the start, the chicken fact
+  /// under the banner, the mascot in the status line and chicks (default
+  /// true).
   pub fun: Option<bool>,
+  /// Effort level for models that take one, unless the provider sets its
+  /// own (see [`crate::effort`]).
+  pub effort: Option<crate::effort::Effort>,
   /// When the line with tokens, cost and time follows an answer.
   pub footer: Option<FooterMode>,
   /// Where helper agents' workspaces live (default: `<data dir>/workspaces`).
@@ -215,6 +221,10 @@ pub struct FileConfig {
   pub key_store: Option<keystore::Mode>,
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
+  /// What chook should know about models (tier, effort levels, price),
+  /// by name or glob; see [`crate::models`].
+  #[serde(default)]
+  pub models: BTreeMap<String, crate::models::ModelConfig>,
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
   /// The text the file was parsed from, for line numbers.
@@ -953,9 +963,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # light terminals), or one of your own; `chook --themes` lists them.
 # theme = "ocean"
 
-# The hatching chick at the start, the mascot in the status line and the
-# other poultry. Off with fun = false (or CHOOK_ANIMATIONS=off).
+# The hatching chick at the start, the chicken fact under the banner, the
+# mascot in the status line and the other poultry. Off with fun = false
+# (or CHOOK_ANIMATIONS=off).
 # fun = false
+
+# How hard models that offer it think before answering: low, medium,
+# high, xhigh or max. A provider section can set its own; --effort and
+# the arrow keys in /model change it for a session. Models that do not
+# take the level asked for get the nearest one below.
+# effort = "high"
 
 # The line with tokens, cost and time after an answer: "oneshot" (the
 # default: after `chook "question"`; the chat shows the same in its status
@@ -1038,6 +1055,15 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # url = "http://localhost:8080/v1"
 # auth = "none"
 # model = "local-model"
+
+# What chook knows about a model: its tier (light, standard, frontier),
+# the effort levels it takes and its price in dollars per million tokens.
+# Well-known models are built in; a section here adds a model or corrects
+# one, matched against the model name exactly or with * as a wildcard.
+# [models."my-frontier"]
+# tier = "frontier"
+# effort = ["low", "medium", "high", "xhigh"]
+# price = { input = 5.0, output = 25.0 }
 "#;
 
 /// Changes the config file at `path` with `edit`, keeping its comments
@@ -1791,7 +1817,10 @@ auth = \"none\"
     .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# chook configuration."), "{text}");
-    let tail = text.split("# model = \"local-model\"").nth(1).unwrap();
+    let tail = text
+      .split("# price = { input = 5.0, output = 25.0 }")
+      .nth(1)
+      .unwrap();
     assert_eq!(
       tail,
       "\n\ndefault = \"work\"\n\n[providers.work]\nurl = \"http://h/v1\"\n"

@@ -20,6 +20,7 @@ use crate::chat::{self, Session, Turn, stderr_colors, stdout_colors};
 use crate::client::{Client, Message};
 use crate::config;
 use crate::editor::{self, Edited};
+use crate::effort::Effort;
 use crate::fun;
 use crate::permissions::{Class, Mode, Policy, Source, Subject};
 use crate::store::{Conversation, Entry, Store};
@@ -50,8 +51,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ("/help", "", "this list"),
   (
     "/model",
-    "[name]",
-    "switch the model (a list to choose from without a name)",
+    "[name] [effort]",
+    "switch the model and its effort (a list without a name: ↑↓ model, \
+     ←→ effort)",
   ),
   ("/models", "", "list the provider's models"),
   (
@@ -63,6 +65,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "/clear",
     "",
     "start a new conversation (the old one stays saved)",
+  ),
+  (
+    "/resume",
+    "[ID]",
+    "switch to an earlier conversation (a list without an ID)",
+  ),
+  (
+    "/rename",
+    "NAME",
+    "give this conversation a name for /resume",
   ),
   ("/retry", "", "drop the last answer and ask again"),
   ("/usage", "", "spend and budget of the key"),
@@ -125,7 +137,14 @@ const KEYS: &[(&str, &str)] = &[
     "new line (also Shift+Enter where the terminal tells them apart, and \
      Ctrl+J); or start a block with \"\"\" and end it with \"\"\"",
   ),
-  ("Tab", "complete commands, and model names after /model"),
+  (
+    "Tab",
+    "complete commands, and model names and effort levels after /model",
+  ),
+  (
+    "Left, Right",
+    "in the /model list: the effort level of the highlighted model",
+  ),
   (
     "Shift+Tab",
     "next mode: auto-edit, ask, plan, chat, yolo (shown in the status line)",
@@ -140,34 +159,42 @@ const KEYS: &[(&str, &str)] = &[
   ("Ctrl+D", "leave"),
 ];
 
+/// Which conversation a run starts with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Start {
+  /// A new one.
+  New,
+  /// The most recently saved one (`-c`).
+  Last,
+  /// One chosen from a list (`--resume`).
+  Pick,
+  /// The one saved under this ID (`--resume ID`).
+  Id(String),
+}
+
 /// Runs the interactive chat. `first` is a question to answer before the
-/// first prompt (may be empty). With `continue_last`, the most recent saved
-/// conversation is loaded first. With `interactive` false, answer `first`
-/// in the loaded conversation and exit.
+/// first prompt (may be empty). `start` says which conversation to load
+/// first. With `interactive` false, answer `first` in the loaded
+/// conversation and exit.
 pub async fn run(
   session: Session,
   first: String,
   interactive: bool,
-  continue_last: bool,
+  start: Start,
 ) -> Result<ExitCode> {
   let one_shot = !interactive && !first.trim().is_empty();
-  if let Some(agent) = &session.agent {
-    note(agent.status());
-  }
-  let mut repl = Repl::new(session, continue_last, one_shot)?;
+  let mut repl = Repl::new(session, &start, one_shot)?;
   if one_shot {
+    repl.flush_intro();
     return Ok(match repl.ask_question(first.trim().to_string()).await {
       Asked::Answer => ExitCode::SUCCESS,
       Asked::Partial | Asked::Nothing => ExitCode::from(130),
       Asked::Error(e) => return Err(e),
     });
   }
-  if !first.trim().is_empty()
-    && let Asked::Error(e) = repl.ask_question(first.trim().to_string()).await
-  {
-    print_error(&e);
-  }
-  repl.interact().await?;
+  repl
+    .interact(first.trim().to_string(), start == Start::Pick)
+    .await?;
   Ok(ExitCode::SUCCESS)
 }
 
@@ -183,10 +210,16 @@ enum SystemArg {
 #[derive(Debug, PartialEq)]
 enum Command {
   Help,
-  Model(Option<String>),
+  /// `/model [NAME [LEVEL]]`.
+  Model(Option<String>, Option<Effort>),
+  /// `/effort [LEVEL]`: a hidden alias; the list of `/model`, or the
+  /// level for the current model.
+  Effort(Option<Effort>),
   Models,
   System(SystemArg),
   Clear,
+  Resume(Option<String>),
+  Rename(String),
   Retry,
   Usage,
   Save(Option<String>),
@@ -270,7 +303,31 @@ fn parse_command(text: &str) -> Input {
   };
   match name {
     "/help" | "/?" => plain(Command::Help),
-    "/model" => Input::Command(Command::Model(arg)),
+    "/model" => {
+      let words: Vec<&str> =
+        arg.as_deref().unwrap_or("").split_whitespace().collect();
+      match words.as_slice() {
+        [] => Input::Command(Command::Model(None, None)),
+        [name] => Input::Command(Command::Model(Some(name.to_string()), None)),
+        [name, level] => match level.parse::<Effort>() {
+          Ok(level) => {
+            Input::Command(Command::Model(Some(name.to_string()), Some(level)))
+          }
+          Err(e) => Input::Invalid(e),
+        },
+        _ => Input::Invalid(
+          "use /model, /model NAME or /model NAME LEVEL (e.g. /model \
+           gemini-pro high)"
+            .into(),
+        ),
+      }
+    }
+    // Not in the list: /model does it (←→ in its list).
+    "/effort" => match arg.as_deref().map(str::parse::<Effort>) {
+      None => Input::Command(Command::Effort(None)),
+      Some(Ok(level)) => Input::Command(Command::Effort(Some(level))),
+      Some(Err(e)) => Input::Invalid(e),
+    },
     "/models" => plain(Command::Models),
     "/system" => Input::Command(Command::System(match arg {
       None => SystemArg::Show,
@@ -278,6 +335,18 @@ fn parse_command(text: &str) -> Input {
       Some(a) => SystemArg::Set(a),
     })),
     "/clear" | "/new" => plain(Command::Clear),
+    "/resume" => match arg {
+      Some(a) if a.contains(char::is_whitespace) => Input::Invalid(
+        "use /resume, or /resume ID with an ID from chook --resume".into(),
+      ),
+      arg => Input::Command(Command::Resume(arg)),
+    },
+    "/rename" => match arg {
+      Some(name) => Input::Command(Command::Rename(name)),
+      None => Input::Invalid(
+        "use /rename NAME, e.g. /rename Parser refactoring".into(),
+      ),
+    },
     "/retry" => plain(Command::Retry),
     "/usage" => plain(Command::Usage),
     "/save" => Input::Command(Command::Save(arg)),
@@ -358,8 +427,22 @@ fn complete_input(
     return (0, names);
   };
   let word = rest.trim_start();
-  if name != "/model" || word.contains(char::is_whitespace) {
+  if name != "/model" {
     return (pos, Vec::new());
+  }
+  if let Some((model, level)) = word.split_once(char::is_whitespace) {
+    // `/model NAME l<Tab>`: the levels that model takes.
+    let level = level.trim_start();
+    if level.contains(char::is_whitespace) {
+      return (pos, Vec::new());
+    }
+    let found = crate::models::info(model)
+      .levels
+      .iter()
+      .map(|l| l.name().to_string())
+      .filter(|l| l.starts_with(level))
+      .collect();
+    return (pos - level.len(), found);
   }
   let all = models();
   let mut found: Vec<String> = all
@@ -564,44 +647,73 @@ struct Repl {
   session_cost: Option<f64>,
   /// Spend and budget of the key from the last answer's headers.
   budget: crate::client::Budget,
-  /// Answers today, for the status line.
-  eggs: Option<u64>,
   /// Tokens and time of the last answer, for the status line.
   last: Option<String>,
+  /// Notes for the start of the session (agent mode, the recap of a
+  /// continued conversation), printed under the banner.
+  intro: Vec<String>,
+}
+
+/// What came of the list of saved conversations.
+enum Resumed {
+  Chosen(String),
+  Cancelled,
+  /// There are none.
+  Empty,
 }
 
 impl Repl {
-  fn new(
-    mut session: Session,
-    continue_last: bool,
-    one_shot: bool,
-  ) -> Result<Repl> {
+  fn new(mut session: Session, start: &Start, one_shot: bool) -> Result<Repl> {
     let store = Store::open();
-    let fresh = |s: &Session| {
-      Conversation::new(&s.provider.name, &s.model, s.system.clone())
-    };
-    let conv = if continue_last {
-      let loaded = match &store {
-        Some(store) => store.load_last()?,
-        None => None,
-      };
-      match loaded {
-        Some(mut conv) => {
-          adopt(&mut session, &mut conv);
-          if !one_shot {
-            recap(&conv, &session);
-          }
-          conv
-        }
-        None if one_shot => bail!("there is no saved conversation to continue"),
-        None => {
-          note("no saved conversation yet; starting a new one");
-          fresh(&session)
-        }
+    let mut intro = Vec::new();
+    if let Some(agent) = &session.agent {
+      // A one-shot answer gets a word only when something is unusual,
+      // and none with -q; the chat shows the whole line, and so does a
+      // helper, whose log keeps it.
+      if !one_shot || crate::helpers::is_helper() {
+        intro.push(agent.status());
+        intro.extend(agent.broad_root_note());
+      } else if !session.turn.quiet {
+        intro.extend(agent.notable_status());
       }
-    } else {
-      fresh(&session)
+    }
+    let loaded = match start {
+      Start::New => None,
+      Start::Pick if one_shot => bail!(
+        "--resume without an ID opens a list; for a single question give \
+         the ID: chook --resume ID \"question\" (chook --resume | cat \
+         lists the IDs)"
+      ),
+      Start::Pick => None,
+      Start::Last => {
+        let last = match &store {
+          Some(store) => store.load_last()?,
+          None => None,
+        };
+        if last.is_none() {
+          if one_shot {
+            bail!("there is no saved conversation to continue");
+          }
+          intro.push("no saved conversation yet; starting a new one".into());
+        }
+        last
+      }
+      Start::Id(id) => match &store {
+        Some(store) => Some(store.load(id)?),
+        None => bail!("this system has no data folder for conversations"),
+      },
     };
+    let conv = match loaded {
+      Some(mut conv) => {
+        intro.extend(adopt(&mut session, &mut conv));
+        if !one_shot {
+          intro.extend(recap(&conv, &session));
+        }
+        conv
+      }
+      None => fresh_conversation(&session),
+    };
+    session.fit_effort();
     let models = Arc::new(Models::new(session.client.clone()));
     Ok(Repl {
       session,
@@ -615,9 +727,16 @@ impl Repl {
       tui: None,
       session_cost: None,
       budget: crate::client::Budget::default(),
-      eggs: None,
       last: None,
+      intro,
     })
+  }
+
+  /// Prints the notes for the start of the session.
+  fn flush_intro(&mut self) {
+    for line in std::mem::take(&mut self.intro) {
+      note(line);
+    }
   }
 
   /// What the status line under the input box shows.
@@ -628,13 +747,13 @@ impl Repl {
     };
     Status {
       model: self.session.model.clone(),
+      effort: self.session.effort,
       provider: self.session.provider.name.clone(),
       mode,
       helpers: self.running_helpers(),
       spend: self.budget.spend,
       budget: self.budget.max,
       session_cost: self.session_cost,
-      eggs: self.eggs,
       fun: fun::enabled(),
       last: self.last.clone(),
     }
@@ -648,8 +767,7 @@ impl Repl {
     }
   }
 
-  /// Notes the cost and budget of an answer for the status line, and lays
-  /// an egg unless the answer was stopped.
+  /// Notes the cost and budget of an answer for the status line.
   fn account(&mut self, total: &Turn) {
     if let Some(cost) = total.cost {
       *self.session_cost.get_or_insert(0.0) += cost;
@@ -662,12 +780,6 @@ impl Repl {
         spend: Some(spend + total.cost.unwrap_or(0.0)),
         max: Some(max),
       };
-    }
-    if self.tui.is_some()
-      && !total.interrupted
-      && let Some(store) = &self.store
-    {
-      self.eggs = Some(fun::lay(store.root()));
     }
   }
 
@@ -727,7 +839,7 @@ impl Repl {
         && turn.content.trim().is_empty()
         && turn.tool_calls.is_empty()
       {
-        let mut whole = self.session.turn.request.clone();
+        let mut whole = self.session.request_options();
         whole.whole = true;
         let again =
           chat::run_turn_with(&self.session, &request, tools.as_ref(), &whole)
@@ -855,6 +967,12 @@ impl Repl {
   /// Asks a new question. Without an answer, the question is taken back
   /// out of the conversation and offered again on the next input line.
   async fn ask_question(&mut self, text: String) -> Asked {
+    // The first question names the conversation, unless /rename did.
+    let titled = self.conv.title.is_none()
+      && !self.conv.messages.iter().any(|e| e.role == "user");
+    if titled {
+      self.conv.title = Some(crate::store::title_from(&text));
+    }
     self.conv.messages.push(Entry::user(text.clone()));
     let asked_at = self.conv.messages.len();
     let asked = self.ask().await;
@@ -863,6 +981,9 @@ impl Repl {
       && self.conv.messages.len() == asked_at
     {
       self.conv.messages.pop();
+      if titled {
+        self.conv.title = None;
+      }
       self.prefill = text;
       if matches!(asked, Asked::Nothing) {
         note("stopped before the answer began; the question was not kept");
@@ -871,14 +992,41 @@ impl Repl {
     asked
   }
 
-  async fn interact(&mut self) -> Result<()> {
+  /// The chat: the splash, the notes for the start, `first` (if any),
+  /// then one input after the other. With `pick`, the list of saved
+  /// conversations comes first; Esc there leaves.
+  async fn interact(&mut self, first: String, pick: bool) -> Result<()> {
     let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     if !(stdin_tty && ui::stdout_layout()) {
+      self.flush_intro();
+      if !first.is_empty() {
+        self.handle(Input::Text(first)).await;
+      }
       return self.interact_plain().await;
     }
     let history = self.store.as_ref().map(|s| s.root().join("history.txt"));
     let mut tui = Tui::new(history);
-    self.eggs = self.store.as_ref().map(|s| fun::eggs(s.root()));
+    if pick {
+      self.tui = Some(tui);
+      match self.pick_conversation(true) {
+        Resumed::Cancelled => {
+          self.tui = None;
+          return Ok(());
+        }
+        Resumed::Empty => self
+          .intro
+          .push("no saved conversations yet; starting a new one".into()),
+        Resumed::Chosen(id) => match self.resume(&id) {
+          Ok(lines) => self.intro.extend(lines),
+          Err(e) => {
+            self.tui = None;
+            return Err(e);
+          }
+        },
+      }
+      tui = self.tui.take().expect("set above");
+      tokio::task::block_in_place(|| tui.suspend())?;
+    }
     let details = format!(
       "{} via {} · /help for commands · Ctrl+D to leave",
       self.session.model, self.session.provider.name
@@ -887,7 +1035,12 @@ impl Repl {
     if self.prefill.is_empty() {
       self.prefill = kept;
     }
+    self.flush_intro();
     self.tui = Some(tui);
+    if !first.is_empty() {
+      ui::echo(&first);
+      self.handle(Input::Text(first)).await;
+    }
     loop {
       // Helpers that finished while the last answer streamed in.
       crate::anim::background_flush();
@@ -1009,31 +1162,230 @@ impl Repl {
     Some(result)
   }
 
-  /// `/model` without a name: a list to choose from.
+  /// `/model` without a name: a list of models to choose from, ←/→
+  /// changing the effort of the highlighted one.
   async fn pick_model(&mut self) {
     self.models.start(true);
     let mut picker =
       Picker::new("Select a model", "models", Some(&self.session.model));
     picker.custom = true;
+    picker.models = true;
+    picker.label =
+      Some("↑↓ model · ←→ effort · Enter select · Esc cancel".to_string());
     let models = self.models.clone();
+    let current = self.session.model.clone();
+    let (effort, wanted) = (self.session.effort, self.session.effort_wanted);
     let mut load = move || {
-      models.poll().map(|r| {
-        r.map(|names| names.iter().map(|n| Item::new(n, "")).collect())
-      })
+      models
+        .poll()
+        .map(|r| r.map(|names| model_items(&names, &current, effort, wanted)))
     };
-    let chosen = self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks));
+    let chosen =
+      self.with_tui(|tui, hooks| tui.pick_effort(picker, &mut load, hooks));
     match chosen {
-      None => ui::print_text(
-        &format!(
-          "{} (provider {})",
-          self.session.model, self.session.provider.name
-        ),
-        "",
-      ),
-      Some(Ok(Some(name))) => self.switch_model(name).await,
-      Some(Ok(None)) => note(format!("still using {}", self.session.model)),
+      None => {
+        let effort = self
+          .session
+          .effort
+          .map(|e| format!(" at effort {e}"))
+          .unwrap_or_default();
+        ui::print_text(
+          &format!(
+            "{}{effort} (provider {})",
+            self.session.model, self.session.provider.name
+          ),
+          "",
+        )
+      }
+      Some(Ok(Some((name, effort)))) => self.apply_model(name, effort).await,
+      Some(Ok(None)) => note(format!("still using {}", self.describe_model())),
       Some(Err(e)) => print_error(&e.into()),
     }
+  }
+
+  /// The model with its effort: `gemini-pro at effort high`.
+  fn describe_model(&self) -> String {
+    match self.session.effort {
+      Some(e) => format!("{} at effort {e}", self.session.model),
+      None => self.session.model.clone(),
+    }
+  }
+
+  /// `/model NAME [LEVEL]`. A level alone (`/model high`) is a mistake
+  /// unless a model has that name.
+  async fn model_command(&mut self, name: String, effort: Option<Effort>) {
+    if effort.is_none()
+      && name.parse::<Effort>().is_ok()
+      && name != self.session.model
+      && !self
+        .models
+        .get(CHECK_WAIT, false)
+        .await
+        .is_ok_and(|names| names.contains(&name))
+    {
+      warn(format!(
+        "{name} is an effort level, not a model; use /model {} {name} for \
+         the current model, or /model and ←→ in the list",
+        self.session.model
+      ));
+      return;
+    }
+    self.apply_model(name, effort).await;
+  }
+
+  /// Switches to `name` (if it is another model) and sets the effort:
+  /// `effort` if given, else the level in use fitted to the new model.
+  async fn apply_model(&mut self, name: String, effort: Option<Effort>) {
+    if name != self.session.model {
+      self.switch_model(name, effort).await;
+    } else if let Some(level) = effort {
+      self.set_effort(level);
+    } else {
+      note(format!("already using {}", self.describe_model()));
+    }
+  }
+
+  /// The effort for the current model, moved to a level it takes.
+  fn set_effort(&mut self, level: Effort) {
+    let model = self.session.model.clone();
+    let levels = crate::models::info(&model).levels;
+    match Effort::clamp(level, &levels) {
+      None => {
+        self.session.effort = None;
+        note(format!(
+          "{model} has no effort setting known to chook; nothing is sent \
+           (a [models] section in the config file can add one)"
+        ));
+      }
+      Some(fitted) => {
+        self.session.effort = Some(fitted);
+        if fitted == level {
+          note(format!("{model} at effort {fitted}"));
+        } else {
+          note(format!(
+            "{model} does not take {level}; using {fitted} (it takes {})",
+            crate::effort::letters(&levels)
+          ));
+        }
+      }
+    }
+  }
+
+  /// `/resume` and `/resume ID`.
+  fn resume_command(&mut self, id: Option<String>) {
+    let id = match id {
+      Some(id) => id,
+      None if self.tui.is_none() => {
+        self.print_conversations();
+        return;
+      }
+      None => match self.pick_conversation(false) {
+        Resumed::Chosen(id) => id,
+        Resumed::Cancelled => {
+          note("still in this conversation");
+          return;
+        }
+        Resumed::Empty => {
+          note("no saved conversations yet");
+          return;
+        }
+      },
+    };
+    if self.conv.id.as_deref() == Some(id.as_str()) {
+      note("already in this conversation");
+      return;
+    }
+    match self.resume(&id) {
+      Ok(lines) => lines.into_iter().for_each(note),
+      Err(e) => print_error(&e),
+    }
+  }
+
+  /// The saved conversations as text (`/resume` without the input box).
+  fn print_conversations(&self) {
+    let list = match self.store.as_ref().map(Store::list) {
+      Some(Ok(list)) => list,
+      Some(Err(e)) => return print_error(&e),
+      None => return note("this system has no data folder"),
+    };
+    if list.is_empty() {
+      return note("no saved conversations yet");
+    }
+    let now = chrono::Local::now();
+    for s in list {
+      ui::print_text(&format!("{}  {}  {}", s.id, s.title, s.details(now)), "");
+    }
+    note("/resume ID switches to one of them");
+  }
+
+  /// The list of saved conversations, newest first; filtered by typing.
+  fn pick_conversation(&mut self, at_start: bool) -> Resumed {
+    let list = match self.store.as_ref().map(Store::list) {
+      Some(Ok(list)) => list,
+      Some(Err(e)) => {
+        print_error(&e);
+        return Resumed::Empty;
+      }
+      None => return Resumed::Empty,
+    };
+    if list.is_empty() {
+      return Resumed::Empty;
+    }
+    let mut picker = Picker::new(
+      "Resume a conversation",
+      "by title or folder",
+      self.conv.id.as_deref(),
+    );
+    picker.label = Some(
+      if at_start {
+        "↑↓ choose · Enter resume · Esc leave"
+      } else {
+        "↑↓ choose · Enter resume · Esc cancel"
+      }
+      .to_string(),
+    );
+    picker.set_items(resume_items(&list, chrono::Local::now()));
+    let mut load = || None;
+    match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+      Some(Ok(Some(id))) => Resumed::Chosen(id),
+      Some(Ok(None)) | None => Resumed::Cancelled,
+      Some(Err(e)) => {
+        print_error(&e.into());
+        Resumed::Cancelled
+      }
+    }
+  }
+
+  /// Makes the saved conversation `id` the current one; the current one
+  /// stays saved. Returns the notes to show (the recap).
+  fn resume(&mut self, id: &str) -> Result<Vec<String>> {
+    let Some(store) = &self.store else {
+      bail!("this system has no data folder for conversations");
+    };
+    let mut conv = store.load(id)?;
+    if !self.conv.messages.is_empty() {
+      self.save();
+    }
+    let mut lines = adopt(&mut self.session, &mut conv);
+    self.session.fit_effort();
+    lines.extend(recap(&conv, &self.session));
+    self.conv = conv;
+    Ok(lines)
+  }
+
+  /// `/rename NAME`.
+  fn rename(&mut self, name: String) {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    self.conv.title = Some(name.clone());
+    if self.conv.messages.is_empty() {
+      note(format!(
+        "this conversation will be listed as “{name}” once it is saved \
+         after the first answer"
+      ));
+      return;
+    }
+    self.save();
+    note(format!("renamed to “{name}”"));
   }
 
   /// `/theme` and `/theme NAME`.
@@ -1079,18 +1431,23 @@ impl Repl {
   async fn command(&mut self, command: Command) {
     match command {
       Command::Help => print_help(),
-      Command::Model(None) => self.pick_model().await,
-      Command::Model(Some(name)) => self.switch_model(name).await,
+      Command::Model(None, _) | Command::Effort(None) => {
+        self.pick_model().await
+      }
+      Command::Model(Some(name), effort) => {
+        self.model_command(name, effort).await
+      }
+      Command::Effort(Some(level)) => self.set_effort(level),
       Command::Models => self.list_models().await,
       Command::System(arg) => self.system(arg),
       Command::Clear => {
-        self.conv = Conversation::new(
-          &self.session.provider.name,
-          &self.session.model,
-          self.conv.system.clone(),
-        );
+        let system = self.conv.system.clone();
+        self.conv = fresh_conversation(&self.session);
+        self.conv.system = system;
         note("new conversation");
       }
+      Command::Resume(id) => self.resume_command(id),
+      Command::Rename(name) => self.rename(name),
       Command::Retry => self.retry().await,
       Command::Usage => {
         let usage = chat::print_usage(&self.session.client);
@@ -1121,11 +1478,9 @@ impl Repl {
     }
   }
 
-  async fn switch_model(&mut self, name: String) {
-    if name == self.session.model {
-      note(format!("already using {name}"));
-      return;
-    }
+  /// Switches to the model `name`, with the effort `wanted` (else the
+  /// level in use) fitted to it; one note says what happened.
+  async fn switch_model(&mut self, name: String, wanted: Option<Effort>) {
     if let Ok(names) = self.models.get(CHECK_WAIT, false).await
       && !names.contains(&name)
     {
@@ -1134,12 +1489,26 @@ impl Repl {
          fails, see /models"
       ));
     }
+    let before = self.session.effort;
     self.session.model = name;
+    if wanted.is_some() {
+      self.session.effort = wanted;
+    }
+    self.session.fit_effort();
+    let effort = match (wanted.or(before), self.session.effort) {
+      (Some(_), None) => " (it has no effort setting; none is sent)".into(),
+      (Some(asked), Some(e)) if wanted.is_some() && asked != e => {
+        format!(" at effort {e} (it does not take {asked})")
+      }
+      (_, Some(e)) => format!(" at effort {e}"),
+      (None, None) => String::new(),
+    };
     if self.conv.messages.is_empty() {
-      note(format!("now using {}", self.session.model));
+      note(format!("now using {}{effort}", self.session.model));
     } else {
       note(format!(
-        "now using {}; the conversation so far goes with the next question",
+        "now using {}{effort}; the conversation so far goes with the next \
+         question",
         self.session.model
       ));
     }
@@ -1718,15 +2087,32 @@ fn margin() -> &'static str {
   if ui::stderr_layout() { " " } else { "" }
 }
 
+/// A new conversation for `session`, noting the folder it started in.
+fn fresh_conversation(session: &Session) -> Conversation {
+  let mut conv = Conversation::new(
+    &session.provider.name,
+    &session.model,
+    session.system.clone(),
+  );
+  conv.root = match &session.agent {
+    Some(agent) => Some(agent.sandbox.root().display().to_string()),
+    None => std::env::current_dir()
+      .ok()
+      .map(|d| d.display().to_string()),
+  };
+  conv
+}
+
 /// Takes over the model and system prompt of a saved conversation, unless
-/// they were given on the command line.
-fn adopt(session: &mut Session, conv: &mut Conversation) {
+/// they were given on the command line. Returns what to tell the user.
+fn adopt(session: &mut Session, conv: &mut Conversation) -> Vec<String> {
+  let mut lines = Vec::new();
   if conv.provider == session.provider.name {
     if !session.model_given {
       session.model = conv.model.clone();
     }
   } else {
-    note(format!(
+    lines.push(format!(
       "this conversation was with {} ({}); continuing with {} ({})",
       conv.provider, conv.model, session.provider.name, session.model
     ));
@@ -1734,19 +2120,63 @@ fn adopt(session: &mut Session, conv: &mut Conversation) {
   if session.system_given {
     conv.system = session.system.clone();
   }
+  lines
 }
 
-fn recap(conv: &Conversation, session: &Session) {
+/// The dim lines that introduce a continued conversation.
+fn recap(conv: &Conversation, session: &Session) -> Vec<String> {
   let n = conv.messages.len();
-  note(format!(
-    "continuing the conversation from {} · {n} earlier message{} · {}",
+  let mut lines = vec![format!(
+    "continuing “{}” from {} · {n} earlier message{} · {}",
+    conv.title(),
     conv.created.format("%Y-%m-%d %H:%M"),
     if n == 1 { "" } else { "s" },
     session.model
-  ));
+  )];
   if let Some(q) = conv.messages.iter().rev().find(|e| e.role == "user") {
-    note(format!("last question: {}", preview(&q.content, 70)));
+    lines.push(format!("last question: {}", preview(&q.content, 70)));
   }
+  lines
+}
+
+/// Rows of the `/model` list: tier, effort levels and price of each
+/// model. The current model shows the effort in use; the others the
+/// configured level, else their own starting level.
+fn model_items(
+  names: &[String],
+  current: &str,
+  effort: Option<Effort>,
+  wanted: Option<Effort>,
+) -> Vec<Item> {
+  names
+    .iter()
+    .map(|name| {
+      let info = crate::models::info(name);
+      let shown = if name == current {
+        effort.or(wanted).or(info.start_level())
+      } else {
+        wanted.or(info.start_level())
+      };
+      let price = info.price.map(|p| p.short()).unwrap_or_default();
+      Item::new(name, &price).with_model(info.tier, info.levels, shown)
+    })
+    .collect()
+}
+
+/// Rows of the `/resume` list: title, then when, model, provider, number
+/// of messages and folder; the filter also finds the folder.
+fn resume_items(
+  list: &[crate::store::Summary],
+  now: chrono::DateTime<chrono::Local>,
+) -> Vec<Item> {
+  list
+    .iter()
+    .map(|s| {
+      Item::new(&s.title, &s.details(now))
+        .with_id(&s.id)
+        .with_search(&s.search_text())
+    })
+    .collect()
 }
 
 fn print_help() {
@@ -1788,11 +2218,41 @@ mod tests {
   #[test]
   fn commands_parse() {
     assert_eq!(parse_input("/help"), cmd(Command::Help));
-    assert_eq!(parse_input("/model"), cmd(Command::Model(None)));
+    assert_eq!(parse_input("/model"), cmd(Command::Model(None, None)));
     assert_eq!(
       parse_input("/model  mistral-small "),
-      cmd(Command::Model(Some("mistral-small".into())))
+      cmd(Command::Model(Some("mistral-small".into()), None))
     );
+    assert_eq!(
+      parse_input("/model gemini-pro HIGH"),
+      cmd(Command::Model(
+        Some("gemini-pro".into()),
+        Some(Effort::High)
+      ))
+    );
+    let Input::Invalid(msg) = parse_input("/model gemini-pro hard") else {
+      panic!("expected an error");
+    };
+    assert!(msg.contains("unknown effort level `hard`"), "{msg}");
+    assert!(matches!(parse_input("/model a b c"), Input::Invalid(_)));
+    // The hidden alias.
+    assert_eq!(parse_input("/effort"), cmd(Command::Effort(None)));
+    assert_eq!(
+      parse_input("/effort xhigh"),
+      cmd(Command::Effort(Some(Effort::XHigh)))
+    );
+    assert!(matches!(parse_input("/effort lots"), Input::Invalid(_)));
+    assert_eq!(parse_input("/resume"), cmd(Command::Resume(None)));
+    assert_eq!(
+      parse_input("/resume 2026-11-27_10-00-00"),
+      cmd(Command::Resume(Some("2026-11-27_10-00-00".into())))
+    );
+    assert!(matches!(parse_input("/resume a b"), Input::Invalid(_)));
+    assert_eq!(
+      parse_input("/rename  Parser refactoring "),
+      cmd(Command::Rename("Parser refactoring".into()))
+    );
+    assert!(matches!(parse_input("/rename"), Input::Invalid(_)));
     assert_eq!(parse_input("/models"), cmd(Command::Models));
     assert_eq!(
       parse_input("/system"),
@@ -1924,6 +2384,86 @@ mod tests {
     let line = "/save mis";
     let (_, found) = complete_input(line, line.len(), || panic!("no"));
     assert!(found.is_empty());
+  }
+
+  #[test]
+  fn completes_effort_levels_after_the_model() {
+    let line = "/model gemini-pro ";
+    let (start, found) = complete_input(line, line.len(), || panic!("no"));
+    assert_eq!(start, line.len());
+    assert_eq!(found, ["low", "medium", "high"]);
+    let line = "/model claude-opus-5-5 x";
+    let (start, found) = complete_input(line, line.len(), || panic!("no"));
+    assert_eq!(start, line.len() - 1);
+    assert_eq!(found, ["xhigh"]);
+    let line = "/model llama ";
+    let (_, found) = complete_input(line, line.len(), || panic!("no"));
+    assert!(found.is_empty(), "no levels, nothing to complete");
+    // Effort and the hidden alias are not offered as commands.
+    let (_, found) = complete_input("/ef", 3, Vec::new);
+    assert!(found.is_empty());
+    let (_, found) = complete_input("/re", 3, Vec::new);
+    assert_eq!(found, ["/resume", "/rename", "/retry"]);
+  }
+
+  #[test]
+  fn model_rows_show_tier_effort_and_price() {
+    let names: Vec<String> = ["gemini-pro", "claude-opus-5-5", "llama", "x"]
+      .map(String::from)
+      .to_vec();
+    // The current model shows the level in use.
+    let items = model_items(&names, "gemini-pro", Some(Effort::High), None);
+    assert_eq!(items[0].effort(), Some(Effort::High));
+    assert_eq!(items[0].tier, Some(crate::models::Tier::Frontier));
+    assert_eq!(items[0].about, "", "no price unless certain");
+    // Others start at their own level, or the configured one.
+    assert_eq!(items[1].effort(), Some(Effort::Medium));
+    assert_eq!(items[1].about, "$4/$20");
+    assert_eq!(items[2].effort(), None);
+    assert!(items[2].levels.is_empty());
+    assert_eq!(items[3].tier, None);
+    let items = model_items(&names, "llama", None, Some(Effort::Max));
+    assert_eq!(items[0].effort(), Some(Effort::High), "fitted to l·m·h");
+    assert_eq!(items[1].effort(), Some(Effort::Max));
+  }
+
+  #[test]
+  fn resume_rows_filter_by_title_and_folder() {
+    use crate::store::Summary;
+    let now = chrono::Local::now();
+    let summary = |id: &str, title: &str, root: Option<&str>| Summary {
+      id: id.into(),
+      title: title.into(),
+      updated: now - chrono::Duration::minutes(5),
+      model: "m".into(),
+      provider: "p".into(),
+      messages: 2,
+      root: root.map(String::from),
+    };
+    let list = [
+      summary("b", "Parsing TOML", Some("/srv/parser")),
+      summary("a", "Fix the build", Some("/srv/web")),
+      summary("c", "an old question", None),
+    ];
+    let mut p = Picker::new("Resume", "conversations", None);
+    p.set_items(resume_items(&list, now));
+    assert_eq!(
+      p.items()[0].about,
+      "5 min ago · m · p · 2 messages · /srv/parser"
+    );
+    assert_eq!(p.items()[2].about, "5 min ago · m · p · 2 messages");
+    let found = |p: &mut Picker, f: &str| -> Vec<String> {
+      p.filter = f.to_string();
+      p.matches()
+        .iter()
+        .map(|&i| p.items()[i].id.clone())
+        .collect()
+    };
+    assert_eq!(found(&mut p, "toml"), ["b"]);
+    assert_eq!(found(&mut p, "WEB"), ["a"]);
+    assert_eq!(found(&mut p, "srv"), ["b", "a"], "newest first");
+    assert_eq!(found(&mut p, ""), ["b", "a", "c"]);
+    assert!(found(&mut p, "nothing like it").is_empty());
   }
 
   #[test]

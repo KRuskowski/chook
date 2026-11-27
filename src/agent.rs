@@ -371,6 +371,32 @@ impl Agent {
     Some(Value::Array(list))
   }
 
+  /// A warning when the folder is the home folder or `/`.
+  pub fn broad_root_note(&self) -> Option<String> {
+    let root = self.sandbox.root();
+    crate::settings::broad_root(root).map(|what| {
+      format!(
+        "note: the folder is {what} ({}); the model can reach all of it",
+        root.display()
+      )
+    })
+  }
+
+  /// The short line for a one-shot question: only what deserves a word
+  /// (a broad folder, a kernel lock that is off or partial); None when
+  /// everything is as it should be.
+  pub fn notable_status(&self) -> Option<String> {
+    let mut notes = Vec::new();
+    if let Some(what) = crate::settings::broad_root(self.sandbox.root()) {
+      notes.push(format!("the folder is {what}"));
+    }
+    match &self.lock {
+      Lock::Applied(r) if r.level == Level::Full => {}
+      lock => notes.push(lock.describe()),
+    }
+    (!notes.is_empty()).then(|| format!("agent mode · {}", notes.join(" · ")))
+  }
+
   /// One line such as `agent mode · root /src/app · auto-edit · Landlock
   /// fully enforced (ABI 7) · network: TCP only to ports 443, 53`.
   pub fn status(&self) -> String {

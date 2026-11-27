@@ -55,8 +55,35 @@ pub struct Session {
   pub model_given: bool,
   /// Like `model_given`, for the system prompt (-s).
   pub system_given: bool,
+  /// The effort level asked for with `--effort` or in the config file,
+  /// before it is fitted to a model.
+  pub effort_wanted: Option<crate::effort::Effort>,
+  /// The effort level in use: one the model takes, or None when the model
+  /// takes none (nothing is sent then).
+  pub effort: Option<crate::effort::Effort>,
   /// File tools, unless chook was started with `--chat`.
   pub agent: Option<crate::agent::Agent>,
+}
+
+impl Session {
+  /// Fits the effort to the current model (after a start or a model
+  /// switch): the level in use, else the one asked for, moved to a level
+  /// the model takes; None for a model without levels.
+  pub fn fit_effort(&mut self) {
+    let levels = crate::models::info(&self.model).levels;
+    self.effort = self
+      .effort
+      .or(self.effort_wanted)
+      .and_then(|e| crate::effort::Effort::clamp(e, &levels));
+  }
+
+  /// The request options with the effort in use.
+  pub fn request_options(&self) -> Options {
+    Options {
+      effort: self.effort,
+      ..self.turn.request.clone()
+    }
+  }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -177,7 +204,7 @@ pub async fn run_turn(
   messages: &[Message],
   tools: Option<&Value>,
 ) -> Result<Turn> {
-  run_turn_with(session, messages, tools, &session.turn.request).await
+  run_turn_with(session, messages, tools, &session.request_options()).await
 }
 
 /// Like [`run_turn`], with other request options.
