@@ -962,7 +962,7 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # line), "always" (after every answer in the chat too) or "never".
 # footer = "always"
 
-# Helper agents (agent mode in a git repository; see docs/subagents.md).
+# Helper agents (in a git repository; see docs/subagents.md).
 # Where their workspaces live (default: the "workspaces" folder in chook's
 # data folder):
 # workspaces_dir = "~/chook-workspaces"

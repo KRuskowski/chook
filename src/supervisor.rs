@@ -314,7 +314,7 @@ fn base_command(spec: &LaunchSpec) -> std::io::Result<Command> {
 }
 
 /// Linux: the helper applies Landlock to itself before it starts any
-/// thread, exactly like `chook -a` does, confined to its clone and its
+/// thread, exactly like chook itself does, confined to its clone and its
 /// data folder.
 #[cfg(target_os = "linux")]
 struct SelfLandlock;

@@ -880,7 +880,7 @@ impl Agent {
     let indent = "   ";
     let target = match p.located {
       Some(l) if p.class.has_paths() => format!("{} of {}", p.class, l.shown),
-      _ => format!("{} calls", p.class),
+      _ => format!("{} call", p.class),
     };
     if !self.legend_shown {
       self.legend_shown = true;

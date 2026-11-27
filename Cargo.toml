@@ -92,9 +92,9 @@ chook talks to any service that speaks the OpenAI chat completions \
 interface: OpenAI, Anthropic, Google Gemini, Mistral, DeepSeek, Groq, xAI, \
 OpenRouter, Together AI, a local Ollama, or a company gateway. Ask a single \
 question from the shell, pipe text into it, or chat interactively with \
-Markdown rendering and syntax highlighting. An optional agent mode lets \
-the model read and edit files in one folder, with every change shown for \
-approval first."""
+Markdown rendering and syntax highlighting. The model can read and edit \
+the files of the folder chook runs in; modes and rules decide what needs \
+your approval, and on Linux the kernel locks chook into that folder."""
 assets = [
   ["target/release/chook", "usr/bin/", "755"],
   ["target/generated/chook.1", "usr/share/man/man1/", "644"],

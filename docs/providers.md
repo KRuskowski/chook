@@ -68,7 +68,7 @@ key_store = "file"
 
 A stored key comes last: `key`, `key_env`, `key_file` and `key_cmd` win over it, so existing setups behave exactly as before. If `OPENAI_API_KEY` is set, `chook --login openai` stores the key but says that the variable is used first. `chook --providers` shows stored keys as `✓ stored (keyring)` or `✓ stored (file)`, without unlocking the keyring and without showing the key.
 
-In agent mode on Linux, chook locks itself into the project folder before the chat starts (see [agent.md](agent.md)), so it can no longer write its config folder. `/login` there uses the new key for the rest of the session only and tells you to run `chook --login` in a terminal to keep it; `/logout` asks you to do the same.
+On Linux, chook locks itself into the project folder before the chat starts (see [permissions.md](permissions.md#the-sandbox)), so it can no longer write its config folder itself. `/login` then hands the key and the settings to chook's supervisor process, which keeps them as usual. `/logout` asks you to run `chook --logout` in a terminal instead. With `network = "provider"` (the default), a locked chat can only reach its own provider's port, so logging in to a server on another port works only from a new chook.
 
 ## Built-in providers
 

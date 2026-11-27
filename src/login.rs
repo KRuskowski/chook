@@ -666,7 +666,7 @@ pub fn logout(
 ) -> Result<bool> {
   if env.locked {
     bail!(
-      "this session is locked down (agent mode), so chook cannot change \
+      "this session is locked down (the sandbox lock), so chook cannot change \
        stored keys; run `chook --logout{}` in a terminal",
       wanted.map(|n| format!(" {n}")).unwrap_or_default()
     );

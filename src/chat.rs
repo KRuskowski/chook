@@ -55,7 +55,7 @@ pub struct Session {
   pub model_given: bool,
   /// Like `model_given`, for the system prompt (-s).
   pub system_given: bool,
-  /// File tools, when chook was started in agent mode.
+  /// File tools, unless chook was started with `--chat`.
   pub agent: Option<crate::agent::Agent>,
 }
 
