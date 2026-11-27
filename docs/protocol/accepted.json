@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A request that starts work in the background.",
+  "properties": {
+    "queued": {
+      "description": "It waits behind a turn that is still running.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "queued"
+  ],
+  "title": "Accepted",
+  "type": "object"
+}

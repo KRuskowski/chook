@@ -17,3 +17,7 @@ schema = ["dep:schemars"]
 serde.workspace = true
 serde_json.workspace = true
 schemars = { workspace = true, optional = true }
+
+[[example]]
+name = "schema"
+required-features = ["schema"]

@@ -171,7 +171,6 @@ impl Engine {
       last: None,
       shared: Arc::clone(&shared),
     };
-    st.publish_status();
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     shared.sink.emit(Event::SessionStarted {
       id: st.conv.id.clone(),
@@ -180,6 +179,7 @@ impl Engine {
       messages: st.conv.messages.len() as u64,
       notes: intro,
     });
+    st.publish_status();
     let task = tokio::spawn(async move {
       while let Some(job) = rx.recv().await {
         job(&mut st).await;

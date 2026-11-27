@@ -1,0 +1,37 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "effort": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "model": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "model"
+  ],
+  "title": "SetModelParams",
+  "type": "object"
+}

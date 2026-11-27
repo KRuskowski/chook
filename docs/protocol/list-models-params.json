@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "refresh": {
+      "default": false,
+      "description": "Ask the provider again even after a failure.",
+      "type": "boolean"
+    },
+    "wait_secs": {
+      "default": null,
+      "description": "Seconds to wait for the provider's list (default 90).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "ListModelsParams",
+  "type": "object"
+}

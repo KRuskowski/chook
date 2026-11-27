@@ -1,0 +1,637 @@
+//! `chook serve --stdio`: the engine as a JSON-RPC 2.0 server on stdin
+//! and stdout, for programs that drive chook (a desktop app, a script,
+//! the supervisor running a helper agent).
+//!
+//! Framing: one JSON-RPC message per line, compact UTF-8 JSON ended by
+//! `\n`. JSON text never contains a raw line break (they are escaped in
+//! strings), so a line is always a whole message; any language reads it
+//! with its standard line reader and JSON parser, and the stream can be
+//! watched and replayed with ordinary text tools. LSP-style
+//! `Content-Length` headers would buy nothing here and cost every client a
+//! framing parser.
+//!
+//! Like agent mode in the terminal, the process loads the config and the
+//! key and locks itself in with Landlock before the async runtime starts;
+//! only then does it read the first message, which must be `initialize`.
+//! Events go out as `event` notifications; stderr is a log (the agent
+//! status line at the start, `error:` lines for failed turns).
+//!
+//! See docs/protocol.md for the methods and events.
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chook_core::engine::{Engine, Opening, Start};
+use chook_core::events::Sink;
+use chook_protocol::{
+  self as p, Event, Message, Notification, PROTOCOL_VERSION, Response,
+  RpcError, error_code, method,
+};
+use clap::Parser;
+use futures_util::future::BoxFuture;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::Cli;
+use crate::permissions::Mode;
+
+/// How long `initialize` waits for the provider's model list.
+const MODELS_WAIT: Duration = Duration::from_secs(20);
+/// `model/list` waits this long unless told otherwise.
+const LIST_WAIT: Duration = Duration::from_secs(90);
+
+/// The first argument that starts the server.
+pub const ARG: &str = "serve";
+
+/// `chook serve`: the options of a session, without the ones for the
+/// terminal.
+#[derive(Debug, Parser)]
+#[command(
+  name = "chook serve",
+  about = "Run chook's engine as a JSON-RPC 2.0 server on stdin and stdout \
+           (one message per line); see docs/protocol.md"
+)]
+pub struct ServeArgs {
+  /// Speak JSON-RPC on stdin and stdout (the only transport so far).
+  #[arg(long, required = true)]
+  pub stdio: bool,
+
+  /// Model to use (default: the provider's default model).
+  #[arg(short, long, env = "CHOOK_MODEL")]
+  pub model: Option<String>,
+
+  /// Provider to use (see chook --providers).
+  #[arg(short, long)]
+  pub provider: Option<String>,
+
+  /// Use this OpenAI-compatible URL directly; the key comes from
+  /// CHOOK_API_KEY.
+  #[arg(long, env = "CHOOK_URL")]
+  pub url: Option<String>,
+
+  /// System prompt for the whole conversation.
+  #[arg(short, long)]
+  pub system: Option<String>,
+
+  /// low, medium, high, xhigh or max.
+  #[arg(short, long, value_enum, value_name = "LEVEL")]
+  pub effort: Option<crate::effort::Effort>,
+
+  /// Ask for the model's reasoning (sent as reasoning_delta events).
+  #[arg(long)]
+  pub reasoning: bool,
+
+  /// Sampling temperature.
+  #[arg(short, long)]
+  pub temperature: Option<f32>,
+
+  /// Upper limit for the length of an answer, in tokens.
+  #[arg(long)]
+  pub max_tokens: Option<u32>,
+
+  /// Continue the most recent conversation.
+  #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+  pub continue_last: bool,
+
+  /// Resume the conversation with this ID.
+  #[arg(short = 'r', long, value_name = "ID")]
+  pub resume: Option<String>,
+
+  /// A plain chat without file tools.
+  #[arg(long)]
+  pub chat: bool,
+
+  /// chat, plan, ask, auto-edit (the default) or yolo.
+  #[arg(long, value_enum, value_name = "MODE", conflicts_with = "yes")]
+  pub mode: Option<Mode>,
+
+  /// The folder the model works in (default: the current folder).
+  #[arg(long, value_name = "DIR")]
+  pub root: Option<std::path::PathBuf>,
+
+  /// Nothing asks: the same as --mode yolo.
+  #[arg(short, long)]
+  pub yes: bool,
+
+  /// Allow without asking, e.g. `edit:src/**` (repeatable).
+  #[arg(long = "allow", value_name = "RULE")]
+  pub allow_rules: Vec<String>,
+
+  /// Ask first (repeatable).
+  #[arg(long = "ask", value_name = "RULE")]
+  pub ask_rules: Vec<String>,
+
+  /// Never allow (repeatable).
+  #[arg(long = "deny", value_name = "RULE")]
+  pub deny_rules: Vec<String>,
+
+  /// Let the model read files that look like secrets.
+  #[arg(long)]
+  pub allow_secrets: bool,
+
+  /// Do not apply the Linux kernel lock (Landlock); for debugging.
+  #[arg(long)]
+  pub no_lockdown: bool,
+}
+
+impl ServeArgs {
+  /// The same session options as the command line's.
+  fn into_cli(self) -> Cli {
+    let mut cli = Cli::parse_from(["chook"]);
+    cli.model = self.model;
+    cli.provider = self.provider;
+    cli.url = self.url;
+    cli.system = self.system;
+    cli.effort = self.effort;
+    cli.reasoning = self.reasoning;
+    cli.temperature = self.temperature;
+    cli.max_tokens = self.max_tokens;
+    cli.continue_last = self.continue_last;
+    cli.resume = self.resume.map(Some);
+    cli.chat = self.chat;
+    cli.mode = self.mode;
+    cli.root = self.root;
+    cli.yes = self.yes;
+    cli.allow_rules = self.allow_rules;
+    cli.ask_rules = self.ask_rules;
+    cli.deny_rules = self.deny_rules;
+    cli.allow_secrets = self.allow_secrets;
+    cli.no_lockdown = self.no_lockdown;
+    cli.quiet = true;
+    cli
+  }
+}
+
+/// `chook serve ...`; `args` are the arguments after `serve`.
+pub fn main(args: Vec<std::ffi::OsString>) -> ExitCode {
+  let mut all = vec![std::ffi::OsString::from("chook serve")];
+  all.extend(args);
+  let parsed = match ServeArgs::try_parse_from(all) {
+    Ok(a) => a,
+    Err(e) => e.exit(),
+  };
+  match start(parsed.into_cli()) {
+    Ok(code) => code,
+    Err(e) => {
+      eprintln!("error: {e:#}");
+      ExitCode::FAILURE
+    }
+  }
+}
+
+/// Loads the config and the key, sets up the file tools and the lock (in
+/// this order, while the process has a single thread), then serves.
+fn start(cli: Cli) -> Result<ExitCode> {
+  crate::trace::init();
+  let file_config = crate::config::load_file_config()?;
+  crate::models::install(&file_config.models);
+  let provider = crate::config::Provider::load(crate::config::Overrides {
+    provider: cli.provider.clone(),
+    url: cli.url.clone(),
+    model: cli.model.clone(),
+    system: cli.system.clone(),
+  })?;
+  let start = if cli.continue_last {
+    Start::Last
+  } else {
+    match &cli.resume {
+      Some(Some(id)) => Start::Id(id.clone()),
+      _ => Start::New,
+    }
+  };
+  let model = provider.model.clone().or_else(|| match &start {
+    Start::New | Start::Pick => None,
+    Start::Last => crate::store::last_model(&provider.name),
+    Start::Id(id) => crate::store::model_of(id, &provider.name),
+  });
+  let Some(model) = model else {
+    bail!(
+      "provider `{}` has no default model; pass -m (see `chook -l`)",
+      provider.name
+    );
+  };
+  let agent = if cli.chat_only(&file_config) {
+    None
+  } else {
+    Some(crate::start_tools(&cli, &provider, &model, &file_config)?)
+  };
+  // The log: how the engine is confined, as the terminal shows it.
+  if let Some(a) = &agent {
+    eprintln!("{}", a.status());
+  }
+  let effort = cli.effort.or_else(|| {
+    file_config
+      .providers
+      .get(&provider.name)
+      .and_then(|p| p.effort)
+      .or(file_config.effort)
+  });
+  let session = crate::build_session(&cli, provider, model, effort, agent)?;
+  let opening = Opening {
+    start,
+    one_shot: false,
+    quiet: true,
+  };
+  let reasoning = cli.reasoning;
+  crate::runtime()?.block_on(serve(session, opening, reasoning))
+}
+
+/// What the writer task puts on stdout.
+enum Out {
+  Line(String),
+  /// Everything before this is written; stop.
+  Close,
+}
+
+fn line(msg: &impl Serialize) -> Out {
+  Out::Line(serde_json::to_string(msg).unwrap_or_default())
+}
+
+/// Writes everything, in order, one message per line. Events wait in the
+/// channel until the `initialize` answer is out.
+fn writer(mut rx: mpsc::UnboundedReceiver<Out>) -> std::thread::JoinHandle<()> {
+  std::thread::spawn(move || {
+    let stdout = std::io::stdout();
+    while let Some(out) = rx.blocking_recv() {
+      match out {
+        Out::Line(text) => {
+          let mut lock = stdout.lock();
+          if writeln!(lock, "{text}").and_then(|_| lock.flush()).is_err() {
+            return;
+          }
+        }
+        Out::Close => return,
+      }
+    }
+  })
+}
+
+async fn serve(
+  session: chook_core::chat::Session,
+  opening: Opening,
+  reasoning: bool,
+) -> Result<ExitCode> {
+  let (out_tx, out_rx) = mpsc::unbounded_channel::<Out>();
+  let writer = writer(out_rx);
+  let mut lines = BufReader::new(tokio::io::stdin()).lines();
+
+  // Nothing but `initialize` first.
+  let init = loop {
+    let Some(text) = lines.next_line().await.context("cannot read stdin")?
+    else {
+      return Ok(ExitCode::SUCCESS);
+    };
+    if text.trim().is_empty() {
+      continue;
+    }
+    match serde_json::from_str::<Message>(&text) {
+      Ok(Message::Request(r)) if r.method == method::INITIALIZE => break r,
+      Ok(Message::Request(r)) => {
+        let _ = out_tx.send(line(&Response::error(
+          Some(r.id),
+          error_code::NOT_INITIALIZED,
+          "send initialize first",
+        )));
+      }
+      Ok(_) => {}
+      Err(e) => {
+        let _ = out_tx.send(line(&Response::error(
+          None,
+          error_code::PARSE_ERROR,
+          format!("not a JSON-RPC message: {e}"),
+        )));
+      }
+    }
+  };
+  let params: p::InitializeParams =
+    match serde_json::from_value(init.params.clone()) {
+      Ok(p) => p,
+      Err(e) => {
+        let _ = out_tx.send(line(&Response::error(
+          Some(init.id),
+          error_code::INVALID_PARAMS,
+          format!("bad initialize params: {e}"),
+        )));
+        let _ = out_tx.send(Out::Close);
+        let _ = writer.join();
+        return Ok(ExitCode::FAILURE);
+      }
+    };
+  if params.protocol_version != PROTOCOL_VERSION {
+    let _ = out_tx.send(line(&Response::error(
+      Some(init.id),
+      error_code::INVALID_REQUEST,
+      format!(
+        "this chook speaks protocol version {PROTOCOL_VERSION}, not {}",
+        params.protocol_version
+      ),
+    )));
+    let _ = out_tx.send(Out::Close);
+    let _ = writer.join();
+    return Ok(ExitCode::FAILURE);
+  }
+
+  // Events are queued behind the initialize answer.
+  let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
+  let sink: Sink = std::sync::Arc::new(move |event| {
+    let _ = event_tx.send(event);
+  });
+  let (engine, task) = match Engine::start(session, opening, sink) {
+    Ok(started) => started,
+    Err(e) => {
+      let _ = out_tx.send(line(&Response::error(
+        Some(init.id),
+        error_code::FAILED,
+        format!("{e:#}"),
+      )));
+      let _ = out_tx.send(Out::Close);
+      let _ = writer.join();
+      return Err(e);
+    }
+  };
+  let (models, models_error) =
+    match engine.list_models(false, MODELS_WAIT).await {
+      Ok(list) => (list.models, None),
+      Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
+  let sandbox = engine.sandbox();
+  let result = p::InitializeResult {
+    protocol_version: PROTOCOL_VERSION,
+    server_version: env!("CARGO_PKG_VERSION").to_string(),
+    capabilities: p::Capabilities {
+      approvals: true,
+      helpers: sandbox.helpers,
+      reasoning,
+    },
+    models,
+    models_error,
+    status: engine.status(),
+    sandbox,
+  };
+  let _ = out_tx.send(line(&Response::ok(
+    init.id,
+    serde_json::to_value(result).unwrap_or_default(),
+  )));
+  let forward = {
+    let out_tx = out_tx.clone();
+    tokio::spawn(async move {
+      while let Some(event) = event_rx.recv().await {
+        if let Event::TurnFinished(s) = &event
+          && let Some(e) = &s.error
+        {
+          eprintln!("error: {e}");
+        }
+        let _ = out_tx.send(line(&Notification::event(&event)));
+      }
+    })
+  };
+
+  loop {
+    let text = match lines.next_line().await {
+      Ok(Some(text)) => text,
+      Ok(None) | Err(_) => break,
+    };
+    if text.trim().is_empty() {
+      continue;
+    }
+    let request = match serde_json::from_str::<Message>(&text) {
+      Ok(Message::Request(r)) => r,
+      // Notifications and responses from the client mean nothing yet.
+      Ok(_) => continue,
+      Err(e) => {
+        let _ = out_tx.send(line(&Response::error(
+          None,
+          error_code::PARSE_ERROR,
+          format!("not a JSON-RPC message: {e}"),
+        )));
+        continue;
+      }
+    };
+    if request.method == method::SHUTDOWN {
+      // A turn that waits (for an approval, say) would hold up the end.
+      engine.cancel();
+      let _ = engine.shutdown().await;
+      // The events of the shutdown go out before its answer.
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      let _ = out_tx.send(line(&Response::ok(request.id, json!({}))));
+      break;
+    }
+    let id = request.id.clone();
+    let reply = dispatch(&engine, &request.method, request.params);
+    let out_tx = out_tx.clone();
+    tokio::spawn(async move {
+      let response = match reply.await {
+        Ok(value) => Response::ok(id, value),
+        Err(e) => Response {
+          jsonrpc: p::JSONRPC.to_string(),
+          id: Some(id),
+          result: None,
+          error: Some(e),
+        },
+      };
+      let _ = out_tx.send(line(&response));
+    });
+  }
+  engine.cancel();
+  let _ = engine.shutdown().await;
+  drop(engine);
+  let _ = task.await;
+  let _ = tokio::time::timeout(Duration::from_secs(2), forward).await;
+  let _ = out_tx.send(Out::Close);
+  let _ = tokio::task::spawn_blocking(move || writer.join()).await;
+  Ok(ExitCode::SUCCESS)
+}
+
+type Reply = BoxFuture<'static, Result<Value, RpcError>>;
+
+fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
+  RpcError {
+    code,
+    message: message.into(),
+    data: None,
+  }
+}
+
+fn params<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
+  let value = if value.is_null() { json!({}) } else { value };
+  serde_json::from_value(value)
+    .map_err(|e| rpc_error(error_code::INVALID_PARAMS, format!("{e}")))
+}
+
+fn value<T: Serialize>(v: T) -> Result<Value, RpcError> {
+  serde_json::to_value(v)
+    .map_err(|e| rpc_error(error_code::INTERNAL_ERROR, format!("{e}")))
+}
+
+fn failed(e: anyhow::Error) -> RpcError {
+  rpc_error(error_code::FAILED, format!("{e:#}"))
+}
+
+fn ready(r: Result<Value, RpcError>) -> Reply {
+  Box::pin(async move { r })
+}
+
+/// Runs a method. The engine command is issued right here, before the
+/// returned future is polled, so commands keep the order they came in.
+fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
+  macro_rules! with_params {
+    ($t:ty, |$p:ident| $body:expr) => {
+      match params::<$t>(raw) {
+        Ok($p) => $body,
+        Err(e) => ready(Err(e)),
+      }
+    };
+  }
+  macro_rules! later {
+    ($fut:expr) => {{
+      let fut = $fut;
+      Box::pin(async move { value(fut.await.map_err(failed)?) }) as Reply
+    }};
+  }
+  match name {
+    method::INITIALIZE => ready(Err(rpc_error(
+      error_code::INVALID_REQUEST,
+      "already initialized",
+    ))),
+    method::STATUS => ready(value(engine.status())),
+    method::SESSION_NEW => later!(engine.new_session()),
+    method::SESSION_RESUME => {
+      with_params!(p::ResumeParams, |p| later!(engine.resume(p.id)))
+    }
+    method::SESSION_LIST => later!(engine.list_sessions()),
+    method::SESSION_RENAME => {
+      with_params!(p::RenameParams, |p| later!(engine.rename(p.name)))
+    }
+    method::TURN_SEND => with_params!(p::SendParams, |p| {
+      if p.text.trim().is_empty() {
+        ready(Err(rpc_error(
+          error_code::INVALID_PARAMS,
+          "the text is empty",
+        )))
+      } else {
+        ready(value(engine.send_message(p.text)))
+      }
+    }),
+    method::TURN_RETRY => ready(value(engine.retry())),
+    method::TURN_CANCEL => {
+      engine.cancel();
+      ready(Ok(json!({})))
+    }
+    method::APPROVAL_ANSWER => with_params!(p::AnswerParams, |p| {
+      ready(
+        engine
+          .answer_approval(p.id, p.decision, p.reason)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
+    method::MODEL_LIST => with_params!(p::ListModelsParams, |p| {
+      let engine = engine.clone();
+      let wait = p.wait_secs.map(Duration::from_secs).unwrap_or(LIST_WAIT);
+      Box::pin(async move {
+        value(engine.list_models(p.refresh, wait).await.map_err(failed)?)
+      })
+    }),
+    method::MODEL_SET => with_params!(p::SetModelParams, |p| {
+      later!(engine.set_model(p.model, p.effort.map(Into::into)))
+    }),
+    method::EFFORT_SET => with_params!(p::SetEffortParams, |p| {
+      later!(engine.set_effort(p.effort.into()))
+    }),
+    method::MODE_SET => with_params!(p::SetModeParams, |p| {
+      later!(engine.set_mode(p.mode.into()))
+    }),
+    method::HELPERS_LIST => {
+      ready(engine.list_helpers().map_err(failed).and_then(value))
+    }
+    method::HELPERS_MERGE => with_params!(p::HelperParams, |p| {
+      let fut = engine.merge_helper(p.name);
+      Box::pin(
+        async move { value(p::Changed::note(fut.await.map_err(failed)?)) },
+      )
+    }),
+    method::HELPERS_DROP => with_params!(p::HelperParams, |p| {
+      ready(engine.drop_helper(&p.name).map_err(failed).and_then(value))
+    }),
+    method::HELPERS_EVENTS => with_params!(p::HelperEventsParams, |p| {
+      let limit = p.limit.unwrap_or(50) as usize;
+      ready(
+        engine
+          .helper_events(&p.name, limit)
+          .map(|events| p::HelperEvents { events })
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    other => ready(Err(rpc_error(
+      error_code::METHOD_NOT_FOUND,
+      format!("no method `{other}`"),
+    ))),
+  }
+}
+
+/// True when the command line asks for the server: `chook serve` followed
+/// by nothing or by options (`chook serve me a joke` is still a question).
+pub fn wanted(args: &[std::ffi::OsString]) -> bool {
+  args.get(1).is_some_and(|a| a == ARG)
+    && args
+      .get(2)
+      .is_none_or(|a| a.to_string_lossy().starts_with('-'))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
+    args.iter().map(Into::into).collect()
+  }
+
+  #[test]
+  fn serve_is_recognised_only_with_options() {
+    assert!(wanted(&os(&["chook", "serve", "--stdio"])));
+    assert!(wanted(&os(&["chook", "serve"])));
+    assert!(!wanted(&os(&["chook", "serve", "me", "a", "joke"])));
+    assert!(!wanted(&os(&["chook", "--", "serve"])));
+    assert!(!wanted(&os(&["chook", "hi"])));
+  }
+
+  #[test]
+  fn serve_options_parse_and_map_to_the_session() {
+    let args = ServeArgs::try_parse_from([
+      "chook serve",
+      "--stdio",
+      "-m",
+      "m",
+      "--mode",
+      "ask",
+      "--root",
+      "/x",
+      "--allow",
+      "edit:src/**",
+    ])
+    .unwrap();
+    let cli = args.into_cli();
+    assert_eq!(cli.model.as_deref(), Some("m"));
+    assert_eq!(cli.mode, Some(Mode::Ask));
+    assert_eq!(cli.allow_rules, ["edit:src/**"]);
+    assert!(cli.quiet);
+    assert!(
+      ServeArgs::try_parse_from(["chook serve"]).is_err(),
+      "--stdio"
+    );
+  }
+
+  #[test]
+  fn unknown_methods_and_bad_params_are_errors() {
+    let e = params::<p::SendParams>(json!({"txt": 1})).unwrap_err();
+    assert_eq!(e.code, error_code::INVALID_PARAMS);
+    let ok = params::<p::ResumeParams>(Value::Null).unwrap();
+    assert_eq!(ok.id, None);
+  }
+}

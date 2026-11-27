@@ -1,0 +1,994 @@
+{
+  "$defs": {
+    "ApprovalRequest": {
+      "description": "Something waiting for the user's yes.",
+      "properties": {
+        "answers": {
+          "description": "The answers that make sense here.",
+          "items": {
+            "$ref": "#/$defs/Decision"
+          },
+          "type": "array"
+        },
+        "class": {
+          "description": "The permission class: read, write, edit, spawn, merge, ...",
+          "type": "string"
+        },
+        "diff": {
+          "default": "",
+          "description": "The diff (or the task of a helper); may be empty.",
+          "type": "string"
+        },
+        "id": {
+          "description": "What `approval/answer` refers to.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "permanent_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permanent_rule": {
+          "default": null,
+          "description": "The rule a `p` answer writes, and the file it goes to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_rule": {
+          "default": null,
+          "description": "The session rule an `s` answer adds, e.g. `allow edit:calc.py`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "default": "",
+          "description": "e.g. `Edit calc.py (+1 -1)`; may be empty.",
+          "type": "string"
+        },
+        "target": {
+          "description": "What an `s` answer allows, e.g. `edit of calc.py` or `merge call`.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The call, e.g. `edit_file calc.py`.",
+          "type": "string"
+        },
+        "verb": {
+          "description": "The question, e.g. `apply?`, `read?`, `merge?`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "verb",
+        "class",
+        "target",
+        "answers"
+      ],
+      "type": "object"
+    },
+    "Budget": {
+      "description": "Spend and limit of the key, when the provider reports them.",
+      "properties": {
+        "max": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spend": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Decision": {
+      "description": "The answer to an approval request. The short forms are what the\nterminal UI's prompt takes and are accepted as well.",
+      "oneOf": [
+        {
+          "const": "yes",
+          "description": "`y`: yes, this once.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "`s`: yes, and to this kind of call on this file for the session.",
+          "type": "string"
+        },
+        {
+          "const": "permanent",
+          "description": "`p`: yes, and add a permanent rule to the user's config file.",
+          "type": "string"
+        },
+        {
+          "const": "no",
+          "description": "`n`: no (a reason may come along).",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "`d`: no, and tell the model why (the reason).",
+          "type": "string"
+        },
+        {
+          "const": "quit",
+          "description": "`q`: no, and stop the whole turn.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "Nobody can be asked (no terminal, no user at the client). The model\nis told that the user has to allow such changes beforehand.",
+          "type": "string"
+        }
+      ]
+    },
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "Event": {
+      "description": "What the engine reports while it works. Sent as the params of an\n`event` notification, tagged by `type`. Clients ignore types they do\nnot know.",
+      "oneOf": [
+        {
+          "description": "A conversation is ready: at the start, after `session/new` and\nafter `session/resume`. `notes` are lines for under the banner (the\nagent status, the recap of a resumed conversation).",
+          "properties": {
+            "id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "messages": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "notes": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "resumed": {
+              "type": "boolean"
+            },
+            "title": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "session_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "resumed",
+            "messages"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The user's message, as it went into the conversation.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "user_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A request to the model started (the terminal UI shows a spinner).",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "type": {
+              "const": "request_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model started writing a tool call.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_preparing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A piece of the model's reasoning.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning_delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A piece of the answer, as Markdown.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "assistant_delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The request ended (the answer of this round is complete).",
+          "properties": {
+            "interrupted": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "request_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "interrupted"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A round of tool calls begins.",
+          "properties": {
+            "count": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "tools_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "count"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The round of tool calls is over.",
+          "properties": {
+            "type": {
+              "const": "tools_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A line of work: a tool call (`step` false) or a step under the one\nbefore it, such as writing an approved change.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "step": {
+              "default": false,
+              "type": "boolean"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "tool",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The line's final form: `title` (the call), `detail` (its result).",
+          "properties": {
+            "detail": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/Outcome"
+            },
+            "title": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tool": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "tool_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The line goes away without a final form (a diff follows).",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_cleared",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A change that is applied without asking, shown as it happens.",
+          "properties": {
+            "diff": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "const": "change_shown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "summary",
+            "diff"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApprovalRequest",
+          "description": "The engine waits for `approval/answer`.",
+          "properties": {
+            "type": {
+              "const": "approval_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An approval request was answered (by the client or by a cancel).",
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/Decision"
+            },
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "approval_resolved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TurnSummary",
+          "description": "The turn is over.",
+          "properties": {
+            "type": {
+              "const": "turn_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Status",
+          "description": "Model, effort, mode, budget, cost or helpers changed.",
+          "properties": {
+            "type": {
+              "const": "status_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A helper's line changed: queued, running, or finished with `text`.",
+          "properties": {
+            "model": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Outcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "state": {
+              "$ref": "#/$defs/HelperState"
+            },
+            "text": {
+              "default": null,
+              "description": "The final line once it finished, e.g. `x finished · 1 file\nchanged`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "helper_update",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "workspace",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An event of a helper agent, as that helper's own engine sent it.",
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/Event"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "helper",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "workspace",
+            "event"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something to tell the user.",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/NoticeKind"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "notice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something went wrong outside a turn.",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HelperState": {
+      "description": "The state of a helper agent.",
+      "enum": [
+        "created",
+        "queued",
+        "running",
+        "done",
+        "failed",
+        "timeout",
+        "interrupted",
+        "merged"
+      ],
+      "type": "string"
+    },
+    "Mode": {
+      "description": "What the model may do without asking.",
+      "oneOf": [
+        {
+          "const": "chat",
+          "description": "No file tools are offered.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Read-only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Every change asks first.",
+          "type": "string"
+        },
+        {
+          "const": "auto-edit",
+          "description": "Changes inside the project are applied without asking.",
+          "type": "string"
+        },
+        {
+          "const": "yolo",
+          "description": "Nothing asks (deny rules and the sandbox still apply).",
+          "type": "string"
+        }
+      ]
+    },
+    "NoticeKind": {
+      "description": "The kind of a [`Event::Notice`].",
+      "oneOf": [
+        {
+          "const": "note",
+          "description": "Information, shown dim in the terminal UI.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something worth attention (yellow).",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed (red).",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "A short line from an approval prompt (rule added, ...).",
+          "type": "string"
+        }
+      ]
+    },
+    "Outcome": {
+      "description": "How a piece of work ended.",
+      "oneOf": [
+        {
+          "enum": [
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Not carried out (declined, not allowed, stopped).",
+          "type": "string"
+        }
+      ]
+    },
+    "Status": {
+      "description": "What the session looks like now.",
+      "properties": {
+        "budget": {
+          "$ref": "#/$defs/Budget",
+          "default": {
+            "max": null,
+            "spend": null
+          }
+        },
+        "busy": {
+          "description": "A turn is running.",
+          "type": "boolean"
+        },
+        "conversation": {
+          "default": null,
+          "description": "The current conversation, once it has been saved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The effort in use; none for models without levels."
+        },
+        "effort_wanted": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level asked for (flag or config) before it was fitted."
+        },
+        "helpers": {
+          "default": [],
+          "description": "Helpers of this session that are queued or running, by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "last": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tokens and time of the last complete answer."
+        },
+        "mode": {
+          "$ref": "#/$defs/Mode"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "session_cost": {
+          "default": null,
+          "description": "What this session's answers cost so far, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "The session has file tools at all (false after `--chat`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "provider",
+        "mode",
+        "tools",
+        "busy"
+      ],
+      "type": "object"
+    },
+    "TurnOutcome": {
+      "description": "How a turn ended.",
+      "oneOf": [
+        {
+          "const": "answer",
+          "description": "The model answered.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "Cancelled (`turn/cancel`, Ctrl+C).",
+          "type": "string"
+        },
+        {
+          "const": "quit",
+          "description": "`q` at an approval prompt.",
+          "type": "string"
+        },
+        {
+          "const": "rounds",
+          "description": "Too many rounds of tool calls without a final answer.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "The request failed; see `error`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TurnSummary": {
+      "description": "The end of a turn.",
+      "properties": {
+        "added": {
+          "default": false,
+          "description": "Something was added to the conversation.",
+          "type": "boolean"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget",
+          "default": {
+            "max": null,
+            "spend": null
+          },
+          "description": "Spend and budget of the key, including this turn."
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interrupted": {
+          "default": false,
+          "description": "The answer was cut off.",
+          "type": "boolean"
+        },
+        "max_rounds": {
+          "default": 0,
+          "description": "Rounds of tool calls the turn may take at most.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "nothing": {
+          "default": false,
+          "description": "Nothing at all came back (stopped or failed before the answer\nbegan): the question was taken out of the conversation again.",
+          "type": "boolean"
+        },
+        "outcome": {
+          "$ref": "#/$defs/TurnOutcome"
+        },
+        "retry": {
+          "default": false,
+          "description": "The turn was a retry; with `nothing`, the old answer was kept.",
+          "type": "boolean"
+        },
+        "returned": {
+          "default": null,
+          "description": "The question that was taken back out, for the client's input box.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage"
+        }
+      },
+      "required": [
+        "outcome",
+        "model",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "Usage": {
+      "description": "Tokens, cost and time of a turn (all of its requests together).",
+      "properties": {
+        "cache_read": {
+          "default": null,
+          "description": "Prompt tokens that came from the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write": {
+          "default": null,
+          "description": "Prompt tokens added to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completion_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "default": null,
+          "description": "Dollars, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "events": {
+      "items": {
+        "$ref": "#/$defs/Event"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "events"
+  ],
+  "title": "HelperEvents",
+  "type": "object"
+}

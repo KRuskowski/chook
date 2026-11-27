@@ -1,0 +1,439 @@
+//! A reference client for `chook serve --stdio`: starts the real binary
+//! against a mock OpenAI-compatible server, speaks JSON-RPC 2.0 to it one
+//! line at a time, and goes through a whole turn: initialize, send a
+//! message, receive streamed deltas, answer the approval request for a
+//! file write, and get `turn_finished` with the token counts.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// How long any single step may take.
+const STEP: Duration = Duration::from_secs(30);
+
+/// The bodies of the chat requests the mock got.
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+/// A mock provider: the first answer writes a file with a tool call, the
+/// one after the tool result is streamed text.
+fn mock_provider() -> (String, Seen) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+  let log = Arc::clone(&seen);
+  thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      let log = Arc::clone(&log);
+      thread::spawn(move || serve(stream, &log));
+    }
+  });
+  (url, seen)
+}
+
+fn serve(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
+  let mut reader = BufReader::new(stream.try_clone().unwrap());
+  let mut first = String::new();
+  if reader.read_line(&mut first).is_err() {
+    return;
+  }
+  let mut len = 0;
+  loop {
+    let mut h = String::new();
+    if reader.read_line(&mut h).is_err() {
+      return;
+    }
+    let h = h.trim_end();
+    if h.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = h.split_once(':')
+      && k.eq_ignore_ascii_case("content-length")
+    {
+      len = v.trim().parse().unwrap_or(0);
+    }
+  }
+  let mut body = vec![0; len];
+  if reader.read_exact(&mut body).is_err() {
+    return;
+  }
+  if first.starts_with("GET /v1/models") {
+    let body = r#"{"object":"list","data":[{"id":"mock-a"},{"id":"mock-b"}]}"#;
+    let _ = write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    );
+    return;
+  }
+  let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+  log.lock().unwrap().push(req.clone());
+  let last_role = req["messages"]
+    .as_array()
+    .and_then(|m| m.last())
+    .map(|m| m["role"].as_str().unwrap_or("").to_string())
+    .unwrap_or_default();
+  let deltas: Vec<Value> = if last_role == "tool" {
+    ["Wrote ", "the ", "file."]
+      .map(|t| json!({"content": t}))
+      .to_vec()
+  } else {
+    vec![json!({"tool_calls": [{
+      "index": 0, "id": "call_w", "type": "function",
+      "function": {"name": "write_file", "arguments": json!({
+        "path": "notes.txt", "content": "from the engine\n"
+      }).to_string()}
+    }]})]
+  };
+  let _ = write!(
+    stream,
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+     Connection: close\r\n\r\n"
+  );
+  for d in deltas {
+    let chunk = json!({"choices": [{"index": 0, "delta": d}]});
+    let _ = write!(stream, "data: {chunk}\n\n");
+    let _ = stream.flush();
+    thread::sleep(Duration::from_millis(5));
+  }
+  let _ = write!(
+    stream,
+    "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
+     \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
+  );
+}
+
+/// The server process and the messages it sent, read on a thread.
+struct Server {
+  child: Child,
+  stdin: Option<ChildStdin>,
+  lines: Receiver<Value>,
+  next_id: i64,
+}
+
+impl Server {
+  fn start(home: &Path, project: &Path, url: &str) -> Server {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    cmd
+      .args(["serve", "--stdio", "--url", url, "-m", "mock-a"])
+      .args(["--mode", "ask"])
+      .env_clear()
+      .current_dir(project)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped());
+    for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
+    }
+    cmd
+      .env("HOME", home)
+      .env("USERPROFILE", home)
+      .env("APPDATA", home.join("appdata"))
+      .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+      .env("XDG_DATA_HOME", home.join("xdg-data"))
+      .env("CHOOK_CONFIG", home.join("config.toml"))
+      .env("CHOOK_API_KEY", "sk-test");
+    let mut child = cmd.spawn().expect("start chook serve");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+      for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let value: Value = serde_json::from_str(&line)
+          .unwrap_or_else(|e| panic!("not one JSON message: {line:?}: {e}"));
+        if tx.send(value).is_err() {
+          break;
+        }
+      }
+    });
+    Server {
+      stdin: child.stdin.take(),
+      child,
+      lines: rx,
+      next_id: 1,
+    }
+  }
+
+  /// Sends a request and returns its id.
+  fn send(&mut self, method: &str, params: Value) -> i64 {
+    let id = self.next_id;
+    self.next_id += 1;
+    let msg = json!({"jsonrpc": "2.0", "id": id, "method": method,
+                     "params": params});
+    let stdin = self.stdin.as_mut().unwrap();
+    writeln!(stdin, "{msg}").unwrap();
+    stdin.flush().unwrap();
+    id
+  }
+
+  fn next(&self) -> Value {
+    match self.lines.recv_timeout(STEP) {
+      Ok(v) => v,
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+    }
+  }
+
+  /// Reads until the response to `id`; the events on the way are kept.
+  fn response(&self, id: i64, events: &mut Vec<Value>) -> Value {
+    let deadline = Instant::now() + STEP;
+    loop {
+      assert!(Instant::now() < deadline, "no response to {id}");
+      let msg = self.next();
+      assert_eq!(msg["jsonrpc"], "2.0", "{msg}");
+      if msg["id"] == id {
+        return msg;
+      }
+      if msg["method"] == "event" {
+        events.push(msg["params"].clone());
+      }
+    }
+  }
+}
+
+impl Drop for Server {
+  fn drop(&mut self) {
+    // Only our own child, and only if it is still there.
+    if matches!(self.child.try_wait(), Ok(None)) {
+      let _ = self.child.kill();
+      let _ = self.child.wait();
+    }
+  }
+}
+
+fn scratch(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir()
+    .join(format!("chook-serve-{}-{name}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(dir.join("project")).unwrap();
+  dir
+}
+
+#[test]
+fn a_whole_turn_over_json_rpc() {
+  let (url, seen) = mock_provider();
+  let dir = scratch("turn");
+  let project = dir.join("project");
+  let mut server = Server::start(&dir, &project, &url);
+  let mut events = Vec::new();
+
+  // Anything before initialize is refused.
+  let early = server.send("status", json!({}));
+  let refused = server.response(early, &mut events);
+  assert_eq!(refused["error"]["code"], -32002, "{refused}");
+
+  let init = server.send(
+    "initialize",
+    json!({"protocol_version": 1, "client_name": "reference test"}),
+  );
+  let init = server.response(init, &mut events);
+  let result = &init["result"];
+  assert_eq!(result["protocol_version"], 1, "{init}");
+  assert_eq!(result["capabilities"]["approvals"], true);
+  let models: Vec<&str> = result["models"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|m| m["id"].as_str().unwrap())
+    .collect();
+  assert_eq!(models, ["mock-a", "mock-b"]);
+  assert_eq!(result["models"][0]["current"], true);
+  assert_eq!(result["status"]["mode"], "ask");
+  assert_eq!(result["status"]["model"], "mock-a");
+  let root = result["sandbox"]["root"].as_str().unwrap();
+  assert!(root.ends_with("project"), "{root}");
+  assert!(events.is_empty(), "no events before the answer: {events:?}");
+
+  let send = server.send("turn/send", json!({"text": "write the notes"}));
+  let accepted = server.response(send, &mut events);
+  assert_eq!(accepted["result"]["queued"], false, "{accepted}");
+
+  // Events until the turn is over; the approval is answered on the way.
+  let mut answered = false;
+  let deadline = Instant::now() + STEP;
+  let summary = loop {
+    assert!(Instant::now() < deadline, "the turn never finished");
+    let msg = server.next();
+    if msg.get("id").is_some() {
+      // The answer to approval/answer.
+      assert_eq!(msg["result"], json!({}), "{msg}");
+      continue;
+    }
+    assert_eq!(msg["method"], "event", "{msg}");
+    let event = msg["params"].clone();
+    events.push(event.clone());
+    match event["type"].as_str().unwrap() {
+      "approval_requested" => {
+        assert_eq!(event["class"], "write", "{event}");
+        assert_eq!(event["verb"], "apply?");
+        assert!(
+          event["diff"].as_str().unwrap().contains("+from the engine"),
+          "{event}"
+        );
+        assert!(
+          event["answers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("permanent"))
+        );
+        // Not yet written: the engine waits for the answer.
+        assert!(!project.join("notes.txt").exists());
+        server.send(
+          "approval/answer",
+          json!({"id": event["id"], "decision": "y"}),
+        );
+        answered = true;
+      }
+      "turn_finished" => break event,
+      _ => {}
+    }
+  };
+  assert!(answered, "no approval request in {events:#?}");
+  let kinds: Vec<&str> =
+    events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+  assert_eq!(kinds[0], "session_started", "{kinds:?}");
+  for kind in [
+    "user_message",
+    "request_started",
+    "tools_started",
+    "tool_finished",
+    "approval_resolved",
+    "request_finished",
+  ] {
+    assert!(kinds.contains(&kind), "{kind} missing: {kinds:?}");
+  }
+  let text: String = events
+    .iter()
+    .filter(|e| e["type"] == "assistant_delta")
+    .map(|e| e["text"].as_str().unwrap())
+    .collect();
+  assert_eq!(text, "Wrote the file.");
+  assert_eq!(
+    kinds.iter().filter(|k| **k == "assistant_delta").count(),
+    3,
+    "streamed in pieces"
+  );
+  let written = events
+    .iter()
+    .find(|e| e["type"] == "tool_finished" && e["tool"] == "write")
+    .expect("the write's line");
+  assert!(
+    written["detail"].as_str().unwrap().starts_with("Created"),
+    "{written}"
+  );
+
+  assert_eq!(summary["outcome"], "answer", "{summary}");
+  assert_eq!(summary["added"], true);
+  // Two requests of 3→4 tokens each.
+  assert_eq!(summary["usage"]["prompt_tokens"], 6, "{summary}");
+  assert_eq!(summary["usage"]["completion_tokens"], 8);
+  assert_eq!(
+    std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+    "from the engine\n"
+  );
+  // The model got the tool's result.
+  let reqs = seen.lock().unwrap().clone();
+  assert_eq!(reqs.len(), 2);
+  let tool = reqs[1]["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|m| m["role"] == "tool")
+    .unwrap()
+    .clone();
+  assert!(
+    tool["content"].as_str().unwrap().starts_with("Created"),
+    "{tool}"
+  );
+
+  // Status, a bad method, and the end.
+  let status = server.send("status", json!(null));
+  let status = server.response(status, &mut events);
+  assert_eq!(status["result"]["busy"], false, "{status}");
+  assert_eq!(status["result"]["last"]["prompt_tokens"], 6, "{status}");
+  let bad = server.send("no/such", json!({}));
+  assert_eq!(server.response(bad, &mut events)["error"]["code"], -32601);
+  let bye = server.send("shutdown", json!({}));
+  assert_eq!(server.response(bye, &mut events)["result"], json!({}));
+  let deadline = Instant::now() + STEP;
+  let status = loop {
+    if let Some(s) = server.child.try_wait().unwrap() {
+      break s;
+    }
+    assert!(Instant::now() < deadline, "chook serve did not exit");
+    thread::sleep(Duration::from_millis(50));
+  };
+  assert!(status.success());
+  let mut log = String::new();
+  server
+    .child
+    .stderr
+    .take()
+    .unwrap()
+    .read_to_string(&mut log)
+    .unwrap();
+  // The log starts with the agent status line, like a helper's.
+  assert!(log.starts_with("agent mode · root "), "{log}");
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_declined_write_is_not_applied_and_the_reason_reaches_the_model() {
+  let (url, seen) = mock_provider();
+  let dir = scratch("decline");
+  let project = dir.join("project");
+  let mut server = Server::start(&dir, &project, &url);
+  let mut events = Vec::new();
+  let init = server.send("initialize", json!({"protocol_version": 1}));
+  server.response(init, &mut events);
+  server.send("turn/send", json!({"text": "write the notes"}));
+  let deadline = Instant::now() + STEP;
+  loop {
+    assert!(Instant::now() < deadline);
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    match msg["params"]["type"].as_str().unwrap() {
+      "approval_requested" => {
+        server.send(
+          "approval/answer",
+          json!({"id": msg["params"]["id"], "decision": "d",
+                 "reason": "not now"}),
+        );
+      }
+      "turn_finished" => break,
+      _ => {}
+    }
+  }
+  assert!(!project.join("notes.txt").exists());
+  let reqs = seen.lock().unwrap().clone();
+  let tool = reqs[1]["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|m| m["role"] == "tool")
+    .unwrap()
+    .clone();
+  assert!(
+    tool["content"].as_str().unwrap().contains("not now"),
+    "{tool}"
+  );
+  // An unknown approval id is an error, not a hang.
+  let stale =
+    server.send("approval/answer", json!({"id": 99, "decision": "y"}));
+  let stale = server.response(stale, &mut events);
+  assert_eq!(stale["error"]["code"], -32000, "{stale}");
+  let bye = server.send("shutdown", json!({}));
+  server.response(bye, &mut events);
+  let _ = std::fs::remove_dir_all(&dir);
+}

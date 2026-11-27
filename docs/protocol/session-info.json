@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The current conversation, after it was started, resumed or renamed.",
+  "properties": {
+    "id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "messages": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "notes": {
+      "default": [],
+      "description": "What to tell the user (the recap of a resumed conversation, ...).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "title": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "messages"
+  ],
+  "title": "SessionInfo",
+  "type": "object"
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "id": {
+      "default": null,
+      "description": "The conversation; none for the most recent one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "ResumeParams",
+  "type": "object"
+}

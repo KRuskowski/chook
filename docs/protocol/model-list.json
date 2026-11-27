@@ -1,0 +1,127 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "ModelInfo": {
+      "description": "One model the provider offers, with what chook knows about it.",
+      "properties": {
+        "current": {
+          "default": false,
+          "description": "The session uses this model.",
+          "type": "boolean"
+        },
+        "default_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level it uses when none is sent, where documented."
+        },
+        "id": {
+          "type": "string"
+        },
+        "levels": {
+          "default": [],
+          "description": "Effort levels it takes, lowest first; empty for none.",
+          "items": {
+            "$ref": "#/$defs/Effort"
+          },
+          "type": "array"
+        },
+        "price": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Price"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "start_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level the picker starts from for this model."
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Price": {
+      "description": "Dollars per million tokens.",
+      "properties": {
+        "input": {
+          "format": "double",
+          "type": "number"
+        },
+        "output": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "type": "object"
+    },
+    "Tier": {
+      "description": "Model tier, from chook's model table or the config file.",
+      "enum": [
+        "light",
+        "standard",
+        "frontier"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "models": {
+      "items": {
+        "$ref": "#/$defs/ModelInfo"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "models"
+  ],
+  "title": "ModelList",
+  "type": "object"
+}

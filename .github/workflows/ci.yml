@@ -37,6 +37,8 @@ jobs:
       # The Landlock test reports "SKIPPED" and passes when the kernel does
       # not enforce Landlock.
       - run: cargo test --workspace --locked
+      # The JSON Schemas in docs/protocol/ match the protocol types.
+      - run: cargo test -p chook-protocol --features schema --locked
 
   windows:
     name: build (Windows)

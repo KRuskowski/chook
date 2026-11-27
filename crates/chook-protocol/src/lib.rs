@@ -1047,6 +1047,22 @@ mod tests {
     assert_eq!(serde_json::to_value(Effort::Xhigh).unwrap(), json!("xhigh"));
   }
 
+  /// The schemas in docs/protocol/ are what this crate generates; after
+  /// a change run `cargo run -p chook-protocol --features schema
+  /// --example schema`.
+  #[cfg(feature = "schema")]
+  #[test]
+  fn committed_schemas_are_up_to_date() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("../../docs/protocol");
+    for (name, schema) in schemas() {
+      let want = serde_json::to_string_pretty(&schema).unwrap() + "\n";
+      let have = std::fs::read_to_string(dir.join(name))
+        .unwrap_or_else(|e| panic!("docs/protocol/{name}: {e}"));
+      assert_eq!(have, want, "docs/protocol/{name} is out of date");
+    }
+  }
+
   #[test]
   fn responses_carry_result_or_error() {
     let ok = Response::ok(Id::Number(3), json!({"queued": false}));

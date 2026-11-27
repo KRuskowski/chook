@@ -14,6 +14,7 @@ mod fun;
 mod nvim_theme;
 mod render;
 mod repl;
+mod serve;
 mod theme;
 mod tui;
 mod ui;
@@ -291,6 +292,11 @@ fn main() -> ExitCode {
     .is_some_and(|a| a == supervisor::ARG)
   {
     return supervisor::main();
+  }
+  // `chook serve --stdio`: the engine for other programs (see `serve`).
+  let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+  if serve::wanted(&args) {
+    return serve::main(args[2..].to_vec());
   }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain
@@ -768,13 +774,14 @@ async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
   Ok(ExitCode::SUCCESS)
 }
 
-async fn run(
-  cli: Cli,
+/// The session the engine runs: client, model, options, file tools.
+fn build_session(
+  cli: &Cli,
   provider: Provider,
   model: String,
-  opening: Opening,
+  effort: Option<effort::Effort>,
   agent: Option<Agent>,
-) -> Result<ExitCode> {
+) -> Result<Session> {
   let client = Client::new(&provider)?;
   if cli.temperature.is_some()
     && provider.protocol == config::Protocol::Anthropic
@@ -785,7 +792,7 @@ async fn run(
       provider.name
     );
   }
-  let session = Session {
+  Ok(Session {
     client,
     system: provider.system.clone(),
     provider,
@@ -799,17 +806,27 @@ async fn run(
     },
     model_given: cli.model.is_some(),
     system_given: cli.system.is_some(),
-    effort_wanted: opening.effort,
+    effort_wanted: effort,
     effort: None,
     agent,
-  };
-  // One-shot questions go through the chat loop too, so they are saved and
-  // `chook -c` can continue them.
+  })
+}
+
+async fn run(
+  cli: Cli,
+  provider: Provider,
+  model: String,
+  opening: Opening,
+  agent: Option<Agent>,
+) -> Result<ExitCode> {
+  let session = build_session(&cli, provider, model, opening.effort, agent)?;
   let opts = TurnOptions {
     raw: cli.raw,
     show_reasoning: cli.reasoning,
     quiet: cli.quiet,
   };
+  // One-shot questions go through the chat loop too, so they are saved and
+  // `chook -c` can continue them.
   repl::run(
     session,
     opts,

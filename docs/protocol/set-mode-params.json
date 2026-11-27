@@ -1,0 +1,45 @@
+{
+  "$defs": {
+    "Mode": {
+      "description": "What the model may do without asking.",
+      "oneOf": [
+        {
+          "const": "chat",
+          "description": "No file tools are offered.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Read-only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Every change asks first.",
+          "type": "string"
+        },
+        {
+          "const": "auto-edit",
+          "description": "Changes inside the project are applied without asking.",
+          "type": "string"
+        },
+        {
+          "const": "yolo",
+          "description": "Nothing asks (deny rules and the sandbox still apply).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "mode": {
+      "$ref": "#/$defs/Mode"
+    }
+  },
+  "required": [
+    "mode"
+  ],
+  "title": "SetModeParams",
+  "type": "object"
+}

@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "NoticeKind": {
+      "description": "The kind of a [`Event::Notice`].",
+      "oneOf": [
+        {
+          "const": "note",
+          "description": "Information, shown dim in the terminal UI.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something worth attention (yellow).",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed (red).",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "A short line from an approval prompt (rule added, ...).",
+          "type": "string"
+        }
+      ]
+    },
+    "NoticeLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The result of a change: what to tell the user, and whether it was\nrefused.",
+  "properties": {
+    "notices": {
+      "default": [],
+      "description": "Lines for the user, in order, each with its kind.",
+      "items": {
+        "$ref": "#/$defs/NoticeLine"
+      },
+      "type": "array"
+    }
+  },
+  "title": "Changed",
+  "type": "object"
+}

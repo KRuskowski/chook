@@ -1,0 +1,453 @@
+{
+  "$defs": {
+    "Budget": {
+      "description": "Spend and limit of the key, when the provider reports them.",
+      "properties": {
+        "max": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spend": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Capabilities": {
+      "properties": {
+        "approvals": {
+          "description": "Approval requests are sent as events and answered with\n`approval/answer`.",
+          "type": "boolean"
+        },
+        "helpers": {
+          "description": "Helper agents can be listed, watched and messaged.",
+          "type": "boolean"
+        },
+        "reasoning": {
+          "description": "Reasoning deltas are sent (the session asks for reasoning).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "approvals",
+        "helpers",
+        "reasoning"
+      ],
+      "type": "object"
+    },
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "Mode": {
+      "description": "What the model may do without asking.",
+      "oneOf": [
+        {
+          "const": "chat",
+          "description": "No file tools are offered.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Read-only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Every change asks first.",
+          "type": "string"
+        },
+        {
+          "const": "auto-edit",
+          "description": "Changes inside the project are applied without asking.",
+          "type": "string"
+        },
+        {
+          "const": "yolo",
+          "description": "Nothing asks (deny rules and the sandbox still apply).",
+          "type": "string"
+        }
+      ]
+    },
+    "ModelInfo": {
+      "description": "One model the provider offers, with what chook knows about it.",
+      "properties": {
+        "current": {
+          "default": false,
+          "description": "The session uses this model.",
+          "type": "boolean"
+        },
+        "default_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level it uses when none is sent, where documented."
+        },
+        "id": {
+          "type": "string"
+        },
+        "levels": {
+          "default": [],
+          "description": "Effort levels it takes, lowest first; empty for none.",
+          "items": {
+            "$ref": "#/$defs/Effort"
+          },
+          "type": "array"
+        },
+        "price": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Price"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "start_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level the picker starts from for this model."
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Price": {
+      "description": "Dollars per million tokens.",
+      "properties": {
+        "input": {
+          "format": "double",
+          "type": "number"
+        },
+        "output": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "type": "object"
+    },
+    "SandboxReport": {
+      "description": "How the engine process is confined.",
+      "properties": {
+        "helpers": {
+          "description": "Helper agents are available; else why not.",
+          "type": "boolean"
+        },
+        "helpers_note": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lock": {
+          "description": "e.g. `Landlock fully enforced (ABI 7)` or `Landlock off (...)`.",
+          "type": "string"
+        },
+        "locked": {
+          "description": "The kernel lock (Landlock) is on.",
+          "type": "boolean"
+        },
+        "network": {
+          "default": null,
+          "description": "e.g. `network: TCP only to ports 443, 53`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "default": null,
+          "description": "The project folder the file tools work in; none in a plain chat.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status_line": {
+          "default": null,
+          "description": "The agent status line, as the terminal UI shows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "locked",
+        "lock",
+        "helpers"
+      ],
+      "type": "object"
+    },
+    "Status": {
+      "description": "What the session looks like now.",
+      "properties": {
+        "budget": {
+          "$ref": "#/$defs/Budget",
+          "default": {
+            "max": null,
+            "spend": null
+          }
+        },
+        "busy": {
+          "description": "A turn is running.",
+          "type": "boolean"
+        },
+        "conversation": {
+          "default": null,
+          "description": "The current conversation, once it has been saved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The effort in use; none for models without levels."
+        },
+        "effort_wanted": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level asked for (flag or config) before it was fitted."
+        },
+        "helpers": {
+          "default": [],
+          "description": "Helpers of this session that are queued or running, by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "last": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tokens and time of the last complete answer."
+        },
+        "mode": {
+          "$ref": "#/$defs/Mode"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "session_cost": {
+          "default": null,
+          "description": "What this session's answers cost so far, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "The session has file tools at all (false after `--chat`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "provider",
+        "mode",
+        "tools",
+        "busy"
+      ],
+      "type": "object"
+    },
+    "Tier": {
+      "description": "Model tier, from chook's model table or the config file.",
+      "enum": [
+        "light",
+        "standard",
+        "frontier"
+      ],
+      "type": "string"
+    },
+    "Usage": {
+      "description": "Tokens, cost and time of a turn (all of its requests together).",
+      "properties": {
+        "cache_read": {
+          "default": null,
+          "description": "Prompt tokens that came from the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write": {
+          "default": null,
+          "description": "Prompt tokens added to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completion_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "default": null,
+          "description": "Dollars, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "capabilities": {
+      "$ref": "#/$defs/Capabilities"
+    },
+    "models": {
+      "default": [],
+      "description": "The provider's models; empty when it did not list them in time.",
+      "items": {
+        "$ref": "#/$defs/ModelInfo"
+      },
+      "type": "array"
+    },
+    "models_error": {
+      "default": null,
+      "description": "Why `models` is empty, if it is.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "protocol_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sandbox": {
+      "$ref": "#/$defs/SandboxReport"
+    },
+    "server_version": {
+      "description": "chook's own version.",
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/Status"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "server_version",
+    "capabilities",
+    "status",
+    "sandbox"
+  ],
+  "title": "InitializeResult",
+  "type": "object"
+}

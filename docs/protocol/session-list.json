@@ -1,0 +1,62 @@
+{
+  "$defs": {
+    "SessionSummary": {
+      "description": "A saved conversation.",
+      "properties": {
+        "id": {
+          "description": "What `session/resume` takes.",
+          "type": "string"
+        },
+        "messages": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "root": {
+          "default": null,
+          "description": "The project folder it was started in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated": {
+          "description": "RFC 3339.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "updated",
+        "model",
+        "provider",
+        "messages"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "sessions": {
+      "items": {
+        "$ref": "#/$defs/SessionSummary"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "sessions"
+  ],
+  "title": "SessionList",
+  "type": "object"
+}

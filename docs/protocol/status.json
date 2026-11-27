@@ -1,0 +1,233 @@
+{
+  "$defs": {
+    "Budget": {
+      "description": "Spend and limit of the key, when the provider reports them.",
+      "properties": {
+        "max": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spend": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "Mode": {
+      "description": "What the model may do without asking.",
+      "oneOf": [
+        {
+          "const": "chat",
+          "description": "No file tools are offered.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Read-only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Every change asks first.",
+          "type": "string"
+        },
+        {
+          "const": "auto-edit",
+          "description": "Changes inside the project are applied without asking.",
+          "type": "string"
+        },
+        {
+          "const": "yolo",
+          "description": "Nothing asks (deny rules and the sandbox still apply).",
+          "type": "string"
+        }
+      ]
+    },
+    "Usage": {
+      "description": "Tokens, cost and time of a turn (all of its requests together).",
+      "properties": {
+        "cache_read": {
+          "default": null,
+          "description": "Prompt tokens that came from the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write": {
+          "default": null,
+          "description": "Prompt tokens added to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completion_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "default": null,
+          "description": "Dollars, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What the session looks like now.",
+  "properties": {
+    "budget": {
+      "$ref": "#/$defs/Budget",
+      "default": {
+        "max": null,
+        "spend": null
+      }
+    },
+    "busy": {
+      "description": "A turn is running.",
+      "type": "boolean"
+    },
+    "conversation": {
+      "default": null,
+      "description": "The current conversation, once it has been saved.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "effort": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The effort in use; none for models without levels."
+    },
+    "effort_wanted": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The level asked for (flag or config) before it was fitted."
+    },
+    "helpers": {
+      "default": [],
+      "description": "Helpers of this session that are queued or running, by name.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "last": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Usage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Tokens and time of the last complete answer."
+    },
+    "mode": {
+      "$ref": "#/$defs/Mode"
+    },
+    "model": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "session_cost": {
+      "default": null,
+      "description": "What this session's answers cost so far, when the provider says.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "title": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tools": {
+      "description": "The session has file tools at all (false after `--chat`).",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "model",
+    "provider",
+    "mode",
+    "tools",
+    "busy"
+  ],
+  "title": "Status",
+  "type": "object"
+}

@@ -1,0 +1,129 @@
+{
+  "$defs": {
+    "HelperInfo": {
+      "description": "A helper agent's workspace.",
+      "properties": {
+        "elapsed_secs": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files_changed": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "default": null,
+          "description": "The folder of its copy of the project.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "short_name": {
+          "default": null,
+          "description": "The short name the model gave it (`login`), if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/HelperState"
+        },
+        "summary": {
+          "default": null,
+          "description": "Its final answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "type": "string"
+        },
+        "this_session": {
+          "default": false,
+          "description": "The workspace was started in this session.",
+          "type": "boolean"
+        },
+        "workspace": {
+          "description": "The workspace name, `<project>-<slug>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace",
+        "state",
+        "task"
+      ],
+      "type": "object"
+    },
+    "HelperState": {
+      "description": "The state of a helper agent.",
+      "enum": [
+        "created",
+        "queued",
+        "running",
+        "done",
+        "failed",
+        "timeout",
+        "interrupted",
+        "merged"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "helpers": {
+      "items": {
+        "$ref": "#/$defs/HelperInfo"
+      },
+      "type": "array"
+    },
+    "unavailable": {
+      "default": null,
+      "description": "Why there are no helpers in this session, if there are none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "workspaces_dir": {
+      "default": null,
+      "description": "Where the workspaces are.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "helpers"
+  ],
+  "title": "HelperList",
+  "type": "object"
+}
