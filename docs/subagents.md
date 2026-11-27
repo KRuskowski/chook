@@ -33,13 +33,15 @@ When helpers are available, the model gets five more tools:
 
 | Tool | What it does |
 |------|--------------|
-| `spawn_agent` | Start a helper on a task (optionally with a short name and a model). Returns at once; the helper works in the background. In `ask` and `auto-edit` mode it asks you first (the class `spawn`, see [permissions.md](permissions.md)). |
+| `spawn_agent` | Start a helper on a task, optionally with a few words for the workspace name, a *short name* and a model. Returns at once; the helper works in the background. In `ask` and `auto-edit` mode it asks you first (the class `spawn`, see [permissions.md](permissions.md)). |
 | `agent_status` | State of one helper or all of them: queued, running, done, failed, timeout, interrupted or merged; how long it ran, how many files it changed, and its final answer. |
 | `wait_agents` | Wait until helpers have finished (all running ones, or the ones named; optionally with a time limit). Ctrl+C stops the wait; the helpers keep working. |
 | `agent_diff` | The changes of a finished helper: a summary per file and the patch (long patches are cut for the model; you always see all of it). |
 | `request_merge` | Ask you to merge a finished helper's changes into your project. |
 
 The model is told that helpers cannot see the conversation, so it should give each one a complete task, use them for independent pieces of work that touch different files, and look at the changes with `agent_diff` before asking to merge.
+
+The short name is what the model calls the helper, for example `login` or `docs`: lower-case letters, digits and dashes, starting with a letter, at most 24 characters, and not used by another helper of the same session. The other helper tools accept it in place of the workspace name, the helper's line shows it (`login · my-project-fix-login (gemini) working…`), and programs that drive chook (see [protocol.md](protocol.md)) use it to watch the helper and send it messages. The workspace keeps its `<project>-<words>` name.
 
 Helpers cannot start helpers of their own.
 
@@ -91,9 +93,9 @@ When chook ends while helpers still work (for example after a one-shot question 
 
 On Linux, chook locks itself in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [permissions.md](permissions.md#landlock-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. The supervisor is not locked, which is why it is kept small and strict:
 
-- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint}`, `start_agent{workspace, task, model}`, `status{workspace?}`, `diff{workspace}`, `merge{workspace}` and `delete{workspace}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
+- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?}`, `start_agent{workspace, task, model}`, `status{workspace?}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `helper_message{workspace, text}` and `cancel_helper{workspace}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
 - It never runs a shell or a command made from the model's text. Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`); every path it touches is a checked name below the workspaces folder, or your project.
-- A helper gets its task on standard input, never on the command line.
+- A helper gets its task as a message over its JSON-RPC connection, never on the command line.
 - It only works on workspaces that belong to the project it was started for.
 - In workspaces, git runs with hooks and the file system monitor switched off, so a file planted in a clone cannot make the supervisor start a program. (The file tools refuse to write inside `.git` in the first place.)
 - It runs in its own process group, so Ctrl+C in the terminal stops the answer but not the helpers.
@@ -103,7 +105,9 @@ The supervisor starts whenever the file tools and the Landlock lock are on, and 
 
 ### Helpers
 
-A helper is `chook` started by the supervisor for one question with `--root <its clone> --yes --quiet` (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. Its final answer becomes the helper's summary; what it prints to stderr is kept in `.chook/helper.log`, starting with its own status line.
+A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line.
+
+The supervisor speaks JSON-RPC with it: it sends the task as the first message, answers approval requests with "nobody can be asked" (a rule that asks makes the helper skip that call and say so), passes on messages sent to the helper while it works (each answered in a turn of its own), and asks it to end once its last turn is over. Its answers become the helper's summary. Every event of the helper (its answer as it is written, each tool call) is relayed to your session, tagged with the helper's name; the terminal shows the helper's line and its final line, and a program driving chook can show all of it.
 
 A helper applies its changes without asking: it works on a copy, and you review everything at the merge.
 

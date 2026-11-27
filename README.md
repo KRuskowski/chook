@@ -263,6 +263,10 @@ Every conversation is saved after each answer. `chook -c` continues the most rec
  ╰─ ↑↓ choose · Enter resume · Esc leave ─────────────────────────────────────╯
 ```
 
+## Driving chook from other programs
+
+`chook serve --stdio` runs chook's engine as a JSON-RPC 2.0 server on standard input and output, one message per line: a program starts it, sends `initialize` and then messages, and gets the answer as it is written, the tool calls, approval requests to answer and the token counts as events. It takes the same options as a chat (`-m`, `--mode`, `--root`, ...), and on Linux it locks itself into the project folder before it reads anything, like chook in the terminal. [docs/protocol.md](docs/protocol.md) describes the methods and events; `scripts/serve-client.py` is a small example client.
+
 ## Shell completions
 
 Completion scripts ship in the release archives (`completions/`), or generate them with `chook --completions <shell>`:

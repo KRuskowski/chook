@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- chook can now be driven by other programs: `chook serve --stdio` offers everything the chat does (asking questions, answers as they are written, approving changes, switching models and modes, resuming conversations) to a program that talks to it. This is the groundwork for a desktop app. It is protected like chook in the terminal: on Linux it can only reach the project folder it works in.
+- Helper agents can now get a short name from the model, such as "login" or "docs". The name shows up in the helper's line while it works, and the model can use it to check on the helper and look at its work.
+- Helpers now report everything they do while they work, and can be sent further instructions while they run. The chat does not show this yet, apart from the helper's line; it is the groundwork for watching helpers live and talking to them.
+- The chat looks and works exactly as before; under the hood it now runs on the same engine that other programs use.
+- For people building chook from source: the code is now split into three parts (the program, the engine, and the description of how programs talk to the engine). `cargo install --path crates/chook` installs it.
+
 - Pick up any earlier conversation: `chook --resume` (or `-r`) shows all saved conversations, newest first, with their first question, when they happened, the model and service, how many messages they have and the folder they were in. Type a few letters to find one by its title or folder, press Enter to carry on where you left off, or Escape to leave. `chook --resume ID` opens one directly. Inside the chat, `/resume` switches to another conversation (the current one stays saved), and `/rename` gives the current one a name of your choice.
 - When chook's output does not go to a terminal, `chook --resume` prints the list of conversations as plain text instead.
 - Choose how hard the model thinks: for models that can spend more time on a question (Claude, Gemini, GPT-5, gpt-oss and others), the effort level goes from `low` to `max`. Set it with `--effort`, with `effort = "high"` in the settings file (also per service), or in the chat with the arrow keys in `/model`: up and down choose the model, left and right its effort, Enter applies both. `/model gemini-pro high` does it in one go. Models without such a setting are left alone.
