@@ -4,6 +4,7 @@ mod chat;
 mod client;
 mod config;
 mod presets;
+mod providers;
 mod render;
 mod repl;
 
@@ -190,7 +191,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     return Ok(ExitCode::SUCCESS);
   }
   if cli.providers {
-    print_providers(&cli)?;
+    providers::print(
+      cli.provider.as_deref(),
+      cli.url.as_deref(),
+      stdout_colors(),
+    )?;
     return Ok(ExitCode::SUCCESS);
   }
 
@@ -256,64 +261,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
   } else {
     ExitCode::SUCCESS
   })
-}
-
-fn print_providers(cli: &Cli) -> Result<()> {
-  let file = config::load_file_config()?;
-  let chosen = config::select_provider(
-    &file,
-    &Overrides {
-      provider: cli.provider.clone(),
-      url: cli.url.clone(),
-      ..Overrides::default()
-    },
-  )
-  .ok()
-  .map(|d| d.name);
-  let (ok, missing) = if stdout_colors() {
-    ("\x1b[32m✓\x1b[0m", "\x1b[2m✗\x1b[0m")
-  } else {
-    ("✓", "✗")
-  };
-  for def in config::all_providers(&file) {
-    let mark = if chosen.as_deref() == Some(def.name.as_str()) {
-      "*"
-    } else {
-      " "
-    };
-    let key = if def.auth == config::Auth::None {
-      format!("{ok} no key needed")
-    } else if def.key.looks_available() {
-      format!("{ok} {}", describe_key(&def.key))
-    } else {
-      format!("{missing} {}", describe_key(&def.key))
-    };
-    println!(
-      "{mark} {:<11} {:<22} {}  {}",
-      def.name,
-      def.model.as_deref().unwrap_or("-"),
-      key,
-      def.url
-    );
-  }
-  if let Some(path) = config::config_path() {
-    println!("\nconfig: {}", path.display());
-  }
-  Ok(())
-}
-
-fn describe_key(src: &config::KeySource) -> String {
-  if src.key.is_some() {
-    "key in config".into()
-  } else if let Some(var) = &src.key_env {
-    format!("${var}")
-  } else if let Some(file) = &src.key_file {
-    file.clone()
-  } else if let Some(cmd) = &src.key_cmd {
-    format!("`{cmd}`")
-  } else {
-    "no key configured".into()
-  }
 }
 
 async fn print_usage(client: &Client) -> Result<()> {

@@ -114,6 +114,13 @@ impl Client {
       .send()
       .await
       .context("cannot reach the provider")?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+      bail!(
+        "this provider does not list its models (HTTP 404 for {}/models); \
+         see its documentation for model names",
+        self.base
+      );
+    }
     let body: Value = check(resp).await?.json().await?;
     let mut names: Vec<String> = body["data"]
       .as_array()
