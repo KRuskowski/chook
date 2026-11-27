@@ -13,7 +13,9 @@
 # Environment:
 #   CHOOK_BIN     record this binary instead of building one
 #   KEEP_RAW=DIR  also keep the unoptimised GIFs in DIR (for inspection)
-#   LOSSY         gifsicle --lossy level (default 30)
+#   LOSSY=n       let gifsicle drop detail to shrink further (--lossy=n;
+#                 default 0: lossless, as even 30 speckles the dark
+#                 background)
 
 set -euo pipefail
 
@@ -21,7 +23,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 demo=${CHOOK_DEMO_DIR:-/tmp/chook-demo}
 assets=$repo/docs/assets
-lossy=${LOSSY:-30}
+lossy=${LOSSY:-0}
 
 for tool in vhs gifsicle python3 git; do
   command -v "$tool" > /dev/null || { echo "missing: $tool" >&2; exit 1; }
@@ -65,8 +67,11 @@ for tape in "${tapes[@]}"; do
     mkdir -p "$KEEP_RAW"
     cp "$work/$name.gif" "$KEEP_RAW/"
   fi
-  gifsicle -O3 --lossy="$lossy" --colors 256 \
-    -o "$assets/$name.gif" "$work/$name.gif"
+  shrink=(-O3)
+  if [[ $lossy -gt 0 ]]; then
+    shrink+=(--lossy="$lossy")
+  fi
+  gifsicle "${shrink[@]}" -o "$assets/$name.gif" "$work/$name.gif"
   size=$(du -h "$assets/$name.gif" | cut -f1)
   echo "wrote docs/assets/$name.gif ($size)"
 done

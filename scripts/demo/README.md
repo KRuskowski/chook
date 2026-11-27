@@ -16,7 +16,7 @@ Needs [vhs](https://github.com/charmbracelet/vhs) (with `ttyd` and a Chromium it
 |---|---|
 | `CHOOK_BIN=path` | record this binary instead of building one |
 | `KEEP_RAW=dir` | also keep the unshrunk GIFs, for looking at single frames |
-| `LOSSY=n` | gifsicle's `--lossy` level (default 30); higher is smaller and blurrier |
+| `LOSSY=n` | gifsicle's `--lossy` level (default 0, lossless); smaller files, but even 30 leaves speckles on the dark background |
 | `CHOOK_SEED=n` | another seed for the spinner words and the `/cluck` fact (default 7) |
 | `CHOOK_DEMO_DIR=dir` | where the demo world is built (default `/tmp/chook-demo`; the tape expects that path) |
 
