@@ -6,6 +6,7 @@ rust-version = "1.91"
 description = "Terminal client for any OpenAI-compatible LLM API"
 license = "MIT"
 repository = "https://github.com/KRuskowski/chook"
+homepage = "https://github.com/KRuskowski/chook"
 readme = "README.md"
 keywords = ["llm", "openai", "chat", "cli", "terminal"]
 categories = ["command-line-utilities"]
@@ -60,3 +61,51 @@ harness = false
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Debian package, built by scripts/package-deb.sh with cargo-deb from the
+# static musl binary. The generated files come from scripts/lib.sh
+# (generate_assets); cargo-deb gzips the man page and the changelog.
+[package.metadata.deb]
+maintainer = "Karl Ruskowski <khruskowski@gmail.com>"
+# Already in the Debian (DEP-5) format, so cargo-deb installs it as is.
+license-file = "packaging/deb/copyright"
+section = "utils"
+priority = "optional"
+# The binary is static. TLS uses the system's root certificates
+# (rustls-platform-verifier reads /etc/ssl/certs).
+depends = "ca-certificates"
+changelog = "target/generated/changelog.Debian"
+extended-description = """\
+chook talks to any service that speaks the OpenAI chat completions \
+interface: OpenAI, Anthropic, Google Gemini, Mistral, DeepSeek, Groq, xAI, \
+OpenRouter, Together AI, a local Ollama, or a company gateway. Ask a single \
+question from the shell, pipe text into it, or chat interactively with \
+Markdown rendering and syntax highlighting. An optional agent mode lets \
+the model read and edit files in one folder, with every change shown for \
+approval first."""
+assets = [
+  ["target/release/chook", "usr/bin/", "755"],
+  ["target/generated/chook.1", "usr/share/man/man1/", "644"],
+  [
+    "target/generated/completions/chook.bash",
+    "usr/share/bash-completion/completions/chook",
+    "644",
+  ],
+  [
+    "target/generated/completions/_chook",
+    "usr/share/zsh/vendor-completions/",
+    "644",
+  ],
+  [
+    "target/generated/completions/chook.fish",
+    "usr/share/fish/vendor_completions.d/",
+    "644",
+  ],
+  ["CHANGELOG.md", "usr/share/doc/chook/changelog", "644"],
+  [
+    "packaging/deb/lintian-overrides",
+    "usr/share/lintian/overrides/chook",
+    "644",
+  ],
+  ["README.md", "usr/share/doc/chook/", "644"],
+]

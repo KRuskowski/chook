@@ -1,104 +1,101 @@
 #!/usr/bin/env bash
 #
-# Builds the release archives for Linux and Windows (x86_64) from a Linux
-# host and writes them to dist/:
+# Builds every release file from an x86_64 Linux host and writes them to
+# dist/ (which it empties first):
 #
-#   dist/chook-<version>-x86_64-linux.tar.gz    static musl binary
-#   dist/chook-<version>-x86_64-windows.zip     chook.exe (MinGW, UCRT)
-#   dist/SHA256SUMS
+#   chook-<version>-x86_64-linux.tar.gz    static musl binary
+#   chook-<version>-aarch64-linux.tar.gz   static musl binary (arm64)
+#   chook-<version>-x86_64-windows.zip     chook.exe (MinGW, UCRT)
+#   chook_<version>-1_amd64.deb            Debian/Ubuntu package
+#   chook_<version>-1_arm64.deb            Debian/Ubuntu package (arm64)
+#   chook-<version>-x86_64.msi             Windows installer
+#   SHA256SUMS
 #
 # Each archive also carries the man page, shell completions (bash, zsh,
-# fish, PowerShell), README.md, CHANGELOG.md and LICENSE.
+# fish, PowerShell), README.md, CHANGELOG.md and LICENSE. The packages are
+# built by scripts/package-deb.sh and scripts/package-msi.sh; the GitHub
+# release workflow runs this same script.
 #
-# Both targets are cross-compiled with cargo-zigbuild, which uses Zig as the
-# C compiler and linker, so no musl or MinGW toolchain has to be installed:
+# All targets are cross-compiled with cargo-zigbuild, which uses Zig as the
+# C compiler and linker, so no musl or MinGW toolchain has to be installed.
+# Install the pinned tools into target/tools/ once with:
 #
-#   rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
-#   cargo install --locked cargo-zigbuild
-#   # plus `zig` on PATH: https://ziglang.org/download/ (0.14 is known good)
+#   scripts/install-release-tools.sh
+#
+# The MSI also needs Docker, or wixl (msitools) on PATH.
 #
 # Usage: scripts/release.sh
 
 set -euo pipefail
 
-readonly LINUX_TARGET="x86_64-unknown-linux-musl"
-readonly WINDOWS_TARGET="x86_64-pc-windows-gnu"
-
-err() {
-  echo "release: $*" >&2
-}
-
-require() {
-  local tool
-  for tool in "$@"; do
-    if ! command -v "${tool}" > /dev/null; then
-      err "missing '${tool}' (see the comment at the top of this script)"
-      exit 1
-    fi
-  done
-}
+# shellcheck source=scripts/lib.sh
+source "$(dirname "$0")/lib.sh"
 
 # Copies the files every archive carries into the staging directory $1.
 stage_common() {
   local dir="$1"
-  local bin="$2"
   mkdir -p "${dir}/completions"
-  "${bin}" --generate-man "${dir}"
-  "${bin}" --completions bash > "${dir}/completions/chook.bash"
-  "${bin}" --completions zsh > "${dir}/completions/_chook"
-  "${bin}" --completions fish > "${dir}/completions/chook.fish"
-  "${bin}" --completions powershell > "${dir}/completions/_chook.ps1"
+  cp "${GENERATED_DIR}/chook.1" "${dir}/"
+  cp "${GENERATED_DIR}"/completions/* "${dir}/completions/"
   cp README.md CHANGELOG.md LICENSE "${dir}/"
 }
 
-main() {
-  cd "$(dirname "$0")/.."
-  require cargo cargo-zigbuild zig tar gzip zip sha256sum
+# Writes dist/$1.tar.gz with the binary of Rust target $2.
+linux_archive() {
+  local name="$1"
+  local target="$2"
+  stage_common "dist/${name}"
+  cp "target/${target}/release/chook" "dist/${name}/chook"
+  find "dist/${name}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+  tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
+    --mtime="@${SOURCE_DATE_EPOCH}" -cf - "${name}" \
+    | gzip -n -9 > "dist/${name}.tar.gz"
+  rm -rf "dist/${name}"
+}
 
-  local version
-  version="$(cargo metadata --no-deps --format-version 1 \
-    | sed -n 's/.*"name":"chook","version":"\([^"]*\)".*/\1/p')"
-  if [[ -z "${version}" ]]; then
-    err "cannot read the package version"
-    exit 1
-  fi
-
-  # Fixed timestamps make the archives reproducible from the same commit.
-  export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
-
-  cargo zigbuild --release --locked --target "${LINUX_TARGET}"
-  cargo zigbuild --release --locked --target "${WINDOWS_TARGET}"
-
-  local linux_bin="target/${LINUX_TARGET}/release/chook"
-  local windows_bin="target/${WINDOWS_TARGET}/release/chook.exe"
-  local linux_name="chook-${version}-x86_64-linux"
-  local windows_name="chook-${version}-x86_64-windows"
-
-  rm -rf "dist/${linux_name}" "dist/${windows_name}" \
-    "dist/${linux_name}.tar.gz" "dist/${windows_name}.zip" dist/SHA256SUMS
-  mkdir -p dist
-
-  # The Linux binary runs on this host, so it writes the man page and the
-  # completions for both archives.
-  stage_common "dist/${linux_name}" "${linux_bin}"
-  cp "${linux_bin}" "dist/${linux_name}/chook"
-  stage_common "dist/${windows_name}" "${linux_bin}"
-  cp "${windows_bin}" "dist/${windows_name}/chook.exe"
-
-  find "dist/${linux_name}" "dist/${windows_name}" \
-    -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+# Writes dist/$1.zip with chook.exe.
+windows_archive() {
+  local name="$1"
+  stage_common "dist/${name}"
+  cp "target/${WINDOWS_TARGET}/release/chook.exe" "dist/${name}/"
+  find "dist/${name}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
   (
     cd dist
-    tar --sort=name --owner=0 --group=0 --numeric-owner \
-      --mtime="@${SOURCE_DATE_EPOCH}" -cf - "${linux_name}" \
-      | gzip -n -9 > "${linux_name}.tar.gz"
-    find "${windows_name}" -print | LC_ALL=C sort \
-      | zip -q -X -9 "${windows_name}.zip" -@
-    sha256sum "${linux_name}.tar.gz" "${windows_name}.zip" > SHA256SUMS
-    rm -rf "${linux_name}" "${windows_name}"
+    find "${name}" -print | LC_ALL=C sort | zip -q -X -9 "${name}.zip" -@
   )
+  rm -rf "dist/${name}"
+}
 
-  ls -l "dist/${linux_name}.tar.gz" "dist/${windows_name}.zip"
+main() {
+  enter_repo
+  require cargo cargo-zigbuild cargo-deb zig tar gzip zip sha256sum
+
+  local version
+  version="$(crate_version)"
+  rm -rf dist
+  mkdir -p dist
+
+  generate_assets
+  local target
+  for target in "${LINUX_TARGET}" "${LINUX_ARM_TARGET}" "${WINDOWS_TARGET}"
+  do
+    build_target "${target}"
+  done
+
+  linux_archive "chook-${version}-x86_64-linux" "${LINUX_TARGET}"
+  linux_archive "chook-${version}-aarch64-linux" "${LINUX_ARM_TARGET}"
+  windows_archive "chook-${version}-x86_64-windows"
+  scripts/package-deb.sh "${LINUX_TARGET}" "${LINUX_ARM_TARGET}"
+  scripts/package-msi.sh
+
+  (
+    cd dist
+    local files=()
+    mapfile -t files < <(find . -maxdepth 1 -type f -printf '%P\n' \
+      | LC_ALL=C sort)
+    sha256sum "${files[@]}" > SHA256SUMS
+  )
+  ls -l dist
   cat dist/SHA256SUMS
 }
 

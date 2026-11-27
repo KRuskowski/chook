@@ -1,0 +1,5 @@
+# Deliberately static (musl), so that one package works on every Debian and
+# Ubuntu release.
+chook: statically-linked-binary [usr/bin/chook]
+# Not uploaded to Debian; there is no ITP bug to close.
+chook: initial-upload-closes-no-bugs [usr/share/doc/chook/changelog.Debian.gz:1]
