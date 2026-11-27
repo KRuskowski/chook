@@ -22,6 +22,7 @@ pub mod helpers;
 pub mod keystore;
 pub mod lockdown;
 pub mod login;
+pub mod memory;
 pub mod models;
 pub mod permissions;
 pub mod presets;

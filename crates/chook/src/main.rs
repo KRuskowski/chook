@@ -11,6 +11,7 @@ mod anim;
 mod approval;
 mod chat;
 mod fun;
+mod memory_cli;
 mod nvim_theme;
 mod render;
 mod repl;
@@ -235,6 +236,10 @@ pub struct Cli {
   /// List the workspaces of helper agents (all projects) and exit.
   #[arg(long, help_heading = "Files and permissions")]
   pub workspaces: bool,
+
+  /// The persistent memory: `export DIR`, `import DIR` or `stats`.
+  #[arg(long, value_name = "CMD", num_args = 1..=2, hide = true)]
+  pub memory: Vec<String>,
 }
 
 impl Cli {
@@ -418,6 +423,11 @@ fn start(cli: Cli) -> Result<ExitCode> {
   }
   if cli.permissions {
     return print_permissions(&cli);
+  }
+  if !cli.memory.is_empty() {
+    let data = config::data_dir().context("this system has no data folder")?;
+    println!("{}", memory_cli::run(&cli.memory, &data)?);
+    return Ok(ExitCode::SUCCESS);
   }
   if matches!(cli.resume, Some(None))
     && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
