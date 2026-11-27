@@ -159,6 +159,11 @@ impl<W: Write> Wrap<W> {
     self.out
   }
 
+  #[cfg(test)]
+  pub fn get_ref(&self) -> &W {
+    &self.out
+  }
+
   /// Starts the next line with `marker` and every later line with `base`
   /// (both may contain escape sequences).
   pub fn set_block(&mut self, marker: &str, base: &str) {

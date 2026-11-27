@@ -19,9 +19,11 @@ $ chook --chat               # a plain chat, no file tools
 - **Readable answers**: headings, lists, quotes, bold and italic text and colour-highlighted code blocks are rendered in the terminal. `--raw` prints the Markdown exactly as received.
 - **Piping**: text piped in is added to the question, so `cat error.log | chook "what went wrong?"` works, and output piped onward stays plain text.
 - **Any OpenAI-compatible provider**: ready-made presets for OpenAI, Anthropic, Gemini, Mistral, DeepSeek, Groq, xAI, OpenRouter, Together and Ollama; anything else is one `--url` flag or a few lines of config.
+- **Claude in its own protocol**: the `anthropic` preset speaks the Claude Messages API directly, with prompt caching, preserved thinking and effort ([docs/providers.md](docs/providers.md#claude-native)).
 - **Keys stay off the command line**: read from an environment variable, a file, a password-manager command, or the config file.
 - **Cost at a glance**: in the chat, the status line under the input box shows what the session and your key have spent; after a one-shot answer, a short footer line shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
-- **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off. Ctrl+G opens your message in `$EDITOR`.
+- **Interactive chat** with commands for switching models, retrying and saving conversations, `-c` to pick up where you left off, and `--resume` to choose any earlier conversation from a list. Ctrl+G opens your message in `$EDITOR`.
+- **Effort and model tiers**: for models that can think harder (Claude, Gemini, GPT-5, gpt-oss and others), `--effort`, the config file or the arrow keys in `/model` choose how hard; the status line shows it as a small meter. The model list marks each model as light, standard or frontier and shows its price where known. See [docs/effort.md](docs/effort.md).
 - **Works with your files**, on by default: the model can list, read, search, write and edit the files of the folder chook starts in. Five modes, switched with Shift+Tab, decide how much it may do without asking, from read-only `plan` to `yolo`; by default (`auto-edit`) changes inside the folder apply right away and you see every diff. Rules in your config allow, ask about or deny reads and changes per path, a project can add stricter rules of its own, and on Linux the kernel (Landlock) locks chook into the folder and to your provider's network port. `--chat` gives a plain chat. See [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
 - **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
 - **Ctrl+C** stops an answer without killing your terminal session.
@@ -196,17 +198,19 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
  ╭──────────────────────────────────────────────────────────╮
  │ > Ask anything · /help for commands                      │
  ╰──────────────────────────────────────────────────────────╯
-  (•> gemini · work · chat · session $0.00002 · eggs laid: 1
+  (•> gemini-pro · ▂▄▆ high · work · chat · session $0.00002
 ```
 
-The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model and provider, the mode (`chat`, `plan`, `ask`, `auto-edit` or `yolo`; Shift+Tab switches it), helper agents at work, what the key and this session have spent, and the tokens and time of the last answer when there is room. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
+The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model, its effort level as a small meter (`▂ low` to `▂▄▆█ max`, for models that have one), the provider, the mode (`chat`, `plan`, `ask`, `auto-edit` or `yolo`; Shift+Tab switches it), helper agents at work, what the key and this session have spent, and the tokens and time of the last answer when there is room. Each part has its own colour: the mode from calm blue for `chat` and `plan` over khaki and lime to coral for `yolo`, and the budget from green over khaki to coral as it gets used up. With `NO_COLOR` set it is plain text. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
 
 | Command | What it does |
 |---|---|
-| `/model` | pick another model from a list (type to filter, Enter to choose) |
-| `/model <name>` | switch to that model directly |
+| `/model` | pick another model from a list: type to filter, ↑↓ choose the model, ←→ its effort level, Enter applies both |
+| `/model <name> [effort]` | switch to that model directly, e.g. `/model gemini-pro high` |
 | `/theme` | pick another colour theme; it applies from the next answer on |
 | `/clear` | start a fresh conversation |
+| `/resume` | switch to an earlier conversation from a list (the current one stays saved) |
+| `/rename <name>` | give this conversation a name for the `/resume` list |
 | `/retry` | ask for a new answer to the last question |
 | `/save` | save the conversation |
 | `/copy` | copy the last answer to the clipboard |
@@ -216,7 +220,7 @@ The box and the status line stay on the bottom rows of the window; the conversat
 
 Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the box for you to send. Up and Down bring back earlier messages, Ctrl+R searches them, Tab completes commands and model names, Ctrl+C empties the box, Ctrl+L clears the screen, and Ctrl+D leaves.
 
-There is some poultry: a chick hatches when the chat starts, a small chicken in the status line dozes off when you leave it alone and cheers when an answer arrives, helper agents are counted as chicks, and `/cluck` has a chicken fact. Set `fun = false` in the settings file (or `CHOOK_ANIMATIONS=off`) to keep it all quiet. `CHOOK_SEED=1` makes the silly words and facts repeat the same way every run, for demos and recordings.
+There is some poultry: a chick hatches when the chat starts and leaves a chicken fact under the banner, a small chicken in the status line dozes off when you leave it alone, cheers when an answer arrives and concentrates (`(ò>`) at effort `xhigh` and `max`, helper agents are counted as chicks, and `/cluck` has a chicken fact. Set `fun = false` in the settings file (or `CHOOK_ANIMATIONS=off`) to keep it all quiet. `CHOOK_SEED=1` makes the silly words and facts repeat the same way every run, for demos and recordings.
 
 When the output is not a terminal (piped into a file or another program), answers are printed exactly as before: plain text, no margins, no markers.
 
@@ -245,7 +249,19 @@ On Linux chook additionally asks the kernel to block all file access outside the
 
 Details: [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
 
-`chook -c` continues the most recent conversation, and `chook -c "and in German?"` asks a follow-up in it without opening the chat.
+## Resuming conversations
+
+Every conversation is saved after each answer. `chook -c` continues the most recent one, and `chook -c "and in German?"` asks a follow-up in it without opening the chat.
+
+`chook --resume` (or `-r`) lists all saved conversations, newest first: the first question (or the name given with `/rename`), when, the model and provider, how many messages, and the folder it was in. Type to filter by title or folder, Enter resumes, Esc leaves. The conversation continues exactly like with `-c`, in the same file. `chook --resume ID` resumes one directly; the ID is the file name, as `chook --resume | cat` prints it. Inside the chat, `/resume` opens the same list.
+
+```
+ ╭─ Resume a conversation ────────────────────────────────────────────────────╮
+ │ > type to filter by title or folder                                        │
+ │ ❯   tidy up the landing page     2 h ago · gemini-pro · work · 2 messages… │
+ │     why does the parser drop co… yesterday · gpt-oss · work · 6 messages…  │
+ ╰─ ↑↓ choose · Enter resume · Esc leave ─────────────────────────────────────╯
+```
 
 ## Shell completions
 
@@ -271,7 +287,8 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 |---|---|
 | `theme = "ocean"` | colour theme (see [docs/themes.md](docs/themes.md)) |
 | `footer = "oneshot"` | the line with tokens, cost and time after an answer: `"oneshot"` (default: after `chook "question"` only; the chat shows it in its status line), `"always"`, or `"never"` |
-| `fun = false` | no hatching chick, mascot, chicks, eggs or idle chicken facts |
+| `fun = false` | no hatching chick, chicken fact under the banner, mascot, chicks or idle chicken facts |
+| `effort = "high"` | how hard models that offer it think (`low`, `medium`, `high`, `xhigh`, `max`); also per provider (see [docs/effort.md](docs/effort.md)) |
 
 | Variable | Meaning |
 |---|---|

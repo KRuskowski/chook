@@ -1,5 +1,5 @@
-//! The poultry: the hatching chick at the start, the mascot in the status
-//! line, chicken facts, and the daily egg count.
+//! The poultry: the hatching chick at the start with a chicken fact under
+//! the banner, the mascot in the status line, and chicken facts.
 //!
 //! None of it is in the way: it only shows on a terminal, never delays
 //! input, and is off with `CHOOK_ANIMATIONS=off` or `fun = false` in the
@@ -7,7 +7,6 @@
 //! between terminals); without colour, or on the old Windows console, the
 //! chick's eye is an `o` instead of a `•`.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,6 +36,16 @@ pub fn ascii(colors: bool) -> bool {
 
 fn eye(ascii: bool) -> &'static str {
   if ascii { "o" } else { "•" }
+}
+
+/// The eye at `xhigh` and `max` effort: concentrating.
+fn focused_eye(ascii: bool) -> &'static str {
+  if ascii { "O" } else { "ò" }
+}
+
+/// True for effort levels at which the mascot looks focused.
+pub fn focused(effort: crate::effort::Effort) -> bool {
+  effort >= crate::effort::Effort::XHigh
 }
 
 /// The mascot's mood.
@@ -104,9 +113,14 @@ impl Mascot {
     self.mood(now) == Mood::Happy
   }
 
-  /// The face to show now.
-  pub fn face(&self, now: Instant, ascii: bool) -> String {
-    let e = eye(ascii);
+  /// The face to show now; `focused` (a high effort level) narrows the
+  /// eye while the mascot is idle.
+  pub fn face(&self, now: Instant, ascii: bool, focused: bool) -> String {
+    let e = if focused {
+      focused_eye(ascii)
+    } else {
+      eye(ascii)
+    };
     match self.mood(now) {
       Mood::Idle => format!("({e}>"),
       Mood::Asleep => "(-> zZ".to_string(),
@@ -286,6 +300,13 @@ pub fn banner(version: &str, details: &str, colors: bool, fun: bool) -> String {
   )
 }
 
+/// The line under the banner: `(•> Did you know: <fact>`, dim.
+pub fn banner_fact(fact: &str, colors: bool) -> String {
+  let t = theme::current();
+  let face = format!("({}>", eye(ascii(colors)));
+  paint(t.dim, &format!("{face} Did you know: {fact}"), colors)
+}
+
 /// The mascot now and then tells a fact in the status line while the box
 /// sits idle: first after [`FACT_FIRST`] of idling, then at most every
 /// [`FACT_EVERY`], each for [`FACT_FOR`].
@@ -425,43 +446,6 @@ pub fn egg() -> &'static str {
   EGG[verbs::pick(EGG.len())]
 }
 
-/// The day's egg count: one egg per answer, kept per day in chook's data
-/// folder.
-const EGGS_FILE: &str = "eggs.txt";
-
-fn today() -> String {
-  chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// The count in an eggs file for `day`: `2026-11-27 12`.
-fn parse_eggs(text: &str, day: &str) -> u64 {
-  text
-    .split_whitespace()
-    .collect::<Vec<_>>()
-    .as_slice()
-    .chunks(2)
-    .find(|c| c.first() == Some(&day))
-    .and_then(|c| c.get(1)?.parse().ok())
-    .unwrap_or(0)
-}
-
-/// Today's eggs so far.
-pub fn eggs(dir: &Path) -> u64 {
-  std::fs::read_to_string(dir.join(EGGS_FILE))
-    .map(|t| parse_eggs(&t, &today()))
-    .unwrap_or(0)
-}
-
-/// Lays an egg (an answer arrived) and returns today's count. Failures to
-/// write are ignored: it is only a pointless statistic.
-pub fn lay(dir: &Path) -> u64 {
-  let day = today();
-  let n = eggs(dir) + 1;
-  let _ = std::fs::create_dir_all(dir);
-  let _ = std::fs::write(dir.join(EGGS_FILE), format!("{day} {n}\n"));
-  n
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -515,14 +499,17 @@ mod tests {
   fn faces() {
     let t0 = Instant::now();
     let mut m = Mascot::new(t0);
-    assert_eq!(m.face(t0, false), "(•>");
-    assert_eq!(m.face(t0, true), "(o>");
+    assert_eq!(m.face(t0, false, false), "(•>");
+    assert_eq!(m.face(t0, true, false), "(o>");
     m.cheer(t0);
-    assert_eq!(m.face(t0, false), "(^>");
-    assert_eq!(m.face(t0 + WIGGLE, false), "<^)");
+    assert_eq!(m.face(t0, false, false), "(^>");
+    assert_eq!(m.face(t0 + WIGGLE, false, false), "<^)");
     m.stumble(t0);
-    assert_eq!(m.face(t0, false), "(x_x)");
-    assert_eq!(Mascot::new(t0).face(t0 + ASLEEP_AFTER, true), "(-> zZ");
+    assert_eq!(m.face(t0, false, false), "(x_x)");
+    assert_eq!(
+      Mascot::new(t0).face(t0 + ASLEEP_AFTER, true, false),
+      "(-> zZ"
+    );
     let frames: Vec<String> = (0..8).map(|f| pecking(f, true)).collect();
     assert_eq!(frames[0], "(o>");
     assert_eq!(frames[2], "(ov");
@@ -569,15 +556,49 @@ mod tests {
   }
 
   #[test]
-  fn egg_counts_per_day() {
-    assert_eq!(parse_eggs("2026-11-27 12\n", "2026-11-27"), 12);
-    assert_eq!(parse_eggs("2026-11-26 12\n", "2026-11-27"), 0);
-    assert_eq!(parse_eggs("garbage", "2026-11-27"), 0);
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(eggs(dir.path()), 0);
-    assert_eq!(lay(dir.path()), 1);
-    assert_eq!(lay(dir.path()), 2);
-    assert_eq!(eggs(dir.path()), 2);
+  fn banner_fact_line() {
+    assert_eq!(
+      banner_fact("Chickens dream.", false),
+      "(o> Did you know: Chickens dream."
+    );
+    let t = theme::current();
+    assert_eq!(
+      banner_fact("Chickens dream.", true),
+      format!("{}(•> Did you know: Chickens dream.{Reset}", t.dim)
+    );
+  }
+
+  #[test]
+  fn banner_facts_repeat_under_a_seed() {
+    // CHOOK_SEED fixes the sequence of picks: the n-th pick of a run is
+    // the same in every run with the same seed.
+    let run = |seed| -> Vec<&str> {
+      (0..5)
+        .map(|call| FACTS[verbs::seeded(seed, call, FACTS.len())])
+        .collect()
+    };
+    assert_eq!(run(1), run(1));
+    assert_ne!(run(1), run(2));
+    assert!(FACTS.contains(&run(7)[0]));
+  }
+
+  #[test]
+  fn focused_faces_at_high_effort() {
+    use crate::effort::Effort;
+    let t0 = Instant::now();
+    let mut m = Mascot::new(t0);
+    assert_eq!(m.face(t0, false, true), "(ò>");
+    assert_eq!(m.face(t0, true, true), "(O>");
+    assert!(!focused(Effort::High));
+    assert!(focused(Effort::XHigh));
+    assert!(focused(Effort::Max));
+    // Moods win over focus.
+    m.cheer(t0);
+    assert_eq!(m.face(t0, false, true), "(^>");
+    assert_eq!(
+      Mascot::new(t0).face(t0 + ASLEEP_AFTER, false, true),
+      "(-> zZ"
+    );
   }
 
   #[test]

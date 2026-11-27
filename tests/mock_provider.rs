@@ -663,11 +663,8 @@ fn agent_reads_a_file_and_sends_the_result_back() {
   );
   assert_ok(&out);
   assert_eq!(stdout(&out), "The notes say hello.\n");
-  assert!(
-    stderr(&out).contains("agent mode · root "),
-    "{}",
-    stderr(&out)
-  );
+  // -q: no agent-mode line for a one-shot question.
+  assert!(!stderr(&out).contains("agent mode"), "{}", stderr(&out));
   assert!(
     stderr(&out).contains("✓ read notes.txt"),
     "{}",
@@ -842,7 +839,7 @@ fn read_only_agent_offers_no_write_tools() {
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
-  assert!(stderr(&out).contains(" · plan · "), "{}", stderr(&out));
+  // Plan mode (no status line with -q): only the reading tools.
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 2);
   assert_eq!(tool_names(&reqs[0]), ["list_files", "read_file", "search"]);
@@ -957,7 +954,8 @@ fn auto_edit_applies_an_edit_without_a_prompt() {
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
-  assert!(stderr(&out).contains(" · auto-edit · "), "{}", stderr(&out));
+  // auto-edit (no status line with -q): the change is made, and the audit
+  // log names the mode below.
   assert_eq!(
     std::fs::read_to_string(project.join("calc.py")).unwrap(),
     "def add(a, b):\n  return a + b\n"
@@ -992,7 +990,6 @@ fn deny_rule_blocks_a_read_even_in_yolo() {
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
-  assert!(stderr(&out).contains(" · yolo · "), "{}", stderr(&out));
   let reqs = mock.requests();
   let result = tool_result(&reqs[1], "c_secret");
   assert!(result.contains("rule `deny read:private`"), "{result}");
@@ -1072,7 +1069,7 @@ fn project_config_deny_counts_and_its_allow_is_ignored() {
   assert!(err.contains("(a project file can only tighten)"), "{err}");
   assert!(err.contains("permissions.allow"), "{err}");
   assert!(err.contains("permissions.mode = \"yolo\""), "{err}");
-  assert!(err.contains(" · auto-edit · "), "the mode stays: {err}");
+  // The mode stays auto-edit: spawning still asks (below).
   assert_eq!(
     std::fs::read_to_string(src.join("calc.py")).unwrap(),
     original
@@ -1343,13 +1340,15 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
   // ... and was locked in by the kernel like the parent.
   let ws = sb.workspaces().join("project-fix-add");
   let log = std::fs::read_to_string(ws.join(".chook/helper.log")).unwrap();
-  let parent_lock = landlock_part(&err).expect("parent status line");
-  assert_eq!(landlock_part(&log), Some(parent_lock.clone()), "{log}");
+  // The helper's log keeps its whole startup line; the quiet parent
+  // printed none.
+  assert!(!err.contains("agent mode"), "{err}");
+  let helper_lock = landlock_part(&log).expect("helper status line");
   if cfg!(target_os = "linux")
     && std::fs::read_to_string("/sys/kernel/security/lsm")
       .is_ok_and(|l| l.contains("landlock"))
   {
-    assert!(parent_lock.contains("fully enforced"), "{parent_lock}");
+    assert!(helper_lock.contains("fully enforced"), "{helper_lock}");
   }
 
   // wait_agents reported the finished helper.
@@ -1569,4 +1568,177 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
   )
   .unwrap();
   assert_eq!(meta["state"], "interrupted", "{meta}");
+}
+
+/// The `reasoning_effort` of a request, if it has one.
+fn effort_sent(req: &Request) -> Option<String> {
+  body(req)
+    .get("reasoning_effort")
+    .and_then(|v| v.as_str())
+    .map(String::from)
+}
+
+#[test]
+fn one_shot_agent_line_only_when_noteworthy() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("oneshot-line");
+  let project = sb.project("a.txt", "a\n");
+  let env = [("CHOOK_API_KEY", "sk-x")];
+  let run = |extra: &[&str]| {
+    let mut args = vec!["--url", &mock.url, "-m", "m"];
+    args.extend_from_slice(extra);
+    args.push("hi");
+    sb.run_detached(&project, &args, &env)
+  };
+  // Nothing unusual (or Landlock off on purpose, which is noteworthy).
+  let out = run(&[]);
+  assert_ok(&out);
+  let err = stderr(&out);
+  if err.contains("agent mode") {
+    assert!(!err.contains("Landlock fully enforced"), "{err}");
+    assert!(!err.contains("root "), "short form only: {err}");
+  }
+  let out = run(&["--no-lockdown"]);
+  assert_ok(&out);
+  let err = stderr(&out);
+  assert!(err.contains("agent mode · Landlock off"), "{err}");
+  assert!(!err.contains("root "), "{err}");
+  // -q: nothing at all.
+  let out = run(&["--no-lockdown", "-q"]);
+  assert_ok(&out);
+  assert!(!stderr(&out).contains("agent mode"), "{}", stderr(&out));
+}
+
+#[test]
+fn effort_is_sent_only_to_models_that_take_it() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("effort");
+  sb.write_config(&format!(
+    "effort = \"low\"\n\n[providers.mock]\nurl = \"{}\"\nkey = \"sk\"\n\
+     model = \"gemini-pro\"\neffort = \"xhigh\"\n\n\
+     [models.\"house-*\"]\neffort = [\"low\", \"max\"]\n",
+    mock.url
+  ));
+  let ask = |extra: &[&str]| {
+    let mut args = vec!["-p", "mock", "--chat", "-q"];
+    args.extend_from_slice(extra);
+    args.push("hi");
+    let out = sb.run(&args, &[]);
+    assert_ok(&out);
+  };
+  // The provider's level wins over the top-level one, and xhigh is moved
+  // down to what gemini-pro takes.
+  ask(&[]);
+  // No effort for models without levels, or unknown ones.
+  ask(&["-m", "llama"]);
+  ask(&["-m", "something-unknown"]);
+  // The flag wins; gemini takes low and high only.
+  ask(&["-m", "gemini", "--effort", "medium"]);
+  // A [models] section adds levels to a model chook does not know.
+  ask(&["-m", "house-model", "--effort", "max"]);
+  ask(&["-m", "house-model", "--effort", "high"]);
+  let sent: Vec<Option<String>> =
+    mock.requests().iter().map(effort_sent).collect();
+  assert_eq!(
+    sent,
+    [
+      Some("high".into()),
+      None,
+      None,
+      Some("low".into()),
+      Some("max".into()),
+      Some("low".into()),
+    ]
+  );
+  let out = sb.run(&["-p", "mock", "--effort", "huge", "hi"], &[]);
+  assert!(!out.status.success());
+  assert!(stderr(&out).contains("huge"), "{}", stderr(&out));
+}
+
+#[test]
+fn conversations_get_titles_and_can_be_resumed_by_id() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("resume");
+  sb.write_config(&format!(
+    "[providers.mock]\nurl = \"{}\"\nkey = \"sk\"\nmodel = \"mock-model\"\n",
+    mock.url
+  ));
+  let ask = |args: &[&str]| {
+    let mut all = vec!["-p", "mock", "--chat", "-q"];
+    all.extend_from_slice(args);
+    let out = sb.run(&all, &[]);
+    assert_ok(&out);
+    out
+  };
+  ask(&["how   do I parse\nTOML?"]);
+  std::thread::sleep(Duration::from_millis(1100));
+  ask(&["second topic"]);
+  let dir = sb.dir.join("xdg-data").join("chook").join("conversations");
+  let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+    .unwrap()
+    .map(|e| e.unwrap().path())
+    .collect();
+  files.sort();
+  assert_eq!(files.len(), 2);
+  let first: serde_json::Value =
+    serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+  assert_eq!(first["title"], "how do I parse");
+  assert!(first["root"].as_str().is_some(), "{first:#}");
+  let id = files[0].file_stem().unwrap().to_str().unwrap().to_string();
+
+  // Without a terminal, --resume lists them, newest first.
+  let out = sb.run(&["--resume"], &[]);
+  assert_ok(&out);
+  let list = stdout(&out);
+  let lines: Vec<&str> = list.lines().collect();
+  assert_eq!(lines.len(), 2, "{list}");
+  assert!(lines[0].contains("second topic"), "{list}");
+  assert!(
+    lines[1].starts_with(&format!("{id}  how do I parse  ")),
+    "{list}"
+  );
+  assert!(
+    lines[1].contains("mock-model · mock · 2 messages"),
+    "{list}"
+  );
+
+  // --resume ID with a question continues that conversation, in its file.
+  ask(&["--resume", &id, "and in YAML?"]);
+  let req = mock.requests().pop().unwrap();
+  let messages = body(&req)["messages"].as_array().unwrap().clone();
+  let texts: Vec<&str> = messages
+    .iter()
+    .map(|m| m["content"].as_str().unwrap())
+    .collect();
+  assert_eq!(
+    texts,
+    [
+      "how   do I parse\nTOML?",
+      "Hello from the mock",
+      "and in YAML?"
+    ]
+  );
+  let again: serde_json::Value =
+    serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+  assert_eq!(again["messages"].as_array().unwrap().len(), 4);
+  assert_eq!(again["title"], "how do I parse", "the title stays");
+  assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no new file");
+  // Saved last, it now heads the list.
+  let out = sb.run(&["--resume"], &[]);
+  assert!(stdout(&out).lines().next().unwrap().starts_with(&id));
+
+  let out = sb.run(&["-p", "mock", "--resume", "nope", "hi"], &[]);
+  assert!(!out.status.success());
+  assert!(stderr(&out).contains("no saved conversation `nope`"));
+  let out = sb.run(&["-c", "--resume", &id], &[]);
+  assert!(!out.status.success(), "-c and --resume exclude each other");
+}
+
+#[test]
+fn resume_lists_nothing_gracefully() {
+  let sb = Sandbox::new("resume-empty");
+  let out = sb.run(&["--resume"], &[]);
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "");
+  assert!(stderr(&out).contains("no saved conversations yet"));
 }

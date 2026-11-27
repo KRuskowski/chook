@@ -90,7 +90,14 @@ pub fn print(
   let report = Report {
     rows,
     selection: selection
-      .map(|s| (s.def.name, s.reason, s.def.url))
+      .map(|s| {
+        // The protocol, when it is not the usual OpenAI one.
+        let url = match s.def.protocol {
+          config::Protocol::OpenAi => s.def.url,
+          p => format!("{} ({} protocol)", s.def.url, p.name()),
+        };
+        (s.def.name, s.reason, url)
+      })
       .map_err(|e| format!("{e:#}")),
     config: config::config_path().map(|p| {
       let exists = p.is_file();

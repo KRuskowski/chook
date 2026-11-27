@@ -1,0 +1,510 @@
+//! What chook knows about models: a tier (light, standard, frontier), the
+//! effort levels a model takes, and its price where it is certain.
+//!
+//! A built-in table covers well-known model names; `[models."name"]`
+//! sections in the config file add to it or correct it, matched against
+//! the model name the provider uses (exactly, or as a glob with `*`):
+//!
+//! ```toml
+//! [models."my-frontier"]
+//! tier = "frontier"
+//! effort = ["low", "medium", "high", "xhigh"]
+//! price = { input = 5.0, output = 25.0 }
+//! ```
+//!
+//! A model that matches nothing has no tier, no effort and no price:
+//! chook then sends no effort and shows none.
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+use serde::Deserialize;
+
+use crate::effort::Effort;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+  Light,
+  Standard,
+  Frontier,
+}
+
+impl Tier {
+  /// The short badge in the `/model` list.
+  pub fn badge(self) -> &'static str {
+    match self {
+      Tier::Light => "light",
+      Tier::Standard => "std",
+      Tier::Frontier => "frontier",
+    }
+  }
+}
+
+/// Dollars per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+  pub input: f64,
+  pub output: f64,
+}
+
+impl Price {
+  /// `$4/$20`, or with cents where needed: `$0.10/$0.50`.
+  pub fn short(self) -> String {
+    let one = |p: f64| {
+      if p.fract() == 0.0 {
+        format!("${p:.0}")
+      } else {
+        format!("${p:.2}")
+      }
+    };
+    format!("{}/{}", one(self.input), one(self.output))
+  }
+}
+
+/// `[models."pattern"]` in the config file. Fields left out keep what the
+/// built-in table says.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+  pub tier: Option<Tier>,
+  /// The effort levels the model takes; `[]` for none.
+  pub effort: Option<Vec<Effort>>,
+  pub price: Option<Price>,
+}
+
+/// What is known about one model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Info {
+  pub tier: Option<Tier>,
+  /// Effort levels the model takes, lowest first; empty for none.
+  pub levels: Vec<Effort>,
+  /// The level the model uses when none is sent, where documented.
+  pub default: Option<Effort>,
+  pub price: Option<Price>,
+}
+
+impl Info {
+  /// The level to start from for this model when nothing else says:
+  /// its documented default, else medium (or the nearest level).
+  pub fn start_level(&self) -> Option<Effort> {
+    if let Some(d) = self.default.filter(|d| self.levels.contains(d)) {
+      return Some(d);
+    }
+    Effort::clamp(Effort::Medium, &self.levels)
+  }
+}
+
+struct Known {
+  /// Glob over the model name (after any `vendor/` prefix), lower case.
+  pattern: &'static str,
+  tier: Tier,
+  levels: &'static [Effort],
+  default: Option<Effort>,
+  /// Input and output dollars per million tokens.
+  price: Option<(f64, f64)>,
+}
+
+use Effort::{High, Low, Max, Medium, XHigh};
+
+const ALL: &[Effort] = &[Low, Medium, High, XHigh, Max];
+const NO_XHIGH: &[Effort] = &[Low, Medium, High, Max];
+const LMH: &[Effort] = &[Low, Medium, High];
+const LH: &[Effort] = &[Low, High];
+const NONE: &[Effort] = &[];
+
+const fn known(
+  pattern: &'static str,
+  tier: Tier,
+  levels: &'static [Effort],
+  default: Option<Effort>,
+  price: Option<(f64, f64)>,
+) -> Known {
+  Known {
+    pattern,
+    tier,
+    levels,
+    default,
+    price,
+  }
+}
+
+/// The built-in table; the first matching pattern wins. Claude prices are
+/// Anthropic's own list prices; other prices vary by reseller and are left
+/// out. Levels are what the provider's interface accepts for the model.
+const KNOWN: &[Known] = &[
+  // Anthropic.
+  known(
+    "claude-fable-5-2*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((8.0, 40.0)),
+  ),
+  known(
+    "claude-mythos-5-2*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((8.0, 40.0)),
+  ),
+  known(
+    "claude-fable-5*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((10.0, 50.0)),
+  ),
+  known(
+    "claude-mythos-5*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((10.0, 50.0)),
+  ),
+  known(
+    "claude-opus-5-5*",
+    Tier::Frontier,
+    ALL,
+    Some(Medium),
+    Some((4.0, 20.0)),
+  ),
+  known(
+    "claude-opus-5*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((5.0, 25.0)),
+  ),
+  known(
+    "claude-opus-4-8*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((5.0, 25.0)),
+  ),
+  known(
+    "claude-opus-4-7*",
+    Tier::Frontier,
+    ALL,
+    Some(High),
+    Some((5.0, 25.0)),
+  ),
+  known(
+    "claude-opus-4-6*",
+    Tier::Frontier,
+    NO_XHIGH,
+    Some(High),
+    Some((5.0, 25.0)),
+  ),
+  known(
+    "claude-sonnet-5-5*",
+    Tier::Standard,
+    ALL,
+    Some(High),
+    Some((2.0, 10.0)),
+  ),
+  known(
+    "claude-sonnet-5*",
+    Tier::Standard,
+    ALL,
+    Some(High),
+    Some((2.0, 10.0)),
+  ),
+  known(
+    "claude-sonnet-4-6*",
+    Tier::Standard,
+    NO_XHIGH,
+    Some(High),
+    Some((3.0, 15.0)),
+  ),
+  known(
+    "claude-haiku-5-5*",
+    Tier::Light,
+    ALL,
+    Some(Medium),
+    Some((0.1, 0.5)),
+  ),
+  known(
+    "claude-haiku-4-5*",
+    Tier::Light,
+    NONE,
+    None,
+    Some((1.0, 5.0)),
+  ),
+  // Google, through the OpenAI interface (`reasoning_effort`).
+  known("gemini*flash-lite*", Tier::Light, LH, None, None),
+  known("gemini*flash*", Tier::Standard, LH, None, None),
+  known("gemini*pro*", Tier::Frontier, LMH, None, None),
+  known("gemini", Tier::Standard, LH, None, None),
+  // OpenAI.
+  known("gpt-oss*", Tier::Standard, LMH, Some(Medium), None),
+  known("gpt-5*nano*", Tier::Light, LMH, Some(Medium), None),
+  known("gpt-5*mini*", Tier::Standard, LMH, Some(Medium), None),
+  known("gpt-5*", Tier::Frontier, LMH, Some(Medium), None),
+  known("o4-mini*", Tier::Standard, LMH, Some(Medium), None),
+  known("o3*", Tier::Frontier, LMH, Some(Medium), None),
+  // Models without an effort setting.
+  known("magistral*", Tier::Standard, NONE, None, None),
+  known("mistral-large*", Tier::Standard, NONE, None, None),
+  known("mistral-medium*", Tier::Standard, NONE, None, None),
+  known("mistral-small*", Tier::Light, NONE, None, None),
+  known("mistral*", Tier::Standard, NONE, None, None),
+  known("llama*", Tier::Standard, NONE, None, None),
+];
+
+/// The config file's `[models]` sections, installed at startup.
+static CONFIGURED: RwLock<Vec<(String, ModelConfig)>> = RwLock::new(Vec::new());
+
+/// Uses `[models]` from the config file from now on.
+pub fn install(configured: &BTreeMap<String, ModelConfig>) {
+  *CONFIGURED.write().expect("models lock") = sorted(configured);
+}
+
+/// Exact names first, then globs, the most specific (most literal
+/// characters) first.
+fn sorted(
+  configured: &BTreeMap<String, ModelConfig>,
+) -> Vec<(String, ModelConfig)> {
+  let mut list: Vec<(String, ModelConfig)> = configured
+    .iter()
+    .map(|(k, v)| (k.clone(), v.clone()))
+    .collect();
+  list.sort_by_key(|(k, _)| {
+    let literal = k.chars().filter(|&c| c != '*' && c != '?').count();
+    (k.contains(['*', '?']), std::cmp::Reverse(literal))
+  });
+  list
+}
+
+/// True when `name` matches `pattern`, where `*` stands for any run of
+/// characters and `?` for one; case is ignored.
+pub fn glob(pattern: &str, name: &str) -> bool {
+  let p: Vec<char> = pattern.to_lowercase().chars().collect();
+  let n: Vec<char> = name.to_lowercase().chars().collect();
+  // Iterative matching with backtracking to the last `*`.
+  let (mut i, mut j) = (0, 0);
+  let mut star: Option<(usize, usize)> = None;
+  while j < n.len() {
+    if i < p.len() && (p[i] == '?' || p[i] == n[j]) {
+      i += 1;
+      j += 1;
+    } else if i < p.len() && p[i] == '*' {
+      star = Some((i, j));
+      i += 1;
+    } else if let Some((si, sj)) = star {
+      i = si + 1;
+      j = sj + 1;
+      star = Some((si, sj + 1));
+    } else {
+      return false;
+    }
+  }
+  p[i..].iter().all(|&c| c == '*')
+}
+
+/// The name without a `vendor/` prefix, as gateways and OpenRouter write
+/// it (`anthropic/claude-opus-5-5`, `models/gemini-2.5-pro`).
+fn base_name(model: &str) -> &str {
+  model.rsplit('/').next().unwrap_or(model)
+}
+
+fn builtin(model: &str) -> Info {
+  let base = base_name(model);
+  KNOWN
+    .iter()
+    .find(|k| glob(k.pattern, base))
+    .map(|k| Info {
+      tier: Some(k.tier),
+      levels: k.levels.to_vec(),
+      default: k.default,
+      price: k.price.map(|(input, output)| Price { input, output }),
+    })
+    .unwrap_or_default()
+}
+
+/// What is known about `model`, with `configured` sections (sorted, see
+/// [`sorted`]) taking precedence field by field.
+fn lookup(model: &str, configured: &[(String, ModelConfig)]) -> Info {
+  let mut info = builtin(model);
+  let over = configured.iter().find(|(pattern, _)| {
+    pattern.eq_ignore_ascii_case(model)
+      || (pattern.contains(['*', '?']) && glob(pattern, model))
+  });
+  if let Some((_, c)) = over {
+    if let Some(tier) = c.tier {
+      info.tier = Some(tier);
+    }
+    if let Some(levels) = &c.effort {
+      let mut levels = levels.clone();
+      levels.sort();
+      levels.dedup();
+      info.levels = levels;
+      info.default = info.default.filter(|d| info.levels.contains(d));
+    }
+    if let Some(price) = c.price {
+      info.price = Some(price);
+    }
+  }
+  info
+}
+
+/// What is known about `model`.
+pub fn info(model: &str) -> Info {
+  lookup(model, &CONFIGURED.read().expect("models lock"))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn globs() {
+    assert!(glob("gemini*pro*", "gemini-2.5-pro"));
+    assert!(glob("gemini*pro*", "Gemini-Pro"));
+    assert!(!glob("gemini*pro*", "gemini-flash"));
+    assert!(glob("gpt-5*", "gpt-5"));
+    assert!(glob("a?c", "abc"));
+    assert!(!glob("a?c", "ac"));
+    assert!(glob("*", ""));
+    assert!(glob("*-mini*", "o4-mini-high"));
+    assert!(!glob("gemini", "gemini-pro"));
+    assert!(glob("a*b*c", "a-x-b-y-b-c"));
+  }
+
+  #[test]
+  fn the_built_in_table() {
+    let opus = info("claude-opus-5-5");
+    assert_eq!(opus.tier, Some(Tier::Frontier));
+    assert_eq!(opus.levels, ALL);
+    assert_eq!(
+      opus.price,
+      Some(Price {
+        input: 4.0,
+        output: 20.0
+      })
+    );
+    assert_eq!(opus.start_level(), Some(Medium));
+    // A vendor prefix and a date suffix still match.
+    assert_eq!(info("anthropic/claude-opus-5-5").tier, Some(Tier::Frontier));
+    assert_eq!(info("claude-sonnet-4-6-x").levels, NO_XHIGH);
+    assert_eq!(info("claude-haiku-5-5").tier, Some(Tier::Light));
+    assert!(info("claude-haiku-4-5").levels.is_empty());
+    let pro = info("gemini-pro");
+    assert_eq!(pro.tier, Some(Tier::Frontier));
+    assert_eq!(pro.levels, LMH);
+    assert_eq!(pro.price, None, "no price unless certain");
+    assert_eq!(info("gemini").levels, LH);
+    assert_eq!(info("gemini-2.5-flash").tier, Some(Tier::Standard));
+    assert_eq!(info("gemini-2.5-flash-lite").tier, Some(Tier::Light));
+    assert_eq!(info("gpt-oss").levels, LMH);
+    assert_eq!(info("openai/gpt-oss-120b").levels, LMH);
+    assert_eq!(info("gpt-5-mini").tier, Some(Tier::Standard));
+    for none in ["llama", "mistral-medium", "mistral-small", "magistral-x"] {
+      assert!(info(none).levels.is_empty(), "{none}");
+      assert!(info(none).tier.is_some(), "{none}");
+    }
+    assert_eq!(info("something-else"), Info::default());
+  }
+
+  #[test]
+  fn start_levels() {
+    // Only low and high: medium is not on offer, low is the nearest below.
+    assert_eq!(info("gemini").start_level(), Some(Low));
+    assert_eq!(info("gpt-oss").start_level(), Some(Medium));
+    assert_eq!(info("claude-sonnet-5-5").start_level(), Some(High));
+    assert_eq!(info("llama").start_level(), None);
+  }
+
+  #[test]
+  fn config_sections_win_field_by_field() {
+    let mut map = BTreeMap::new();
+    map.insert(
+      "my-frontier".to_string(),
+      ModelConfig {
+        tier: Some(Tier::Frontier),
+        effort: Some(vec![XHigh, Low, High, Medium, Low]),
+        price: Some(Price {
+          input: 5.0,
+          output: 25.0,
+        }),
+      },
+    );
+    map.insert(
+      "gemini*".to_string(),
+      ModelConfig {
+        price: Some(Price {
+          input: 1.0,
+          output: 2.0,
+        }),
+        ..ModelConfig::default()
+      },
+    );
+    map.insert(
+      "gemini-pro".to_string(),
+      ModelConfig {
+        effort: Some(vec![]),
+        ..ModelConfig::default()
+      },
+    );
+    map.insert(
+      "llama*".to_string(),
+      ModelConfig {
+        effort: Some(vec![Low, High]),
+        ..ModelConfig::default()
+      },
+    );
+    let configured = sorted(&map);
+    let mine = lookup("my-frontier", &configured);
+    assert_eq!(mine.tier, Some(Tier::Frontier));
+    assert_eq!(
+      mine.levels,
+      [Low, Medium, High, XHigh],
+      "sorted, no repeats"
+    );
+    assert_eq!(mine.price.unwrap().short(), "$5/$25");
+    // The exact name beats the glob, and keeps the built-in tier.
+    let pro = lookup("gemini-pro", &configured);
+    assert!(pro.levels.is_empty());
+    assert_eq!(pro.tier, Some(Tier::Frontier));
+    assert_eq!(pro.price, None);
+    // The glob adds a price to the built-in levels.
+    let flash = lookup("gemini-2.5-flash", &configured);
+    assert_eq!(flash.levels, LH);
+    assert_eq!(flash.price.unwrap().short(), "$1/$2");
+    assert_eq!(lookup("llama-3.3-70b", &configured).levels, [Low, High]);
+    assert_eq!(lookup("unknown", &configured), Info::default());
+  }
+
+  #[test]
+  fn prices_are_short() {
+    let p = |input, output| Price { input, output }.short();
+    assert_eq!(p(4.0, 20.0), "$4/$20");
+    assert_eq!(p(0.1, 0.5), "$0.10/$0.50");
+    assert_eq!(p(2.5, 10.0), "$2.50/$10");
+  }
+
+  #[test]
+  fn config_sections_parse() {
+    #[derive(Deserialize)]
+    struct File {
+      models: BTreeMap<String, ModelConfig>,
+    }
+    let text = r#"
+      [models."my-frontier"]
+      tier = "frontier"
+      effort = ["low", "medium", "high", "xhigh"]
+      price = { input = 5.0, output = 25.0 }
+    "#;
+    let f: File = toml::from_str(text).unwrap();
+    let c = &f.models["my-frontier"];
+    assert_eq!(c.tier, Some(Tier::Frontier));
+    assert_eq!(c.effort.as_ref().unwrap().len(), 4);
+    let bad = r#"
+      [models.x]
+      effort = ["huge"]
+    "#;
+    assert!(toml::from_str::<File>(bad).is_err());
+  }
+}

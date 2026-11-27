@@ -1,7 +1,8 @@
 //! Providers, keys and defaults.
 //!
-//! A provider is any OpenAI-compatible endpoint: a base URL, a key, how the
-//! key is sent, and a default model. Providers come from the built-in
+//! A provider is an OpenAI-compatible endpoint, or the Claude Messages API
+//! (`protocol = "anthropic"`): a base URL, a key, how the key is sent, and
+//! a default model. Providers come from the built-in
 //! presets (see `presets.rs`) and from the config file, where a section with
 //! a preset's name overrides individual fields of that preset.
 //!
@@ -25,6 +26,8 @@ use crate::presets;
 
 pub const PROVIDER_ENV: &str = "CHOOK_PROVIDER";
 pub const API_KEY_ENV: &str = "CHOOK_API_KEY";
+/// The header the Claude API takes an API key in.
+pub const ANTHROPIC_KEY_HEADER: &str = "x-api-key";
 /// Overrides the location of the config file.
 pub const CONFIG_ENV: &str = "CHOOK_CONFIG";
 /// Overrides chook's data folder (conversations, history, audit log).
@@ -50,6 +53,27 @@ pub enum Auth {
   Query(String),
   /// No key at all (local servers such as Ollama).
   None,
+}
+
+/// Which wire protocol a provider speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+  /// OpenAI chat completions (`<url>/chat/completions`), spoken by nearly
+  /// every provider and gateway.
+  #[default]
+  OpenAi,
+  /// The Claude Messages API (`<url>/v1/messages`).
+  Anthropic,
+}
+
+impl Protocol {
+  pub fn name(self) -> &'static str {
+    match self {
+      Protocol::OpenAi => "openai",
+      Protocol::Anthropic => "anthropic",
+    }
+  }
 }
 
 /// Where the key comes from. The first one set wins, in this order; a key
@@ -92,9 +116,16 @@ pub struct KeyStatus {
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
   pub url: Option<String>,
+  /// "openai" (default) or "anthropic".
+  pub protocol: Option<Protocol>,
   pub auth: Option<Auth>,
+  /// Extra HTTP headers sent with every request, e.g. a beta flag. The
+  /// values may be secret: they are never printed.
+  pub headers: Option<BTreeMap<String, String>>,
   pub model: Option<String>,
   pub system: Option<String>,
+  /// Effort level for this provider's models (see [`crate::effort`]).
+  pub effort: Option<crate::effort::Effort>,
   pub key: Option<String>,
   pub key_env: Option<String>,
   pub key_file: Option<String>,
@@ -198,9 +229,13 @@ pub struct FileConfig {
   pub system: Option<String>,
   /// Colour theme (see `chook --themes`).
   pub theme: Option<String>,
-  /// Playful touches: the hatching chick at the start, the mascot in the
-  /// status line, chicks and eggs (default true).
+  /// Playful touches: the hatching chick at the start, the chicken fact
+  /// under the banner, the mascot in the status line and chicks (default
+  /// true).
   pub fun: Option<bool>,
+  /// Effort level for models that take one, unless the provider sets its
+  /// own (see [`crate::effort`]).
+  pub effort: Option<crate::effort::Effort>,
   /// When the line with tokens, cost and time follows an answer.
   pub footer: Option<FooterMode>,
   /// Where helper agents' workspaces live (default: `<data dir>/workspaces`).
@@ -215,6 +250,10 @@ pub struct FileConfig {
   pub key_store: Option<keystore::Mode>,
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
+  /// What chook should know about models (tier, effort levels, price),
+  /// by name or glob; see [`crate::models`].
+  #[serde(default)]
+  pub models: BTreeMap<String, crate::models::ModelConfig>,
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
   /// The text the file was parsed from, for line numbers.
@@ -260,21 +299,45 @@ impl FileConfig {
 pub struct ProviderDef {
   pub name: String,
   pub url: String,
+  pub protocol: Protocol,
   pub auth: Auth,
+  pub headers: BTreeMap<String, String>,
   pub model: Option<String>,
   pub system: Option<String>,
   pub key: KeySource,
 }
 
 /// The provider chosen for this run, key included.
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
 pub struct Provider {
   pub name: String,
   pub url: String,
+  pub protocol: Protocol,
   pub auth: Auth,
+  /// Extra headers from the config file (values may be secret).
+  pub headers: BTreeMap<String, String>,
   pub key: Option<String>,
+  /// The `key_cmd` the key came from, run again when the provider
+  /// rejects the key (short-lived tokens such as `ant auth
+  /// print-credentials --access-token`).
+  pub key_cmd: Option<String>,
   pub model: Option<String>,
   pub system: Option<String>,
+}
+
+/// Never shows the key or the header values.
+impl std::fmt::Debug for Provider {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Provider")
+      .field("name", &self.name)
+      .field("url", &self.url)
+      .field("protocol", &self.protocol)
+      .field("auth", &self.auth)
+      .field("headers", &self.headers.keys().collect::<Vec<_>>())
+      .field("key", &self.key.as_ref().map(|_| "<set>"))
+      .field("model", &self.model)
+      .finish_non_exhaustive()
+  }
 }
 
 /// Values given on the command line (or via their environment variables).
@@ -527,6 +590,11 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
       }
       _ => {}
     }
+    for (header, value) in cfg.headers.iter().flatten() {
+      if let Err(why) = check_header(header, value) {
+        bail!("{}: headers: {why}", at());
+      }
+    }
   }
   for (key, value, max) in [
     ("max_agents", file.max_agents.map(|v| v as u64), 16),
@@ -575,6 +643,27 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
       .map(|(start, _)| format!("line {}: ", line_of(text, start)))
       .unwrap_or_default();
     bail!("{line}default names unknown provider `{default}`{hint}");
+  }
+  Ok(())
+}
+
+/// Checks one entry of a provider's `headers`. The value is never part of
+/// the message, since it may be a secret.
+pub fn check_header(name: &str, value: &str) -> Result<(), String> {
+  use reqwest::header::{HeaderName, HeaderValue};
+  let parsed = HeaderName::from_bytes(name.as_bytes())
+    .map_err(|_| format!("`{name}` is not a valid header name"))?;
+  if HeaderValue::from_str(value).is_err() {
+    return Err(format!(
+      "the value of `{name}` is not a valid header value (no line breaks \
+       or control characters)"
+    ));
+  }
+  // chook sets these itself; a different value would break requests.
+  for reserved in ["content-type", "content-length", "host"] {
+    if parsed.as_str() == reserved {
+      return Err(format!("`{name}` is set by chook and cannot be changed"));
+    }
   }
   Ok(())
 }
@@ -712,6 +801,23 @@ impl KeySource {
     self.status().available
   }
 
+  /// The `key_cmd` that [`KeySource::resolve`] takes the key from, if it
+  /// is that one: a key from it can be fetched again later.
+  pub fn refresh_cmd(&self) -> Option<String> {
+    let env_set = self
+      .key_env
+      .as_ref()
+      .is_some_and(|v| std::env::var(v).is_ok_and(|v| !v.trim().is_empty()));
+    let file_there = self
+      .key_file
+      .as_ref()
+      .is_some_and(|f| expand_tilde(f).is_file());
+    if self.key.is_some() || env_set || file_there {
+      return None;
+    }
+    self.key_cmd.clone()
+  }
+
   /// Fetches the key. `Ok(None)` means no source is configured.
   pub fn resolve(&self) -> Result<Option<String>> {
     if let Some(key) = &self.key {
@@ -753,7 +859,7 @@ impl KeySource {
   }
 }
 
-fn run_key_cmd(cmd: &str) -> Result<String> {
+pub fn run_key_cmd(cmd: &str) -> Result<String> {
   let output = if cfg!(windows) {
     Command::new("cmd").args(["/C", cmd]).output()
   } else {
@@ -795,8 +901,14 @@ fn configured_providers(file: &FileConfig) -> Vec<ProviderDef> {
         if let Some(url) = &cfg.url {
           def.url = url.clone();
         }
+        if let Some(protocol) = cfg.protocol {
+          def.protocol = protocol;
+        }
         if let Some(auth) = &cfg.auth {
           def.auth = auth.clone();
+        }
+        if let Some(headers) = &cfg.headers {
+          def.headers = headers.clone();
         }
         if cfg.model.is_some() {
           def.model = cfg.model.clone();
@@ -809,7 +921,14 @@ fn configured_providers(file: &FileConfig) -> Vec<ProviderDef> {
       None => defs.push(ProviderDef {
         name: name.clone(),
         url: cfg.url.clone().unwrap_or_default(),
-        auth: cfg.auth.clone().unwrap_or_default(),
+        protocol: cfg.protocol.unwrap_or_default(),
+        auth: cfg.auth.clone().unwrap_or_else(|| {
+          match cfg.protocol.unwrap_or_default() {
+            Protocol::OpenAi => Auth::Bearer,
+            Protocol::Anthropic => Auth::Header(ANTHROPIC_KEY_HEADER.into()),
+          }
+        }),
+        headers: cfg.headers.clone().unwrap_or_default(),
         model: cfg.model.clone(),
         system: cfg.system.clone(),
         key: cfg.key_source(),
@@ -845,7 +964,9 @@ pub fn choose_provider(
       def: ProviderDef {
         name: "custom".into(),
         url: url.clone(),
+        protocol: Protocol::OpenAi,
         auth: Auth::Bearer,
+        headers: BTreeMap::new(),
         model: None,
         system: None,
         key: KeySource {
@@ -920,8 +1041,11 @@ impl Provider {
     Ok(Provider {
       name: def.name,
       url: def.url.trim_end_matches('/').to_string(),
+      protocol: def.protocol,
       auth: def.auth,
+      headers: def.headers,
       key,
+      key_cmd: def.key.refresh_cmd(),
       model: overrides.model.or(def.model),
       system,
     })
@@ -953,9 +1077,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # light terminals), or one of your own; `chook --themes` lists them.
 # theme = "ocean"
 
-# The hatching chick at the start, the mascot in the status line and the
-# other poultry. Off with fun = false (or CHOOK_ANIMATIONS=off).
+# The hatching chick at the start, the chicken fact under the banner, the
+# mascot in the status line and the other poultry. Off with fun = false
+# (or CHOOK_ANIMATIONS=off).
 # fun = false
+
+# How hard models that offer it think before answering: low, medium,
+# high, xhigh or max. A provider section can set its own; --effort and
+# the arrow keys in /model change it for a session. Models that do not
+# take the level asked for get the nearest one below.
+# effort = "high"
 
 # The line with tokens, cost and time after an answer: "oneshot" (the
 # default: after `chook "question"`; the chat shows the same in its status
@@ -1019,6 +1150,13 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # key_cmd = "pass show openai"
 # model = "gpt-6.1-terra"
 #
+# The Claude API (its own protocol), signed in with Anthropic's `ant` CLI
+# (`ant auth login`) instead of an API key:
+# [providers.anthropic]
+# auth = "bearer"
+# key_cmd = "ant auth print-credentials --access-token"
+# headers = { "anthropic-beta" = "oauth-2025-04-20" }
+#
 # Any OpenAI-compatible server, e.g. a LiteLLM proxy:
 # [providers.work]
 # url = "https://llm.example.com/v1"
@@ -1038,6 +1176,15 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # url = "http://localhost:8080/v1"
 # auth = "none"
 # model = "local-model"
+
+# What chook knows about a model: its tier (light, standard, frontier),
+# the effort levels it takes and its price in dollars per million tokens.
+# Well-known models are built in; a section here adds a model or corrects
+# one, matched against the model name exactly or with * as a wildcard.
+# [models."my-frontier"]
+# tier = "frontier"
+# effort = ["low", "medium", "high", "xhigh"]
+# price = { input = 5.0, output = 25.0 }
 "#;
 
 /// Changes the config file at `path` with `edit`, keeping its comments
@@ -1351,6 +1498,78 @@ mod tests {
     let def = select_provider(&file, &Overrides::default()).unwrap();
     assert_eq!(def.name, "w");
     assert_eq!(def.key.resolve().unwrap().as_deref(), Some("k"));
+    assert_eq!(def.protocol, Protocol::OpenAi);
+    assert_eq!(def.auth, Auth::Bearer);
+  }
+
+  #[test]
+  fn anthropic_protocol_defaults_to_the_x_api_key_header() {
+    let file = parse_file_config(
+      "[providers.c]\nurl = \"https://c.example\"\nprotocol = \
+       \"anthropic\"\n[providers.d]\nurl = \"https://d.example\"\n\
+       protocol = \"anthropic\"\nauth = \"bearer\"\n\
+       headers = { \"anthropic-beta\" = \"oauth-2025-04-20\" }\n",
+    )
+    .unwrap();
+    let defs = all_providers(&file);
+    let get = |n: &str| defs.iter().find(|d| d.name == n).unwrap();
+    assert_eq!(get("c").protocol, Protocol::Anthropic);
+    assert_eq!(get("c").auth, Auth::Header("x-api-key".into()));
+    assert_eq!(get("d").auth, Auth::Bearer);
+    assert_eq!(
+      get("d").headers.get("anthropic-beta").map(String::as_str),
+      Some("oauth-2025-04-20")
+    );
+    // The preset speaks the native protocol; a section can switch it back
+    // to Anthropic's OpenAI-compatible endpoint.
+    assert_eq!(get("anthropic").protocol, Protocol::Anthropic);
+    assert_eq!(get("anthropic").url, "https://api.anthropic.com");
+    let file = parse_file_config(
+      "[providers.anthropic]\nprotocol = \"openai\"\n\
+       url = \"https://api.anthropic.com/v1\"\nauth = \"bearer\"\n",
+    )
+    .unwrap();
+    let defs = all_providers(&file);
+    let compat = defs.iter().find(|d| d.name == "anthropic").unwrap();
+    assert_eq!(compat.protocol, Protocol::OpenAi);
+    assert_eq!(compat.auth, Auth::Bearer);
+    assert!(parse_file_config("[providers.a]\nprotocol = \"claude\"").is_err());
+  }
+
+  #[test]
+  fn headers_are_checked_without_echoing_values() {
+    assert!(check_header("anthropic-beta", "oauth-2025-04-20").is_ok());
+    let bad_name = check_header("bad name", "v").unwrap_err();
+    assert!(bad_name.contains("`bad name`"), "{bad_name}");
+    let bad_value = check_header("x-token", "secret-test\n").unwrap_err();
+    assert!(!bad_value.contains("secret-test"), "{bad_value}");
+    assert!(check_header("Content-Type", "text/plain").is_err());
+    let err = parse_file_config(
+      "[providers.a]\nurl = \"https://a.example\"\n\
+       headers = { \"Host\" = \"x\" }\n",
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("set by chook"), "{err:#}");
+  }
+
+  #[test]
+  fn refresh_cmd_only_when_the_key_comes_from_key_cmd() {
+    let cmd = KeySource {
+      key_cmd: Some("print-token".into()),
+      ..KeySource::default()
+    };
+    assert_eq!(cmd.refresh_cmd().as_deref(), Some("print-token"));
+    let key_wins = KeySource {
+      key: Some("k".into()),
+      ..cmd.clone()
+    };
+    assert_eq!(key_wins.refresh_cmd(), None);
+    let missing_file = KeySource {
+      key_file: Some("/nonexistent/chook-test-key".into()),
+      ..cmd.clone()
+    };
+    assert_eq!(missing_file.refresh_cmd().as_deref(), Some("print-token"));
+    assert_eq!(KeySource::default().refresh_cmd(), None);
   }
 
   #[test]
@@ -1791,7 +2010,10 @@ auth = \"none\"
     .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# chook configuration."), "{text}");
-    let tail = text.split("# model = \"local-model\"").nth(1).unwrap();
+    let tail = text
+      .split("# price = { input = 5.0, output = 25.0 }")
+      .nth(1)
+      .unwrap();
     assert_eq!(
       tail,
       "\n\ndefault = \"work\"\n\n[providers.work]\nurl = \"http://h/v1\"\n"

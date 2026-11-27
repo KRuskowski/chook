@@ -1,12 +1,27 @@
-//! A list to choose from, filtered by typing: `/model` and `/theme`.
+//! A list to choose from, filtered by typing: `/model`, `/theme`,
+//! `/resume` and others. Rows of `/model` also carry the model's tier and
+//! effort levels; ←/→ change the effort of the highlighted row.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::effort::Effort;
+use crate::models::Tier;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
   pub name: String,
   /// A short description shown after the name (may be empty).
   pub about: String,
+  /// What choosing the item returns; the name unless set otherwise.
+  pub id: String,
+  /// More text the filter looks at besides the name (e.g. a folder).
+  pub search: String,
+  /// The model's tier, for `/model`.
+  pub tier: Option<Tier>,
+  /// The effort levels the model takes, lowest first.
+  pub levels: Vec<Effort>,
+  /// Index into `levels` of the level shown.
+  pub level: Option<usize>,
 }
 
 impl Item {
@@ -14,7 +29,44 @@ impl Item {
     Item {
       name: name.to_string(),
       about: about.to_string(),
+      id: name.to_string(),
+      search: String::new(),
+      tier: None,
+      levels: Vec::new(),
+      level: None,
     }
+  }
+
+  /// The item returns `id` when chosen.
+  pub fn with_id(mut self, id: &str) -> Item {
+    self.id = id.to_string();
+    self
+  }
+
+  /// The filter also looks at `text`.
+  pub fn with_search(mut self, text: &str) -> Item {
+    self.search = text.to_string();
+    self
+  }
+
+  /// A model row: its tier, the levels it takes, and the one shown first
+  /// (moved to a level the model takes).
+  pub fn with_model(
+    mut self,
+    tier: Option<Tier>,
+    levels: Vec<Effort>,
+    shown: Option<Effort>,
+  ) -> Item {
+    let shown = shown.and_then(|e| Effort::clamp(e, &levels));
+    self.level = shown.and_then(|e| levels.iter().position(|&l| l == e));
+    self.levels = levels;
+    self.tier = tier;
+    self
+  }
+
+  /// The effort level shown in the row.
+  pub fn effort(&self) -> Option<Effort> {
+    self.level.and_then(|i| self.levels.get(i).copied())
   }
 }
 
@@ -50,6 +102,8 @@ pub struct Picker {
   pub custom: bool,
   /// The keys line under the list, instead of the usual one.
   pub label: Option<String>,
+  /// Rows are models: tier, effort meter and price columns.
+  pub models: bool,
 }
 
 impl Picker {
@@ -67,6 +121,7 @@ impl Picker {
       error: None,
       custom: false,
       label: None,
+      models: false,
     }
   }
 
@@ -92,17 +147,46 @@ impl Picker {
     self.selected = self
       .matches()
       .iter()
-      .position(|&i| Some(&self.items[i].name) == current.as_ref())
+      .position(|&i| Some(&self.items[i].id) == current.as_ref())
       .unwrap_or(0);
   }
 
-  /// Indices of the items that match the filter (anywhere in the name,
-  /// ignoring case), in list order.
+  /// Indices of the items that match the filter (anywhere in the name or
+  /// the extra search text, ignoring case), in list order.
   pub fn matches(&self) -> Vec<usize> {
     let filter = self.filter.to_lowercase();
     (0..self.items.len())
-      .filter(|&i| self.items[i].name.to_lowercase().contains(&filter))
+      .filter(|&i| {
+        let item = &self.items[i];
+        item.name.to_lowercase().contains(&filter)
+          || item.search.to_lowercase().contains(&filter)
+      })
       .collect()
+  }
+
+  /// The item with the id `id`.
+  pub fn item(&self, id: &str) -> Option<&Item> {
+    self.items.iter().find(|i| i.id == id)
+  }
+
+  /// Moves the effort of the highlighted row one level up or down, within
+  /// the levels its model takes.
+  fn step_effort(&mut self, up: bool) {
+    let Some(&i) = self.matches().get(self.selected) else {
+      return;
+    };
+    let item = &mut self.items[i];
+    let n = item.levels.len();
+    if n == 0 {
+      return;
+    }
+    item.level = Some(match (item.level, up) {
+      (None, _) => Effort::clamp(Effort::Medium, &item.levels)
+        .and_then(|e| item.levels.iter().position(|&l| l == e))
+        .unwrap_or(0),
+      (Some(l), true) => (l + 1).min(n - 1),
+      (Some(l), false) => l.saturating_sub(1),
+    });
   }
 
   pub fn selected(&self) -> usize {
@@ -140,13 +224,15 @@ impl Picker {
       KeyCode::Enter => {
         let matches = self.matches();
         if let Some(&i) = matches.get(self.selected) {
-          return Picked::Chosen(self.items[i].name.clone());
+          return Picked::Chosen(self.items[i].id.clone());
         }
         let typed = self.filter.trim();
         if self.custom && !typed.is_empty() {
           return Picked::Chosen(typed.to_string());
         }
       }
+      KeyCode::Left => self.step_effort(false),
+      KeyCode::Right => self.step_effort(true),
       KeyCode::Up => self.move_by(-1),
       KeyCode::Char('p') if ctrl => self.move_by(-1),
       KeyCode::Down | KeyCode::Tab => self.move_by(1),
@@ -276,6 +362,65 @@ mod tests {
     assert_eq!(p.key(key(KeyCode::Esc)), Picked::Cancelled);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(p.key(ctrl_c), Picked::Cancelled);
+  }
+
+  #[test]
+  fn ids_and_search_text() {
+    let mut p = Picker::new("Resume", "conversations", None);
+    p.set_items(vec![
+      Item::new("Parsing TOML", "")
+        .with_id("2026-11-27_10-00-00")
+        .with_search("~/src/parser"),
+      Item::new("Fix the build", "")
+        .with_id("2026-11-26_09-00-00")
+        .with_search("~/src/web"),
+    ]);
+    typed(&mut p, "web");
+    assert_eq!(p.matches(), [1]);
+    assert_eq!(
+      p.key(key(KeyCode::Enter)),
+      Picked::Chosen("2026-11-26_09-00-00".into())
+    );
+    assert_eq!(p.item("2026-11-27_10-00-00").unwrap().name, "Parsing TOML");
+  }
+
+  #[test]
+  fn arrows_change_the_effort_of_the_highlighted_row() {
+    use Effort::*;
+    let mut p = Picker::new("Select a model", "models", Some("pro"));
+    p.models = true;
+    p.set_items(vec![
+      Item::new("pro", "").with_model(
+        Some(Tier::Frontier),
+        vec![Low, Medium, High],
+        Some(Max),
+      ),
+      Item::new("llama", "").with_model(Some(Tier::Standard), vec![], None),
+      Item::new("flash", "").with_model(None, vec![Low, High], None),
+    ]);
+    // Max is moved to what the model takes.
+    assert_eq!(p.items()[0].effort(), Some(High));
+    p.key(key(KeyCode::Right));
+    assert_eq!(p.items()[0].effort(), Some(High), "stays at the top");
+    p.key(key(KeyCode::Left));
+    p.key(key(KeyCode::Left));
+    p.key(key(KeyCode::Left));
+    assert_eq!(p.items()[0].effort(), Some(Low), "stays at the bottom");
+    p.key(key(KeyCode::Right));
+    assert_eq!(p.items()[0].effort(), Some(Medium));
+    // No levels: the arrows do nothing.
+    p.key(key(KeyCode::Down));
+    p.key(key(KeyCode::Right));
+    assert_eq!(p.items()[1].effort(), None);
+    // Nothing shown yet: the first arrow starts near medium.
+    p.key(key(KeyCode::Down));
+    p.key(key(KeyCode::Right));
+    assert_eq!(p.items()[2].effort(), Some(Low));
+    p.key(key(KeyCode::Right));
+    assert_eq!(p.items()[2].effort(), Some(High));
+    assert_eq!(p.key(key(KeyCode::Enter)), Picked::Chosen("flash".into()));
+    // The other rows keep their levels.
+    assert_eq!(p.item("pro").unwrap().effort(), Some(Medium));
   }
 
   #[test]

@@ -1,6 +1,6 @@
 # Providers
 
-chook talks to any server that speaks the OpenAI chat API (`/chat/completions`, optionally `/models`). A *provider* is such a server plus a key, the way the key is sent, and a default model.
+chook talks to any server that speaks the OpenAI chat API (`/chat/completions`, optionally `/models`), and to the Claude API in its own protocol (see [Claude (native)](#claude-native)). A *provider* is such a server plus a key, the way the key is sent, and a default model.
 
 ```sh
 chook --providers        # what is set up, which keys exist, what a plain `chook` would use
@@ -77,7 +77,7 @@ These work with no config file at all, as soon as the key variable is set (`expo
 | Name | Key variable | Default model | URL | Checked against |
 |---|---|---|---|---|
 | `openai` | `OPENAI_API_KEY` | `gpt-6-luna` | `https://api.openai.com/v1` | [models](https://developers.openai.com/api/docs/models) |
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` | `https://api.anthropic.com/v1` | [OpenAI SDK compatibility](https://platform.claude.com/docs/en/api/openai-sdk), [models](https://platform.claude.com/docs/en/about-claude/models/overview) |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-opus-5-5` | `https://api.anthropic.com` (Claude protocol) | [Messages API](https://platform.claude.com/docs/en/api/messages/create), [models](https://platform.claude.com/docs/en/about-claude/models/overview) |
 | `gemini` | `GEMINI_API_KEY` | `gemini-flash-latest` | `https://generativelanguage.googleapis.com/v1beta/openai` | [OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai), [models](https://ai.google.dev/gemini-api/docs/models) |
 | `mistral` | `MISTRAL_API_KEY` | `mistral-small-latest` | `https://api.mistral.ai/v1` | [models](https://docs.mistral.ai/models/overview) |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` | `https://api.deepseek.com` | [quick start](https://api-docs.deepseek.com/), [pricing](https://api-docs.deepseek.com/quick_start/pricing) |
@@ -87,7 +87,7 @@ These work with no config file at all, as soon as the key variable is set (`expo
 | `together` | `TOGETHER_API_KEY` | none, use `-m` | `https://api.together.ai/v1` | [OpenAI compatibility](https://docs.together.ai/docs/openai-api-compatibility) |
 | `ollama` | none | none, use `-m` | `http://localhost:11434/v1` | [OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility) |
 
-All of them take the key as `Authorization: Bearer <key>`. Default models are cheap, current models, preferably an alias the provider moves forward itself (`gemini-flash-latest`, `mistral-small-latest`). Models change often: `chook -p NAME -l` shows what your key can use today, and the config file can change the default (see below).
+All of them except `anthropic` take the key as `Authorization: Bearer <key>`; `anthropic` sends it as `x-api-key`, see [Claude (native)](#claude-native). Default models are cheap, current models, preferably an alias the provider moves forward itself (`gemini-flash-latest`, `mistral-small-latest`). Models change often: `chook -p NAME -l` shows what your key can use today, and the config file can change the default (see below).
 
 ## The config file
 
@@ -111,10 +111,12 @@ Fields of a provider section:
 
 | Field | Meaning |
 |---|---|
-| `url` | Base URL, usually ending in `/v1`. chook appends `/chat/completions` and `/models`. |
+| `url` | Base URL, usually ending in `/v1`. chook appends `/chat/completions` and `/models` (with `protocol = "anthropic"`: the root URL, to which chook appends `/v1/messages` and `/v1/models`). |
+| `protocol` | `"openai"` (default) or `"anthropic"` for the Claude Messages API. |
 | `model` | Default model; `-m` overrides it. |
 | `system` | System prompt for this provider. |
-| `auth` | How the key is sent, see below. Default: `"bearer"`. |
+| `auth` | How the key is sent, see below. Default: `"bearer"`, or `{ header = "x-api-key" }` with `protocol = "anthropic"`. |
+| `headers` | Extra HTTP headers for every request, e.g. `headers = { "anthropic-beta" = "oauth-2025-04-20" }`. The values are treated as secrets: chook never prints them. |
 | `key_env` | Name of an environment variable holding the key. |
 | `key_file` | File containing the key (`~/` works). Surrounding whitespace is ignored. |
 | `key_cmd` | Command that prints the key, e.g. a password manager. Runs only when a request is made, never for `--providers`. |
@@ -157,6 +159,70 @@ model = "~openai/gpt-sol-latest"          # aggregators have no default model
 
 [providers.together]
 model = "openai/gpt-oss-120b"
+```
+
+## Claude (native)
+
+The built-in `anthropic` provider talks to the Claude API in its own protocol, the [Messages API](https://platform.claude.com/docs/en/api/messages/create), not through an OpenAI compatibility layer. That gives chook what the compatibility layer leaves out: prompt caching, the model's thinking carried from one turn to the next, effort, and clear messages when the model declines a request.
+
+### An API key from the Claude Console
+
+1. Sign in at [platform.claude.com](https://platform.claude.com) (the Claude Console) and create a key under [Settings → API keys](https://platform.claude.com/settings/keys). The Console is a separate account with its own billing: buy credits under Billing before the first question.
+2. Give the key to chook, either way:
+
+```sh
+chook --login anthropic                # typed once, kept in the system keyring
+export ANTHROPIC_API_KEY=sk-ant-...    # or the usual variable
+```
+
+3. `chook -p anthropic "hi"`. The default model is `claude-opus-5-5`; `chook -p anthropic -l` lists the models your key can use, and `/model` in the chat picks one.
+
+**A Claude.ai subscription (Pro, Max, Team) cannot be used.** Those plans do not include API usage, and Anthropic's terms do not allow third-party tools such as chook to sign in with a Claude.ai account or to use its credentials; see Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance) ("Authentication and credential use"). chook never reads the credentials of Claude Code or claude.ai. Use a Console API key, or the `ant` sign-in below, which is a Console sign-in as well.
+
+### Signing in with the `ant` CLI instead of a key
+
+Anthropic's command line tool [`ant`](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart) can sign in to a Console organization without creating a key: run `ant auth login` once in your own terminal. chook then asks `ant` for a short-lived access token whenever it starts. Such a token goes in the `Authorization` header together with the beta flag Anthropic requires for it:
+
+```toml
+[providers.anthropic]
+auth = "bearer"
+key_cmd = "ant auth print-credentials --access-token"
+headers = { "anthropic-beta" = "oauth-2025-04-20" }
+```
+
+Usage is billed to the Console organization you chose when signing in. When the token runs out during a long chat, chook runs `key_cmd` again for a fresh one; in a session that works with your files on Linux, chook has locked itself down and cannot start programs any more, so it says so, and a new `chook -c` continues the conversation. Setting `key_cmd` in the `[providers.anthropic]` section replaces the `ANTHROPIC_API_KEY` variable for this provider, so a key in that variable is not used.
+
+### Prompt caching
+
+Every question in a conversation sends the whole conversation again. The Claude API can keep the start of a request it has seen in the last few minutes and charge a fraction of the price for it the next time: for Claude Opus 5.5, cached input costs $0.20 instead of $4 per million tokens. Writing to the cache costs a little more than normal input ($5 per million tokens on Opus 5.5) and pays off from the second question on.
+
+chook marks two places for the cache: the end of the system prompt (with the file tools in front of it, which never change during a conversation) and the end of the conversation so far, so each question reuses everything before it. It keeps the tools and the system prompt byte for byte the same between questions, because any change there starts the cache over. Switching the mode with Shift+Tab changes the tools offered and so starts it over once.
+
+The status line shows how many tokens of the last answer came from the cache, for example `last 12840→215 · 12100 cached · 3.2s`, and so does the line after a one-shot answer. The cost shown includes cache reads and writes at their own prices, for the models chook knows the prices of (current and recent Claude models); for others no cost is shown.
+
+### Thinking and effort
+
+Claude thinks before it answers. chook keeps each answer's thinking exactly as it came and sends it back with the conversation, as the API requires, so the model can build on its earlier reasoning across tool calls and questions. The text of the thinking is hidden by default; `--reasoning` asks for a readable summary and shows it dimmed.
+
+Thinking is tied to the conversation before it. When that changes (for example after switching modes, which changes the tools), the API may refuse the old thinking; chook then asks once more and lets the API leave out the thinking that no longer fits, and keeps doing so for the rest of the session.
+
+Effort controls how thoroughly the model works and how many tokens it spends; Claude Opus 5.5 uses `medium` when nothing is set. When an effort level is set, chook sends it as `output_config.effort` (`low`, `medium`, `high`, `xhigh` or `max`). For coding and work with files, `high` or `xhigh` usually gives better results; `low` suits quick questions.
+
+### What else is different from other providers
+
+- `--temperature` is not sent: the Claude API version chook uses (`2026-10-21`) rejects it. chook says so when you pass it.
+- When the model declines a request, chook shows the reason the API gives (for example `category: cyber`) and suggests trying another model. A reply that was cut off by the token limit (`--max-tokens`, 64000 by default) says so, and a tool call cut off that way is not run.
+- `chook --usage` does not apply; the Console shows spend.
+
+### The OpenAI-compatible route
+
+Anthropic also offers an [OpenAI-compatible endpoint](https://platform.claude.com/docs/en/api/openai-sdk). It has none of the features above, but if you want it:
+
+```toml
+[providers.anthropic]
+protocol = "openai"
+url = "https://api.anthropic.com/v1"
+auth = "bearer"
 ```
 
 ### Any OpenAI-compatible server

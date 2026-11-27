@@ -81,19 +81,24 @@ pub fn pick(n: usize) -> usize {
   let seed = std::env::var("CHOOK_SEED")
     .ok()
     .and_then(|s| s.trim().parse::<u64>().ok());
-  let x = match seed {
-    Some(seed) => {
-      let call = CALLS.fetch_add(1, Ordering::Relaxed);
-      // splitmix64: a fixed, well-spread sequence from the seed.
-      let mut z = seed
-        .wrapping_add(call.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-      z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-      z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-      z ^ (z >> 31)
+  match seed {
+    Some(seed) => seeded(seed, CALLS.fetch_add(1, Ordering::Relaxed), n),
+    None => {
+      let x = RandomState::new().hash_one(std::time::SystemTime::now());
+      (x % n.max(1) as u64) as usize
     }
-    None => RandomState::new().hash_one(std::time::SystemTime::now()),
-  };
-  (x % n.max(1) as u64) as usize
+  }
+}
+
+/// The `call`-th pick below `n` of a run with `CHOOK_SEED=seed`.
+pub fn seeded(seed: u64, call: u64, n: usize) -> usize {
+  // splitmix64: a fixed, well-spread sequence from the seed.
+  let mut z =
+    seed.wrapping_add(call.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+  z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  z ^= z >> 31;
+  (z % n.max(1) as u64) as usize
 }
 
 #[cfg(test)]

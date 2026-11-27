@@ -1,18 +1,22 @@
-//! chook: talk to LLMs from the terminal through any OpenAI-compatible API.
+//! chook: talk to LLMs from the terminal through any OpenAI-compatible API
+//! or the Claude Messages API.
 
 mod agent;
 mod anim;
+mod anthropic;
 mod audit;
 mod chat;
 mod client;
 mod config;
 mod editor;
+mod effort;
 mod fun;
 mod helpers;
 mod keystore;
 mod lockdown;
 mod login;
 mod memory;
+mod models;
 mod nvim_theme;
 mod permissions;
 mod presets;
@@ -69,7 +73,8 @@ Examples:
 #[command(
   name = "chook",
   version,
-  about = "Talk to LLMs from the terminal through any OpenAI-compatible API",
+  about = "Talk to LLMs from the terminal through OpenAI-compatible APIs and \
+           the Claude API",
   after_help = EXAMPLES
 )]
 pub struct Cli {
@@ -89,8 +94,19 @@ pub struct Cli {
   pub system: Option<String>,
 
   /// Continue the most recent conversation.
-  #[arg(short = 'c', long = "continue")]
+  #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
   pub continue_last: bool,
+
+  /// Resume an earlier conversation: pick one from a list, or give its ID
+  /// (the file name in the conversations folder). Without a terminal, the
+  /// list is printed.
+  #[arg(short = 'r', long, value_name = "ID", num_args = 0..=1)]
+  pub resume: Option<Option<String>>,
+
+  /// How hard the model thinks: low, medium, high, xhigh or max (for
+  /// models that offer it; others ignore it).
+  #[arg(short, long, value_enum, value_name = "LEVEL")]
+  pub effort: Option<effort::Effort>,
 
   /// Stay in interactive chat after answering the question.
   #[arg(short, long)]
@@ -420,6 +436,11 @@ fn start(cli: Cli) -> Result<ExitCode> {
     println!("{}", memory::cli::run(&cli.memory, &data)?);
     return Ok(ExitCode::SUCCESS);
   }
+  if matches!(cli.resume, Some(None))
+    && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+  {
+    return print_conversations();
+  }
   let file_config = config::load_file_config()?;
   if cli.chat_only(&file_config) {
     let why = if cli.chat {
@@ -451,6 +472,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   }
   fun::set_enabled(file_config.fun != Some(false));
   chat::set_footer_mode(file_config.footer.unwrap_or_default());
+  models::install(&file_config.models);
 
   // Runs key_cmd, if any: impossible after the lockdown.
   let provider = Provider::load(Overrides {
@@ -463,12 +485,20 @@ fn start(cli: Cli) -> Result<ExitCode> {
     return runtime()?.block_on(info(cli, provider));
   }
 
+  let start = if cli.continue_last {
+    repl::Start::Last
+  } else {
+    match &cli.resume {
+      None => repl::Start::New,
+      Some(None) => repl::Start::Pick,
+      Some(Some(id)) => repl::Start::Id(id.clone()),
+    }
+  };
   // A continued conversation brings its own model.
-  let model = provider.model.clone().or_else(|| {
-    cli
-      .continue_last
-      .then(|| store::last_model(&provider.name))
-      .flatten()
+  let model = provider.model.clone().or_else(|| match &start {
+    repl::Start::New => None,
+    repl::Start::Last | repl::Start::Pick => store::last_model(&provider.name),
+    repl::Start::Id(id) => store::model_of(id, &provider.name),
   });
   let Some(model) = model else {
     bail!(
@@ -480,7 +510,10 @@ fn start(cli: Cli) -> Result<ExitCode> {
   let prompt = compose_prompt(&cli.prompt, stdin.as_deref());
   let interactive = cli.interactive
     || (prompt.trim().is_empty() && std::io::stdin().is_terminal());
-  if !interactive && !cli.continue_last && prompt.trim().is_empty() {
+  if !interactive
+    && matches!(start, repl::Start::New)
+    && prompt.trim().is_empty()
+  {
     bail!("nothing to ask: give a question or pipe some text in");
   }
   let agent = if cli.chat_only(&file_config) {
@@ -488,7 +521,48 @@ fn start(cli: Cli) -> Result<ExitCode> {
   } else {
     Some(start_tools(&cli, &provider, &model, &file_config)?)
   };
-  runtime()?.block_on(run(cli, provider, model, prompt, interactive, agent))
+  let effort = cli.effort.or_else(|| {
+    file_config
+      .providers
+      .get(&provider.name)
+      .and_then(|p| p.effort)
+      .or(file_config.effort)
+  });
+  let opening = Opening {
+    prompt,
+    interactive,
+    start,
+    effort,
+  };
+  runtime()?.block_on(run(cli, provider, model, opening, agent))
+}
+
+/// `chook --resume` without a terminal: the saved conversations as plain
+/// text, newest first.
+fn print_conversations() -> Result<ExitCode> {
+  let Some(store) = store::Store::open() else {
+    bail!("this system has no data folder, so there are no conversations");
+  };
+  let list = store.list()?;
+  if list.is_empty() {
+    eprintln!("no saved conversations yet");
+    return Ok(ExitCode::SUCCESS);
+  }
+  let now = chrono::Local::now();
+  for s in list {
+    println!("{}  {}  {}", s.id, s.title, s.details(now));
+  }
+  Ok(ExitCode::SUCCESS)
+}
+
+/// How the conversation starts.
+struct Opening {
+  prompt: String,
+  interactive: bool,
+  start: repl::Start,
+  /// The effort level asked for (flag or config), before it is fitted to
+  /// the model.
+  effort: Option<effort::Effort>,
 }
 
 fn dim_note(text: &str) {
@@ -599,12 +673,6 @@ fn start_tools(
   )?;
   if let Some(warning) = settings.ignored_warning() {
     dim_note(&warning);
-  }
-  if let Some(what) = settings::broad_root(&root) {
-    dim_note(&format!(
-      "note: the folder is {what} ({}); the model can reach all of it",
-      root.display()
-    ));
   }
   // chook's own files: the config (rules), stored keys, the data folder
   // (audit log, conversations).
@@ -730,11 +798,19 @@ async fn run(
   cli: Cli,
   provider: Provider,
   model: String,
-  prompt: String,
-  interactive: bool,
+  opening: Opening,
   agent: Option<Agent>,
 ) -> Result<ExitCode> {
   let client = Client::new(&provider)?;
+  if cli.temperature.is_some()
+    && provider.protocol == config::Protocol::Anthropic
+  {
+    eprintln!(
+      "note: --temperature is not sent to {}: the Claude API no longer \
+       accepts it",
+      provider.name
+    );
+  }
   let session = Session {
     client,
     system: provider.system.clone(),
@@ -747,16 +823,20 @@ async fn run(
       request: Options {
         temperature: cli.temperature,
         max_tokens: cli.max_tokens,
+        effort: None,
+        reasoning: cli.reasoning,
         whole: false,
       },
     },
     model_given: cli.model.is_some(),
     system_given: cli.system.is_some(),
+    effort_wanted: opening.effort,
+    effort: None,
     agent,
   };
   // One-shot questions go through the chat loop too, so they are saved and
   // `chook -c` can continue them.
-  repl::run(session, prompt, interactive, cli.continue_last).await
+  repl::run(session, opening.prompt, opening.interactive, opening.start).await
 }
 
 #[cfg(test)]

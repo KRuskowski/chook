@@ -15,7 +15,14 @@
 //! | diff added    | `markup.inserted`          | terminal green         |
 //! | diff removed  | `markup.deleted`           | terminal red           |
 //!
-//! Backgrounds are never painted: chook keeps the terminal's own.
+//! A few more colours are derived from these roles (see [`Palette`]):
+//! the effort meter goes from diff added (low) over inline code (medium)
+//! to diff removed (xhigh, max), and the model tiers use the list marker
+//! (light), the heading (standard) and diff removed (frontier). The
+//! built-in psychotropic theme sets them to its own palette instead.
+//!
+//! Backgrounds are never painted, with one exception: the highlighted row
+//! of a list gets the theme's selection colour, where the theme has one.
 //!
 //! The active theme is chosen at startup (`--theme`, `CHOOK_THEME`,
 //! `theme = "..."` in the config file, else [`DEFAULT`]) and installed with
@@ -123,6 +130,89 @@ pub struct Theme {
   pub dim: Style,
   pub diff_added: Style,
   pub diff_removed: Style,
+  /// Colours for lists, the effort meter and model tiers.
+  pub ui: Palette,
+}
+
+/// Colours beyond the Markdown roles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette {
+  /// Background of the highlighted row in a list (the theme's selection
+  /// colour); None leaves the terminal's own.
+  pub selection: Option<Color>,
+  /// The effort meter, from low to max.
+  pub effort: [Style; 5],
+  pub tier_light: Style,
+  pub tier_standard: Style,
+  pub tier_frontier: Style,
+  /// The `●` in front of the item in use.
+  pub current: Style,
+}
+
+impl Palette {
+  /// Derived from the roles of a theme.
+  fn derive(
+    heading: Style,
+    inline_code: Style,
+    list_marker: Style,
+    diff_added: Style,
+    diff_removed: Style,
+    selection: Option<Color>,
+  ) -> Palette {
+    // Between medium and xhigh: inline code mixed with diff removed where
+    // both are RGB colours, else inline code.
+    let high = match (inline_code.get_fg_color(), diff_removed.get_fg_color()) {
+      (Some(Color::Rgb(a)), Some(Color::Rgb(b))) => {
+        let m = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
+        Style::new().fg_color(Some(Color::Rgb(RgbColor(
+          m(a.0, b.0),
+          m(a.1, b.1),
+          m(a.2, b.2),
+        ))))
+      }
+      _ => inline_code,
+    };
+    let plain = |s: Style| Style::new().fg_color(s.get_fg_color());
+    Palette {
+      selection,
+      effort: [
+        plain(diff_added),
+        plain(inline_code),
+        plain(high),
+        plain(diff_removed),
+        plain(diff_removed).effects(Effects::BOLD),
+      ],
+      tier_light: plain(list_marker),
+      tier_standard: plain(heading),
+      tier_frontier: plain(diff_removed).effects(Effects::BOLD),
+      current: plain(diff_added),
+    }
+  }
+
+  /// psychotropic's own colours.
+  fn psychotropic() -> Palette {
+    let c = |hex: u32| {
+      Style::new().fg_color(Some(Color::Rgb(RgbColor(
+        (hex >> 16) as u8,
+        (hex >> 8) as u8,
+        hex as u8,
+      ))))
+    };
+    Palette {
+      selection: Some(Color::Rgb(RgbColor(0x2e, 0x2e, 0x2e))),
+      effort: [
+        c(0x99da3d),
+        c(0xf9cb52),
+        c(0xde935f),
+        c(0xf09479),
+        c(0xff7d7d).effects(Effects::BOLD),
+      ],
+      tier_light: c(0x7fd3a5),
+      tier_standard: c(0x4db9f4),
+      tier_frontier: c(0xf09479).effects(Effects::BOLD),
+      current: c(0x99da3d),
+    }
+  }
 }
 
 /// The active theme: the one [`install`]ed at startup or [`switch`]ed to
@@ -208,7 +298,16 @@ impl Theme {
       .unwrap_or(DIM);
     let diff_added = lookup(&hl, &[INSERTED]).unwrap_or(GREEN);
     let diff_removed = lookup(&hl, &[DELETED]).unwrap_or(RED);
+    let selection = code.settings.selection.map(rgb);
     Theme {
+      ui: Palette::derive(
+        heading,
+        inline_code,
+        list_marker,
+        diff_added,
+        diff_removed,
+        selection,
+      ),
       heading: heading.effects(heading.get_effects() | Effects::BOLD),
       inline_code,
       list_marker,
@@ -223,12 +322,24 @@ impl Theme {
   /// `code` for code blocks, chook's original palette for everything else.
   fn classic(code: hl::Theme) -> Theme {
     let derived = Theme::from_code(code);
+    let heading = Style::new()
+      .fg_color(Some(Color::Ansi(AnsiColor::BrightBlue)))
+      .effects(Effects::BOLD);
+    let inline_code =
+      Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+    let list_marker = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
     Theme {
-      heading: Style::new()
-        .fg_color(Some(Color::Ansi(AnsiColor::BrightBlue)))
-        .effects(Effects::BOLD),
-      inline_code: Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow))),
-      list_marker: Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan))),
+      ui: Palette::derive(
+        heading,
+        inline_code,
+        list_marker,
+        GREEN,
+        RED,
+        derived.ui.selection,
+      ),
+      heading,
+      inline_code,
+      list_marker,
       quote: Style::new().effects(Effects::ITALIC),
       dim: DIM,
       diff_added: GREEN,
@@ -335,11 +446,15 @@ fn load_builtin(b: &Builtin) -> Result<Theme> {
     Source::Embedded(text) => parse_tmtheme(text)?,
     Source::Syntect(name) => SYNTECT_THEMES.themes[name].clone(),
   };
-  Ok(if b.classic_ui {
+  let mut theme = if b.classic_ui {
     Theme::classic(code)
   } else {
     Theme::from_code(code)
-  })
+  };
+  if b.name == DEFAULT {
+    theme.ui = Palette::psychotropic();
+  }
+  Ok(theme)
 }
 
 /// Where user themes live: `themes/` next to the config file, normally

@@ -1,5 +1,6 @@
 //! The interactive chat's input: a box at the bottom of the terminal with
-//! a status line under it, and pickers for `/model` and `/theme`.
+//! a status line under it, and pickers for `/model`, `/theme`, `/resume`
+//! and others.
 //!
 //! The box and status line are a fixed footer. The terminal's scroll
 //! region is set to the rows above it, so everything chook prints (answers,
@@ -222,10 +223,18 @@ impl Footer {
     }
   }
 
-  /// Gives the whole terminal back: no scroll region, no footer.
+  /// Gives the whole terminal back: no scroll region, no footer. The
+  /// footer rows are blanked one by one before the rest below the cursor
+  /// is cleared: with the cursor in the top-left corner (nothing printed
+  /// yet, e.g. after the list of `chook --resume`), clearing a screen
+  /// that still shows the footer makes tmux copy it into the scrollback.
   fn teardown(&mut self, buf: &mut String) {
     if self.on {
-      buf.push_str(&format!("{SAVE}\x1b[r{RESTORE}\x1b[J"));
+      buf.push_str(&format!("{SAVE}\x1b[r"));
+      for y in self.top()..self.rows {
+        buf.push_str(&format!("\x1b[{};1H\x1b[2K", y + 1));
+      }
+      buf.push_str(&format!("{RESTORE}\x1b[J"));
       self.on = false;
       self.last.clear();
     }
@@ -501,9 +510,10 @@ impl Tui {
     }
   }
 
-  fn face(&self, colors: bool) -> Option<String> {
+  fn face(&self, colors: bool, status: &Status) -> Option<String> {
     let m = self.mascot.as_ref()?;
-    Some(m.face(Instant::now(), fun::ascii(colors)))
+    let focused = status.effort.is_some_and(fun::focused);
+    Some(m.face(Instant::now(), fun::ascii(colors), focused))
   }
 
   /// The status line, unless the terminal is too short for one.
@@ -516,7 +526,7 @@ impl Tui {
     if ui::rows() < MIN_STATUS_ROWS {
       return None;
     }
-    let face = self.face(look.colors);
+    let face = self.face(look.colors, status);
     Some(view::status_line(look, face.as_deref(), status, hint))
   }
 
@@ -551,7 +561,7 @@ impl Tui {
   fn show_idle(&mut self, status: Status) -> io::Result<()> {
     let rows = ui::rows();
     let look = self.look(rows.saturating_sub(MIN_OUTPUT_ROWS));
-    let face = self.face(look.colors);
+    let face = self.face(look.colors, &status);
     let line = self.status_line(&look, &status, None);
     self.footer.lock().expect("footer").idle = Some((status, face));
     self.show(&view::idle(&look, line))
@@ -559,7 +569,7 @@ impl Tui {
 
   /// The splash at the start: a chick hatching, under a second, skipped
   /// by any key (a typed character is kept for the box). Leaves the
-  /// one-line banner behind.
+  /// one-line banner behind, with a chicken fact under it (with `fun`).
   pub fn splash(&mut self, details: &str) -> io::Result<String> {
     let version = env!("CARGO_PKG_VERSION");
     let colors = stdout_colors();
@@ -593,6 +603,9 @@ impl Tui {
     }
     let banner = fun::banner(version, details, colors, fun::enabled());
     ui::print_text(&banner, "");
+    if fun::enabled() {
+      ui::print_text(&fun::banner_fact(fun::cluck(), colors), "    ");
+    }
     Ok(kept)
   }
 
@@ -705,10 +718,34 @@ impl Tui {
   /// is still loading, `load` is asked for it now and then.
   pub fn pick(
     &mut self,
-    mut picker: Picker,
+    picker: Picker,
     load: &mut dyn FnMut() -> Option<Result<Vec<Item>, String>>,
     hooks: &Hooks,
   ) -> io::Result<Option<String>> {
+    Ok(self.pick_effort(picker, load, hooks)?.map(|(id, _)| id))
+  }
+
+  /// [`Tui::pick`], also returning the effort level shown in the chosen
+  /// row (model lists).
+  pub fn pick_effort(
+    &mut self,
+    picker: Picker,
+    load: &mut dyn FnMut() -> Option<Result<Vec<Item>, String>>,
+    hooks: &Hooks,
+  ) -> io::Result<Option<(String, Option<crate::effort::Effort>)>> {
+    let (picker, chosen) = self.pick_open(picker, load, hooks)?;
+    Ok(chosen.map(|id| {
+      let effort = picker.item(&id).and_then(Item::effort);
+      (id, effort)
+    }))
+  }
+
+  fn pick_open(
+    &mut self,
+    mut picker: Picker,
+    load: &mut dyn FnMut() -> Option<Result<Vec<Item>, String>>,
+    hooks: &Hooks,
+  ) -> io::Result<(Picker, Option<String>)> {
     if !fixed_possible(ui::rows()) {
       return self.pick_inline(picker, load, hooks);
     }
@@ -749,7 +786,7 @@ impl Tui {
     self.footer.lock().expect("footer").input = false;
     emit("\x1b[?25h")?;
     drop(raw);
-    Ok(chosen)
+    Ok((picker, chosen))
   }
 
   /// [`Tui::read`] on a terminal too small for the fixed footer.
@@ -826,7 +863,7 @@ impl Tui {
     mut picker: Picker,
     load: &mut dyn FnMut() -> Option<Result<Vec<Item>, String>>,
     hooks: &Hooks,
-  ) -> io::Result<Option<String>> {
+  ) -> io::Result<(Picker, Option<String>)> {
     let raw = Raw::enter()?;
     let mut out = io::stdout();
     let mut frame = 0;
@@ -859,7 +896,7 @@ impl Tui {
     };
     self.region.clear(&mut out)?;
     drop(raw);
-    Ok(chosen)
+    Ok((picker, chosen))
   }
 }
 
@@ -990,7 +1027,11 @@ mod tests {
     f.layout(4, 80, 24, &mut buf);
     buf.clear();
     f.teardown(&mut buf);
-    assert_eq!(buf, "\x1b7\x1b[r\x1b8\x1b[J\x1b[?25h");
+    assert_eq!(
+      buf,
+      "\x1b7\x1b[r\x1b[21;1H\x1b[2K\x1b[22;1H\x1b[2K\x1b[23;1H\x1b[2K\
+       \x1b[24;1H\x1b[2K\x1b8\x1b[J\x1b[?25h"
+    );
     assert!(!f.on);
   }
 }
