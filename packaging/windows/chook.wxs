@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Windows Installer package for chook. scripts/package-msi.sh builds it on
+  Linux with wixl from msitools, which reads the WiX v3 schema. Variables:
+  Version (x.y.z) and StageDir (folder with the staged files).
+
+  Dual-purpose package (ALLUSERS=2, MSIINSTALLPERUSER=1):
+    msiexec /i chook.msi /qn              per user, no admin rights needed,
+                                          into %LOCALAPPDATA%\Programs\chook
+    msiexec /i chook.msi /qn ALLUSERS=1   per machine (elevated), into
+                                          %ProgramFiles%\chook
+
+  The install folder is appended to the PATH of the same scope and removed
+  from it again on uninstall.
+
+  NEVER change the UpgradeCode: it ties all versions together so that a
+  newer MSI replaces an older one (MajorUpgrade). Keep the component GUIDs
+  stable as well; a component that changes its contents needs a new one.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="chook"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="Karl Ruskowski"
+           UpgradeCode="4FA11303-5328-4C07-9645-012D08ED5754">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             Description="chook $(var.Version)"
+             Comments="Terminal client for any OpenAI-compatible LLM API"
+             Manufacturer="Karl Ruskowski"/>
+
+    <!--
+      Same-version upgrades too: the ProductCode is new in every build, so a
+      rebuilt package of the same version must replace the installed one
+      instead of appearing twice. This also covers pre-releases, which
+      share the numeric version of the final release (1.0.0-rc.1 -> 1.0.0).
+    -->
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of chook is already installed."/>
+    <Media Id="1" Cabinet="chook.cab" EmbedCab="yes"/>
+
+    <!--
+      Per user unless ALLUSERS=1 is given on the command line. wixl turns
+      InstallScope="perUser" above only into the "no elevation needed" bit
+      of the summary information; these two properties make the package
+      dual-purpose.
+    -->
+    <Property Id="ALLUSERS" Value="2"/>
+    <Property Id="MSIINSTALLPERUSER" Value="1"/>
+
+    <!-- Add/Remove Programs ("Installed apps") entry. -->
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/KRuskowski/chook"/>
+    <Property Id="ARPHELPLINK"
+              Value="https://github.com/KRuskowski/chook#readme"/>
+    <Property Id="ARPURLUPDATEINFO"
+              Value="https://github.com/KRuskowski/chook/releases"/>
+    <Property Id="ARPCOMMENTS"
+              Value="Terminal client for any OpenAI-compatible LLM API"/>
+    <Property Id="ARPNOMODIFY" Value="1"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <!-- Redirected to %LOCALAPPDATA%\Programs for per-user installs. -->
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="chook">
+          <Component Id="ChookExe" Win64="yes"
+                     Guid="449B0AF0-9D59-4C0E-905E-D4C79688E532">
+            <File Id="ChookExe" Name="chook.exe" KeyPath="yes"
+                  Source="$(var.StageDir)/chook.exe"/>
+          </Component>
+          <Component Id="Docs" Win64="yes"
+                     Guid="82028EF8-3EFE-4F1F-9F5B-77BD55E7196E">
+            <File Id="License" Name="LICENSE.txt" KeyPath="yes"
+                  Source="$(var.StageDir)/LICENSE.txt"/>
+            <File Id="Readme" Name="README.md"
+                  Source="$(var.StageDir)/README.md"/>
+            <File Id="Changelog" Name="CHANGELOG.md"
+                  Source="$(var.StageDir)/CHANGELOG.md"/>
+          </Component>
+          <Directory Id="CompletionsDir" Name="completions">
+            <Component Id="PsCompletion" Win64="yes"
+                       Guid="0B739D02-EB63-4987-9B92-4A2C172F6CE1">
+              <File Id="PsCompletion" Name="_chook.ps1" KeyPath="yes"
+                    Source="$(var.StageDir)/completions/_chook.ps1"/>
+            </Component>
+          </Directory>
+
+          <!--
+            The PATH entry, one component per scope.
+
+            Permanent="yes" is NOT a mistake: wixl inverts WiX's meaning and
+            adds the "-" (remove on uninstall) prefix only for "yes". The
+            result is the usual "=-PATH" / "=-*PATH" with "[~];[INSTALLDIR]",
+            so uninstalling removes just this entry. Check the Environment
+            table (msiinfo export chook.msi Environment) when changing tools.
+          -->
+          <Component Id="PathUser" Win64="yes"
+                     Guid="BCC4C390-199B-402A-9D1D-4F929632F351">
+            <Condition>NOT ALLUSERS</Condition>
+            <Environment Id="PathUser" Name="PATH" Value="[INSTALLDIR]"
+                         Action="set" Part="last" Permanent="yes"
+                         System="no"/>
+            <RegistryValue Root="HKCU" Key="Software\chook" Name="PathUser"
+                           Type="integer" Value="1" KeyPath="yes"/>
+          </Component>
+          <Component Id="PathMachine" Win64="yes"
+                     Guid="80CA35CB-D1D5-4FD9-AE0A-66C6BEA4EC35">
+            <Condition>ALLUSERS</Condition>
+            <Environment Id="PathMachine" Name="PATH" Value="[INSTALLDIR]"
+                         Action="set" Part="last" Permanent="yes"
+                         System="yes"/>
+            <RegistryValue Root="HKLM" Key="Software\chook"
+                           Name="PathMachine" Type="integer" Value="1"
+                           KeyPath="yes"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="chook" Level="1">
+      <ComponentRef Id="ChookExe"/>
+      <ComponentRef Id="Docs"/>
+      <ComponentRef Id="PsCompletion"/>
+      <ComponentRef Id="PathUser"/>
+      <ComponentRef Id="PathMachine"/>
+    </Feature>
+  </Product>
+</Wix>

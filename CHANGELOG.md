@@ -29,6 +29,10 @@
 - Your terminal's background colour is always kept; themes only change the colour of the text.
 - Ready-to-use downloads: a single file for Linux that runs on any distribution without installing anything else, and a `chook.exe` for Windows 10 and 11. Each download includes the manual page, tab completion for bash, zsh, fish and PowerShell, and a checksum file to confirm the download is intact.
 - A manual page (`man chook`) describing every option.
+- Install packages for Debian and Ubuntu: `sudo apt install ./chook_<version>-1_amd64.deb` sets up chook, its manual page and tab completion in one step, and `sudo apt remove chook` takes it all away again. The same package works on every Debian and Ubuntu release. There is also a package for ARM64 computers, such as a Raspberry Pi running a 64-bit system.
+- A Windows installer (`.msi`). It installs chook just for you without needing administrator rights, or for everyone on the computer, and makes the `chook` command available in every newly opened terminal. Installing a newer version replaces the old one, and uninstalling from Settings removes everything, including the change to the command search path. IT departments can roll it out silently with Intune or similar tools.
+- The single-file Linux download is now also available for ARM64.
+- The README explains how to check a download against the published checksums, and what to do when Windows shows "Windows protected your PC" (chook is not signed with a paid certificate).
 - The program file is about a third smaller than before.
 - A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.
 - Agent mode: `chook -a "your request"` lets the model look through the files in the current folder and change them for you, for example to fix a bug or update a document. `--root` picks another folder, and `--read-only` lets it look but never change anything.

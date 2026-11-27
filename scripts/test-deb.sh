@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+#
+# Installs each Debian package in clean containers of the supported
+# distributions and checks it: the binary runs, the man page and the
+# completions are where the shells look for them, and `apt remove` takes
+# everything away again. arm64 packages run through QEMU user emulation
+# (binfmt_misc), which the host must have set up.
+#
+# Usage: scripts/test-deb.sh [DEB...]   (default: dist/chook_*.deb)
+# TEST_IMAGES overrides the image list (space separated).
+
+set -euo pipefail
+
+# shellcheck source=scripts/lib.sh
+source "$(dirname "$0")/lib.sh"
+
+readonly DEFAULT_IMAGES=(
+  debian:trixie debian:bookworm ubuntu:24.04 ubuntu:22.04
+)
+
+# Runs inside the container, with the package mounted at /pkg/$1.
+# shellcheck disable=SC2016  # expanded by the container's shell
+readonly IN_CONTAINER='
+set -eu
+deb="/pkg/$1"
+export DEBIAN_FRONTEND=noninteractive
+# Ubuntu images are minimized: dpkg leaves out man pages and docs, and
+# /usr/bin/man is diverted to a stub. Undo both (as `unminimize` does) so
+# the package installs as on a normal system.
+rm -f /etc/dpkg/dpkg.cfg.d/excludes
+if [ -n "$(dpkg-divert --list /usr/bin/man)" ]; then
+  rm -f /usr/bin/man
+  dpkg-divert --quiet --local --remove --rename /usr/bin/man
+fi
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends man-db zsh fish > /dev/null
+apt-get install -y -qq --no-install-recommends "${deb}" > /dev/null
+echo "installed: $(dpkg-query -W -f "\${Package} \${Version} \${Architecture}" \
+  chook)"
+
+chook --version
+chook --providers > /tmp/providers
+grep -q openai /tmp/providers
+echo "chook --providers: ok ($(wc -l < /tmp/providers) lines)"
+echo "man page: $(man -w chook)"
+man chook 2> /dev/null | grep -q chook
+
+bash_c=/usr/share/bash-completion/completions/chook
+zsh_c=/usr/share/zsh/vendor-completions/_chook
+fish_c=/usr/share/fish/vendor_completions.d/chook.fish
+for f in "${bash_c}" "${zsh_c}" "${fish_c}" /usr/share/doc/chook/copyright \
+  /usr/share/doc/chook/changelog.gz; do
+  test -s "${f}"
+done
+bash -c ". ${bash_c} && complete -p chook" > /dev/null
+zsh -n "${zsh_c}"
+fish --no-execute "${fish_c}"
+echo "completions (bash, zsh, fish) and docs: ok"
+
+files="$(dpkg -L chook | while read -r p; do [ -f "${p}" ] && echo "${p}"; \
+  done)"
+apt-get remove -y -qq chook > /dev/null
+if [ -e /usr/bin/chook ]; then
+  echo "/usr/bin/chook still there after apt remove" >&2
+  exit 1
+fi
+for f in ${files}; do
+  if [ -e "${f}" ]; then
+    echo "left behind after apt remove: ${f}" >&2
+    exit 1
+  fi
+done
+if dpkg-query -W chook > /dev/null 2>&1; then
+  echo "dpkg still knows chook: $(dpkg-query -W -f "\${Status}" chook)" >&2
+  exit 1
+fi
+echo "apt remove: all $(echo "${files}" | wc -l) files gone"
+'
+
+main() {
+  enter_repo
+  require docker dpkg-deb
+  local debs=("$@")
+  if (( ${#debs[@]} == 0 )); then
+    debs=(dist/chook_*.deb)
+  fi
+  local images=("${DEFAULT_IMAGES[@]}")
+  if [[ -n "${TEST_IMAGES:-}" ]]; then
+    read -r -a images <<< "${TEST_IMAGES}"
+  fi
+
+  local deb image arch failed=0
+  for deb in "${debs[@]}"; do
+    [[ -f "${deb}" ]] || die "no such package: ${deb}"
+    arch="$(dpkg-deb --field "${deb}" Architecture)"
+    for image in "${images[@]}"; do
+      echo "=== $(basename "${deb}") on ${image} (linux/${arch})"
+      if docker run --rm --platform "linux/${arch}" \
+        --volume "$(realpath "$(dirname "${deb}")"):/pkg:ro" \
+        "${image}" sh -c "${IN_CONTAINER}" sh "$(basename "${deb}")"; then
+        echo "=== PASS $(basename "${deb}") on ${image}"
+      else
+        echo "=== FAIL $(basename "${deb}") on ${image}"
+        failed=1
+      fi
+    done
+  done
+  return "${failed}"
+}
+
+main "$@"

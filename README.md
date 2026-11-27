@@ -24,23 +24,64 @@ $ chook                      # interactive chat
 
 ## Install
 
-### Download a release
+Every version on the [releases page](https://github.com/KRuskowski/chook/releases) comes with:
 
-Prebuilt binaries for Linux (x86_64, fully static, runs on any distribution) and Windows (x86_64) are on the [releases page](https://github.com/KRuskowski/chook/releases). Each archive contains the binary, the man page, shell completions, this README and the license. `SHA256SUMS` lists the checksums.
+| File | For |
+|---|---|
+| `chook_<version>-1_amd64.deb`, `chook_<version>-1_arm64.deb` | Debian, Ubuntu and their derivatives (x86_64, ARM64) |
+| `chook-<version>-x86_64.msi` | Windows 10 and 11, installer |
+| `chook-<version>-x86_64-windows.zip` | Windows 10 and 11, without installing |
+| `chook-<version>-x86_64-linux.tar.gz`, `chook-<version>-aarch64-linux.tar.gz` | any Linux distribution (fully static binary) |
+| `SHA256SUMS` | checksums of all of the above |
 
-**Linux**
+### Check the download
+
+Download `SHA256SUMS` next to the file and compare the checksum. On Linux:
 
 ```sh
-sha256sum -c --ignore-missing SHA256SUMS
-tar xzf chook-*-x86_64-linux.tar.gz
-cd chook-*-x86_64-linux
-install -Dm755 chook ~/.local/bin/chook
-install -Dm644 chook.1 ~/.local/share/man/man1/chook.1
+sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-Make sure `~/.local/bin` is on your `PATH` (most distributions add it automatically once the directory exists).
+In PowerShell on Windows (prints `True` if the file is intact):
 
-**Windows**
+```powershell
+$file = 'chook-0.1.0-x86_64.msi'
+$line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -First 1
+(Get-FileHash $file -Algorithm SHA256).Hash -eq $line.Line.Split(' ')[0]
+```
+
+### Debian and Ubuntu
+
+```sh
+sudo apt install ./chook_0.1.0-1_amd64.deb
+```
+
+The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. There is no apt repository yet: to update, install the newer `.deb` the same way. To remove chook: `sudo apt remove chook`.
+
+### Windows installer (MSI)
+
+Double-click the `.msi`, or run it from a terminal:
+
+```powershell
+msiexec /i chook-0.1.0-x86_64.msi
+```
+
+- **Just for you (default):** no administrator rights needed. chook goes into `%LOCALAPPDATA%\Programs\chook` and that folder is added to your own `PATH`. Open a new terminal afterwards and run `chook --version`.
+- **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.1.0-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
+- **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.1.0-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
+- **Updates:** installing a newer `.msi` replaces the older version in the same scope (per user or per machine); there is no need to uninstall first.
+- **Uninstall:** *Settings → Apps → Installed apps → chook*, or `msiexec /x chook-0.1.0-x86_64.msi /qn`. This also takes the folder off the `PATH` again.
+- **PowerShell tab completion:** the installer puts the completion script next to `chook.exe`. To enable it, add this line to your PowerShell profile (`notepad $PROFILE`):
+
+  ```powershell
+  . "$env:LOCALAPPDATA\Programs\chook\completions\_chook.ps1"
+  ```
+
+  For a per-machine install use `"$env:ProgramFiles\chook\completions\_chook.ps1"`.
+
+**"Windows protected your PC":** chook is not signed with a code-signing certificate, so Microsoft Defender SmartScreen may warn about an unrecognised app when you open the installer or `chook.exe`. Check the download against `SHA256SUMS` as shown above, then click **More info** and **Run anyway**. Your browser may ask you to confirm the download for the same reason.
+
+### Windows without installing (zip)
 
 1. Unzip `chook-<version>-x86_64-windows.zip`, for example to `%LOCALAPPDATA%\Programs\chook`.
 2. Add that folder to your user `PATH`. In PowerShell:
@@ -55,6 +96,17 @@ Make sure `~/.local/bin` is on your `PATH` (most distributions add it automatica
 3. Open a new terminal and run `chook --version`.
 
 Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering.
+
+### Linux without a package (tar.gz)
+
+```sh
+tar xzf chook-*-x86_64-linux.tar.gz
+cd chook-*-x86_64-linux
+install -Dm755 chook ~/.local/bin/chook
+install -Dm644 chook.1 ~/.local/share/man/man1/chook.1
+```
+
+Use the `aarch64-linux` archive on ARM64 machines. Make sure `~/.local/bin` is on your `PATH` (most distributions add it automatically once the directory exists).
 
 ### With Cargo
 
