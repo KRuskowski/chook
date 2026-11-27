@@ -529,6 +529,9 @@ pub struct HelperInfo {
   /// The workspace was started in this session.
   #[serde(default)]
   pub this_session: bool,
+  /// The folder of its copy of the project.
+  #[serde(default)]
+  pub path: Option<String>,
 }
 
 impl HelperInfo {

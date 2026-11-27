@@ -3,22 +3,29 @@
 //! permissions and sandbox, the Landlock lockdown, saved conversations and
 //! the helper-agent supervisor.
 //!
-//! The terminal UI (the `chook` binary) and `chook serve` are clients of
-//! this library; nothing here draws on a terminal except the login
-//! prompts and the key reader of [`login`].
+//! [`engine::Engine`] runs a session and reports everything it does as
+//! [`chook_protocol::Event`]s. The terminal UI (the `chook` binary) and
+//! `chook serve` are clients of it; nothing here draws on a terminal
+//! except the login prompts and the key reader of [`login`].
 
+pub mod agent;
 pub mod anthropic;
 pub mod audit;
+pub mod chat;
 pub mod client;
 pub mod config;
 pub mod editor;
 pub mod effort;
+pub mod engine;
+pub mod events;
+pub mod helpers;
 pub mod keystore;
 pub mod lockdown;
 pub mod login;
 pub mod models;
 pub mod permissions;
 pub mod presets;
+pub mod proto;
 pub mod providers;
 pub mod sandbox;
 pub mod settings;

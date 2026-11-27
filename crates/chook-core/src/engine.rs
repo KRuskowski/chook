@@ -1,0 +1,1630 @@
+//! The engine: one chat session with its conversation, model, file tools
+//! and helpers, driven by commands and reporting through events.
+//!
+//! [`Engine::start`] spawns a task that owns the session. Commands that
+//! change the session (a message, a model switch, a resume) are queued
+//! and run one after the other on that task, so a command sent while a
+//! turn runs waits for the turn. A few things must work while a turn
+//! runs, and do not queue: [`Engine::cancel`], [`Engine::answer_approval`],
+//! [`Engine::status`] and the helper commands.
+//!
+//! Everything the session does is reported to the [`Sink`] given at the
+//! start, as protocol [`Event`]s; the terminal UI renders them, `chook
+//! serve` forwards them as JSON-RPC notifications.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chook_protocol::{
+  self as p, Accepted, ApprovalRequest, Changed, Decision, Event, HelperInfo,
+  HelperList, NoticeKind, SessionInfo, SessionList, Status, TurnOutcome,
+  TurnSummary,
+};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::agent::{self, Agent, ClassRow, Lock, MAX_ROUNDS};
+use crate::chat::{self, Session, Turn};
+use crate::client::{Budget, Client, KeyInfo, Message};
+use crate::config::{self, Provider};
+use crate::effort::Effort;
+use crate::events::{Interrupt, SharedSink, Sink};
+use crate::helpers::{self, Helpers};
+use crate::permissions::{Class, Mode, Policy, Rule, Subject};
+use crate::store::{Conversation, Entry, Store};
+
+/// How long `set_model` waits for the model list to check the name.
+const CHECK_WAIT: Duration = Duration::from_secs(3);
+/// Events kept per helper for [`Engine::helper_events`].
+const HELPER_LOG: usize = 500;
+
+/// Which conversation a session starts with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Start {
+  /// A new one.
+  New,
+  /// The most recently saved one (`-c`).
+  Last,
+  /// One the client lets the user choose from a list (`--resume`); the
+  /// engine starts with a new one until the client resumes another.
+  Pick,
+  /// The one saved under this ID (`--resume ID`).
+  Id(String),
+}
+
+/// How the session starts.
+#[derive(Debug, Clone)]
+pub struct Opening {
+  pub start: Start,
+  /// One question, then the end: the notes at the start are kept short.
+  pub one_shot: bool,
+  /// No notes at all for a one-shot question (`-q`).
+  pub quiet: bool,
+}
+
+/// What a client needs to start the editor (Ctrl+G).
+#[derive(Debug, Clone)]
+pub struct EditorAccess {
+  /// `[sandbox] exec`: the programs chook may start for the user.
+  pub exec: Vec<String>,
+  /// What the permissions say about starting the editor; None without
+  /// file tools.
+  pub policy: Option<(Policy, String)>,
+  /// The kernel lock is on: only the supervisor can start the editor.
+  pub locked: bool,
+}
+
+/// The `/permissions` dialog's content.
+#[derive(Debug, Clone)]
+pub struct PermissionsView {
+  pub mode: Mode,
+  pub classes: Vec<ClassRow>,
+  pub rules: Vec<Rule>,
+}
+
+type Job = Box<dyn for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, ()> + Send>;
+type Answer = (Decision, Option<String>);
+
+struct Shared {
+  sink: SharedSink,
+  interrupt: Arc<Interrupt>,
+  approvals: Mutex<HashMap<u64, std::sync::mpsc::Sender<Answer>>>,
+  next_approval: AtomicU64,
+  status: Mutex<Status>,
+  models: Arc<Models>,
+  helpers: Option<Arc<Helpers>>,
+  helpers_error: Option<String>,
+  /// Recent events of each helper, by workspace name.
+  helper_log: Mutex<HashMap<String, VecDeque<Event>>>,
+  busy: AtomicBool,
+  /// Turns sent and not finished yet.
+  turns: AtomicUsize,
+  sandbox: p::SandboxReport,
+}
+
+/// A handle to a running session. Cheap to clone; all clones talk to the
+/// same session.
+#[derive(Clone)]
+pub struct Engine {
+  tx: mpsc::UnboundedSender<Job>,
+  shared: Arc<Shared>,
+}
+
+impl Engine {
+  /// Starts the session's task and reports `session_started` to `sink`.
+  /// Must be called inside the tokio runtime. Fails when the conversation
+  /// to start with cannot be loaded.
+  pub fn start(
+    mut session: Session,
+    opening: Opening,
+    sink: Sink,
+  ) -> Result<(Engine, JoinHandle<()>)> {
+    let shared_sink = SharedSink::default();
+    let interrupt = Arc::new(Interrupt::default());
+    let (helpers, helpers_error) = match &session.agent {
+      Some(a) => match &a.helpers {
+        Ok(h) => (Some(Arc::clone(h)), None),
+        Err(helpers::Unavailable(why)) => (None, Some(why.clone())),
+      },
+      None => (None, Some("this chat has no file tools".to_string())),
+    };
+    let sandbox = sandbox_report(&session, helpers_error.as_deref());
+    let models = Arc::new(Models::new(session.client.clone()));
+    let (conv, store, intro) = State::load(&mut session, &opening)?;
+    session.fit_effort();
+    let shared = Arc::new(Shared {
+      sink: shared_sink.clone(),
+      interrupt: Arc::clone(&interrupt),
+      approvals: Mutex::new(HashMap::new()),
+      next_approval: AtomicU64::new(1),
+      status: Mutex::new(placeholder_status(&session)),
+      models,
+      helpers,
+      helpers_error,
+      helper_log: Mutex::new(HashMap::new()),
+      busy: AtomicBool::new(false),
+      turns: AtomicUsize::new(0),
+      sandbox,
+    });
+    shared_sink.set(logging_sink(Arc::downgrade(&shared), sink));
+    if let Some(agent) = &mut session.agent {
+      agent.connect(
+        shared_sink.clone(),
+        approver(Arc::downgrade(&shared)),
+        Arc::clone(&interrupt),
+      );
+    }
+    let mut st = State {
+      session,
+      conv,
+      store,
+      save_warned: false,
+      session_cost: None,
+      budget: Budget::default(),
+      last: None,
+      shared: Arc::clone(&shared),
+    };
+    st.publish_status();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+    shared.sink.emit(Event::SessionStarted {
+      id: st.conv.id.clone(),
+      title: st.conv.title.clone(),
+      resumed: !st.conv.messages.is_empty(),
+      messages: st.conv.messages.len() as u64,
+      notes: intro,
+    });
+    let task = tokio::spawn(async move {
+      while let Some(job) = rx.recv().await {
+        job(&mut st).await;
+      }
+      st.stop();
+    });
+    Ok((Engine { tx, shared }, task))
+  }
+
+  /// Queues `f` to run on the session's task; the result comes back
+  /// through the returned future. Queued at once, before the future is
+  /// polled, so commands run in the order they were called.
+  fn call<R: Send + 'static>(
+    &self,
+    f: impl for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, R> + Send + 'static,
+  ) -> impl Future<Output = Result<R>> + Send + 'static {
+    let (tx, rx) = oneshot::channel();
+    let job: Job = Box::new(move |st| {
+      Box::pin(async move {
+        let r = f(st).await;
+        let _ = tx.send(r);
+      })
+    });
+    let sent = self.tx.send(job).is_ok();
+    async move {
+      if !sent {
+        bail!("the session has ended");
+      }
+      rx.await.map_err(|_| anyhow!("the session has ended"))
+    }
+  }
+
+  /// [`Engine::call`] for a function that does not wait for anything.
+  fn call_sync<R: Send + 'static>(
+    &self,
+    f: impl FnOnce(&mut State) -> R + Send + 'static,
+  ) -> impl Future<Output = Result<R>> + Send + 'static {
+    self.call(move |st| Box::pin(async move { f(st) }))
+  }
+
+  /// Where the session's events go (also for clients that want to report
+  /// something in the same stream).
+  pub fn sink(&self) -> SharedSink {
+    self.shared.sink.clone()
+  }
+
+  /// The session as it is now; never waits for a turn.
+  pub fn status(&self) -> Status {
+    let mut status = self.shared.status.lock().expect("status").clone();
+    status.busy = self.shared.busy.load(Ordering::SeqCst);
+    if let Some(h) = &self.shared.helpers {
+      status.helpers = h.busy();
+    }
+    status
+  }
+
+  /// How the engine is confined, for `initialize`.
+  pub fn sandbox(&self) -> p::SandboxReport {
+    self.shared.sandbox.clone()
+  }
+
+  /// The provider's model list, fetched once in the background.
+  pub fn models(&self) -> Arc<Models> {
+    Arc::clone(&self.shared.models)
+  }
+
+  /// Sends a message; the turn runs on the session's task and reports
+  /// through events, ending with `turn_finished`.
+  pub fn send_message(&self, text: String) -> Accepted {
+    let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
+    let job: Job = Box::new(move |st| Box::pin(st.turn(Some(text))));
+    let _ = self.tx.send(job);
+    Accepted { queued }
+  }
+
+  /// Drops the last answer and asks the last question again.
+  pub fn retry(&self) -> Accepted {
+    let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
+    let job: Job = Box::new(move |st| Box::pin(st.turn(None)));
+    let _ = self.tx.send(job);
+    Accepted { queued }
+  }
+
+  /// Stops what the running turn waits for: the model's answer (the turn
+  /// ends, keeping what arrived), an approval (answered `quit`), or
+  /// `wait_agents` (the wait ends, the model goes on).
+  pub fn cancel(&self) {
+    self.shared.interrupt.fire();
+    let pending: Vec<_> = self
+      .shared
+      .approvals
+      .lock()
+      .expect("approvals")
+      .drain()
+      .collect();
+    for (_, tx) in pending {
+      let _ = tx.send((Decision::Quit, None));
+    }
+  }
+
+  /// Answers the approval request `id`.
+  pub fn answer_approval(
+    &self,
+    id: u64,
+    decision: Decision,
+    reason: Option<String>,
+  ) -> Result<()> {
+    let tx = self
+      .shared
+      .approvals
+      .lock()
+      .expect("approvals")
+      .remove(&id)
+      .ok_or_else(|| anyhow!("no approval request {id} is waiting"))?;
+    tx.send((decision, reason))
+      .map_err(|_| anyhow!("approval request {id} is gone"))
+  }
+
+  /// Starts a new conversation; the current one stays saved.
+  pub fn new_session(
+    &self,
+  ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
+    self.call_sync(|st| st.new_conversation())
+  }
+
+  /// Switches to the saved conversation `id` (the most recent one without
+  /// an id).
+  pub fn resume(
+    &self,
+    id: Option<String>,
+  ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
+    let f = self.call_sync(move |st| st.resume(id));
+    async move { f.await? }
+  }
+
+  /// The saved conversations, newest first.
+  pub fn list_sessions(
+    &self,
+  ) -> impl Future<Output = Result<SessionList>> + Send + 'static {
+    let f = self.call_sync(|st| st.list_sessions());
+    async move { f.await? }
+  }
+
+  /// Names the current conversation.
+  pub fn rename(
+    &self,
+    name: String,
+  ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
+    self.call_sync(move |st| st.rename(&name))
+  }
+
+  /// Switches the model and sets the effort (`effort`, else the level in
+  /// use fitted to the model).
+  pub fn set_model(
+    &self,
+    model: String,
+    effort: Option<Effort>,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call(move |st| Box::pin(st.set_model(model, effort)))
+  }
+
+  /// The effort for the current model, moved to a level it takes.
+  pub fn set_effort(
+    &self,
+    effort: Effort,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| st.set_effort(effort))
+  }
+
+  /// Switches the mode for the rest of the session.
+  pub fn set_mode(
+    &self,
+    mode: Mode,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| st.set_mode(mode))
+  }
+
+  /// The next mode (Shift+Tab); the text says what happened.
+  pub fn cycle_mode(
+    &self,
+  ) -> impl Future<Output = Result<String>> + Send + 'static {
+    self.call_sync(|st| st.cycle_mode())
+  }
+
+  /// `/agent`, `/agent on`, `/agent off`.
+  pub fn switch_tools(
+    &self,
+    on: Option<bool>,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| st.switch_tools(on))
+  }
+
+  /// The provider's models with what chook knows about them.
+  pub async fn list_models(
+    &self,
+    refresh: bool,
+    wait: Duration,
+  ) -> Result<p::ModelList> {
+    let names = self
+      .shared
+      .models
+      .get(wait, refresh)
+      .await
+      .map_err(|e| anyhow!(e))?;
+    let current = self.status().model;
+    Ok(p::ModelList {
+      models: names
+        .iter()
+        .map(|n| crate::proto::model_info(n, *n == current))
+        .collect(),
+    })
+  }
+
+  /// Spend and budget of the key (LiteLLM gateways).
+  pub fn key_info(
+    &self,
+  ) -> impl Future<Output = Result<KeyInfo>> + Send + 'static {
+    let client = self.call_sync(|st| st.session.client.clone());
+    async move { client.await?.key_info().await }
+  }
+
+  /// The system prompt of the conversation.
+  pub fn system(
+    &self,
+  ) -> impl Future<Output = Result<Option<String>>> + Send + 'static {
+    self.call_sync(|st| st.conv.system.clone())
+  }
+
+  /// Sets or removes the system prompt.
+  pub fn set_system(
+    &self,
+    text: Option<String>,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| {
+      let set = text.is_some();
+      st.conv.system = text;
+      Changed::note(if set {
+        "system prompt set; it applies from the next answer on"
+      } else {
+        "system prompt removed"
+      })
+    })
+  }
+
+  /// The conversation as Markdown; None while it is empty.
+  pub fn export_markdown(
+    &self,
+  ) -> impl Future<Output = Result<Option<String>>> + Send + 'static {
+    self.call_sync(|st| {
+      (!st.conv.messages.is_empty()).then(|| st.conv.to_markdown())
+    })
+  }
+
+  /// The last answer's text.
+  pub fn last_answer(
+    &self,
+  ) -> impl Future<Output = Result<Option<String>>> + Send + 'static {
+    self.call_sync(|st| st.conv.last_answer().map(|e| e.content.clone()))
+  }
+
+  /// The project folder of the file tools.
+  pub fn root(&self) -> Option<PathBuf> {
+    self.shared.sandbox.root.as_ref().map(PathBuf::from)
+  }
+
+  /// True while the kernel lock is on.
+  pub fn locked(&self) -> bool {
+    self.shared.sandbox.locked
+  }
+
+  /// The `/permissions` dialog's content; None without file tools.
+  pub fn permissions(
+    &self,
+  ) -> impl Future<Output = Result<Option<PermissionsView>>> + Send + 'static
+  {
+    self.call_sync(|st| {
+      st.session.agent.as_ref().map(|a| PermissionsView {
+        mode: a.mode(),
+        classes: a.class_rows(),
+        rules: a.rules(),
+      })
+    })
+  }
+
+  /// Sets (or removes) the class-wide session rule for `class`.
+  pub fn set_session_class(
+    &self,
+    class: Class,
+    policy: Option<Policy>,
+  ) -> impl Future<Output = Result<()>> + Send + 'static {
+    self.call_sync(move |st| {
+      if let Some(a) = &st.session.agent {
+        a.set_session_class(class, policy);
+      }
+    })
+  }
+
+  /// Removes a session rule, by its description.
+  pub fn remove_session_rule(
+    &self,
+    text: String,
+  ) -> impl Future<Output = Result<bool>> + Send + 'static {
+    self.call_sync(move |st| {
+      st.session
+        .agent
+        .as_ref()
+        .is_some_and(|a| a.remove_session_rule(&text))
+    })
+  }
+
+  /// What a client needs to start the user's editor.
+  pub fn editor_access(
+    &self,
+  ) -> impl Future<Output = Result<EditorAccess>> + Send + 'static {
+    self.call_sync(|st| match &st.session.agent {
+      Some(a) => {
+        let v = a.decide(Class::Exec, &Subject::Name("editor"));
+        EditorAccess {
+          exec: a.exec.clone(),
+          policy: Some((v.policy, v.why())),
+          locked: a.lock.active(),
+        }
+      }
+      None => EditorAccess {
+        exec: config::current_or_first_file_config()
+          .ok()
+          .and_then(|f| f.sandbox.and_then(|s| s.exec))
+          .unwrap_or_else(|| config::EXEC_PROGRAMS.map(String::from).to_vec()),
+        policy: None,
+        locked: false,
+      },
+    })
+  }
+
+  /// Ctrl+G under the kernel lock: the supervisor starts the editor. The
+  /// edited text, or why the input stays.
+  pub fn run_editor(
+    &self,
+    text: String,
+  ) -> impl Future<Output = Result<Result<String, String>>> + Send + 'static {
+    let f = self.call_sync(move |st| match &st.session.agent {
+      Some(a) => tokio::task::block_in_place(|| a.run_editor(&text)),
+      None => Err(anyhow!("this chat has no supervisor")),
+    });
+    async move { f.await? }
+  }
+
+  /// How `/login` keeps a key while the kernel lock is on.
+  pub fn login_saver(
+    &self,
+  ) -> impl Future<Output = Result<Option<crate::login::Saver>>> + Send + 'static
+  {
+    self.call_sync(|st| st.session.agent.as_ref().and_then(Agent::login_saver))
+  }
+
+  /// Continues the conversation with `provider` and its key (`/login`).
+  pub fn switch_provider(
+    &self,
+    provider: Provider,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    let f = self.call_sync(move |st| st.switch_provider(provider));
+    async move { f.await? }
+  }
+
+  /// The helpers of this project.
+  pub fn list_helpers(&self) -> Result<HelperList> {
+    let Some(h) = &self.shared.helpers else {
+      return Ok(HelperList {
+        helpers: Vec::new(),
+        unavailable: self.shared.helpers_error.clone(),
+        workspaces_dir: None,
+      });
+    };
+    h.report_finished();
+    let mine = h.session_names();
+    let helpers = h
+      .list(None)?
+      .into_iter()
+      .map(|info| {
+        let m = &info.meta;
+        HelperInfo {
+          workspace: m.name.clone(),
+          short_name: None,
+          state: m.state.into(),
+          model: m.model.clone(),
+          task: m.task.clone(),
+          elapsed_secs: info.elapsed_secs,
+          files_changed: m.files_changed.map(|n| n as u64),
+          error: m.error.clone(),
+          summary: m.summary.clone(),
+          this_session: mine.contains(&m.name),
+          path: Some(info.path.display().to_string()),
+        }
+      })
+      .collect();
+    Ok(HelperList {
+      helpers,
+      unavailable: None,
+      workspaces_dir: Some(h.workspaces_dir.display().to_string()),
+    })
+  }
+
+  fn helpers(&self) -> Result<&Arc<Helpers>> {
+    self.shared.helpers.as_ref().ok_or_else(|| {
+      anyhow!(
+        "helpers are not available: {}",
+        self.shared.helpers_error.as_deref().unwrap_or("unknown")
+      )
+    })
+  }
+
+  /// Deletes a finished helper's workspace. The client asks first.
+  pub fn drop_helper(&self, name: &str) -> Result<Changed> {
+    let workspace = self.helpers()?.drop_workspace(name)?;
+    Ok(Changed::note(format!("deleted workspace {workspace}")))
+  }
+
+  /// Shows a finished helper's changes (an approval request) and merges
+  /// them on a yes. The text says what happened.
+  pub fn merge_helper(
+    &self,
+    name: String,
+  ) -> impl Future<Output = Result<String>> + Send + 'static {
+    self.call_sync(move |st| match st.session.agent.as_mut() {
+      None => "helpers need the file tools (this chat was started with --chat)"
+        .to_string(),
+      Some(agent) => {
+        tokio::task::block_in_place(|| agent.merge_helper(&name, true)).0
+      }
+    })
+  }
+
+  /// The last `limit` events of a helper (short or workspace name).
+  pub fn helper_events(&self, name: &str, limit: usize) -> Result<Vec<Event>> {
+    let workspace = self.helpers()?.resolve(name);
+    let log = self.shared.helper_log.lock().expect("helper log");
+    let Some(events) = log.get(&workspace) else {
+      bail!("no events from a helper named `{name}` in this session");
+    };
+    let skip = events.len().saturating_sub(limit);
+    Ok(events.iter().skip(skip).cloned().collect())
+  }
+
+  /// Ends the session: helpers that still run are stopped (their
+  /// workspaces stay), the supervisor exits. Events about that are sent
+  /// before this returns.
+  pub fn shutdown(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+    self.call_sync(|st| st.stop())
+  }
+}
+
+/// Stores helper events for [`Engine::helper_events`] and passes
+/// everything on to the client's sink.
+fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
+  Arc::new(move |event: Event| {
+    if let Event::Helper {
+      workspace, event, ..
+    } = &event
+      && let Some(shared) = shared.upgrade()
+    {
+      let mut log = shared.helper_log.lock().expect("helper log");
+      let list = log.entry(workspace.clone()).or_default();
+      if list.len() >= HELPER_LOG {
+        list.pop_front();
+      }
+      list.push_back((**event).clone());
+    }
+    sink(event);
+  })
+}
+
+/// The file tools' way of asking: an `approval_requested` event, then
+/// waiting (on the session's task, which runs the tools in a blocking
+/// section) for [`Engine::answer_approval`] or [`Engine::cancel`].
+fn approver(shared: std::sync::Weak<Shared>) -> agent::Approver {
+  Arc::new(move |mut request: ApprovalRequest| {
+    let Some(shared) = shared.upgrade() else {
+      return (Decision::Unavailable, None);
+    };
+    let id = shared.next_approval.fetch_add(1, Ordering::SeqCst);
+    request.id = id;
+    let (tx, rx) = std::sync::mpsc::channel();
+    shared.approvals.lock().expect("approvals").insert(id, tx);
+    shared.sink.emit(Event::ApprovalRequested(request));
+    let answer = rx.recv().unwrap_or((Decision::Quit, None));
+    shared.approvals.lock().expect("approvals").remove(&id);
+    shared.sink.emit(Event::ApprovalResolved {
+      id,
+      decision: answer.0,
+    });
+    answer
+  })
+}
+
+fn sandbox_report(
+  session: &Session,
+  helpers_error: Option<&str>,
+) -> p::SandboxReport {
+  match &session.agent {
+    None => p::SandboxReport {
+      root: None,
+      locked: false,
+      lock: "no file tools".into(),
+      network: None,
+      status_line: None,
+      helpers: false,
+      helpers_note: helpers_error.map(str::to_string),
+    },
+    Some(a) => p::SandboxReport {
+      root: Some(a.sandbox.root().display().to_string()),
+      locked: a.lock.active(),
+      lock: a.lock.describe(),
+      network: match &a.lock {
+        Lock::Applied(r) if a.lock.active() => Some(r.network.describe()),
+        _ => None,
+      },
+      status_line: Some(a.status()),
+      helpers: helpers_error.is_none(),
+      helpers_note: helpers_error.map(str::to_string),
+    },
+  }
+}
+
+fn placeholder_status(session: &Session) -> Status {
+  Status {
+    model: session.model.clone(),
+    effort: None,
+    effort_wanted: None,
+    provider: session.provider.name.clone(),
+    mode: p::Mode::Chat,
+    tools: session.agent.is_some(),
+    busy: false,
+    helpers: Vec::new(),
+    budget: p::Budget::default(),
+    session_cost: None,
+    last: None,
+    conversation: None,
+    title: None,
+  }
+}
+
+/// Why the answer loop ended.
+enum End {
+  Answer,
+  /// Cancelled.
+  Stopped,
+  /// `quit` at an approval prompt.
+  Quit,
+  /// [`MAX_ROUNDS`] reached.
+  Rounds,
+}
+
+/// What one ask came to.
+struct Asked {
+  end: Result<End>,
+  total: Option<Turn>,
+  added: bool,
+}
+
+/// The session, owned by the engine's task.
+struct State {
+  session: Session,
+  conv: Conversation,
+  store: Option<Store>,
+  save_warned: bool,
+  /// What this session's answers cost, when the provider says.
+  session_cost: Option<f64>,
+  /// Spend and budget of the key from the last answer's headers.
+  budget: Budget,
+  /// Tokens and time of the last complete answer.
+  last: Option<p::Usage>,
+  shared: Arc<Shared>,
+}
+
+/// What loading the first conversation gives: the conversation, the
+/// store, and the notes for the start.
+type Loaded = (Conversation, Option<Store>, Vec<String>);
+
+impl State {
+  /// Loads the conversation to start with. Returns it with the notes for
+  /// the start of the session (agent mode, the recap of a continued
+  /// conversation).
+  fn load(session: &mut Session, opening: &Opening) -> Result<Loaded> {
+    let store = Store::open();
+    let one_shot = opening.one_shot;
+    let mut intro = Vec::new();
+    if let Some(agent) = &session.agent {
+      // A one-shot answer gets a word only when something is unusual,
+      // and none with -q; the chat shows the whole line, and so does a
+      // helper, whose log keeps it.
+      if !one_shot || helpers::is_helper() {
+        intro.push(agent.status());
+        intro.extend(agent.broad_root_note());
+      } else if !opening.quiet {
+        intro.extend(agent.notable_status());
+      }
+    }
+    let loaded = match &opening.start {
+      Start::New => None,
+      Start::Pick if one_shot => bail!(
+        "--resume without an ID opens a list; for a single question give \
+         the ID: chook --resume ID \"question\" (chook --resume | cat \
+         lists the IDs)"
+      ),
+      Start::Pick => None,
+      Start::Last => {
+        let last = match &store {
+          Some(store) => store.load_last()?,
+          None => None,
+        };
+        if last.is_none() {
+          if one_shot {
+            bail!("there is no saved conversation to continue");
+          }
+          intro.push("no saved conversation yet; starting a new one".into());
+        }
+        last
+      }
+      Start::Id(id) => match &store {
+        Some(store) => Some(store.load(id)?),
+        None => bail!("this system has no data folder for conversations"),
+      },
+    };
+    let conv = match loaded {
+      Some(mut conv) => {
+        intro.extend(adopt(session, &mut conv));
+        if !one_shot {
+          session.fit_effort();
+          intro.extend(recap(&conv, &session.model));
+        }
+        conv
+      }
+      None => fresh_conversation(session),
+    };
+    Ok((conv, store, intro))
+  }
+
+  fn notice(&self, kind: NoticeKind, text: impl Into<String>) {
+    self.shared.sink.notice(kind, text);
+  }
+
+  /// The status as the protocol shows it.
+  fn status(&self) -> Status {
+    let mode = match &self.session.agent {
+      None => Mode::Chat,
+      Some(a) => a.mode(),
+    };
+    Status {
+      model: self.session.model.clone(),
+      effort: self.session.effort.map(Into::into),
+      effort_wanted: self.session.effort_wanted.map(Into::into),
+      provider: self.session.provider.name.clone(),
+      mode: mode.into(),
+      tools: self.session.agent.is_some(),
+      busy: self.shared.busy.load(Ordering::SeqCst),
+      helpers: self
+        .shared
+        .helpers
+        .as_ref()
+        .map(|h| h.busy())
+        .unwrap_or_default(),
+      budget: p::Budget {
+        spend: self.budget.spend,
+        max: self.budget.max,
+      },
+      session_cost: self.session_cost,
+      last: self.last.clone(),
+      conversation: self.conv.id.clone(),
+      title: self.conv.title.clone(),
+    }
+  }
+
+  /// Stores the status for [`Engine::status`] and reports a change.
+  fn publish_status(&self) {
+    let status = self.status();
+    let changed = {
+      let mut stored = self.shared.status.lock().expect("status");
+      let changed = *stored != status;
+      *stored = status.clone();
+      changed
+    };
+    if changed {
+      self.shared.sink.emit(Event::StatusChanged(status));
+    }
+  }
+
+  /// Notes the cost and budget of an answer for the status.
+  fn account(&mut self, total: &Turn) {
+    if let Some(cost) = total.cost {
+      *self.session_cost.get_or_insert(0.0) += cost;
+    }
+    if !total.interrupted {
+      self.last = Some(total.usage());
+    }
+    if let (Some(spend), Some(max)) = (total.budget.spend, total.budget.max) {
+      self.budget = Budget {
+        spend: Some(spend + total.cost.unwrap_or(0.0)),
+        max: Some(max),
+      };
+    }
+  }
+
+  fn save(&mut self) {
+    let Some(store) = &self.store else { return };
+    self.conv.model = self.session.model.clone();
+    if let Err(e) = store.save(&mut self.conv)
+      && !self.save_warned
+    {
+      self.shared.sink.notice(
+        NoticeKind::Warning,
+        format!("cannot save the conversation: {e:#}"),
+      );
+      self.save_warned = true;
+    }
+  }
+
+  /// The request for the next round: with tools, the agent's instructions
+  /// go in front of the system prompt; without, earlier tool calls are sent
+  /// as plain text.
+  fn request(&self, with_tools: bool) -> Vec<Message> {
+    if !with_tools {
+      return self.conv.request_without_tools();
+    }
+    let mut request = self.conv.request();
+    let prompt = match &self.session.agent {
+      Some(agent) => agent.system_prompt(),
+      None => return request,
+    };
+    match request.first_mut() {
+      Some(first) if first.role == "system" => {
+        first.content = format!("{prompt}\n\n{}", first.content);
+      }
+      _ => request.insert(0, Message::new("system", prompt)),
+    }
+    request
+  }
+
+  /// One turn: a new question (`Some`) or a retry of the last one.
+  async fn turn(&mut self, question: Option<String>) {
+    self.shared.busy.store(true, Ordering::SeqCst);
+    self.shared.interrupt.reset();
+    self.publish_status();
+    let summary = match question {
+      Some(text) => self.ask_question(text).await,
+      None => self.retry().await,
+    };
+    self.shared.busy.store(false, Ordering::SeqCst);
+    self.shared.turns.fetch_sub(1, Ordering::SeqCst);
+    self.shared.sink.emit(Event::TurnFinished(summary));
+    self.publish_status();
+  }
+
+  /// Sends the conversation, which ends with a question, and records the
+  /// answer. In agent mode this is a loop: as long as the model calls
+  /// tools, they run and their results go back to the model. Whatever
+  /// happened before a stop or an error stays in the conversation.
+  async fn ask(&mut self) -> Asked {
+    let start = self.conv.messages.len();
+    let mut total: Option<Turn> = None;
+    let mut rounds = 0;
+    let sink = self.shared.sink.clone();
+    let interrupt = Arc::clone(&self.shared.interrupt);
+    let end = loop {
+      let tools = self.session.agent.as_ref().and_then(|a| a.tools());
+      let request = self.request(tools.is_some());
+      let opts = self.session.request_options();
+      let mut turn = match chat::run_turn(
+        &self.session,
+        &request,
+        tools.as_ref(),
+        &opts,
+        &sink,
+        &interrupt,
+      )
+      .await
+      {
+        Ok(turn) => turn,
+        Err(e) => break Err(e),
+      };
+      // Some gateways drop streamed tool calls now and then (seen with
+      // gpt-oss behind LiteLLM): the stream ends with neither text nor a
+      // call. Asking once more without streaming gets the call. (The
+      // Claude API ends every stream explicitly, so not there.)
+      if tools.is_some()
+        && self.session.provider.protocol == config::Protocol::OpenAi
+        && !turn.interrupted
+        && turn.content.trim().is_empty()
+        && turn.tool_calls.is_empty()
+      {
+        let mut whole = self.session.request_options();
+        whole.whole = true;
+        let again = chat::run_turn(
+          &self.session,
+          &request,
+          tools.as_ref(),
+          &whole,
+          &sink,
+          &interrupt,
+        )
+        .await;
+        match again {
+          Ok(again) => {
+            let mut first = std::mem::replace(&mut turn, again);
+            first.elapsed = Duration::ZERO;
+            match &mut total {
+              Some(t) => t.add(&first),
+              None => total = Some(first),
+            }
+          }
+          Err(e) => break Err(e),
+        }
+      }
+      match &mut total {
+        Some(t) => t.add(&turn),
+        None => total = Some(turn.clone()),
+      }
+      let model = self.session.model.clone();
+      if turn.interrupted || turn.tool_calls.is_empty() {
+        if !turn.content.trim().is_empty() || !turn.interrupted {
+          let entry = Entry::assistant(turn.content, &model, turn.interrupted)
+            .with_blocks(turn.blocks);
+          self.conv.messages.push(entry);
+        }
+        break Ok(if turn.interrupted {
+          End::Stopped
+        } else {
+          End::Answer
+        });
+      }
+      let calls = turn.tool_calls;
+      self.conv.messages.push(
+        Entry::tool_calls(turn.content, &model, calls.clone())
+          .with_blocks(turn.blocks),
+      );
+      let ran = match self
+        .session
+        .agent
+        .as_mut()
+        .filter(|a| a.mode() != Mode::Chat)
+      {
+        Some(agent) => tokio::task::block_in_place(|| agent.run_calls(&calls)),
+        None => agent::Ran {
+          results: calls
+            .iter()
+            .map(|c| {
+              (
+                c.id.clone(),
+                "Not run: file tools are switched off in this session."
+                  .to_string(),
+              )
+            })
+            .collect(),
+          stopped: false,
+          failed: Vec::new(),
+        },
+      };
+      for (id, result) in ran.results {
+        let failed = ran.failed.contains(&id);
+        self
+          .conv
+          .messages
+          .push(Entry::tool_result(&id, result).failed(failed));
+      }
+      self.save();
+      if ran.stopped {
+        break Ok(End::Quit);
+      }
+      rounds += 1;
+      if rounds >= MAX_ROUNDS {
+        break Ok(End::Rounds);
+      }
+    };
+    let added = self.conv.messages.len() > start;
+    if let Some(total) = &total
+      && (added || total.interrupted)
+    {
+      self.account(total);
+    }
+    if added {
+      self.save();
+    }
+    Asked { end, total, added }
+  }
+
+  /// The end of a turn, for the client.
+  fn summary(&self, asked: &Asked, nothing: bool, retry: bool) -> TurnSummary {
+    let outcome = match &asked.end {
+      Ok(End::Answer) => TurnOutcome::Answer,
+      Ok(End::Stopped) => TurnOutcome::Stopped,
+      Ok(End::Quit) => TurnOutcome::Quit,
+      Ok(End::Rounds) => TurnOutcome::Rounds,
+      Err(_) => TurnOutcome::Error,
+    };
+    let total = asked.total.clone().unwrap_or_default();
+    let budget = match (total.budget.spend, total.budget.max) {
+      (Some(spend), Some(max)) => p::Budget {
+        spend: Some(spend + total.cost.unwrap_or(0.0)),
+        max: Some(max),
+      },
+      _ => p::Budget::default(),
+    };
+    TurnSummary {
+      outcome,
+      model: self.session.model.clone(),
+      usage: total.usage(),
+      budget,
+      interrupted: total.interrupted,
+      added: asked.added,
+      nothing,
+      returned: None,
+      retry,
+      max_rounds: MAX_ROUNDS as u32,
+      error: asked.end.as_ref().err().map(|e| format!("{e:#}")),
+    }
+  }
+
+  /// Asks a new question. Without an answer, the question is taken back
+  /// out of the conversation and returned to the client.
+  async fn ask_question(&mut self, text: String) -> TurnSummary {
+    // The first question names the conversation, unless /rename did.
+    let titled = self.conv.title.is_none()
+      && !self.conv.messages.iter().any(|e| e.role == "user");
+    if titled {
+      self.conv.title = Some(crate::store::title_from(&text));
+    }
+    self.conv.messages.push(Entry::user(text.clone()));
+    self
+      .shared
+      .sink
+      .emit(Event::UserMessage { text: text.clone() });
+    let asked_at = self.conv.messages.len();
+    let asked = self.ask().await;
+    let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
+    let mut returned = None;
+    // After tool calls, an error leaves the rounds so far in place.
+    if (stopped_early || asked.end.is_err())
+      && self.conv.messages.len() == asked_at
+    {
+      self.conv.messages.pop();
+      if titled {
+        self.conv.title = None;
+      }
+      returned = Some(text);
+    }
+    let mut summary = self.summary(&asked, stopped_early, false);
+    summary.returned = returned;
+    summary
+  }
+
+  /// Drops everything after the last question and asks it again. Files
+  /// already changed stay changed.
+  async fn retry(&mut self) -> TurnSummary {
+    let last_question =
+      self.conv.messages.iter().rposition(|e| e.role == "user");
+    let Some(question) =
+      last_question.filter(|&i| i + 1 < self.conv.messages.len())
+    else {
+      self.notice(NoticeKind::Note, "nothing to retry yet");
+      return TurnSummary {
+        outcome: TurnOutcome::Answer,
+        model: self.session.model.clone(),
+        usage: p::Usage::default(),
+        budget: p::Budget::default(),
+        interrupted: false,
+        added: false,
+        nothing: false,
+        returned: None,
+        retry: true,
+        max_rounds: MAX_ROUNDS as u32,
+        error: None,
+      };
+    };
+    let old = self.conv.messages.split_off(question + 1);
+    let asked = self.ask().await;
+    let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
+    if stopped_early
+      || (asked.end.is_err() && self.conv.messages.len() == question + 1)
+    {
+      self.conv.messages.extend(old);
+    }
+    self.summary(&asked, stopped_early, true)
+  }
+
+  fn new_conversation(&mut self) -> SessionInfo {
+    let system = self.conv.system.clone();
+    self.conv = fresh_conversation(&self.session);
+    self.conv.system = system;
+    self.started(false, Vec::new());
+    SessionInfo {
+      id: None,
+      title: None,
+      messages: 0,
+      notes: vec!["new conversation".into()],
+    }
+  }
+
+  /// Reports the (new or resumed) conversation.
+  fn started(&self, resumed: bool, notes: Vec<String>) {
+    self.shared.sink.emit(Event::SessionStarted {
+      id: self.conv.id.clone(),
+      title: self.conv.title.clone(),
+      resumed,
+      messages: self.conv.messages.len() as u64,
+      notes,
+    });
+    self.publish_status();
+  }
+
+  fn info(&self, notes: Vec<String>) -> SessionInfo {
+    SessionInfo {
+      id: self.conv.id.clone(),
+      title: self.conv.title.clone(),
+      messages: self.conv.messages.len() as u64,
+      notes,
+    }
+  }
+
+  /// Makes the saved conversation `id` (the latest without one) the
+  /// current one; the current one stays saved.
+  fn resume(&mut self, id: Option<String>) -> Result<SessionInfo> {
+    let Some(store) = &self.store else {
+      bail!("this system has no data folder for conversations");
+    };
+    let mut conv = match &id {
+      Some(id) if self.conv.id.as_deref() == Some(id.as_str()) => {
+        return Ok(self.info(vec!["already in this conversation".into()]));
+      }
+      Some(id) => store.load(id)?,
+      None => store
+        .load_last()?
+        .context("there is no saved conversation to continue")?,
+    };
+    if !self.conv.messages.is_empty() {
+      self.save();
+    }
+    let mut lines = adopt(&mut self.session, &mut conv);
+    self.session.fit_effort();
+    lines.extend(recap(&conv, &self.session.model));
+    self.conv = conv;
+    self.started(true, lines.clone());
+    Ok(self.info(lines))
+  }
+
+  fn list_sessions(&self) -> Result<SessionList> {
+    let Some(store) = &self.store else {
+      return Ok(SessionList::default());
+    };
+    Ok(SessionList {
+      sessions: store
+        .list()?
+        .iter()
+        .map(crate::proto::session_summary)
+        .collect(),
+    })
+  }
+
+  fn rename(&mut self, name: &str) -> SessionInfo {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    self.conv.title = Some(name.clone());
+    let note = if self.conv.messages.is_empty() {
+      format!(
+        "this conversation will be listed as “{name}” once it is saved \
+         after the first answer"
+      )
+    } else {
+      self.save();
+      format!("renamed to “{name}”")
+    };
+    self.publish_status();
+    self.info(vec![note])
+  }
+
+  /// The model with its effort: `gemini-pro at effort high`.
+  fn describe_model(&self) -> String {
+    match self.session.effort {
+      Some(e) => format!("{} at effort {e}", self.session.model),
+      None => self.session.model.clone(),
+    }
+  }
+
+  async fn set_model(
+    &mut self,
+    name: String,
+    effort: Option<Effort>,
+  ) -> Changed {
+    let changed = if name != self.session.model {
+      self.switch_model(name, effort).await
+    } else if let Some(level) = effort {
+      self.set_effort(level)
+    } else {
+      Changed::note(format!("already using {}", self.describe_model()))
+    };
+    self.publish_status();
+    changed
+  }
+
+  /// Switches to the model `name`, with the effort `wanted` (else the
+  /// level in use) fitted to it.
+  async fn switch_model(
+    &mut self,
+    name: String,
+    wanted: Option<Effort>,
+  ) -> Changed {
+    let mut changed = Changed::default();
+    if let Ok(names) = self.shared.models.get(CHECK_WAIT, false).await
+      && !names.contains(&name)
+    {
+      changed = changed.and(
+        NoticeKind::Warning,
+        format!(
+          "{name} is not in the provider's model list; if the next answer \
+           fails, see /models"
+        ),
+      );
+    }
+    let before = self.session.effort;
+    self.session.model = name;
+    if wanted.is_some() {
+      self.session.effort = wanted;
+    }
+    self.session.fit_effort();
+    let effort = match (wanted.or(before), self.session.effort) {
+      (Some(_), None) => " (it has no effort setting; none is sent)".into(),
+      (Some(asked), Some(e)) if wanted.is_some() && asked != e => {
+        format!(" at effort {e} (it does not take {asked})")
+      }
+      (_, Some(e)) => format!(" at effort {e}"),
+      (None, None) => String::new(),
+    };
+    let text = if self.conv.messages.is_empty() {
+      format!("now using {}{effort}", self.session.model)
+    } else {
+      format!(
+        "now using {}{effort}; the conversation so far goes with the next \
+         question",
+        self.session.model
+      )
+    };
+    changed.and(NoticeKind::Note, text)
+  }
+
+  fn set_effort(&mut self, level: Effort) -> Changed {
+    let model = self.session.model.clone();
+    let levels = crate::models::info(&model).levels;
+    let changed = match Effort::clamp(level, &levels) {
+      None => {
+        self.session.effort = None;
+        Changed::note(format!(
+          "{model} has no effort setting known to chook; nothing is sent \
+           (a [models] section in the config file can add one)"
+        ))
+      }
+      Some(fitted) => {
+        self.session.effort = Some(fitted);
+        if fitted == level {
+          Changed::note(format!("{model} at effort {fitted}"))
+        } else {
+          Changed::note(format!(
+            "{model} does not take {level}; using {fitted} (it takes {})",
+            crate::effort::letters(&levels)
+          ))
+        }
+      }
+    };
+    self.publish_status();
+    changed
+  }
+
+  fn set_mode(&mut self, mode: Mode) -> Changed {
+    let changed = match &self.session.agent {
+      None if mode == Mode::Chat => {
+        Changed::note("mode chat: this chat has no file tools")
+      }
+      None => Changed::note(NO_TOOLS),
+      Some(agent) => {
+        agent.set_mode(mode);
+        Changed::note(format!("mode {mode}: {}", mode.about()))
+      }
+    };
+    self.publish_status();
+    changed
+  }
+
+  fn cycle_mode(&mut self) -> String {
+    let text = match &self.session.agent {
+      None => NO_TOOLS.to_string(),
+      Some(agent) => {
+        let mode = agent.cycle_mode();
+        format!("mode {mode}: {}", mode.about())
+      }
+    };
+    self.publish_status();
+    text
+  }
+
+  fn switch_tools(&mut self, on: Option<bool>) -> Changed {
+    let Some(agent) = self.session.agent.as_mut() else {
+      return Changed::note(NO_TOOLS);
+    };
+    let mut changed = Changed::default();
+    match on {
+      None => {}
+      Some(true) if agent.mode() != Mode::Chat => {
+        changed = changed.and(NoticeKind::Note, "the file tools are already on")
+      }
+      Some(false) if agent.mode() == Mode::Chat => {
+        changed =
+          changed.and(NoticeKind::Note, "the file tools are already off")
+      }
+      Some(true) => agent.set_mode(agent.last_tool_mode()),
+      Some(false) => agent.set_mode(Mode::Chat),
+    }
+    changed = changed.and(NoticeKind::Note, agent.status());
+    self.publish_status();
+    changed
+  }
+
+  fn switch_provider(&mut self, provider: Provider) -> Result<Changed> {
+    let client = Client::new(&provider)?;
+    self.shared.models.reset(client.clone());
+    self.session.client = client;
+    let mut changed = Changed::default();
+    match &provider.model {
+      Some(model) => self.session.model = model.clone(),
+      None => {
+        changed = changed.and(
+          NoticeKind::Warning,
+          format!(
+            "{} has no default model; still using the name {} (pick one \
+             with /model, /models lists them)",
+            provider.name, self.session.model
+          ),
+        )
+      }
+    }
+    self.conv.provider = provider.name.clone();
+    self.session.provider = provider;
+    changed = changed.and(
+      NoticeKind::Note,
+      format!(
+        "now chatting with {} via {}",
+        self.session.model, self.session.provider.name
+      ),
+    );
+    self.publish_status();
+    Ok(changed)
+  }
+
+  /// Stops the helpers and the supervisor (idempotent).
+  fn stop(&mut self) {
+    if let Some(h) = &self.shared.helpers {
+      h.stop();
+    }
+  }
+}
+
+/// What a chat without file tools says when asked to switch modes.
+pub const NO_TOOLS: &str = "this chat was started without file tools \
+  (--chat, or agent = false in the config); the sandbox can only be set up \
+  when chook starts, so restart chook without them to use another mode";
+
+/// A new conversation for `session`, noting the folder it started in.
+fn fresh_conversation(session: &Session) -> Conversation {
+  let mut conv = Conversation::new(
+    &session.provider.name,
+    &session.model,
+    session.system.clone(),
+  );
+  conv.root = match &session.agent {
+    Some(agent) => Some(agent.sandbox.root().display().to_string()),
+    None => std::env::current_dir()
+      .ok()
+      .map(|d| d.display().to_string()),
+  };
+  conv
+}
+
+/// Takes over the model and system prompt of a saved conversation, unless
+/// they were given on the command line. Returns what to tell the user.
+fn adopt(session: &mut Session, conv: &mut Conversation) -> Vec<String> {
+  let mut lines = Vec::new();
+  if conv.provider == session.provider.name {
+    if !session.model_given {
+      session.model = conv.model.clone();
+    }
+  } else {
+    lines.push(format!(
+      "this conversation was with {} ({}); continuing with {} ({})",
+      conv.provider, conv.model, session.provider.name, session.model
+    ));
+  }
+  if session.system_given {
+    conv.system = session.system.clone();
+  }
+  lines
+}
+
+/// The lines that introduce a continued conversation.
+fn recap(conv: &Conversation, model: &str) -> Vec<String> {
+  let n = conv.messages.len();
+  let mut lines = vec![format!(
+    "continuing “{}” from {} · {n} earlier message{} · {model}",
+    conv.title(),
+    conv.created.format("%Y-%m-%d %H:%M"),
+    if n == 1 { "" } else { "s" },
+  )];
+  if let Some(q) = conv.messages.iter().rev().find(|e| e.role == "user") {
+    lines.push(format!("last question: {}", preview(&q.content, 70)));
+  }
+  lines
+}
+
+/// The first non-empty line of `text`, cut at `max` characters.
+pub fn preview(text: &str, max: usize) -> String {
+  let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+  let line = line.trim();
+  match line.char_indices().nth(max) {
+    Some((i, _)) => format!("{}…", &line[..i]),
+    None if text.trim().lines().count() > 1 => format!("{line} …"),
+    None => line.to_string(),
+  }
+}
+
+// The model list, fetched once in the background on first use.
+
+enum ModelState {
+  Idle,
+  Loading(JoinHandle<Result<Vec<String>, String>>),
+  Ready(Vec<String>),
+  Failed(String),
+}
+
+/// The provider's model list: asked for once, in the background, and
+/// kept.
+pub struct Models {
+  client: Mutex<Client>,
+  state: Mutex<ModelState>,
+}
+
+impl Models {
+  fn new(client: Client) -> Models {
+    Models {
+      client: Mutex::new(client),
+      state: Mutex::new(ModelState::Idle),
+    }
+  }
+
+  /// Forgets the list and asks `client` from now on (after /login).
+  fn reset(&self, client: Client) {
+    *self.client.lock().unwrap() = client;
+    if let ModelState::Loading(handle) =
+      std::mem::replace(&mut *self.state.lock().unwrap(), ModelState::Idle)
+    {
+      handle.abort();
+    }
+  }
+
+  /// The provider's models. Starts the request on first use and waits up
+  /// to `wait` for it; a request still running is kept for the next call.
+  /// After a failure, only `retry` asks again.
+  pub async fn get(
+    &self,
+    wait: Duration,
+    retry: bool,
+  ) -> Result<Vec<String>, String> {
+    let mut handle = {
+      let mut state = self.state.lock().unwrap();
+      match std::mem::replace(&mut *state, ModelState::Idle) {
+        ModelState::Ready(names) => {
+          *state = ModelState::Ready(names.clone());
+          return Ok(names);
+        }
+        ModelState::Failed(e) if !retry => {
+          *state = ModelState::Failed(e.clone());
+          return Err(e);
+        }
+        ModelState::Loading(handle) => handle,
+        ModelState::Idle | ModelState::Failed(_) => {
+          let client = self.client.lock().unwrap().clone();
+          tokio::spawn(async move {
+            client.models().await.map_err(|e| format!("{e:#}"))
+          })
+        }
+      }
+    };
+    let result = match tokio::time::timeout(wait, &mut handle).await {
+      Ok(Ok(result)) => result,
+      Ok(Err(e)) => Err(format!("cannot list models: {e}")),
+      Err(_) => {
+        *self.state.lock().unwrap() = ModelState::Loading(handle);
+        return Err("the provider has not sent its model list yet".into());
+      }
+    };
+    *self.state.lock().unwrap() = match &result {
+      Ok(names) => ModelState::Ready(names.clone()),
+      Err(e) => ModelState::Failed(e.clone()),
+    };
+    result
+  }
+
+  /// Starts the request unless the list is there (or failed, unless
+  /// `retry`), without waiting.
+  pub fn start(&self, retry: bool) {
+    let mut state = self.state.lock().unwrap();
+    let start = match &*state {
+      ModelState::Idle => true,
+      ModelState::Failed(_) => retry,
+      ModelState::Loading(_) | ModelState::Ready(_) => false,
+    };
+    if start {
+      let client = self.client.lock().unwrap().clone();
+      *state = ModelState::Loading(tokio::spawn(async move {
+        client.models().await.map_err(|e| format!("{e:#}"))
+      }));
+    }
+  }
+
+  /// The list, or the error, once the request has finished; never waits.
+  pub fn poll(&self) -> Option<Result<Vec<String>, String>> {
+    let mut state = self.state.lock().unwrap();
+    let result = match &mut *state {
+      ModelState::Ready(names) => return Some(Ok(names.clone())),
+      ModelState::Failed(e) => return Some(Err(e.clone())),
+      ModelState::Idle => return None,
+      ModelState::Loading(handle) => match handle.now_or_never()? {
+        Ok(result) => result,
+        Err(e) => Err(format!("cannot list models: {e}")),
+      },
+    };
+    *state = match &result {
+      Ok(names) => ModelState::Ready(names.clone()),
+      Err(e) => ModelState::Failed(e.clone()),
+    };
+    Some(result)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn previews_are_short() {
+    assert_eq!(preview("short", 10), "short");
+    assert_eq!(preview("\nfirst\nsecond", 10), "first …");
+    assert_eq!(preview("abcdefghijkl", 5), "abcde…");
+  }
+}

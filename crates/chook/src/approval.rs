@@ -1,0 +1,513 @@
+//! Approvals in the terminal: the engine sends `approval_requested`, and
+//! this module shows the change and asks on the terminal device
+//! (`/dev/tty`, or `CONIN$` on Windows), so approval works with piped
+//! stdin, in one-shot mode and inside the interactive chat alike. Without
+//! a terminal the change is shown on stderr and the answer is
+//! `unavailable`: the model is told to have the user allow such changes
+//! beforehand.
+//!
+//! Changes that are applied without asking (`change_shown`) are drawn the
+//! same way.
+
+use std::io::Write;
+
+use anstyle::{AnsiColor, Color, Effects, Reset, Style};
+use chook_protocol::{ApprovalRequest, Decision};
+
+use crate::anim;
+use crate::chat::{colors_enabled, stderr_colors};
+use crate::theme;
+use crate::ui::{self, BULLET, RESULT};
+use crate::wrap::{self, Wrap};
+
+const BOLD: Style = Style::new().effects(Effects::BOLD);
+const CYAN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
+/// In front of the prompt's lines.
+const INDENT: &str = "   ";
+
+/// The user's answer at an approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+  /// `y`: yes, this once.
+  Yes,
+  /// `s`: yes, and to this class on this file for the rest of the session.
+  Session,
+  /// `p`: yes, and add a permanent rule to the user config.
+  Permanent,
+  /// `n`: no (a reason may follow right away: `n: wrong file`).
+  No(Option<String>),
+  /// `d`: no, and tell the model why (asked for when not given).
+  Reason(Option<String>),
+  /// `q`: no, and stop the whole answer.
+  Quit,
+}
+
+/// Reads an answer like `y`, `s`, `p`, `n`, `n: too risky`, `d use X`,
+/// `q` (any case, also spelled out: `yes`, `session`, `always`, `no`,
+/// `quit`). `None` when the answer is not one of them, including an empty
+/// line.
+pub fn parse_answer(line: &str) -> Option<Answer> {
+  let line = line.trim();
+  let split = line
+    .find(|c: char| !c.is_alphabetic())
+    .unwrap_or(line.len());
+  let (word, rest) = line.split_at(split);
+  let rest = rest
+    .trim_start_matches(|c: char| c.is_whitespace() || ":,;-—".contains(c))
+    .trim();
+  let reason = (!rest.is_empty()).then(|| rest.to_string());
+  match word.to_lowercase().as_str() {
+    "y" | "yes" => Some(Answer::Yes),
+    "s" | "session" => Some(Answer::Session),
+    "p" | "always" | "permanent" => Some(Answer::Permanent),
+    "q" | "quit" => Some(Answer::Quit),
+    "n" | "no" => Some(Answer::No(reason)),
+    "d" | "decline" => Some(Answer::Reason(reason)),
+    _ => None,
+  }
+}
+
+/// A change to show: the call, its summary and the diff.
+pub struct Change<'a> {
+  /// The call, e.g. `edit_file calc.py`.
+  pub title: &'a str,
+  /// e.g. `Edit calc.py (+1 -1)`.
+  pub summary: &'a str,
+  pub diff: &'a str,
+}
+
+/// Shows a change on stderr: laid out on a terminal, plain otherwise.
+pub fn show_on_stderr(change: &Change) {
+  let on_stderr = ui::stderr_layout().then(ui::columns);
+  change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
+}
+
+/// Asks the user about `request` on the terminal device. `legend_shown`
+/// says whether the answer keys were explained already in this session.
+pub fn ask(
+  request: &ApprovalRequest,
+  legend_shown: &mut bool,
+) -> (Decision, Option<String>) {
+  let change = Change {
+    title: &request.title,
+    summary: &request.summary,
+    diff: &request.diff,
+  };
+  let Some(mut tty) = Terminal::open() else {
+    show_on_stderr(&change);
+    return (Decision::Unavailable, None);
+  };
+  let colors = colors_enabled();
+  // The terminal device is a terminal, so it always gets the layout.
+  change.show(&mut tty, Some(ui::columns()), colors);
+  if !*legend_shown {
+    *legend_shown = true;
+    let legend = format!(
+      "y yes · s yes to every {} this session · p yes, and always (adds a \
+       rule to your config) · n no · d no, and tell the model why · q stop \
+       this answer",
+      request.target
+    );
+    let legend = ui::paint(theme::current().dim, &legend, colors);
+    let text = wrap::block(&legend, INDENT, INDENT, ui::columns(), colors);
+    let _ = write!(tty, "{text}");
+  }
+  loop {
+    let prompt = if colors {
+      format!("{INDENT}{BOLD}{}{Reset} [y/s/p/n/d/q] ", request.verb)
+    } else {
+      format!("{INDENT}{} [y/s/p/n/d/q] ", request.verb)
+    };
+    let answer = match tty.read_line(&prompt) {
+      Line::Text(text) => parse_answer(&text),
+      Line::Interrupted | Line::Eof => return (Decision::Quit, None),
+    };
+    match answer {
+      Some(Answer::Yes) => return (Decision::Yes, None),
+      Some(Answer::Session) => return (Decision::Session, None),
+      Some(Answer::Permanent) => {
+        let file = request.permanent_file.as_deref().unwrap_or("the config");
+        let rule = request.permanent_rule.as_deref().unwrap_or("?");
+        let question = format!("{INDENT}add to {file}: {rule} - ok? [y/N] ");
+        if let Line::Text(t) = tty.read_line(&question)
+          && matches!(parse_answer(&t), Some(Answer::Yes))
+        {
+          return (Decision::Permanent, None);
+        }
+      }
+      Some(Answer::No(reason)) => return (Decision::No, reason),
+      Some(Answer::Reason(reason)) => {
+        let reason = match reason {
+          Some(r) => r,
+          None => match tty.read_line(&format!("{INDENT}tell the model why: "))
+          {
+            Line::Text(r) => r,
+            Line::Interrupted | Line::Eof => return (Decision::Quit, None),
+          },
+        };
+        return (Decision::Decline, Some(reason));
+      }
+      Some(Answer::Quit) => return (Decision::Quit, None),
+      None => tty.say(&format!("{INDENT}please answer y, s, p, n, d or q")),
+    }
+  }
+}
+
+/// A short line from an approval (rule added, ...): on the terminal device
+/// under the prompt, else on stderr.
+pub fn say(text: &str) {
+  match Terminal::open() {
+    Some(mut tty) => tty.say(&format!("{INDENT}{text}")),
+    None => anim::eprint_line(text),
+  }
+}
+
+/// Asks a yes/no question on the terminal device; false without one.
+pub fn confirm(question: &str) -> Option<bool> {
+  let mut tty = Terminal::open()?;
+  Some(matches!(
+    tty.read_line(question),
+    Line::Text(t) if matches!(parse_answer(&t), Some(Answer::Yes))
+  ))
+}
+
+impl Change<'_> {
+  /// Writes the change, coloured when `colors`: laid out for a terminal
+  /// `columns` wide, or as plain summary and diff lines.
+  fn show(&self, out: &mut dyn Write, columns: Option<usize>, colors: bool) {
+    let text = match columns {
+      Some(columns) => {
+        ui::gap();
+        ui::wrote();
+        render_change_layout(self, columns, colors)
+      }
+      None => render_change(self.summary, self.diff, colors),
+    };
+    anim::suspend(|| {
+      let _ = write!(out, "{text}");
+      let _ = out.flush();
+    });
+  }
+}
+
+/// ` ● edit_file calc.py`, `   ⎿ Edit calc.py (+1 -1)` and the diff
+/// indented below, its long lines cut at the edge.
+fn render_change_layout(
+  change: &Change,
+  columns: usize,
+  colors: bool,
+) -> String {
+  let t = theme::current();
+  let marker = ui::paint(t.list_marker, &format!("{BULLET} "), colors);
+  let mut out = wrap::block(change.title, &marker, "  ", columns, colors);
+  let marker = format!("  {} ", ui::paint(t.dim, RESULT, colors));
+  let summary = ui::paint(BOLD, change.summary, colors);
+  out.push_str(&wrap::block(&summary, &marker, "    ", columns, colors));
+  let mut w = Wrap::fixed(Vec::new(), columns, colors);
+  w.set_block("    ", "    ");
+  let _ = w.set_hard(true);
+  let _ = w.write_all(render_change("", change.diff, colors).as_bytes());
+  let _ = w.finish();
+  out.push_str(&String::from_utf8_lossy(&w.into_inner()));
+  out
+}
+
+fn render_change(summary: &str, diff: &str, colors: bool) -> String {
+  let t = theme::current();
+  let mut out = String::new();
+  if !summary.is_empty() {
+    if colors {
+      out.push_str(&format!("{BOLD}{summary}{Reset}\n"));
+    } else {
+      out.push_str(&format!("{summary}\n"));
+    }
+  }
+  for line in diff.lines() {
+    let style = if line.starts_with("+++") || line.starts_with("---") {
+      BOLD
+    } else if line.starts_with('+') {
+      t.diff_added
+    } else if line.starts_with('-') {
+      t.diff_removed
+    } else if line.starts_with("@@") {
+      CYAN
+    } else {
+      t.dim
+    };
+    if colors {
+      out.push_str(&format!("{style}{line}{Reset}\n"));
+    } else {
+      out.push_str(line);
+      out.push('\n');
+    }
+  }
+  out
+}
+
+/// A line read from the terminal.
+enum Line {
+  Text(String),
+  /// Ctrl+C. Only the Unix terminal reader produces it.
+  #[cfg_attr(not(unix), allow(dead_code))]
+  Interrupted,
+  /// Ctrl+D on an empty line, or the terminal went away.
+  Eof,
+}
+
+/// The controlling terminal, opened directly so that approval works even
+/// when stdin is a pipe.
+struct Terminal {
+  #[cfg(unix)]
+  file: std::fs::File,
+  #[cfg(windows)]
+  input: std::io::BufReader<std::fs::File>,
+}
+
+impl Write for Terminal {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return self.file.write(buf);
+    #[cfg(not(unix))]
+    return std::io::stderr().write(buf);
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return self.file.flush();
+    #[cfg(not(unix))]
+    return std::io::stderr().flush();
+  }
+}
+
+impl Terminal {
+  fn say(&mut self, text: &str) {
+    let _ = writeln!(self, "{text}");
+  }
+}
+
+#[cfg(unix)]
+impl Terminal {
+  fn open() -> Option<Terminal> {
+    let file = std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open("/dev/tty")
+      .ok()?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: isatty only inspects the open descriptor.
+    if unsafe { libc::isatty(file.as_raw_fd()) } != 1 {
+      return None;
+    }
+    Some(Terminal { file })
+  }
+
+  /// Shows `prompt` and reads one line with simple editing (Backspace,
+  /// Ctrl+U). The terminal is switched to non-canonical mode without
+  /// signals for the duration, so Ctrl+C arrives here as a key and stops
+  /// the answer right away instead of being swallowed by the runtime's
+  /// signal handler.
+  fn read_line(&mut self, prompt: &str) -> Line {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let fd = self.file.as_raw_fd();
+    // SAFETY: termios is plain data, filled in by tcgetattr.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is an open terminal; saved is a valid termios.
+    if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+      return Line::Eof;
+    }
+    let mut raw = saved;
+    raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+    raw.c_cc[libc::VMIN] = 1;
+    raw.c_cc[libc::VTIME] = 0;
+    // SAFETY: as above.
+    unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
+    struct Restore(i32, libc::termios);
+    impl Drop for Restore {
+      fn drop(&mut self) {
+        // SAFETY: restores the settings read above on the same fd.
+        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
+      }
+    }
+    let _restore = Restore(fd, saved);
+
+    let _ = write!(self.file, "{prompt}");
+    let _ = self.file.flush();
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+      match self.file.read(&mut byte) {
+        Ok(1) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        _ => return Line::Eof,
+      }
+      match byte[0] {
+        b'\r' | b'\n' => {
+          let _ = write!(self.file, "\r\n");
+          return Line::Text(String::from_utf8_lossy(&line).into_owned());
+        }
+        0x03 => {
+          let _ = write!(self.file, "^C\r\n");
+          return Line::Interrupted;
+        }
+        0x04 if line.is_empty() => {
+          let _ = write!(self.file, "\r\n");
+          return Line::Eof;
+        }
+        0x7f | 0x08 => {
+          if pop_char(&mut line) {
+            let _ = write!(self.file, "\x08 \x08");
+          }
+        }
+        0x15 => {
+          while pop_char(&mut line) {
+            let _ = write!(self.file, "\x08 \x08");
+          }
+        }
+        0x1b => skip_escape(&mut self.file),
+        b if b < 0x20 => {}
+        b => {
+          line.push(b);
+          let _ = self.file.write_all(&[b]);
+        }
+      }
+      let _ = self.file.flush();
+    }
+  }
+}
+
+/// Removes the last UTF-8 character; false when `line` was empty.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn pop_char(line: &mut Vec<u8>) -> bool {
+  let Some(last) = line.iter().rposition(|&b| b & 0xc0 != 0x80) else {
+    return !std::mem::take(line).is_empty();
+  };
+  line.truncate(last);
+  true
+}
+
+/// Consumes the rest of an escape sequence (arrow keys and the like).
+#[cfg(unix)]
+fn skip_escape(file: &mut std::fs::File) {
+  use std::io::Read;
+  let mut byte = [0u8; 1];
+  if file.read(&mut byte).ok() != Some(1) || byte[0] != b'[' {
+    return;
+  }
+  while file.read(&mut byte).ok() == Some(1) {
+    if (0x40..=0x7e).contains(&byte[0]) {
+      return;
+    }
+  }
+}
+
+#[cfg(windows)]
+impl Terminal {
+  fn open() -> Option<Terminal> {
+    let file = std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open("CONIN$")
+      .ok()?;
+    Some(Terminal {
+      input: std::io::BufReader::new(file),
+    })
+  }
+
+  fn read_line(&mut self, prompt: &str) -> Line {
+    use std::io::BufRead;
+    let _ = write!(self, "{prompt}");
+    let _ = self.flush();
+    let mut line = String::new();
+    match self.input.read_line(&mut line) {
+      Ok(0) | Err(_) => Line::Eof,
+      Ok(_) => Line::Text(line.trim_end_matches(['\r', '\n']).to_string()),
+    }
+  }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Terminal {
+  fn open() -> Option<Terminal> {
+    None
+  }
+
+  fn read_line(&mut self, _prompt: &str) -> Line {
+    Line::Eof
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn answers_parse() {
+    assert_eq!(parse_answer("y"), Some(Answer::Yes));
+    assert_eq!(parse_answer(" YES "), Some(Answer::Yes));
+    assert_eq!(parse_answer("s"), Some(Answer::Session));
+    assert_eq!(parse_answer("Session"), Some(Answer::Session));
+    assert_eq!(parse_answer("p"), Some(Answer::Permanent));
+    assert_eq!(parse_answer("always"), Some(Answer::Permanent));
+    assert_eq!(parse_answer("q"), Some(Answer::Quit));
+    assert_eq!(parse_answer("quit"), Some(Answer::Quit));
+    assert_eq!(parse_answer("n"), Some(Answer::No(None)));
+    assert_eq!(parse_answer("no"), Some(Answer::No(None)));
+    assert_eq!(
+      parse_answer("n: keep the old name"),
+      Some(Answer::No(Some("keep the old name".into())))
+    );
+    assert_eq!(
+      parse_answer("no, use tabs"),
+      Some(Answer::No(Some("use tabs".into())))
+    );
+    assert_eq!(parse_answer("d"), Some(Answer::Reason(None)));
+    assert_eq!(
+      parse_answer("d wrong file"),
+      Some(Answer::Reason(Some("wrong file".into())))
+    );
+  }
+  #[test]
+  fn unclear_answers_are_asked_again() {
+    for line in ["", "   ", "maybe", "yep", "nope", "1", "?", "a", "all"] {
+      assert_eq!(parse_answer(line), None, "{line:?}");
+    }
+  }
+  #[test]
+  fn pop_char_removes_whole_utf8_characters() {
+    let mut line = "aü".as_bytes().to_vec();
+    assert!(pop_char(&mut line));
+    assert_eq!(line, b"a");
+    assert!(pop_char(&mut line));
+    assert!(line.is_empty());
+    assert!(!pop_char(&mut line));
+  }
+  #[test]
+  fn diffs_are_coloured_by_line_kind() {
+    let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same\n";
+    let plain = render_change("Edit x (+1 -1)", diff, false);
+    assert_eq!(plain, format!("Edit x (+1 -1)\n{diff}"));
+    let coloured = render_change("Edit x (+1 -1)", diff, true);
+    let t = theme::current();
+    assert!(coloured.contains(&format!("{}+new{Reset}", t.diff_added)));
+    assert!(coloured.contains(&format!("{}-old{Reset}", t.diff_removed)));
+    assert!(coloured.contains(&format!("{BOLD}+++ b/x{Reset}")));
+  }
+  #[test]
+  fn changes_are_laid_out_under_the_call() {
+    let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new line that is a bit \
+                too long\n";
+    let change = Change {
+      title: "edit_file x",
+      summary: "Edit x (+1 -1)",
+      diff,
+    };
+    let out = render_change_layout(&change, 30, false);
+    assert_eq!(
+      out,
+      " ● edit_file x\n   ⎿ Edit x (+1 -1)\n     --- a/x\n     +++ b/x\n     \
+       @@ -1 +1 @@\n     -old\n     +new line that is a bit \n       too \
+       long\n"
+    );
+  }
+}

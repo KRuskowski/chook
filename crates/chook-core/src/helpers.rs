@@ -1,8 +1,14 @@
 //! Helper agents, the parent's side: the tools the model gets
 //! (`spawn_agent`, `agent_status`, `wait_agents`, `agent_diff`,
-//! `request_merge`), the lines that show running helpers, and the
+//! `request_merge`), the events that report running helpers, and the
 //! connection to the supervisor process that does the actual work (see
 //! [`crate::supervisor`] and [`crate::workspace`]).
+//!
+//! Helpers run as `chook serve --stdio` children of the supervisor, which
+//! relays their events here; they arrive as [`Event::Helper`], tagged with
+//! the helper's name (its short name, e.g. `login`, when the model gave
+//! one). Messages for a running helper go the other way
+//! ([`Helpers::message`]).
 //!
 //! `request_merge` needs the user's approval, so it runs in
 //! [`crate::agent`]; everything else is here.
@@ -14,10 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use chook_protocol::{Event, NoticeKind, Outcome};
 use serde_json::{Value, json};
 
-use crate::anim::{self, Outcome};
 use crate::config::Subagents;
+use crate::events::{Interrupt, SharedSink};
 use crate::supervisor::{
   Client, Confinement, DiffInfo, HELPER_ENV, HelperSetup, Info, Reply, Request,
 };
@@ -114,6 +121,7 @@ pub fn is_tool(name: &str) -> bool {
 struct Watched {
   model: String,
   state: State,
+  short_name: Option<String>,
 }
 
 struct Shared {
@@ -121,7 +129,57 @@ struct Shared {
   /// Helpers started in this session that have not been reported as
   /// finished yet.
   watched: Mutex<HashMap<String, Watched>>,
+  /// Short names given in this session, and their workspaces.
+  short_names: Mutex<HashMap<String, String>>,
+  /// Workspaces started in this session.
+  started: Mutex<Vec<String>>,
   stop: AtomicBool,
+  /// Stopped already (see [`Helpers::stop`]).
+  stopped: AtomicBool,
+  events: Mutex<SharedSink>,
+  interrupt: Mutex<Arc<Interrupt>>,
+}
+
+impl Shared {
+  fn emit(&self, event: Event) {
+    let sink = self.events.lock().expect("events").clone();
+    sink.emit(event);
+  }
+
+  /// The name events and the status use: the short name, else the
+  /// workspace.
+  fn display_name(&self, workspace: &str) -> String {
+    self
+      .short_names
+      .lock()
+      .expect("short names")
+      .iter()
+      .find(|(_, w)| w.as_str() == workspace)
+      .map(|(s, _)| s.clone())
+      .unwrap_or_else(|| workspace.to_string())
+  }
+
+  /// A helper's line changed.
+  fn update(
+    &self,
+    workspace: &str,
+    model: &str,
+    state: State,
+    end: Option<(Outcome, String)>,
+  ) {
+    let (outcome, text) = match end {
+      Some((o, t)) => (Some(o), Some(t)),
+      None => (None, None),
+    };
+    self.emit(Event::HelperUpdate {
+      name: self.display_name(workspace),
+      workspace: workspace.to_string(),
+      state: state.into(),
+      model: Some(model.to_string()),
+      text,
+      outcome,
+    });
+  }
 }
 
 /// Helper agents of one session.
@@ -147,7 +205,12 @@ impl Helpers {
     let shared = Arc::new(Shared {
       client,
       watched: Mutex::new(HashMap::new()),
+      short_names: Mutex::new(HashMap::new()),
+      started: Mutex::new(Vec::new()),
       stop: AtomicBool::new(false),
+      stopped: AtomicBool::new(false),
+      events: Mutex::new(SharedSink::default()),
+      interrupt: Mutex::new(Arc::new(Interrupt::default())),
     });
     Helpers {
       shared,
@@ -169,6 +232,51 @@ impl Helpers {
 
   fn call(&self, request: &Request) -> Result<Reply> {
     self.shared.client.lock().expect("supervisor").call(request)
+  }
+
+  /// Where helper events go, and what stops a wait.
+  pub fn connect(&self, events: SharedSink, interrupt: Arc<Interrupt>) {
+    *self.shared.events.lock().expect("events") = events.clone();
+    *self.shared.interrupt.lock().expect("interrupt") = interrupt;
+  }
+
+  /// The workspace a name given by the model or the user stands for: a
+  /// short name of this session, else the name itself.
+  pub fn resolve(&self, name: &str) -> String {
+    let name = name.trim();
+    self
+      .shared
+      .short_names
+      .lock()
+      .expect("short names")
+      .get(name)
+      .cloned()
+      .unwrap_or_else(|| name.to_string())
+  }
+
+  /// Workspaces started in this session.
+  pub fn session_names(&self) -> Vec<String> {
+    self.shared.started.lock().expect("started").clone()
+  }
+
+  /// Deletes the workspace of a helper that is not running; the
+  /// workspace's name.
+  pub fn drop_workspace(&self, name: &str) -> Result<String> {
+    let workspace = self.resolve(name);
+    workspace::validate_name(&workspace)?;
+    let info = self
+      .list(Some(&workspace))?
+      .into_iter()
+      .next()
+      .ok_or_else(|| anyhow!("there is no workspace named `{workspace}`"))?;
+    if info.meta.state.active() {
+      bail!(
+        "the helper in `{workspace}` is still {}",
+        info.meta.state.name()
+      );
+    }
+    self.delete(&workspace)?;
+    Ok(workspace)
   }
 
   /// One line for the status: `helpers: up to 3 at once · gemini ·
@@ -211,14 +319,17 @@ impl Helpers {
     };
     let result = match name {
       "spawn_agent" => match text("task") {
-        Some(task) => self.spawn(&task, text("name"), text("model")),
+        Some(task) => self.spawn(&task, text("name"), text("model"), None),
         None => Err(anyhow!("spawn_agent needs a task")),
       },
-      "agent_status" => self.describe_status(text("name").as_deref()),
+      "agent_status" => {
+        let name = text("name").map(|n| self.resolve(&n));
+        self.describe_status(name.as_deref())
+      }
       "wait_agents" => {
         let names = args["names"].as_array().map(|a| {
           a.iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter_map(|v| v.as_str().map(|n| self.resolve(n)))
             .collect::<Vec<_>>()
         });
         let timeout = args["timeout_s"]
@@ -228,7 +339,7 @@ impl Helpers {
         self.wait(names, timeout)
       }
       "agent_diff" => match text("name") {
-        Some(name) => self.describe_diff(&name),
+        Some(name) => self.describe_diff(&self.resolve(&name)),
         None => Err(anyhow!("agent_diff needs a name")),
       },
       _ => return None,
@@ -236,13 +347,25 @@ impl Helpers {
     Some(result.unwrap_or_else(|e| format!("Error: {e:#}")))
   }
 
-  /// Creates a workspace and starts a helper in it.
+  /// Creates a workspace and starts a helper in it. `short_name` is what
+  /// the model calls it (`login`); it must be unique in the session.
   pub fn spawn(
     &self,
     task: &str,
     hint: Option<String>,
     model: Option<String>,
+    short_name: Option<String>,
   ) -> Result<String> {
+    if let Some(s) = &short_name
+      && self
+        .shared
+        .short_names
+        .lock()
+        .expect("short names")
+        .contains_key(s)
+    {
+      bail!("there is a helper named `{s}` in this session already");
+    }
     let created = self.call(&Request::CreateWorkspace {
       task: task.to_string(),
       name_hint: hint,
@@ -256,6 +379,14 @@ impl Helpers {
     else {
       bail!("unexpected answer from the supervisor");
     };
+    if let Some(s) = &short_name {
+      self
+        .shared
+        .short_names
+        .lock()
+        .expect("short names")
+        .insert(s.clone(), workspace.clone());
+    }
     let started = self.call(&Request::StartAgent {
       workspace: workspace.clone(),
       task: task.to_string(),
@@ -271,30 +402,39 @@ impl Helpers {
         return Err(e);
       }
     };
+    let state = if queued {
+      State::Queued
+    } else {
+      State::Running
+    };
     self.shared.watched.lock().expect("watched").insert(
       workspace.clone(),
       Watched {
         model: model.clone(),
-        state: if queued {
-          State::Queued
-        } else {
-          State::Running
-        },
+        state,
+        short_name: short_name.clone(),
       },
     );
-    anim::background_set(
-      &workspace,
-      &running_label(&workspace, &model, queued),
-    );
+    self
+      .shared
+      .started
+      .lock()
+      .expect("started")
+      .push(workspace.clone());
+    self.shared.update(&workspace, &model, state, None);
     self.start_poller();
     let base = match &base_branch {
       Some(b) => format!("`{b}` at {}", short(&base_commit)),
       None => format!("commit {}", short(&base_commit)),
     };
+    let called = match &short_name {
+      Some(s) => format!(" (short name `{s}`, which the tools accept too)"),
+      None => String::new(),
+    };
     Ok(format!(
-      "Helper `{workspace}` {} with model {model}, in its own copy of the \
-       project made from {base} (uncommitted changes in the project are \
-       not in it), on branch `{workspace}`. It runs in the background: \
+      "Helper `{workspace}`{called} {} with model {model}, in its own copy \
+       of the project made from {base} (uncommitted changes in the project \
+       are not in it), on branch `{workspace}`. It runs in the background: \
        call wait_agents to wait for it or agent_status to check on it, \
        then agent_diff to review its changes and request_merge to bring \
        them into the project.",
@@ -358,11 +498,13 @@ impl Helpers {
       );
     }
     let deadline = Instant::now() + timeout.unwrap_or(WAIT_DEFAULT);
+    let interrupt =
+      Arc::clone(&self.shared.interrupt.lock().expect("interrupt"));
     let waited = tokio::runtime::Handle::try_current().map(|handle| {
       handle.block_on(async {
         tokio::select! {
           r = self.wait_until_done(&names, deadline) => r,
-          _ = tokio::signal::ctrl_c() => Ok(Waited::Interrupted),
+          _ = interrupt.wait() => Ok(Waited::Interrupted),
         }
       })
     });
@@ -437,7 +579,7 @@ impl Helpers {
   /// The changes of a finished helper.
   pub fn diff(&self, name: &str) -> Result<DiffInfo> {
     match self.call(&Request::Diff {
-      workspace: name.to_string(),
+      workspace: self.resolve(name),
     })? {
       Reply::Diff(info) => Ok(info),
       _ => bail!("unexpected answer from the supervisor"),
@@ -485,7 +627,7 @@ impl Helpers {
   /// Merges a finished helper's branch into the project (after approval).
   pub fn merge(&self, name: &str) -> Result<(String, Option<String>, usize)> {
     match self.call(&Request::Merge {
-      workspace: name.to_string(),
+      workspace: self.resolve(name),
     })? {
       Reply::Merged {
         commit,
@@ -515,44 +657,72 @@ impl Helpers {
     poll_once(&self.shared);
   }
 
-  /// Helpers of this session still queued or running.
+  /// Helpers of this session still queued or running, by the name they
+  /// are shown with (the short name, else the workspace).
   pub fn busy(&self) -> Vec<String> {
     let watched = self.shared.watched.lock().expect("watched");
-    let mut names: Vec<String> = watched.keys().cloned().collect();
+    let mut names: Vec<String> = watched
+      .iter()
+      .map(|(w, info)| info.short_name.clone().unwrap_or_else(|| w.clone()))
+      .collect();
     names.sort();
     names
   }
-}
 
-impl Drop for Helpers {
-  fn drop(&mut self) {
+  /// Workspaces of this session still queued or running.
+  fn busy_workspaces(&self) -> Vec<(String, Watched)> {
+    let watched = self.shared.watched.lock().expect("watched");
+    let mut list: Vec<(String, Watched)> = watched
+      .iter()
+      .map(|(k, v)| (k.clone(), v.clone()))
+      .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    list
+  }
+
+  /// Ends the session's helpers: those still running are stopped (their
+  /// workspaces stay) and the supervisor exits. Reported as events; only
+  /// the first call does anything.
+  pub fn stop(&self) {
+    if self.shared.stopped.swap(true, Ordering::SeqCst) {
+      return;
+    }
     self.shared.stop.store(true, Ordering::Relaxed);
     if let Some(p) = self.poller.lock().ok().and_then(|mut p| p.take()) {
       let _ = p.join();
     }
-    let busy = self.busy();
+    let busy = self.busy_workspaces();
     if !busy.is_empty() {
-      anim::background_flush();
       let names = busy
         .iter()
-        .map(|n| format!("`{n}`"))
+        .map(|(n, _)| format!("`{n}`"))
         .collect::<Vec<_>>()
         .join(", ");
-      anim::eprint_line(&format!(
-        "stopping helpers that still run: {names}; their workspaces stay \
-         (chook --workspaces lists them)"
-      ));
+      self.shared.emit(Event::Notice {
+        kind: NoticeKind::Note,
+        text: format!(
+          "stopping helpers that still run: {names}; their workspaces stay \
+           (chook --workspaces lists them)"
+        ),
+      });
     }
-    for name in &busy {
-      anim::background_finish(
+    for (name, w) in &busy {
+      self.shared.update(
         name,
-        Outcome::Skipped,
-        &format!("{name} stopped"),
+        &w.model,
+        State::Interrupted,
+        Some((Outcome::Skipped, format!("{name} stopped"))),
       );
     }
     if let Ok(mut client) = self.shared.client.lock() {
       client.shutdown();
     }
+  }
+}
+
+impl Drop for Helpers {
+  fn drop(&mut self) {
+    self.stop();
   }
 }
 
@@ -596,10 +766,7 @@ fn poll_once(shared: &Shared) {
     let state = info.meta.state;
     if state.active() {
       if state != w.state {
-        anim::background_set(
-          &name,
-          &running_label(&name, &w.model, state == State::Queued),
-        );
+        shared.update(&name, &w.model, state, None);
         if let Some(entry) =
           shared.watched.lock().expect("watched").get_mut(&name)
         {
@@ -618,16 +785,8 @@ fn poll_once(shared: &Shared) {
     {
       continue;
     }
-    let (outcome, text) = final_text(info);
-    anim::background_finish(&name, outcome, &text);
-  }
-}
-
-fn running_label(name: &str, model: &str, queued: bool) -> String {
-  if queued {
-    format!("{name} ({model}) queued")
-  } else {
-    format!("{name} ({model}) working…")
+    let end = final_text(info);
+    shared.update(&name, &w.model, state, Some(end));
   }
 }
 

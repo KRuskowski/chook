@@ -448,10 +448,6 @@ impl Task {
   pub fn fail(self, error: &str) {
     self.finish(Outcome::Failed, Some(error), None);
   }
-
-  pub fn skip(self, why: &str) {
-    self.finish(Outcome::Skipped, Some(why), None);
-  }
 }
 
 /// The final line(s) of a piece of work, for stderr: laid out on a

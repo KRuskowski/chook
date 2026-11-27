@@ -4,26 +4,30 @@
 //! One-shot questions go through here too, so that `chook "q"` followed by
 //! `chook -c "follow-up"` continues the same conversation.
 
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
-use anyhow::{Result, bail};
-use futures_util::FutureExt;
+use anyhow::Result;
+use chook_core::chat::Session;
+use chook_core::engine::{Engine, Opening, Start};
+use chook_core::events::Sink;
+use chook_protocol::{
+  Changed, Event, HelperState, NoticeKind, Outcome, TurnOutcome, TurnSummary,
+};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::agent::MAX_ROUNDS;
-use crate::chat::{self, Session, Turn, stderr_colors, stdout_colors};
-use crate::client::{Client, Message};
+use crate::chat::{self, TurnOptions, stderr_colors, stdout_colors};
 use crate::config;
 use crate::editor::{self, Edited};
 use crate::effort::Effort;
 use crate::fun;
-use crate::permissions::{Class, Mode, Policy, Source, Subject};
-use crate::store::{Conversation, Entry, Store};
+use crate::permissions::{Class, Mode, Policy, Source};
 use crate::theme;
 use crate::tui::{self, Hooks, Item, Picker, Read, Status, Tui};
 use crate::ui;
@@ -45,6 +49,8 @@ const COMPLETION_WAIT: Duration = Duration::from_secs(5);
 const CHECK_WAIT: Duration = Duration::from_secs(3);
 /// `/models` waits this long; a cold gateway can take ~40 s to answer.
 const LIST_WAIT: Duration = Duration::from_secs(90);
+/// How many events `/watch` prints.
+const WATCH_EVENTS: usize = 20;
 
 /// Slash commands for help and completion: name, arguments, description.
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -159,43 +165,41 @@ const KEYS: &[(&str, &str)] = &[
   ("Ctrl+D", "leave"),
 ];
 
-/// Which conversation a run starts with.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Start {
-  /// A new one.
-  New,
-  /// The most recently saved one (`-c`).
-  Last,
-  /// One chosen from a list (`--resume`).
-  Pick,
-  /// The one saved under this ID (`--resume ID`).
-  Id(String),
-}
-
 /// Runs the interactive chat. `first` is a question to answer before the
 /// first prompt (may be empty). `start` says which conversation to load
 /// first. With `interactive` false, answer `first` in the loaded
 /// conversation and exit.
 pub async fn run(
   session: Session,
+  opts: TurnOptions,
   first: String,
   interactive: bool,
   start: Start,
 ) -> Result<ExitCode> {
   let one_shot = !interactive && !first.trim().is_empty();
-  let mut repl = Repl::new(session, &start, one_shot)?;
-  if one_shot {
+  let opening = Opening {
+    start: start.clone(),
+    one_shot,
+    quiet: opts.quiet,
+  };
+  let (mut repl, task) = Repl::new(session, &opening, opts)?;
+  let code = if one_shot {
     repl.flush_intro();
-    return Ok(match repl.ask_question(first.trim().to_string()).await {
-      Asked::Answer => ExitCode::SUCCESS,
-      Asked::Partial | Asked::Nothing => ExitCode::from(130),
-      Asked::Error(e) => return Err(e),
-    });
-  }
-  repl
-    .interact(first.trim().to_string(), start == Start::Pick)
-    .await?;
-  Ok(ExitCode::SUCCESS)
+    match repl.ask_question(first.trim().to_string()).await {
+      Asked::Answer => Ok(ExitCode::SUCCESS),
+      Asked::Partial | Asked::Nothing => Ok(ExitCode::from(130)),
+      Asked::Error(e) => Err(e),
+    }
+  } else {
+    repl
+      .interact(first.trim().to_string(), start == Start::Pick)
+      .await
+      .map(|()| ExitCode::SUCCESS)
+  };
+  repl.finish().await;
+  drop(repl);
+  let _ = task.await;
+  code
 }
 
 // Input parsing.
@@ -230,6 +234,8 @@ enum Command {
   Agents,
   Merge(String),
   Drop(String),
+  /// `/watch NAME`: a helper's last events (not in the list).
+  Watch(String),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -380,6 +386,13 @@ fn parse_command(text: &str) -> Input {
       arg => Input::Command(Command::Login(arg)),
     },
     "/theme" => Input::Command(Command::Theme(arg)),
+    // Not in the list: a look at a helper's events, for debugging.
+    "/watch" => match arg {
+      Some(a) if !a.contains(char::is_whitespace) => {
+        Input::Command(Command::Watch(a))
+      }
+      _ => Input::Invalid("use /watch NAME with the name of a helper".into()),
+    },
     "/cluck" => plain(Command::Cluck),
     // Not in the list on purpose.
     "/egg" => plain(Command::Egg),
@@ -457,118 +470,6 @@ fn complete_input(
   (pos - word.len(), found)
 }
 
-// The model list, fetched once in the background on first use.
-
-enum ModelState {
-  Idle,
-  Loading(JoinHandle<Result<Vec<String>, String>>),
-  Ready(Vec<String>),
-  Failed(String),
-}
-
-struct Models {
-  client: Mutex<Client>,
-  state: Mutex<ModelState>,
-}
-
-impl Models {
-  fn new(client: Client) -> Models {
-    Models {
-      client: Mutex::new(client),
-      state: Mutex::new(ModelState::Idle),
-    }
-  }
-
-  /// Forgets the list and asks `client` from now on (after /login).
-  fn reset(&self, client: Client) {
-    *self.client.lock().unwrap() = client;
-    if let ModelState::Loading(handle) =
-      std::mem::replace(&mut *self.state.lock().unwrap(), ModelState::Idle)
-    {
-      handle.abort();
-    }
-  }
-
-  /// The provider's models. Starts the request on first use and waits up
-  /// to `wait` for it; a request still running is kept for the next call.
-  /// After a failure, only `retry` asks again.
-  async fn get(
-    &self,
-    wait: Duration,
-    retry: bool,
-  ) -> Result<Vec<String>, String> {
-    let mut handle = {
-      let mut state = self.state.lock().unwrap();
-      match std::mem::replace(&mut *state, ModelState::Idle) {
-        ModelState::Ready(names) => {
-          *state = ModelState::Ready(names.clone());
-          return Ok(names);
-        }
-        ModelState::Failed(e) if !retry => {
-          *state = ModelState::Failed(e.clone());
-          return Err(e);
-        }
-        ModelState::Loading(handle) => handle,
-        ModelState::Idle | ModelState::Failed(_) => {
-          let client = self.client.lock().unwrap().clone();
-          tokio::spawn(async move {
-            client.models().await.map_err(|e| format!("{e:#}"))
-          })
-        }
-      }
-    };
-    let result = match tokio::time::timeout(wait, &mut handle).await {
-      Ok(Ok(result)) => result,
-      Ok(Err(e)) => Err(format!("cannot list models: {e}")),
-      Err(_) => {
-        *self.state.lock().unwrap() = ModelState::Loading(handle);
-        return Err("the provider has not sent its model list yet".into());
-      }
-    };
-    *self.state.lock().unwrap() = match &result {
-      Ok(names) => ModelState::Ready(names.clone()),
-      Err(e) => ModelState::Failed(e.clone()),
-    };
-    result
-  }
-
-  /// Starts the request unless the list is there (or failed, unless
-  /// `retry`), without waiting.
-  fn start(&self, retry: bool) {
-    let mut state = self.state.lock().unwrap();
-    let start = match &*state {
-      ModelState::Idle => true,
-      ModelState::Failed(_) => retry,
-      ModelState::Loading(_) | ModelState::Ready(_) => false,
-    };
-    if start {
-      let client = self.client.lock().unwrap().clone();
-      *state = ModelState::Loading(tokio::spawn(async move {
-        client.models().await.map_err(|e| format!("{e:#}"))
-      }));
-    }
-  }
-
-  /// The list, or the error, once the request has finished; never waits.
-  fn poll(&self) -> Option<Result<Vec<String>, String>> {
-    let mut state = self.state.lock().unwrap();
-    let result = match &mut *state {
-      ModelState::Ready(names) => return Some(Ok(names.clone())),
-      ModelState::Failed(e) => return Some(Err(e.clone())),
-      ModelState::Idle => return None,
-      ModelState::Loading(handle) => match handle.now_or_never()? {
-        Ok(result) => result,
-        Err(e) => Err(format!("cannot list models: {e}")),
-      },
-    };
-    *state = match &result {
-      Ok(names) => ModelState::Ready(names.clone()),
-      Err(e) => ModelState::Failed(e.clone()),
-    };
-    Some(result)
-  }
-}
-
 // Output helpers. Status messages go to stderr; answers and lists that were
 // asked for go to stdout.
 
@@ -585,8 +486,28 @@ fn warn(text: impl Display) {
 }
 
 fn print_error(e: &anyhow::Error) {
+  print_error_text(&format!("{e:#}"));
+}
+
+fn print_error_text(text: &str) {
   let label = ui::paint(RED, "error:", stderr_colors());
-  ui::eprint_text(&format!("{label} {e:#}"));
+  ui::eprint_text(&format!("{label} {text}"));
+}
+
+/// Prints the lines a command returned, each in its kind's style.
+fn print_changed(changed: &Changed) {
+  for line in &changed.notices {
+    print_notice(line.kind, &line.text);
+  }
+}
+
+fn print_notice(kind: NoticeKind, text: &str) {
+  match kind {
+    NoticeKind::Note => note(text),
+    NoticeKind::Warning => warn(text),
+    NoticeKind::Error => print_error_text(text),
+    NoticeKind::Approval => crate::approval::say(text),
+  }
 }
 
 /// Runs `fut` unless Ctrl+C comes first.
@@ -595,27 +516,6 @@ async fn cancellable<T>(fut: impl Future<Output = T>) -> Option<T> {
     v = fut => Some(v),
     _ = tokio::signal::ctrl_c() => None,
   }
-}
-
-fn preview(text: &str, max: usize) -> String {
-  let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-  let line = line.trim();
-  match line.char_indices().nth(max) {
-    Some((i, _)) => format!("{}…", &line[..i]),
-    None if text.trim().lines().count() > 1 => format!("{line} …"),
-    None => line.to_string(),
-  }
-}
-
-/// Why the answer loop ended.
-enum End {
-  Answer,
-  /// Ctrl+C.
-  Stopped,
-  /// `quit` at an approval prompt.
-  Quit,
-  /// [`MAX_ROUNDS`] reached.
-  Rounds,
 }
 
 /// What became of a question.
@@ -628,32 +528,6 @@ enum Asked {
   Error(anyhow::Error),
 }
 
-struct Repl {
-  session: Session,
-  conv: Conversation,
-  store: Option<Store>,
-  models: Arc<Models>,
-  /// Created on first /copy and kept: on Wayland the copied text lives
-  /// only as long as this object.
-  clipboard: Option<arboard::Clipboard>,
-  save_warned: bool,
-  /// Answer one question and exit (no line editor, no /commands).
-  one_shot: bool,
-  /// Text to put on the next input line (a question that got no answer).
-  prefill: String,
-  /// The input box (interactive chat only).
-  tui: Option<Tui>,
-  /// What this session's answers cost, when the provider says.
-  session_cost: Option<f64>,
-  /// Spend and budget of the key from the last answer's headers.
-  budget: crate::client::Budget,
-  /// Tokens and time of the last answer, for the status line.
-  last: Option<String>,
-  /// Notes for the start of the session (agent mode, the recap of a
-  /// continued conversation), printed under the banner.
-  intro: Vec<String>,
-}
-
 /// What came of the list of saved conversations.
 enum Resumed {
   Chosen(String),
@@ -662,288 +536,350 @@ enum Resumed {
   Empty,
 }
 
-impl Repl {
-  fn new(mut session: Session, start: &Start, one_shot: bool) -> Result<Repl> {
-    let store = Store::open();
-    let mut intro = Vec::new();
-    if let Some(agent) = &session.agent {
-      // A one-shot answer gets a word only when something is unusual,
-      // and none with -q; the chat shows the whole line, and so does a
-      // helper, whose log keeps it.
-      if !one_shot || crate::helpers::is_helper() {
-        intro.push(agent.status());
-        intro.extend(agent.broad_root_note());
-      } else if !session.turn.quiet {
-        intro.extend(agent.notable_status());
-      }
+/// The engine's events for the chat: helper lines are drawn as they come
+/// (they show up even while the input box waits), everything else goes to
+/// the chat's own loop.
+fn chat_sink(tx: mpsc::UnboundedSender<Event>) -> Sink {
+  Arc::new(move |event| match event {
+    Event::HelperUpdate {
+      name,
+      workspace,
+      state,
+      model,
+      text,
+      outcome,
+    } => helper_line(&name, &workspace, state, model.as_deref(), text, outcome),
+    // Only `/watch` looks at those; the engine keeps them.
+    Event::Helper { .. } => {}
+    other => {
+      let _ = tx.send(other);
     }
-    let loaded = match start {
-      Start::New => None,
-      Start::Pick if one_shot => bail!(
-        "--resume without an ID opens a list; for a single question give \
-         the ID: chook --resume ID \"question\" (chook --resume | cat \
-         lists the IDs)"
-      ),
-      Start::Pick => None,
-      Start::Last => {
-        let last = match &store {
-          Some(store) => store.load_last()?,
-          None => None,
-        };
-        if last.is_none() {
-          if one_shot {
-            bail!("there is no saved conversation to continue");
-          }
-          intro.push("no saved conversation yet; starting a new one".into());
-        }
-        last
-      }
-      Start::Id(id) => match &store {
-        Some(store) => Some(store.load(id)?),
-        None => bail!("this system has no data folder for conversations"),
-      },
-    };
-    let conv = match loaded {
-      Some(mut conv) => {
-        intro.extend(adopt(&mut session, &mut conv));
-        if !one_shot {
-          intro.extend(recap(&conv, &session));
-        }
-        conv
-      }
-      None => fresh_conversation(&session),
-    };
-    session.fit_effort();
-    let models = Arc::new(Models::new(session.client.clone()));
-    Ok(Repl {
-      session,
-      conv,
-      store,
-      models,
+  })
+}
+
+/// The line of a helper agent beside the conversation.
+fn helper_line(
+  name: &str,
+  workspace: &str,
+  state: HelperState,
+  model: Option<&str>,
+  text: Option<String>,
+  outcome: Option<Outcome>,
+) {
+  match (text, outcome) {
+    (Some(text), Some(outcome)) => {
+      crate::anim::background_finish(workspace, anim_outcome(outcome), &text)
+    }
+    _ => {
+      let shown = if name == workspace {
+        workspace.to_string()
+      } else {
+        format!("{name} · {workspace}")
+      };
+      let model = model.unwrap_or("?");
+      let label = if state == HelperState::Queued {
+        format!("{shown} ({model}) queued")
+      } else {
+        format!("{shown} ({model}) working…")
+      };
+      crate::anim::background_set(workspace, &label);
+    }
+  }
+}
+
+fn anim_outcome(o: Outcome) -> crate::anim::Outcome {
+  match o {
+    Outcome::Done => crate::anim::Outcome::Done,
+    Outcome::Failed => crate::anim::Outcome::Failed,
+    Outcome::Skipped => crate::anim::Outcome::Skipped,
+  }
+}
+
+struct Repl {
+  engine: Engine,
+  events: mpsc::UnboundedReceiver<Event>,
+  opts: TurnOptions,
+  /// Created on first /copy and kept: on Wayland the copied text lives
+  /// only as long as this object.
+  clipboard: Option<arboard::Clipboard>,
+  /// Answer one question and exit (no line editor, no /commands).
+  one_shot: bool,
+  /// Text to put on the next input line (a question that got no answer).
+  prefill: String,
+  /// The input box (interactive chat only).
+  tui: Option<Tui>,
+  /// Notes for the start of the session (agent mode, the recap of a
+  /// continued conversation), printed under the banner.
+  intro: Vec<String>,
+  /// The session's first `session_started` was seen.
+  started: bool,
+  /// The approval keys were explained once.
+  legend_shown: bool,
+  /// The answer of the request that runs.
+  request: Option<chat::Request>,
+  /// Lines of tool calls that are still running, by id.
+  tasks: HashMap<String, crate::anim::Task>,
+}
+
+impl Repl {
+  fn new(
+    session: Session,
+    opening: &Opening,
+    opts: TurnOptions,
+  ) -> Result<(Repl, JoinHandle<()>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (engine, task) =
+      Engine::start(session, opening.clone(), chat_sink(tx))?;
+    let mut repl = Repl {
+      engine,
+      events: rx,
+      opts,
       clipboard: None,
-      save_warned: false,
-      one_shot,
+      one_shot: opening.one_shot,
       prefill: String::new(),
       tui: None,
-      session_cost: None,
-      budget: crate::client::Budget::default(),
-      last: None,
-      intro,
-    })
+      intro: Vec::new(),
+      started: false,
+      legend_shown: false,
+      request: None,
+      tasks: HashMap::new(),
+    };
+    repl.drain();
+    Ok((repl, task))
   }
 
   /// Prints the notes for the start of the session.
   fn flush_intro(&mut self) {
+    self.drain();
     for line in std::mem::take(&mut self.intro) {
       note(line);
     }
   }
 
+  /// Handles the events that are there, without waiting.
+  fn drain(&mut self) {
+    while let Ok(event) = self.events.try_recv() {
+      self.on_event(event);
+    }
+  }
+
+  /// Draws the events of a turn until it ends; Ctrl+C cancels it.
+  async fn follow_turn(&mut self) -> TurnSummary {
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+      let event = tokio::select! {
+        e = self.events.recv() => e,
+        _ = tokio::signal::ctrl_c() => {
+          self.engine.cancel();
+          continue;
+        }
+        _ = tick.tick() => {
+          if let Some(r) = &mut self.request {
+            r.tick();
+          }
+          continue;
+        }
+      };
+      let Some(event) = event else {
+        return TurnSummary {
+          outcome: TurnOutcome::Error,
+          model: String::new(),
+          usage: Default::default(),
+          budget: Default::default(),
+          interrupted: false,
+          added: false,
+          nothing: true,
+          returned: None,
+          retry: false,
+          max_rounds: 0,
+          error: Some("the session ended".into()),
+        };
+      };
+      if let Event::TurnFinished(summary) = event {
+        self.end_request();
+        return summary;
+      }
+      self.on_event(event);
+    }
+  }
+
+  fn end_request(&mut self) {
+    if let Some(r) = self.request.take()
+      && let Err(e) = r.finish()
+    {
+      print_error(&e);
+    }
+  }
+
+  /// Draws one event.
+  fn on_event(&mut self, event: Event) {
+    let result: Result<()> = match event {
+      Event::SessionStarted { notes, .. } => {
+        // Later conversations report their notes in the command's
+        // result.
+        if !self.started {
+          self.started = true;
+          self.intro.extend(notes);
+        }
+        Ok(())
+      }
+      Event::RequestStarted { model } => {
+        self.end_request();
+        let provider = self.engine.status().provider;
+        self.request =
+          Some(chat::Request::start(&self.opts, &model, &provider));
+        Ok(())
+      }
+      Event::ToolPreparing { name } => {
+        if let Some(r) = &mut self.request {
+          r.preparing(&name);
+        }
+        Ok(())
+      }
+      Event::ReasoningDelta { text } => match &mut self.request {
+        Some(r) => r.reasoning(&text),
+        None => Ok(()),
+      },
+      Event::AssistantDelta { text } => match &mut self.request {
+        Some(r) => r.content(&text),
+        None => Ok(()),
+      },
+      Event::RequestFinished { .. } => {
+        self.end_request();
+        Ok(())
+      }
+      Event::ToolsStarted { .. } => {
+        crate::anim::background_show();
+        Ok(())
+      }
+      Event::ToolsFinished => {
+        crate::anim::background_hide();
+        Ok(())
+      }
+      Event::ToolStarted {
+        id, label, step, ..
+      } => {
+        let task = if step {
+          crate::anim::Task::step(&label)
+        } else {
+          crate::anim::Task::start(&label)
+        };
+        self.tasks.insert(id, task);
+        Ok(())
+      }
+      Event::ToolFinished {
+        id,
+        outcome,
+        title,
+        detail,
+        tool,
+      } => {
+        let title = match (title, tool.as_deref()) {
+          (Some(t), Some("spawn_agent"))
+            if fun::enabled()
+              && ui::stderr_layout()
+              && outcome == Outcome::Done =>
+          {
+            Some(t.replacen("started helper", "hatched", 1))
+          }
+          (title, _) => title,
+        };
+        let task = self
+          .tasks
+          .remove(&id)
+          .unwrap_or_else(|| crate::anim::Task::start(""));
+        task.finish(anim_outcome(outcome), title.as_deref(), detail.as_deref());
+        Ok(())
+      }
+      Event::ToolCleared { id } => {
+        self.tasks.remove(&id);
+        Ok(())
+      }
+      Event::ChangeShown {
+        title,
+        summary,
+        diff,
+      } => {
+        crate::approval::show_on_stderr(&crate::approval::Change {
+          title: &title,
+          summary: &summary,
+          diff: &diff,
+        });
+        Ok(())
+      }
+      Event::ApprovalRequested(request) => {
+        crate::anim::background_hide();
+        let legend = &mut self.legend_shown;
+        let (decision, reason) = tokio::task::block_in_place(|| {
+          crate::approval::ask(&request, legend)
+        });
+        crate::anim::background_show();
+        self.engine.answer_approval(request.id, decision, reason)
+      }
+      Event::Notice { kind, text } => {
+        print_notice(kind, &text);
+        Ok(())
+      }
+      Event::Error { message } => {
+        print_error_text(&message);
+        Ok(())
+      }
+      Event::UserMessage { .. }
+      | Event::ApprovalResolved { .. }
+      | Event::StatusChanged(_)
+      | Event::HelperUpdate { .. }
+      | Event::Helper { .. }
+      | Event::TurnFinished(_) => Ok(()),
+    };
+    if let Err(e) = result {
+      print_error(&e);
+    }
+  }
+
   /// What the status line under the input box shows.
   fn status(&self) -> Status {
-    let mode = match &self.session.agent {
-      None => Mode::Chat.name().to_string(),
-      Some(a) => a.mode().name().to_string(),
-    };
-    Status {
-      model: self.session.model.clone(),
-      effort: self.session.effort,
-      provider: self.session.provider.name.clone(),
-      mode,
-      helpers: self.running_helpers(),
-      spend: self.budget.spend,
-      budget: self.budget.max,
-      session_cost: self.session_cost,
-      fun: fun::enabled(),
-      last: self.last.clone(),
+    status_line(&self.engine.status())
+  }
+
+  /// The footer or the `stopped` line after a turn, as the config says.
+  fn footer(&self, s: &TurnSummary) {
+    if !(s.added || s.interrupted) {
+      return;
+    }
+    use crate::config::FooterMode;
+    match (chat::footer_mode(), self.tui.is_some()) {
+      (FooterMode::Always, _) | (FooterMode::Oneshot, false) => {
+        chat::print_footer(
+          &self.opts,
+          &s.model,
+          &s.usage,
+          &s.budget,
+          s.interrupted,
+        )
+      }
+      (_, true) if s.interrupted => chat::print_stopped(&self.opts),
+      _ => {}
     }
   }
 
-  /// Helper agents of this session that are queued or running.
-  fn running_helpers(&self) -> usize {
-    match &self.session.agent {
-      Some(agent) => agent.helpers.as_ref().map_or(0, |h| h.busy().len()),
-      None => 0,
-    }
-  }
-
-  /// Notes the cost and budget of an answer for the status line.
-  fn account(&mut self, total: &Turn) {
-    if let Some(cost) = total.cost {
-      *self.session_cost.get_or_insert(0.0) += cost;
-    }
-    if !total.interrupted {
-      self.last = Some(chat::last_text(total));
-    }
-    if let (Some(spend), Some(max)) = (total.budget.spend, total.budget.max) {
-      self.budget = crate::client::Budget {
-        spend: Some(spend + total.cost.unwrap_or(0.0)),
-        max: Some(max),
-      };
-    }
-  }
-
-  fn save(&mut self) {
-    let Some(store) = &self.store else { return };
-    self.conv.model = self.session.model.clone();
-    if let Err(e) = store.save(&mut self.conv)
-      && !self.save_warned
-    {
-      warn(format!("cannot save the conversation: {e:#}"));
-      self.save_warned = true;
-    }
-  }
-
-  /// The request for the next round: with tools, the agent's instructions
-  /// go in front of the system prompt; without, earlier tool calls are sent
-  /// as plain text.
-  fn request(&self, with_tools: bool) -> Vec<Message> {
-    if !with_tools {
-      return self.conv.request_without_tools();
-    }
-    let mut request = self.conv.request();
-    let prompt = match &self.session.agent {
-      Some(agent) => agent.system_prompt(),
-      None => return request,
-    };
-    match request.first_mut() {
-      Some(first) if first.role == "system" => {
-        first.content = format!("{prompt}\n\n{}", first.content);
-      }
-      _ => request.insert(0, Message::new("system", prompt)),
-    }
-    request
-  }
-
-  /// Sends the conversation, which ends with a question, and records the
-  /// answer. In agent mode this is a loop: as long as the model calls
-  /// tools, they run and their results go back to the model. Whatever
-  /// happened before a stop or an error stays in the conversation.
-  async fn ask(&mut self) -> Asked {
-    let start = self.conv.messages.len();
-    let mut total: Option<Turn> = None;
-    let mut rounds = 0;
-    let end = loop {
-      let tools = self.session.agent.as_ref().and_then(|a| a.tools());
-      let request = self.request(tools.is_some());
-      let mut turn =
-        match chat::run_turn(&self.session, &request, tools.as_ref()).await {
-          Ok(turn) => turn,
-          Err(e) => break Err(e),
-        };
-      // Some gateways drop streamed tool calls now and then (seen with
-      // gpt-oss behind LiteLLM): the stream ends with neither text nor a
-      // call. Asking once more without streaming gets the call. (The
-      // Claude API ends every stream explicitly, so not there.)
-      if tools.is_some()
-        && self.session.provider.protocol == crate::config::Protocol::OpenAi
-        && !turn.interrupted
-        && turn.content.trim().is_empty()
-        && turn.tool_calls.is_empty()
-      {
-        let mut whole = self.session.request_options();
-        whole.whole = true;
-        let again =
-          chat::run_turn_with(&self.session, &request, tools.as_ref(), &whole)
-            .await;
-        match again {
-          Ok(again) => {
-            let mut first = std::mem::replace(&mut turn, again);
-            first.elapsed = std::time::Duration::ZERO;
-            match &mut total {
-              Some(t) => t.add(&first),
-              None => total = Some(first),
-            }
-          }
-          Err(e) => break Err(e),
-        }
-      }
-      match &mut total {
-        Some(t) => t.add(&turn),
-        None => total = Some(turn.clone()),
-      }
-      let model = self.session.model.clone();
-      if turn.interrupted || turn.tool_calls.is_empty() {
-        if !turn.content.trim().is_empty() || !turn.interrupted {
-          let entry = Entry::assistant(turn.content, &model, turn.interrupted)
-            .with_blocks(turn.blocks);
-          self.conv.messages.push(entry);
-        }
-        break Ok(if turn.interrupted {
-          End::Stopped
-        } else {
-          End::Answer
-        });
-      }
-      let calls = turn.tool_calls;
-      self.conv.messages.push(
-        Entry::tool_calls(turn.content, &model, calls.clone())
-          .with_blocks(turn.blocks),
-      );
-      let ran = match self
-        .session
-        .agent
-        .as_mut()
-        .filter(|a| a.mode() != Mode::Chat)
-      {
-        Some(agent) => tokio::task::block_in_place(|| agent.run_calls(&calls)),
-        None => crate::agent::Ran {
-          results: calls
-            .iter()
-            .map(|c| {
-              (
-                c.id.clone(),
-                "Not run: file tools are switched off in this session."
-                  .to_string(),
-              )
-            })
-            .collect(),
-          stopped: false,
-          failed: Vec::new(),
-        },
-      };
-      for (id, result) in ran.results {
-        let failed = ran.failed.contains(&id);
-        self
-          .conv
-          .messages
-          .push(Entry::tool_result(&id, result).failed(failed));
-      }
-      self.save();
-      if ran.stopped {
-        break Ok(End::Quit);
-      }
-      rounds += 1;
-      if rounds >= MAX_ROUNDS {
-        break Ok(End::Rounds);
-      }
-    };
-    let added = self.conv.messages.len() > start;
-    if let Some(total) = &total
-      && (added || total.interrupted)
-    {
-      use crate::config::FooterMode;
-      match (chat::footer_mode(), self.tui.is_some()) {
-        (FooterMode::Always, _) | (FooterMode::Oneshot, false) => {
-          chat::print_footer(&self.session, total)
-        }
-        (_, true) if total.interrupted => chat::print_stopped(&self.session),
-        _ => {}
-      }
-      self.account(total);
-    }
-    if added {
-      self.save();
+  /// Asks a new question and draws the answer. Without an answer, the
+  /// question comes back to the next input line.
+  async fn ask_question(&mut self, text: String) -> Asked {
+    self.engine.send_message(text);
+    let s = self.follow_turn().await;
+    self.footer(&s);
+    if let Some(back) = s.returned.clone() {
+      self.prefill = back;
     }
     let continues = if self.one_shot {
       "chook -c continues"
     } else {
       "/retry asks again"
     };
-    match end {
-      Ok(End::Answer) => Asked::Answer,
-      Ok(End::Stopped) if !added => Asked::Nothing,
-      Ok(End::Stopped) => {
+    let asked = match s.outcome {
+      TurnOutcome::Answer => Asked::Answer,
+      TurnOutcome::Stopped if s.nothing => Asked::Nothing,
+      TurnOutcome::Stopped => {
         note(if self.one_shot {
           "answer stopped; what happened so far was saved (chook -c \
            continues)"
@@ -953,50 +889,69 @@ impl Repl {
         });
         Asked::Partial
       }
-      Ok(End::Quit) => {
+      TurnOutcome::Quit => {
         note(format!(
           "stopped at your request; the conversation so far is kept \
            ({continues})"
         ));
         Asked::Partial
       }
-      Ok(End::Rounds) => {
+      TurnOutcome::Rounds => {
         warn(format!(
-          "stopped after {MAX_ROUNDS} rounds of tool calls without a final \
-           answer; say \"continue\" to let the model go on"
+          "stopped after {} rounds of tool calls without a final answer; \
+           say \"continue\" to let the model go on",
+          s.max_rounds
         ));
         Asked::Answer
       }
-      Err(e) => Asked::Error(e),
+      TurnOutcome::Error => Asked::Error(anyhow::anyhow!(
+        "{}",
+        s.error.unwrap_or_else(|| "the request failed".into())
+      )),
+    };
+    if matches!(asked, Asked::Nothing) && s.returned.is_some() {
+      note("stopped before the answer began; the question was not kept");
+    }
+    asked
+  }
+
+  /// `/retry`: drops the last answer and asks again.
+  async fn retry(&mut self) {
+    self.engine.retry();
+    let s = self.follow_turn().await;
+    self.footer(&s);
+    match s.outcome {
+      TurnOutcome::Stopped if s.nothing => {
+        note("stopped before the new answer began; the old one is kept")
+      }
+      TurnOutcome::Stopped => note(
+        "answer stopped; what happened so far stays in the conversation \
+         (/retry asks again)",
+      ),
+      TurnOutcome::Quit => note(
+        "stopped at your request; the conversation so far is kept (/retry \
+         asks again)",
+      ),
+      TurnOutcome::Rounds => warn(format!(
+        "stopped after {} rounds of tool calls without a final answer; say \
+         \"continue\" to let the model go on",
+        s.max_rounds
+      )),
+      TurnOutcome::Error => {
+        print_error_text(s.error.as_deref().unwrap_or("the request failed"))
+      }
+      TurnOutcome::Answer => {}
     }
   }
 
-  /// Asks a new question. Without an answer, the question is taken back
-  /// out of the conversation and offered again on the next input line.
-  async fn ask_question(&mut self, text: String) -> Asked {
-    // The first question names the conversation, unless /rename did.
-    let titled = self.conv.title.is_none()
-      && !self.conv.messages.iter().any(|e| e.role == "user");
-    if titled {
-      self.conv.title = Some(crate::store::title_from(&text));
+  /// Ends the session: helpers that still run are stopped, and what the
+  /// engine says about it is printed.
+  async fn finish(&mut self) {
+    if let Err(e) = self.engine.shutdown().await {
+      print_error(&e);
     }
-    self.conv.messages.push(Entry::user(text.clone()));
-    let asked_at = self.conv.messages.len();
-    let asked = self.ask().await;
-    // After tool calls, an error leaves the rounds so far in place.
-    if matches!(asked, Asked::Nothing | Asked::Error(_))
-      && self.conv.messages.len() == asked_at
-    {
-      self.conv.messages.pop();
-      if titled {
-        self.conv.title = None;
-      }
-      self.prefill = text;
-      if matches!(asked, Asked::Nothing) {
-        note("stopped before the answer began; the question was not kept");
-      }
-    }
-    asked
+    self.drain();
+    crate::anim::background_flush();
   }
 
   /// The chat: the splash, the notes for the start, `first` (if any),
@@ -1011,11 +966,12 @@ impl Repl {
       }
       return self.interact_plain().await;
     }
-    let history = self.store.as_ref().map(|s| s.root().join("history.txt"));
+    let history =
+      chook_core::store::Store::open().map(|s| s.root().join("history.txt"));
     let mut tui = Tui::new(history);
     if pick {
       self.tui = Some(tui);
-      match self.pick_conversation(true) {
+      match self.pick_conversation(true).await {
         Resumed::Cancelled => {
           self.tui = None;
           return Ok(());
@@ -1023,8 +979,11 @@ impl Repl {
         Resumed::Empty => self
           .intro
           .push("no saved conversations yet; starting a new one".into()),
-        Resumed::Chosen(id) => match self.resume(&id) {
-          Ok(lines) => self.intro.extend(lines),
+        Resumed::Chosen(id) => match self.engine.resume(Some(id)).await {
+          Ok(info) => {
+            self.drain();
+            self.intro.extend(info.notes);
+          }
           Err(e) => {
             self.tui = None;
             return Err(e);
@@ -1034,9 +993,10 @@ impl Repl {
       tui = self.tui.take().expect("set above");
       tokio::task::block_in_place(|| tui.suspend())?;
     }
+    let status = self.engine.status();
     let details = format!(
       "{} via {} · /help for commands · Ctrl+D to leave",
-      self.session.model, self.session.provider.name
+      status.model, status.provider
     );
     let kept = tokio::task::block_in_place(|| tui.splash(&details))?;
     if self.prefill.is_empty() {
@@ -1049,7 +1009,9 @@ impl Repl {
       self.handle(Input::Text(first)).await;
     }
     loop {
-      // Helpers that finished while the last answer streamed in.
+      // Whatever the engine said meanwhile, and helpers that finished
+      // while the last answer streamed in.
+      self.drain();
       crate::anim::background_flush();
       let prefill = std::mem::take(&mut self.prefill);
       let read = self
@@ -1060,7 +1022,7 @@ impl Repl {
         Read::Eof => break,
         Read::Editor(text) => {
           tui::set_echo(true);
-          self.prefill = self.open_editor(text);
+          self.prefill = self.open_editor(text).await;
           continue;
         }
       };
@@ -1079,9 +1041,10 @@ impl Repl {
   /// Without a terminal (`chook -i` with redirected input or output): one
   /// message per line, no input box.
   async fn interact_plain(&mut self) -> Result<()> {
+    let status = self.engine.status();
     note(format!(
       "chatting with {} via {} · one message per line · Ctrl+D to leave",
-      self.session.model, self.session.provider.name
+      status.model, status.provider
     ));
     let mut pending = String::new();
     loop {
@@ -1120,6 +1083,7 @@ impl Repl {
       Input::Command(command) => self.command(command).await,
       Input::Invalid(msg) => warn(msg),
     }
+    self.drain();
     true
   }
 
@@ -1142,7 +1106,7 @@ impl Repl {
   ) -> Option<R> {
     let mut tui = self.tui.take()?;
     let result = {
-      let models = self.models.clone();
+      let models = self.engine.models();
       let complete = move |line: &str, pos: usize| {
         complete_input(line, pos, || {
           // Inside block_in_place, where blocking on the runtime is fine.
@@ -1152,7 +1116,12 @@ impl Repl {
         })
       };
       let status = || self.status();
-      let cycle_mode = || self.cycle_mode();
+      let engine = self.engine.clone();
+      let cycle_mode = move || {
+        tokio::runtime::Handle::current()
+          .block_on(engine.cycle_mode())
+          .unwrap_or_else(|e| format!("{e:#}"))
+      };
       let pending = crate::anim::background_pending;
       let print_pending = crate::anim::background_flush;
       let hooks = Hooks {
@@ -1172,16 +1141,18 @@ impl Repl {
   /// `/model` without a name: a list of models to choose from, ←/→
   /// changing the effort of the highlighted one.
   async fn pick_model(&mut self) {
-    self.models.start(true);
+    let models = self.engine.models();
+    models.start(true);
+    let status = self.engine.status();
     let mut picker =
-      Picker::new("Select a model", "models", Some(&self.session.model));
+      Picker::new("Select a model", "models", Some(&status.model));
     picker.custom = true;
     picker.models = true;
     picker.label =
       Some("↑↓ model · ←→ effort · Enter select · Esc cancel".to_string());
-    let models = self.models.clone();
-    let current = self.session.model.clone();
-    let (effort, wanted) = (self.session.effort, self.session.effort_wanted);
+    let current = status.model.clone();
+    let effort = status.effort.map(Effort::from);
+    let wanted = status.effort_wanted.map(Effort::from);
     let mut load = move || {
       models
         .poll()
@@ -1191,102 +1162,62 @@ impl Repl {
       self.with_tui(|tui, hooks| tui.pick_effort(picker, &mut load, hooks));
     match chosen {
       None => {
-        let effort = self
-          .session
+        let effort = status
           .effort
-          .map(|e| format!(" at effort {e}"))
+          .map(|e| format!(" at effort {}", Effort::from(e)))
           .unwrap_or_default();
         ui::print_text(
-          &format!(
-            "{}{effort} (provider {})",
-            self.session.model, self.session.provider.name
-          ),
+          &format!("{}{effort} (provider {})", status.model, status.provider),
           "",
         )
       }
-      Some(Ok(Some((name, effort)))) => self.apply_model(name, effort).await,
-      Some(Ok(None)) => note(format!("still using {}", self.describe_model())),
+      Some(Ok(Some((name, effort)))) => self.set_model(name, effort).await,
+      Some(Ok(None)) => {
+        note(format!("still using {}", describe_model(&status)))
+      }
       Some(Err(e)) => print_error(&e.into()),
     }
   }
 
-  /// The model with its effort: `gemini-pro at effort high`.
-  fn describe_model(&self) -> String {
-    match self.session.effort {
-      Some(e) => format!("{} at effort {e}", self.session.model),
-      None => self.session.model.clone(),
+  async fn set_model(&mut self, name: String, effort: Option<Effort>) {
+    match self.engine.set_model(name, effort).await {
+      Ok(changed) => print_changed(&changed),
+      Err(e) => print_error(&e),
     }
   }
 
   /// `/model NAME [LEVEL]`. A level alone (`/model high`) is a mistake
   /// unless a model has that name.
   async fn model_command(&mut self, name: String, effort: Option<Effort>) {
+    let current = self.engine.status().model;
     if effort.is_none()
       && name.parse::<Effort>().is_ok()
-      && name != self.session.model
+      && name != current
       && !self
-        .models
+        .engine
+        .models()
         .get(CHECK_WAIT, false)
         .await
         .is_ok_and(|names| names.contains(&name))
     {
       warn(format!(
-        "{name} is an effort level, not a model; use /model {} {name} for \
-         the current model, or /model and ←→ in the list",
-        self.session.model
+        "{name} is an effort level, not a model; use /model {current} \
+         {name} for the current model, or /model and ←→ in the list"
       ));
       return;
     }
-    self.apply_model(name, effort).await;
-  }
-
-  /// Switches to `name` (if it is another model) and sets the effort:
-  /// `effort` if given, else the level in use fitted to the new model.
-  async fn apply_model(&mut self, name: String, effort: Option<Effort>) {
-    if name != self.session.model {
-      self.switch_model(name, effort).await;
-    } else if let Some(level) = effort {
-      self.set_effort(level);
-    } else {
-      note(format!("already using {}", self.describe_model()));
-    }
-  }
-
-  /// The effort for the current model, moved to a level it takes.
-  fn set_effort(&mut self, level: Effort) {
-    let model = self.session.model.clone();
-    let levels = crate::models::info(&model).levels;
-    match Effort::clamp(level, &levels) {
-      None => {
-        self.session.effort = None;
-        note(format!(
-          "{model} has no effort setting known to chook; nothing is sent \
-           (a [models] section in the config file can add one)"
-        ));
-      }
-      Some(fitted) => {
-        self.session.effort = Some(fitted);
-        if fitted == level {
-          note(format!("{model} at effort {fitted}"));
-        } else {
-          note(format!(
-            "{model} does not take {level}; using {fitted} (it takes {})",
-            crate::effort::letters(&levels)
-          ));
-        }
-      }
-    }
+    self.set_model(name, effort).await;
   }
 
   /// `/resume` and `/resume ID`.
-  fn resume_command(&mut self, id: Option<String>) {
+  async fn resume_command(&mut self, id: Option<String>) {
     let id = match id {
       Some(id) => id,
       None if self.tui.is_none() => {
-        self.print_conversations();
+        self.print_conversations().await;
         return;
       }
-      None => match self.pick_conversation(false) {
+      None => match self.pick_conversation(false).await {
         Resumed::Chosen(id) => id,
         Resumed::Cancelled => {
           note("still in this conversation");
@@ -1298,50 +1229,50 @@ impl Repl {
         }
       },
     };
-    if self.conv.id.as_deref() == Some(id.as_str()) {
-      note("already in this conversation");
-      return;
-    }
-    match self.resume(&id) {
-      Ok(lines) => lines.into_iter().for_each(note),
+    match self.engine.resume(Some(id)).await {
+      Ok(info) => info.notes.into_iter().for_each(note),
       Err(e) => print_error(&e),
     }
   }
 
   /// The saved conversations as text (`/resume` without the input box).
-  fn print_conversations(&self) {
-    let list = match self.store.as_ref().map(Store::list) {
-      Some(Ok(list)) => list,
-      Some(Err(e)) => return print_error(&e),
-      None => return note("this system has no data folder"),
+  async fn print_conversations(&self) {
+    let list = match self.engine.list_sessions().await {
+      Ok(list) => list.sessions,
+      Err(e) => return print_error(&e),
     };
     if list.is_empty() {
       return note("no saved conversations yet");
     }
     let now = chrono::Local::now();
-    for s in list {
+    for s in list.iter().map(chook_core::proto::summary_of) {
       ui::print_text(&format!("{}  {}  {}", s.id, s.title, s.details(now)), "");
     }
     note("/resume ID switches to one of them");
   }
 
   /// The list of saved conversations, newest first; filtered by typing.
-  fn pick_conversation(&mut self, at_start: bool) -> Resumed {
-    let list = match self.store.as_ref().map(Store::list) {
-      Some(Ok(list)) => list,
-      Some(Err(e)) => {
-        print_error(&e);
-        return Resumed::Empty;
-      }
-      None => return Resumed::Empty,
-    };
+  async fn pick_conversation(&mut self, at_start: bool) -> Resumed {
+    let list: Vec<crate::store::Summary> =
+      match self.engine.list_sessions().await {
+        Ok(list) => list
+          .sessions
+          .iter()
+          .map(chook_core::proto::summary_of)
+          .collect(),
+        Err(e) => {
+          print_error(&e);
+          return Resumed::Empty;
+        }
+      };
     if list.is_empty() {
       return Resumed::Empty;
     }
+    let current = self.engine.status().conversation;
     let mut picker = Picker::new(
       "Resume a conversation",
       "by title or folder",
-      self.conv.id.as_deref(),
+      current.as_deref(),
     );
     picker.label = Some(
       if at_start {
@@ -1361,38 +1292,6 @@ impl Repl {
         Resumed::Cancelled
       }
     }
-  }
-
-  /// Makes the saved conversation `id` the current one; the current one
-  /// stays saved. Returns the notes to show (the recap).
-  fn resume(&mut self, id: &str) -> Result<Vec<String>> {
-    let Some(store) = &self.store else {
-      bail!("this system has no data folder for conversations");
-    };
-    let mut conv = store.load(id)?;
-    if !self.conv.messages.is_empty() {
-      self.save();
-    }
-    let mut lines = adopt(&mut self.session, &mut conv);
-    self.session.fit_effort();
-    lines.extend(recap(&conv, &self.session));
-    self.conv = conv;
-    Ok(lines)
-  }
-
-  /// `/rename NAME`.
-  fn rename(&mut self, name: String) {
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    self.conv.title = Some(name.clone());
-    if self.conv.messages.is_empty() {
-      note(format!(
-        "this conversation will be listed as “{name}” once it is saved \
-         after the first answer"
-      ));
-      return;
-    }
-    self.save();
-    note(format!("renamed to “{name}”"));
   }
 
   /// `/theme` and `/theme NAME`.
@@ -1444,32 +1343,41 @@ impl Repl {
       Command::Model(Some(name), effort) => {
         self.model_command(name, effort).await
       }
-      Command::Effort(Some(level)) => self.set_effort(level),
+      Command::Effort(Some(level)) => match self.engine.set_effort(level).await
+      {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
       Command::Models => self.list_models().await,
-      Command::System(arg) => self.system(arg),
-      Command::Clear => {
-        let system = self.conv.system.clone();
-        self.conv = fresh_conversation(&self.session);
-        self.conv.system = system;
-        note("new conversation");
-      }
-      Command::Resume(id) => self.resume_command(id),
-      Command::Rename(name) => self.rename(name),
+      Command::System(arg) => self.system(arg).await,
+      Command::Clear => match self.engine.new_session().await {
+        Ok(info) => info.notes.into_iter().for_each(note),
+        Err(e) => print_error(&e),
+      },
+      Command::Resume(id) => self.resume_command(id).await,
+      Command::Rename(name) => match self.engine.rename(name).await {
+        Ok(info) => info.notes.into_iter().for_each(note),
+        Err(e) => print_error(&e),
+      },
       Command::Retry => self.retry().await,
       Command::Usage => {
-        let usage = chat::print_usage(&self.session.client);
+        let usage = chat::print_usage(self.engine.key_info());
         if let Some(Err(e)) = cancellable(usage).await {
           print_error(&e);
         }
       }
-      Command::Save(file) => self.save_markdown(file),
-      Command::Copy => self.copy(),
-      Command::Agent(on) => self.agent(on),
-      Command::Mode(name) => self.mode(name),
-      Command::Permissions => self.permissions(),
+      Command::Save(file) => self.save_markdown(file).await,
+      Command::Copy => self.copy().await,
+      Command::Agent(on) => match self.engine.switch_tools(on).await {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
+      Command::Mode(name) => self.mode(name).await,
+      Command::Permissions => self.permissions().await,
       Command::Agents => self.agents(),
-      Command::Merge(name) => self.merge(name),
+      Command::Merge(name) => self.merge(name).await,
       Command::Drop(name) => self.drop_helper(name),
+      Command::Watch(name) => self.watch(&name),
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -1485,50 +1393,15 @@ impl Repl {
     }
   }
 
-  /// Switches to the model `name`, with the effort `wanted` (else the
-  /// level in use) fitted to it; one note says what happened.
-  async fn switch_model(&mut self, name: String, wanted: Option<Effort>) {
-    if let Ok(names) = self.models.get(CHECK_WAIT, false).await
-      && !names.contains(&name)
-    {
-      warn(format!(
-        "{name} is not in the provider's model list; if the next answer \
-         fails, see /models"
-      ));
-    }
-    let before = self.session.effort;
-    self.session.model = name;
-    if wanted.is_some() {
-      self.session.effort = wanted;
-    }
-    self.session.fit_effort();
-    let effort = match (wanted.or(before), self.session.effort) {
-      (Some(_), None) => " (it has no effort setting; none is sent)".into(),
-      (Some(asked), Some(e)) if wanted.is_some() && asked != e => {
-        format!(" at effort {e} (it does not take {asked})")
-      }
-      (_, Some(e)) => format!(" at effort {e}"),
-      (None, None) => String::new(),
-    };
-    if self.conv.messages.is_empty() {
-      note(format!("now using {}{effort}", self.session.model));
-    } else {
-      note(format!(
-        "now using {}{effort}; the conversation so far goes with the next \
-         question",
-        self.session.model
-      ));
-    }
-  }
-
   async fn list_models(&mut self) {
-    match cancellable(self.models.get(LIST_WAIT, true)).await {
+    let current = self.engine.status().model;
+    match cancellable(self.engine.models().get(LIST_WAIT, true)).await {
       Some(Ok(names)) if names.is_empty() => {
         note("the provider lists no models")
       }
       Some(Ok(names)) => {
         for name in names {
-          let mark = if name == self.session.model { "*" } else { " " };
+          let mark = if name == current { "*" } else { " " };
           ui::print_text(&format!("{mark} {name}"), "  ");
         }
       }
@@ -1537,54 +1410,26 @@ impl Repl {
     }
   }
 
-  fn system(&mut self, arg: SystemArg) {
-    match arg {
-      SystemArg::Show => match &self.conv.system {
-        Some(text) => ui::print_text(text, ""),
-        None => note("no system prompt"),
-      },
-      SystemArg::Off => {
-        self.conv.system = None;
-        note("system prompt removed");
-      }
-      SystemArg::Set(text) => {
-        self.conv.system = Some(text);
-        note("system prompt set; it applies from the next answer on");
-      }
-    }
-  }
-
-  async fn retry(&mut self) {
-    // Everything after the last question: the answer, and in agent mode
-    // the tool calls that led to it. Files already changed stay changed.
-    let last_question =
-      self.conv.messages.iter().rposition(|e| e.role == "user");
-    let Some(question) =
-      last_question.filter(|&i| i + 1 < self.conv.messages.len())
-    else {
-      note("nothing to retry yet");
-      return;
-    };
-    let old = self.conv.messages.split_off(question + 1);
-    match self.ask().await {
-      Asked::Answer | Asked::Partial => {}
-      Asked::Nothing => {
-        self.conv.messages.extend(old);
-        note("stopped before the new answer began; the old one is kept");
-      }
-      Asked::Error(e) => {
-        if self.conv.messages.len() == question + 1 {
-          self.conv.messages.extend(old);
+  async fn system(&mut self, arg: SystemArg) {
+    let result = match arg {
+      SystemArg::Show => match self.engine.system().await {
+        Ok(Some(text)) => {
+          ui::print_text(&text, "");
+          return;
         }
-        print_error(&e);
-      }
+        Ok(None) => {
+          note("no system prompt");
+          return;
+        }
+        Err(e) => Err(e),
+      },
+      SystemArg::Off => self.engine.set_system(None).await,
+      SystemArg::Set(text) => self.engine.set_system(Some(text)).await,
+    };
+    match result {
+      Ok(changed) => print_changed(&changed),
+      Err(e) => print_error(&e),
     }
-  }
-
-  /// True while the kernel lock of agent mode is on: the config folder
-  /// cannot be written then.
-  fn locked(&self) -> bool {
-    self.session.agent.as_ref().is_some_and(|a| a.lock.active())
   }
 
   /// `/login [provider]` and `/api`: runs the login flow between two
@@ -1594,8 +1439,9 @@ impl Repl {
       Ok(file) => file,
       Err(e) => return print_error(&e),
     };
-    let saver = self.session.agent.as_ref().and_then(|a| a.login_saver());
-    let env = crate::login::Env::system(&file, self.locked()).with_saver(saver);
+    let saver = self.engine.login_saver().await.ok().flatten();
+    let env =
+      crate::login::Env::system(&file, self.engine.locked()).with_saver(saver);
     let watch = crate::login::watch_ctrl_c(false);
     let result = {
       let mut ui = ChatPrompter { repl: self };
@@ -1603,34 +1449,15 @@ impl Repl {
     };
     watch.abort();
     match result {
-      Ok(Some(done)) => self.switch_provider(done.provider),
+      Ok(Some(done)) => {
+        match self.engine.switch_provider(done.provider).await {
+          Ok(changed) => print_changed(&changed),
+          Err(e) => print_error(&e),
+        }
+      }
       Ok(None) => note("nothing was changed"),
       Err(e) => print_error(&e),
     }
-  }
-
-  /// Continues the conversation with `provider` and its key.
-  fn switch_provider(&mut self, provider: config::Provider) {
-    let client = match Client::new(&provider) {
-      Ok(client) => client,
-      Err(e) => return print_error(&e),
-    };
-    self.models.reset(client.clone());
-    self.session.client = client;
-    match &provider.model {
-      Some(model) => self.session.model = model.clone(),
-      None => warn(format!(
-        "{} has no default model; still using the name {} (pick one with \
-         /model, /models lists them)",
-        provider.name, self.session.model
-      )),
-    }
-    self.conv.provider = provider.name.clone();
-    self.session.provider = provider;
-    note(format!(
-      "now chatting with {} via {}",
-      self.session.model, self.session.provider.name
-    ));
   }
 
   /// `/logout [provider]`.
@@ -1639,8 +1466,8 @@ impl Repl {
       Ok(file) => file,
       Err(e) => return print_error(&e),
     };
-    let env = crate::login::Env::system(&file, self.locked());
-    let current = self.session.provider.name.clone();
+    let env = crate::login::Env::system(&file, self.engine.locked());
+    let current = self.engine.status().provider;
     let removed = {
       let mut ui = ChatPrompter { repl: self };
       tokio::task::block_in_place(|| {
@@ -1656,59 +1483,19 @@ impl Repl {
     }
   }
 
-  /// What a chat without file tools says when asked to switch modes.
-  const NO_TOOLS: &'static str = "this chat was started without file \
-    tools (--chat, or agent = false in the config); the sandbox can only \
-    be set up when chook starts, so restart chook without them to use \
-    another mode";
-
-  /// Shift+Tab in the input box: the next mode; the text is shown in
-  /// place of the status line.
-  fn cycle_mode(&self) -> String {
-    match &self.session.agent {
-      None => Self::NO_TOOLS.to_string(),
-      Some(agent) => {
-        let mode = agent.cycle_mode();
-        format!("mode {mode}: {}", mode.about())
-      }
-    }
-  }
-
-  /// `/agent`, `/agent on`, `/agent off`: `off` is `/mode chat`, `on`
-  /// goes back to the mode before.
-  fn agent(&mut self, on: Option<bool>) {
-    let Some(agent) = self.session.agent.as_mut() else {
-      note(Self::NO_TOOLS);
-      return;
-    };
-    match on {
-      None => {}
-      Some(true) if agent.mode() != Mode::Chat => {
-        note("the file tools are already on")
-      }
-      Some(false) if agent.mode() == Mode::Chat => {
-        note("the file tools are already off")
-      }
-      Some(true) => agent.set_mode(agent.last_tool_mode()),
-      Some(false) => agent.set_mode(Mode::Chat),
-    }
-    note(agent.status());
-  }
-
   /// `/mode` and `/mode NAME`.
-  fn mode(&mut self, name: Option<String>) {
-    let current = match &self.session.agent {
-      Some(agent) => agent.mode(),
-      None => {
-        match name.as_deref().map(crate::settings::parse_mode) {
-          Some(Ok(Mode::Chat)) | None => {
-            note("mode chat: this chat has no file tools")
-          }
-          _ => note(Self::NO_TOOLS),
+  async fn mode(&mut self, name: Option<String>) {
+    let status = self.engine.status();
+    let current = Mode::from(status.mode);
+    if !status.tools {
+      match name.as_deref().map(crate::settings::parse_mode) {
+        Some(Ok(Mode::Chat)) | None => {
+          note("mode chat: this chat has no file tools")
         }
-        return;
+        _ => note(chook_core::engine::NO_TOOLS),
       }
-    };
+      return;
+    }
     let name = match name {
       Some(name) => name,
       None => {
@@ -1745,11 +1532,10 @@ impl Repl {
       }
     };
     match crate::settings::parse_mode(&name) {
-      Ok(mode) => {
-        let agent = self.session.agent.as_ref().expect("checked above");
-        agent.set_mode(mode);
-        note(format!("mode {mode}: {}", mode.about()));
-      }
+      Ok(mode) => match self.engine.set_mode(mode).await {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
       Err(e) => warn(format!("{e:#}")),
     }
   }
@@ -1758,20 +1544,23 @@ impl Repl {
   /// their source, in the footer's list. Enter on a class switches its
   /// session policy (none, allow, ask, deny); Enter on a session rule
   /// removes it.
-  fn permissions(&mut self) {
-    if self.session.agent.is_none() {
-      note(
-        "this chat has no file tools (--chat); `chook --permissions` shows \
-         what a session with them would allow",
-      );
-      return;
-    }
+  async fn permissions(&mut self) {
     let mut current: Option<String> = None;
     loop {
-      let agent = self.session.agent.as_ref().expect("checked above");
-      let mode = agent.mode();
-      let rows = agent.class_rows();
-      let rules = agent.rules();
+      let view = match self.engine.permissions().await {
+        Ok(Some(view)) => view,
+        Ok(None) => {
+          note(
+            "this chat has no file tools (--chat); `chook --permissions` \
+             shows what a session with them would allow",
+          );
+          return;
+        }
+        Err(e) => return print_error(&e),
+      };
+      let mode = view.mode;
+      let rows = view.classes;
+      let rules = view.rules;
       let mut items = Vec::new();
       for row in &rows {
         let mut about =
@@ -1825,7 +1614,6 @@ impl Repl {
             return;
           }
         };
-      let agent = self.session.agent.as_ref().expect("checked above");
       if let Some(class) = Class::parse(&chosen) {
         let row = rows.iter().find(|r| r.class == class).expect("listed");
         let next = match row.session {
@@ -1834,7 +1622,9 @@ impl Repl {
           Some(Policy::Ask) => Some(Policy::Deny),
           Some(Policy::Deny) => None,
         };
-        agent.set_session_class(class, next);
+        if let Err(e) = self.engine.set_session_class(class, next).await {
+          return print_error(&e);
+        }
         match next {
           Some(p) => note(format!("{class}: {p} for the rest of this session")),
           None => note(format!("{class}: back to the mode and the config")),
@@ -1843,7 +1633,7 @@ impl Repl {
         let rule = rules.iter().find(|r| r.describe() == text);
         match rule {
           Some(r) if r.source == Source::Session => {
-            agent.remove_session_rule(text);
+            let _ = self.engine.remove_session_rule(text.to_string()).await;
             note(format!("removed the session rule {text}"));
           }
           Some(r) => {
@@ -1858,100 +1648,144 @@ impl Repl {
 
   /// `/agents`.
   fn agents(&mut self) {
-    let Some(agent) = self.session.agent.as_ref() else {
+    if !self.engine.status().tools {
       note("helpers need the file tools (this chat was started with --chat)");
       return;
+    }
+    let list = match self.engine.list_helpers() {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
     };
-    let h = match &agent.helpers {
-      Ok(h) => h,
-      Err(crate::helpers::Unavailable(why)) => {
-        note(format!("helpers are not available: {why}"));
-        return;
-      }
-    };
-    h.report_finished();
+    if let Some(why) = list.unavailable {
+      note(format!("helpers are not available: {why}"));
+      return;
+    }
     crate::anim::background_flush();
-    match h.list(None) {
-      Ok(list) if list.is_empty() => note("no helper workspaces yet"),
-      Ok(list) => {
-        for info in list {
-          ui::print_text(
-            &crate::helpers::table_line(&info.meta, info.elapsed_secs),
-            "",
-          );
-        }
-        note(format!("workspaces in {}", h.workspaces_dir.display()));
-      }
-      Err(e) => print_error(&e),
+    if list.helpers.is_empty() {
+      note("no helper workspaces yet");
+      return;
+    }
+    for h in &list.helpers {
+      ui::print_text(&helper_row(h), "");
+    }
+    if let Some(dir) = list.workspaces_dir {
+      note(format!("workspaces in {dir}"));
     }
   }
 
   /// `/merge NAME`: the same approval as the model's request_merge.
-  fn merge(&mut self, name: String) {
-    let Some(agent) = self.session.agent.as_mut() else {
-      note("helpers need the file tools (this chat was started with --chat)");
-      return;
+  async fn merge(&mut self, name: String) {
+    // The approval comes as an event while the merge waits for it.
+    let mut result = Box::pin(self.engine.merge_helper(name));
+    let text = loop {
+      tokio::select! {
+        r = &mut result => break r,
+        e = self.events.recv() => match e {
+          Some(e) => self.on_event(e),
+          None => break Err(anyhow::anyhow!("the session ended")),
+        },
+      }
     };
-    let (result, _) =
-      tokio::task::block_in_place(|| agent.merge_helper(&name, true));
-    if result.starts_with("Merged") {
-      self.mascot(true);
-    } else {
-      note(result);
+    match text {
+      Ok(text) if text.starts_with("Merged") => self.mascot(true),
+      Ok(text) => note(text),
+      Err(e) => print_error(&e),
     }
   }
 
   /// `/drop NAME`.
   fn drop_helper(&mut self, name: String) {
-    let Some(agent) = self.session.agent.as_mut() else {
-      note("helpers need the file tools (this chat was started with --chat)");
-      return;
+    let list = match self.engine.list_helpers() {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
     };
-    match tokio::task::block_in_place(|| agent.drop_helper(&name)) {
-      Ok(text) => note(text),
-      Err(e) => warn(e),
+    if let Some(why) = list.unavailable {
+      return warn(why);
+    }
+    let Some(info) = list
+      .helpers
+      .iter()
+      .find(|h| h.workspace == name || h.short_name.as_deref() == Some(&name))
+    else {
+      return warn(format!("there is no workspace named `{name}`"));
+    };
+    if matches!(info.state, HelperState::Queued | HelperState::Running) {
+      return warn(format!(
+        "the helper in `{}` is still {}",
+        info.workspace,
+        helper_state_name(info.state)
+      ));
+    }
+    let what = if info.state == HelperState::Merged {
+      "merged".to_string()
+    } else {
+      format!("{}, not merged", helper_state_name(info.state))
+    };
+    let prompt = format!(
+      "delete workspace {} ({what}) at {}? [y/N]: ",
+      info.workspace,
+      info.path.as_deref().unwrap_or("?")
+    );
+    match tokio::task::block_in_place(|| crate::approval::confirm(&prompt)) {
+      None => warn("there is no terminal to confirm on"),
+      Some(false) => note(format!("kept {}", info.workspace)),
+      Some(true) => match self.engine.drop_helper(&info.workspace) {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => warn(format!("{e:#}")),
+      },
+    }
+  }
+
+  /// `/watch NAME` (not in /help): the last events of a helper, to see
+  /// the plumbing work.
+  fn watch(&mut self, name: &str) {
+    match self.engine.helper_events(name, WATCH_EVENTS) {
+      Ok(events) if events.is_empty() => note(format!("{name}: no events yet")),
+      Ok(events) => {
+        for e in events {
+          let line = serde_json::to_string(&e).unwrap_or_default();
+          ui::print_text(&ui::paint(DIM, &line, stdout_colors()), "  ");
+        }
+      }
+      Err(e) => warn(format!("{e:#}")),
     }
   }
 
   /// Ctrl+G: edits `text` in the external editor and returns the text to
   /// put back on the input line. While the sandbox lock is on, the
   /// supervisor starts the editor (chook itself may not start programs).
-  fn open_editor(&self, text: String) -> String {
-    let exec = match &self.session.agent {
-      Some(agent) => agent.exec.clone(),
-      None => config::current_or_first_file_config()
-        .ok()
-        .and_then(|f| f.sandbox.and_then(|s| s.exec))
-        .unwrap_or_else(|| config::EXEC_PROGRAMS.map(String::from).to_vec()),
+  async fn open_editor(&self, text: String) -> String {
+    let access = match self.engine.editor_access().await {
+      Ok(a) => a,
+      Err(e) => {
+        print_error(&e);
+        return text;
+      }
     };
-    if !exec.iter().any(|p| p == "editor") {
+    if !access.exec.iter().any(|p| p == "editor") {
       warn("Ctrl+G is switched off: [sandbox] exec does not list \"editor\"");
       return text;
     }
-    if let Some(agent) = &self.session.agent {
-      let verdict = agent.decide(Class::Exec, &Subject::Name("editor"));
-      match verdict.policy {
+    if let Some((policy, why)) = &access.policy {
+      match policy {
         Policy::Deny => {
-          warn(format!(
-            "starting the editor is not allowed: {}",
-            verdict.why()
-          ));
+          warn(format!("starting the editor is not allowed: {why}"));
           return text;
         }
         Policy::Ask => {
           let question = format!("{}start your editor?", margin());
           use crate::login::Prompter;
-          if !crate::login::Terminal
-            .confirm(&question, true)
-            .unwrap_or(false)
-          {
+          let yes = tokio::task::block_in_place(|| {
+            crate::login::Terminal.confirm(&question, true)
+          });
+          if !yes.unwrap_or(false) {
             return text;
           }
         }
         Policy::Allow => {}
       }
-      if agent.lock.active() {
-        return match agent.run_editor(&text) {
+      if access.locked {
+        return match self.engine.run_editor(text.clone()).await {
           Ok(Ok(new)) => new,
           Ok(Err(why)) => {
             note(why);
@@ -1964,7 +1798,9 @@ impl Repl {
         };
       }
     }
-    match editor::edit(&editor::editor(), &text) {
+    let edited =
+      tokio::task::block_in_place(|| editor::edit(&editor::editor(), &text));
+    match edited {
       Ok(Edited::Text(new)) => new,
       Ok(Edited::Kept(why)) => {
         note(why);
@@ -1977,11 +1813,12 @@ impl Repl {
     }
   }
 
-  fn save_markdown(&self, file: Option<String>) {
-    if self.conv.messages.is_empty() {
-      note("nothing to save yet");
-      return;
-    }
+  async fn save_markdown(&self, file: Option<String>) {
+    let markdown = match self.engine.export_markdown().await {
+      Ok(Some(m)) => m,
+      Ok(None) => return note("nothing to save yet"),
+      Err(e) => return print_error(&e),
+    };
     let path = match file {
       Some(name) => config::expand_tilde(&name),
       None => PathBuf::from(format!(
@@ -1989,19 +1826,22 @@ impl Repl {
         chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
       )),
     };
-    match std::fs::write(&path, self.conv.to_markdown()) {
+    match std::fs::write(&path, markdown) {
       Ok(()) => note(format!("saved to {}", path.display())),
       Err(e)
         if e.kind() == std::io::ErrorKind::PermissionDenied
-          && self.session.agent.as_ref().is_some_and(|a| a.lock.active()) =>
+          && self.engine.locked() =>
       {
-        let agent = self.session.agent.as_ref().expect("checked above");
         warn(format!(
           "cannot write {}: while the sandbox lock is on, chook can only \
            write inside {} (and its own data folder); save there instead, \
            e.g. /save chat.md",
           path.display(),
-          agent.sandbox.root().display()
+          self
+            .engine
+            .root()
+            .map(|r| r.display().to_string())
+            .unwrap_or_default()
         ))
       }
       Err(e) => print_error(
@@ -2011,12 +1851,12 @@ impl Repl {
     }
   }
 
-  fn copy(&mut self) {
-    let Some(answer) = self.conv.last_answer() else {
-      note("no answer to copy yet");
-      return;
+  async fn copy(&mut self) {
+    let text = match self.engine.last_answer().await {
+      Ok(Some(text)) => text,
+      Ok(None) => return note("no answer to copy yet"),
+      Err(e) => return print_error(&e),
     };
-    let text = answer.content.clone();
     if self.clipboard.is_none() {
       match arboard::Clipboard::new() {
         Ok(clipboard) => self.clipboard = Some(clipboard),
@@ -2034,6 +1874,63 @@ impl Repl {
       Err(e) => warn(format!("cannot copy: {e}")),
     }
   }
+}
+
+/// The model with its effort: `gemini-pro at effort high`.
+fn describe_model(status: &chook_protocol::Status) -> String {
+  match status.effort {
+    Some(e) => format!("{} at effort {}", status.model, Effort::from(e)),
+    None => status.model.clone(),
+  }
+}
+
+/// The status line's content from the engine's status.
+fn status_line(s: &chook_protocol::Status) -> Status {
+  Status {
+    model: s.model.clone(),
+    effort: s.effort.map(Effort::from),
+    provider: s.provider.clone(),
+    mode: Mode::from(s.mode).name().to_string(),
+    helpers: s.helpers.len(),
+    spend: s.budget.spend,
+    budget: s.budget.max,
+    session_cost: s.session_cost,
+    fun: fun::enabled(),
+    last: s.last.as_ref().map(chat::last_text),
+  }
+}
+
+fn helper_state_name(state: HelperState) -> &'static str {
+  match state {
+    HelperState::Created => "created",
+    HelperState::Queued => "queued",
+    HelperState::Running => "running",
+    HelperState::Done => "done",
+    HelperState::Failed => "failed",
+    HelperState::Timeout => "timeout",
+    HelperState::Interrupted => "interrupted",
+    HelperState::Merged => "merged",
+  }
+}
+
+/// One line per workspace for `/agents`, like `chook --workspaces`.
+fn helper_row(h: &chook_protocol::HelperInfo) -> String {
+  let mut parts = vec![
+    format!("{:<36}", h.workspace),
+    format!("{:<11}", helper_state_name(h.state)),
+  ];
+  parts.push(format!("{:<14}", h.model.as_deref().unwrap_or("-")));
+  if let Some(secs) = h.elapsed_secs {
+    parts.push(chook_core::helpers::duration(secs));
+  }
+  if let Some(n) = h.files_changed {
+    parts.push(format!("{n} file{}", if n == 1 { "" } else { "s" }));
+  }
+  if let Some(s) = &h.short_name {
+    parts.push(format!("({s})"));
+  }
+  parts.push(chook_core::workspace::task_summary(&h.task));
+  parts.join("  ")
 }
 
 /// The login flow's questions in the chat: lists in the chat's own
@@ -2092,58 +1989,6 @@ impl crate::login::Prompter for ChatPrompter<'_> {
 /// The chat's left margin in front of a prompt, when there is one.
 fn margin() -> &'static str {
   if ui::stderr_layout() { " " } else { "" }
-}
-
-/// A new conversation for `session`, noting the folder it started in.
-fn fresh_conversation(session: &Session) -> Conversation {
-  let mut conv = Conversation::new(
-    &session.provider.name,
-    &session.model,
-    session.system.clone(),
-  );
-  conv.root = match &session.agent {
-    Some(agent) => Some(agent.sandbox.root().display().to_string()),
-    None => std::env::current_dir()
-      .ok()
-      .map(|d| d.display().to_string()),
-  };
-  conv
-}
-
-/// Takes over the model and system prompt of a saved conversation, unless
-/// they were given on the command line. Returns what to tell the user.
-fn adopt(session: &mut Session, conv: &mut Conversation) -> Vec<String> {
-  let mut lines = Vec::new();
-  if conv.provider == session.provider.name {
-    if !session.model_given {
-      session.model = conv.model.clone();
-    }
-  } else {
-    lines.push(format!(
-      "this conversation was with {} ({}); continuing with {} ({})",
-      conv.provider, conv.model, session.provider.name, session.model
-    ));
-  }
-  if session.system_given {
-    conv.system = session.system.clone();
-  }
-  lines
-}
-
-/// The dim lines that introduce a continued conversation.
-fn recap(conv: &Conversation, session: &Session) -> Vec<String> {
-  let n = conv.messages.len();
-  let mut lines = vec![format!(
-    "continuing “{}” from {} · {n} earlier message{} · {}",
-    conv.title(),
-    conv.created.format("%Y-%m-%d %H:%M"),
-    if n == 1 { "" } else { "s" },
-    session.model
-  )];
-  if let Some(q) = conv.messages.iter().rev().find(|e| e.role == "user") {
-    lines.push(format!("last question: {}", preview(&q.content, 70)));
-  }
-  lines
 }
 
 /// Rows of the `/model` list: tier, effort levels and price of each
@@ -2471,12 +2316,5 @@ mod tests {
     assert_eq!(found(&mut p, "srv"), ["b", "a"], "newest first");
     assert_eq!(found(&mut p, ""), ["b", "a", "c"]);
     assert!(found(&mut p, "nothing like it").is_empty());
-  }
-
-  #[test]
-  fn previews_are_short() {
-    assert_eq!(preview("short", 10), "short");
-    assert_eq!(preview("\nfirst\nsecond", 10), "first …");
-    assert_eq!(preview("abcdefghijkl", 5), "abcde…");
   }
 }

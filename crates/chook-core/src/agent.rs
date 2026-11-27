@@ -2,28 +2,30 @@
 //! folder through the tools in [`crate::tools`], as far as the session's
 //! mode and permission rules allow (see [`crate::permissions`]).
 //!
-//! The loop itself lives in the chat loop (`repl::Repl::ask`): it sends the
-//! conversation with the tool definitions, and when an answer ends with tool
-//! calls it hands them to [`Agent::run_calls`], appends the results and asks
-//! the model again. This module runs the calls. Each call is located first
-//! (where its path leads, canonical), then decided: denied calls are
-//! refused with the reason, allowed ones run, and the ones that need a yes
-//! show what they would do and wait for an answer typed on the terminal
-//! device (`/dev/tty`, or `CONIN$` on Windows), so approval works with
-//! piped stdin, in one-shot mode and inside the interactive chat alike.
+//! The loop itself lives in the engine (`engine::State::ask`): it sends
+//! the conversation with the tool definitions, and when an answer ends with
+//! tool calls it hands them to [`Agent::run_calls`], appends the results
+//! and asks the model again. This module runs the calls. Each call is
+//! located first (where its path leads, canonical), then decided: denied
+//! calls are refused with the reason, allowed ones run, and the ones that
+//! need a yes are handed to the [`Approver`], which sends an
+//! `approval_requested` event and waits for the client's answer (the
+//! terminal UI asks on the terminal device, so approval works with piped
+//! stdin, in one-shot mode and inside the interactive chat alike).
+//!
+//! What happens is reported as events (see [`crate::events`]): one line
+//! per call, the changes that are applied without asking, notices.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::{Context, Result, anyhow};
+use chook_protocol::{ApprovalRequest, Decision, Event, NoticeKind, Outcome};
 use serde_json::Value;
 
-use crate::anim::{self, Outcome, Task};
 use crate::audit::{self, Decision as AuditDecision};
-use crate::chat::{colors_enabled, stderr_colors};
 use crate::client::ToolCall;
+use crate::events::{Interrupt, SharedSink, Task};
 use crate::helpers::{self, Helpers, Unavailable};
 use crate::lockdown::{Level, Report};
 use crate::permissions::{
@@ -33,11 +35,8 @@ use crate::permissions::{
 use crate::sandbox::{Located, Sandbox, Visibility, VisibilityFn};
 use crate::settings::Settings;
 use crate::supervisor;
-use crate::theme;
 use crate::tools;
-use crate::ui::{self, BULLET, RESULT};
 use crate::workspace;
-use crate::wrap::{self, Wrap};
 
 /// Most rounds of tool calls for one question before chook stops asking
 /// the model again.
@@ -47,10 +46,16 @@ pub const MAX_ROUNDS: usize = 30;
 pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes \
                                (or --mode auto-edit for changes)";
 
-const BOLD: Style = Style::new().effects(Effects::BOLD);
-const YELLOW: Style =
-  Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
-const CYAN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
+/// Asks the user about a call: given the request, blocks until the
+/// answer is there. Called from the blocking section in which the engine
+/// runs the tools.
+pub type Approver =
+  Arc<dyn Fn(ApprovalRequest) -> (Decision, Option<String>) + Send + Sync>;
+
+/// The approver before a client is connected: nobody can be asked.
+fn nobody() -> Approver {
+  Arc::new(|_| (Decision::Unavailable, None))
+}
 
 /// How the kernel lock was set up at startup.
 #[derive(Debug, Clone)]
@@ -79,48 +84,6 @@ impl Lock {
         format!("Landlock {rest}")
       }
     }
-  }
-}
-
-/// The user's answer at an approval prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Answer {
-  /// `y`: yes, this once.
-  Yes,
-  /// `s`: yes, and to this class on this file for the rest of the session.
-  Session,
-  /// `p`: yes, and add a permanent rule to the user config.
-  Permanent,
-  /// `n`: no (a reason may follow right away: `n: wrong file`).
-  No(Option<String>),
-  /// `d`: no, and tell the model why (asked for when not given).
-  Reason(Option<String>),
-  /// `q`: no, and stop the whole answer.
-  Quit,
-}
-
-/// Reads an answer like `y`, `s`, `p`, `n`, `n: too risky`, `d use X`,
-/// `q` (any case, also spelled out: `yes`, `session`, `always`, `no`,
-/// `quit`). `None` when the answer is not one of them, including an empty
-/// line.
-pub fn parse_answer(line: &str) -> Option<Answer> {
-  let line = line.trim();
-  let split = line
-    .find(|c: char| !c.is_alphabetic())
-    .unwrap_or(line.len());
-  let (word, rest) = line.split_at(split);
-  let rest = rest
-    .trim_start_matches(|c: char| c.is_whitespace() || ":,;-—".contains(c))
-    .trim();
-  let reason = (!rest.is_empty()).then(|| rest.to_string());
-  match word.to_lowercase().as_str() {
-    "y" | "yes" => Some(Answer::Yes),
-    "s" | "session" => Some(Answer::Session),
-    "p" | "always" | "permanent" => Some(Answer::Permanent),
-    "q" | "quit" => Some(Answer::Quit),
-    "n" | "no" => Some(Answer::No(reason)),
-    "d" | "decline" => Some(Answer::Reason(reason)),
-    _ => None,
   }
 }
 
@@ -194,7 +157,7 @@ pub struct Agent {
   state: Arc<Mutex<State>>,
   pub lock: Lock,
   /// Helper agents, or why there are none.
-  pub helpers: Result<Helpers, Unavailable>,
+  pub helpers: Result<Arc<Helpers>, Unavailable>,
   /// The supervisor, when one runs (it starts the editor, saves logins
   /// and rules while the lock is on, and runs the helpers).
   pub supervisor: Option<Arc<Mutex<supervisor::Client>>>,
@@ -203,8 +166,9 @@ pub struct Agent {
   /// The user config file.
   pub user_file: Option<PathBuf>,
   home: Option<PathBuf>,
-  /// The answer keys were explained at a prompt already.
-  legend_shown: bool,
+  /// Where the agent reports what it does.
+  events: SharedSink,
+  approver: Approver,
 }
 
 impl Agent {
@@ -212,7 +176,7 @@ impl Agent {
     sandbox: Sandbox,
     settings: &Settings,
     lock: Lock,
-    helpers: Result<Helpers, Unavailable>,
+    helpers: Result<Arc<Helpers>, Unavailable>,
     supervisor: Option<Arc<Mutex<supervisor::Client>>>,
   ) -> Agent {
     let state = Arc::new(Mutex::new(State {
@@ -252,8 +216,24 @@ impl Agent {
       exec: settings.exec.clone(),
       user_file: settings.user_file.clone(),
       home: dirs::home_dir(),
-      legend_shown: false,
+      events: SharedSink::default(),
+      approver: nobody(),
     }
+  }
+
+  /// Connects the agent to its engine: where events go, who answers
+  /// approval requests, and what stops a wait for helpers.
+  pub fn connect(
+    &mut self,
+    events: SharedSink,
+    approver: Approver,
+    interrupt: Arc<Interrupt>,
+  ) {
+    if let Ok(h) = &self.helpers {
+      h.connect(events.clone(), interrupt);
+    }
+    self.events = events;
+    self.approver = approver;
   }
 
   fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -509,7 +489,9 @@ impl Agent {
     if helpers::is_helper() {
       text.push_str(helpers::HELPER_PROMPT);
     } else {
-      text.push_str(&helpers::system_prompt(self.helpers.as_ref()));
+      text.push_str(&helpers::system_prompt(
+        self.helpers.as_ref().map(|h| h.as_ref()),
+      ));
     }
     text
   }
@@ -518,9 +500,11 @@ impl Agent {
   /// while waiting for the user's approval.
   pub fn run_calls(&mut self, calls: &[ToolCall]) -> Ran {
     // Running helpers show their lines while chook works.
-    anim::background_show();
+    self.events.emit(Event::ToolsStarted {
+      count: u32::try_from(calls.len()).unwrap_or(u32::MAX),
+    });
     let ran = self.run_calls_inner(calls);
-    anim::background_hide();
+    self.events.emit(Event::ToolsFinished);
     ran
   }
 
@@ -528,7 +512,10 @@ impl Agent {
     let mut ran = Ran::default();
     for call in calls {
       if ran.stopped {
-        skipped(&format!("{}: not run, stopped", describe(call, None)));
+        self.skipped(
+          &call.name,
+          &format!("{}: not run, stopped", describe(call, None)),
+        );
         ran.results.push((
           call.id.clone(),
           "Not run: the user stopped this answer before this call.".to_string(),
@@ -542,7 +529,7 @@ impl Agent {
       }
       self.sandbox.set_decision(None);
       if let Some(e) = self.sandbox.take_audit_error() {
-        warn(&e);
+        self.events.notice(NoticeKind::Warning, e);
       }
       ran.results.push((call.id.clone(), result));
     }
@@ -598,7 +585,7 @@ impl Agent {
       name: call.name.clone(),
       arguments: call.arguments.clone(),
     };
-    let task = Task::start(&working_label(call));
+    let task = Task::start(&self.events, &call.name, &working_label(call));
     let class = Class::of_tool(&call.name);
     let located = match class.map(|_| self.locate(call)).transpose() {
       Ok(l) => l.flatten(),
@@ -724,12 +711,11 @@ impl Agent {
     match v.policy {
       Policy::Deny => {
         let text = self.refusal(&call.name, class.unwrap_or(Class::Write), &v);
-        declined(&format!("{path}: not applied, {}", first_line(&text)));
+        self.declined(&format!("{path}: not applied, {}", first_line(&text)));
         return self.sandbox.deny(plan, Some(&text));
       }
       Policy::Allow => {
-        let on_stderr = ui::stderr_layout().then(ui::columns);
-        change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
+        self.show_change(&change);
         return self.write(plan, &path, "");
       }
       Policy::Ask => {}
@@ -755,7 +741,7 @@ impl Agent {
         self.write(plan, &path, suffix)
       }
       Approval::NoTerminal => {
-        declined(&format!(
+        self.declined(&format!(
           "{path}: not applied, there is no terminal to ask on; rerun with \
            --yes or --mode auto-edit to apply changes without asking"
         ));
@@ -770,7 +756,7 @@ impl Agent {
         self
           .sandbox
           .set_decision(Some(audit_decision(&v, Some(key))));
-        declined(&format!("{path}: not applied, declined"));
+        self.declined(&format!("{path}: not applied, declined"));
         self.sandbox.deny(plan, reason.as_deref())
       }
       Approval::Quit => {
@@ -778,7 +764,7 @@ impl Agent {
           .sandbox
           .set_decision(Some(audit_decision(&v, Some("q"))));
         *stopped = true;
-        declined(&format!("{path}: not applied, stopping this answer"));
+        self.declined(&format!("{path}: not applied, stopping this answer"));
         self
           .sandbox
           .deny(plan, Some("the user stopped this answer"))
@@ -794,7 +780,7 @@ impl Agent {
     title: &str,
     answer: Option<&str>,
   ) -> String {
-    let task = Task::step(&working_label(call));
+    let task = Task::step(&self.events, &call.name, &working_label(call));
     match self.sandbox.plan(tc) {
       Ok(plan) => {
         let result = self.sandbox.apply(plan);
@@ -826,7 +812,9 @@ impl Agent {
     let paths: Vec<String> = located.iter().map(|l| l.shown.clone()).collect();
     let (key, reason, text) = match approval {
       Approval::NoTerminal => {
-        declined(&format!("{what}: not run, there is no terminal to ask on"));
+        self.declined(&format!(
+          "{what}: not run, there is no terminal to ask on"
+        ));
         (
           None,
           Some(NO_APPROVAL.to_string()),
@@ -834,7 +822,7 @@ impl Agent {
         )
       }
       Approval::Declined(reason, key) => {
-        declined(&format!("{what}: not run, declined"));
+        self.declined(&format!("{what}: not run, declined"));
         let mut text =
           format!("The user declined the {tool} call on `{what}`.");
         if let Some(r) =
@@ -846,7 +834,7 @@ impl Agent {
       }
       Approval::Quit => {
         *stopped = true;
-        declined(&format!("{what}: not run, stopping this answer"));
+        self.declined(&format!("{what}: not run, stopping this answer"));
         (
           Some("q"),
           Some("the user stopped this answer".to_string()),
@@ -887,94 +875,82 @@ impl Agent {
     }
   }
 
-  /// Shows a pending call and asks about it: on the terminal device, or
-  /// not at all without one. Helper lines are off the screen meanwhile.
-  fn approve(&mut self, pending: &Pending) -> Approval {
-    anim::background_hide();
-    let approval = self.approve_inner(pending);
-    anim::background_show();
-    approval
-  }
-
-  fn approve_inner(&mut self, p: &Pending) -> Approval {
-    let change = Change {
-      title: p.title,
-      summary: p.summary,
-      diff: p.body,
-    };
-    let Some(mut tty) = Terminal::open() else {
-      let on_stderr = ui::stderr_layout().then(ui::columns);
-      change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
-      return Approval::NoTerminal;
-    };
-    let colors = colors_enabled();
-    // The terminal device is a terminal, so it always gets the layout.
-    change.show(&mut tty, Some(ui::columns()), colors);
-    let indent = "   ";
+  /// Hands a pending call to the approver and acts on the answer: an `s`
+  /// adds a session rule, a `p` a rule in the user config (asked again
+  /// when that fails).
+  fn approve(&mut self, p: &Pending) -> Approval {
     let target = match p.located {
       Some(l) if p.class.has_paths() => format!("{} of {}", p.class, l.shown),
       _ => format!("{} call", p.class),
     };
-    if !self.legend_shown {
-      self.legend_shown = true;
-      let legend = format!(
-        "y yes · s yes to every {target} this session · p yes, and always \
-         (adds a rule to your config) · n no · d no, and tell the model why \
-         · q stop this answer"
-      );
-      let legend = ui::paint(theme::current().dim, &legend, colors);
-      let text = wrap::block(&legend, indent, indent, ui::columns(), colors);
-      let _ = write!(tty, "{text}");
-    }
+    let file = self
+      .user_file
+      .clone()
+      .unwrap_or_else(|| PathBuf::from("the config file"));
     loop {
-      let prompt = if colors {
-        format!("{indent}{BOLD}{}{Reset} [y/s/p/n/d/q] ", p.verb)
-      } else {
-        format!("{indent}{} [y/s/p/n/d/q] ", p.verb)
+      let session = self.rule_for(p, Source::Session, false);
+      let permanent = self.rule_for(
+        p,
+        Source::User {
+          file: file.clone(),
+          line: None,
+        },
+        true,
+      );
+      let request = ApprovalRequest {
+        id: 0,
+        title: p.title.to_string(),
+        summary: p.summary.to_string(),
+        diff: p.body.to_string(),
+        verb: p.verb.to_string(),
+        class: p.class.name().to_string(),
+        target: target.clone(),
+        answers: vec![
+          Decision::Yes,
+          Decision::Session,
+          Decision::Permanent,
+          Decision::No,
+          Decision::Decline,
+          Decision::Quit,
+        ],
+        session_rule: Some(session.describe()),
+        permanent_rule: Some(permanent.as_toml()),
+        permanent_file: Some(file.display().to_string()),
       };
-      let answer = match tty.read_line(&prompt) {
-        Line::Text(text) => parse_answer(&text),
-        Line::Interrupted | Line::Eof => return Approval::Quit,
-      };
-      match answer {
-        Some(Answer::Yes) => return Approval::Yes("y"),
-        Some(Answer::Session) => {
-          let rule = self.rule_for(p, Source::Session, false);
-          tty.say(&format!(
-            "{indent}allowed for this session: {}",
-            rule.describe()
-          ));
-          self.state().perms.add(rule);
+      let (decision, reason) = (self.approver)(request);
+      let reason = reason.filter(|r| !r.trim().is_empty());
+      match decision {
+        Decision::Yes => return Approval::Yes("y"),
+        Decision::Session => {
+          self.events.notice(
+            NoticeKind::Approval,
+            format!("allowed for this session: {}", session.describe()),
+          );
+          self.state().perms.add(session);
           return Approval::Yes("s");
         }
-        Some(Answer::Permanent) => {
-          if self.permanent(&mut tty, p) {
+        Decision::Permanent => match self.save_rule(&permanent) {
+          Ok((text, path, already)) => {
+            self.events.notice(
+              NoticeKind::Approval,
+              format!(
+                "{} {text} in {}",
+                if already { "already had" } else { "added" },
+                path.display()
+              ),
+            );
+            self.state().perms.add(permanent);
             return Approval::Yes("p");
           }
-        }
-        Some(Answer::No(reason)) => {
-          return Approval::Declined(
-            reason.filter(|r| !r.trim().is_empty()),
-            "n",
-          );
-        }
-        Some(Answer::Reason(reason)) => {
-          let reason = match reason {
-            Some(r) => r,
-            None => {
-              match tty.read_line(&format!("{indent}tell the model why: ")) {
-                Line::Text(r) => r,
-                Line::Interrupted | Line::Eof => return Approval::Quit,
-              }
-            }
-          };
-          return Approval::Declined(
-            Some(reason).filter(|r| !r.trim().is_empty()),
-            "d",
-          );
-        }
-        Some(Answer::Quit) => return Approval::Quit,
-        None => tty.say(&format!("{indent}please answer y, s, p, n, d or q")),
+          Err(e) => self.events.notice(
+            NoticeKind::Approval,
+            format!("could not save the rule: {e:#}"),
+          ),
+        },
+        Decision::No => return Approval::Declined(reason, "n"),
+        Decision::Decline => return Approval::Declined(reason, "d"),
+        Decision::Quit => return Approval::Quit,
+        Decision::Unavailable => return Approval::NoTerminal,
       }
     }
   }
@@ -1012,48 +988,6 @@ impl Agent {
       )
       .expect("a bare class is a valid rule")
     })
-  }
-
-  /// `p`: shows the rule, asks to confirm, and writes it to the user
-  /// config. True when the call may go ahead.
-  fn permanent(&mut self, tty: &mut Terminal, p: &Pending) -> bool {
-    let indent = "   ";
-    let file = self
-      .user_file
-      .clone()
-      .unwrap_or_else(|| PathBuf::from("the config file"));
-    let rule = self.rule_for(
-      p,
-      Source::User {
-        file: file.clone(),
-        line: None,
-      },
-      true,
-    );
-    let question = format!(
-      "{indent}add to {}: {} - ok? [y/N] ",
-      file.display(),
-      rule.as_toml()
-    );
-    match tty.read_line(&question) {
-      Line::Text(t) if matches!(parse_answer(&t), Some(Answer::Yes)) => {}
-      _ => return false,
-    }
-    match self.save_rule(&rule) {
-      Ok((text, path, already)) => {
-        tty.say(&format!(
-          "{indent}{} {text} in {}",
-          if already { "already had" } else { "added" },
-          path.display()
-        ));
-        self.state().perms.add(rule);
-        true
-      }
-      Err(e) => {
-        tty.say(&format!("{indent}could not save the rule: {e:#}"));
-        false
-      }
-    }
   }
 
   /// Writes a permanent rule to the user config: through the supervisor
@@ -1113,7 +1047,10 @@ impl Agent {
   /// `request_merge`.
   fn run_helper_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
     if let Err(Unavailable(why)) = &self.helpers {
-      skipped(&format!("{}: helpers are not available", call.name));
+      self.skipped(
+        &call.name,
+        &format!("{}: helpers are not available", call.name),
+      );
       return format!("Not run: helper agents are not available: {why}.");
     }
     let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
@@ -1135,7 +1072,10 @@ impl Agent {
       match v.policy {
         Policy::Deny => {
           let text = self.refusal(&call.name, Class::Spawn, &v);
-          skipped(&format!("spawn_agent: {}", first_line(&text)));
+          self.skipped(
+            &call.name,
+            &format!("spawn_agent: {}", first_line(&text)),
+          );
           self.sandbox.record(
             &call.name,
             paths,
@@ -1177,7 +1117,8 @@ impl Agent {
       _ => "checking on helpers".to_string(),
     };
     // Waiting has the helpers' own lines to look at.
-    let task = (call.name != "wait_agents").then(|| Task::start(&label));
+    let task = (call.name != "wait_agents")
+      .then(|| Task::start(&self.events, &call.name, &label));
     let result = h
       .run(&call.name, &call.arguments)
       .unwrap_or_else(|| format!("Unknown tool {}", call.name));
@@ -1187,11 +1128,7 @@ impl Agent {
       Ok(match call.name.as_str() {
         "spawn_agent" => {
           let name = result.split('`').nth(1).unwrap_or("?");
-          if crate::fun::enabled() && ui::stderr_layout() {
-            format!("hatched {name}")
-          } else {
-            format!("started helper {name}")
-          }
+          format!("started helper {name}")
         }
         "wait_agents" => "waited for helpers".to_string(),
         "agent_diff" => format!("looked at the changes of {name}"),
@@ -1209,7 +1146,8 @@ impl Agent {
         .sandbox
         .record(&call.name, vec![started], outcome, None);
     }
-    let task = task.unwrap_or_else(|| Task::start(&label));
+    let task =
+      task.unwrap_or_else(|| Task::start(&self.events, &call.name, &label));
     match line {
       Ok(text) => task.done(&text),
       Err(text) => task.fail(&text),
@@ -1233,7 +1171,7 @@ impl Agent {
     };
     if let Err(e) = workspace::validate_name(name) {
       let text = format!("Not merged: {e:#}");
-      skipped(&text);
+      self.skipped("request_merge", &text);
       return (text, false);
     }
     let v = if by_user {
@@ -1248,7 +1186,10 @@ impl Agent {
     self.sandbox.set_decision(Some(audit_decision(&v, None)));
     if v.policy == Policy::Deny {
       let text = self.refusal("request_merge", Class::Merge, &v);
-      skipped(&format!("{name}: not merged, {}", first_line(&text)));
+      self.skipped(
+        "request_merge",
+        &format!("{name}: not merged, {}", first_line(&text)),
+      );
       self.sandbox.record(
         "request_merge",
         vec![name.to_string()],
@@ -1257,7 +1198,11 @@ impl Agent {
       );
       return (text, false);
     }
-    let task = Task::start(&format!("preparing the merge of {name}"));
+    let task = Task::start(
+      &self.events,
+      "request_merge",
+      &format!("preparing the merge of {name}"),
+    );
     let d = match h.diff(name) {
       Ok(d) => d,
       Err(e) => {
@@ -1301,8 +1246,7 @@ impl Agent {
         summary: &summary,
         diff: &d.diff.patch,
       };
-      let on_stderr = ui::stderr_layout().then(ui::columns);
-      change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
+      self.show_change(&change);
       Approval::Yes("y")
     } else {
       let pending = Pending {
@@ -1325,7 +1269,8 @@ impl Agent {
             .sandbox
             .set_decision(Some(audit_decision(&v, Some(key))));
         }
-        let task = Task::step(&format!("merging {name}"));
+        let task =
+          Task::step(&self.events, "request_merge", &format!("merging {name}"));
         let h = self.helpers.as_ref().expect("checked above");
         match h.merge(name) {
           Ok((commit, branch, files)) => {
@@ -1361,7 +1306,7 @@ impl Agent {
       }
       Approval::NoTerminal => {
         record(&self.sandbox, audit::Outcome::Denied, Some(NO_APPROVAL));
-        declined(&format!(
+        self.declined(&format!(
           "{name}: not merged, there is no terminal to ask on; rerun with \
            --yes to merge without asking"
         ));
@@ -1378,7 +1323,7 @@ impl Agent {
           .sandbox
           .set_decision(Some(audit_decision(&v, Some(key))));
         record(&self.sandbox, audit::Outcome::Denied, reason.as_deref());
-        declined(&format!("{name}: not merged, declined"));
+        self.declined(&format!("{name}: not merged, declined"));
         let mut text = format!(
           "The user declined merging `{name}`; the project was not changed."
         );
@@ -1389,7 +1334,7 @@ impl Agent {
       }
       Approval::Quit => {
         record(&self.sandbox, audit::Outcome::Denied, Some("stopped"));
-        declined(&format!("{name}: not merged, stopping this answer"));
+        self.declined(&format!("{name}: not merged, stopping this answer"));
         (
           format!(
             "Not merged: the user stopped this answer; `{name}` was not \
@@ -1401,47 +1346,6 @@ impl Agent {
     }
   }
 
-  /// `/drop NAME`: deletes a workspace after the user confirms.
-  pub fn drop_helper(&mut self, name: &str) -> Result<String, String> {
-    let h = self
-      .helpers
-      .as_ref()
-      .map_err(|Unavailable(why)| why.clone())?;
-    workspace::validate_name(name).map_err(|e| format!("{e:#}"))?;
-    let info = h
-      .list(Some(name))
-      .map_err(|e| format!("{e:#}"))?
-      .into_iter()
-      .next()
-      .ok_or_else(|| format!("there is no workspace named `{name}`"))?;
-    if info.meta.state.active() {
-      return Err(format!(
-        "the helper in `{name}` is still {}",
-        info.meta.state.name()
-      ));
-    }
-    {
-      let Some(mut tty) = Terminal::open() else {
-        return Err("there is no terminal to confirm on".into());
-      };
-      let what = if info.meta.state == workspace::State::Merged {
-        "merged".to_string()
-      } else {
-        format!("{}, not merged", info.meta.state.name())
-      };
-      let prompt = format!(
-        "delete workspace {name} ({what}) at {}? [y/N]: ",
-        info.path.display()
-      );
-      match tty.read_line(&prompt) {
-        Line::Text(t) if matches!(parse_answer(&t), Some(Answer::Yes)) => {}
-        _ => return Ok(format!("kept {name}")),
-      }
-    }
-    h.delete(name).map_err(|e| format!("{e:#}"))?;
-    Ok(format!("deleted workspace {name}"))
-  }
-
   /// Applies an approved change behind a task line.
   fn write(
     &self,
@@ -1449,7 +1353,7 @@ impl Agent {
     path: &str,
     suffix: &str,
   ) -> String {
-    let task = Task::step(&format!("writing {path}"));
+    let task = Task::step(&self.events, "write", &format!("writing {path}"));
     let result = self.sandbox.apply(plan);
     // Success messages are fixed (see `Sandbox::apply`); anything else is
     // an error that came up while writing.
@@ -1464,6 +1368,33 @@ impl Agent {
     };
     task.finish(outcome, None, Some(&line));
     result
+  }
+
+  /// A change that is applied without asking, shown as it happens.
+  fn show_change(&self, change: &Change) {
+    self.events.emit(Event::ChangeShown {
+      title: change.title.to_string(),
+      summary: change.summary.to_string(),
+      diff: change.diff.to_string(),
+    });
+  }
+
+  /// A final `–` line for a call that was not carried out.
+  fn skipped(&self, tool: &str, text: &str) {
+    Task::start(&self.events, tool, text).finish(
+      Outcome::Skipped,
+      Some(text),
+      None,
+    );
+  }
+
+  /// A final `⎿` line under a change that was shown but not carried out.
+  fn declined(&self, text: &str) {
+    Task::step(&self.events, "", text).finish(
+      Outcome::Skipped,
+      None,
+      Some(text),
+    );
   }
 }
 
@@ -1501,16 +1432,6 @@ fn working_label(call: &ToolCall) -> String {
     "write_file" | "edit_file" => format!("preparing a change to {path}"),
     name => format!("running {}", clip(name, 64)),
   }
-}
-
-/// A final `–` line for a call that was not carried out.
-fn skipped(text: &str) {
-  Task::start(text).finish(Outcome::Skipped, Some(text), None);
-}
-
-/// A final `⎿` line under a change that was shown but not carried out.
-fn declined(text: &str) {
-  Task::step(text).finish(Outcome::Skipped, None, Some(text));
 }
 
 /// A short summary of a tool's result for the line under the call, e.g.
@@ -1629,14 +1550,6 @@ fn first_line(s: &str) -> String {
   clip(s.lines().next().unwrap_or(""), 160)
 }
 
-fn styled_line(style: Style, text: &str) {
-  anim::suspend(|| ui::eline(style, text));
-}
-
-fn warn(text: &str) {
-  styled_line(YELLOW, text);
-}
-
 /// A change waiting for approval.
 struct Change<'a> {
   /// The call, e.g. `edit_file calc.py`.
@@ -1646,319 +1559,9 @@ struct Change<'a> {
   diff: &'a str,
 }
 
-impl Change<'_> {
-  /// Writes the change, coloured when `colors`: laid out for a terminal
-  /// `columns` wide, or as plain summary and diff lines.
-  fn show(&self, out: &mut dyn Write, columns: Option<usize>, colors: bool) {
-    let text = match columns {
-      Some(columns) => {
-        ui::gap();
-        ui::wrote();
-        render_change_layout(self, columns, colors)
-      }
-      None => render_change(self.summary, self.diff, colors),
-    };
-    anim::suspend(|| {
-      let _ = write!(out, "{text}");
-      let _ = out.flush();
-    });
-  }
-}
-
-/// ` ● edit_file calc.py`, `   ⎿ Edit calc.py (+1 -1)` and the diff
-/// indented below, its long lines cut at the edge.
-fn render_change_layout(
-  change: &Change,
-  columns: usize,
-  colors: bool,
-) -> String {
-  let t = theme::current();
-  let marker = ui::paint(t.list_marker, &format!("{BULLET} "), colors);
-  let mut out = wrap::block(change.title, &marker, "  ", columns, colors);
-  let marker = format!("  {} ", ui::paint(t.dim, RESULT, colors));
-  let summary = ui::paint(BOLD, change.summary, colors);
-  out.push_str(&wrap::block(&summary, &marker, "    ", columns, colors));
-  let mut w = Wrap::fixed(Vec::new(), columns, colors);
-  w.set_block("    ", "    ");
-  let _ = w.set_hard(true);
-  let _ = w.write_all(render_change("", change.diff, colors).as_bytes());
-  let _ = w.finish();
-  out.push_str(&String::from_utf8_lossy(&w.into_inner()));
-  out
-}
-
-fn render_change(summary: &str, diff: &str, colors: bool) -> String {
-  let t = theme::current();
-  let mut out = String::new();
-  if !summary.is_empty() {
-    if colors {
-      out.push_str(&format!("{BOLD}{summary}{Reset}\n"));
-    } else {
-      out.push_str(&format!("{summary}\n"));
-    }
-  }
-  for line in diff.lines() {
-    let style = if line.starts_with("+++") || line.starts_with("---") {
-      BOLD
-    } else if line.starts_with('+') {
-      t.diff_added
-    } else if line.starts_with('-') {
-      t.diff_removed
-    } else if line.starts_with("@@") {
-      CYAN
-    } else {
-      t.dim
-    };
-    if colors {
-      out.push_str(&format!("{style}{line}{Reset}\n"));
-    } else {
-      out.push_str(line);
-      out.push('\n');
-    }
-  }
-  out
-}
-
-/// A line read from the terminal.
-enum Line {
-  Text(String),
-  /// Ctrl+C. Only the Unix terminal reader produces it.
-  #[cfg_attr(not(unix), allow(dead_code))]
-  Interrupted,
-  /// Ctrl+D on an empty line, or the terminal went away.
-  Eof,
-}
-
-/// The controlling terminal, opened directly so that approval works even
-/// when stdin is a pipe.
-struct Terminal {
-  #[cfg(unix)]
-  file: std::fs::File,
-  #[cfg(windows)]
-  input: std::io::BufReader<std::fs::File>,
-}
-
-impl Write for Terminal {
-  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-    #[cfg(unix)]
-    return self.file.write(buf);
-    #[cfg(not(unix))]
-    return std::io::stderr().write(buf);
-  }
-
-  fn flush(&mut self) -> std::io::Result<()> {
-    #[cfg(unix)]
-    return self.file.flush();
-    #[cfg(not(unix))]
-    return std::io::stderr().flush();
-  }
-}
-
-impl Terminal {
-  fn say(&mut self, text: &str) {
-    let _ = writeln!(self, "{text}");
-  }
-}
-
-#[cfg(unix)]
-impl Terminal {
-  fn open() -> Option<Terminal> {
-    let file = std::fs::OpenOptions::new()
-      .read(true)
-      .write(true)
-      .open("/dev/tty")
-      .ok()?;
-    use std::os::fd::AsRawFd;
-    // SAFETY: isatty only inspects the open descriptor.
-    if unsafe { libc::isatty(file.as_raw_fd()) } != 1 {
-      return None;
-    }
-    Some(Terminal { file })
-  }
-
-  /// Shows `prompt` and reads one line with simple editing (Backspace,
-  /// Ctrl+U). The terminal is switched to non-canonical mode without
-  /// signals for the duration, so Ctrl+C arrives here as a key and stops
-  /// the answer right away instead of being swallowed by the runtime's
-  /// signal handler.
-  fn read_line(&mut self, prompt: &str) -> Line {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    let fd = self.file.as_raw_fd();
-    // SAFETY: termios is plain data, filled in by tcgetattr.
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: fd is an open terminal; saved is a valid termios.
-    if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
-      return Line::Eof;
-    }
-    let mut raw = saved;
-    raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-    raw.c_cc[libc::VMIN] = 1;
-    raw.c_cc[libc::VTIME] = 0;
-    // SAFETY: as above.
-    unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
-    struct Restore(i32, libc::termios);
-    impl Drop for Restore {
-      fn drop(&mut self) {
-        // SAFETY: restores the settings read above on the same fd.
-        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
-      }
-    }
-    let _restore = Restore(fd, saved);
-
-    let _ = write!(self.file, "{prompt}");
-    let _ = self.file.flush();
-    let mut line: Vec<u8> = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-      match self.file.read(&mut byte) {
-        Ok(1) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-        _ => return Line::Eof,
-      }
-      match byte[0] {
-        b'\r' | b'\n' => {
-          let _ = write!(self.file, "\r\n");
-          return Line::Text(String::from_utf8_lossy(&line).into_owned());
-        }
-        0x03 => {
-          let _ = write!(self.file, "^C\r\n");
-          return Line::Interrupted;
-        }
-        0x04 if line.is_empty() => {
-          let _ = write!(self.file, "\r\n");
-          return Line::Eof;
-        }
-        0x7f | 0x08 => {
-          if pop_char(&mut line) {
-            let _ = write!(self.file, "\x08 \x08");
-          }
-        }
-        0x15 => {
-          while pop_char(&mut line) {
-            let _ = write!(self.file, "\x08 \x08");
-          }
-        }
-        0x1b => skip_escape(&mut self.file),
-        b if b < 0x20 => {}
-        b => {
-          line.push(b);
-          let _ = self.file.write_all(&[b]);
-        }
-      }
-      let _ = self.file.flush();
-    }
-  }
-}
-
-/// Removes the last UTF-8 character; false when `line` was empty.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn pop_char(line: &mut Vec<u8>) -> bool {
-  let Some(last) = line.iter().rposition(|&b| b & 0xc0 != 0x80) else {
-    return !std::mem::take(line).is_empty();
-  };
-  line.truncate(last);
-  true
-}
-
-/// Consumes the rest of an escape sequence (arrow keys and the like).
-#[cfg(unix)]
-fn skip_escape(file: &mut std::fs::File) {
-  use std::io::Read;
-  let mut byte = [0u8; 1];
-  if file.read(&mut byte).ok() != Some(1) || byte[0] != b'[' {
-    return;
-  }
-  while file.read(&mut byte).ok() == Some(1) {
-    if (0x40..=0x7e).contains(&byte[0]) {
-      return;
-    }
-  }
-}
-
-#[cfg(windows)]
-impl Terminal {
-  fn open() -> Option<Terminal> {
-    let file = std::fs::OpenOptions::new()
-      .read(true)
-      .write(true)
-      .open("CONIN$")
-      .ok()?;
-    Some(Terminal {
-      input: std::io::BufReader::new(file),
-    })
-  }
-
-  fn read_line(&mut self, prompt: &str) -> Line {
-    use std::io::BufRead;
-    let _ = write!(self, "{prompt}");
-    let _ = self.flush();
-    let mut line = String::new();
-    match self.input.read_line(&mut line) {
-      Ok(0) | Err(_) => Line::Eof,
-      Ok(_) => Line::Text(line.trim_end_matches(['\r', '\n']).to_string()),
-    }
-  }
-}
-
-#[cfg(not(any(unix, windows)))]
-impl Terminal {
-  fn open() -> Option<Terminal> {
-    None
-  }
-
-  fn read_line(&mut self, _prompt: &str) -> Line {
-    Line::Eof
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn answers_parse() {
-    assert_eq!(parse_answer("y"), Some(Answer::Yes));
-    assert_eq!(parse_answer(" YES "), Some(Answer::Yes));
-    assert_eq!(parse_answer("s"), Some(Answer::Session));
-    assert_eq!(parse_answer("Session"), Some(Answer::Session));
-    assert_eq!(parse_answer("p"), Some(Answer::Permanent));
-    assert_eq!(parse_answer("always"), Some(Answer::Permanent));
-    assert_eq!(parse_answer("q"), Some(Answer::Quit));
-    assert_eq!(parse_answer("quit"), Some(Answer::Quit));
-    assert_eq!(parse_answer("n"), Some(Answer::No(None)));
-    assert_eq!(parse_answer("no"), Some(Answer::No(None)));
-    assert_eq!(
-      parse_answer("n: keep the old name"),
-      Some(Answer::No(Some("keep the old name".into())))
-    );
-    assert_eq!(
-      parse_answer("no, use tabs"),
-      Some(Answer::No(Some("use tabs".into())))
-    );
-    assert_eq!(parse_answer("d"), Some(Answer::Reason(None)));
-    assert_eq!(
-      parse_answer("d wrong file"),
-      Some(Answer::Reason(Some("wrong file".into())))
-    );
-  }
-
-  #[test]
-  fn unclear_answers_are_asked_again() {
-    for line in ["", "   ", "maybe", "yep", "nope", "1", "?", "a", "all"] {
-      assert_eq!(parse_answer(line), None, "{line:?}");
-    }
-  }
-
-  #[test]
-  fn pop_char_removes_whole_utf8_characters() {
-    let mut line = "aü".as_bytes().to_vec();
-    assert!(pop_char(&mut line));
-    assert_eq!(line, b"a");
-    assert!(pop_char(&mut line));
-    assert!(line.is_empty());
-    assert!(!pop_char(&mut line));
-  }
 
   fn call(name: &str, args: &str) -> ToolCall {
     ToolCall {
@@ -1999,36 +1602,6 @@ mod tests {
     assert_eq!(
       describe(&call("frobnicate", "not json"), None),
       "frobnicate not json"
-    );
-  }
-
-  #[test]
-  fn diffs_are_coloured_by_line_kind() {
-    let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same\n";
-    let plain = render_change("Edit x (+1 -1)", diff, false);
-    assert_eq!(plain, format!("Edit x (+1 -1)\n{diff}"));
-    let coloured = render_change("Edit x (+1 -1)", diff, true);
-    let t = theme::current();
-    assert!(coloured.contains(&format!("{}+new{Reset}", t.diff_added)));
-    assert!(coloured.contains(&format!("{}-old{Reset}", t.diff_removed)));
-    assert!(coloured.contains(&format!("{BOLD}+++ b/x{Reset}")));
-  }
-
-  #[test]
-  fn changes_are_laid_out_under_the_call() {
-    let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new line that is a bit \
-                too long\n";
-    let change = Change {
-      title: "edit_file x",
-      summary: "Edit x (+1 -1)",
-      diff,
-    };
-    let out = render_change_layout(&change, 30, false);
-    assert_eq!(
-      out,
-      " ● edit_file x\n   ⎿ Edit x (+1 -1)\n     --- a/x\n     +++ b/x\n     \
-       @@ -1 +1 @@\n     -old\n     +new line that is a bit \n       too \
-       long\n"
     );
   }
 
