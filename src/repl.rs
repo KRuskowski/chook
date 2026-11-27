@@ -19,14 +19,17 @@ use rustyline::highlight::Highlighter;
 use rustyline::history::FileHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{
-  Cmd, ColorMode, CompletionType, Config, Context, Editor, EventHandler,
-  Helper, Hinter, KeyCode, KeyEvent, Modifiers,
+  Cmd, ColorMode, CompletionType, ConditionalEventHandler, Config, Context,
+  Editor, Event, EventContext, EventHandler, Helper, Hinter, KeyCode, KeyEvent,
+  Modifiers, RepeatCount,
 };
 use tokio::task::JoinHandle;
 
-use crate::chat::{self, Session, stderr_colors, stdout_colors};
-use crate::client::Client;
+use crate::agent::MAX_ROUNDS;
+use crate::chat::{self, Session, Turn, stderr_colors, stdout_colors};
+use crate::client::{Client, Message};
 use crate::config;
+use crate::editor::{self, Edited};
 use crate::store::{Conversation, Entry, Store};
 
 const DIM: Style = Style::new().effects(Effects::DIMMED);
@@ -80,6 +83,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "save the conversation as a Markdown file",
   ),
   ("/copy", "", "copy the last answer to the clipboard"),
+  (
+    "/agent",
+    "[on|off]",
+    "agent mode status; off/on stops or resumes offering the file tools",
+  ),
   ("/exit", "", "leave (also /quit or Ctrl+D)"),
   ("/quit", "", ""),
 ];
@@ -90,6 +98,10 @@ const KEYS: &[(&str, &str)] = &[
     "new line; or start a block with \"\"\" and end it with \"\"\"",
   ),
   ("Tab", "complete commands, and model names after /model"),
+  (
+    "Ctrl+G",
+    "edit the input in your text editor ($VISUAL or $EDITOR)",
+  ),
   ("Up, Ctrl+R", "earlier input; Ctrl+R searches it"),
   ("Ctrl+C", "clear the line, or stop an answer"),
   ("Ctrl+D", "leave"),
@@ -106,6 +118,9 @@ pub async fn run(
   continue_last: bool,
 ) -> Result<ExitCode> {
   let one_shot = !interactive && !first.trim().is_empty();
+  if let Some(agent) = &session.agent {
+    note(agent.status());
+  }
   let mut repl = Repl::new(session, continue_last, one_shot)?;
   if one_shot {
     return Ok(match repl.ask_question(first.trim().to_string()).await {
@@ -143,6 +158,7 @@ enum Command {
   Usage,
   Save(Option<String>),
   Copy,
+  Agent(Option<bool>),
   Exit,
 }
 
@@ -223,6 +239,12 @@ fn parse_command(text: &str) -> Input {
     "/usage" => plain(Command::Usage),
     "/save" => Input::Command(Command::Save(arg)),
     "/copy" => plain(Command::Copy),
+    "/agent" => match arg.as_deref() {
+      None => Input::Command(Command::Agent(None)),
+      Some("on") => Input::Command(Command::Agent(Some(true))),
+      Some("off") => Input::Command(Command::Agent(Some(false))),
+      Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
+    },
     "/exit" | "/quit" => plain(Command::Exit),
     _ => Input::Invalid(unknown_command(name)),
   }
@@ -430,6 +452,23 @@ impl Validator for ReplHelper {
   }
 }
 
+/// Ctrl+G: ends the current read with the input stashed, so the editor
+/// can run outside the line editor's raw terminal mode.
+struct EditorKey(Arc<Mutex<Option<String>>>);
+
+impl ConditionalEventHandler for EditorKey {
+  fn handle(
+    &self,
+    _evt: &Event,
+    _n: RepeatCount,
+    _positive: bool,
+    ctx: &EventContext,
+  ) -> Option<Cmd> {
+    *self.0.lock().unwrap() = Some(ctx.line().to_string());
+    Some(Cmd::Interrupt)
+  }
+}
+
 // Output helpers. Status messages go to stderr; answers and lists that were
 // asked for go to stdout.
 
@@ -473,6 +512,17 @@ fn preview(text: &str, max: usize) -> String {
     None if text.trim().lines().count() > 1 => format!("{line} …"),
     None => line.to_string(),
   }
+}
+
+/// Why the answer loop ended.
+enum End {
+  Answer,
+  /// Ctrl+C.
+  Stopped,
+  /// `quit` at an approval prompt.
+  Quit,
+  /// [`MAX_ROUNDS`] reached.
+  Rounds,
 }
 
 /// What became of a question.
@@ -556,30 +606,158 @@ impl Repl {
     }
   }
 
-  /// Sends the conversation, which ends with a question, and records the
-  /// answer.
-  async fn ask(&mut self) -> Asked {
-    let request = self.conv.request();
-    match chat::run_turn(&self.session, &request).await {
-      Ok(turn) if turn.interrupted && turn.content.trim().is_empty() => {
-        Asked::Nothing
+  /// The request for the next round: with tools, the agent's instructions
+  /// go in front of the system prompt; without, earlier tool calls are sent
+  /// as plain text.
+  fn request(&self, with_tools: bool) -> Vec<Message> {
+    if !with_tools {
+      return self.conv.request_without_tools();
+    }
+    let mut request = self.conv.request();
+    let prompt = match &self.session.agent {
+      Some(agent) => agent.system_prompt(),
+      None => return request,
+    };
+    match request.first_mut() {
+      Some(first) if first.role == "system" => {
+        first.content = format!("{prompt}\n\n{}", first.content);
       }
-      Ok(turn) => {
-        let model = &self.session.model;
-        let entry = Entry::assistant(turn.content, model, turn.interrupted);
-        self.conv.messages.push(entry);
-        self.save();
-        if turn.interrupted {
-          note(if self.one_shot {
-            "answer stopped; the part above was saved (chook -c continues)"
-          } else {
-            "answer stopped; the part above stays in the conversation \
-             (/retry asks again)"
-          });
-          Asked::Partial
-        } else {
-          Asked::Answer
+      _ => request.insert(0, Message::new("system", prompt)),
+    }
+    request
+  }
+
+  /// Sends the conversation, which ends with a question, and records the
+  /// answer. In agent mode this is a loop: as long as the model calls
+  /// tools, they run and their results go back to the model. Whatever
+  /// happened before a stop or an error stays in the conversation.
+  async fn ask(&mut self) -> Asked {
+    let start = self.conv.messages.len();
+    let mut total: Option<Turn> = None;
+    let mut rounds = 0;
+    let end = loop {
+      let tools = self.session.agent.as_ref().and_then(|a| a.tools()).cloned();
+      let request = self.request(tools.is_some());
+      let mut turn =
+        match chat::run_turn(&self.session, &request, tools.as_ref()).await {
+          Ok(turn) => turn,
+          Err(e) => break Err(e),
+        };
+      // Some gateways drop streamed tool calls now and then (seen with
+      // gpt-oss behind LiteLLM): the stream ends with neither text nor a
+      // call. Asking once more without streaming gets the call.
+      if tools.is_some()
+        && !turn.interrupted
+        && turn.content.trim().is_empty()
+        && turn.tool_calls.is_empty()
+      {
+        let mut whole = self.session.turn.request.clone();
+        whole.whole = true;
+        let again =
+          chat::run_turn_with(&self.session, &request, tools.as_ref(), &whole)
+            .await;
+        match again {
+          Ok(again) => {
+            let mut first = std::mem::replace(&mut turn, again);
+            first.elapsed = std::time::Duration::ZERO;
+            match &mut total {
+              Some(t) => t.add(&first),
+              None => total = Some(first),
+            }
+          }
+          Err(e) => break Err(e),
         }
+      }
+      match &mut total {
+        Some(t) => t.add(&turn),
+        None => total = Some(turn.clone()),
+      }
+      let model = self.session.model.clone();
+      if turn.interrupted || turn.tool_calls.is_empty() {
+        if !turn.content.trim().is_empty() || !turn.interrupted {
+          let entry = Entry::assistant(turn.content, &model, turn.interrupted);
+          self.conv.messages.push(entry);
+        }
+        break Ok(if turn.interrupted {
+          End::Stopped
+        } else {
+          End::Answer
+        });
+      }
+      let calls = turn.tool_calls;
+      self.conv.messages.push(Entry::tool_calls(
+        turn.content,
+        &model,
+        calls.clone(),
+      ));
+      let ran = match self.session.agent.as_mut().filter(|a| a.enabled) {
+        Some(agent) => tokio::task::block_in_place(|| agent.run_calls(&calls)),
+        None => crate::agent::Ran {
+          results: calls
+            .iter()
+            .map(|c| {
+              (
+                c.id.clone(),
+                "Not run: file tools are switched off in this session."
+                  .to_string(),
+              )
+            })
+            .collect(),
+          stopped: false,
+        },
+      };
+      for (id, result) in ran.results {
+        self.conv.messages.push(Entry::tool_result(&id, result));
+      }
+      self.save();
+      if ran.stopped {
+        break Ok(End::Quit);
+      }
+      rounds += 1;
+      if rounds >= MAX_ROUNDS {
+        break Ok(End::Rounds);
+      }
+    };
+    let added = self.conv.messages.len() > start;
+    if let Some(total) = &total
+      && (added || total.interrupted)
+    {
+      chat::print_footer(&self.session, total);
+    }
+    if added {
+      self.save();
+    }
+    let continues = if self.one_shot {
+      "chook -c continues"
+    } else {
+      "/retry asks again"
+    };
+    match end {
+      Ok(End::Answer) => Asked::Answer,
+      Ok(End::Stopped) if !added => Asked::Nothing,
+      Ok(End::Stopped) => {
+        note(if self.one_shot {
+          "answer stopped; what happened so far was saved (chook -c \
+           continues)"
+        } else {
+          "answer stopped; what happened so far stays in the conversation \
+           (/retry asks again)"
+        });
+        Asked::Partial
+      }
+      Ok(End::Quit) => {
+        note(format!(
+          "stopped at your request; the conversation so far is kept \
+           ({continues})"
+        ));
+        Asked::Partial
+      }
+      Ok(End::Rounds) => {
+        warn(format!(
+          "stopped after {MAX_ROUNDS} rounds of tool calls without a final \
+           answer; say \"continue\" to let the model go on"
+        ));
+        Asked::Answer
       }
       Err(e) => Asked::Error(e),
     }
@@ -589,8 +767,12 @@ impl Repl {
   /// out of the conversation and offered again on the next input line.
   async fn ask_question(&mut self, text: String) -> Asked {
     self.conv.messages.push(Entry::user(text.clone()));
+    let asked_at = self.conv.messages.len();
     let asked = self.ask().await;
-    if matches!(asked, Asked::Nothing | Asked::Error(_)) {
+    // After tool calls, an error leaves the rounds so far in place.
+    if matches!(asked, Asked::Nothing | Asked::Error(_))
+      && self.conv.messages.len() == asked_at
+    {
       self.conv.messages.pop();
       self.prefill = text;
       if matches!(asked, Asked::Nothing) {
@@ -622,6 +804,11 @@ impl Repl {
       KeyEvent(KeyCode::Enter, Modifiers::ALT),
       EventHandler::Simple(Cmd::Newline),
     );
+    let to_editor: Arc<Mutex<Option<String>>> = Arc::default();
+    rl.bind_sequence(
+      KeyEvent::ctrl('G'),
+      EventHandler::Conditional(Box::new(EditorKey(to_editor.clone()))),
+    );
     let history = self.store.as_ref().map(|s| s.root().join("history.txt"));
     if let Some(path) = &history {
       // A missing file is normal on first use.
@@ -640,7 +827,12 @@ impl Repl {
       });
       let line = match line {
         Ok(line) => line,
-        Err(ReadlineError::Interrupted) => continue,
+        Err(ReadlineError::Interrupted) => {
+          if let Some(text) = to_editor.lock().unwrap().take() {
+            self.prefill = self.open_editor(text);
+          }
+          continue;
+        }
         Err(ReadlineError::Eof) => break,
         Err(e) => return Err(e.into()),
       };
@@ -702,6 +894,7 @@ impl Repl {
       }
       Command::Save(file) => self.save_markdown(file),
       Command::Copy => self.copy(),
+      Command::Agent(on) => self.agent(on),
       Command::Exit => {}
     }
   }
@@ -764,15 +957,17 @@ impl Repl {
   }
 
   async fn retry(&mut self) {
-    let Some(last) = self.conv.messages.last() else {
+    // Everything after the last question: the answer, and in agent mode
+    // the tool calls that led to it. Files already changed stay changed.
+    let last_question =
+      self.conv.messages.iter().rposition(|e| e.role == "user");
+    let Some(question) =
+      last_question.filter(|&i| i + 1 < self.conv.messages.len())
+    else {
       note("nothing to retry yet");
       return;
     };
-    if last.role != "assistant" {
-      note("nothing to retry yet");
-      return;
-    }
-    let old = self.conv.messages.pop();
+    let old = self.conv.messages.split_off(question + 1);
     match self.ask().await {
       Asked::Answer | Asked::Partial => {}
       Asked::Nothing => {
@@ -780,8 +975,52 @@ impl Repl {
         note("stopped before the new answer began; the old one is kept");
       }
       Asked::Error(e) => {
-        self.conv.messages.extend(old);
+        if self.conv.messages.len() == question + 1 {
+          self.conv.messages.extend(old);
+        }
         print_error(&e);
+      }
+    }
+  }
+
+  /// `/agent`, `/agent on`, `/agent off`.
+  fn agent(&mut self, on: Option<bool>) {
+    let Some(agent) = self.session.agent.as_mut() else {
+      note(
+        "agent mode is off. Restart with `chook -a` to let the model read \
+         and edit the files in this folder; the sandbox lock can only be \
+         set up when chook starts.",
+      );
+      return;
+    };
+    match on {
+      None => {}
+      Some(true) if agent.enabled => note("agent mode is already on"),
+      Some(false) if !agent.enabled => note("agent mode is already off"),
+      Some(on) => agent.enabled = on,
+    }
+    note(agent.status());
+  }
+
+  /// Ctrl+G: edits `text` in the external editor and returns the text to
+  /// put back on the input line.
+  fn open_editor(&self, text: String) -> String {
+    if self.session.agent.as_ref().is_some_and(|a| a.lock.active()) {
+      warn(
+        "the external editor can't start while the sandbox lock is on; \
+         start with --no-lockdown to use it",
+      );
+      return text;
+    }
+    match editor::edit(&editor::editor(), &text) {
+      Ok(Edited::Text(new)) => new,
+      Ok(Edited::Kept(why)) => {
+        note(why);
+        text
+      }
+      Err(e) => {
+        print_error(&e);
+        text
       }
     }
   }
@@ -800,6 +1039,19 @@ impl Repl {
     };
     match std::fs::write(&path, self.conv.to_markdown()) {
       Ok(()) => note(format!("saved to {}", path.display())),
+      Err(e)
+        if e.kind() == std::io::ErrorKind::PermissionDenied
+          && self.session.agent.as_ref().is_some_and(|a| a.lock.active()) =>
+      {
+        let agent = self.session.agent.as_ref().expect("checked above");
+        warn(format!(
+          "cannot write {}: in agent mode chook can only write inside {} \
+           (and its own data folder); save there instead, e.g. /save \
+           chat.md",
+          path.display(),
+          agent.sandbox.root().display()
+        ))
+      }
       Err(e) => print_error(
         &anyhow::Error::from(e)
           .context(format!("cannot write {}", path.display())),

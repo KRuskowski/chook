@@ -1,0 +1,727 @@
+//! Agent mode: the model reads and edits files in one folder through the
+//! tools in [`crate::tools`], and the user approves every change.
+//!
+//! The loop itself lives in the chat loop (`repl::Repl::ask`): it sends the
+//! conversation with the tool definitions, and when an answer ends with tool
+//! calls it hands them to [`Agent::run_calls`], appends the results and asks
+//! the model again. This module runs the calls: reads go straight through
+//! and print one dim line each; changes show a summary and a coloured diff
+//! and wait for an answer typed on the terminal device (`/dev/tty`, or
+//! `CONIN$` on Windows), so approval works with piped stdin, in one-shot
+//! mode and inside the interactive chat alike.
+
+use std::io::Write;
+
+use anstyle::{AnsiColor, Color, Effects, Reset, Style};
+use serde_json::Value;
+
+use crate::chat::{colors_enabled, stderr_colors};
+use crate::client::ToolCall;
+use crate::lockdown::{Level, Report};
+use crate::sandbox::{Access, Sandbox};
+use crate::tools;
+
+/// Most rounds of tool calls for one question before chook stops asking
+/// the model again.
+pub const MAX_ROUNDS: usize = 30;
+
+/// What the model is told when a change cannot be approved.
+pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes";
+
+const DIM: Style = Style::new().effects(Effects::DIMMED);
+const BOLD: Style = Style::new().effects(Effects::BOLD);
+const YELLOW: Style =
+  Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+const GREEN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
+const RED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
+const CYAN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
+
+/// How the kernel lock was set up at startup.
+#[derive(Debug, Clone)]
+pub enum Lock {
+  /// `--no-lockdown`: only the path checks apply.
+  Skipped,
+  /// Landlock was requested; the report says how much of it holds.
+  Applied(Report),
+}
+
+impl Lock {
+  /// True when the kernel restricts this process: files outside the root
+  /// and the data folder are out of reach, and nothing can be executed.
+  pub fn active(&self) -> bool {
+    matches!(self, Lock::Applied(r) if r.level != Level::NotEnforced)
+  }
+
+  /// For the status line, e.g. `Landlock fully enforced (ABI 7)`.
+  pub fn describe(&self) -> String {
+    match self {
+      Lock::Skipped => "Landlock off (--no-lockdown)".to_string(),
+      Lock::Applied(report) => {
+        let summary = report.summary();
+        let rest = summary.strip_prefix("Landlock: ").unwrap_or(&summary);
+        format!("Landlock {rest}")
+      }
+    }
+  }
+}
+
+/// The user's answer to `apply?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+  Yes,
+  /// No, with an optional reason the model gets to see.
+  No(Option<String>),
+  /// Yes, and to every further change in this session.
+  All,
+  /// No, and stop the whole answer.
+  Quit,
+}
+
+/// Reads an answer like `y`, `yes`, `n`, `n: too risky`, `no, use X`, `a`,
+/// `all`, `q`, `quit` (any case). `None` when the answer is not one of
+/// them, including an empty line.
+pub fn parse_answer(line: &str) -> Option<Answer> {
+  let line = line.trim();
+  let split = line
+    .find(|c: char| !c.is_alphabetic())
+    .unwrap_or(line.len());
+  let (word, rest) = line.split_at(split);
+  let rest = rest
+    .trim_start_matches(|c: char| c.is_whitespace() || ":,;-—".contains(c))
+    .trim();
+  match word.to_lowercase().as_str() {
+    "y" | "yes" => Some(Answer::Yes),
+    "a" | "all" => Some(Answer::All),
+    "q" | "quit" => Some(Answer::Quit),
+    "n" | "no" => {
+      Some(Answer::No((!rest.is_empty()).then(|| rest.to_string())))
+    }
+    _ => None,
+  }
+}
+
+/// What became of a round of tool calls.
+#[derive(Debug, Default)]
+pub struct Ran {
+  /// One result per call, in the order of the calls: (call id, text for
+  /// the model).
+  pub results: Vec<(String, String)>,
+  /// The user chose `quit` (or pressed Ctrl+C at the prompt): do not ask
+  /// the model again.
+  pub stopped: bool,
+}
+
+/// The file tools of a session in agent mode.
+pub struct Agent {
+  pub sandbox: Sandbox,
+  /// Tools are offered to the model (`/agent off` turns this off).
+  pub enabled: bool,
+  /// Apply changes without asking (`--yes`, or `a` at a prompt).
+  pub approve_all: bool,
+  pub lock: Lock,
+  definitions: Value,
+}
+
+impl Agent {
+  pub fn new(sandbox: Sandbox, approve_all: bool, lock: Lock) -> Agent {
+    let definitions = sandbox.definitions();
+    Agent {
+      sandbox,
+      enabled: true,
+      approve_all,
+      lock,
+      definitions,
+    }
+  }
+
+  /// The tool definitions to send, unless agent mode is switched off.
+  pub fn tools(&self) -> Option<&Value> {
+    self.enabled.then_some(&self.definitions)
+  }
+
+  fn access_name(&self) -> &'static str {
+    match self.sandbox.access() {
+      Access::ReadOnly => "read-only",
+      Access::ReadWrite => "read-write",
+    }
+  }
+
+  /// One line such as
+  /// `agent mode · root /src/app · read-write · Landlock fully enforced
+  /// (ABI 7)`.
+  pub fn status(&self) -> String {
+    let mut parts = vec![
+      if self.enabled {
+        "agent mode".to_string()
+      } else {
+        "agent mode off (tools not offered; /agent on)".to_string()
+      },
+      format!("root {}", self.sandbox.root().display()),
+      self.access_name().to_string(),
+      self.lock.describe(),
+    ];
+    if self.approve_all && self.sandbox.access() == Access::ReadWrite {
+      parts.push("changes applied without asking".to_string());
+    }
+    parts.join(" · ")
+  }
+
+  /// Instructions added in front of the user's own system prompt.
+  pub fn system_prompt(&self) -> String {
+    let name = self
+      .sandbox
+      .root()
+      .file_name()
+      .map(|n| n.to_string_lossy().into_owned())
+      .unwrap_or_else(|| "/".to_string());
+    let mut text = format!(
+      "You can work with the files of one project folder (named `{name}`) \
+       through the tools you have been given. All paths are relative to \
+       that folder; nothing outside it can be reached, and there is no tool \
+       that runs commands. Look at the files (list_files, search, \
+       read_file) before answering questions about them."
+    );
+    match self.sandbox.access() {
+      Access::ReadWrite => text.push_str(
+        " Read a file before you change it. Prefer edit_file for small \
+         changes and use write_file for new files or complete rewrites. \
+         When the user asks for a change, make it with the tools instead \
+         of only showing it: chook shows every change to the user and asks \
+         for approval, so do not ask for permission in your answer first. \
+         When a change is declined, do not repeat it unless the user asks \
+         you to; take their reason into account. Never claim that you \
+         changed a file unless a tool result confirmed it.",
+      ),
+      Access::ReadOnly => text.push_str(
+        " This session is read-only: you cannot change any file, so \
+         describe changes instead of claiming to make them.",
+      ),
+    }
+    text
+  }
+
+  /// Runs one round of tool calls and returns one result per call. Blocks
+  /// while waiting for the user's approval.
+  pub fn run_calls(&mut self, calls: &[ToolCall]) -> Ran {
+    let mut ran = Ran::default();
+    for call in calls {
+      if ran.stopped {
+        ran.results.push((
+          call.id.clone(),
+          "Not run: the user stopped this answer before this call.".to_string(),
+        ));
+        continue;
+      }
+      let result = self.run_call(call, &mut ran.stopped);
+      if let Some(e) = self.sandbox.take_audit_error() {
+        warn(&e);
+      }
+      ran.results.push((call.id.clone(), result));
+    }
+    ran
+  }
+
+  fn run_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    let tc = tools::ToolCall {
+      id: call.id.clone(),
+      name: call.name.clone(),
+      arguments: call.arguments.clone(),
+    };
+    let plan = match self.sandbox.plan(&tc) {
+      Ok(plan) => plan,
+      Err(err) => {
+        let text = err.to_string();
+        warn(&format!(
+          "✗ {}: {}",
+          describe(call, None),
+          first_line(&text)
+        ));
+        return text;
+      }
+    };
+    if !plan.needs_approval() {
+      note(&format!("→ {}", describe(call, plan.paths().first())));
+      return self.sandbox.apply(plan);
+    }
+    let summary = plan.summary();
+    let diff = plan.diff().unwrap_or("").to_string();
+    if self.approve_all {
+      show_change(&mut std::io::stderr(), &summary, &diff, stderr_colors());
+      let result = self.sandbox.apply(plan);
+      note(&format!("→ {}", first_line(&result)));
+      return result;
+    }
+    let Some(mut tty) = Terminal::open() else {
+      show_change(&mut std::io::stderr(), &summary, &diff, stderr_colors());
+      warn(
+        "✗ not applied: there is no terminal to ask on; rerun with --yes \
+         to apply changes without asking",
+      );
+      let path = plan.paths().first().cloned().unwrap_or_default();
+      self.sandbox.deny(plan, Some(NO_APPROVAL));
+      return format!(
+        "Not applied: {NO_APPROVAL}. `{path}` was not changed. The user \
+         has to run chook again with --yes to allow changes without being \
+         asked."
+      );
+    };
+    let colors = colors_enabled();
+    show_change(&mut tty, &summary, &diff, colors);
+    let answer = loop {
+      let prompt = if colors {
+        format!(
+          "{BOLD}apply?{Reset} [y]es / [n]o / [a]ll for this session / \
+           [q]uit: "
+        )
+      } else {
+        "apply? [y]es / [n]o / [a]ll for this session / [q]uit: ".to_string()
+      };
+      match tty.read_line(&prompt) {
+        Line::Text(text) => match parse_answer(&text) {
+          Some(answer) => break answer,
+          None => tty.say("please answer y, n, a or q"),
+        },
+        Line::Interrupted | Line::Eof => break Answer::Quit,
+      }
+    };
+    let answer = match answer {
+      Answer::No(None) => match tty
+        .read_line("reason for the model (optional, Enter to skip): ")
+      {
+        Line::Text(reason) => Answer::No(Some(reason)),
+        Line::Interrupted | Line::Eof => Answer::Quit,
+      },
+      other => other,
+    };
+    match answer {
+      Answer::Yes => {
+        let result = self.sandbox.apply(plan);
+        note(&format!("→ {}", first_line(&result)));
+        result
+      }
+      Answer::All => {
+        self.approve_all = true;
+        let result = self.sandbox.apply(plan);
+        note(&format!(
+          "→ {} (further changes are applied without asking)",
+          first_line(&result)
+        ));
+        result
+      }
+      Answer::No(reason) => {
+        note("→ declined");
+        self.sandbox.deny(plan, reason.as_deref())
+      }
+      Answer::Quit => {
+        *stopped = true;
+        note("→ declined; stopping this answer");
+        self
+          .sandbox
+          .deny(plan, Some("the user stopped this answer"))
+      }
+    }
+  }
+}
+
+/// A short description of a call for the dim progress line, e.g.
+/// `read src/main.rs (lines 1-120)`. `rel` is the path as resolved by the
+/// sandbox, when the call was valid.
+pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
+  let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+  let text = |key: &str| args[key].as_str().map(str::to_string);
+  let path = rel.cloned().or_else(|| text("path"));
+  match call.name.as_str() {
+    "read_file" => {
+      let path = path.unwrap_or_default();
+      let lines = match (args["start_line"].as_u64(), args["end_line"].as_u64())
+      {
+        (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+        (Some(s), None) => format!(" (from line {s})"),
+        (None, Some(e)) => format!(" (lines 1-{e})"),
+        (None, None) => String::new(),
+      };
+      format!("read {path}{lines}")
+    }
+    "list_files" => {
+      let mut out = format!("list {}", path.unwrap_or_else(|| ".".into()));
+      let mut flags = Vec::new();
+      if args["recursive"].as_bool() == Some(true) {
+        flags.push("recursive".to_string());
+      }
+      if let Some(glob) = text("glob") {
+        flags.push(glob);
+      }
+      if !flags.is_empty() {
+        out.push_str(&format!(" ({})", flags.join(", ")));
+      }
+      out
+    }
+    "search" => {
+      let mut out = format!(
+        "search /{}/ in {}",
+        clip(&text("pattern").unwrap_or_default(), 60),
+        path.unwrap_or_else(|| ".".into())
+      );
+      if let Some(glob) = text("glob") {
+        out.push_str(&format!(" ({glob})"));
+      }
+      out
+    }
+    "write_file" | "edit_file" => {
+      format!("{} {}", call.name, path.unwrap_or_default())
+    }
+    name => format!("{} {}", clip(name, 64), clip(&call.arguments, 80)),
+  }
+}
+
+fn clip(s: &str, max: usize) -> String {
+  match s.char_indices().nth(max) {
+    Some((i, _)) => format!("{}…", &s[..i]),
+    None => s.to_string(),
+  }
+}
+
+fn first_line(s: &str) -> String {
+  clip(s.lines().next().unwrap_or(""), 160)
+}
+
+fn styled_line(style: Style, text: &str) {
+  if stderr_colors() {
+    eprintln!("{style}{text}{Reset}");
+  } else {
+    eprintln!("{text}");
+  }
+}
+
+fn note(text: &str) {
+  styled_line(DIM, text);
+}
+
+fn warn(text: &str) {
+  styled_line(YELLOW, text);
+}
+
+/// Writes the summary line and the diff, coloured when `colors`.
+fn show_change(out: &mut dyn Write, summary: &str, diff: &str, colors: bool) {
+  let _ = write!(out, "{}", render_change(summary, diff, colors));
+  let _ = out.flush();
+}
+
+fn render_change(summary: &str, diff: &str, colors: bool) -> String {
+  let mut out = String::new();
+  if colors {
+    out.push_str(&format!("{BOLD}{summary}{Reset}\n"));
+  } else {
+    out.push_str(&format!("{summary}\n"));
+  }
+  for line in diff.lines() {
+    let style = if line.starts_with("+++") || line.starts_with("---") {
+      BOLD
+    } else if line.starts_with('+') {
+      GREEN
+    } else if line.starts_with('-') {
+      RED
+    } else if line.starts_with("@@") {
+      CYAN
+    } else {
+      DIM
+    };
+    if colors {
+      out.push_str(&format!("{style}{line}{Reset}\n"));
+    } else {
+      out.push_str(line);
+      out.push('\n');
+    }
+  }
+  out
+}
+
+/// A line read from the terminal.
+enum Line {
+  Text(String),
+  /// Ctrl+C.
+  Interrupted,
+  /// Ctrl+D on an empty line, or the terminal went away.
+  Eof,
+}
+
+/// The controlling terminal, opened directly so that approval works even
+/// when stdin is a pipe.
+struct Terminal {
+  #[cfg(unix)]
+  file: std::fs::File,
+  #[cfg(windows)]
+  input: std::io::BufReader<std::fs::File>,
+}
+
+impl Write for Terminal {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return self.file.write(buf);
+    #[cfg(not(unix))]
+    return std::io::stderr().write(buf);
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return self.file.flush();
+    #[cfg(not(unix))]
+    return std::io::stderr().flush();
+  }
+}
+
+impl Terminal {
+  fn say(&mut self, text: &str) {
+    let _ = writeln!(self, "{text}");
+  }
+}
+
+#[cfg(unix)]
+impl Terminal {
+  fn open() -> Option<Terminal> {
+    let file = std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open("/dev/tty")
+      .ok()?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: isatty only inspects the open descriptor.
+    if unsafe { libc::isatty(file.as_raw_fd()) } != 1 {
+      return None;
+    }
+    Some(Terminal { file })
+  }
+
+  /// Shows `prompt` and reads one line with simple editing (Backspace,
+  /// Ctrl+U). The terminal is switched to non-canonical mode without
+  /// signals for the duration, so Ctrl+C arrives here as a key and stops
+  /// the answer right away instead of being swallowed by the runtime's
+  /// signal handler.
+  fn read_line(&mut self, prompt: &str) -> Line {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let fd = self.file.as_raw_fd();
+    // SAFETY: termios is plain data, filled in by tcgetattr.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is an open terminal; saved is a valid termios.
+    if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+      return Line::Eof;
+    }
+    let mut raw = saved;
+    raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+    raw.c_cc[libc::VMIN] = 1;
+    raw.c_cc[libc::VTIME] = 0;
+    // SAFETY: as above.
+    unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
+    struct Restore(i32, libc::termios);
+    impl Drop for Restore {
+      fn drop(&mut self) {
+        // SAFETY: restores the settings read above on the same fd.
+        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
+      }
+    }
+    let _restore = Restore(fd, saved);
+
+    let _ = write!(self.file, "{prompt}");
+    let _ = self.file.flush();
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+      match self.file.read(&mut byte) {
+        Ok(1) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        _ => return Line::Eof,
+      }
+      match byte[0] {
+        b'\r' | b'\n' => {
+          let _ = write!(self.file, "\r\n");
+          return Line::Text(String::from_utf8_lossy(&line).into_owned());
+        }
+        0x03 => {
+          let _ = write!(self.file, "^C\r\n");
+          return Line::Interrupted;
+        }
+        0x04 if line.is_empty() => {
+          let _ = write!(self.file, "\r\n");
+          return Line::Eof;
+        }
+        0x7f | 0x08 => {
+          if pop_char(&mut line) {
+            let _ = write!(self.file, "\x08 \x08");
+          }
+        }
+        0x15 => {
+          while pop_char(&mut line) {
+            let _ = write!(self.file, "\x08 \x08");
+          }
+        }
+        0x1b => skip_escape(&mut self.file),
+        b if b < 0x20 => {}
+        b => {
+          line.push(b);
+          let _ = self.file.write_all(&[b]);
+        }
+      }
+      let _ = self.file.flush();
+    }
+  }
+}
+
+/// Removes the last UTF-8 character; false when `line` was empty.
+fn pop_char(line: &mut Vec<u8>) -> bool {
+  let Some(last) = line.iter().rposition(|&b| b & 0xc0 != 0x80) else {
+    return !std::mem::take(line).is_empty();
+  };
+  line.truncate(last);
+  true
+}
+
+/// Consumes the rest of an escape sequence (arrow keys and the like).
+#[cfg(unix)]
+fn skip_escape(file: &mut std::fs::File) {
+  use std::io::Read;
+  let mut byte = [0u8; 1];
+  if file.read(&mut byte).ok() != Some(1) || byte[0] != b'[' {
+    return;
+  }
+  while file.read(&mut byte).ok() == Some(1) {
+    if (0x40..=0x7e).contains(&byte[0]) {
+      return;
+    }
+  }
+}
+
+#[cfg(windows)]
+impl Terminal {
+  fn open() -> Option<Terminal> {
+    let file = std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open("CONIN$")
+      .ok()?;
+    Some(Terminal {
+      input: std::io::BufReader::new(file),
+    })
+  }
+
+  fn read_line(&mut self, prompt: &str) -> Line {
+    use std::io::BufRead;
+    let _ = write!(self, "{prompt}");
+    let _ = self.flush();
+    let mut line = String::new();
+    match self.input.read_line(&mut line) {
+      Ok(0) | Err(_) => Line::Eof,
+      Ok(_) => Line::Text(line.trim_end_matches(['\r', '\n']).to_string()),
+    }
+  }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Terminal {
+  fn open() -> Option<Terminal> {
+    None
+  }
+
+  fn read_line(&mut self, _prompt: &str) -> Line {
+    Line::Eof
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn answers_parse() {
+    assert_eq!(parse_answer("y"), Some(Answer::Yes));
+    assert_eq!(parse_answer(" YES "), Some(Answer::Yes));
+    assert_eq!(parse_answer("a"), Some(Answer::All));
+    assert_eq!(parse_answer("All"), Some(Answer::All));
+    assert_eq!(parse_answer("q"), Some(Answer::Quit));
+    assert_eq!(parse_answer("quit"), Some(Answer::Quit));
+    assert_eq!(parse_answer("n"), Some(Answer::No(None)));
+    assert_eq!(parse_answer("no"), Some(Answer::No(None)));
+    assert_eq!(
+      parse_answer("n: keep the old name"),
+      Some(Answer::No(Some("keep the old name".into())))
+    );
+    assert_eq!(
+      parse_answer("no, use tabs"),
+      Some(Answer::No(Some("use tabs".into())))
+    );
+    assert_eq!(
+      parse_answer("n wrong file"),
+      Some(Answer::No(Some("wrong file".into())))
+    );
+  }
+
+  #[test]
+  fn unclear_answers_are_asked_again() {
+    for line in ["", "   ", "maybe", "yep", "nope", "1", "?"] {
+      assert_eq!(parse_answer(line), None, "{line:?}");
+    }
+  }
+
+  #[test]
+  fn pop_char_removes_whole_utf8_characters() {
+    let mut line = "aü".as_bytes().to_vec();
+    assert!(pop_char(&mut line));
+    assert_eq!(line, b"a");
+    assert!(pop_char(&mut line));
+    assert!(line.is_empty());
+    assert!(!pop_char(&mut line));
+  }
+
+  fn call(name: &str, args: &str) -> ToolCall {
+    ToolCall {
+      id: "c".into(),
+      name: name.into(),
+      arguments: args.into(),
+    }
+  }
+
+  #[test]
+  fn calls_are_described_briefly() {
+    let read = call(
+      "read_file",
+      r#"{"path":"./src/main.rs","start_line":1,"end_line":120}"#,
+    );
+    assert_eq!(
+      describe(&read, Some(&"src/main.rs".to_string())),
+      "read src/main.rs (lines 1-120)"
+    );
+    assert_eq!(
+      describe(&call("read_file", r#"{"path":"/etc/passwd"}"#), None),
+      "read /etc/passwd"
+    );
+    assert_eq!(
+      describe(
+        &call("list_files", r#"{"recursive":true,"glob":"*.rs"}"#),
+        None
+      ),
+      "list . (recursive, *.rs)"
+    );
+    assert_eq!(
+      describe(
+        &call("search", r#"{"pattern":"fn main","path":"src"}"#),
+        None
+      ),
+      "search /fn main/ in src"
+    );
+    assert_eq!(
+      describe(&call("frobnicate", "not json"), None),
+      "frobnicate not json"
+    );
+  }
+
+  #[test]
+  fn diffs_are_coloured_by_line_kind() {
+    let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same\n";
+    let plain = render_change("Edit x (+1 -1)", diff, false);
+    assert_eq!(plain, format!("Edit x (+1 -1)\n{diff}"));
+    let coloured = render_change("Edit x (+1 -1)", diff, true);
+    assert!(coloured.contains(&format!("{GREEN}+new{Reset}")));
+    assert!(coloured.contains(&format!("{RED}-old{Reset}")));
+    assert!(coloured.contains(&format!("{BOLD}+++ b/x{Reset}")));
+  }
+}

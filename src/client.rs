@@ -12,10 +12,19 @@ use serde_json::{Value, json};
 
 use crate::config::{Auth, Provider};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// One message of a request. Assistant messages may carry the tool calls
+/// the model made; `role: "tool"` messages answer one call each.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Message {
   pub role: String,
+  /// Text of the message; empty for an assistant message that only calls
+  /// tools (sent as `null` then).
+  #[serde(default, deserialize_with = "null_as_empty")]
   pub content: String,
+  #[serde(default)]
+  pub tool_calls: Option<Vec<ToolCall>>,
+  #[serde(default)]
+  pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -23,6 +32,90 @@ impl Message {
     Message {
       role: role.to_string(),
       content: content.into(),
+      tool_calls: None,
+      tool_call_id: None,
+    }
+  }
+}
+
+impl Serialize for Message {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut map = s.serialize_map(None)?;
+    map.serialize_entry("role", &self.role)?;
+    if self.content.is_empty() && self.tool_calls.is_some() {
+      map.serialize_entry("content", &Value::Null)?;
+    } else {
+      map.serialize_entry("content", &self.content)?;
+    }
+    if let Some(calls) = &self.tool_calls {
+      map.serialize_entry("tool_calls", calls)?;
+    }
+    if let Some(id) = &self.tool_call_id {
+      map.serialize_entry("tool_call_id", id)?;
+    }
+    map.end()
+  }
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(
+  d: D,
+) -> Result<String, D::Error> {
+  Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A complete function call made by the model. Serialized in the OpenAI
+/// wire format: `{"id", "type": "function", "function": {"name",
+/// "arguments"}}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WireCall", into = "WireCall")]
+pub struct ToolCall {
+  pub id: String,
+  pub name: String,
+  /// Arguments as the JSON text the model produced.
+  pub arguments: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireCall {
+  #[serde(default)]
+  id: String,
+  #[serde(rename = "type", default = "function_type")]
+  kind: String,
+  function: WireFunction,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireFunction {
+  #[serde(default)]
+  name: String,
+  #[serde(default)]
+  arguments: String,
+}
+
+fn function_type() -> String {
+  "function".to_string()
+}
+
+impl From<WireCall> for ToolCall {
+  fn from(w: WireCall) -> ToolCall {
+    ToolCall {
+      id: w.id,
+      name: w.function.name,
+      arguments: w.function.arguments,
+    }
+  }
+}
+
+impl From<ToolCall> for WireCall {
+  fn from(c: ToolCall) -> WireCall {
+    WireCall {
+      id: c.id,
+      kind: function_type(),
+      function: WireFunction {
+        name: c.name,
+        arguments: c.arguments,
+      },
     }
   }
 }
@@ -46,6 +139,12 @@ pub enum Event {
     completion: u64,
     cost: Option<f64>,
   },
+  /// The model started or continued a tool call (only the name is known
+  /// for sure); the complete call follows as [`Event::ToolCall`].
+  ToolCallStarted(String),
+  /// A complete tool call, sent after the model has finished writing it.
+  /// Calls come in the order the model numbered them.
+  ToolCall(ToolCall),
 }
 
 /// Spend and limit of the key, as reported when the request started.
@@ -69,6 +168,9 @@ pub struct KeyInfo {
 pub struct Options {
   pub temperature: Option<f32>,
   pub max_tokens: Option<u32>,
+  /// Ask for the whole answer at once instead of a stream. The result is
+  /// still delivered as a [`ChatStream`].
+  pub whole: bool,
 }
 
 #[derive(Clone)]
@@ -152,14 +254,20 @@ impl Client {
     &self,
     model: &str,
     messages: &[Message],
+    tools: Option<&Value>,
     opts: &Options,
   ) -> Result<ChatStream> {
     let mut body = json!({
       "model": model,
       "messages": messages,
-      "stream": true,
-      "stream_options": {"include_usage": true},
+      "stream": !opts.whole,
     });
+    if !opts.whole {
+      body["stream_options"] = json!({"include_usage": true});
+    }
+    if let Some(tools) = tools {
+      body["tools"] = tools.clone();
+    }
     if let Some(t) = opts.temperature {
       body["temperature"] = json!(t);
     }
@@ -174,9 +282,24 @@ impl Client {
       .context("cannot reach the provider")?;
     let resp = check(resp).await?;
     let budget = budget_from_headers(resp.headers());
+    if opts.whole {
+      let text = resp
+        .text()
+        .await
+        .context("connection to the provider broke")?;
+      return Ok(ChatStream {
+        bytes: futures_util::stream::empty().boxed(),
+        parser: SseParser::default(),
+        calls: CallAssembler::default(),
+        queue: parse_whole(&text)?,
+        done: true,
+        budget,
+      });
+    }
     Ok(ChatStream {
       bytes: resp.bytes_stream().boxed(),
       parser: SseParser::default(),
+      calls: CallAssembler::default(),
       queue: Vec::new(),
       done: false,
       budget,
@@ -251,6 +374,7 @@ fn first_line(s: &str) -> &str {
 pub struct ChatStream {
   bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>,
   parser: SseParser,
+  calls: CallAssembler,
   queue: Vec<Event>,
   done: bool,
   pub budget: Budget,
@@ -273,10 +397,15 @@ impl ChatStream {
               self.done = true;
               break;
             }
-            self.queue.extend(parse_chunk(&payload)?);
+            self.queue.extend(parse_chunk(&payload, &mut self.calls)?);
           }
         }
         None => self.done = true,
+      }
+      if self.done {
+        self
+          .queue
+          .extend(self.calls.finish().into_iter().map(Event::ToolCall));
       }
     }
   }
@@ -306,7 +435,133 @@ impl SseParser {
   }
 }
 
-pub fn parse_chunk(payload: &str) -> Result<Vec<Event>> {
+/// Collects the fragments of streamed tool calls. Each fragment names the
+/// call it belongs to by `index`; the id and the name usually come in the
+/// first fragment and the arguments in pieces after it. Several calls can
+/// be streamed interleaved.
+#[derive(Debug, Default)]
+pub struct CallAssembler {
+  /// Calls in the order they were first seen.
+  calls: Vec<ToolCall>,
+  /// The server's index of each call, and where that call is in `calls`.
+  /// The latest call with an index wins, see `push`.
+  by_index: Vec<(u64, usize)>,
+}
+
+impl CallAssembler {
+  /// Adds one entry of a `delta.tool_calls` array. Returns the call's name
+  /// when this fragment named a call for the first time.
+  pub fn push(&mut self, fragment: &Value) -> Option<String> {
+    let id = fragment["id"].as_str().filter(|s| !s.is_empty());
+    let name = fragment["function"]["name"]
+      .as_str()
+      .filter(|s| !s.is_empty());
+    let args = fragment["function"]["arguments"].as_str().unwrap_or("");
+    let known = match fragment["index"].as_u64() {
+      Some(index) => self
+        .by_index
+        .iter()
+        .find(|(i, _)| *i == index)
+        .map(|(_, pos)| *pos),
+      // Without an index, anything but a new id continues the last call.
+      None => self.calls.len().checked_sub(1),
+    };
+    // A different id under a known index is a new call: some servers send
+    // parallel calls all with the same index (or none).
+    let pos = match known {
+      Some(pos)
+        if id.is_none_or(|id| {
+          self.calls[pos].id.is_empty() || self.calls[pos].id == id
+        }) =>
+      {
+        pos
+      }
+      _ => {
+        self.calls.push(ToolCall::default());
+        let pos = self.calls.len() - 1;
+        if let Some(index) = fragment["index"].as_u64() {
+          self.by_index.retain(|(i, _)| *i != index);
+          self.by_index.push((index, pos));
+        }
+        pos
+      }
+    };
+    let call = &mut self.calls[pos];
+    let was_unnamed = call.name.is_empty();
+    if let Some(id) = id
+      && call.id.is_empty()
+    {
+      call.id = id.to_string();
+    }
+    // A repeated name is ignored; a name sent in pieces is joined.
+    if let Some(name) = name
+      && call.name != name
+    {
+      call.name.push_str(name);
+    }
+    call.arguments.push_str(args);
+    (was_unnamed && !call.name.is_empty()).then(|| call.name.clone())
+  }
+
+  /// The complete calls in the order they started. Calls without an id get
+  /// one; empty arguments become `{}`.
+  pub fn finish(&mut self) -> Vec<ToolCall> {
+    self.by_index.clear();
+    std::mem::take(&mut self.calls)
+      .into_iter()
+      .enumerate()
+      .filter(|(_, c)| !c.name.is_empty() || !c.arguments.is_empty())
+      .map(|(n, mut c)| {
+        if c.id.is_empty() {
+          c.id = format!("call_{n}");
+        }
+        if c.arguments.trim().is_empty() {
+          c.arguments = "{}".to_string();
+        }
+        c
+      })
+      .collect()
+  }
+}
+
+/// The events of a complete (non-streamed) chat completion response.
+pub fn parse_whole(text: &str) -> Result<Vec<Event>> {
+  let v: Value = serde_json::from_str(text)
+    .with_context(|| format!("unexpected data from provider: {text}"))?;
+  if v.get("error").is_some_and(|e| !e.is_null()) {
+    bail!(explain_error(500, text));
+  }
+  let message = &v["choices"][0]["message"];
+  let mut events = Vec::new();
+  for key in ["reasoning_content", "reasoning"] {
+    if let Some(t) = message[key].as_str().filter(|t| !t.is_empty()) {
+      events.push(Event::Reasoning(t.to_string()));
+      break;
+    }
+  }
+  if let Some(t) = message["content"].as_str().filter(|t| !t.is_empty()) {
+    events.push(Event::Content(t.to_string()));
+  }
+  let mut calls = CallAssembler::default();
+  for call in message["tool_calls"].as_array().into_iter().flatten() {
+    calls.push(call);
+  }
+  events.extend(calls.finish().into_iter().map(Event::ToolCall));
+  if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+    let u: Usage = serde_json::from_value(u.clone()).unwrap_or_default();
+    events.push(Event::Usage {
+      prompt: u.prompt_tokens,
+      completion: u.completion_tokens,
+      cost: u.cost,
+    });
+  }
+  Ok(events)
+}
+
+pub fn parse_chunk(
+  payload: &str,
+  calls: &mut CallAssembler,
+) -> Result<Vec<Event>> {
   let v: Value = serde_json::from_str(payload)
     .with_context(|| format!("unexpected data from provider: {payload}"))?;
   if v.get("error").is_some_and(|e| !e.is_null()) {
@@ -323,6 +578,11 @@ pub fn parse_chunk(payload: &str) -> Result<Vec<Event>> {
     if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
       events.push(Event::Content(t.to_string()));
     }
+    for fragment in delta["tool_calls"].as_array().into_iter().flatten() {
+      if let Some(name) = calls.push(fragment) {
+        events.push(Event::ToolCallStarted(name));
+      }
+    }
   }
   if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
     let u: Usage = serde_json::from_value(u.clone()).unwrap_or_default();
@@ -338,6 +598,212 @@ pub fn parse_chunk(payload: &str) -> Result<Vec<Event>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn parse_chunk_alone(payload: &str) -> Result<Vec<Event>> {
+    parse_chunk(payload, &mut CallAssembler::default())
+  }
+
+  /// Feeds a whole SSE stream through the parser and the assembler, split
+  /// into two network chunks at `cut`, the way `ChatStream` does.
+  fn stream_events(stream: &[u8], cut: usize) -> Vec<Event> {
+    let mut parser = SseParser::default();
+    let mut calls = CallAssembler::default();
+    let mut events = Vec::new();
+    for part in [&stream[..cut], &stream[cut..]] {
+      for payload in parser.push(part) {
+        if payload == "[DONE]" {
+          continue;
+        }
+        events.extend(parse_chunk(&payload, &mut calls).unwrap());
+      }
+    }
+    events.extend(calls.finish().into_iter().map(Event::ToolCall));
+    events
+  }
+
+  fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+      id: id.into(),
+      name: name.into(),
+      arguments: arguments.into(),
+    }
+  }
+
+  fn only_calls(events: Vec<Event>) -> Vec<ToolCall> {
+    events
+      .into_iter()
+      .filter_map(|e| match e {
+        Event::ToolCall(c) => Some(c),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// One call streamed OpenAI style: id and name first, then the arguments
+  /// in pieces (one of them cutting "ü" in half on the wire).
+  const ONE_CALL: &str = concat!(
+    r#"data: {"choices":[{"delta":{"role":"assistant","content":null,"#,
+    r#""tool_calls":[{"index":0,"id":"call_a","type":"function","#,
+    r#""function":{"name":"read_file","arguments":""}}]}}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"#,
+    r#""function":{"arguments":"{\"path\": \"s"}}]}}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"#,
+    r#""function":{"arguments":"rc/grüße.rs\"}"}}]}}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\n",
+    "data: [DONE]\n\n",
+  );
+
+  #[test]
+  fn tool_call_split_at_every_byte_is_assembled() {
+    let stream = ONE_CALL.as_bytes();
+    for cut in 0..=stream.len() {
+      let events = stream_events(stream, cut);
+      assert_eq!(
+        events,
+        vec![
+          Event::ToolCallStarted("read_file".into()),
+          Event::ToolCall(call(
+            "call_a",
+            "read_file",
+            r#"{"path": "src/grüße.rs"}"#
+          )),
+        ],
+        "cut at {cut}"
+      );
+    }
+  }
+
+  #[test]
+  fn parallel_calls_interleaved_by_index() {
+    let stream = concat!(
+      r#"data: {"choices":[{"delta":{"content":"Let me look.","#,
+      r#""tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","#,
+      r#""arguments":"{\"pa"}},{"index":1,"id":"c1","#,
+      r#""function":{"name":"list_files","arguments":""}}]}}]}"#,
+      "\n\n",
+      r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"#,
+      r#""function":{"arguments":"{\"recursive\""}}]}}]}"#,
+      "\n\n",
+      r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"#,
+      r#""function":{"arguments":"th\":\"a\"}"}}]}}]}"#,
+      "\n\n",
+      r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"#,
+      r#""function":{"arguments":":true}"}}]}}]}"#,
+      "\n\n",
+      "data: [DONE]\n\n",
+    )
+    .as_bytes();
+    for cut in 0..=stream.len() {
+      let events = stream_events(stream, cut);
+      assert_eq!(events[0], Event::Content("Let me look.".into()));
+      assert_eq!(
+        only_calls(events),
+        vec![
+          call("c0", "read_file", r#"{"path":"a"}"#),
+          call("c1", "list_files", r#"{"recursive":true}"#),
+        ],
+        "cut at {cut}"
+      );
+    }
+  }
+
+  #[test]
+  fn calls_without_index_or_with_a_shared_index() {
+    // Complete calls in one fragment each, as some servers send them: all
+    // with index 0, or with no index at all.
+    for index in [r#""index":0,"#, ""] {
+      let mut calls = CallAssembler::default();
+      for (id, path) in [("x1", "a"), ("x2", "b")] {
+        let fragment: Value = serde_json::from_str(&format!(
+          r#"{{{index}"id":"{id}","function":{{"name":"read_file",
+             "arguments":"{{\"path\":\"{path}\"}}"}}}}"#
+        ))
+        .unwrap();
+        calls.push(&fragment);
+      }
+      assert_eq!(
+        calls.finish(),
+        vec![
+          call("x1", "read_file", r#"{"path":"a"}"#),
+          call("x2", "read_file", r#"{"path":"b"}"#),
+        ],
+        "{index}"
+      );
+    }
+  }
+
+  #[test]
+  fn missing_ids_and_arguments_are_filled_in() {
+    let mut calls = CallAssembler::default();
+    let fragment = json!({"index": 3, "function": {"name": "list_files"}});
+    calls.push(&fragment);
+    // The same name sent again is not doubled.
+    calls.push(&fragment);
+    assert_eq!(calls.finish(), vec![call("call_0", "list_files", "{}")]);
+  }
+
+  #[test]
+  fn whole_response_with_tool_calls() {
+    let events = parse_whole(
+      r#"{"choices":[{"finish_reason":"tool_calls","index":0,"message":{
+          "role":"assistant","content":null,
+          "reasoning_content":"We need to look.",
+          "tool_calls":[{"index":0,"id":"c9","type":"function",
+            "function":{"name":"list_files",
+              "arguments":"{\"recursive\": true}"}}]}}],
+          "usage":{"prompt_tokens":740,"completion_tokens":38}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+      events,
+      vec![
+        Event::Reasoning("We need to look.".into()),
+        Event::ToolCall(call("c9", "list_files", r#"{"recursive": true}"#)),
+        Event::Usage {
+          prompt: 740,
+          completion: 38,
+          cost: None
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn messages_with_tool_calls_serialize_like_openai() {
+    let mut msg = Message::new("assistant", "");
+    msg.tool_calls = Some(vec![call("c1", "read_file", r#"{"path":"a"}"#)]);
+    assert_eq!(
+      serde_json::to_value(&msg).unwrap(),
+      json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+          "id": "c1",
+          "type": "function",
+          "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}
+        }]
+      })
+    );
+    let mut result = Message::new("tool", "file text");
+    result.tool_call_id = Some("c1".into());
+    assert_eq!(
+      serde_json::to_value(&result).unwrap(),
+      json!({"role": "tool", "content": "file text", "tool_call_id": "c1"})
+    );
+    assert_eq!(
+      serde_json::to_value(Message::new("user", "hi")).unwrap(),
+      json!({"role": "user", "content": "hi"})
+    );
+    for m in [msg, result, Message::new("user", "hi")] {
+      let back: Message =
+        serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+      assert_eq!(back, m);
+    }
+  }
 
   #[test]
   fn sse_handles_split_lines_and_split_utf8() {
@@ -360,7 +826,7 @@ mod tests {
 
   #[test]
   fn chunk_with_content_reasoning_and_usage() {
-    let ev = parse_chunk(
+    let ev = parse_chunk_alone(
       r#"{"choices":[{"delta":{"content":"Hi","reasoning_content":"hm"}}],
           "usage":{"prompt_tokens":3,"completion_tokens":5,"cost":0.01}}"#,
     )
@@ -381,13 +847,13 @@ mod tests {
 
   #[test]
   fn empty_delta_yields_nothing() {
-    let ev = parse_chunk(r#"{"choices":[{"delta":{}}]}"#).unwrap();
+    let ev = parse_chunk_alone(r#"{"choices":[{"delta":{}}]}"#).unwrap();
     assert!(ev.is_empty());
   }
 
   #[test]
   fn error_chunk_is_an_error() {
-    assert!(parse_chunk(r#"{"error":{"message":"boom"}}"#).is_err());
+    assert!(parse_chunk_alone(r#"{"error":{"message":"boom"}}"#).is_err());
   }
 
   #[test]

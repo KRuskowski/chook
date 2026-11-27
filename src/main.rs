@@ -1,9 +1,11 @@
 //! chook: talk to LLMs from the terminal through any OpenAI-compatible API.
 
+mod agent;
 mod audit;
 mod chat;
 mod client;
 mod config;
+mod editor;
 mod lockdown;
 mod presets;
 mod providers;
@@ -14,6 +16,7 @@ mod store;
 mod tools;
 
 use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Effects, Style};
@@ -21,9 +24,12 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
 
+use agent::{Agent, Lock};
+use audit::AuditLog;
 use chat::{Session, TurnOptions, stderr_colors, stdout_colors};
 use client::{Client, Options};
 use config::{Overrides, Provider};
+use sandbox::{Access, Sandbox};
 
 const EXAMPLES: &str = "\
 Examples:
@@ -33,6 +39,7 @@ Examples:
   chook -p openai \"hi\"               pick a provider
   git diff | chook \"review this\"     piped input is added to the question
   chook -c \"and in German?\"          continue the last conversation
+  chook -a \"fix the failing test\"    let the model read and edit files here
   chook --providers                  what is configured, and which keys exist";
 
 #[derive(Debug, Parser)]
@@ -110,6 +117,39 @@ pub struct Cli {
   /// Print shell completions (bash, zsh, fish, powershell, elvish).
   #[arg(long, value_name = "SHELL")]
   pub completions: Option<Shell>,
+
+  /// Agent mode: the model may read files in the current folder and
+  /// change them after you approve each change.
+  #[arg(short, long, help_heading = "Agent mode")]
+  pub agent: bool,
+
+  /// The folder the model works in (implies --agent; default: the
+  /// current folder).
+  #[arg(long, value_name = "DIR", help_heading = "Agent mode")]
+  pub root: Option<PathBuf>,
+
+  /// The model may only read files (implies --agent).
+  #[arg(long, help_heading = "Agent mode")]
+  pub read_only: bool,
+
+  /// Apply the model's file changes without asking.
+  #[arg(short, long, help_heading = "Agent mode")]
+  pub yes: bool,
+
+  /// Let the model read files that look like secrets (.env, keys, ...).
+  #[arg(long, help_heading = "Agent mode")]
+  pub allow_secrets: bool,
+
+  /// Do not apply the Linux kernel lock (Landlock); for debugging. The
+  /// path checks still apply.
+  #[arg(long, help_heading = "Agent mode")]
+  pub no_lockdown: bool,
+}
+
+impl Cli {
+  fn agent_mode(&self) -> bool {
+    self.agent || self.root.is_some() || self.read_only
+  }
 }
 
 fn error_style() -> Style {
@@ -122,10 +162,13 @@ fn error_style() -> Style {
   }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Not async: in agent mode the process locks itself down with Landlock,
+/// which must happen before the tokio runtime starts its threads (see
+/// [`lockdown`]). Everything that needs files outside the project folder,
+/// such as the config and the key, is done first.
+fn main() -> ExitCode {
   let cli = Cli::parse();
-  match run(cli).await {
+  match start(cli) {
     Ok(code) => code,
     Err(e) => {
       let style = error_style();
@@ -180,7 +223,14 @@ pub fn compose_prompt(args: &[String], stdin: Option<&str>) -> String {
   }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode> {
+fn runtime() -> Result<tokio::runtime::Runtime> {
+  tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .build()
+    .context("cannot start the async runtime")
+}
+
+fn start(cli: Cli) -> Result<ExitCode> {
   if let Some(shell) = cli.completions {
     clap_complete::generate(
       shell,
@@ -203,24 +253,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     )?;
     return Ok(ExitCode::SUCCESS);
   }
+  if !cli.agent_mode() {
+    for (given, flag) in [
+      (cli.yes, "--yes"),
+      (cli.allow_secrets, "--allow-secrets"),
+      (cli.no_lockdown, "--no-lockdown"),
+    ] {
+      if given {
+        bail!("{flag} only applies in agent mode; add -a");
+      }
+    }
+  }
 
+  // Runs key_cmd, if any: impossible after the lockdown.
   let provider = Provider::load(Overrides {
     provider: cli.provider.clone(),
     url: cli.url.clone(),
     model: cli.model.clone(),
     system: cli.system.clone(),
   })?;
-  let client = Client::new(&provider)?;
-
-  if cli.list_models {
-    for name in client.models().await? {
-      println!("{name}");
-    }
-    return Ok(ExitCode::SUCCESS);
-  }
-  if cli.usage {
-    chat::print_usage(&client).await?;
-    return Ok(ExitCode::SUCCESS);
+  if cli.list_models || cli.usage {
+    return runtime()?.block_on(info(cli, provider));
   }
 
   // A continued conversation brings its own model.
@@ -238,6 +291,72 @@ async fn run(cli: Cli) -> Result<ExitCode> {
   };
   let stdin = read_stdin()?;
   let prompt = compose_prompt(&cli.prompt, stdin.as_deref());
+  let interactive = cli.interactive
+    || (prompt.trim().is_empty() && std::io::stdin().is_terminal());
+  if !interactive && !cli.continue_last && prompt.trim().is_empty() {
+    bail!("nothing to ask: give a question or pipe some text in");
+  }
+  let agent = if cli.agent_mode() {
+    Some(start_agent(&cli)?)
+  } else {
+    None
+  };
+  runtime()?.block_on(run(cli, provider, model, prompt, interactive, agent))
+}
+
+/// Sets up the sandbox and, unless --no-lockdown, restricts the whole
+/// process to the project folder and chook's data folder. Must run while
+/// the process has a single thread.
+fn start_agent(cli: &Cli) -> Result<Agent> {
+  let root = match &cli.root {
+    Some(dir) => dir.clone(),
+    None => {
+      std::env::current_dir().context("cannot find the current folder")?
+    }
+  };
+  let data = config::data_dir().context(
+    "this system has no data folder for chook; agent mode needs one for \
+     its audit log",
+  )?;
+  let access = if cli.read_only {
+    Access::ReadOnly
+  } else {
+    Access::ReadWrite
+  };
+  let sandbox = Sandbox::new(&root, access)
+    .with_context(|| format!("cannot use {} as the folder", root.display()))?
+    .with_audit_log(AuditLog::in_dir(&data))
+    .allow_secrets(cli.allow_secrets);
+  let lock = if cli.no_lockdown {
+    Lock::Skipped
+  } else {
+    Lock::Applied(lockdown::restrict_session(sandbox.root(), &data)?)
+  };
+  Ok(Agent::new(sandbox, cli.yes, lock))
+}
+
+/// `--list-models` and `--usage`.
+async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
+  let client = Client::new(&provider)?;
+  if cli.list_models {
+    for name in client.models().await? {
+      println!("{name}");
+    }
+  } else {
+    chat::print_usage(&client).await?;
+  }
+  Ok(ExitCode::SUCCESS)
+}
+
+async fn run(
+  cli: Cli,
+  provider: Provider,
+  model: String,
+  prompt: String,
+  interactive: bool,
+  agent: Option<Agent>,
+) -> Result<ExitCode> {
+  let client = Client::new(&provider)?;
   let session = Session {
     client,
     system: provider.system.clone(),
@@ -250,17 +369,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
       request: Options {
         temperature: cli.temperature,
         max_tokens: cli.max_tokens,
+        whole: false,
       },
     },
     model_given: cli.model.is_some(),
     system_given: cli.system.is_some(),
+    agent,
   };
-
-  let interactive = cli.interactive
-    || (prompt.trim().is_empty() && std::io::stdin().is_terminal());
-  if !interactive && !cli.continue_last && prompt.trim().is_empty() {
-    bail!("nothing to ask: give a question or pipe some text in");
-  }
   // One-shot questions go through the chat loop too, so they are saved and
   // `chook -c` can continue them.
   repl::run(session, prompt, interactive, cli.continue_last).await

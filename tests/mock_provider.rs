@@ -3,6 +3,7 @@
 //! and the server records every request so the tests can check exactly how
 //! the key was sent. No network access is needed.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,9 @@ impl Request {
 /// Key that makes the mock answer 401, like a real provider would.
 const REJECTED_KEY: &str = "sk-rejected";
 
+/// A scripted answer: the `delta` objects of the streamed chunks.
+type Reply = Vec<serde_json::Value>;
+
 struct MockServer {
   url: String,
   requests: Arc<Mutex<Vec<Request>>>,
@@ -42,14 +46,22 @@ struct MockServer {
 
 impl MockServer {
   fn start() -> MockServer {
+    MockServer::scripted(Vec::new())
+  }
+
+  /// Answers chat requests with `replies`, one per request, in order; after
+  /// that with the usual greeting.
+  fn scripted(replies: Vec<Reply>) -> MockServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
     let log = Arc::clone(&requests);
     thread::spawn(move || {
       for stream in listener.incoming().flatten() {
         let log = Arc::clone(&log);
-        thread::spawn(move || serve(stream, &log));
+        let replies = Arc::clone(&replies);
+        thread::spawn(move || serve(stream, &log, &replies));
       }
     });
     MockServer { url, requests }
@@ -100,7 +112,11 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
   })
 }
 
-fn serve(mut stream: TcpStream, log: &Mutex<Vec<Request>>) {
+fn serve(
+  mut stream: TcpStream,
+  log: &Mutex<Vec<Request>>,
+  replies: &Mutex<VecDeque<Reply>>,
+) {
   let Some(req) = read_request(&stream) else {
     return;
   };
@@ -128,6 +144,22 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Request>>) {
         r#"{"object":"list","data":[{"id":"mock-b"},{"id":"mock-a"}]}"#;
       send(&mut stream, "200 OK", "application/json", body);
     }
+    ("POST", "/v1/chat/completions")
+      if req.body.contains("\"stream\":false") =>
+    {
+      // A whole answer: the scripted reply's first entry is the message.
+      let message = replies
+        .lock()
+        .unwrap()
+        .pop_front()
+        .and_then(|r| r.into_iter().next())
+        .unwrap_or_else(|| serde_json::json!({"content": "Hello"}));
+      let body = serde_json::json!({
+        "choices": [{"index": 0, "message": message}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 4},
+      });
+      send(&mut stream, "200 OK", "application/json", &body.to_string());
+    }
     ("POST", "/v1/chat/completions") => {
       // Streamed like the real thing: server-sent events, written in
       // pieces, ended by [DONE] and the connection closing.
@@ -136,10 +168,15 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Request>>) {
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
          Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
       );
-      for piece in ["Hello", " from", " the mock"] {
+      let reply = replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+        ["Hello", " from", " the mock"]
+          .map(|piece| serde_json::json!({"content": piece}))
+          .to_vec()
+      });
+      for delta in reply {
         let chunk = serde_json::json!({
           "object": "chat.completion.chunk",
-          "choices": [{"index": 0, "delta": {"content": piece}}],
+          "choices": [{"index": 0, "delta": delta}],
         });
         let _ = write!(stream, "data: {chunk}\n\n");
         let _ = stream.flush();
@@ -186,6 +223,35 @@ impl Sandbox {
   /// Runs chook with only the environment given here: no API keys from
   /// the developer's shell leak in.
   fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+    self.command(args, env).output().expect("run chook")
+  }
+
+  /// Like `run`, in `dir` and without a controlling terminal (a new
+  /// session on Unix), so chook cannot ask for approval even when the
+  /// tests run in a terminal.
+  fn run_detached(
+    &self,
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+  ) -> Output {
+    let mut cmd = self.command(args, env);
+    cmd.current_dir(dir);
+    #[cfg(unix)]
+    {
+      use std::os::unix::process::CommandExt;
+      // SAFETY: setsid is async-signal-safe and touches no memory.
+      unsafe {
+        cmd.pre_exec(|| {
+          libc::setsid();
+          Ok(())
+        });
+      }
+    }
+    cmd.output().expect("run chook")
+  }
+
+  fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd.args(args).env_clear().stdin(Stdio::null());
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -204,7 +270,15 @@ impl Sandbox {
     for (k, v) in env {
       cmd.env(k, v);
     }
-    cmd.output().expect("run chook")
+    cmd
+  }
+
+  /// A project folder for agent mode with one file in it.
+  fn project(&self, file: &str, text: &str) -> PathBuf {
+    let dir = self.dir.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), text).unwrap();
+    dir
   }
 }
 
@@ -498,4 +572,357 @@ fn init_config_writes_a_parsable_template() {
   let out = sb.run(&["--init-config"], &[]);
   assert!(!out.status.success(), "refuses to overwrite");
   assert_ok(&sb.run(&["--providers"], &[]));
+}
+
+// Agent mode.
+
+/// The deltas of an answer that calls one tool, streamed in pieces the
+/// way OpenAI does: id and name first, then the arguments in two parts.
+fn tool_call_reply(id: &str, name: &str, args: serde_json::Value) -> Reply {
+  let args = args.to_string();
+  let (a, b) = args.split_at(args.len() / 2);
+  vec![
+    serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{
+      "index": 0, "id": id, "type": "function",
+      "function": {"name": name, "arguments": ""}}]}),
+    serde_json::json!({"tool_calls": [{"index": 0,
+      "function": {"arguments": a}}]}),
+    serde_json::json!({"tool_calls": [{"index": 0,
+      "function": {"arguments": b}}]}),
+  ]
+}
+
+fn text_reply(text: &str) -> Reply {
+  vec![serde_json::json!({"content": text})]
+}
+
+fn body(req: &Request) -> serde_json::Value {
+  serde_json::from_str(&req.body).unwrap()
+}
+
+fn tool_names(req: &Request) -> Vec<String> {
+  body(req)["tools"]
+    .as_array()
+    .map(|tools| {
+      tools
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The `role: "tool"` message answering `id` in a request.
+fn tool_result(req: &Request, id: &str) -> String {
+  let body = body(req);
+  let msg = body["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+    .unwrap_or_else(|| panic!("no tool result for {id}: {body:#}"))
+    .clone();
+  msg["content"].as_str().unwrap().to_string()
+}
+
+fn agent_args<'a>(url: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+  let mut args = vec!["--url", url, "-m", "m", "-q"];
+  args.extend_from_slice(extra);
+  args
+}
+
+#[test]
+fn agent_reads_a_file_and_sends_the_result_back() {
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "call_r1",
+      "read_file",
+      serde_json::json!({
+        "path": "notes.txt"
+      }),
+    ),
+    text_reply("The notes say hello."),
+  ]);
+  let sb = Sandbox::new("agent-read");
+  let project = sb.project("notes.txt", "hello from the notes\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "what is in notes.txt?"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "The notes say hello.\n");
+  assert!(
+    stderr(&out).contains("agent mode · root "),
+    "{}",
+    stderr(&out)
+  );
+  assert!(
+    stderr(&out).contains("→ read notes.txt"),
+    "{}",
+    stderr(&out)
+  );
+
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  let names = tool_names(&reqs[0]);
+  for name in [
+    "list_files",
+    "read_file",
+    "search",
+    "write_file",
+    "edit_file",
+  ] {
+    assert!(names.contains(&name.to_string()), "{names:?}");
+  }
+  let first = body(&reqs[0]);
+  assert_eq!(first["messages"][0]["role"], "system");
+  assert!(
+    first["messages"][0]["content"]
+      .as_str()
+      .unwrap()
+      .contains("relative to that folder"),
+    "{first:#}"
+  );
+
+  // The second request carries the call and its result.
+  let second = body(&reqs[1]);
+  let messages = second["messages"].as_array().unwrap();
+  let call = messages
+    .iter()
+    .find(|m| m["role"] == "assistant")
+    .expect("assistant message with the call");
+  assert_eq!(call["content"], serde_json::Value::Null);
+  assert_eq!(call["tool_calls"][0]["id"], "call_r1");
+  assert_eq!(call["tool_calls"][0]["function"]["name"], "read_file");
+  assert_eq!(
+    call["tool_calls"][0]["function"]["arguments"],
+    r#"{"path":"notes.txt"}"#
+  );
+  assert!(
+    tool_result(&reqs[1], "call_r1").contains("hello from the notes"),
+    "{second:#}"
+  );
+  assert_eq!(tool_names(&reqs[1]), names);
+}
+
+#[test]
+fn agent_refuses_paths_outside_the_folder() {
+  let mock = MockServer::scripted(vec![
+    vec![serde_json::json!({"tool_calls": [
+      {"index": 0, "id": "c_abs", "function": {"name": "read_file",
+        "arguments": "{\"path\":\"/etc/passwd\"}"}},
+      {"index": 1, "id": "c_up", "function": {"name": "read_file",
+        "arguments": "{\"path\":\"../config.toml\"}"}}
+    ]})],
+    text_reply("I cannot read those."),
+  ]);
+  let sb = Sandbox::new("agent-outside");
+  sb.write_config("# secret config outside the project\n");
+  let project = sb.project("a.txt", "a\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "read /etc/passwd and ../config.toml"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  for id in ["c_abs", "c_up"] {
+    let result = tool_result(&reqs[1], id);
+    assert!(result.contains("outside"), "{id}: {result}");
+    assert!(!result.contains("root:"), "{id}: {result}");
+    assert!(!result.contains("secret config"), "{id}: {result}");
+  }
+  assert!(
+    stderr(&out).contains("✗ read /etc/passwd"),
+    "{}",
+    stderr(&out)
+  );
+}
+
+fn edit_reply() -> Reply {
+  tool_call_reply(
+    "call_e1",
+    "edit_file",
+    serde_json::json!({
+      "path": "calc.py",
+      "old_text": "return a - b",
+      "new_text": "return a + b"
+    }),
+  )
+}
+
+#[test]
+fn agent_applies_a_change_with_yes() {
+  let mock = MockServer::scripted(vec![edit_reply(), text_reply("Fixed.")]);
+  let sb = Sandbox::new("agent-yes");
+  let project = sb.project("calc.py", "def add(a, b):\n  return a - b\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "--yes", "fix add"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    "def add(a, b):\n  return a + b\n"
+  );
+  let err = stderr(&out);
+  assert!(err.contains("Edit calc.py (+1 -1)"), "{err}");
+  assert!(err.contains("+  return a + b"), "diff shown: {err}");
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2);
+  let result = tool_result(&reqs[1], "call_e1");
+  assert!(result.contains("Edited `calc.py`"), "{result}");
+  // The audit log in the data folder records the change.
+  let audit = std::fs::read_to_string(
+    sb.dir.join("xdg-data").join("chook").join("audit.log"),
+  )
+  .unwrap();
+  assert!(audit.contains("edit_file"), "{audit}");
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_without_terminal_or_yes_denies_the_change() {
+  let mock = MockServer::scripted(vec![edit_reply(), text_reply("Ok.")]);
+  let sb = Sandbox::new("agent-notty");
+  let original = "def add(a, b):\n  return a - b\n";
+  let project = sb.project("calc.py", original);
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "fix add"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    original
+  );
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2);
+  let result = tool_result(&reqs[1], "call_e1");
+  assert!(
+    result.contains("user approval unavailable; rerun with --yes"),
+    "{result}"
+  );
+  assert!(
+    stderr(&out).contains("rerun with --yes"),
+    "{}",
+    stderr(&out)
+  );
+}
+
+#[test]
+fn read_only_agent_offers_no_write_tools() {
+  let mock = MockServer::scripted(vec![
+    // A model that calls a write tool anyway gets a refusal.
+    edit_reply(),
+    text_reply("Done looking."),
+  ]);
+  let sb = Sandbox::new("agent-ro");
+  let original = "def add(a, b):\n  return a - b\n";
+  let project = sb.project("calc.py", original);
+  let root = project.display().to_string();
+  let out = sb.run_detached(
+    &sb.dir,
+    &agent_args(&mock.url, &["--read-only", "--root", &root, "--yes", "hi"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert!(stderr(&out).contains("read-only"), "{}", stderr(&out));
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2);
+  assert_eq!(tool_names(&reqs[0]), ["list_files", "read_file", "search"]);
+  let result = tool_result(&reqs[1], "call_e1");
+  assert!(result.contains("read-only"), "{result}");
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    original
+  );
+}
+
+#[test]
+fn agent_conversation_continues_without_agent_mode() {
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "call_r1",
+      "read_file",
+      serde_json::json!({
+        "path": "notes.txt"
+      }),
+    ),
+    text_reply("It says hello."),
+    text_reply("Sure."),
+  ]);
+  let sb = Sandbox::new("agent-continue");
+  let project = sb.project("notes.txt", "hello\n");
+  let env = [("CHOOK_API_KEY", "sk-x")];
+  assert_ok(&sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "read notes.txt"]),
+    &env,
+  ));
+  let out =
+    sb.run_detached(&project, &agent_args(&mock.url, &["-c", "thanks"]), &env);
+  assert_ok(&out);
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 3);
+  // Without tools on offer, the earlier calls are sent as plain text.
+  let third = body(&reqs[2]);
+  assert!(third.get("tools").is_none());
+  let messages = third["messages"].as_array().unwrap();
+  assert!(
+    messages
+      .iter()
+      .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()),
+    "{third:#}"
+  );
+  assert!(
+    third.to_string().contains("[result of read_file]"),
+    "{third:#}"
+  );
+}
+
+#[test]
+fn agent_flags_need_agent_mode() {
+  let sb = Sandbox::new("agent-flags");
+  let out = sb.run(&["--yes", "hi"], &[]);
+  assert!(!out.status.success());
+  assert!(
+    stderr(&out).contains("--yes only applies in agent mode"),
+    "{}",
+    stderr(&out)
+  );
+}
+
+#[test]
+fn empty_streamed_answer_is_asked_again_without_streaming() {
+  let mock = MockServer::scripted(vec![
+    // The stream ends with neither text nor a call ...
+    Vec::new(),
+    // ... and the same request without streaming has the call.
+    vec![serde_json::json!({"role": "assistant", "content": null,
+      "tool_calls": [{"index": 0, "id": "w1", "type": "function",
+        "function": {"name": "read_file",
+          "arguments": "{\"path\":\"notes.txt\"}"}}]})],
+    text_reply("Read it."),
+  ]);
+  let sb = Sandbox::new("agent-whole");
+  let project = sb.project("notes.txt", "hello\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "read notes.txt"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Read it.\n");
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 3, "{reqs:#?}");
+  assert_eq!(body(&reqs[0])["stream"], true);
+  assert_eq!(body(&reqs[1])["stream"], false);
+  assert_eq!(body(&reqs[1])["messages"], body(&reqs[0])["messages"]);
+  assert!(tool_result(&reqs[2], "w1").contains("hello"));
+  assert_eq!(body(&reqs[2])["stream"], true);
 }

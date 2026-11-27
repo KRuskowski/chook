@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
-use crate::client::Message;
+use crate::client::{Message, ToolCall};
 use crate::config;
 
 /// Appended to an answer that was stopped with Ctrl+C, both in what the
@@ -33,6 +33,12 @@ pub struct Entry {
   /// The answer was stopped with Ctrl+C; `content` is the partial text.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub interrupted: bool,
+  /// Tools the model called in this answer (agent mode).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tool_calls: Option<Vec<ToolCall>>,
+  /// For `role: "tool"`: the call this message is the result of.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tool_call_id: Option<String>,
 }
 
 impl Entry {
@@ -42,6 +48,30 @@ impl Entry {
       content: content.into(),
       model: None,
       interrupted: false,
+      tool_calls: None,
+      tool_call_id: None,
+    }
+  }
+
+  /// An answer that calls tools, with the text that came before the calls
+  /// (often empty).
+  pub fn tool_calls(
+    content: impl Into<String>,
+    model: &str,
+    calls: Vec<ToolCall>,
+  ) -> Entry {
+    Entry {
+      tool_calls: Some(calls),
+      ..Entry::assistant(content, model, false)
+    }
+  }
+
+  /// The result of the tool call `id`.
+  pub fn tool_result(id: &str, content: impl Into<String>) -> Entry {
+    Entry {
+      role: "tool".into(),
+      tool_call_id: Some(id.to_string()),
+      ..Entry::user(content)
     }
   }
 
@@ -55,21 +85,28 @@ impl Entry {
       content: content.into(),
       model: Some(model.to_string()),
       interrupted,
+      tool_calls: None,
+      tool_call_id: None,
     }
   }
 
   /// The message as sent to the API. A stopped answer carries a marker so
   /// the model knows it was cut short.
   pub fn to_message(&self) -> Message {
-    if self.interrupted {
+    let content = if self.interrupted {
       let sep = if self.content.ends_with('\n') {
         "\n"
       } else {
         "\n\n"
       };
-      Message::new(&self.role, format!("{}{sep}{STOPPED_MARK}", self.content))
+      format!("{}{sep}{STOPPED_MARK}", self.content)
     } else {
-      Message::new(&self.role, self.content.clone())
+      self.content.clone()
+    };
+    Message {
+      tool_calls: self.tool_calls.clone(),
+      tool_call_id: self.tool_call_id.clone(),
+      ..Message::new(&self.role, content)
     }
   }
 }
@@ -114,9 +151,73 @@ impl Conversation {
     out
   }
 
-  /// The most recent answer, if any.
+  /// Like [`Conversation::request`], for a request that offers no tools:
+  /// earlier tool calls and their results become ordinary text, since many
+  /// providers refuse tool messages in a request without tool definitions.
+  pub fn request_without_tools(&self) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(self.messages.len() + 1);
+    if let Some(system) = &self.system {
+      out.push(Message::new("system", system.clone()));
+    }
+    for entry in &self.messages {
+      let (role, text) = match (&entry.tool_calls, &entry.tool_call_id) {
+        (Some(calls), _) => {
+          let mut text = entry.to_message().content;
+          for call in calls {
+            if !text.is_empty() {
+              text.push('\n');
+            }
+            text.push_str(&format!(
+              "[called tool {} with {}]",
+              call.name, call.arguments
+            ));
+          }
+          ("assistant", text)
+        }
+        (None, Some(id)) => {
+          let name = self.tool_name(id).unwrap_or("a tool");
+          ("user", format!("[result of {name}]\n{}", entry.content))
+        }
+        (None, None) => {
+          out.push(entry.to_message());
+          continue;
+        }
+      };
+      // Results of parallel calls follow each other; join them so the
+      // request keeps alternating between user and assistant.
+      match out.last_mut() {
+        Some(last)
+          if last.role == role
+            && entry.tool_call_id.is_some()
+            && last.content.starts_with("[result of ") =>
+        {
+          last.content.push_str("\n\n");
+          last.content.push_str(&text);
+        }
+        _ => out.push(Message::new(role, text)),
+      }
+    }
+    out
+  }
+
+  /// The name of the tool whose call had the id `id`.
+  fn tool_name(&self, id: &str) -> Option<&str> {
+    self
+      .messages
+      .iter()
+      .filter_map(|e| e.tool_calls.as_ref())
+      .flatten()
+      .find(|c| c.id == id)
+      .map(|c| c.name.as_str())
+  }
+
+  /// The most recent answer with text, if any.
   pub fn last_answer(&self) -> Option<&Entry> {
-    self.messages.iter().rev().find(|e| e.role == "assistant")
+    self
+      .messages
+      .iter()
+      .rev()
+      .find(|e| e.role == "assistant" && !e.content.trim().is_empty())
   }
 
   /// The conversation as a Markdown document.
@@ -131,18 +232,48 @@ impl Conversation {
       md.push_str(&format!("- System prompt: {}\n", system.trim()));
     }
     for entry in &self.messages {
+      if let Some(id) = &entry.tool_call_id {
+        let name = self.tool_name(id).unwrap_or("tool");
+        let fence = fence_for(&entry.content);
+        md.push_str(&format!(
+          "\n### Result of {name}\n\n{fence}\n{}\n{fence}\n",
+          entry.content.trim_end()
+        ));
+        continue;
+      }
       let who = match (entry.role.as_str(), &entry.model) {
         ("user", _) => "You".to_string(),
         (_, Some(model)) => model.clone(),
         (role, None) => role.to_string(),
       };
-      md.push_str(&format!("\n## {who}\n\n{}\n", entry.content.trim_end()));
+      md.push_str(&format!("\n## {who}\n"));
+      if !entry.content.trim().is_empty() {
+        md.push_str(&format!("\n{}\n", entry.content.trim_end()));
+      }
       if entry.interrupted {
         md.push_str(&format!("\n*{STOPPED_MARK}*\n"));
+      }
+      for call in entry.tool_calls.iter().flatten() {
+        md.push_str(&format!(
+          "\n*Called {}* `{}`\n",
+          call.name,
+          call.arguments.replace('`', "'")
+        ));
       }
     }
     md
   }
+}
+
+/// A code fence longer than any run of backticks in `text`.
+fn fence_for(text: &str) -> String {
+  let mut longest = 0;
+  let mut run = 0;
+  for c in text.chars() {
+    run = if c == '`' { run + 1 } else { 0 };
+    longest = longest.max(run);
+  }
+  "`".repeat((longest + 1).max(3))
 }
 
 /// Where conversations live.
@@ -395,6 +526,97 @@ mod tests {
     assert_eq!(req[0], Message::new("system", "be brief"));
     assert_eq!(req.len(), 4);
     assert!(conv.to_markdown().contains(&format!("*{STOPPED_MARK}*")));
+  }
+
+  fn agent_conversation() -> Conversation {
+    let mut conv = Conversation::new("acme", "m", None);
+    conv.messages.push(Entry::user("fix it"));
+    let calls = vec![
+      ToolCall {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"a.txt"}"#.into(),
+      },
+      ToolCall {
+        id: "c2".into(),
+        name: "list_files".into(),
+        arguments: "{}".into(),
+      },
+    ];
+    conv.messages.push(Entry::tool_calls("", "m", calls));
+    conv.messages.push(Entry::tool_result("c1", "hello"));
+    conv.messages.push(Entry::tool_result("c2", "a.txt"));
+    conv.messages.push(Entry::assistant("done", "m", false));
+    conv
+  }
+
+  #[test]
+  fn tool_calls_round_trip_through_the_store() {
+    let tmp = TempDir::new();
+    let store = Store::new(&tmp.0);
+    let mut conv = agent_conversation();
+    store.save(&mut conv).unwrap();
+    let back = store.load_last().unwrap().unwrap();
+    assert_eq!(back, conv);
+    let req = back.request();
+    assert_eq!(req[1].tool_calls.as_ref().unwrap()[1].name, "list_files");
+    assert_eq!(req[2].role, "tool");
+    assert_eq!(req[2].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(back.last_answer().unwrap().content, "done");
+  }
+
+  #[test]
+  fn old_conversations_still_load() {
+    // Written before agent mode existed: plain role and content only.
+    let old = r#"{
+      "id": "2026-01-02_03-04-05",
+      "created": "2026-01-02T03:04:05+01:00",
+      "updated": "2026-01-02T03:05:00+01:00",
+      "provider": "acme",
+      "model": "m",
+      "system": null,
+      "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "model": "m"},
+        {"role": "assistant", "content": "half", "model": "m",
+         "interrupted": true}
+      ]
+    }"#;
+    let conv: Conversation = serde_json::from_str(old).unwrap();
+    assert_eq!(conv.messages.len(), 3);
+    assert!(conv.messages.iter().all(|e| e.tool_calls.is_none()));
+    let json = serde_json::to_value(&conv).unwrap();
+    assert!(json["messages"][0].get("tool_calls").is_none());
+    assert!(json["messages"][0].get("tool_call_id").is_none());
+    let req = serde_json::to_value(conv.request()).unwrap();
+    assert_eq!(req[0], serde_json::json!({"role": "user", "content": "hi"}));
+  }
+
+  #[test]
+  fn tool_history_becomes_text_without_tools() {
+    let req = agent_conversation().request_without_tools();
+    let roles: Vec<&str> = req.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+    assert!(req.iter().all(|m| m.tool_calls.is_none()));
+    assert!(req.iter().all(|m| m.tool_call_id.is_none()));
+    assert!(
+      req[1]
+        .content
+        .contains(r#"[called tool read_file with {"path":"a.txt"}]"#)
+    );
+    assert_eq!(
+      req[2].content,
+      "[result of read_file]\nhello\n\n[result of list_files]\na.txt"
+    );
+    let md = agent_conversation().to_markdown();
+    assert!(
+      md.contains("*Called read_file* `{\"path\":\"a.txt\"}`"),
+      "{md}"
+    );
+    assert!(
+      md.contains("### Result of read_file\n\n```\nhello\n```"),
+      "{md}"
+    );
   }
 
   #[test]

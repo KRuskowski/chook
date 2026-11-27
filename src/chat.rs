@@ -8,7 +8,9 @@ use anstyle::{Effects, Reset, Style};
 use anyhow::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::client::{Budget, Client, Event, Message, Options};
+use serde_json::Value;
+
+use crate::client::{Budget, Client, Event, Message, Options, ToolCall};
 use crate::config::Provider;
 use crate::render::Renderer;
 
@@ -40,6 +42,8 @@ pub struct Session {
   pub model_given: bool,
   /// Like `model_given`, for the system prompt (-s).
   pub system_given: bool,
+  /// File tools, when chook was started in agent mode.
+  pub agent: Option<crate::agent::Agent>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,6 +55,33 @@ pub struct Turn {
   pub cost: Option<f64>,
   pub budget: Budget,
   pub elapsed: Duration,
+  /// Tools the model called; the answer is not finished until they ran.
+  pub tool_calls: Vec<ToolCall>,
+}
+
+impl Turn {
+  /// Adds the tokens, cost and time of a later request of the same answer
+  /// (agent mode sends one request per round of tool calls).
+  pub fn add(&mut self, later: &Turn) {
+    fn sum<T: std::ops::Add<Output = T>>(
+      a: Option<T>,
+      b: Option<T>,
+    ) -> Option<T> {
+      match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+      }
+    }
+    self.prompt_tokens = sum(self.prompt_tokens, later.prompt_tokens);
+    self.completion_tokens =
+      sum(self.completion_tokens, later.completion_tokens);
+    self.cost = sum(self.cost, later.cost);
+    self.elapsed += later.elapsed;
+    self.interrupted |= later.interrupted;
+    if self.budget.spend.is_none() {
+      self.budget = later.budget.clone();
+    }
+  }
 }
 
 pub fn colors_enabled() -> bool {
@@ -141,14 +172,33 @@ impl Drop for Spinner {
   }
 }
 
-/// Sends `messages` and streams the answer to stdout.
-pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
+/// Sends `messages` (offering `tools`, if any) and streams the answer to
+/// stdout. Tool calls are collected in the returned turn. The footer is left
+/// to the caller ([`print_footer`]), which may add up several requests.
+pub async fn run_turn(
+  session: &Session,
+  messages: &[Message],
+  tools: Option<&Value>,
+) -> Result<Turn> {
+  run_turn_with(session, messages, tools, &session.turn.request).await
+}
+
+/// Like [`run_turn`], with other request options.
+pub async fn run_turn_with(
+  session: &Session,
+  messages: &[Message],
+  tools: Option<&Value>,
+  request_opts: &Options,
+) -> Result<Turn> {
   let opts = &session.turn;
   let started = Instant::now();
   let mut spinner = Spinner::start(&session.model, opts.quiet);
   let mut turn = Turn::default();
 
-  let request = session.client.chat(&session.model, messages, &opts.request);
+  let request =
+    session
+      .client
+      .chat(&session.model, messages, tools, request_opts);
   tokio::pin!(request);
   let slow = tokio::time::sleep(SLOW_AFTER);
   tokio::pin!(slow);
@@ -218,14 +268,19 @@ pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
         turn.completion_tokens = Some(completion);
         turn.cost = cost;
       }
+      Event::ToolCallStarted(name) => {
+        // A spinner after streamed text would draw over it.
+        if spinner.0.is_none() && turn.content.is_empty() {
+          spinner = Spinner::start(&session.model, opts.quiet);
+        }
+        spinner.set_message(format!("{} is preparing {name}", session.model));
+      }
+      Event::ToolCall(call) => turn.tool_calls.push(call),
     }
   }
   spinner.clear();
   out.finish(&turn.content)?;
   turn.elapsed = started.elapsed();
-  if !opts.quiet && std::io::stderr().is_terminal() {
-    print_footer(&session.model, &turn);
-  }
   Ok(turn)
 }
 
@@ -286,8 +341,13 @@ fn footer_text(model: &str, turn: &Turn) -> String {
   parts.join(" · ")
 }
 
-fn print_footer(model: &str, turn: &Turn) {
-  let text = footer_text(model, turn);
+/// Prints the line with model, tokens, cost and time, unless quiet or
+/// stderr is not a terminal.
+pub fn print_footer(session: &Session, turn: &Turn) {
+  if session.turn.quiet || !std::io::stderr().is_terminal() {
+    return;
+  }
+  let text = footer_text(&session.model, turn);
   if stderr_colors() {
     eprintln!("{DIM}{text}{Reset}");
   } else {
