@@ -5,12 +5,14 @@ mod chat;
 mod client;
 mod config;
 mod lockdown;
+mod nvim_theme;
 mod presets;
 mod providers;
 mod render;
 mod repl;
 mod sandbox;
 mod store;
+mod theme;
 mod tools;
 
 use std::io::{IsTerminal, Read};
@@ -110,6 +112,9 @@ pub struct Cli {
   /// Print shell completions (bash, zsh, fish, powershell, elvish).
   #[arg(long, value_name = "SHELL")]
   pub completions: Option<Shell>,
+
+  #[command(flatten)]
+  pub theme: theme::ThemeArgs,
 }
 
 fn error_style() -> Style {
@@ -201,6 +206,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
       cli.url.as_deref(),
       stdout_colors(),
     )?;
+    return Ok(ExitCode::SUCCESS);
+  }
+
+  if theme::run(&cli.theme)? {
     return Ok(ExitCode::SUCCESS);
   }
 

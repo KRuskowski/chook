@@ -4,15 +4,14 @@
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use anstyle::{Effects, Reset, Style};
+use anstyle::Reset;
 use anyhow::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::client::{Budget, Client, Event, Message, Options};
 use crate::config::Provider;
 use crate::render::Renderer;
-
-const DIM: Style = Style::new().effects(Effects::DIMMED);
+use crate::theme;
 
 /// After this long without an answer, the spinner explains why.
 const SLOW_AFTER: Duration = Duration::from_secs(6);
@@ -194,7 +193,7 @@ pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
           spinner.clear();
           in_reasoning = true;
           let mut err = std::io::stderr();
-          write!(err, "{DIM}{text}{Reset}")?;
+          write!(err, "{}{text}{Reset}", theme::current().dim)?;
           err.flush()?;
         } else {
           spinner.set_message(format!("{} is thinking", session.model));
@@ -289,7 +288,7 @@ fn footer_text(model: &str, turn: &Turn) -> String {
 fn print_footer(model: &str, turn: &Turn) {
   let text = footer_text(model, turn);
   if stderr_colors() {
-    eprintln!("{DIM}{text}{Reset}");
+    eprintln!("{}{text}{Reset}", theme::current().dim);
   } else {
     eprintln!("{text}");
   }

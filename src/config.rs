@@ -96,6 +96,8 @@ pub struct FileConfig {
   pub default: Option<String>,
   /// System prompt for every provider unless the provider sets its own.
   pub system: Option<String>,
+  /// Colour theme (see `chook --themes`).
+  pub theme: Option<String>,
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
 }
@@ -658,6 +660,10 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # System prompt for every provider (a provider's own `system` wins).
 # system = "Answer briefly. Use metric units."
 
+# Colour theme: psychotropic (the default), ocean, solarized, github (for
+# light terminals), or one of your own; `chook --themes` lists them.
+# theme = "ocean"
+
 # Keys: give one of key_env, key_file, key_cmd or key.
 #
 # [providers.mistral]
@@ -731,6 +737,7 @@ mod tests {
       .join("\n");
     let cfg = parse_file_config(&text).unwrap();
     assert_eq!(cfg.default.as_deref(), Some("openai"));
+    assert_eq!(cfg.theme.as_deref(), Some("ocean"));
     assert_eq!(
       cfg.providers["vertex"].auth,
       Some(Auth::Header("x-goog-api-key".into()))
