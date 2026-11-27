@@ -16,7 +16,9 @@ $ chook                      # interactive chat
 - **Any OpenAI-compatible provider**: ready-made presets for OpenAI, Anthropic, Gemini, Mistral, DeepSeek, Groq, xAI, OpenRouter, Together and Ollama; anything else is one `--url` flag or a few lines of config.
 - **Keys stay off the command line**: read from an environment variable, a file, a password-manager command, or the config file.
 - **Cost at a glance**: a short footer after each answer shows the model, tokens used, the cost of the answer and, on LiteLLM gateways, how much of your budget is left.
-- **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off.
+- **Interactive chat** with commands for switching models, retrying and saving conversations, and `-c` to pick up where you left off. Ctrl+G opens your message in `$EDITOR`.
+- **Agent mode** (`-a`): the model can list, read, search, write and edit files in one folder. Every change is shown as a diff and needs your OK; on Linux the kernel (Landlock) locks chook into that folder. See [docs/agent.md](docs/agent.md).
+- **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
 - **Ctrl+C** stops an answer without killing your terminal session.
 - **Shell completions** for bash, zsh, fish and PowerShell, and a man page.
 
@@ -135,7 +137,21 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
 | `/retry` | ask for a new answer to the last question |
 | `/save` | save the conversation |
 | `/copy` | copy the last answer to the clipboard |
+| `/agent` | show or toggle agent mode (when started with `-a`) |
 | `/help` | list all commands |
+
+Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the prompt for you to send.
+
+## Agent mode
+
+```sh
+chook -a "the tests in tests/parse.rs fail, find out why and fix it"
+chook --read-only -a "explain how the config file is loaded"
+```
+
+With `-a` the model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`). Paths outside it, `.git/` and files that look like secrets are refused. Each change is shown as a coloured diff and applied only after you answer `y` (or `a` for the rest of the session; `--yes` approves everything). On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock), so even a bug in chook could not escape it; on Windows and macOS only chook's own checks apply. Every tool call is recorded in `audit.log` next to the saved conversations. chook has no tool for running commands, on purpose.
+
+Details: [docs/agent.md](docs/agent.md).
 
 `chook -c` continues the most recent conversation, and `chook -c "and in German?"` asks a follow-up in it without opening the chat.
 
@@ -166,6 +182,9 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `CHOOK_MODEL` | model to use when `-m` is not given |
 | `CHOOK_URL`, `CHOOK_API_KEY` | same as `--url`, and the key that goes with it |
 | `NO_COLOR` | set to anything to turn off colours and Markdown styling |
+| `CHOOK_THEME` | colour theme (see [docs/themes.md](docs/themes.md)) |
+| `CHOOK_ANIMATIONS` | `off` for a still spinner without animation |
+| `CHOOK_CONFIG` | use this config file instead of the default location |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
 
 ## Troubleshooting

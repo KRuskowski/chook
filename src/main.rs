@@ -193,6 +193,13 @@ fn main() -> ExitCode {
   {
     return supervisor::main();
   }
+  // Older Windows consoles print colour codes as text unless asked to
+  // interpret them. If that cannot be switched on, fall back to plain
+  // output. Still single-threaded here, so changing the environment is safe.
+  #[cfg(windows)]
+  if enable_ansi_support::enable_ansi_support().is_err() {
+    unsafe { std::env::set_var("NO_COLOR", "1") };
+  }
   let cli = Cli::parse();
   match start(cli) {
     Ok(code) => code,

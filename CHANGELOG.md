@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Colours now also work in the classic Windows console window, not just in Windows Terminal.
 - While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
 - Work chook does itself, such as fetching the list of models, shows a moving line while it runs and a ✓ or ✗ when it is done.
 - Prefer things still? Set `CHOOK_ANIMATIONS=off` for a plain, unmoving indicator.

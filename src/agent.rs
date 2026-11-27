@@ -759,7 +759,8 @@ fn render_change(summary: &str, diff: &str, colors: bool) -> String {
 /// A line read from the terminal.
 enum Line {
   Text(String),
-  /// Ctrl+C.
+  /// Ctrl+C. Only the Unix terminal reader produces it.
+  #[cfg_attr(not(unix), allow(dead_code))]
   Interrupted,
   /// Ctrl+D on an empty line, or the terminal went away.
   Eof,
@@ -888,6 +889,7 @@ impl Terminal {
 }
 
 /// Removes the last UTF-8 character; false when `line` was empty.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn pop_char(line: &mut Vec<u8>) -> bool {
   let Some(last) = line.iter().rposition(|&b| b & 0xc0 != 0x80) else {
     return !std::mem::take(line).is_empty();
