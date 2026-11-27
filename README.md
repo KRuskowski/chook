@@ -66,7 +66,7 @@ cargo install --git https://github.com/KRuskowski/chook
 
 ## Quick start
 
-Set the API key of a provider you have, then ask:
+Run `chook --login`, pick your provider and paste its API key (it is checked, then kept in your system's keyring or a private file). Or set the API key of a provider you have, then ask:
 
 ```sh
 export OPENAI_API_KEY=sk-...        # or MISTRAL_API_KEY, GEMINI_API_KEY, ...

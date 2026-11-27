@@ -78,6 +78,17 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ("/retry", "", "drop the last answer and ask again"),
   ("/usage", "", "spend and budget of the key"),
   (
+    "/login",
+    "[provider]",
+    "enter an API key, keep it, and switch to that provider (also /api)",
+  ),
+  ("/api", "[provider]", ""),
+  (
+    "/logout",
+    "[provider]",
+    "remove a stored API key (asks first)",
+  ),
+  (
     "/save",
     "[file]",
     "save the conversation as a Markdown file",
@@ -173,6 +184,8 @@ enum Command {
   Agents,
   Merge(String),
   Drop(String),
+  Login(Option<String>),
+  Logout(Option<String>),
   Exit,
 }
 
@@ -272,6 +285,13 @@ fn parse_command(text: &str) -> Input {
         "use {name} NAME with the name of a helper (see /agents)"
       )),
     },
+    "/login" | "/api" | "/logout" => match arg {
+      Some(a) if a.contains(char::is_whitespace) => Input::Invalid(format!(
+        "use {name} or {name} PROVIDER (see chook --providers)"
+      )),
+      arg if name == "/logout" => Input::Command(Command::Logout(arg)),
+      arg => Input::Command(Command::Login(arg)),
+    },
     "/exit" | "/quit" => plain(Command::Exit),
     _ => Input::Invalid(unknown_command(name)),
   }
@@ -342,15 +362,25 @@ enum ModelState {
 }
 
 struct Models {
-  client: Client,
+  client: Mutex<Client>,
   state: Mutex<ModelState>,
 }
 
 impl Models {
   fn new(client: Client) -> Models {
     Models {
-      client,
+      client: Mutex::new(client),
       state: Mutex::new(ModelState::Idle),
+    }
+  }
+
+  /// Forgets the list and asks `client` from now on (after /login).
+  fn reset(&self, client: Client) {
+    *self.client.lock().unwrap() = client;
+    if let ModelState::Loading(handle) =
+      std::mem::replace(&mut *self.state.lock().unwrap(), ModelState::Idle)
+    {
+      handle.abort();
     }
   }
 
@@ -375,7 +405,7 @@ impl Models {
         }
         ModelState::Loading(handle) => handle,
         ModelState::Idle | ModelState::Failed(_) => {
-          let client = self.client.clone();
+          let client = self.client.lock().unwrap().clone();
           tokio::spawn(async move {
             client.models().await.map_err(|e| format!("{e:#}"))
           })
@@ -927,6 +957,8 @@ impl Repl {
       Command::Agents => self.agents(),
       Command::Merge(name) => self.merge(name),
       Command::Drop(name) => self.drop_helper(name),
+      Command::Login(name) => self.login(name).await,
+      Command::Logout(name) => self.logout(name),
       Command::Exit => {}
     }
   }
@@ -1012,6 +1044,85 @@ impl Repl {
         }
         print_error(&e);
       }
+    }
+  }
+
+  /// True while the kernel lock of agent mode is on: the config folder
+  /// cannot be written then.
+  fn locked(&self) -> bool {
+    self.session.agent.as_ref().is_some_and(|a| a.lock.active())
+  }
+
+  /// `/login [provider]` and `/api`: runs the login flow between two
+  /// input lines, then continues the conversation with the new provider.
+  async fn login(&mut self, wanted: Option<String>) {
+    let file = match config::current_or_first_file_config() {
+      Ok(file) => file,
+      Err(e) => return print_error(&e),
+    };
+    let env = crate::login::Env::system(&file, self.locked());
+    let watch = crate::login::watch_ctrl_c(false);
+    let result = crate::login::login(
+      &file,
+      wanted.as_deref(),
+      &mut crate::login::Terminal,
+      &env,
+    )
+    .await;
+    watch.abort();
+    match result {
+      Ok(Some(done)) => self.switch_provider(done.provider),
+      Ok(None) => note("nothing was changed"),
+      Err(e) => print_error(&e),
+    }
+  }
+
+  /// Continues the conversation with `provider` and its key.
+  fn switch_provider(&mut self, provider: config::Provider) {
+    let client = match Client::new(&provider) {
+      Ok(client) => client,
+      Err(e) => return print_error(&e),
+    };
+    self.models.reset(client.clone());
+    self.session.client = client;
+    match &provider.model {
+      Some(model) => self.session.model = model.clone(),
+      None => warn(format!(
+        "{} has no default model; still using the name {} (pick one with \
+         /model, /models lists them)",
+        provider.name, self.session.model
+      )),
+    }
+    self.conv.provider = provider.name.clone();
+    self.session.provider = provider;
+    note(format!(
+      "now chatting with {} via {}",
+      self.session.model, self.session.provider.name
+    ));
+  }
+
+  /// `/logout [provider]`.
+  fn logout(&mut self, wanted: Option<String>) {
+    let file = match config::current_or_first_file_config() {
+      Ok(file) => file,
+      Err(e) => return print_error(&e),
+    };
+    let env = crate::login::Env::system(&file, self.locked());
+    let removed = tokio::task::block_in_place(|| {
+      crate::login::logout(
+        &file,
+        wanted.as_deref(),
+        &mut crate::login::Terminal,
+        &env,
+        true,
+      )
+    });
+    match removed {
+      Ok(true) if wanted.as_deref() == Some(&self.session.provider.name) => {
+        note("this chat keeps using the key until you leave")
+      }
+      Ok(_) => {}
+      Err(e) => print_error(&e),
     }
   }
 
@@ -1281,6 +1392,21 @@ mod tests {
     assert!(matches!(parse_input("/drop a b"), Input::Invalid(_)));
     assert_eq!(parse_input("/exit"), cmd(Command::Exit));
     assert_eq!(parse_input("/quit"), cmd(Command::Exit));
+    assert_eq!(parse_input("/login"), cmd(Command::Login(None)));
+    assert_eq!(
+      parse_input("/login mistral"),
+      cmd(Command::Login(Some("mistral".into())))
+    );
+    assert_eq!(
+      parse_input("/api work"),
+      cmd(Command::Login(Some("work".into())))
+    );
+    assert_eq!(parse_input("/logout"), cmd(Command::Logout(None)));
+    assert_eq!(
+      parse_input("/logout work"),
+      cmd(Command::Logout(Some("work".into())))
+    );
+    assert!(matches!(parse_input("/login a b"), Input::Invalid(_)));
   }
 
   #[test]

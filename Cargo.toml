@@ -24,6 +24,10 @@ futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
 indicatif = "0.18.6"
+# The system credential store: Secret Service (Linux, through libdbus,
+# built from source so release builds stay static), Windows Credential
+# Manager, macOS Keychain.
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
 rustyline = { version = "17", features = ["with-file-history", "derive"] }
@@ -33,14 +37,20 @@ similar = "3.2.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 toml = "1.2.3"
+toml_edit = "0.25.21"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Asks the session bus whether a Secret Service is running, without
+# starting one (see keystore.rs). Same libdbus as keyring's.
+dbus = { version = "0.9.12", features = ["vendored"] }
 landlock = "0.4.8"
 
 [target."cfg(windows)".dependencies]
+# Reading the key without echo in the Windows console (Unix uses termios).
+rpassword = "7.5.5"
 enable-ansi-support = "0.3.1"
 
 [dev-dependencies]
