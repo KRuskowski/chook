@@ -70,8 +70,30 @@ pub const VERBS: &[&str] = &[
 /// A verb chosen at random (std's per-process random hash seed is enough;
 /// no need for a random-number crate).
 pub fn random() -> &'static str {
-  let n = RandomState::new().hash_one(std::time::SystemTime::now());
-  VERBS[(n % VERBS.len() as u64) as usize]
+  VERBS[pick(VERBS.len())]
+}
+
+/// A random index below `n`. With `CHOOK_SEED` set (for demos and
+/// recordings), the same sequence of picks every run.
+pub fn pick(n: usize) -> usize {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static CALLS: AtomicU64 = AtomicU64::new(0);
+  let seed = std::env::var("CHOOK_SEED")
+    .ok()
+    .and_then(|s| s.trim().parse::<u64>().ok());
+  let x = match seed {
+    Some(seed) => {
+      let call = CALLS.fetch_add(1, Ordering::Relaxed);
+      // splitmix64: a fixed, well-spread sequence from the seed.
+      let mut z = seed
+        .wrapping_add(call.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+      z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+      z ^ (z >> 31)
+    }
+    None => RandomState::new().hash_one(std::time::SystemTime::now()),
+  };
+  (x % n.max(1) as u64) as usize
 }
 
 #[cfg(test)]

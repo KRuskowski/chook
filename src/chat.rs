@@ -14,6 +14,8 @@ use crate::client::{Budget, Client, Event, Message, Options, ToolCall};
 use crate::config::Provider;
 use crate::render::Renderer;
 use crate::theme;
+use crate::ui;
+use crate::wrap::Wrap;
 
 /// After this long without an answer, the spinner explains why.
 const SLOW_AFTER: Duration = Duration::from_secs(6);
@@ -98,23 +100,43 @@ pub fn stderr_colors() -> bool {
 }
 
 enum Output {
-  Pretty(Box<Renderer<std::io::Stdout>>),
+  /// On a terminal: Markdown styling, margins and the `● ` marker.
+  /// `started` once the first text arrived.
+  Pretty {
+    renderer: Box<Renderer<std::io::Stdout>>,
+    started: bool,
+  },
+  /// Exactly as received.
   Plain(std::io::Stdout),
 }
 
 impl Output {
   fn new(raw: bool) -> Output {
     let out = std::io::stdout();
-    if !raw && stdout_colors() {
-      Output::Pretty(Box::new(Renderer::new(out)))
-    } else {
-      Output::Plain(out)
+    if raw || !ui::stdout_layout() {
+      return Output::Plain(out);
+    }
+    let colors = stdout_colors();
+    let mut renderer =
+      Renderer::with_layout(out, Box::new(ui::columns), colors);
+    let bullet = ui::paint(theme::current().heading, ui::BULLET, colors);
+    renderer.set_block(&format!("{bullet} "), "  ");
+    Output::Pretty {
+      renderer: Box::new(renderer),
+      started: false,
     }
   }
 
   fn write(&mut self, text: &str) -> std::io::Result<()> {
     match self {
-      Output::Pretty(r) => r.feed(text),
+      Output::Pretty { renderer, started } => {
+        if !*started {
+          *started = true;
+          ui::gap();
+          ui::wrote();
+        }
+        renderer.feed(text)
+      }
       Output::Plain(out) => {
         out.write_all(text.as_bytes())?;
         out.flush()
@@ -124,7 +146,7 @@ impl Output {
 
   fn finish(&mut self, wrote: &str) -> std::io::Result<()> {
     match self {
-      Output::Pretty(r) => r.finish(),
+      Output::Pretty { renderer, .. } => renderer.finish(),
       Output::Plain(out) => {
         if !wrote.is_empty() && !wrote.ends_with('\n') {
           writeln!(out)?;
@@ -184,6 +206,7 @@ pub async fn run_turn_with(
 
   let mut out = Output::new(opts.raw);
   let mut in_reasoning = false;
+  let mut reasoning: Option<Wrap<std::io::Stderr>> = None;
   loop {
     let event = tokio::select! {
       e = stream.next() => e,
@@ -206,8 +229,23 @@ pub async fn run_turn_with(
         if opts.show_reasoning {
           spinner.clear();
           in_reasoning = true;
-          let mut err = std::io::stderr();
-          write!(err, "{}{text}{Reset}", theme::current().dim)?;
+          let dim = theme::current().dim;
+          let err = reasoning.get_or_insert_with(|| {
+            if ui::stderr_layout() {
+              ui::gap();
+              ui::wrote();
+              let mut w = Wrap::new(
+                std::io::stderr(),
+                Box::new(ui::columns),
+                stderr_colors(),
+              );
+              w.set_block("  ", "  ");
+              w
+            } else {
+              Wrap::passthrough(std::io::stderr())
+            }
+          });
+          write!(err, "{dim}{text}{Reset}")?;
           err.flush()?;
         } else {
           spinner.set_note("thinking");
@@ -217,7 +255,13 @@ pub async fn run_turn_with(
         spinner.clear();
         if in_reasoning {
           in_reasoning = false;
-          eprintln!("\n");
+          match reasoning.take() {
+            Some(mut w) if w.active() => {
+              w.write_all(b"\n")?;
+              w.finish()?;
+            }
+            _ => eprintln!("\n"),
+          }
         }
         out.write(&text)?;
         turn.content.push_str(&text);
@@ -265,21 +309,27 @@ pub async fn print_usage(client: &Client) -> Result<()> {
       let frac = (info.spend / max).clamp(0.0, 1.0);
       let filled = (frac * 20.0).round() as usize;
       let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-      println!(
-        "{name}: {} of ${max:.2}{}  {bar} {:.0}%",
-        format_cost(info.spend),
-        info
-          .budget_duration
-          .as_deref()
-          .map(|d| format!(" per {d}"))
-          .unwrap_or_default(),
-        frac * 100.0
+      ui::print_text(
+        &format!(
+          "{name}: {} of ${max:.2}{}  {bar} {:.0}%",
+          format_cost(info.spend),
+          info
+            .budget_duration
+            .as_deref()
+            .map(|d| format!(" per {d}"))
+            .unwrap_or_default(),
+          frac * 100.0
+        ),
+        "",
       );
     }
-    _ => println!("{name}: {} spent, no budget limit", info.spend),
+    _ => ui::print_text(
+      &format!("{name}: {} spent, no budget limit", info.spend),
+      "",
+    ),
   }
   if let Some(reset) = info.budget_reset_at.as_deref() {
-    println!("resets {}", reset.get(..10).unwrap_or(reset));
+    ui::print_text(&format!("resets {}", reset.get(..10).unwrap_or(reset)), "");
   }
   Ok(())
 }
@@ -317,12 +367,11 @@ pub fn print_footer(session: &Session, turn: &Turn) {
   if session.turn.quiet || !std::io::stderr().is_terminal() {
     return;
   }
-  let text = footer_text(&session.model, turn);
-  if stderr_colors() {
-    eprintln!("{}{text}{Reset}", theme::current().dim);
-  } else {
-    eprintln!("{text}");
+  let mut text = footer_text(&session.model, turn);
+  if turn.interrupted && crate::fun::enabled() && ui::stderr_layout() {
+    text.push_str("  BAWK!");
   }
+  ui::eline(theme::current().dim, &text);
 }
 
 #[cfg(test)]

@@ -128,11 +128,27 @@ A section named after a built-in preset (for example `[providers.openai]`) chang
 
 ## Interactive chat
 
-Run `chook` without a question to start a chat, or add `-i` to keep chatting after a one-shot answer. Inside the chat:
+Run `chook` without a question to start a chat, or add `-i` to keep chatting after a one-shot answer.
+
+```
+ › what is a chook?
+
+ ● Australian slang for a chicken.
+ gemini · 12→9 tokens · $0.00002 · 0.8s
+
+ ╭──────────────────────────────────────────────────────────╮
+ │ > Ask anything · /help for commands                      │
+ ╰──────────────────────────────────────────────────────────╯
+  (•> gemini · work · chat · session $0.00002 · eggs laid: 1
+```
+
+You type into the box at the bottom; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model and provider, whether the model may change files (`chat`, `agent · asks before edits`, `agent · auto-approve`, `agent · read-only`), helper agents at work, and what the key and this session have spent. Inside the chat:
 
 | Command | What it does |
 |---|---|
-| `/model <name>` | switch to another model |
+| `/model` | pick another model from a list (type to filter, Enter to choose) |
+| `/model <name>` | switch to that model directly |
+| `/theme` | pick another colour theme; it applies from the next answer on |
 | `/clear` | start a fresh conversation |
 | `/retry` | ask for a new answer to the last question |
 | `/save` | save the conversation |
@@ -140,7 +156,11 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
 | `/agent` | show or toggle agent mode (when started with `-a`) |
 | `/help` | list all commands |
 
-Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the prompt for you to send.
+Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the box for you to send. Up and Down bring back earlier messages, Ctrl+R searches them, Tab completes commands and model names, Ctrl+C empties the box, Ctrl+L clears the screen, and Ctrl+D leaves.
+
+There is some poultry: a chick hatches when the chat starts, a small chicken in the status line dozes off when you leave it alone and cheers when an answer arrives, helper agents are counted as chicks, and `/cluck` has a chicken fact. Set `fun = false` in the settings file (or `CHOOK_ANIMATIONS=off`) to keep it all quiet. `CHOOK_SEED=1` makes the silly words and facts repeat the same way every run, for demos and recordings.
+
+When the output is not a terminal (piped into a file or another program), answers are printed exactly as before: plain text, no margins, no markers.
 
 ## Agent mode
 

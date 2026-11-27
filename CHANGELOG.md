@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A new look for the chat. You type into a framed box at the bottom of the window, with a status line underneath showing the model, whether the model may change files, helper agents at work, and what your key and this session have spent so far. The box grows as you type longer messages.
+- Answers no longer touch the edges of the window: everything keeps one column of space on the left and right, and long lines wrap between words. Continued lines of a list item or quote stay neatly indented, and long code lines are cut at the edge instead of running off.
+- Every part of the conversation is marked: your message is repeated above the answer with a `›`, each answer starts with a `●`, and each file the model reads or changes gets its own `●` line with the result underneath.
+- `/model` without a name opens a list of the available models to choose from. Type a few letters to narrow it down, use the arrow keys, press Enter to pick, or Escape to keep the current one. `/theme` works the same way for colour themes, and the new theme applies straight away.
+- Pasting several lines into the box keeps them together instead of sending the first line on its own. Shift+Enter starts a new line in terminals that tell it apart from Enter, Ctrl+L clears the screen, and keys typed while an answer is arriving no longer scribble over it.
+- A bit of poultry: a chick hatches when the chat starts (any key skips it), a small chicken in the status line nods off when left alone, cheers after an answer and looks dizzy after an error, helper agents are counted as chicks, and the status line keeps count of the eggs laid today (one per answer). Stopping an answer with Ctrl+C gets a "BAWK!". `/cluck` tells a chicken fact. All of it can be switched off with `fun = false` in the settings file or `CHOOK_ANIMATIONS=off`.
+- For demos and recordings, `CHOOK_SEED=1` (any number) makes the silly words and facts come out the same way every time.
+- When chook's output goes into a file or another program, it is exactly as before: plain text without margins or markers.
+
 - Colours now also work in the classic Windows console window, not just in Windows Terminal.
 - While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
 - Work chook does itself, such as fetching the list of models, shows a moving line while it runs and a ✓ or ✗ when it is done.
