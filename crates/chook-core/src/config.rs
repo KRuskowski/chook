@@ -2157,7 +2157,7 @@ auth = \"none\"
 
   #[test]
   fn permission_examples_in_the_docs_parse() {
-    let doc = include_str!("../docs/permissions.md");
+    let doc = include_str!("../../../docs/permissions.md");
     let blocks: Vec<&str> = doc
       .split("```toml\n")
       .skip(1)
@@ -2173,7 +2173,7 @@ auth = \"none\"
 
   #[test]
   fn documented_examples_parse() {
-    let doc = include_str!("../docs/providers.md");
+    let doc = include_str!("../../../docs/providers.md");
     let blocks: Vec<&str> = doc
       .split("```toml\n")
       .skip(1)

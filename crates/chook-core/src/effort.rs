@@ -9,10 +9,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use anstyle::Style;
 use serde::{Deserialize, Serialize};
-
-use crate::theme::Theme;
 
 #[derive(
   Debug,
@@ -88,12 +85,6 @@ impl Effort {
   /// `▂▄▆ high`.
   pub fn meter(self) -> String {
     format!("{} {}", self.bars(), self.name())
-  }
-
-  /// The meter's colour, from the theme: lime for low over khaki and
-  /// orange to coral, bold at `max`.
-  pub fn style(self, t: &Theme) -> Style {
-    t.ui.effort[self as usize]
   }
 
   /// `level` moved to what `supported` offers: the level itself, else the
@@ -193,19 +184,5 @@ mod tests {
       letters(&[Effort::Low, Effort::Medium, Effort::High]),
       "l·m·h"
     );
-  }
-
-  #[test]
-  fn colours_go_from_lime_to_coral() {
-    use anstyle::{Color, Effects, RgbColor};
-    // The default theme, psychotropic.
-    let t = crate::theme::current();
-    let fg = |e: Effort| e.style(t).get_fg_color();
-    let rgb = |r, g, b| Some(Color::Rgb(RgbColor(r, g, b)));
-    assert_eq!(fg(Effort::Low), rgb(0x99, 0xda, 0x3d));
-    assert_eq!(fg(Effort::Medium), rgb(0xf9, 0xcb, 0x52));
-    assert_eq!(fg(Effort::High), rgb(0xde, 0x93, 0x5f));
-    assert_eq!(fg(Effort::XHigh), rgb(0xf0, 0x94, 0x79));
-    assert!(Effort::Max.style(t).get_effects().contains(Effects::BOLD));
   }
 }

@@ -7,7 +7,7 @@
 #
 # The binary is static, so one package installs on every Debian and Ubuntu
 # release. The package contents are listed under [package.metadata.deb] in
-# Cargo.toml; the Debian copyright file is packaging/deb/copyright.
+# crates/chook/Cargo.toml; the Debian copyright file is packaging/deb/copyright.
 #
 # Needs cargo-deb, cargo-zigbuild and zig (scripts/install-release-tools.sh
 # puts them into target/tools/).
@@ -58,7 +58,8 @@ main() {
     build_target "${target}"
     # The binary is already stripped by the release profile, and the host's
     # strip cannot handle other architectures.
-    cargo deb --no-build --no-strip --target "${target}" --output dist/
+    cargo deb -p chook --no-build --no-strip --target "${target}" \
+      --output dist/
   done
 }
 

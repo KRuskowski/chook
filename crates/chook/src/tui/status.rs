@@ -69,7 +69,7 @@ impl Status {
     let part = |rank, style, text: String| Part { rank, style, text };
     let mut parts = vec![part(10, t.heading, self.model.clone())];
     if let Some(e) = self.effort {
-      parts.push(part(9, e.style(t), e.meter()));
+      parts.push(part(9, crate::theme::effort_style(e, t), e.meter()));
     }
     if !self.provider.is_empty() {
       parts.push(part(1, t.dim, self.provider.clone()));

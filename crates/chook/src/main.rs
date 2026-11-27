@@ -1,38 +1,24 @@
 //! chook: talk to LLMs from the terminal through any OpenAI-compatible API
 //! or the Claude Messages API.
 
+use chook_core::{
+  audit, client, config, editor, effort, keystore, lockdown, login, models,
+  permissions, providers, sandbox, settings, store, supervisor, tools, trace,
+  workspace,
+};
+
 mod agent;
 mod anim;
-mod anthropic;
-mod audit;
 mod chat;
-mod client;
-mod config;
-mod editor;
-mod effort;
 mod fun;
 mod helpers;
-mod keystore;
-mod lockdown;
-mod login;
-mod models;
 mod nvim_theme;
-mod permissions;
-mod presets;
-mod providers;
 mod render;
 mod repl;
-mod sandbox;
-mod settings;
-mod store;
-mod supervisor;
 mod theme;
-mod tools;
-mod trace;
 mod tui;
 mod ui;
 mod verbs;
-mod workspace;
 mod wrap;
 
 use std::io::{IsTerminal, Read};

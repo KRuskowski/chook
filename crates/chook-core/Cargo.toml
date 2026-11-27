@@ -1,0 +1,44 @@
+[package]
+name = "chook-core"
+description = "The engine of chook: providers, the chat and agent loop, file tools, sandbox and helper agents"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+chook-protocol.workspace = true
+anstyle.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+ignore.workspace = true
+keyring.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus.workspace = true
+landlock.workspace = true
+
+[target."cfg(windows)".dependencies]
+rpassword.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

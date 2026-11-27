@@ -1,0 +1,146 @@
+[package]
+name = "chook"
+description = "Terminal client for any OpenAI-compatible LLM API"
+readme = "../../README.md"
+keywords = ["llm", "openai", "chat", "cli", "terminal"]
+categories = ["command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+chook-core.workspace = true
+chook-protocol.workspace = true
+anstyle.workspace = true
+anyhow.workspace = true
+arboard.workspace = true
+chrono.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+clap_mangen.workspace = true
+crossterm.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+indicatif.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syntect.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target."cfg(windows)".dependencies]
+enable-ansi-support.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+
+# Restricts its own process with Landlock, so it runs without the test
+# harness as a single-threaded binary.
+[[test]]
+name = "landlock"
+harness = false
+
+[build-dependencies]
+embed-resource.workspace = true
+
+# Debian package, built by scripts/package-deb.sh with cargo-deb from the
+# static musl binary. The generated files come from scripts/lib.sh
+# (generate_assets); cargo-deb gzips the man page and the changelog.
+[package.metadata.deb]
+maintainer = "Karl Ruskowski <khruskowski@gmail.com>"
+# Already in the Debian (DEP-5) format, so cargo-deb installs it as is.
+license-file = "../../packaging/deb/copyright"
+section = "utils"
+priority = "optional"
+# The binary is static. TLS uses the system's root certificates
+# (rustls-platform-verifier reads /etc/ssl/certs).
+depends = "ca-certificates"
+changelog = "../../target/generated/changelog.Debian"
+extended-description = """\
+chook talks to any service that speaks the OpenAI chat completions \
+interface: OpenAI, Anthropic, Google Gemini, Mistral, DeepSeek, Groq, xAI, \
+OpenRouter, Together AI, a local Ollama, or a company gateway. Ask a single \
+question from the shell, pipe text into it, or chat interactively with \
+Markdown rendering and syntax highlighting. The model can read and edit \
+the files of the folder chook runs in; modes and rules decide what needs \
+your approval, and on Linux the kernel locks chook into that folder."""
+assets = [
+  ["target/release/chook", "usr/bin/", "755"],
+  ["../../target/generated/chook.1", "usr/share/man/man1/", "644"],
+  [
+    "../../target/generated/completions/chook.bash",
+    "usr/share/bash-completion/completions/chook",
+    "644",
+  ],
+  [
+    "../../target/generated/completions/_chook",
+    "usr/share/zsh/vendor-completions/",
+    "644",
+  ],
+  [
+    "../../target/generated/completions/chook.fish",
+    "usr/share/fish/vendor_completions.d/",
+    "644",
+  ],
+  ["../../CHANGELOG.md", "usr/share/doc/chook/changelog", "644"],
+  [
+    "../../packaging/deb/lintian-overrides",
+    "usr/share/lintian/overrides/chook",
+    "644",
+  ],
+  ["../../README.md", "usr/share/doc/chook/", "644"],
+  # App menu entry (opens chook in a terminal) and its icon.
+  ["../../packaging/linux/chook.desktop", "usr/share/applications/", "644"],
+  [
+    "../../packaging/icons/chook.svg",
+    "usr/share/icons/hicolor/scalable/apps/chook.svg",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-16.png",
+    "usr/share/icons/hicolor/16x16/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-24.png",
+    "usr/share/icons/hicolor/24x24/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-32.png",
+    "usr/share/icons/hicolor/32x32/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-48.png",
+    "usr/share/icons/hicolor/48x48/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-64.png",
+    "usr/share/icons/hicolor/64x64/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-128.png",
+    "usr/share/icons/hicolor/128x128/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-256.png",
+    "usr/share/icons/hicolor/256x256/apps/chook.png",
+    "644",
+  ],
+  [
+    "../../packaging/icons/png/chook-512.png",
+    "usr/share/icons/hicolor/512x512/apps/chook.png",
+    "644",
+  ],
+]

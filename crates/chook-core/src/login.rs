@@ -25,11 +25,11 @@ use std::sync::Arc;
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::{Context, Result, bail};
 
-use crate::chat::stderr_colors;
 use crate::client::{Client, KeyCheck};
 use crate::config::{self, Auth, FileConfig, ProviderDef, StoredKey};
 use crate::config::{KeySource, Provider};
 use crate::keystore::{self, Place, Store};
+use crate::term::stderr_colors;
 
 /// The last entry of the provider list.
 pub const OTHER_SERVER: &str = "another OpenAI-compatible server…";

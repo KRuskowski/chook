@@ -57,7 +57,7 @@ pub const EXTENSION: &str = "tmTheme";
 
 /// psychotropic.nvim by Karl Ruskowski (MIT), converted with
 /// `chook --import-theme nvim:psychotropic`.
-const PSYCHOTROPIC: &str = include_str!("../themes/psychotropic.tmTheme");
+const PSYCHOTROPIC: &str = include_str!("../../../themes/psychotropic.tmTheme");
 
 /// Where a built-in theme comes from.
 enum Source {
@@ -217,6 +217,12 @@ impl Palette {
 
 /// The active theme: the one [`install`]ed at startup or [`switch`]ed to
 /// later, else [`DEFAULT`].
+/// The colour of an effort meter, from the theme: lime for low over khaki
+/// and orange to coral, bold at `max`.
+pub fn effort_style(e: crate::effort::Effort, t: &Theme) -> Style {
+  t.ui.effort[e as usize]
+}
+
 pub fn current() -> &'static Theme {
   if let Some(theme) = *ACTIVE.read().expect("theme lock") {
     return theme;
@@ -699,6 +705,25 @@ fn print_list(flag: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn colours_go_from_lime_to_coral() {
+    use anstyle::{Color, Effects, RgbColor};
+    // The default theme, psychotropic.
+    let t = current();
+    use crate::effort::Effort;
+    let fg = |e: Effort| effort_style(e, t).get_fg_color();
+    let rgb = |r, g, b| Some(Color::Rgb(RgbColor(r, g, b)));
+    assert_eq!(fg(Effort::Low), rgb(0x99, 0xda, 0x3d));
+    assert_eq!(fg(Effort::Medium), rgb(0xf9, 0xcb, 0x52));
+    assert_eq!(fg(Effort::High), rgb(0xde, 0x93, 0x5f));
+    assert_eq!(fg(Effort::XHigh), rgb(0xf0, 0x94, 0x79));
+    assert!(
+      effort_style(Effort::Max, t)
+        .get_effects()
+        .contains(Effects::BOLD)
+    );
+  }
 
   fn fg(s: Style) -> Option<Color> {
     s.get_fg_color()

@@ -13,18 +13,7 @@
 //! It needs network access for the HTTPS check; set `CHOOK_TEST_OFFLINE=1`
 //! to skip that part.
 
-// The included modules are only partly used here, and their unit test
-// modules are compiled without their #[test] functions.
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/lockdown.rs"]
-mod lockdown;
-#[path = "../src/sandbox.rs"]
-mod sandbox;
-#[path = "../src/tools.rs"]
-mod tools;
+use chook_core::{audit, lockdown, sandbox, tools};
 
 use std::process::ExitCode;
 

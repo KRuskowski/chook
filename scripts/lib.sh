@@ -94,7 +94,7 @@ build_target() {
     RC_x86_64_pc_windows_gnu="$(find_windres)"
     export RC_x86_64_pc_windows_gnu
   fi
-  cargo zigbuild --release --locked --target "$1"
+  cargo zigbuild --release --locked -p chook --target "$1"
 }
 
 # Writes the man page and the shell completions to GENERATED_DIR, using

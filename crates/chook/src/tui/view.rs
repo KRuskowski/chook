@@ -358,7 +358,7 @@ pub fn picker_row(
     row.push(style, badge);
     row.push(Style::new(), format!("{}  ", pad(badge, TIER_W)));
     let meter = match item.effort() {
-      Some(e) => (e.style(t), e.meter()),
+      Some(e) => (crate::theme::effort_style(e, t), e.meter()),
       None => (t.dim, "–".to_string()),
     };
     row.push(meter.0, meter.1.clone());

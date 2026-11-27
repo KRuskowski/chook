@@ -36,7 +36,7 @@ else
 fi
 
 if [[ -z ${CHOOK_BIN:-} ]]; then
-  cargo build --release --manifest-path "$repo/Cargo.toml"
+  cargo build --release -p chook --manifest-path "$repo/Cargo.toml"
   CHOOK_BIN=$repo/target/release/chook
 fi
 

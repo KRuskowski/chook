@@ -121,7 +121,7 @@ Use the `aarch64-linux` archive on ARM64 machines. Make sure `~/.local/bin` is o
 On any platform with Rust 1.91 or newer, including macOS:
 
 ```sh
-cargo install --git https://github.com/KRuskowski/chook
+cargo install --git https://github.com/KRuskowski/chook chook
 ```
 
 ## Quick start
@@ -322,9 +322,18 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 ## Building from source
 
 ```sh
-cargo build --release          # binary in target/release/chook
-cargo test
+cargo build --release              # binary in target/release/chook
+cargo install --path crates/chook  # or build and install it
+cargo test --workspace
 ```
+
+The repository is a Cargo workspace of three crates:
+
+- `crates/chook-protocol`: the types of the engine protocol (JSON-RPC over stdio), the only crate a program that drives chook needs;
+- `crates/chook-core`: the engine (providers, the chat and agent loop, file tools, permissions, sandbox, helper agents);
+- `crates/chook`: the `chook` program (command line, terminal UI, `chook serve`).
+
+[docs/architecture.md](docs/architecture.md) shows how they fit together.
 
 `scripts/release.sh` builds the Linux (static musl) and Windows release archives from a Linux machine; the comment at the top of the script lists what it needs.
 

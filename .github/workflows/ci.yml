@@ -33,10 +33,10 @@ jobs:
             --component rustfmt,clippy
           rustup default "${RUST_TOOLCHAIN}"
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The Landlock test reports "SKIPPED" and passes when the kernel does
       # not enforce Landlock.
-      - run: cargo test --locked
+      - run: cargo test --workspace --locked
 
   windows:
     name: build (Windows)
@@ -49,4 +49,4 @@ jobs:
         run: |
           rustup toolchain install "$env:RUST_TOOLCHAIN" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN"
-      - run: cargo build --locked --all-targets
+      - run: cargo build --locked --workspace --all-targets
