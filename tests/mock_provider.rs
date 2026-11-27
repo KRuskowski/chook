@@ -658,7 +658,7 @@ fn agent_reads_a_file_and_sends_the_result_back() {
     stderr(&out)
   );
   assert!(
-    stderr(&out).contains("→ read notes.txt"),
+    stderr(&out).contains("✓ read notes.txt"),
     "{}",
     stderr(&out)
   );

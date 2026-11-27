@@ -1,6 +1,7 @@
 //! chook: talk to LLMs from the terminal through any OpenAI-compatible API.
 
 mod agent;
+mod anim;
 mod audit;
 mod chat;
 mod client;
@@ -16,6 +17,7 @@ mod sandbox;
 mod store;
 mod theme;
 mod tools;
+mod verbs;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -361,8 +363,19 @@ fn start_agent(cli: &Cli) -> Result<Agent> {
 async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
   let client = Client::new(&provider)?;
   if cli.list_models {
-    for name in client.models().await? {
-      println!("{name}");
+    let task =
+      anim::Task::start(&format!("asking {} for its models", provider.name));
+    match client.models().await {
+      Ok(names) => {
+        task.done(&format!("{} models from {}", names.len(), provider.name));
+        for name in names {
+          println!("{name}");
+        }
+      }
+      Err(e) => {
+        task.fail(&format!("{} did not list its models", provider.name));
+        return Err(e);
+      }
     }
   } else {
     chat::print_usage(&client).await?;

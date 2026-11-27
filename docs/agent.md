@@ -24,12 +24,14 @@ The model gets five tools, all working inside the folder (the *root*):
 
 There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, proposes changes and explains; you run what needs running.
 
-Reads go through right away and show up as one dim line each:
+Reads go through right away. Each call shows up as one line that is animated while it runs and then says how it ended (`✓` done, `✗` refused or failed, `–` not applied):
 
 ```
-→ read src/main.rs (lines 1-120)
-→ search /fn parse/ in src
+✓ read src/main.rs (lines 1-120)
+✓ search /fn parse/ in src
 ✗ read /etc/passwd: Access denied: `/etc/passwd` is outside the project folder.
+✓ Edited `src/parse.rs` (+1 -1 lines).
+– src/lib.rs: not applied, declined
 ```
 
 ## Approving changes

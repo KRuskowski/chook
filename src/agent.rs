@@ -15,6 +15,7 @@ use std::io::Write;
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use serde_json::Value;
 
+use crate::anim::Task;
 use crate::chat::{colors_enabled, stderr_colors};
 use crate::client::ToolCall;
 use crate::lockdown::{Level, Report};
@@ -204,6 +205,7 @@ impl Agent {
     let mut ran = Ran::default();
     for call in calls {
       if ran.stopped {
+        skipped(&format!("{}: not run, stopped", describe(call, None)));
         ran.results.push((
           call.id.clone(),
           "Not run: the user stopped this answer before this call.".to_string(),
@@ -219,43 +221,45 @@ impl Agent {
     ran
   }
 
+  /// Runs one call. Each call gets a task line on stderr: animated while
+  /// it is planned or written, then `✓`, `✗` or `–` (not applied). No
+  /// animation runs while the diff is shown and the answer is awaited.
   fn run_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
     let tc = tools::ToolCall {
       id: call.id.clone(),
       name: call.name.clone(),
       arguments: call.arguments.clone(),
     };
+    let task = Task::start(&working_label(call));
     let plan = match self.sandbox.plan(&tc) {
       Ok(plan) => plan,
       Err(err) => {
         let text = err.to_string();
-        warn(&format!(
-          "✗ {}: {}",
-          describe(call, None),
-          first_line(&text)
-        ));
+        task.fail(&format!("{}: {}", describe(call, None), first_line(&text)));
         return text;
       }
     };
     if !plan.needs_approval() {
-      note(&format!("→ {}", describe(call, plan.paths().first())));
-      return self.sandbox.apply(plan);
+      let summary = describe(call, plan.paths().first());
+      let result = self.sandbox.apply(plan);
+      task.done(&summary);
+      return result;
     }
+    // Clears the line before the diff appears.
+    drop(task);
     let summary = plan.summary();
     let diff = plan.diff().unwrap_or("").to_string();
+    let path = plan.paths().first().cloned().unwrap_or_default();
     if self.approve_all {
       show_change(&mut std::io::stderr(), &summary, &diff, stderr_colors());
-      let result = self.sandbox.apply(plan);
-      note(&format!("→ {}", first_line(&result)));
-      return result;
+      return self.write(plan, &path, "");
     }
     let Some(mut tty) = Terminal::open() else {
       show_change(&mut std::io::stderr(), &summary, &diff, stderr_colors());
-      warn(
-        "✗ not applied: there is no terminal to ask on; rerun with --yes \
-         to apply changes without asking",
-      );
-      let path = plan.paths().first().cloned().unwrap_or_default();
+      skipped(&format!(
+        "{path}: not applied, there is no terminal to ask on; rerun with \
+         --yes to apply changes without asking"
+      ));
       self.sandbox.deny(plan, Some(NO_APPROVAL));
       return format!(
         "Not applied: {NO_APPROVAL}. `{path}` was not changed. The user \
@@ -292,33 +296,68 @@ impl Agent {
       other => other,
     };
     match answer {
-      Answer::Yes => {
-        let result = self.sandbox.apply(plan);
-        note(&format!("→ {}", first_line(&result)));
-        result
-      }
+      Answer::Yes => self.write(plan, &path, ""),
       Answer::All => {
         self.approve_all = true;
-        let result = self.sandbox.apply(plan);
-        note(&format!(
-          "→ {} (further changes are applied without asking)",
-          first_line(&result)
-        ));
-        result
+        self.write(plan, &path, " (further changes are applied without asking)")
       }
       Answer::No(reason) => {
-        note("→ declined");
+        skipped(&format!("{path}: not applied, declined"));
         self.sandbox.deny(plan, reason.as_deref())
       }
       Answer::Quit => {
         *stopped = true;
-        note("→ declined; stopping this answer");
+        skipped(&format!("{path}: not applied, stopping this answer"));
         self
           .sandbox
           .deny(plan, Some("the user stopped this answer"))
       }
     }
   }
+
+  /// Applies an approved change behind a task line.
+  fn write(
+    &self,
+    plan: crate::tools::Plan,
+    path: &str,
+    suffix: &str,
+  ) -> String {
+    let task = Task::start(&format!("writing {path}"));
+    let result = self.sandbox.apply(plan);
+    // Success messages are fixed (see `Sandbox::apply`); anything else is
+    // an error that came up while writing.
+    let line = format!("{}{suffix}", first_line(&result));
+    if ["Created ", "Edited ", "Replaced "]
+      .iter()
+      .any(|p| result.starts_with(p))
+    {
+      task.done(&line);
+    } else {
+      task.fail(&line);
+    }
+    result
+  }
+}
+
+/// What a task line says while a call runs, e.g. `reading src/main.rs`.
+fn working_label(call: &ToolCall) -> String {
+  let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+  let path = args["path"]
+    .as_str()
+    .filter(|p| !p.is_empty())
+    .unwrap_or(".");
+  match call.name.as_str() {
+    "read_file" => format!("reading {path}"),
+    "list_files" => format!("listing {path}"),
+    "search" => format!("searching {path}"),
+    "write_file" | "edit_file" => format!("preparing a change to {path}"),
+    name => format!("running {}", clip(name, 64)),
+  }
+}
+
+/// A final `–` line for a call that was not carried out.
+fn skipped(text: &str) {
+  Task::start(text).skip(text);
 }
 
 /// A short description of a call for the dim progress line, e.g.
@@ -389,10 +428,6 @@ fn styled_line(style: Style, text: &str) {
   } else {
     eprintln!("{text}");
   }
-}
-
-fn note(text: &str) {
-  styled_line(theme::current().dim, text);
 }
 
 fn warn(text: &str) {

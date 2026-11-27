@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
+- Work chook does itself, such as fetching the list of models, shows a moving line while it runs and a ✓ or ✗ when it is done.
+- Prefer things still? Set `CHOOK_ANIMATIONS=off` for a plain, unmoving indicator.
 - Ask a question straight from the terminal: `chook "your question"`. The answer appears as it is written, with headings, lists, bold text and colour-highlighted code.
 - Works with any service that speaks the OpenAI interface. Ready-made settings for OpenAI, Anthropic (Claude), Google Gemini, Mistral, DeepSeek, Groq, xAI (Grok), OpenRouter, Together AI and a local Ollama: set the service's key and start asking. Most come with an inexpensive, current model as the default. Anything else, including company gateways, Google Vertex AI and servers on your own machine, can be added in the settings file; docs/providers.md has a ready-to-copy example for each.
 - `chook --providers` shows a tidy table of all services, which ones have a key, and which one chook will use and why (chosen on the command line, by an environment variable, in the settings file, or picked automatically). If nothing is set up yet, it explains the first step. Keys kept in a password manager are not unlocked just to show this list.
