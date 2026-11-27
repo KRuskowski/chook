@@ -7,7 +7,7 @@ chook is a Cargo workspace of three crates and, at run time, up to four kinds of
 | Crate | What it holds | Depends on |
 | --- | --- | --- |
 | `crates/chook-protocol` | The protocol types: JSON-RPC 2.0 envelope, method names, params, results, events. serde only; JSON Schema generation behind the `schema` feature. | serde, serde_json |
-| `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the supervisor and helper workspaces, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
+| `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the memory store (facts kept across sessions, not yet wired into the chat), the supervisor and helper workspaces, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
 | `crates/chook` | The `chook` program: command line, terminal UI (input box, pickers, renderer, spinner, themes, mascot), the approval prompt, `chook serve`, and the hidden `chook __supervisor` entry. | chook-core, chook-protocol |
 
 A desktop app depends on `chook-protocol` only and talks to `chook serve --stdio`; it never links the engine.
@@ -66,7 +66,7 @@ The terminal UI (`crates/chook/src/repl.rs`) is one client of the engine: it par
 | --- | --- | --- |
 | Settings, rules | `~/.config/chook/config.toml`, `.chook/config.toml` in a project | the user; the supervisor (`p` answers, `/login`) |
 | Keys | system keyring or chook's key file | the supervisor while the engine is locked |
-| Conversations, audit log, input history | chook's data folder | the engine |
+| Conversations, audit log, input history, memory database | chook's data folder | the engine |
 | Helper workspaces | `workspaces_dir` | the supervisor (git), each helper (its clone) |
 
 The engine owns its state; clients see it only through commands, results and events. That is what lets a GUI, the terminal UI and later the helper panel and workspace manager share one engine without touching its files.

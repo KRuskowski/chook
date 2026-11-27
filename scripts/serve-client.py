@@ -86,6 +86,7 @@ def approve(event, mode):
 def run_turn(client, text, approve_mode):
   """Sends one message and follows its events until turn_finished."""
   client.send("turn/send", {"text": text})
+  wrote = False
   for msg in client.messages():
     if msg.get("method") != "event":
       if "error" in msg:
@@ -95,8 +96,11 @@ def run_turn(client, text, approve_mode):
     kind = e["type"]
     if kind == "assistant_delta":
       print(e["text"], end="", flush=True)
+      wrote = True
     elif kind == "request_finished":
-      print(flush=True)
+      if wrote:
+        print(flush=True)
+      wrote = False
     elif kind == "tool_finished":
       parts = [p for p in (e.get("title"), e.get("detail")) if p]
       note(f"[{e['outcome']}] {' · '.join(parts)}")
