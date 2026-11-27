@@ -1,10 +1,9 @@
-//! Interactive chat: line editing with history, slash commands, multi-line
-//! input, and conversations that are saved after every answer.
+//! Interactive chat: the input box (see [`crate::tui`]), slash commands,
+//! multi-line input, and conversations that are saved after every answer.
 //!
 //! One-shot questions go through here too, so that `chook "q"` followed by
 //! `chook -c "follow-up"` continues the same conversation.
 
-use std::borrow::Cow;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,16 +12,7 @@ use std::time::Duration;
 
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::{Result, bail};
-use rustyline::completion::{Completer, Pair};
-use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::history::FileHistory;
-use rustyline::validate::{ValidationContext, ValidationResult, Validator};
-use rustyline::{
-  Cmd, ColorMode, CompletionType, ConditionalEventHandler, Config, Context,
-  Editor, Event, EventContext, EventHandler, Helper, Hinter, KeyCode, KeyEvent,
-  Modifiers, RepeatCount,
-};
+use futures_util::FutureExt;
 use tokio::task::JoinHandle;
 
 use crate::agent::MAX_ROUNDS;
@@ -30,7 +20,11 @@ use crate::chat::{self, Session, Turn, stderr_colors, stdout_colors};
 use crate::client::{Client, Message};
 use crate::config;
 use crate::editor::{self, Edited};
+use crate::fun;
 use crate::store::{Conversation, Entry, Store};
+use crate::theme;
+use crate::tui::{self, Hooks, Item, Mode, Picker, Read, Status, Tui};
+use crate::ui;
 
 const DIM: Style = Style::new().effects(Effects::DIMMED);
 const YELLOW: Style =
@@ -38,15 +32,9 @@ const YELLOW: Style =
 const RED: Style = Style::new()
   .fg_color(Some(Color::Ansi(AnsiColor::Red)))
   .effects(Effects::BOLD);
-const PROMPT_MODEL: Style =
-  Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
-const PROMPT_ARROW: Style = Style::new()
-  .fg_color(Some(Color::Ansi(AnsiColor::Magenta)))
-  .effects(Effects::BOLD);
 const COMMAND: Style =
   Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
 
-const PROMPT_END: &str = " ❯ ";
 const BLOCK: &str = "\"\"\"";
 
 /// How long Tab waits for the model list before giving up for now.
@@ -62,7 +50,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   (
     "/model",
     "[name]",
-    "show the model, or switch (the conversation stays)",
+    "switch the model (a list to choose from without a name)",
   ),
   ("/models", "", "list the provider's models"),
   (
@@ -95,6 +83,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ),
   ("/copy", "", "copy the last answer to the clipboard"),
   (
+    "/theme",
+    "[name]",
+    "switch the colour theme (a list without a name)",
+  ),
+  (
     "/agent",
     "[on|off]",
     "agent mode status; off/on stops or resumes offering the file tools",
@@ -110,6 +103,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "review a helper's changes and merge them into the project",
   ),
   ("/drop", "NAME", "delete a helper's workspace (asks first)"),
+  ("/cluck", "", "a chicken fact"),
   ("/exit", "", "leave (also /quit or Ctrl+D)"),
   ("/quit", "", ""),
 ];
@@ -117,7 +111,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 const KEYS: &[(&str, &str)] = &[
   (
     "Alt+Enter",
-    "new line; or start a block with \"\"\" and end it with \"\"\"",
+    "new line (also Shift+Enter where the terminal tells them apart, and \
+     Ctrl+J); or start a block with \"\"\" and end it with \"\"\"",
   ),
   ("Tab", "complete commands, and model names after /model"),
   (
@@ -125,7 +120,8 @@ const KEYS: &[(&str, &str)] = &[
     "edit the input in your text editor ($VISUAL or $EDITOR)",
   ),
   ("Up, Ctrl+R", "earlier input; Ctrl+R searches it"),
-  ("Ctrl+C", "clear the line, or stop an answer"),
+  ("Ctrl+C", "clear the box, or stop an answer"),
+  ("Ctrl+L", "clear the screen"),
   ("Ctrl+D", "leave"),
 ];
 
@@ -186,6 +182,9 @@ enum Command {
   Drop(String),
   Login(Option<String>),
   Logout(Option<String>),
+  Theme(Option<String>),
+  Cluck,
+  Egg,
   Exit,
 }
 
@@ -200,7 +199,7 @@ enum Input {
 }
 
 /// True unless `input` opens a `"""` block that is not closed yet.
-fn input_complete(input: &str) -> bool {
+pub(crate) fn input_complete(input: &str) -> bool {
   match input.trim_start().strip_prefix(BLOCK) {
     Some(rest) => rest.trim_end().ends_with(BLOCK),
     None => true,
@@ -292,6 +291,10 @@ fn parse_command(text: &str) -> Input {
       arg if name == "/logout" => Input::Command(Command::Logout(arg)),
       arg => Input::Command(Command::Login(arg)),
     },
+    "/theme" => Input::Command(Command::Theme(arg)),
+    "/cluck" => plain(Command::Cluck),
+    // Not in the list on purpose.
+    "/egg" => plain(Command::Egg),
     "/exit" | "/quit" => plain(Command::Exit),
     _ => Input::Invalid(unknown_command(name)),
   }
@@ -426,103 +429,41 @@ impl Models {
     };
     result
   }
-}
 
-// Line editor helper: completion, prompt colours, multi-line blocks.
-
-#[derive(Helper, Hinter)]
-struct ReplHelper {
-  models: Arc<Models>,
-}
-
-impl Completer for ReplHelper {
-  type Candidate = Pair;
-
-  fn complete(
-    &self,
-    line: &str,
-    pos: usize,
-    _ctx: &Context<'_>,
-  ) -> rustyline::Result<(usize, Vec<Pair>)> {
-    let models = || {
-      // Runs inside block_in_place (see `read_line`), where blocking on
-      // the runtime is allowed.
-      tokio::runtime::Handle::current()
-        .block_on(self.models.get(COMPLETION_WAIT, false))
-        .unwrap_or_default()
+  /// Starts the request unless the list is there (or failed, unless
+  /// `retry`), without waiting.
+  fn start(&self, retry: bool) {
+    let mut state = self.state.lock().unwrap();
+    let start = match &*state {
+      ModelState::Idle => true,
+      ModelState::Failed(_) => retry,
+      ModelState::Loading(_) | ModelState::Ready(_) => false,
     };
-    let (start, found) = complete_input(line, pos, models);
-    let pairs = found
-      .into_iter()
-      .map(|c| Pair {
-        display: c.clone(),
-        replacement: c,
-      })
-      .collect();
-    Ok((start, pairs))
-  }
-}
-
-impl Highlighter for ReplHelper {
-  fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
-    &'s self,
-    prompt: &'p str,
-    _default: bool,
-  ) -> Cow<'b, str> {
-    match prompt.strip_suffix(PROMPT_END) {
-      Some(model) => Cow::Owned(format!(
-        "{PROMPT_MODEL}{model}{Reset} {PROMPT_ARROW}❯{Reset} "
-      )),
-      None => Cow::Borrowed(prompt),
+    if start {
+      let client = self.client.lock().unwrap().clone();
+      *state = ModelState::Loading(tokio::spawn(async move {
+        client.models().await.map_err(|e| format!("{e:#}"))
+      }));
     }
   }
 
-  fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-    let name = line.split(char::is_whitespace).next().unwrap_or("");
-    if COMMANDS.iter().any(|c| c.0 == name) {
-      Cow::Owned(format!("{COMMAND}{name}{Reset}{}", &line[name.len()..]))
-    } else {
-      Cow::Borrowed(line)
-    }
-  }
-
-  fn highlight_char(
-    &self,
-    line: &str,
-    _pos: usize,
-    _kind: rustyline::highlight::CmdKind,
-  ) -> bool {
-    line.starts_with('/')
-  }
-}
-
-impl Validator for ReplHelper {
-  fn validate(
-    &self,
-    ctx: &mut ValidationContext<'_>,
-  ) -> rustyline::Result<ValidationResult> {
-    Ok(if input_complete(ctx.input()) {
-      ValidationResult::Valid(None)
-    } else {
-      ValidationResult::Incomplete
-    })
-  }
-}
-
-/// Ctrl+G: ends the current read with the input stashed, so the editor
-/// can run outside the line editor's raw terminal mode.
-struct EditorKey(Arc<Mutex<Option<String>>>);
-
-impl ConditionalEventHandler for EditorKey {
-  fn handle(
-    &self,
-    _evt: &Event,
-    _n: RepeatCount,
-    _positive: bool,
-    ctx: &EventContext,
-  ) -> Option<Cmd> {
-    *self.0.lock().unwrap() = Some(ctx.line().to_string());
-    Some(Cmd::Interrupt)
+  /// The list, or the error, once the request has finished; never waits.
+  fn poll(&self) -> Option<Result<Vec<String>, String>> {
+    let mut state = self.state.lock().unwrap();
+    let result = match &mut *state {
+      ModelState::Ready(names) => return Some(Ok(names.clone())),
+      ModelState::Failed(e) => return Some(Err(e.clone())),
+      ModelState::Idle => return None,
+      ModelState::Loading(handle) => match handle.now_or_never()? {
+        Ok(result) => result,
+        Err(e) => Err(format!("cannot list models: {e}")),
+      },
+    };
+    *state = match &result {
+      Ok(names) => ModelState::Ready(names.clone()),
+      Err(e) => ModelState::Failed(e.clone()),
+    };
+    Some(result)
   }
 }
 
@@ -530,11 +471,7 @@ impl ConditionalEventHandler for EditorKey {
 // asked for go to stdout.
 
 fn styled(style: Style, text: impl Display) {
-  if stderr_colors() {
-    eprintln!("{style}{text}{Reset}");
-  } else {
-    eprintln!("{text}");
-  }
+  ui::eline(style, &text.to_string());
 }
 
 fn note(text: impl Display) {
@@ -546,11 +483,8 @@ fn warn(text: impl Display) {
 }
 
 fn print_error(e: &anyhow::Error) {
-  if stderr_colors() {
-    eprintln!("{RED}error:{Reset} {e:#}");
-  } else {
-    eprintln!("error: {e:#}");
-  }
+  let label = ui::paint(RED, "error:", stderr_colors());
+  ui::eprint_text(&format!("{label} {e:#}"));
 }
 
 /// Runs `fut` unless Ctrl+C comes first.
@@ -605,6 +539,14 @@ struct Repl {
   one_shot: bool,
   /// Text to put on the next input line (a question that got no answer).
   prefill: String,
+  /// The input box (interactive chat only).
+  tui: Option<Tui>,
+  /// What this session's answers cost, when the provider says.
+  session_cost: Option<f64>,
+  /// Spend and budget of the key from the last answer's headers.
+  budget: crate::client::Budget,
+  /// Answers today, for the status line.
+  eggs: Option<u64>,
 }
 
 impl Repl {
@@ -649,7 +591,63 @@ impl Repl {
       save_warned: false,
       one_shot,
       prefill: String::new(),
+      tui: None,
+      session_cost: None,
+      budget: crate::client::Budget::default(),
+      eggs: None,
     })
+  }
+
+  /// What the status line under the input box shows.
+  fn status(&self) -> Status {
+    let mode = match &self.session.agent {
+      None => Mode::Chat,
+      Some(a) if !a.enabled => Mode::AgentOff,
+      Some(a) if a.sandbox.access() == crate::sandbox::Access::ReadOnly => {
+        Mode::ReadOnly
+      }
+      Some(a) if a.approve_all => Mode::AutoApprove,
+      Some(_) => Mode::Asks,
+    };
+    Status {
+      model: self.session.model.clone(),
+      provider: self.session.provider.name.clone(),
+      mode,
+      helpers: self.running_helpers(),
+      spend: self.budget.spend,
+      budget: self.budget.max,
+      session_cost: self.session_cost,
+      eggs: self.eggs,
+      fun: fun::enabled(),
+    }
+  }
+
+  /// Helper agents of this session that are queued or running.
+  fn running_helpers(&self) -> usize {
+    match &self.session.agent {
+      Some(agent) => agent.helpers.as_ref().map_or(0, |h| h.busy().len()),
+      None => 0,
+    }
+  }
+
+  /// Notes the cost and budget of an answer for the status line, and lays
+  /// an egg unless the answer was stopped.
+  fn account(&mut self, total: &Turn) {
+    if let Some(cost) = total.cost {
+      *self.session_cost.get_or_insert(0.0) += cost;
+    }
+    if let (Some(spend), Some(max)) = (total.budget.spend, total.budget.max) {
+      self.budget = crate::client::Budget {
+        spend: Some(spend + total.cost.unwrap_or(0.0)),
+        max: Some(max),
+      };
+    }
+    if self.tui.is_some()
+      && !total.interrupted
+      && let Some(store) = &self.store
+    {
+      self.eggs = Some(fun::lay(store.root()));
+    }
   }
 
   fn save(&mut self) {
@@ -780,6 +778,7 @@ impl Repl {
       && (added || total.interrupted)
     {
       chat::print_footer(&self.session, total);
+      self.account(total);
     }
     if added {
       self.save();
@@ -840,99 +839,212 @@ impl Repl {
   }
 
   async fn interact(&mut self) -> Result<()> {
-    let colors = stdout_colors();
-    let config = Config::builder()
-      .auto_add_history(false)
-      .history_ignore_dups(true)?
-      .history_ignore_space(true)
-      .max_history_size(5000)?
-      .completion_type(CompletionType::List)
-      .color_mode(if colors {
-        ColorMode::Enabled
-      } else {
-        ColorMode::Disabled
-      })
-      .build();
-    let mut rl: Editor<ReplHelper, FileHistory> = Editor::with_config(config)?;
-    rl.set_helper(Some(ReplHelper {
-      models: self.models.clone(),
-    }));
-    rl.bind_sequence(
-      KeyEvent(KeyCode::Enter, Modifiers::ALT),
-      EventHandler::Simple(Cmd::Newline),
-    );
-    let to_editor: Arc<Mutex<Option<String>>> = Arc::default();
-    rl.bind_sequence(
-      KeyEvent::ctrl('G'),
-      EventHandler::Conditional(Box::new(EditorKey(to_editor.clone()))),
-    );
-    let history = self.store.as_ref().map(|s| s.root().join("history.txt"));
-    if let Some(path) = &history {
-      // A missing file is normal on first use.
-      let _ = rl.load_history(path);
+    let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if !(stdin_tty && ui::stdout_layout()) {
+      return self.interact_plain().await;
     }
-    let mut history_warned = false;
-    note(format!(
-      "chatting with {} via {} · /help for commands · Ctrl+D to leave",
+    let history = self.store.as_ref().map(|s| s.root().join("history.txt"));
+    let mut tui = Tui::new(history);
+    self.eggs = self.store.as_ref().map(|s| fun::eggs(s.root()));
+    let details = format!(
+      "{} via {} · /help for commands · Ctrl+D to leave",
       self.session.model, self.session.provider.name
-    ));
+    );
+    let kept = tokio::task::block_in_place(|| tui.splash(&details))?;
+    if self.prefill.is_empty() {
+      self.prefill = kept;
+    }
+    self.tui = Some(tui);
     loop {
       // Helpers that finished while the last answer streamed in.
       crate::anim::background_flush();
-      let prompt = format!("{}{PROMPT_END}", self.session.model);
       let prefill = std::mem::take(&mut self.prefill);
-      let line = tokio::task::block_in_place(|| {
-        rl.readline_with_initial(&prompt, (&prefill, ""))
-      });
-      let line = match line {
-        Ok(line) => line,
-        Err(ReadlineError::Interrupted) => {
-          if let Some(text) = to_editor.lock().unwrap().take() {
-            self.prefill = self.open_editor(text);
-          }
+      let read = self
+        .with_tui(|tui, hooks| tui.read(&prefill, hooks))
+        .expect("the input box is set up")?;
+      let line = match read {
+        Read::Line(line) => line,
+        Read::Eof => break,
+        Read::Editor(text) => {
+          tui::set_echo(true);
+          self.prefill = self.open_editor(text);
           continue;
         }
-        Err(ReadlineError::Eof) => break,
-        Err(e) => return Err(e.into()),
       };
-      if !line.trim().is_empty() {
-        let _ = rl.add_history_entry(line.as_str());
-        if let Some(path) = &history {
-          let saved = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| Ok(rl.append_history(path)?));
-          if let Err(e) = saved
-            && !history_warned
-          {
-            warn(format!("cannot save input history: {e:#}"));
-            history_warned = true;
-          }
-        }
+      let input = parse_input(&line);
+      if !matches!(input, Input::Empty) {
+        ui::echo(line.trim_end());
       }
-      match parse_input(&line) {
-        Input::Empty => {}
-        Input::Text(text) => {
-          if let Asked::Error(e) = self.ask_question(text).await {
-            print_error(&e);
-          }
-        }
-        Input::Command(Command::Exit) => break,
-        Input::Command(command) => self.command(command).await,
-        Input::Invalid(msg) => warn(msg),
+      if !self.handle(input).await {
+        break;
+      }
+    }
+    self.tui = None;
+    Ok(())
+  }
+
+  /// Without a terminal (`chook -i` with redirected input or output): one
+  /// message per line, no input box.
+  async fn interact_plain(&mut self) -> Result<()> {
+    note(format!(
+      "chatting with {} via {} · one message per line · Ctrl+D to leave",
+      self.session.model, self.session.provider.name
+    ));
+    let mut pending = String::new();
+    loop {
+      let mut line = String::new();
+      let n =
+        tokio::task::block_in_place(|| std::io::stdin().read_line(&mut line))?;
+      if n == 0 {
+        break;
+      }
+      pending.push_str(&line);
+      if !input_complete(pending.trim_end_matches(['\n', '\r'])) {
+        continue;
+      }
+      let text = std::mem::take(&mut pending);
+      let input = parse_input(text.trim_end_matches(['\n', '\r']));
+      if !self.handle(input).await {
+        break;
       }
     }
     Ok(())
   }
 
+  /// Acts on what the user sent; false to leave.
+  async fn handle(&mut self, input: Input) -> bool {
+    match input {
+      Input::Empty => {}
+      Input::Text(text) => match self.ask_question(text).await {
+        Asked::Answer => self.mascot(true),
+        Asked::Error(e) => {
+          print_error(&e);
+          self.mascot(false);
+        }
+        Asked::Partial | Asked::Nothing => {}
+      },
+      Input::Command(Command::Exit) => return false,
+      Input::Command(command) => self.command(command).await,
+      Input::Invalid(msg) => warn(msg),
+    }
+    true
+  }
+
+  /// The mascot cheers (true) or gets dizzy (false).
+  fn mascot(&mut self, happy: bool) {
+    if let Some(tui) = &mut self.tui {
+      if happy {
+        tui.cheer();
+      } else {
+        tui.stumble();
+      }
+    }
+  }
+
+  /// Runs `f` with the input box and what it needs from the chat; None
+  /// without an input box. Blocking inside is fine.
+  fn with_tui<R>(
+    &mut self,
+    f: impl FnOnce(&mut Tui, &Hooks) -> R,
+  ) -> Option<R> {
+    let mut tui = self.tui.take()?;
+    let result = {
+      let models = self.models.clone();
+      let complete = move |line: &str, pos: usize| {
+        complete_input(line, pos, || {
+          // Inside block_in_place, where blocking on the runtime is fine.
+          tokio::runtime::Handle::current()
+            .block_on(models.get(COMPLETION_WAIT, false))
+            .unwrap_or_default()
+        })
+      };
+      let status = || self.status();
+      let pending = crate::anim::background_pending;
+      let print_pending = crate::anim::background_flush;
+      let hooks = Hooks {
+        status: &status,
+        complete: &complete,
+        sendable: input_complete,
+        pending: &pending,
+        print_pending: &print_pending,
+      };
+      tokio::task::block_in_place(|| f(&mut tui, &hooks))
+    };
+    self.tui = Some(tui);
+    Some(result)
+  }
+
+  /// `/model` without a name: a list to choose from.
+  async fn pick_model(&mut self) {
+    self.models.start(true);
+    let mut picker =
+      Picker::new("Select a model", "models", Some(&self.session.model));
+    picker.custom = true;
+    let models = self.models.clone();
+    let mut load = move || {
+      models.poll().map(|r| {
+        r.map(|names| names.iter().map(|n| Item::new(n, "")).collect())
+      })
+    };
+    let chosen = self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks));
+    match chosen {
+      None => ui::print_text(
+        &format!(
+          "{} (provider {})",
+          self.session.model, self.session.provider.name
+        ),
+        "",
+      ),
+      Some(Ok(Some(name))) => self.switch_model(name).await,
+      Some(Ok(None)) => note(format!("still using {}", self.session.model)),
+      Some(Err(e)) => print_error(&e.into()),
+    }
+  }
+
+  /// `/theme` and `/theme NAME`.
+  fn theme(&mut self, name: Option<String>) {
+    let name = match name {
+      Some(name) => name,
+      None => {
+        let mut picker =
+          Picker::new("Choose a theme", "themes", Some(&theme::active_name()));
+        picker.set_items(
+          theme::choices()
+            .iter()
+            .map(|(name, about)| Item::new(name, about))
+            .collect(),
+        );
+        let mut load = || None;
+        match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+          Some(Ok(Some(name))) => name,
+          Some(Ok(None)) => {
+            note(format!("still using {}", theme::active_name()));
+            return;
+          }
+          Some(Err(e)) => {
+            print_error(&e.into());
+            return;
+          }
+          None => {
+            ui::print_text(&theme::active_name(), "");
+            return;
+          }
+        }
+      }
+    };
+    match theme::switch(&name) {
+      Ok(()) => note(format!(
+        "now using the theme {}; answers from here on are in its colours",
+        theme::active_name()
+      )),
+      Err(e) => print_error(&e),
+    }
+  }
+
   async fn command(&mut self, command: Command) {
     match command {
       Command::Help => print_help(),
-      Command::Model(None) => println!(
-        "{} (provider {})",
-        self.session.model, self.session.provider.name
-      ),
+      Command::Model(None) => self.pick_model().await,
       Command::Model(Some(name)) => self.switch_model(name).await,
       Command::Models => self.list_models().await,
       Command::System(arg) => self.system(arg),
@@ -959,6 +1071,15 @@ impl Repl {
       Command::Drop(name) => self.drop_helper(name),
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
+      Command::Theme(name) => self.theme(name),
+      Command::Cluck => {
+        let t = theme::current();
+        let colors = stdout_colors();
+        let face = ui::paint(t.inline_code, &fun::face(colors), colors);
+        let fact = ui::paint(t.quote, fun::cluck(), colors);
+        ui::print_text(&format!("{face} {fact}"), "    ");
+      }
+      Command::Egg => ui::print_text(fun::egg(), ""),
       Command::Exit => {}
     }
   }
@@ -995,7 +1116,7 @@ impl Repl {
       Some(Ok(names)) => {
         for name in names {
           let mark = if name == self.session.model { "*" } else { " " };
-          println!("{mark} {name}");
+          ui::print_text(&format!("{mark} {name}"), "  ");
         }
       }
       Some(Err(e)) => warn(e),
@@ -1006,7 +1127,7 @@ impl Repl {
   fn system(&mut self, arg: SystemArg) {
     match arg {
       SystemArg::Show => match &self.conv.system {
-        Some(text) => println!("{text}"),
+        Some(text) => ui::print_text(text, ""),
         None => note("no system prompt"),
       },
       SystemArg::Off => {
@@ -1062,13 +1183,10 @@ impl Repl {
     };
     let env = crate::login::Env::system(&file, self.locked());
     let watch = crate::login::watch_ctrl_c(false);
-    let result = crate::login::login(
-      &file,
-      wanted.as_deref(),
-      &mut crate::login::Terminal,
-      &env,
-    )
-    .await;
+    let result = {
+      let mut ui = ChatPrompter { repl: self };
+      crate::login::login(&file, wanted.as_deref(), &mut ui, &env).await
+    };
     watch.abort();
     match result {
       Ok(Some(done)) => self.switch_provider(done.provider),
@@ -1108,17 +1226,15 @@ impl Repl {
       Err(e) => return print_error(&e),
     };
     let env = crate::login::Env::system(&file, self.locked());
-    let removed = tokio::task::block_in_place(|| {
-      crate::login::logout(
-        &file,
-        wanted.as_deref(),
-        &mut crate::login::Terminal,
-        &env,
-        true,
-      )
-    });
+    let current = self.session.provider.name.clone();
+    let removed = {
+      let mut ui = ChatPrompter { repl: self };
+      tokio::task::block_in_place(|| {
+        crate::login::logout(&file, wanted.as_deref(), &mut ui, &env, true)
+      })
+    };
     match removed {
-      Ok(true) if wanted.as_deref() == Some(&self.session.provider.name) => {
+      Ok(true) if wanted.as_deref() == Some(current.as_str()) => {
         note("this chat keeps using the key until you leave")
       }
       Ok(_) => {}
@@ -1164,9 +1280,9 @@ impl Repl {
       Ok(list) if list.is_empty() => note("no helper workspaces yet"),
       Ok(list) => {
         for info in list {
-          println!(
-            "{}",
-            crate::helpers::table_line(&info.meta, info.elapsed_secs)
+          ui::print_text(
+            &crate::helpers::table_line(&info.meta, info.elapsed_secs),
+            "",
           );
         }
         note(format!("workspaces in {}", h.workspaces_dir.display()));
@@ -1182,7 +1298,9 @@ impl Repl {
       return;
     };
     let (result, _) = tokio::task::block_in_place(|| agent.merge_helper(&name));
-    if !result.starts_with("Merged") {
+    if result.starts_with("Merged") {
+      self.mascot(true);
+    } else {
       note(result);
     }
   }
@@ -1281,6 +1399,64 @@ impl Repl {
   }
 }
 
+/// The login flow's questions in the chat: lists in the chat's own
+/// picker, typed answers on the line below the conversation, messages in
+/// the chat's style.
+struct ChatPrompter<'a> {
+  repl: &'a mut Repl,
+}
+
+impl crate::login::Prompter for ChatPrompter<'_> {
+  fn pick(
+    &mut self,
+    title: &str,
+    choices: &[crate::login::Choice],
+  ) -> Result<Option<usize>> {
+    let mut picker = Picker::new(title, "providers", None);
+    picker.set_items(
+      choices
+        .iter()
+        .map(|c| Item::new(&c.name, &c.about))
+        .collect(),
+    );
+    let mut load = || None;
+    match self
+      .repl
+      .with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks))
+    {
+      Some(chosen) => {
+        Ok(chosen?.and_then(|name| choices.iter().position(|c| c.name == name)))
+      }
+      None => crate::login::Terminal.pick(title, choices),
+    }
+  }
+
+  fn line(&mut self, prompt: &str) -> Result<Option<String>> {
+    crate::login::Terminal.line(&format!("{}{prompt}", margin()))
+  }
+
+  fn secret(&mut self, prompt: &str) -> Result<Option<String>> {
+    crate::login::Terminal.secret(&format!("{}{prompt}", margin()))
+  }
+
+  fn confirm(&mut self, question: &str, default: bool) -> Result<bool> {
+    crate::login::Terminal.confirm(&format!("{}{question}", margin()), default)
+  }
+
+  fn say(&mut self, text: &str) {
+    note(text);
+  }
+
+  fn warn(&mut self, text: &str) {
+    warn(text);
+  }
+}
+
+/// The chat's left margin in front of a prompt, when there is one.
+fn margin() -> &'static str {
+  if ui::stderr_layout() { " " } else { "" }
+}
+
 /// Takes over the model and system prompt of a saved conversation, unless
 /// they were given on the command line.
 fn adopt(session: &mut Session, conv: &mut Conversation) {
@@ -1319,13 +1495,14 @@ fn print_help() {
   } else {
     (String::new(), String::new())
   };
+  let hang = " ".repeat(22);
   for (name, args, what) in COMMANDS.iter().filter(|c| !c.2.is_empty()) {
     let usage = format!("{name} {args}");
-    println!("  {on}{usage:<20}{off}{what}");
+    ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
   }
   println!();
   for (key, what) in KEYS {
-    println!("  {on}{key:<20}{off}{what}");
+    ui::print_text(&format!("  {on}{key:<20}{off}{what}"), &hang);
   }
 }
 

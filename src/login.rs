@@ -32,12 +32,29 @@ use crate::keystore::{self, Place, Store};
 /// The last entry of the provider list.
 pub const OTHER_SERVER: &str = "another OpenAI-compatible server…";
 
+/// One entry of a list to pick from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+  pub name: String,
+  /// Shown after the name, e.g. where the key comes from now.
+  pub about: String,
+}
+
+impl Choice {
+  pub fn new(name: &str, about: &str) -> Choice {
+    Choice {
+      name: name.to_string(),
+      about: about.to_string(),
+    }
+  }
+}
+
 /// The questions the login flow asks. [`Terminal`] asks them on the
 /// terminal; a full-screen interface can implement its own.
 pub trait Prompter {
   /// Offers `choices` under `title`; the index of the one picked, or
   /// `None` when the user cancels.
-  fn pick(&mut self, title: &str, choices: &[String]) -> Result<Option<usize>>;
+  fn pick(&mut self, title: &str, choices: &[Choice]) -> Result<Option<usize>>;
   /// One line of visible input; `None` at end of input.
   fn line(&mut self, prompt: &str) -> Result<Option<String>>;
   /// One line typed without being shown; `None` at end of input.
@@ -256,12 +273,7 @@ pub async fn login(
 
 /// One line per provider for the picker: its name and where its key
 /// comes from now.
-fn provider_choices(defs: &[&ProviderDef], env: &Env) -> Vec<String> {
-  let width = defs
-    .iter()
-    .map(|d| d.name.chars().count())
-    .max()
-    .unwrap_or(0);
+fn provider_choices(defs: &[&ProviderDef], env: &Env) -> Vec<Choice> {
   defs
     .iter()
     .map(|def| {
@@ -271,7 +283,7 @@ fn provider_choices(defs: &[&ProviderDef], env: &Env) -> Vec<String> {
       } else {
         "no key yet".to_string()
       };
-      format!("{:<width$}  {key}", def.name)
+      Choice::new(&def.name, &key)
     })
     .collect()
 }
@@ -284,7 +296,7 @@ fn pick_provider(
   let keyed: Vec<&ProviderDef> =
     defs.iter().filter(|d| d.auth != Auth::None).collect();
   let mut choices = provider_choices(&keyed, env);
-  choices.push(OTHER_SERVER.to_string());
+  choices.push(Choice::new(OTHER_SERVER, ""));
   Ok(match ui.pick("Log in to which provider?", &choices)? {
     None => None,
     Some(i) if i >= keyed.len() => Some(Target::New(None)),
@@ -523,10 +535,9 @@ pub fn logout(
         ui.say("No keys are stored.");
         return Ok(false);
       }
-      let width = stored.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
-      let choices: Vec<String> = stored
+      let choices: Vec<Choice> = stored
         .iter()
-        .map(|(n, p)| format!("{n:<width$}  stored ({})", p.label()))
+        .map(|(n, p)| Choice::new(n, &format!("stored ({})", p.label())))
         .collect();
       match ui.pick("Remove the stored key of which provider?", &choices)? {
         Some(i) if i < stored.len() => stored[i].0.clone(),
@@ -599,10 +610,16 @@ impl Terminal {
 }
 
 impl Prompter for Terminal {
-  fn pick(&mut self, title: &str, choices: &[String]) -> Result<Option<usize>> {
+  fn pick(&mut self, title: &str, choices: &[Choice]) -> Result<Option<usize>> {
     eprintln!("{title}");
-    for (i, choice) in choices.iter().enumerate() {
-      eprintln!("  {:>2}) {choice}", i + 1);
+    let width = choices
+      .iter()
+      .map(|c| c.name.chars().count())
+      .max()
+      .unwrap_or(0);
+    for (i, c) in choices.iter().enumerate() {
+      let line = format!("{:<width$}  {}", c.name, c.about);
+      eprintln!("  {:>2}) {}", i + 1, line.trim_end());
     }
     let n = choices.len();
     loop {
@@ -617,22 +634,19 @@ impl Prompter for Terminal {
       }
       match answer.parse::<usize>() {
         Ok(i) if (1..=n).contains(&i) => return Ok(Some(i - 1)),
-        _ => {
-          // The name works too.
-          let by_name = choices
-            .iter()
-            .position(|c| c.split_whitespace().next() == Some(answer));
-          if by_name.is_some() {
-            return Ok(by_name);
-          }
-          self.warn(&format!("Type a number from 1 to {n}."));
-        }
+        // The name works too.
+        _ => match choices.iter().position(|c| c.name == answer) {
+          Some(i) => return Ok(Some(i)),
+          None => self.warn(&format!("Type a number from 1 to {n}.")),
+        },
       }
     }
   }
 
   fn line(&mut self, prompt: &str) -> Result<Option<String>> {
     blocking(|| {
+      // The chat's input box leaves echo off between messages.
+      let _echo = hidden::EchoOn::stdin();
       eprint!("{prompt}");
       let _ = std::io::stderr().flush();
       read_visible_line()
@@ -709,6 +723,45 @@ mod hidden {
   /// The terminal settings to put back, while echo is off.
   #[cfg(unix)]
   static SAVED: Mutex<Option<(i32, libc::termios)>> = Mutex::new(None);
+
+  /// Echo switched on for stdin (when it is a terminal) until dropped,
+  /// then put back as it was.
+  pub struct EchoOn {
+    #[cfg(unix)]
+    old: Option<libc::termios>,
+  }
+
+  impl EchoOn {
+    pub fn stdin() -> EchoOn {
+      #[cfg(unix)]
+      {
+        // SAFETY: termios is plain data, filled in by tcgetattr; fd 0 is
+        // only changed when it is a terminal.
+        unsafe {
+          let mut t: libc::termios = std::mem::zeroed();
+          if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
+            return EchoOn { old: None };
+          }
+          let old = t;
+          t.c_lflag |= libc::ECHO | libc::ICANON;
+          libc::tcsetattr(0, libc::TCSANOW, &t);
+          EchoOn { old: Some(old) }
+        }
+      }
+      #[cfg(not(unix))]
+      EchoOn {}
+    }
+  }
+
+  impl Drop for EchoOn {
+    fn drop(&mut self) {
+      #[cfg(unix)]
+      if let Some(old) = &self.old {
+        // SAFETY: old came from tcgetattr on fd 0.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, old) };
+      }
+    }
+  }
 
   /// Puts the terminal back as it was (after Ctrl+C).
   pub fn restore() {
@@ -833,9 +886,13 @@ mod tests {
     fn pick(
       &mut self,
       title: &str,
-      choices: &[String],
+      choices: &[Choice],
     ) -> Result<Option<usize>> {
-      match self.next(&format!("{title}\n{}", choices.join("\n"))) {
+      let lines: Vec<String> = choices
+        .iter()
+        .map(|c| format!("{}  {}", c.name, c.about))
+        .collect();
+      match self.next(&format!("{title}\n{}", lines.join("\n"))) {
         Answer::Pick(i) => Ok(i),
         other => panic!("pick {title:?} got {other:?}"),
       }

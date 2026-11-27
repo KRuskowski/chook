@@ -9,6 +9,14 @@
 - Keys you already set up keep working exactly as before; they take precedence over a stored key. `chook --providers` shows stored keys as "stored (keyring)" or "stored (file)" without revealing them.
 - In agent mode, `/login` uses the new key for the rest of the session; to keep it, run `chook --login` in a normal terminal (agent mode cannot change chook's settings, on purpose).
 - New setting `key_store` chooses where keys are kept: `auto` (the default), `keyring` or `file`.
+- A new look for the chat. You type into a framed box at the bottom of the window, with a status line underneath showing the model, whether the model may change files, helper agents at work, and what your key and this session have spent so far. The box grows as you type longer messages.
+- Answers no longer touch the edges of the window: everything keeps one column of space on the left and right, and long lines wrap between words. Continued lines of a list item or quote stay neatly indented, and long code lines are cut at the edge instead of running off.
+- Every part of the conversation is marked: your message is repeated above the answer with a `›`, each answer starts with a `●`, and each file the model reads or changes gets its own `●` line with the result underneath.
+- `/model` without a name opens a list of the available models to choose from. Type a few letters to narrow it down, use the arrow keys, press Enter to pick, or Escape to keep the current one. `/theme` works the same way for colour themes, and the new theme applies straight away.
+- Pasting several lines into the box keeps them together instead of sending the first line on its own. Shift+Enter starts a new line in terminals that tell it apart from Enter, Ctrl+L clears the screen, and keys typed while an answer is arriving no longer scribble over it.
+- A bit of poultry: a chick hatches when the chat starts (any key skips it), a small chicken in the status line nods off when left alone, cheers after an answer and looks dizzy after an error, helper agents are counted as chicks, and the status line keeps count of the eggs laid today (one per answer). Stopping an answer with Ctrl+C gets a "BAWK!". `/cluck` tells a chicken fact. All of it can be switched off with `fun = false` in the settings file or `CHOOK_ANIMATIONS=off`.
+- For demos and recordings, `CHOOK_SEED=1` (any number) makes the silly words and facts come out the same way every time.
+- When chook's output goes into a file or another program, it is exactly as before: plain text without margins or markers.
 - Colours now also work in the classic Windows console window, not just in Windows Terminal.
 - While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
 - Work chook does itself, such as fetching the list of models, shows a moving line while it runs and a ✓ or ✗ when it is done.
@@ -36,6 +44,10 @@
 - Your terminal's background colour is always kept; themes only change the colour of the text.
 - Ready-to-use downloads: a single file for Linux that runs on any distribution without installing anything else, and a `chook.exe` for Windows 10 and 11. Each download includes the manual page, tab completion for bash, zsh, fish and PowerShell, and a checksum file to confirm the download is intact.
 - A manual page (`man chook`) describing every option.
+- Install packages for Debian and Ubuntu: `sudo apt install ./chook_<version>-1_amd64.deb` sets up chook, its manual page and tab completion in one step, and `sudo apt remove chook` takes it all away again. The same package works on every Debian and Ubuntu release. There is also a package for ARM64 computers, such as a Raspberry Pi running a 64-bit system.
+- A Windows installer (`.msi`). It installs chook just for you without needing administrator rights, or for everyone on the computer, and makes the `chook` command available in every newly opened terminal. Installing a newer version replaces the old one, and uninstalling from Settings removes everything, including the change to the command search path. IT departments can roll it out silently with Intune or similar tools.
+- The single-file Linux download is now also available for ARM64.
+- The README explains how to check a download against the published checksums, and what to do when Windows shows "Windows protected your PC" (chook is not signed with a paid certificate).
 - The program file is about a third smaller than before.
 - A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.
 - Agent mode: `chook -a "your request"` lets the model look through the files in the current folder and change them for you, for example to fix a bug or update a document. `--root` picks another folder, and `--read-only` lets it look but never change anything.

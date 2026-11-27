@@ -28,6 +28,11 @@ const HTTPS_PROBE: &str = "https://www.google.com/generate_204";
 /// Set in the child process to the base folder it works in.
 const CHILD_ENV: &str = "CHOOK_LANDLOCK_CHILD";
 
+/// Exit code of the child when the kernel does not enforce Landlock (no
+/// support, disabled, or blocked by seccomp as in some containers). The
+/// parent then reports the test as skipped instead of failing.
+const SKIPPED_EXIT: i32 = 77;
+
 fn main() -> ExitCode {
   if !cfg!(target_os = "linux") {
     println!("landlock: skipped, Landlock exists only on Linux");
@@ -75,6 +80,10 @@ fn parent() -> Result<(), String> {
     .env(CHILD_ENV, &base)
     .status()
     .map_err(|e| format!("cannot start the child: {e}"))?;
+  if status.code() == Some(SKIPPED_EXIT) {
+    println!("landlock: SKIPPED, not enforced on this kernel");
+    return Ok(());
+  }
   ensure!(status.success(), "the restricted child failed: {status}");
   ensure!(
     !base.join("outside/planted.txt").exists(),
@@ -146,8 +155,7 @@ fn child(base: &std::path::Path) -> Result<(), String> {
     println!("skipped:    {:?}", report.skipped);
   }
   if report.level == Level::NotEnforced {
-    println!("landlock: SKIPPED, not enforced on this kernel");
-    return Ok(());
+    std::process::exit(SKIPPED_EXIT);
   }
 
   // 3. The kernel refuses everything outside the rules, even with plain

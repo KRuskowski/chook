@@ -26,29 +26,36 @@ In a git repository the model can also start [helper agents](subagents.md) that 
 
 There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, proposes changes and explains; you run what needs running.
 
-Reads go through right away. Each call shows up as one line that is animated while it runs and then says how it ended (`✓` done, `✗` refused or failed, `–` not applied):
+Reads go through right away. Each call shows up as a line that is animated while it runs and then says how it ended: the bullet turns green when the call worked, red when it was refused or failed, and grey when it was not carried out, with a short result underneath:
 
 ```
-✓ read src/main.rs (lines 1-120)
-✓ search /fn parse/ in src
-✗ read /etc/passwd: Access denied: `/etc/passwd` is outside the project folder.
-✓ Edited `src/parse.rs` (+1 -1 lines).
-– src/lib.rs: not applied, declined
+ ● read src/main.rs (lines 1-120)
+   ⎿ lines 1-120 of 300
+ ● search /fn parse/ in src
+   ⎿ 3 matching lines in 2 files
+ ● read /etc/passwd
+   ⎿ Access denied: `/etc/passwd` is outside the project folder.
 ```
+
+When chook's error output is not a terminal (redirected to a file, say), the same calls are logged as plain one-liners instead: `✓ read src/main.rs (lines 1-120)`, `✗ read /etc/passwd: Access denied: …`, `– src/lib.rs: not applied, declined`.
 
 ## Approving changes
 
-Every change is shown as a summary and a coloured diff, followed by a question:
+Every change is shown under its call as a summary and a coloured diff, followed by a question:
 
 ```
-Edit src/parse.rs (+1 -1)
---- a/src/parse.rs
-+++ b/src/parse.rs
-@@ -40,7 +40,7 @@
--    let end = start + len - 1;
-+    let end = start + len;
-apply? [y]es / [n]o / [a]ll for this session / [q]uit:
+ ● edit_file src/parse.rs
+   ⎿ Edit src/parse.rs (+1 -1)
+     --- a/src/parse.rs
+     +++ b/src/parse.rs
+     @@ -40,7 +40,7 @@
+     -    let end = start + len - 1;
+     +    let end = start + len;
+   apply? [y]es / [n]o / [a]ll for this session / [q]uit: y
+   ⎿ Edited `src/parse.rs` (+1 -1 lines).
 ```
+
+In the chat, the input box steps aside while a change waits for your answer and comes back afterwards; the status line under it says `agent · asks before edits`, or `agent · auto-approve` after `--yes` or an `a`.
 
 - `y` applies the change.
 - `n` declines it. chook then asks for an optional reason, which the model gets to see ("use the existing helper instead"). You can also give it right away: `n: wrong file`.

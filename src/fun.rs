@@ -1,0 +1,471 @@
+//! The poultry: the hatching chick at the start, the mascot in the status
+//! line, chicken facts, and the daily egg count.
+//!
+//! None of it is in the way: it only shows on a terminal, never delays
+//! input, and is off with `CHOOK_ANIMATIONS=off` or `fun = false` in the
+//! config file. The art is plain text (no emoji, whose widths differ
+//! between terminals); without colour, or on the old Windows console, the
+//! chick's eye is an `o` instead of a `•`.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anstyle::{Color, Effects, Reset, RgbColor, Style};
+
+use crate::theme::{self, Theme};
+use crate::verbs;
+use crate::wrap;
+
+static FUN_OFF: AtomicBool = AtomicBool::new(false);
+
+/// `fun = false` in the config file.
+pub fn set_enabled(on: bool) {
+  FUN_OFF.store(!on, Ordering::Relaxed);
+}
+
+/// True unless switched off (config or `CHOOK_ANIMATIONS=off`).
+pub fn enabled() -> bool {
+  !FUN_OFF.load(Ordering::Relaxed) && crate::anim::animations_wanted()
+}
+
+/// Plain ASCII art instead of the `•` eye: without colour, and on the
+/// Windows console, where fonts vary most.
+pub fn ascii(colors: bool) -> bool {
+  !colors || cfg!(windows)
+}
+
+fn eye(ascii: bool) -> &'static str {
+  if ascii { "o" } else { "•" }
+}
+
+/// The mascot's mood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mood {
+  Idle,
+  /// Nothing typed for a minute.
+  Asleep,
+  /// Just after an answer arrived or a merge went through.
+  Happy,
+  /// Just after an error.
+  Dizzy,
+}
+
+pub const ASLEEP_AFTER: Duration = Duration::from_secs(60);
+pub const HAPPY_FOR: Duration = Duration::from_millis(1800);
+pub const DIZZY_FOR: Duration = Duration::from_secs(4);
+/// How fast the happy wiggle goes.
+const WIGGLE: Duration = Duration::from_millis(150);
+
+/// The mascot in the status line; its mood follows what happens.
+#[derive(Debug, Clone)]
+pub struct Mascot {
+  awake_since: Instant,
+  /// A mood that lasts until the instant, and when it started.
+  passing: Option<(Mood, Instant, Instant)>,
+}
+
+impl Mascot {
+  pub fn new(now: Instant) -> Mascot {
+    Mascot {
+      awake_since: now,
+      passing: None,
+    }
+  }
+
+  /// The user did something: wakes the mascot up.
+  pub fn poke(&mut self, now: Instant) {
+    self.awake_since = now;
+  }
+
+  /// An answer arrived (or a merge went through).
+  pub fn cheer(&mut self, now: Instant) {
+    self.poke(now);
+    self.passing = Some((Mood::Happy, now, now + HAPPY_FOR));
+  }
+
+  /// Something went wrong.
+  pub fn stumble(&mut self, now: Instant) {
+    self.poke(now);
+    self.passing = Some((Mood::Dizzy, now, now + DIZZY_FOR));
+  }
+
+  pub fn mood(&self, now: Instant) -> Mood {
+    match self.passing {
+      Some((mood, _, until)) if now < until => mood,
+      _ if now.duration_since(self.awake_since) >= ASLEEP_AFTER => Mood::Asleep,
+      _ => Mood::Idle,
+    }
+  }
+
+  /// True while the face changes by itself (the wiggle), so the caller
+  /// redraws often.
+  pub fn animating(&self, now: Instant) -> bool {
+    self.mood(now) == Mood::Happy
+  }
+
+  /// The face to show now.
+  pub fn face(&self, now: Instant, ascii: bool) -> String {
+    let e = eye(ascii);
+    match self.mood(now) {
+      Mood::Idle => format!("({e}>"),
+      Mood::Asleep => "(-> zZ".to_string(),
+      Mood::Dizzy => "(x_x)".to_string(),
+      Mood::Happy => {
+        let since = self.passing.map_or(now, |(_, start, _)| start);
+        let step = now.duration_since(since).as_millis() / WIGGLE.as_millis();
+        if step.is_multiple_of(2) {
+          "(^>".to_string()
+        } else {
+          "<^)".to_string()
+        }
+      }
+    }
+  }
+}
+
+/// The spinner's chick, pecking while chook waits for the model.
+pub fn pecking(frame: usize, ascii: bool) -> String {
+  let e = eye(ascii);
+  match frame / 2 % 4 {
+    0 => format!("({e}>"),
+    1 => format!("({e}v"),
+    2 => format!("({e}."),
+    _ => format!("({e}v"),
+  }
+}
+
+/// RGB stops for gradients: the theme's accent colours.
+fn stops(t: &Theme) -> Vec<RgbColor> {
+  [
+    t.list_marker,
+    t.diff_added,
+    t.inline_code,
+    t.diff_removed,
+    t.heading,
+  ]
+  .iter()
+  .filter_map(|s| match s.get_fg_color() {
+    Some(Color::Rgb(c)) => Some(c),
+    _ => None,
+  })
+  .collect()
+}
+
+fn mix(a: RgbColor, b: RgbColor, f: f32) -> RgbColor {
+  let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+  RgbColor(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// `word` with a colour gradient from the theme across its letters,
+/// shifted by `phase` (0.0 to 1.0). Themes without RGB colours cycle
+/// through their accent styles instead.
+pub fn gradient(word: &str, phase: f32, colors: bool) -> String {
+  if !colors {
+    return word.to_string();
+  }
+  let t = theme::current();
+  let stops = stops(t);
+  let n = word.chars().count().max(1) as f32;
+  let mut out = String::new();
+  for (i, c) in word.chars().enumerate() {
+    let style = if stops.len() >= 2 {
+      let span = (stops.len() - 1) as f32;
+      let pos = ((i as f32 / n + phase).fract()) * span;
+      let k = (pos.floor() as usize).min(stops.len() - 2);
+      let rgb = mix(stops[k], stops[k + 1], pos - k as f32);
+      Style::new().fg_color(Some(Color::Rgb(rgb))).bold()
+    } else {
+      let styles = [t.list_marker, t.heading, t.inline_code];
+      let k = (i + (phase * 3.0) as usize) % styles.len();
+      styles[k].effects(Effects::BOLD)
+    };
+    out.push_str(&format!("{style}{c}{Reset}"));
+  }
+  out
+}
+
+/// Frames of the chick hatching, each at most 5 lines.
+const SPLASH: &[&[&str]] = &[
+  &["   .--.", "  /    \\", " |      |", "  \\    /", "   '--'"],
+  &[
+    "   .--.",
+    "  /\\/\\/\\",
+    " |      |",
+    "  \\    /",
+    "   '--'",
+  ],
+  &[
+    "   _/\\_",
+    "  ( {e}> )",
+    " |      |",
+    "  \\    /",
+    "   '--'",
+  ],
+  &["    __", "   ({e}>", "  \\/\\/\\/", " |      |", "  '----'"],
+  &[
+    "    __",
+    "   ({e}>  !",
+    "  \\/\\/\\/",
+    " |      |",
+    "  '----'",
+  ],
+];
+
+/// How long each splash frame shows.
+pub const SPLASH_FRAME: Duration = Duration::from_millis(160);
+
+pub fn splash_frames() -> usize {
+  SPLASH.len()
+}
+
+/// Splash frame `i` for a terminal `columns` wide: the egg, and the name
+/// in a moving gradient beside it. Every line keeps the margins.
+pub fn splash(
+  i: usize,
+  version: &str,
+  columns: usize,
+  colors: bool,
+) -> Vec<String> {
+  let e = eye(ascii(colors));
+  let t = theme::current();
+  let phase = i as f32 / SPLASH.len() as f32;
+  let art = SPLASH[i.min(SPLASH.len() - 1)];
+  let room = columns.saturating_sub(2);
+  art
+    .iter()
+    .enumerate()
+    .map(|(row, line)| {
+      let line = line.replace("{e}", e);
+      let mut text = format!("{line:<12}");
+      let mut styled = paint(t.inline_code, &text, colors);
+      let extra = match row {
+        2 => Some(gradient("chook", phase, colors)),
+        3 => Some(paint(t.dim, &format!("v{version}"), colors)),
+        _ => None,
+      };
+      if let Some(extra) = extra {
+        text.push_str(&wrap::strip_ansi(&extra));
+        styled.push_str(&extra);
+      }
+      if wrap::width(&text) > room {
+        // Too narrow for the name: the egg alone, cut to fit.
+        styled = paint(t.inline_code, &wrap::truncate(&line, room), colors);
+      }
+      format!(" {styled}")
+    })
+    .collect()
+}
+
+fn paint(style: Style, text: &str, colors: bool) -> String {
+  if colors {
+    format!("{style}{text}{Reset}")
+  } else {
+    text.to_string()
+  }
+}
+
+/// The chick's face for one-off lines such as `/cluck`.
+pub fn face(colors: bool) -> String {
+  format!("({}>", eye(ascii(colors)))
+}
+
+/// The one line the splash leaves behind: `(•> chook 0.1.0 · details`;
+/// without `fun`, just the name in the heading colour.
+pub fn banner(version: &str, details: &str, colors: bool, fun: bool) -> String {
+  let t = theme::current();
+  let rest = paint(t.dim, &format!("{version} · {details}"), colors);
+  if !fun {
+    return format!("{} {rest}", paint(t.heading, "chook", colors));
+  }
+  let face = format!("({}>", eye(ascii(colors)));
+  format!(
+    "{} {} {rest}",
+    paint(t.inline_code, &face, colors),
+    gradient("chook", 0.0, colors),
+  )
+}
+
+/// Chicken facts and proverbs for `/cluck`.
+pub const FACTS: &[&str] = &[
+  "A chook can remember more than a hundred faces, so be nice to it.",
+  "Chickens dream. Mostly about grain, presumably.",
+  "A hen turns her egg about fifty times a day. Code review is similar.",
+  "The chicken is the closest living relative of the T. rex. Act accordingly.",
+  "Chickens see more colours than you do, and judge your theme for it.",
+  "An egg takes about 26 hours to make. Some builds take longer.",
+  "Hens talk to their chicks before they hatch. Comment your code.",
+  "A rooster crows when it likes, not when the sun says so.",
+  "Chickens can run at about 14 km/h. Deadlines run faster.",
+  "Don't count your chickens before they compile.",
+  "The early bird gets the worm; the second chicken gets the merge.",
+  "A chicken with a plan is still a chicken. But a focused one.",
+  "Scratch where the grain is, not where the light is.",
+  "One good egg is worth a dozen promises.",
+  "There are more chickens on Earth than any other bird. Strength in flocks.",
+  "Chickens have a pecking order. Your merge queue does too.",
+  "A broody hen sits for 21 days without complaint. Be the hen.",
+  "Every rooster is a morning person, whether it wants to be or not.",
+  "Chickens take dust baths to stay clean. Refactoring works the same way.",
+  "Cross the road when the tests are green.",
+  "If it walks like a duck and clucks, check the type annotations.",
+];
+
+/// A random fact (fixed by `CHOOK_SEED`).
+pub fn cluck() -> &'static str {
+  FACTS[verbs::pick(FACTS.len())]
+}
+
+/// Answers to `/egg`.
+pub const EGG: &[&str] = &[
+  "You found an egg. It is warm. It is looking at you.",
+  "(_) <- an egg, drawn by hand. Hatching is left as an exercise.",
+  "This egg is still compiling. Please sit on it for 21 days.",
+  "Egg-xactly what were you expecting?",
+];
+
+pub fn egg() -> &'static str {
+  EGG[verbs::pick(EGG.len())]
+}
+
+/// The day's egg count: one egg per answer, kept per day in chook's data
+/// folder.
+const EGGS_FILE: &str = "eggs.txt";
+
+fn today() -> String {
+  chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// The count in an eggs file for `day`: `2026-11-27 12`.
+fn parse_eggs(text: &str, day: &str) -> u64 {
+  text
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .as_slice()
+    .chunks(2)
+    .find(|c| c.first() == Some(&day))
+    .and_then(|c| c.get(1)?.parse().ok())
+    .unwrap_or(0)
+}
+
+/// Today's eggs so far.
+pub fn eggs(dir: &Path) -> u64 {
+  std::fs::read_to_string(dir.join(EGGS_FILE))
+    .map(|t| parse_eggs(&t, &today()))
+    .unwrap_or(0)
+}
+
+/// Lays an egg (an answer arrived) and returns today's count. Failures to
+/// write are ignored: it is only a pointless statistic.
+pub fn lay(dir: &Path) -> u64 {
+  let day = today();
+  let n = eggs(dir) + 1;
+  let _ = std::fs::create_dir_all(dir);
+  let _ = std::fs::write(dir.join(EGGS_FILE), format!("{day} {n}\n"));
+  n
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn moods_follow_what_happens() {
+    let t0 = Instant::now();
+    let mut m = Mascot::new(t0);
+    assert_eq!(m.mood(t0), Mood::Idle);
+    assert_eq!(m.mood(t0 + ASLEEP_AFTER), Mood::Asleep);
+    m.poke(t0 + ASLEEP_AFTER);
+    assert_eq!(m.mood(t0 + ASLEEP_AFTER), Mood::Idle);
+    let t1 = t0 + Duration::from_secs(100);
+    m.cheer(t1);
+    assert_eq!(m.mood(t1), Mood::Happy);
+    assert!(m.animating(t1));
+    assert_eq!(m.mood(t1 + HAPPY_FOR), Mood::Idle);
+    assert!(!m.animating(t1 + HAPPY_FOR));
+    m.stumble(t1);
+    assert_eq!(m.mood(t1 + Duration::from_secs(1)), Mood::Dizzy);
+    assert_eq!(m.mood(t1 + DIZZY_FOR), Mood::Idle);
+    // Asleep even after a mood passed, once nothing happened for long.
+    assert_eq!(m.mood(t1 + ASLEEP_AFTER), Mood::Asleep);
+  }
+
+  #[test]
+  fn faces() {
+    let t0 = Instant::now();
+    let mut m = Mascot::new(t0);
+    assert_eq!(m.face(t0, false), "(•>");
+    assert_eq!(m.face(t0, true), "(o>");
+    m.cheer(t0);
+    assert_eq!(m.face(t0, false), "(^>");
+    assert_eq!(m.face(t0 + WIGGLE, false), "<^)");
+    m.stumble(t0);
+    assert_eq!(m.face(t0, false), "(x_x)");
+    assert_eq!(Mascot::new(t0).face(t0 + ASLEEP_AFTER, true), "(-> zZ");
+    let frames: Vec<String> = (0..8).map(|f| pecking(f, true)).collect();
+    assert_eq!(frames[0], "(o>");
+    assert_eq!(frames[2], "(ov");
+    assert_eq!(frames[4], "(o.");
+  }
+
+  #[test]
+  fn splash_fits_and_falls_back_to_ascii() {
+    for columns in [20, 24, 40, 100] {
+      for i in 0..splash_frames() {
+        let lines = splash(i, "0.1.0", columns, true);
+        assert!(lines.len() <= 6);
+        for line in &lines {
+          assert!(wrap::width(line) < columns, "{columns}: {line:?}");
+          assert!(line.starts_with(' '));
+        }
+      }
+    }
+    let last = splash(splash_frames() - 1, "0.1.0", 80, false);
+    assert!(last.iter().all(|l| !l.contains('\x1b') && !l.contains('•')));
+    assert!(last[2].ends_with("chook"), "{last:?}");
+    assert!(last[1].contains("(o>"), "{last:?}");
+  }
+
+  #[test]
+  fn gradients_keep_the_word() {
+    let g = gradient("chook", 0.3, true);
+    assert_eq!(wrap::strip_ansi(&g), "chook");
+    let reset = format!("{Reset}");
+    assert_eq!(g.matches(&reset).count(), 5, "a colour per letter");
+    assert_eq!(gradient("chook", 0.3, false), "chook");
+  }
+
+  #[test]
+  fn banner_without_colour() {
+    assert_eq!(
+      banner("0.1.0", "gemini via work", false, true),
+      "(o> chook 0.1.0 · gemini via work"
+    );
+    assert_eq!(
+      banner("0.1.0", "gemini via work", false, false),
+      "chook 0.1.0 · gemini via work"
+    );
+  }
+
+  #[test]
+  fn egg_counts_per_day() {
+    assert_eq!(parse_eggs("2026-11-27 12\n", "2026-11-27"), 12);
+    assert_eq!(parse_eggs("2026-11-26 12\n", "2026-11-27"), 0);
+    assert_eq!(parse_eggs("garbage", "2026-11-27"), 0);
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(eggs(dir.path()), 0);
+    assert_eq!(lay(dir.path()), 1);
+    assert_eq!(lay(dir.path()), 2);
+    assert_eq!(eggs(dir.path()), 2);
+  }
+
+  #[test]
+  fn facts_are_short_and_unique() {
+    let mut f = FACTS.to_vec();
+    f.sort_unstable();
+    f.dedup();
+    assert_eq!(f.len(), FACTS.len());
+    assert!(FACTS.len() >= 20);
+    assert!(FACTS.iter().all(|f| f.chars().count() <= 90));
+  }
+}

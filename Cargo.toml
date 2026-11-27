@@ -6,6 +6,7 @@ rust-version = "1.91"
 description = "Terminal client for any OpenAI-compatible LLM API"
 license = "MIT"
 repository = "https://github.com/KRuskowski/chook"
+homepage = "https://github.com/KRuskowski/chook"
 readme = "README.md"
 keywords = ["llm", "openai", "chat", "cli", "terminal"]
 categories = ["command-line-utilities"]
@@ -19,6 +20,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
+crossterm = "0.29"
 dirs = "7.0.0"
 futures-util = "0.3.34"
 globset = "0.4.22"
@@ -30,7 +32,6 @@ indicatif = "0.18.6"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
-rustyline = { version = "17", features = ["with-file-history", "derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 similar = "3.2.1"
@@ -38,6 +39,7 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-fa
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -68,3 +70,51 @@ harness = false
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Debian package, built by scripts/package-deb.sh with cargo-deb from the
+# static musl binary. The generated files come from scripts/lib.sh
+# (generate_assets); cargo-deb gzips the man page and the changelog.
+[package.metadata.deb]
+maintainer = "Karl Ruskowski <khruskowski@gmail.com>"
+# Already in the Debian (DEP-5) format, so cargo-deb installs it as is.
+license-file = "packaging/deb/copyright"
+section = "utils"
+priority = "optional"
+# The binary is static. TLS uses the system's root certificates
+# (rustls-platform-verifier reads /etc/ssl/certs).
+depends = "ca-certificates"
+changelog = "target/generated/changelog.Debian"
+extended-description = """\
+chook talks to any service that speaks the OpenAI chat completions \
+interface: OpenAI, Anthropic, Google Gemini, Mistral, DeepSeek, Groq, xAI, \
+OpenRouter, Together AI, a local Ollama, or a company gateway. Ask a single \
+question from the shell, pipe text into it, or chat interactively with \
+Markdown rendering and syntax highlighting. An optional agent mode lets \
+the model read and edit files in one folder, with every change shown for \
+approval first."""
+assets = [
+  ["target/release/chook", "usr/bin/", "755"],
+  ["target/generated/chook.1", "usr/share/man/man1/", "644"],
+  [
+    "target/generated/completions/chook.bash",
+    "usr/share/bash-completion/completions/chook",
+    "644",
+  ],
+  [
+    "target/generated/completions/_chook",
+    "usr/share/zsh/vendor-completions/",
+    "644",
+  ],
+  [
+    "target/generated/completions/chook.fish",
+    "usr/share/fish/vendor_completions.d/",
+    "644",
+  ],
+  ["CHANGELOG.md", "usr/share/doc/chook/changelog", "644"],
+  [
+    "packaging/deb/lintian-overrides",
+    "usr/share/lintian/overrides/chook",
+    "644",
+  ],
+  ["README.md", "usr/share/doc/chook/", "644"],
+]

@@ -5,6 +5,11 @@
 //! quote or code fence, and a single `*` until it is clear whether it opens
 //! `**bold**`. Code blocks are buffered per line and syntax-highlighted.
 //! Feeding the same text in any chunking produces identical output.
+//!
+//! On a terminal, the output goes through [`Wrap`], which keeps a margin,
+//! wraps between words and indents continuation lines; the renderer tells
+//! it about list items and quotes (hanging indents) and code (cut, not
+//! wrapped).
 
 use std::io::{self, Write};
 use std::sync::LazyLock;
@@ -14,6 +19,7 @@ use syntect::easy::HighlightLines;
 use syntect::parsing::SyntaxSet;
 
 use crate::theme::{self, Theme};
+use crate::wrap::{Columns, Wrap};
 
 static SYNTAXES: LazyLock<SyntaxSet> =
   LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -29,7 +35,7 @@ enum Line {
 }
 
 pub struct Renderer<W: Write> {
-  out: W,
+  out: Wrap<W>,
   theme: &'static Theme,
   line: Line,
   heading: bool,
@@ -42,12 +48,20 @@ pub struct Renderer<W: Write> {
 }
 
 impl<W: Write> Renderer<W> {
-  /// A renderer in the active theme (see `theme::current`).
+  /// A renderer in the active theme (see `theme::current`), without
+  /// layout.
+  #[cfg(test)]
   pub fn new(out: W) -> Renderer<W> {
-    Renderer::with_theme(out, theme::current())
+    Renderer::with_wrap(Wrap::passthrough(out), theme::current())
   }
 
-  pub fn with_theme(out: W, theme: &'static Theme) -> Renderer<W> {
+  /// A renderer for a terminal `columns` wide: margins, word wrapping, and
+  /// colour only when `colors`.
+  pub fn with_layout(out: W, columns: Columns, colors: bool) -> Renderer<W> {
+    Renderer::with_wrap(Wrap::new(out, columns, colors), theme::current())
+  }
+
+  fn with_wrap(out: Wrap<W>, theme: &'static Theme) -> Renderer<W> {
     Renderer {
       out,
       theme,
@@ -60,6 +74,17 @@ impl<W: Write> Renderer<W> {
       code: None,
       at_line_start: true,
     }
+  }
+
+  /// Starts the block with `marker` and indents its other lines by
+  /// `base` (only with layout).
+  pub fn set_block(&mut self, marker: &str, base: &str) {
+    self.out.set_block(marker, base);
+  }
+
+  #[cfg(test)]
+  pub fn into_inner(self) -> W {
+    self.out.into_inner()
   }
 
   pub fn feed(&mut self, text: &str) -> io::Result<()> {
@@ -99,7 +124,8 @@ impl<W: Write> Renderer<W> {
     self.reset_inline();
     self.code = None;
     self.at_line_start = true;
-    self.out.flush()
+    self.out.set_hard(false)?;
+    self.out.finish()
   }
 
   fn reset_inline(&mut self) {
@@ -140,6 +166,7 @@ impl<W: Write> Renderer<W> {
   fn newline(&mut self) -> io::Result<()> {
     write!(self.out, "{Reset}")?;
     self.emit('\n')?;
+    self.out.set_hard(false)?;
     self.reset_inline();
     self.line = Line::Start(String::new());
     Ok(())
@@ -204,6 +231,7 @@ impl<W: Write> Renderer<W> {
         None => return Ok(()),
         Some(' ') => {
           write!(self.out, "{indent}")?;
+          self.out.set_hang(indent);
           self.at_line_start = false;
           self.heading = true;
           self.line = Line::Text;
@@ -219,6 +247,7 @@ impl<W: Write> Renderer<W> {
       ["- ", "* ", "+ "].iter().find_map(|m| body.strip_prefix(m))
     {
       write!(self.out, "{indent}{}•{Reset} ", self.theme.list_marker)?;
+      self.out.set_hang(&" ".repeat(indent.len() + 2));
       self.at_line_start = false;
       self.line = Line::Text;
       for c in rest.chars() {
@@ -230,7 +259,9 @@ impl<W: Write> Renderer<W> {
       return Ok(());
     }
     if let Some(rest) = body.strip_prefix("> ").or(body.strip_prefix('>')) {
-      write!(self.out, "{indent}{}│{Reset} ", self.theme.dim)?;
+      let bar = format!("{indent}{}│{Reset} ", self.theme.dim);
+      write!(self.out, "{bar}")?;
+      self.out.set_hang(&bar);
       self.at_line_start = false;
       self.quote = true;
       self.line = Line::Text;
@@ -241,6 +272,7 @@ impl<W: Write> Renderer<W> {
       return Ok(());
     }
     self.line = Line::Text;
+    self.out.set_hang(indent);
     for c in head.chars() {
       self.inline(c)?;
     }
@@ -285,6 +317,7 @@ impl<W: Write> Renderer<W> {
 
   /// Prints a ``` line dimmed and opens or closes a code block.
   fn fence(&mut self, line: &str) -> io::Result<()> {
+    self.out.set_hard(true)?;
     write!(self.out, "{}{line}{Reset}", self.theme.dim)?;
     self.at_line_start = false;
     if self.code.take().is_none() {
@@ -298,6 +331,7 @@ impl<W: Write> Renderer<W> {
   }
 
   fn code_line(&mut self, line: &str) -> io::Result<()> {
+    self.out.set_hard(true)?;
     let hl = self.code.as_mut().expect("inside a code block");
     let with_nl = format!("{line}\n");
     match hl.highlight_line(&with_nl, &SYNTAXES) {
@@ -346,7 +380,7 @@ mod tests {
       r.feed(c).unwrap();
     }
     r.finish().unwrap();
-    String::from_utf8(r.out).unwrap()
+    String::from_utf8(r.into_inner()).unwrap()
   }
 
   fn render(s: &str) -> String {
@@ -426,6 +460,52 @@ mod tests {
   fn unterminated_code_block_flushes() {
     let plain = strip_ansi(&render("```py\nprint(1)\nx = 2"));
     assert_eq!(plain, "```py\nprint(1)\nx = 2\n");
+  }
+
+  fn render_layout(chunks: &[&str], columns: usize) -> String {
+    let mut r =
+      Renderer::with_layout(Vec::new(), Box::new(move || columns), true);
+    r.set_block("● ", "  ");
+    for c in chunks {
+      r.feed(c).unwrap();
+    }
+    r.finish().unwrap();
+    String::from_utf8(r.into_inner()).unwrap()
+  }
+
+  const WRAPPING: &str = "Intro text that is long enough to wrap.\n\n\
+    - a list item that wraps onto a second line\n\
+    > quoted words that wrap onto more lines\n\
+    ```\nlet value = compute_something_long(1, 2, 3);\n```\n";
+
+  #[test]
+  fn layout_keeps_margins_and_hanging_indents() {
+    let out = strip_ansi(&render_layout(&[WRAPPING], 30));
+    assert_eq!(
+      out,
+      " ● Intro text that is long\n   enough to wrap.\n\n   • a list item \
+       that wraps\n     onto a second line\n   │ quoted words that wrap\n   \
+       │ onto more lines\n   ```\n   let value = compute_someth\n     \
+       ing_long(1, 2, 3);\n   ```\n"
+    );
+    for line in out.lines().filter(|l| !l.is_empty()) {
+      assert!(line.starts_with(' '), "{line:?}");
+      assert!(crate::wrap::width(line) < 30, "{line:?}");
+    }
+  }
+
+  #[test]
+  fn layout_is_independent_of_chunking() {
+    for text in [SAMPLE, WRAPPING] {
+      let whole = render_layout(&[text], 24);
+      let chars: Vec<char> = text.chars().collect();
+      for size in 1..=7 {
+        let pieces: Vec<String> =
+          chars.chunks(size).map(|c| c.iter().collect()).collect();
+        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        assert_eq!(render_layout(&refs, 24), whole, "chunk size {size}");
+      }
+    }
   }
 
   #[test]

@@ -1,0 +1,149 @@
+# Builds and tests every release file for a version tag (v1.2.3) and puts
+# them into a draft GitHub release, which a maintainer reviews and
+# publishes by hand.
+#
+# The build runs the same scripts as a local release build:
+#   scripts/install-release-tools.sh   pinned cargo-zigbuild, cargo-deb, zig
+#   scripts/release.sh                 everything in dist/, SHA256SUMS
+#   scripts/test-deb.sh                apt install/remove in containers
+#   scripts/test-msi.ps1               silent install/upgrade/uninstall
+#   scripts/release-notes.sh           the CHANGELOG.md section
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+env:
+  RUST_TOOLCHAIN: "1.91.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build release files
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+      - name: Check that the tag matches Cargo.toml
+        id: version
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "chook") | .version')"
+          if [[ "v${version}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match version" \
+              "${version} in Cargo.toml"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - run: scripts/install-release-tools.sh
+      - run: scripts/release.sh
+      - name: Test the amd64 Debian package
+        run: scripts/test-deb.sh dist/chook_*_amd64.deb
+      - name: Build an older MSI for the upgrade test
+        env:
+          CHOOK_MSI_VERSION: "0.0.1"
+          CHOOK_MSI_DIR: target/upgrade-test
+        run: scripts/package-msi.sh
+      - name: Release notes
+        run: scripts/release-notes.sh "${GITHUB_REF_NAME}" > target/notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extras
+          path: |
+            target/upgrade-test/
+            target/notes.md
+          if-no-files-found: error
+
+  test-deb-arm64:
+    name: test arm64 Debian package
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - run: scripts/test-deb.sh dist/chook_*_arm64.deb
+
+  test-msi:
+    name: test Windows installer
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extras
+          path: extras/
+      # Windows PowerShell 5.1, as on a stock Windows; per user, into the
+      # default folder.
+      - name: Install, upgrade and uninstall
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass
+          -File scripts/test-msi.ps1
+          -Msi "dist/chook-$env:VERSION-x86_64.msi"
+          -OldMsi extras/upgrade-test/chook-0.0.1-x86_64.msi
+          -ExeVersion $env:VERSION
+          -LogDir "$env:RUNNER_TEMP"
+
+  release:
+    name: create draft release
+    needs: [build, test-deb-arm64, test-msi]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extras
+          path: extras/
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          prerelease=()
+          if [[ "${VERSION}" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" --draft --verify-tag \
+            "${prerelease[@]}" --title "chook ${VERSION}" \
+            --notes-file extras/notes.md dist/*

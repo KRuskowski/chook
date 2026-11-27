@@ -122,6 +122,9 @@ pub struct FileConfig {
   pub system: Option<String>,
   /// Colour theme (see `chook --themes`).
   pub theme: Option<String>,
+  /// Playful touches: the hatching chick at the start, the mascot in the
+  /// status line, chicks and eggs (default true).
+  pub fun: Option<bool>,
   /// Where helper agents' workspaces live (default: `<data dir>/workspaces`).
   pub workspaces_dir: Option<String>,
   /// Most helper agents running at once; more are queued.
@@ -797,6 +800,10 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # Colour theme: psychotropic (the default), ocean, solarized, github (for
 # light terminals), or one of your own; `chook --themes` lists them.
 # theme = "ocean"
+
+# The hatching chick at the start, the mascot in the status line and the
+# other poultry. Off with fun = false (or CHOOK_ANIMATIONS=off).
+# fun = false
 
 # Helper agents (agent mode in a git repository; see docs/subagents.md).
 # Where their workspaces live (default: the "workspaces" folder in chook's

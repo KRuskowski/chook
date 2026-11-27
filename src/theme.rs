@@ -17,10 +17,10 @@
 //!
 //! Backgrounds are never painted: chook keeps the terminal's own.
 //!
-//! The active theme is chosen once at startup (`--theme`, `CHOOK_THEME`,
+//! The active theme is chosen at startup (`--theme`, `CHOOK_THEME`,
 //! `theme = "..."` in the config file, else [`DEFAULT`]) and installed with
-//! [`install`]. Everything that prints in colour reads it through
-//! [`current`]. For example, a diff view colours its lines with
+//! [`install`]; `/theme` in the chat switches it with [`switch`].
+//! Everything that prints in colour reads it through [`current`]. For example, a diff view colours its lines with
 //!
 //! ```ignore
 //! let t = crate::theme::current();
@@ -33,7 +33,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use anstyle::{AnsiColor, Color, Effects, Reset, RgbColor, Style};
 use anyhow::{Context, Result, anyhow, bail};
@@ -101,7 +101,13 @@ const BUILTINS: &[Builtin] = &[
 static SYNTECT_THEMES: LazyLock<ThemeSet> =
   LazyLock::new(ThemeSet::load_defaults);
 
-static ACTIVE: OnceLock<Theme> = OnceLock::new();
+/// The active theme. Themes are leaked so that [`current`] can hand out
+/// `'static` references; switching themes leaks the old one, which is a
+/// few kilobytes per switch.
+static ACTIVE: RwLock<Option<&'static Theme>> = RwLock::new(None);
+
+/// The name the active theme was chosen by.
+static ACTIVE_NAME: Mutex<String> = Mutex::new(String::new());
 
 /// Colours for code and for the interface.
 #[derive(Debug, Clone)]
@@ -119,15 +125,62 @@ pub struct Theme {
   pub diff_removed: Style,
 }
 
-/// The active theme: the one [`install`]ed at startup, else [`DEFAULT`].
+/// The active theme: the one [`install`]ed at startup or [`switch`]ed to
+/// later, else [`DEFAULT`].
 pub fn current() -> &'static Theme {
-  ACTIVE.get_or_init(default_theme)
+  if let Some(theme) = *ACTIVE.read().expect("theme lock") {
+    return theme;
+  }
+  let mut active = ACTIVE.write().expect("theme lock");
+  active.get_or_insert_with(|| Box::leak(Box::new(default_theme())))
 }
 
 /// Makes `theme` the one [`current`] returns. Only the first call has an
 /// effect, so install before anything is printed.
 pub fn install(theme: Theme) {
-  let _ = ACTIVE.set(theme);
+  let mut active = ACTIVE.write().expect("theme lock");
+  if active.is_none() {
+    *active = Some(Box::leak(Box::new(theme)));
+  }
+}
+
+/// Loads the theme `name` refers to and makes it the active one; text
+/// printed from now on uses it.
+pub fn switch(name: &str) -> Result<()> {
+  let theme = load(name)?;
+  *ACTIVE.write().expect("theme lock") = Some(Box::leak(Box::new(theme)));
+  *ACTIVE_NAME.lock().expect("theme name") = canonical(name);
+  Ok(())
+}
+
+/// The name of the active theme.
+pub fn active_name() -> String {
+  let name = ACTIVE_NAME.lock().expect("theme name").clone();
+  if name.is_empty() {
+    DEFAULT.to_string()
+  } else {
+    name
+  }
+}
+
+/// A built-in theme's own spelling, else `name` as given.
+fn canonical(name: &str) -> String {
+  find_builtin(name).map_or_else(|| name.to_string(), |b| b.name.to_string())
+}
+
+/// The themes to choose from: the built-in ones and the installed ones,
+/// with a short description each.
+pub fn choices() -> Vec<(String, String)> {
+  let mut list: Vec<(String, String)> = BUILTINS
+    .iter()
+    .map(|b| (b.name.to_string(), b.about.to_string()))
+    .collect();
+  for name in installed(themes_dir().as_deref()) {
+    if !is_builtin(&name) {
+      list.push((name, "installed".to_string()));
+    }
+  }
+  list
 }
 
 fn default_theme() -> Theme {
@@ -403,6 +456,7 @@ pub fn select(flag: Option<&str>) -> Result<()> {
   let (name, origin) = configured(flag)?;
   let theme = load(&name).with_context(|| format!("theme from {origin}"))?;
   install(theme);
+  *ACTIVE_NAME.lock().expect("theme name") = canonical(&name);
   Ok(())
 }
 

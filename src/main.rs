@@ -7,6 +7,7 @@ mod chat;
 mod client;
 mod config;
 mod editor;
+mod fun;
 mod helpers;
 mod keystore;
 mod lockdown;
@@ -21,8 +22,11 @@ mod store;
 mod supervisor;
 mod theme;
 mod tools;
+mod tui;
+mod ui;
 mod verbs;
 mod workspace;
+mod wrap;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -339,6 +343,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if theme::run(&cli.theme)? {
     return Ok(ExitCode::SUCCESS);
   }
+  fun::set_enabled(config::load_file_config()?.fun != Some(false));
 
   // Runs key_cmd, if any: impossible after the lockdown.
   let provider = Provider::load(Overrides {
@@ -472,7 +477,7 @@ async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
       Ok(names) => {
         task.done(&format!("{} models from {}", names.len(), provider.name));
         for name in names {
-          println!("{name}");
+          ui::print_text(&name, "");
         }
       }
       Err(e) => {
