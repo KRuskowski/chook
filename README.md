@@ -1,3 +1,5 @@
+<img src="packaging/icons/png/chook-128.png" alt="chook icon: a chicken" width="96" align="right">
+
 # chook
 
 chook is a small, fast terminal client for large language models. It talks to any service that offers an OpenAI-compatible chat API: OpenAI itself, Mistral, Google Gemini, Anthropic, OpenRouter, a local Ollama or llama.cpp server, a LiteLLM gateway, or your own deployment. One static binary, no runtime to install, and it works the same on Linux, macOS and Windows.
@@ -56,7 +58,7 @@ $line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -F
 sudo apt install ./chook_0.1.0-1_amd64.deb
 ```
 
-The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. There is no apt repository yet: to update, install the newer `.deb` the same way. To remove chook: `sudo apt remove chook`.
+The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. There is no apt repository yet: to update, install the newer `.deb` the same way. To remove chook: `sudo apt remove chook`.
 
 ### Windows installer (MSI)
 
@@ -67,6 +69,7 @@ msiexec /i chook-0.1.0-x86_64.msi
 ```
 
 - **Just for you (default):** no administrator rights needed. chook goes into `%LOCALAPPDATA%\Programs\chook` and that folder is added to your own `PATH`. Open a new terminal afterwards and run `chook --version`.
+- **Start menu:** the installer adds a **chook** entry. It opens a terminal window in your profile folder with chook running; the window stays open after chook ends, so you can read its messages or start it again.
 - **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.1.0-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
 - **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.1.0-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
 - **Updates:** installing a newer `.msi` replaces the older version in the same scope (per user or per machine); there is no need to uninstall first.

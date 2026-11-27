@@ -2,7 +2,7 @@
 <!--
   Windows Installer package for chook. scripts/package-msi.sh builds it on
   Linux with wixl from msitools, which reads the WiX v3 schema. Variables:
-  Version (x.y.z) and StageDir (folder with the staged files).
+  Version (x.y.z) and StageDir (folder with the staged files and the icon).
 
   Dual-purpose package (ALLUSERS=2, MSIINSTALLPERUSER=1):
     msiexec /i chook.msi /qn              per user, no admin rights needed,
@@ -10,8 +10,9 @@
     msiexec /i chook.msi /qn ALLUSERS=1   per machine (elevated), into
                                           %ProgramFiles%\chook
 
-  The install folder is appended to the PATH of the same scope and removed
-  from it again on uninstall.
+  The install folder is appended to the PATH of the same scope, and a
+  "chook" entry goes into the Start menu of the same scope; uninstalling
+  removes both.
 
   NEVER change the UpgradeCode: it ties all versions together so that a
   newer MSI replaces an older one (MajorUpgrade). Keep the component GUIDs
@@ -60,6 +61,8 @@
     <Property Id="ARPCOMMENTS"
               Value="Terminal client for any OpenAI-compatible LLM API"/>
     <Property Id="ARPNOMODIFY" Value="1"/>
+    <Property Id="ARPPRODUCTICON" Value="chook.ico"/>
+    <Icon Id="chook.ico" SourceFile="$(var.StageDir)/chook.ico"/>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <!-- Redirected to %LOCALAPPDATA%\Programs for per-user installs. -->
@@ -117,6 +120,39 @@
           </Component>
         </Directory>
       </Directory>
+
+      <!--
+        The Start menu entry runs chook in a console window that stays open
+        when chook ends (cmd /k); Windows 11 opens it in the default
+        terminal app. The full path works even before Explorer has picked
+        up the new PATH.
+
+        It starts in the profile folder of whoever opens it: cmd expands
+        %USERPROFILE% when it runs. The shortcut's working directory would
+        not do: Windows Installer expands it at install time, so a
+        per-machine entry would point into the installing admin's profile.
+
+        ProgramMenuFolder is the user's or the all-users Start menu,
+        following ALLUSERS, and HKMU is HKCU or HKLM the same way. wixl
+        writes HKMU as an invalid registry root (4 instead of -1);
+        scripts/package-msi.sh corrects it after building. One component
+        for both scopes, unlike the PATH: Windows Installer keeps a cached
+        icon while any shortcut using it belongs to a component that is not
+        removed, including a component of the other scope that was never
+        installed.
+      -->
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Win64="yes"
+                   Guid="B50A2A1B-986B-4FFD-A8D0-1424AD5D9504">
+          <Shortcut Id="StartMenu" Name="chook"
+                    Description="Chat with AI models from the terminal"
+                    Target="[%ComSpec]"
+                    Arguments='/k cd /d "%USERPROFILE%" &amp; "[INSTALLDIR]chook.exe"'
+                    Icon="chook.ico" IconIndex="0"/>
+          <RegistryValue Root="HKMU" Key="Software\chook" Name="StartMenu"
+                         Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
     </Directory>
 
     <Feature Id="Main" Title="chook" Level="1">
@@ -125,6 +161,7 @@
       <ComponentRef Id="PsCompletion"/>
       <ComponentRef Id="PathUser"/>
       <ComponentRef Id="PathMachine"/>
+      <ComponentRef Id="StartMenu"/>
     </Feature>
   </Product>
 </Wix>

@@ -32,6 +32,9 @@
 - Install packages for Debian and Ubuntu: `sudo apt install ./chook_<version>-1_amd64.deb` sets up chook, its manual page and tab completion in one step, and `sudo apt remove chook` takes it all away again. The same package works on every Debian and Ubuntu release. There is also a package for ARM64 computers, such as a Raspberry Pi running a 64-bit system.
 - A Windows installer (`.msi`). It installs chook just for you without needing administrator rights, or for everyone on the computer, and makes the `chook` command available in every newly opened terminal. Installing a newer version replaces the old one, and uninstalling from Settings removes everything, including the change to the command search path. IT departments can roll it out silently with Intune or similar tools.
 - The single-file Linux download is now also available for ARM64.
+- chook has an icon: a cheerful chicken in the colours of the psychotropic theme. It shows on `chook.exe`, in the Windows Start menu and installed apps list, and in Linux app menus.
+- The Windows installer adds a **chook** entry to the Start menu. It opens a terminal window with chook running, starting in your own folder, and the window stays open when chook ends, so messages can be read and chook started again. Uninstalling removes the entry.
+- The Debian and Ubuntu package adds chook to the desktop's app menu; it opens in a terminal.
 - The README explains how to check a download against the published checksums, and what to do when Windows shows "Windows protected your PC" (chook is not signed with a paid certificate).
 - The program file is about a third smaller than before.
 - A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.

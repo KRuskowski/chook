@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  chook icon, simplified for 16 and 24 pixels: no legs or wing, two thick
+  tail feathers, a larger eye. MIT, see LICENSE.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"
+     width="16" height="16">
+  <rect x="0" y="0" width="16" height="16" rx="3" fill="#101010"/>
+  <g fill="none" stroke-linecap="round" stroke-width="2">
+    <path d="M5 8 L2.5 4" stroke="#99da3d"/>
+    <path d="M5 10 L2 8.5" stroke="#4DB9F4"/>
+  </g>
+  <g fill="#f09479">
+    <circle cx="9.5" cy="3.4" r="1.4"/>
+    <circle cx="11.4" cy="3.4" r="1.3"/>
+  </g>
+  <path d="M12.5 5.2 L15 6.5 L12.5 7.8 Z" fill="#99da3d"/>
+  <g fill="#f9cb52">
+    <ellipse cx="8" cy="10.2" rx="5" ry="3.8"/>
+    <circle cx="10.8" cy="6.4" r="2.6"/>
+    <path d="M8.5 7 L13 6.5 L12.5 10.5 L7 10 Z"/>
+  </g>
+  <circle cx="11.5" cy="6" r="0.9" fill="#101010"/>
+</svg>
