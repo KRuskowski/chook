@@ -244,8 +244,11 @@ pub async fn login(
   let provider = Provider {
     name: def.name.clone(),
     url: def.url.trim_end_matches('/').to_string(),
+    protocol: def.protocol,
     auth: def.auth.clone(),
+    headers: def.headers.clone(),
     key: Some(key),
+    key_cmd: None,
     model: model.clone(),
     system: def.system.clone().or(file.system.clone()),
   };
@@ -528,7 +531,9 @@ fn ask_new_server(
   Ok(Some(ProviderDef {
     name,
     url,
+    protocol: Default::default(),
     auth: Auth::Bearer,
+    headers: Default::default(),
     model: None,
     system: None,
     key: KeySource::default(),
@@ -560,10 +565,11 @@ async fn ask_key(
     let client = Client::new(&Provider {
       name: name.clone(),
       url: def.url.trim_end_matches('/').to_string(),
+      protocol: def.protocol,
       auth: def.auth.clone(),
+      headers: def.headers.clone(),
       key: Some(key.clone()),
-      model: None,
-      system: None,
+      ..Provider::default()
     })?;
     match client.check_key().await {
       KeyCheck::Works(models) => {

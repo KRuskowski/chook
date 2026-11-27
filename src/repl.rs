@@ -833,8 +833,10 @@ impl Repl {
         };
       // Some gateways drop streamed tool calls now and then (seen with
       // gpt-oss behind LiteLLM): the stream ends with neither text nor a
-      // call. Asking once more without streaming gets the call.
+      // call. Asking once more without streaming gets the call. (The
+      // Claude API ends every stream explicitly, so not there.)
       if tools.is_some()
+        && self.session.provider.protocol == crate::config::Protocol::OpenAi
         && !turn.interrupted
         && turn.content.trim().is_empty()
         && turn.tool_calls.is_empty()
@@ -863,7 +865,8 @@ impl Repl {
       let model = self.session.model.clone();
       if turn.interrupted || turn.tool_calls.is_empty() {
         if !turn.content.trim().is_empty() || !turn.interrupted {
-          let entry = Entry::assistant(turn.content, &model, turn.interrupted);
+          let entry = Entry::assistant(turn.content, &model, turn.interrupted)
+            .with_blocks(turn.blocks);
           self.conv.messages.push(entry);
         }
         break Ok(if turn.interrupted {
@@ -873,11 +876,10 @@ impl Repl {
         });
       }
       let calls = turn.tool_calls;
-      self.conv.messages.push(Entry::tool_calls(
-        turn.content,
-        &model,
-        calls.clone(),
-      ));
+      self.conv.messages.push(
+        Entry::tool_calls(turn.content, &model, calls.clone())
+          .with_blocks(turn.blocks),
+      );
       let ran = match self
         .session
         .agent
@@ -897,10 +899,15 @@ impl Repl {
             })
             .collect(),
           stopped: false,
+          failed: Vec::new(),
         },
       };
       for (id, result) in ran.results {
-        self.conv.messages.push(Entry::tool_result(&id, result));
+        let failed = ran.failed.contains(&id);
+        self
+          .conv
+          .messages
+          .push(Entry::tool_result(&id, result).failed(failed));
       }
       self.save();
       if ran.stopped {

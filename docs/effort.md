@@ -29,7 +29,7 @@ The status line shows the level as a small meter, coloured from lime to coral:
 
 When a model does not offer the level you asked for, chook uses the nearest level below it (or the lowest one the model has), and says so. A model without an effort setting gets nothing: chook sends no effort and shows no meter. With no level set anywhere, chook sends none and the provider decides.
 
-Over the OpenAI interface, chook sends the level as `reasoning_effort`. Providers that do not understand it ignore it.
+Over the OpenAI interface, chook sends the level as `reasoning_effort`; providers that do not understand it ignore it. To Claude through its own interface (`protocol = "anthropic"`, the built-in `anthropic` service), it goes as `output_config.effort`.
 
 ## Model tiers
 

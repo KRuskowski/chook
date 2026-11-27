@@ -40,6 +40,13 @@ pub struct Entry {
   /// For `role: "tool"`: the call this message is the result of.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tool_call_id: Option<String>,
+  /// For `role: "tool"`: the call failed.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub is_error: bool,
+  /// An answer from the Claude Messages API: its content blocks exactly
+  /// as received (thinking included), sent back unchanged on later turns.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub blocks: Option<serde_json::Value>,
 }
 
 impl Entry {
@@ -51,6 +58,8 @@ impl Entry {
       interrupted: false,
       tool_calls: None,
       tool_call_id: None,
+      is_error: false,
+      blocks: None,
     }
   }
 
@@ -88,6 +97,25 @@ impl Entry {
       interrupted,
       tool_calls: None,
       tool_call_id: None,
+      is_error: false,
+      blocks: None,
+    }
+  }
+
+  /// The same answer with the content blocks the provider sent for it.
+  /// A stopped answer keeps none: its blocks are incomplete.
+  pub fn with_blocks(self, blocks: Option<serde_json::Value>) -> Entry {
+    Entry {
+      blocks: blocks.filter(|_| !self.interrupted),
+      ..self
+    }
+  }
+
+  /// The same tool result, marked as a failed call when `failed`.
+  pub fn failed(self, failed: bool) -> Entry {
+    Entry {
+      is_error: failed,
+      ..self
     }
   }
 
@@ -107,6 +135,12 @@ impl Entry {
     Message {
       tool_calls: self.tool_calls.clone(),
       tool_call_id: self.tool_call_id.clone(),
+      is_error: self.is_error,
+      blocks: if self.interrupted {
+        None
+      } else {
+        self.blocks.clone()
+      },
       ..Message::new(&self.role, content)
     }
   }
@@ -178,7 +212,24 @@ impl Conversation {
   /// Like [`Conversation::request`], for a request that offers no tools:
   /// earlier tool calls and their results become ordinary text, since many
   /// providers refuse tool messages in a request without tool definitions.
+  /// Once anything was rewritten that way, the Claude API's content blocks
+  /// are left out everywhere: its thinking blocks are bound to the exact
+  /// conversation before them, which has changed.
   pub fn request_without_tools(&self) -> Vec<Message> {
+    let rewritten = self
+      .messages
+      .iter()
+      .any(|e| e.tool_calls.is_some() || e.tool_call_id.is_some());
+    let mut out = self.flatten_tools();
+    if rewritten {
+      for m in &mut out {
+        m.blocks = None;
+      }
+    }
+    out
+  }
+
+  fn flatten_tools(&self) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::with_capacity(self.messages.len() + 1);
     if let Some(system) = &self.system {
       out.push(Message::new("system", system.clone()));
@@ -757,6 +808,71 @@ mod tests {
     assert_eq!(req[2].role, "tool");
     assert_eq!(req[2].tool_call_id.as_deref(), Some("c1"));
     assert_eq!(back.last_answer().unwrap().content, "done");
+  }
+
+  #[test]
+  fn claude_blocks_and_failed_results_round_trip() {
+    let blocks = serde_json::json!([
+      {"type": "thinking", "thinking": "", "signature": "s1"},
+      {"type": "tool_use", "id": "t1", "name": "read_file",
+       "input": {"path": "x"}},
+    ]);
+    let tmp = TempDir::new();
+    let store = Store::new(&tmp.0);
+    let mut conv = Conversation::new("anthropic", "claude-opus-5-5", None);
+    conv.messages.push(Entry::user("go"));
+    let call = ToolCall {
+      id: "t1".into(),
+      name: "read_file".into(),
+      arguments: r#"{"path":"x"}"#.into(),
+    };
+    conv.messages.push(
+      Entry::tool_calls("", "claude-opus-5-5", vec![call])
+        .with_blocks(Some(blocks.clone())),
+    );
+    conv
+      .messages
+      .push(Entry::tool_result("t1", "no such file").failed(true));
+    let answer = serde_json::json!([{"type": "text", "text": "done"}]);
+    conv.messages.push(
+      Entry::assistant("done", "claude-opus-5-5", false)
+        .with_blocks(Some(answer)),
+    );
+    store.save(&mut conv).unwrap();
+    let back = store.load_last().unwrap().unwrap();
+    assert_eq!(back, conv);
+    let req = back.request();
+    assert_eq!(req[1].blocks.as_ref(), Some(&blocks));
+    assert!(req[2].is_error);
+    assert!(req[3].blocks.is_some());
+    // Rewriting tool calls as text changes what the thinking was bound
+    // to, so no blocks at all go out then.
+    assert!(
+      back
+        .request_without_tools()
+        .iter()
+        .all(|m| m.blocks.is_none())
+    );
+    // A stopped answer keeps no (incomplete) blocks.
+    let stopped = Entry::assistant("half", "m", true)
+      .with_blocks(Some(serde_json::json!([])));
+    assert_eq!(stopped.blocks, None);
+  }
+
+  #[test]
+  fn plain_chat_keeps_its_blocks_without_tools() {
+    let mut conv = Conversation::new("anthropic", "claude-opus-5-5", None);
+    conv.messages.push(Entry::user("hi"));
+    let blocks = serde_json::json!([
+      {"type": "thinking", "thinking": "", "signature": "s"},
+      {"type": "text", "text": "hello"},
+    ]);
+    conv.messages.push(
+      Entry::assistant("hello", "claude-opus-5-5", false)
+        .with_blocks(Some(blocks.clone())),
+    );
+    let req = conv.request_without_tools();
+    assert_eq!(req[1].blocks.as_ref(), Some(&blocks));
   }
 
   #[test]

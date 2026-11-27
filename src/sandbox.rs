@@ -139,6 +139,8 @@ pub struct Sandbox {
   audit_error: Mutex<Option<String>>,
   /// The permission decision of the call being run, for its audit lines.
   decision: Mutex<Option<Decision>>,
+  /// The outcome of the last call recorded, audit log or not.
+  last_outcome: Mutex<Option<Outcome>>,
 }
 
 impl std::fmt::Debug for Sandbox {
@@ -174,6 +176,7 @@ impl Sandbox {
       audit: None,
       audit_error: Mutex::new(None),
       decision: Mutex::new(None),
+      last_outcome: Mutex::new(None),
     })
   }
 
@@ -375,6 +378,11 @@ impl Sandbox {
 
   /// Writes an audit line for a call that did not get to [`Sandbox::plan`]
   /// (refused by a permission rule, a helper tool).
+  /// The outcome of the last call recorded since the previous take.
+  pub fn take_last_outcome(&self) -> Option<Outcome> {
+    self.last_outcome.lock().ok().and_then(|mut l| l.take())
+  }
+
   pub fn record(
     &self,
     tool: &str,
@@ -393,6 +401,9 @@ impl Sandbox {
     bytes: u64,
     detail: Option<&str>,
   ) {
+    if let Ok(mut last) = self.last_outcome.lock() {
+      *last = Some(outcome);
+    }
     let Some(audit) = &self.audit else { return };
     let tool: String = tool.chars().take(64).collect();
     let mut entry = Entry::new(&tool, paths, outcome);

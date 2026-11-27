@@ -93,10 +93,15 @@ pub struct Turn {
   pub prompt_tokens: Option<u64>,
   pub completion_tokens: Option<u64>,
   pub cost: Option<f64>,
+  /// Prompt tokens that came from the provider's prompt cache.
+  pub cache_read: Option<u64>,
   pub budget: Budget,
   pub elapsed: Duration,
   /// Tools the model called; the answer is not finished until they ran.
   pub tool_calls: Vec<ToolCall>,
+  /// The answer's content blocks as the Claude API sent them, to be kept
+  /// with the conversation and sent back unchanged.
+  pub blocks: Option<Value>,
 }
 
 impl Turn {
@@ -116,6 +121,7 @@ impl Turn {
     self.completion_tokens =
       sum(self.completion_tokens, later.completion_tokens);
     self.cost = sum(self.cost, later.cost);
+    self.cache_read = sum(self.cache_read, later.cache_read);
     self.elapsed += later.elapsed;
     self.interrupted |= later.interrupted;
     if self.budget.spend.is_none() {
@@ -244,6 +250,7 @@ pub async fn run_turn_with(
   turn.budget = stream.budget.clone();
 
   let mut out = Output::new(opts.raw);
+  let mut notices: Vec<String> = Vec::new();
   let mut in_reasoning = false;
   let mut reasoning: Option<Wrap<std::io::Stderr>> = None;
   loop {
@@ -309,11 +316,16 @@ pub async fn run_turn_with(
         prompt,
         completion,
         cost,
+        cache_read,
+        cache_write: _,
       } => {
         turn.prompt_tokens = Some(prompt);
         turn.completion_tokens = Some(completion);
         turn.cost = cost;
+        turn.cache_read = Some(cache_read);
       }
+      Event::Blocks(blocks) => turn.blocks = Some(blocks),
+      Event::Notice(text) => notices.push(text),
       // Shown only while the spinner still runs (no text streamed yet).
       Event::ToolCallStarted(name) => {
         spinner.set_note(format!("preparing {name}"))
@@ -323,6 +335,9 @@ pub async fn run_turn_with(
   }
   spinner.clear();
   out.finish(&turn.content)?;
+  for text in notices {
+    ui::eline(anstyle::AnsiColor::Yellow.on_default(), &text);
+  }
   turn.elapsed = started.elapsed();
   Ok(turn)
 }
@@ -386,6 +401,9 @@ fn footer_text(model: &str, turn: &Turn) -> String {
   if let (Some(p), Some(c)) = (turn.prompt_tokens, turn.completion_tokens) {
     parts.push(format!("{p}→{c} tokens"));
   }
+  if let Some(n) = turn.cache_read.filter(|n| *n > 0) {
+    parts.push(format!("{n} cached"));
+  }
   if let Some(cost) = turn.cost {
     parts.push(format_cost(cost));
   }
@@ -401,13 +419,17 @@ fn footer_text(model: &str, turn: &Turn) -> String {
 }
 
 /// Tokens and time of an answer, short, for the chat's status line:
-/// `last 211→108 · 1.5s`.
+/// `last 211→108 · 1.5s`, with `· 180 cached` when part of the prompt came
+/// from the provider's prompt cache.
 pub fn last_text(turn: &Turn) -> String {
   let mut parts = Vec::new();
   if let (Some(p), Some(c)) = (turn.prompt_tokens, turn.completion_tokens) {
     parts.push(format!("last {p}→{c}"));
   } else {
     parts.push("last".to_string());
+  }
+  if let Some(n) = turn.cache_read.filter(|n| *n > 0) {
+    parts.push(format!("{n} cached"));
   }
   parts.push(format!("{:.1}s", turn.elapsed.as_secs_f64()));
   parts.join(" · ")
@@ -461,6 +483,14 @@ mod tests {
       footer_text("gpt-oss", &turn),
       "gpt-oss · 71→30 tokens · $0.00002 · 2.3s · $1.50 of $50.00 used"
     );
+    let cached = Turn {
+      cache_read: Some(64),
+      ..turn
+    };
+    assert_eq!(
+      footer_text("m", &cached),
+      "m · 71→30 tokens · 64 cached · $0.00002 · 2.3s · $1.50 of $50.00 used"
+    );
   }
 
   #[test]
@@ -482,6 +512,16 @@ mod tests {
       ..Turn::default()
     };
     assert_eq!(last_text(&turn), "last 211→108 · 1.5s");
+    let cached = Turn {
+      cache_read: Some(180),
+      ..turn.clone()
+    };
+    assert_eq!(last_text(&cached), "last 211→108 · 180 cached · 1.5s");
+    let none_cached = Turn {
+      cache_read: Some(0),
+      ..turn.clone()
+    };
+    assert_eq!(last_text(&none_cached), "last 211→108 · 1.5s");
     let turn = Turn {
       elapsed: Duration::from_millis(300),
       ..Turn::default()

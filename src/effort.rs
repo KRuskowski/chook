@@ -10,7 +10,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use anstyle::Style;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::theme::Theme;
 
@@ -23,6 +23,7 @@ use crate::theme::Theme;
   PartialOrd,
   Ord,
   Hash,
+  Serialize,
   Deserialize,
   clap::ValueEnum,
 )]
@@ -44,6 +45,12 @@ impl Effort {
     Effort::XHigh,
     Effort::Max,
   ];
+
+  /// The name on the wire, e.g. `output_config.effort` of the Claude API
+  /// (the same as [`Effort::name`]).
+  pub fn as_str(self) -> &'static str {
+    self.name()
+  }
 
   /// The name in the config file, on the command line and in requests.
   pub fn name(self) -> &'static str {
@@ -152,6 +159,13 @@ mod tests {
     let e = "ultra".parse::<Effort>().unwrap_err();
     assert!(e.contains("low, medium, high, xhigh or max"), "{e}");
     assert!(Effort::Low < Effort::Max);
+  }
+
+  #[test]
+  fn wire_names_match_serde() {
+    for e in Effort::ALL {
+      assert_eq!(serde_json::to_value(e).unwrap(), e.as_str());
+    }
   }
 
   #[test]

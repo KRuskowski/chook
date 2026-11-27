@@ -133,6 +133,9 @@ pub struct Ran {
   /// The user chose `quit` (or pressed Ctrl+C at the prompt): do not ask
   /// the model again.
   pub stopped: bool,
+  /// Ids of the calls that failed (refused by the sandbox or an error
+  /// while running), for providers that mark failed results.
+  pub failed: Vec<String>,
 }
 
 /// What the user decided about a call shown to them.
@@ -532,7 +535,11 @@ impl Agent {
         ));
         continue;
       }
+      self.sandbox.take_last_outcome();
       let result = self.run_call(call, &mut ran.stopped);
+      if self.sandbox.take_last_outcome() == Some(audit::Outcome::Error) {
+        ran.failed.push(call.id.clone());
+      }
       self.sandbox.set_decision(None);
       if let Some(e) = self.sandbox.take_audit_error() {
         warn(&e);

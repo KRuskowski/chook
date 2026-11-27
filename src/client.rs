@@ -1,5 +1,9 @@
-//! HTTP client for the LiteLLM gateway (OpenAI-compatible API).
+//! HTTP client for the providers: OpenAI-compatible APIs (chat
+//! completions, LiteLLM's key endpoints) and, for `protocol =
+//! "anthropic"`, the Claude Messages API (see [`crate::anthropic`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -10,7 +14,9 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Auth, Provider};
+use crate::anthropic;
+use crate::config::{Auth, Protocol, Provider};
+use crate::effort::Effort;
 
 /// One message of a request. Assistant messages may carry the tool calls
 /// the model made; `role: "tool"` messages answer one call each.
@@ -25,6 +31,15 @@ pub struct Message {
   pub tool_calls: Option<Vec<ToolCall>>,
   #[serde(default)]
   pub tool_call_id: Option<String>,
+  /// For an assistant message from the Claude Messages API: its content
+  /// blocks exactly as received, sent back unchanged instead of `content`
+  /// and `tool_calls`. Not part of the OpenAI wire format.
+  #[serde(skip)]
+  pub blocks: Option<Value>,
+  /// For `role: "tool"`: the call failed (sent as `is_error` to the
+  /// Claude API; OpenAI has no such flag).
+  #[serde(skip)]
+  pub is_error: bool,
 }
 
 impl Message {
@@ -34,6 +49,8 @@ impl Message {
       content: content.into(),
       tool_calls: None,
       tool_call_id: None,
+      blocks: None,
+      is_error: false,
     }
   }
 }
@@ -128,16 +145,45 @@ pub struct Usage {
   pub completion_tokens: u64,
   #[serde(default)]
   pub cost: Option<f64>,
+  #[serde(default)]
+  pub prompt_tokens_details: Option<PromptDetails>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptDetails {
+  /// Prompt tokens served from the provider's cache.
+  #[serde(default)]
+  pub cached_tokens: Option<u64>,
+}
+
+impl Usage {
+  fn event(&self) -> Event {
+    Event::Usage {
+      prompt: self.prompt_tokens,
+      completion: self.completion_tokens,
+      cost: self.cost,
+      cache_read: self
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens)
+        .unwrap_or(0),
+      cache_write: 0,
+    }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
   Content(String),
   Reasoning(String),
+  /// Token counts: `prompt` is the whole prompt, of which `cache_read`
+  /// tokens came from the prompt cache and `cache_write` were added to it.
   Usage {
     prompt: u64,
     completion: u64,
     cost: Option<f64>,
+    cache_read: u64,
+    cache_write: u64,
   },
   /// The model started or continued a tool call (only the name is known
   /// for sure); the complete call follows as [`Event::ToolCall`].
@@ -145,6 +191,12 @@ pub enum Event {
   /// A complete tool call, sent after the model has finished writing it.
   /// Calls come in the order the model numbered them.
   ToolCall(ToolCall),
+  /// The answer's content blocks as the Claude Messages API sent them, to
+  /// be sent back unchanged (see [`Message::blocks`]).
+  Blocks(Value),
+  /// Something the user should know about the answer, e.g. that it was
+  /// cut off by the token limit.
+  Notice(String),
 }
 
 /// Spend and limit of the key, as reported when the request started.
@@ -166,14 +218,20 @@ pub struct KeyInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+  /// Not sent to the Claude Messages API, which refuses it.
   pub temperature: Option<f32>,
   pub max_tokens: Option<u32>,
+  /// How hard the model should think: `output_config.effort` for the
+  /// Claude Messages API, `reasoning_effort` for the OpenAI protocol.
+  /// Already moved to a level the model takes; None for models without
+  /// one (nothing is sent then).
+  pub effort: Option<Effort>,
+  /// Ask for readable reasoning where the protocol has a switch for it
+  /// (summarized thinking on the Claude Messages API).
+  pub reasoning: bool,
   /// Ask for the whole answer at once instead of a stream. The result is
   /// still delivered as a [`ChatStream`].
   pub whole: bool,
-  /// How hard the model should think; already moved to a level the model
-  /// takes, and None for models without one (nothing is sent then).
-  pub effort: Option<crate::effort::Effort>,
 }
 
 /// How long checking a key may take; a cold gateway can need ~40 s.
@@ -213,8 +271,16 @@ fn describe_send_error(e: &reqwest::Error) -> String {
 pub struct Client {
   http: reqwest::Client,
   base: String,
-  key: Option<String>,
+  protocol: Protocol,
+  /// The key; replaced when `key_cmd` is run again after a rejection.
+  key: Arc<Mutex<Option<String>>>,
+  key_cmd: Option<String>,
   auth: Auth,
+  /// Extra headers from the config file, sent with every request.
+  headers: Vec<(String, String)>,
+  /// The Claude API refused thinking blocks that no longer match the
+  /// conversation; later requests ask for them to be dropped instead.
+  drop_mismatched_thinking: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -226,19 +292,100 @@ impl Client {
     Ok(Client {
       http,
       base: provider.url.clone(),
-      key: provider.key.clone(),
+      protocol: provider.protocol,
+      key: Arc::new(Mutex::new(provider.key.clone())),
+      key_cmd: provider.key_cmd.clone(),
       auth: provider.auth.clone(),
+      headers: provider
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect(),
+      drop_mismatched_thinking: Arc::new(AtomicBool::new(false)),
     })
   }
 
-  /// Attaches the key the way the provider expects it.
+  fn current_key(&self) -> Option<String> {
+    self.key.lock().ok().and_then(|k| k.clone())
+  }
+
+  /// Attaches the key the way the provider expects it, the configured
+  /// extra headers and, for the Claude API, its version header and the
+  /// beta flags (the configured ones joined with `betas`).
+  fn authed_with(&self, req: RequestBuilder, betas: &[&str]) -> RequestBuilder {
+    let mut req = match (self.current_key(), &self.auth) {
+      (Some(key), Auth::Bearer) => req.bearer_auth(key),
+      (Some(key), Auth::Header(name)) => req.header(name.as_str(), key),
+      (Some(key), Auth::Query(name)) => {
+        req.query(&[(name.as_str(), key.as_str())])
+      }
+      _ => req,
+    };
+    let mut beta: Vec<String> = Vec::new();
+    let mut version_set = false;
+    for (name, value) in &self.headers {
+      if self.protocol == Protocol::Anthropic {
+        if name.eq_ignore_ascii_case(anthropic::BETA_HEADER) {
+          beta.extend(value.split(',').map(|b| b.trim().to_string()));
+          continue;
+        }
+        version_set |= name.eq_ignore_ascii_case("anthropic-version");
+      }
+      req = req.header(name.as_str(), value.as_str());
+    }
+    if self.protocol == Protocol::Anthropic {
+      if !version_set {
+        req = req.header("anthropic-version", anthropic::API_VERSION);
+      }
+      for b in betas {
+        if !beta.iter().any(|x| x == b) {
+          beta.push(b.to_string());
+        }
+      }
+      beta.retain(|b| !b.is_empty());
+      if !beta.is_empty() {
+        req = req.header(anthropic::BETA_HEADER, beta.join(","));
+      }
+    }
+    req
+  }
+
   fn authed(&self, req: RequestBuilder) -> RequestBuilder {
-    let Some(key) = &self.key else { return req };
-    match &self.auth {
-      Auth::Bearer => req.bearer_auth(key),
-      Auth::Header(name) => req.header(name.as_str(), key.as_str()),
-      Auth::Query(name) => req.query(&[(name.as_str(), key.as_str())]),
-      Auth::None => req,
+    self.authed_with(req, &[])
+  }
+
+  /// Sends the request `make` builds. When the provider rejects the key
+  /// (401) and the key came from `key_cmd`, the command is run again for
+  /// a fresh key (short-lived tokens) and the request is sent once more.
+  async fn send(
+    &self,
+    make: impl Fn() -> RequestBuilder,
+  ) -> Result<reqwest::Response> {
+    let resp = make().send().await.context("cannot reach the provider")?;
+    if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+      return Ok(resp);
+    }
+    let Some(cmd) = self.key_cmd.clone() else {
+      return Ok(resp);
+    };
+    let fresh =
+      tokio::task::spawn_blocking(move || crate::config::run_key_cmd(&cmd))
+        .await
+        .map_err(|e| anyhow!("{e}"))
+        .and_then(|r| r);
+    match fresh {
+      Ok(key) if Some(&key) != self.current_key().as_ref() => {
+        if let Ok(mut slot) = self.key.lock() {
+          *slot = Some(key);
+        }
+        make().send().await.context("cannot reach the provider")
+      }
+      Ok(_) => Ok(resp),
+      Err(e) => Err(e.context(
+        "the provider rejected the key from key_cmd, and fetching a new \
+         one failed (a locked-down agent session cannot start programs; \
+         restart chook, `chook -c` continues the conversation)",
+      )),
     }
   }
 
@@ -247,12 +394,22 @@ impl Client {
     self.base.strip_suffix("/v1").unwrap_or(&self.base)
   }
 
+  /// Where the model list is: `<url>/models`, or for the Claude API
+  /// `<url>/v1/models` (one page of up to 1000).
+  fn models_url(&self) -> String {
+    match self.protocol {
+      Protocol::OpenAi => format!("{}/models", self.base),
+      Protocol::Anthropic => format!("{}/v1/models?limit=1000", self.base),
+    }
+  }
+
   pub async fn models(&self) -> Result<Vec<String>> {
+    if self.protocol == Protocol::Anthropic {
+      return self.anthropic_models().await;
+    }
     let resp = self
-      .authed(self.http.get(format!("{}/models", self.base)))
-      .send()
-      .await
-      .context("cannot reach the provider")?;
+      .send(|| self.authed(self.http.get(self.models_url())))
+      .await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
       bail!(
         "this provider does not list its models (HTTP 404 for {}/models); \
@@ -261,23 +418,40 @@ impl Client {
       );
     }
     let body: Value = check(resp).await?.json().await?;
-    let mut names: Vec<String> = body["data"]
-      .as_array()
-      .map(|a| {
-        a.iter()
-          .filter_map(|m| m["id"].as_str().map(str::to_string))
-          .collect()
-      })
-      .unwrap_or_default();
+    let mut names = model_ids(&body);
     names.sort();
     Ok(names)
   }
 
-  /// Tries the key with `GET <url>/models`, the cheapest request every
-  /// OpenAI-compatible server answers, without spending anything.
+  /// All pages of `GET /v1/models` of the Claude API.
+  async fn anthropic_models(&self) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut after: Option<String> = None;
+    // A bound in case a server keeps saying there is more.
+    for _ in 0..100 {
+      let url = match &after {
+        Some(id) => format!("{}&after_id={id}", self.models_url()),
+        None => self.models_url(),
+      };
+      let resp = self.send(|| self.authed(self.http.get(&url))).await?;
+      let body: Value = check(resp).await?.json().await?;
+      names.extend(model_ids(&body));
+      let last = body["last_id"].as_str().map(str::to_string);
+      if body["has_more"].as_bool() != Some(true) || last.is_none() {
+        break;
+      }
+      after = last;
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+  }
+
+  /// Tries the key with the model list, the cheapest request every
+  /// provider answers, without spending anything.
   pub async fn check_key(&self) -> KeyCheck {
     let sent = self
-      .authed(self.http.get(format!("{}/models", self.base)))
+      .authed(self.http.get(self.models_url()))
       .timeout(KEY_CHECK_TIMEOUT)
       .send()
       .await;
@@ -295,17 +469,9 @@ impl Client {
     let text = resp.text().await.unwrap_or_default();
     match status {
       200..=299 => {
-        let models = serde_json::from_str::<Value>(&text)
-          .ok()
-          .and_then(|v| {
-            v["data"].as_array().map(|a| {
-              a.iter()
-                .filter_map(|m| m["id"].as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-            })
-          })
+        let mut models = serde_json::from_str::<Value>(&text)
+          .map(|v| model_ids(&v))
           .unwrap_or_default();
-        let mut models = models;
         models.sort();
         KeyCheck::Works(models)
       }
@@ -316,11 +482,14 @@ impl Client {
   }
 
   pub async fn key_info(&self) -> Result<KeyInfo> {
-    let resp = self
-      .authed(self.http.get(format!("{}/key/info", self.root())))
-      .send()
-      .await
-      .context("cannot reach the provider")?;
+    if self.protocol == Protocol::Anthropic {
+      bail!(
+        "the Claude API reports spend in the Claude Console \
+         (platform.claude.com), not through the API"
+      );
+    }
+    let url = format!("{}/key/info", self.root());
+    let resp = self.send(|| self.authed(self.http.get(&url))).await?;
     let body: Value = check(resp).await?.json().await?;
     serde_json::from_value(body["info"].clone())
       .context("unexpected /key/info response")
@@ -335,6 +504,9 @@ impl Client {
     tools: Option<&Value>,
     opts: &Options,
   ) -> Result<ChatStream> {
+    if self.protocol == Protocol::Anthropic {
+      return self.chat_anthropic(model, messages, tools, opts).await;
+    }
     let mut body = json!({
       "model": model,
       "messages": messages,
@@ -355,12 +527,10 @@ impl Client {
     if let Some(effort) = opts.effort {
       body["reasoning_effort"] = json!(effort.name());
     }
+    let url = format!("{}/chat/completions", self.base);
     let resp = self
-      .authed(self.http.post(format!("{}/chat/completions", self.base)))
-      .json(&body)
-      .send()
-      .await
-      .context("cannot reach the provider")?;
+      .send(|| self.authed(self.http.post(&url)).json(&body))
+      .await?;
     let resp = check(resp).await?;
     let budget = budget_from_headers(resp.headers());
     if opts.whole {
@@ -368,24 +538,80 @@ impl Client {
         .text()
         .await
         .context("connection to the provider broke")?;
-      return Ok(ChatStream {
-        bytes: futures_util::stream::empty().boxed(),
-        parser: SseParser::default(),
-        calls: CallAssembler::default(),
-        queue: parse_whole(&text)?,
-        done: true,
-        budget,
-      });
+      return Ok(ChatStream::finished(parse_whole(&text)?, budget));
     }
-    Ok(ChatStream {
-      bytes: resp.bytes_stream().boxed(),
-      parser: SseParser::default(),
-      calls: CallAssembler::default(),
-      queue: Vec::new(),
-      done: false,
-      budget,
-    })
+    Ok(ChatStream::new(resp, None, budget))
   }
+
+  /// [`Client::chat`] for the Claude Messages API.
+  async fn chat_anthropic(
+    &self,
+    model: &str,
+    messages: &[Message],
+    tools: Option<&Value>,
+    opts: &Options,
+  ) -> Result<ChatStream> {
+    let url = format!("{}/v1/messages", self.base);
+    let thinking = anthropic::adaptive_thinking(model);
+    loop {
+      let drop =
+        thinking && self.drop_mismatched_thinking.load(Ordering::Relaxed);
+      let params = anthropic::Params {
+        model,
+        tools,
+        stream: !opts.whole,
+        max_tokens: opts.max_tokens,
+        effort: opts.effort,
+        reasoning: opts.reasoning,
+        drop_mismatched_thinking: drop,
+      };
+      let body = anthropic::request_body(messages, &params);
+      let betas: &[&str] = if drop {
+        &[anthropic::BINDING_BETA]
+      } else {
+        &[]
+      };
+      let resp = self
+        .send(|| self.authed_with(self.http.post(&url), betas).json(&body))
+        .await?;
+      // Thinking blocks are bound to the system prompt, the tools and the
+      // messages before them. When those changed (a mode switch changes
+      // the tools), the API refuses the old blocks; from then on it is
+      // asked to drop such blocks, as its documentation advises.
+      if resp.status() == reqwest::StatusCode::BAD_REQUEST && thinking && !drop
+      {
+        let text = resp.text().await.unwrap_or_default();
+        if anthropic::is_prefix_mismatch(&text) {
+          self.drop_mismatched_thinking.store(true, Ordering::Relaxed);
+          continue;
+        }
+        bail!(explain_error(400, &text));
+      }
+      let resp = check(resp).await?;
+      if opts.whole {
+        let text = resp
+          .text()
+          .await
+          .context("connection to the provider broke")?;
+        let events = anthropic::Decoder::whole(model, &text)?;
+        return Ok(ChatStream::finished(events, Budget::default()));
+      }
+      let decoder = anthropic::Decoder::new(model);
+      return Ok(ChatStream::new(resp, Some(decoder), Budget::default()));
+    }
+  }
+}
+
+/// The `id`s of a model list (`{"data": [{"id": ...}, ...]}`).
+fn model_ids(body: &Value) -> Vec<String> {
+  body["data"]
+    .as_array()
+    .map(|a| {
+      a.iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
@@ -423,12 +649,28 @@ pub fn explain_error(status: u16, body: &str) -> String {
             or ask whoever issued the key. Check with `chook --usage`."
       .to_string();
   }
-  if status == 401 || kind == "auth_error" {
+  if status == 401 || kind == "auth_error" || kind == "authentication_error" {
     return "the provider rejected the key. Check the key source with \
             `chook --providers`."
       .to_string();
   }
-  if message.contains("Invalid model name") {
+  if message.contains("credit balance is too low") {
+    return format!(
+      "the account has no credit left; buy credits in the provider's \
+       console.\n  provider said: {}",
+      first_line(&message)
+    );
+  }
+  if status == 529 || kind == "overloaded_error" {
+    return format!(
+      "the provider is overloaded right now (HTTP {status}); try again in \
+       a moment.\n  provider said: {}",
+      first_line(&message)
+    );
+  }
+  if message.contains("Invalid model name")
+    || (kind == "not_found_error" && message.contains("model"))
+  {
     return format!(
       "unknown model. See `chook --list-models`.\n  provider said: {}",
       first_line(&message)
@@ -470,12 +712,43 @@ pub struct ChatStream {
   bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>,
   parser: SseParser,
   calls: CallAssembler,
+  /// Set for the Claude Messages API, which has its own events.
+  decoder: Option<Box<anthropic::Decoder>>,
   queue: Vec<Event>,
   done: bool,
   pub budget: Budget,
 }
 
 impl ChatStream {
+  fn new(
+    resp: reqwest::Response,
+    decoder: Option<anthropic::Decoder>,
+    budget: Budget,
+  ) -> ChatStream {
+    ChatStream {
+      bytes: resp.bytes_stream().boxed(),
+      parser: SseParser::default(),
+      calls: CallAssembler::default(),
+      decoder: decoder.map(Box::new),
+      queue: Vec::new(),
+      done: false,
+      budget,
+    }
+  }
+
+  /// A stream whose events are all known already (a whole answer).
+  fn finished(events: Vec<Event>, budget: Budget) -> ChatStream {
+    ChatStream {
+      bytes: futures_util::stream::empty().boxed(),
+      parser: SseParser::default(),
+      calls: CallAssembler::default(),
+      decoder: None,
+      queue: events,
+      done: true,
+      budget,
+    }
+  }
+
   pub async fn next(&mut self) -> Result<Option<Event>> {
     loop {
       if !self.queue.is_empty() {
@@ -488,6 +761,14 @@ impl ChatStream {
         Some(chunk) => {
           let chunk = chunk.context("connection to the provider broke")?;
           for payload in self.parser.push(&chunk) {
+            if let Some(decoder) = &mut self.decoder {
+              self.queue.extend(decoder.push(&payload)?);
+              if decoder.finished() {
+                self.done = true;
+                break;
+              }
+              continue;
+            }
             if payload == "[DONE]" {
               self.done = true;
               break;
@@ -498,9 +779,12 @@ impl ChatStream {
         None => self.done = true,
       }
       if self.done {
-        self
-          .queue
-          .extend(self.calls.finish().into_iter().map(Event::ToolCall));
+        match &mut self.decoder {
+          Some(decoder) => self.queue.extend(decoder.finish()?),
+          None => self
+            .queue
+            .extend(self.calls.finish().into_iter().map(Event::ToolCall)),
+        }
       }
     }
   }
@@ -644,11 +928,7 @@ pub fn parse_whole(text: &str) -> Result<Vec<Event>> {
   events.extend(calls.finish().into_iter().map(Event::ToolCall));
   if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
     let u: Usage = serde_json::from_value(u.clone()).unwrap_or_default();
-    events.push(Event::Usage {
-      prompt: u.prompt_tokens,
-      completion: u.completion_tokens,
-      cost: u.cost,
-    });
+    events.push(u.event());
   }
   Ok(events)
 }
@@ -681,11 +961,7 @@ pub fn parse_chunk(
   }
   if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
     let u: Usage = serde_json::from_value(u.clone()).unwrap_or_default();
-    events.push(Event::Usage {
-      prompt: u.prompt_tokens,
-      completion: u.completion_tokens,
-      cost: u.cost,
-    });
+    events.push(u.event());
   }
   Ok(events)
 }
@@ -861,7 +1137,9 @@ mod tests {
         Event::Usage {
           prompt: 740,
           completion: 38,
-          cost: None
+          cost: None,
+          cache_read: 0,
+          cache_write: 0,
         },
       ]
     );
@@ -934,7 +1212,9 @@ mod tests {
         Event::Usage {
           prompt: 3,
           completion: 5,
-          cost: Some(0.01)
+          cost: Some(0.01),
+          cache_read: 0,
+          cache_write: 0,
         },
       ]
     );
