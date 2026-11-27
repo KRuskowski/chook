@@ -190,6 +190,8 @@ fn start(cli: Cli) -> Result<ExitCode> {
   crate::trace::init();
   let file_config = crate::config::load_file_config()?;
   crate::models::install(&file_config.models);
+  // The chicken fact of the initialize answer follows `fun = false`.
+  crate::fun::set_enabled(file_config.fun != Some(false));
   let provider = crate::config::Provider::load(crate::config::Overrides {
     provider: cli.provider.clone(),
     url: cli.url.clone(),
@@ -375,6 +377,7 @@ async fn serve(
     models_error,
     status: engine.status(),
     sandbox,
+    fact: crate::fun::enabled().then(|| crate::fun::cluck().to_string()),
   };
   let _ = out_tx.send(line(&Response::ok(
     init.id,

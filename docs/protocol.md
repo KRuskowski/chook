@@ -39,7 +39,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport}` |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`) |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |

@@ -796,6 +796,11 @@ pub struct InitializeResult {
   pub models_error: Option<String>,
   pub status: Status,
   pub sandbox: SandboxReport,
+  /// A chicken fact for the client's start screen, one of those the
+  /// terminal shows under its banner; none when the fun is switched off
+  /// (`fun = false` in the config, `CHOOK_ANIMATIONS=off`).
+  #[serde(default)]
+  pub fact: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

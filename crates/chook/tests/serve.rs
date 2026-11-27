@@ -251,6 +251,9 @@ fn a_whole_turn_over_json_rpc() {
   assert_eq!(result["status"]["model"], "mock-a");
   let root = result["sandbox"]["root"].as_str().unwrap();
   assert!(root.ends_with("project"), "{root}");
+  // A chicken fact for the client's start screen.
+  let fact = result["fact"].as_str().unwrap_or_default();
+  assert!(fact.len() > 10, "{init}");
   assert!(events.is_empty(), "no events before the answer: {events:?}");
 
   let send = server.send("turn/send", json!({"text": "write the notes"}));
@@ -391,10 +394,13 @@ fn a_declined_write_is_not_applied_and_the_reason_reaches_the_model() {
   let (url, seen) = mock_provider();
   let dir = scratch("decline");
   let project = dir.join("project");
+  // No poultry: no chicken fact in the initialize answer.
+  std::fs::write(dir.join("config.toml"), "fun = false\n").unwrap();
   let mut server = Server::start(&dir, &project, &url);
   let mut events = Vec::new();
   let init = server.send("initialize", json!({"protocol_version": 1}));
-  server.response(init, &mut events);
+  let init = server.response(init, &mut events);
+  assert_eq!(init["result"]["fact"], Value::Null, "{init}");
   server.send("turn/send", json!({"text": "write the notes"}));
   let deadline = Instant::now() + STEP;
   loop {

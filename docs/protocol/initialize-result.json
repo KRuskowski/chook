@@ -409,6 +409,14 @@
     "capabilities": {
       "$ref": "#/$defs/Capabilities"
     },
+    "fact": {
+      "default": null,
+      "description": "A chicken fact for the client's start screen, one of those the\nterminal shows under its banner; none when the fun is switched off\n(`fun = false` in the config, `CHOOK_ANIMATIONS=off`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "models": {
       "default": [],
       "description": "The provider's models; empty when it did not list them in time.",

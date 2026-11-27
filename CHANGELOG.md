@@ -3,6 +3,7 @@
 ## Unreleased
 
 - chook can now be driven by other programs: `chook serve --stdio` offers everything the chat does (asking questions, answers as they are written, approving changes, switching models and modes, resuming conversations) to a program that talks to it. This is the groundwork for a desktop app. It is protected like chook in the terminal: on Linux it can only reach the project folder it works in.
+- Programs that drive chook get one of chook's chicken facts when they connect, to show on their start screen. Like the fact under the banner in the terminal, it stays away with `fun = false` in the settings file.
 - Helper agents can now get a short name from the model, such as "login" or "docs". The name shows up in the helper's line while it works, and the model can use it to check on the helper and look at its work.
 - Helpers now report everything they do while they work, and can be sent further instructions while they run. The chat does not show this yet, apart from the helper's line; it is the groundwork for watching helpers live and talking to them.
 - The chat looks and works exactly as before; under the hood it now runs on the same engine that other programs use.
