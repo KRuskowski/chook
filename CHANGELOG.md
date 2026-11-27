@@ -10,6 +10,8 @@
 - A bit of poultry: a chick hatches when the chat starts (any key skips it), a small chicken in the status line nods off when left alone, cheers after an answer and looks dizzy after an error, helper agents are counted as chicks, and the status line keeps count of the eggs laid today (one per answer). Stopping an answer with Ctrl+C gets a "BAWK!". `/cluck` tells a chicken fact. All of it can be switched off with `fun = false` in the settings file or `CHOOK_ANIMATIONS=off`.
 - For demos and recordings, `CHOOK_SEED=1` (any number) makes the silly words and facts come out the same way every time.
 - When chook's output goes into a file or another program, it is exactly as before: plain text without margins or markers.
+- The README now opens with a short animation of chook at work: a question answered, a switch to another model, a failing test fixed in agent mode, and two helper agents whose changes are merged after a yes.
+- Fixed: while helper agents were starting, a copy of a helper's "working…" line could be left behind on the screen.
 
 - Colours now also work in the classic Windows console window, not just in Windows Terminal.
 - While chook waits for an answer, a small animation and a silly word (Clucking…, Brooding…, Hornswoggling…) show that it is working; on long waits the word changes and a note explains the wait.
