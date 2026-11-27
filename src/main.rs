@@ -1,11 +1,15 @@
 //! chook: talk to LLMs from the terminal through any OpenAI-compatible API.
 
+mod audit;
 mod chat;
 mod client;
 mod config;
+mod lockdown;
 mod presets;
 mod render;
 mod repl;
+mod sandbox;
+mod tools;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
