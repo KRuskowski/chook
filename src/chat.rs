@@ -4,9 +4,9 @@
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
+use crate::anim;
 use anstyle::Reset;
-use anyhow::{Context, Result};
-use indicatif::{ProgressBar, ProgressStyle};
+use anyhow::Result;
 
 use crate::client::{Budget, Client, Event, Message, Options};
 use crate::config::Provider;
@@ -104,47 +104,11 @@ impl Output {
   }
 }
 
-struct Spinner(Option<ProgressBar>);
-
-impl Spinner {
-  fn start(model: &str, quiet: bool) -> Spinner {
-    if quiet || !std::io::stderr().is_terminal() {
-      return Spinner(None);
-    }
-    let pb = ProgressBar::new_spinner();
-    pb.set_style(
-      ProgressStyle::with_template("{spinner:.cyan} {msg:.dim} {elapsed:.dim}")
-        .expect("valid template"),
-    );
-    pb.set_message(format!("{}… ({model})", crate::verbs::random()));
-    pb.enable_steady_tick(Duration::from_millis(90));
-    Spinner(Some(pb))
-  }
-
-  fn set_message(&self, msg: impl Into<String>) {
-    if let Some(pb) = &self.0 {
-      pb.set_message(msg.into());
-    }
-  }
-
-  fn clear(&mut self) {
-    if let Some(pb) = self.0.take() {
-      pb.finish_and_clear();
-    }
-  }
-}
-
-impl Drop for Spinner {
-  fn drop(&mut self) {
-    self.clear();
-  }
-}
-
 /// Sends `messages` and streams the answer to stdout.
 pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
   let opts = &session.turn;
   let started = Instant::now();
-  let mut spinner = Spinner::start(&session.model, opts.quiet);
+  let mut spinner = anim::Spinner::start(&session.model, opts.quiet);
   let mut turn = Turn::default();
 
   let request = session.client.chat(&session.model, messages, &opts.request);
@@ -154,8 +118,8 @@ pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
   let mut stream = loop {
     tokio::select! {
       r = &mut request => break r?,
-      _ = &mut slow => spinner.set_message(format!(
-        "waiting for {} (a gateway that was idle can take ~40 s to wake)",
+      _ = &mut slow => spinner.set_note(format!(
+        "{} may be waking up, that can take ~40 s",
         session.provider.name
       )),
       _ = tokio::signal::ctrl_c() => {
@@ -196,7 +160,7 @@ pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
           write!(err, "{}{text}{Reset}", theme::current().dim)?;
           err.flush()?;
         } else {
-          spinner.set_message(format!("{} is thinking", session.model));
+          spinner.set_note("thinking");
         }
       }
       Event::Content(text) => {
@@ -230,9 +194,19 @@ pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
 
 /// Prints spend and budget of the key (`--usage` and `/usage`).
 pub async fn print_usage(client: &Client) -> Result<()> {
-  let info = client.key_info().await.context(
-    "this provider does not report usage (only LiteLLM gateways do)",
-  )?;
+  let task = anim::Task::start("looking up spend and budget");
+  let info = match client.key_info().await {
+    Ok(info) => {
+      task.done("spend and budget");
+      info
+    }
+    Err(e) => {
+      task.fail("no usage information");
+      return Err(e.context(
+        "this provider does not report usage (only LiteLLM gateways do)",
+      ));
+    }
+  };
   let name = info.key_alias.as_deref().unwrap_or("this key");
   match info.max_budget {
     Some(max) if max > 0.0 => {
