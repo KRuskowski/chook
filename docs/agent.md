@@ -22,6 +22,8 @@ The model gets five tools, all working inside the folder (the *root*):
 | `write_file` | Create a file or replace its whole content. Needs your approval. |
 | `edit_file` | Replace one exact piece of text in a file. Needs your approval. |
 
+In a git repository the model can also start [helper agents](subagents.md) that work in parallel, each in its own copy of the project; their changes reach your project only through a merge you approve.
+
 There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, proposes changes and explains; you run what needs running.
 
 Reads go through right away. Each call shows up as one line that is animated while it runs and then says how it ended (`✓` done, `✗` refused or failed, `–` not applied):
@@ -126,6 +128,7 @@ Landlock exists only on Linux. On Windows and macOS, agent mode relies on the pa
 - `/agent off` stops offering the tools to the model (for a plain question in between); `/agent on` resumes. Earlier tool calls are then sent to the model as plain text, so the conversation stays readable for it.
 - `/retry` drops the last answer *and the tool calls that led to it* and asks again. Files that were already changed stay changed.
 - A conversation from agent mode can be continued without agent mode (`chook -c`); the tool calls are passed along as text.
+- `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md).
 - Ctrl+G opens what you are typing in your text editor (`$VISUAL`, else `$EDITOR`, else `vi`; `notepad` on Windows). Save and close it, check the text, then press Enter to send. This needs `--no-lockdown` in agent mode on Linux, see above.
 
 ## Options
@@ -138,6 +141,7 @@ Landlock exists only on Linux. On Windows and macOS, agent mode relies on the pa
 | `-y`, `--yes` | Apply changes without asking. |
 | `--allow-secrets` | Let the model read files that look like secrets. |
 | `--no-lockdown` | Skip the Landlock lock (path checks still apply). |
+| `--workspaces` | List the workspaces of helper agents and exit (see [subagents.md](subagents.md)). |
 
 `--yes`, `--allow-secrets` and `--no-lockdown` only make sense in agent mode and are refused without it.
 

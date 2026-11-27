@@ -7,6 +7,7 @@ mod chat;
 mod client;
 mod config;
 mod editor;
+mod helpers;
 mod lockdown;
 mod nvim_theme;
 mod presets;
@@ -15,9 +16,11 @@ mod render;
 mod repl;
 mod sandbox;
 mod store;
+mod supervisor;
 mod theme;
 mod tools;
 mod verbs;
+mod workspace;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -155,6 +158,10 @@ pub struct Cli {
   /// path checks still apply.
   #[arg(long, help_heading = "Agent mode")]
   pub no_lockdown: bool,
+
+  /// List the workspaces of helper agents (all projects) and exit.
+  #[arg(long, help_heading = "Agent mode")]
+  pub workspaces: bool,
 }
 
 impl Cli {
@@ -178,6 +185,14 @@ fn error_style() -> Style {
 /// [`lockdown`]). Everything that needs files outside the project folder,
 /// such as the config and the key, is done first.
 fn main() -> ExitCode {
+  // The helper supervisor (see `supervisor`) is this binary too, started
+  // by chook itself; it is not a command for people, so not in --help.
+  if std::env::args_os()
+    .nth(1)
+    .is_some_and(|a| a == supervisor::ARG)
+  {
+    return supervisor::main();
+  }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain
   // output. Still single-threaded here, so changing the environment is safe.
@@ -278,6 +293,14 @@ fn start(cli: Cli) -> Result<ExitCode> {
     )?;
     return Ok(ExitCode::SUCCESS);
   }
+  if cli.workspaces {
+    let file = config::load_file_config()?;
+    match file.subagents().workspaces_dir {
+      Some(dir) => helpers::print_workspaces(&dir),
+      None => bail!("this system has no data folder; set workspaces_dir"),
+    }
+    return Ok(ExitCode::SUCCESS);
+  }
   if !cli.agent_mode() {
     for (given, flag) in [
       (cli.yes, "--yes"),
@@ -328,17 +351,18 @@ fn start(cli: Cli) -> Result<ExitCode> {
     bail!("nothing to ask: give a question or pipe some text in");
   }
   let agent = if cli.agent_mode() {
-    Some(start_agent(&cli)?)
+    Some(start_agent(&cli, &provider, &model)?)
   } else {
     None
   };
   runtime()?.block_on(run(cli, provider, model, prompt, interactive, agent))
 }
 
-/// Sets up the sandbox and, unless --no-lockdown, restricts the whole
-/// process to the project folder and chook's data folder. Must run while
-/// the process has a single thread.
-fn start_agent(cli: &Cli) -> Result<Agent> {
+/// Sets up the sandbox, starts the helper supervisor (in a git repository)
+/// and, unless --no-lockdown, restricts the whole process to the project
+/// folder and chook's data folder. Must run while the process has a single
+/// thread.
+fn start_agent(cli: &Cli, provider: &Provider, model: &str) -> Result<Agent> {
   let root = match &cli.root {
     Some(dir) => dir.clone(),
     None => {
@@ -358,12 +382,40 @@ fn start_agent(cli: &Cli) -> Result<Agent> {
     .with_context(|| format!("cannot use {} as the folder", root.display()))?
     .with_audit_log(AuditLog::in_dir(&data))
     .allow_secrets(cli.allow_secrets);
+  // Starting the supervisor runs a program, which the lock forbids.
+  let helpers = if cli.read_only {
+    Err(helpers::Unavailable(
+      "this session is read-only, so nothing could be merged".into(),
+    ))
+  } else {
+    helpers::start(helpers::Plan {
+      root: sandbox.root().to_path_buf(),
+      settings: config::load_file_config()?.subagents(),
+      provider: cli.url.is_none().then(|| provider.name.clone()),
+      url: cli.url.as_ref().map(|_| provider.url.clone()),
+      model: model.to_string(),
+    })
+  };
+  if let Ok(h) = &helpers
+    && h.confinement == supervisor::Confinement::None
+  {
+    let dim = Style::new().effects(Effects::DIMMED);
+    if stderr_colors() {
+      eprintln!(
+        "{}helpers are not kernel-sandboxed on this system{}",
+        dim.render(),
+        dim.render_reset()
+      );
+    } else {
+      eprintln!("helpers are not kernel-sandboxed on this system");
+    }
+  }
   let lock = if cli.no_lockdown {
     Lock::Skipped
   } else {
     Lock::Applied(lockdown::restrict_session(sandbox.root(), &data)?)
   };
-  Ok(Agent::new(sandbox, cli.yes, lock))
+  Ok(Agent::new(sandbox, cli.yes, lock, helpers))
 }
 
 /// `--list-models` and `--usage`.
@@ -442,6 +494,8 @@ mod tests {
     assert!(page.contains("completions"));
     assert!(!page.contains("generate\\-man"));
     assert!(!page.contains("generate-man"));
+    assert!(!page.contains("supervisor"));
+    assert!(page.contains("workspaces"));
   }
 
   #[test]

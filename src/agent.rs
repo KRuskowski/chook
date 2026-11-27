@@ -15,13 +15,15 @@ use std::io::Write;
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use serde_json::Value;
 
-use crate::anim::Task;
+use crate::anim::{self, Task};
 use crate::chat::{colors_enabled, stderr_colors};
 use crate::client::ToolCall;
+use crate::helpers::{self, Helpers, Unavailable};
 use crate::lockdown::{Level, Report};
 use crate::sandbox::{Access, Sandbox};
 use crate::theme;
 use crate::tools;
+use crate::workspace;
 
 /// Most rounds of tool calls for one question before chook stops asking
 /// the model again.
@@ -110,6 +112,18 @@ pub struct Ran {
   pub stopped: bool,
 }
 
+/// What the user decided about a change shown to them.
+enum Decision {
+  /// Yes; `all` when they also said yes to every further change.
+  Apply { all: bool },
+  /// There is no terminal to ask on, and no `--yes`.
+  NoTerminal,
+  /// No, with an optional reason for the model.
+  Declined(Option<String>),
+  /// No, and stop the whole answer.
+  Quit,
+}
+
 /// The file tools of a session in agent mode.
 pub struct Agent {
   pub sandbox: Sandbox,
@@ -118,17 +132,28 @@ pub struct Agent {
   /// Apply changes without asking (`--yes`, or `a` at a prompt).
   pub approve_all: bool,
   pub lock: Lock,
+  /// Helper agents, or why there are none.
+  pub helpers: Result<Helpers, Unavailable>,
   definitions: Value,
 }
 
 impl Agent {
-  pub fn new(sandbox: Sandbox, approve_all: bool, lock: Lock) -> Agent {
-    let definitions = sandbox.definitions();
+  pub fn new(
+    sandbox: Sandbox,
+    approve_all: bool,
+    lock: Lock,
+    helpers: Result<Helpers, Unavailable>,
+  ) -> Agent {
+    let mut definitions = sandbox.definitions();
+    if let (Ok(h), Some(list)) = (&helpers, definitions.as_array_mut()) {
+      list.extend(h.definitions());
+    }
     Agent {
       sandbox,
       enabled: true,
       approve_all,
       lock,
+      helpers,
       definitions,
     }
   }
@@ -161,6 +186,9 @@ impl Agent {
     ];
     if self.approve_all && self.sandbox.access() == Access::ReadWrite {
       parts.push("changes applied without asking".to_string());
+    }
+    if let Ok(h) = &self.helpers {
+      parts.push(h.status());
     }
     parts.join(" · ")
   }
@@ -196,12 +224,25 @@ impl Agent {
          describe changes instead of claiming to make them.",
       ),
     }
+    if helpers::is_helper() {
+      text.push_str(helpers::HELPER_PROMPT);
+    } else {
+      text.push_str(&helpers::system_prompt(self.helpers.as_ref()));
+    }
     text
   }
 
   /// Runs one round of tool calls and returns one result per call. Blocks
   /// while waiting for the user's approval.
   pub fn run_calls(&mut self, calls: &[ToolCall]) -> Ran {
+    // Running helpers show their lines while chook works.
+    anim::background_show();
+    let ran = self.run_calls_inner(calls);
+    anim::background_hide();
+    ran
+  }
+
+  fn run_calls_inner(&mut self, calls: &[ToolCall]) -> Ran {
     let mut ran = Ran::default();
     for call in calls {
       if ran.stopped {
@@ -225,6 +266,9 @@ impl Agent {
   /// it is planned or written, then `✓`, `✗` or `–` (not applied). No
   /// animation runs while the diff is shown and the answer is awaited.
   fn run_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    if helpers::is_tool(&call.name) {
+      return self.run_helper_call(call, stopped);
+    }
     let tc = tools::ToolCall {
       id: call.id.clone(),
       name: call.name.clone(),
@@ -250,25 +294,58 @@ impl Agent {
     let summary = plan.summary();
     let diff = plan.diff().unwrap_or("").to_string();
     let path = plan.paths().first().cloned().unwrap_or_default();
+    match self.decide(&summary, &diff) {
+      Decision::Apply { all: false } => self.write(plan, &path, ""),
+      Decision::Apply { all: true } => {
+        self.write(plan, &path, " (further changes are applied without asking)")
+      }
+      Decision::NoTerminal => {
+        skipped(&format!(
+          "{path}: not applied, there is no terminal to ask on; rerun with \
+           --yes to apply changes without asking"
+        ));
+        self.sandbox.deny(plan, Some(NO_APPROVAL));
+        format!(
+          "Not applied: {NO_APPROVAL}. `{path}` was not changed. The user \
+           has to run chook again with --yes to allow changes without being \
+           asked."
+        )
+      }
+      Decision::Declined(reason) => {
+        skipped(&format!("{path}: not applied, declined"));
+        self.sandbox.deny(plan, reason.as_deref())
+      }
+      Decision::Quit => {
+        *stopped = true;
+        skipped(&format!("{path}: not applied, stopping this answer"));
+        self
+          .sandbox
+          .deny(plan, Some("the user stopped this answer"))
+      }
+    }
+  }
+
+  /// Shows a change (summary and coloured diff) and asks whether to apply
+  /// it: on the terminal device, or not at all with `--yes`. Helper lines
+  /// are off the screen meanwhile.
+  fn decide(&mut self, summary: &str, diff: &str) -> Decision {
+    anim::background_hide();
+    let decision = self.ask(summary, diff);
+    anim::background_show();
+    decision
+  }
+
+  fn ask(&mut self, summary: &str, diff: &str) -> Decision {
     if self.approve_all {
-      show_change(&mut std::io::stderr(), &summary, &diff, stderr_colors());
-      return self.write(plan, &path, "");
+      show_change(&mut std::io::stderr(), summary, diff, stderr_colors());
+      return Decision::Apply { all: false };
     }
     let Some(mut tty) = Terminal::open() else {
-      show_change(&mut std::io::stderr(), &summary, &diff, stderr_colors());
-      skipped(&format!(
-        "{path}: not applied, there is no terminal to ask on; rerun with \
-         --yes to apply changes without asking"
-      ));
-      self.sandbox.deny(plan, Some(NO_APPROVAL));
-      return format!(
-        "Not applied: {NO_APPROVAL}. `{path}` was not changed. The user \
-         has to run chook again with --yes to allow changes without being \
-         asked."
-      );
+      show_change(&mut std::io::stderr(), summary, diff, stderr_colors());
+      return Decision::NoTerminal;
     };
     let colors = colors_enabled();
-    show_change(&mut tty, &summary, &diff, colors);
+    show_change(&mut tty, summary, diff, colors);
     let answer = loop {
       let prompt = if colors {
         format!(
@@ -296,23 +373,229 @@ impl Agent {
       other => other,
     };
     match answer {
-      Answer::Yes => self.write(plan, &path, ""),
+      Answer::Yes => Decision::Apply { all: false },
       Answer::All => {
         self.approve_all = true;
-        self.write(plan, &path, " (further changes are applied without asking)")
+        Decision::Apply { all: true }
       }
       Answer::No(reason) => {
-        skipped(&format!("{path}: not applied, declined"));
-        self.sandbox.deny(plan, reason.as_deref())
+        Decision::Declined(reason.filter(|r| !r.trim().is_empty()))
       }
-      Answer::Quit => {
-        *stopped = true;
-        skipped(&format!("{path}: not applied, stopping this answer"));
-        self
-          .sandbox
-          .deny(plan, Some("the user stopped this answer"))
+      Answer::Quit => Decision::Quit,
+    }
+  }
+
+  /// `spawn_agent`, `agent_status`, `wait_agents`, `agent_diff` and
+  /// `request_merge`.
+  fn run_helper_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    let h = match &self.helpers {
+      Ok(h) => h,
+      Err(Unavailable(why)) => {
+        skipped(&format!("{}: helpers are not available", call.name));
+        return format!("Not run: helper agents are not available: {why}.");
+      }
+    };
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    if call.name == "request_merge" {
+      let (result, stop) = self.merge_helper(&name);
+      *stopped |= stop;
+      return result;
+    }
+    let label = match call.name.as_str() {
+      "spawn_agent" => "starting a helper".to_string(),
+      "wait_agents" => "waiting for helpers".to_string(),
+      "agent_diff" => format!("looking at the changes of {name}"),
+      _ => "checking on helpers".to_string(),
+    };
+    // Waiting has the helpers' own lines to look at.
+    let task = (call.name != "wait_agents").then(|| Task::start(&label));
+    let result = h
+      .run(&call.name, &call.arguments)
+      .unwrap_or_else(|| format!("Unknown tool {}", call.name));
+    let line = if result.starts_with("Error:") {
+      Err(format!("{}: {}", call.name, first_line(&result)))
+    } else {
+      Ok(match call.name.as_str() {
+        "spawn_agent" => {
+          format!("started helper {}", result.split('`').nth(1).unwrap_or("?"))
+        }
+        "wait_agents" => "waited for helpers".to_string(),
+        "agent_diff" => format!("looked at the changes of {name}"),
+        _ => "checked on helpers".to_string(),
+      })
+    };
+    let task = task.unwrap_or_else(|| Task::start(&label));
+    match line {
+      Ok(text) => task.done(&text),
+      Err(text) => task.fail(&text),
+    }
+    result
+  }
+
+  /// Shows a finished helper's changes and merges them into the project
+  /// when the user approves (`request_merge` and `/merge`). Returns the
+  /// result for the model and whether the user chose to stop.
+  pub fn merge_helper(&mut self, name: &str) -> (String, bool) {
+    let h = match &self.helpers {
+      Ok(h) => h,
+      Err(Unavailable(why)) => {
+        return (
+          format!("Not merged: helpers are not available: {why}."),
+          false,
+        );
+      }
+    };
+    if let Err(e) = workspace::validate_name(name) {
+      let text = format!("Not merged: {e:#}");
+      skipped(&text);
+      return (text, false);
+    }
+    let task = Task::start(&format!("preparing the merge of {name}"));
+    let d = match h.diff(name) {
+      Ok(d) => d,
+      Err(e) => {
+        let text = format!("Not merged: {e:#}");
+        task.fail(&first_line(&text));
+        return (text, false);
+      }
+    };
+    if d.diff.files.is_empty() {
+      task.skip(&format!("{name}: nothing to merge"));
+      return (
+        format!("`{name}` changed nothing; there is nothing to merge."),
+        false,
+      );
+    }
+    if !d.blocking.is_empty() {
+      let text = format!(
+        "Not merged: the project has uncommitted changes to {} that the \
+         merge would touch. The user has to commit or stash them first.",
+        workspace::list_files(&d.blocking)
+      );
+      task.fail(&first_line(&text));
+      return (text, false);
+    }
+    drop(task);
+    let files = d.diff.files.len();
+    let into = d
+      .into
+      .clone()
+      .unwrap_or_else(|| "the current commit".to_string());
+    let summary = format!(
+      "Merge helper {name} into {into} ({files} file{}, +{} -{})",
+      if files == 1 { "" } else { "s" },
+      d.diff.added,
+      d.diff.removed
+    );
+    match self.decide(&summary, &d.diff.patch) {
+      Decision::Apply { all } => {
+        let task = Task::start(&format!("merging {name}"));
+        let h = self.helpers.as_ref().expect("checked above");
+        match h.merge(name) {
+          Ok((commit, branch, files)) => {
+            let into = branch.unwrap_or_else(|| "the current commit".into());
+            let short = commit.get(..10).unwrap_or(&commit);
+            task.done(&format!(
+              "merged {name} into {into} ({short}){}",
+              if all {
+                " (further changes are applied without asking)"
+              } else {
+                ""
+              }
+            ));
+            (
+              format!(
+                "Merged `{name}` into `{into}` as merge commit {short} \
+                 ({files} file{}). Its workspace stays until the user drops \
+                 it (/drop {name}).",
+                if files == 1 { "" } else { "s" }
+              ),
+              false,
+            )
+          }
+          Err(e) => {
+            let text = format!("Not merged: {e:#}");
+            task.fail(&first_line(&text));
+            (text, false)
+          }
+        }
+      }
+      Decision::NoTerminal => {
+        skipped(&format!(
+          "{name}: not merged, there is no terminal to ask on; rerun with \
+           --yes to merge without asking"
+        ));
+        (
+          format!(
+            "Not merged: {NO_APPROVAL}. The project was not changed; the \
+             helper's work stays in its workspace."
+          ),
+          false,
+        )
+      }
+      Decision::Declined(reason) => {
+        skipped(&format!("{name}: not merged, declined"));
+        let mut text = format!(
+          "The user declined merging `{name}`; the project was not changed."
+        );
+        if let Some(reason) = reason {
+          text.push_str(&format!(" Their reason: {}", reason.trim()));
+        }
+        (text, false)
+      }
+      Decision::Quit => {
+        skipped(&format!("{name}: not merged, stopping this answer"));
+        (
+          format!(
+            "Not merged: the user stopped this answer; `{name}` was not \
+             merged."
+          ),
+          true,
+        )
       }
     }
+  }
+
+  /// `/drop NAME`: deletes a workspace after the user confirms.
+  pub fn drop_helper(&mut self, name: &str) -> Result<String, String> {
+    let h = self
+      .helpers
+      .as_ref()
+      .map_err(|Unavailable(why)| why.clone())?;
+    workspace::validate_name(name).map_err(|e| format!("{e:#}"))?;
+    let info = h
+      .list(Some(name))
+      .map_err(|e| format!("{e:#}"))?
+      .into_iter()
+      .next()
+      .ok_or_else(|| format!("there is no workspace named `{name}`"))?;
+    if info.meta.state.active() {
+      return Err(format!(
+        "the helper in `{name}` is still {}",
+        info.meta.state.name()
+      ));
+    }
+    {
+      let Some(mut tty) = Terminal::open() else {
+        return Err("there is no terminal to confirm on".into());
+      };
+      let what = if info.meta.state == workspace::State::Merged {
+        "merged".to_string()
+      } else {
+        format!("{}, not merged", info.meta.state.name())
+      };
+      let prompt = format!(
+        "delete workspace {name} ({what}) at {}? [y/N]: ",
+        info.path.display()
+      );
+      match tty.read_line(&prompt) {
+        Line::Text(t) if matches!(parse_answer(&t), Some(Answer::Yes)) => {}
+        _ => return Ok(format!("kept {name}")),
+      }
+    }
+    h.delete(name).map_err(|e| format!("{e:#}"))?;
+    Ok(format!("deleted workspace {name}"))
   }
 
   /// Applies an approved change behind a task line.
@@ -424,9 +707,9 @@ fn first_line(s: &str) -> String {
 
 fn styled_line(style: Style, text: &str) {
   if stderr_colors() {
-    eprintln!("{style}{text}{Reset}");
+    anim::eprint_line(&format!("{style}{text}{Reset}"));
   } else {
-    eprintln!("{text}");
+    anim::eprint_line(text);
   }
 }
 
@@ -436,8 +719,11 @@ fn warn(text: &str) {
 
 /// Writes the summary line and the diff, coloured when `colors`.
 fn show_change(out: &mut dyn Write, summary: &str, diff: &str, colors: bool) {
-  let _ = write!(out, "{}", render_change(summary, diff, colors));
-  let _ = out.flush();
+  let text = render_change(summary, diff, colors);
+  anim::suspend(|| {
+    let _ = write!(out, "{text}");
+    let _ = out.flush();
+  });
 }
 
 fn render_change(summary: &str, diff: &str, colors: bool) -> String {

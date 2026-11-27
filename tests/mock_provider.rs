@@ -39,6 +39,9 @@ const REJECTED_KEY: &str = "sk-rejected";
 /// A scripted answer: the `delta` objects of the streamed chunks.
 type Reply = Vec<serde_json::Value>;
 
+/// Picks the answer to a chat request; `None` falls back to the greeting.
+type Router = Arc<dyn Fn(&Request) -> Option<Reply> + Send + Sync>;
+
 struct MockServer {
   url: String,
   requests: Arc<Mutex<Vec<Request>>>,
@@ -52,16 +55,25 @@ impl MockServer {
   /// Answers chat requests with `replies`, one per request, in order; after
   /// that with the usual greeting.
   fn scripted(replies: Vec<Reply>) -> MockServer {
+    let replies = Mutex::new(VecDeque::from(replies));
+    MockServer::routed(move |_| replies.lock().unwrap().pop_front())
+  }
+
+  /// Answers each chat request with what `router` picks for it, so that
+  /// several chook processes can share one server.
+  fn routed(
+    router: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
+  ) -> MockServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let router: Router = Arc::new(router);
     let log = Arc::clone(&requests);
     thread::spawn(move || {
       for stream in listener.incoming().flatten() {
         let log = Arc::clone(&log);
-        let replies = Arc::clone(&replies);
-        thread::spawn(move || serve(stream, &log, &replies));
+        let router = Arc::clone(&router);
+        thread::spawn(move || serve(stream, &log, &router));
       }
     });
     MockServer { url, requests }
@@ -112,11 +124,7 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
   })
 }
 
-fn serve(
-  mut stream: TcpStream,
-  log: &Mutex<Vec<Request>>,
-  replies: &Mutex<VecDeque<Reply>>,
-) {
+fn serve(mut stream: TcpStream, log: &Mutex<Vec<Request>>, router: &Router) {
   let Some(req) = read_request(&stream) else {
     return;
   };
@@ -148,10 +156,7 @@ fn serve(
       if req.body.contains("\"stream\":false") =>
     {
       // A whole answer: the scripted reply's first entry is the message.
-      let message = replies
-        .lock()
-        .unwrap()
-        .pop_front()
+      let message = router(&req)
         .and_then(|r| r.into_iter().next())
         .unwrap_or_else(|| serde_json::json!({"content": "Hello"}));
       let body = serde_json::json!({
@@ -168,7 +173,7 @@ fn serve(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
          Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
       );
-      let reply = replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+      let reply = router(&req).unwrap_or_else(|| {
         ["Hello", " from", " the mock"]
           .map(|piece| serde_json::json!({"content": piece}))
           .to_vec()
@@ -925,4 +930,405 @@ fn empty_streamed_answer_is_asked_again_without_streaming() {
   assert_eq!(body(&reqs[1])["messages"], body(&reqs[0])["messages"]);
   assert!(tool_result(&reqs[2], "w1").contains("hello"));
   assert_eq!(body(&reqs[2])["stream"], true);
+}
+
+// Helper agents.
+
+/// Test setup git that ignores the developer's own configuration.
+fn tgit(dir: &Path, args: &[&str]) -> String {
+  let out = Command::new("git")
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .env(
+      "GIT_CONFIG_GLOBAL",
+      if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .output()
+    .expect("git");
+  assert!(
+    out.status.success(),
+    "git {args:?}: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+impl Sandbox {
+  /// A project folder that is a git repository with one commit, and a
+  /// config that puts helper workspaces next to it.
+  fn git_project(&self, file: &str, text: &str) -> PathBuf {
+    let dir = self.project(file, text);
+    tgit(&dir, &["init", "-q", "-b", "main"]);
+    tgit(&dir, &["config", "user.name", "Test Person"]);
+    tgit(&dir, &["config", "user.email", "test@example.com"]);
+    tgit(&dir, &["config", "commit.gpgsign", "false"]);
+    tgit(&dir, &["add", "-A"]);
+    tgit(&dir, &["commit", "-q", "-m", "initial"]);
+    self.write_config(&format!(
+      "workspaces_dir = {}\n",
+      toml_path(&self.workspaces())
+    ));
+    dir
+  }
+
+  fn workspaces(&self) -> PathBuf {
+    self.dir.join("ws")
+  }
+}
+
+const HELPER_TASK: &str = "HELPER: in calc.py make add return a + b";
+const CALC_BEFORE: &str = "def add(a, b):\n  return a - b\n";
+const CALC_AFTER: &str = "def add(a, b):\n  return a + b\n";
+
+fn is_helper_request(req: &Request) -> bool {
+  body(req)["messages"][0]["content"]
+    .as_str()
+    .is_some_and(|s| s.contains("You are a helper agent"))
+}
+
+fn tool_results(req: &Request) -> usize {
+  body(req)["messages"]
+    .as_array()
+    .map(|m| m.iter().filter(|m| m["role"] == "tool").count())
+    .unwrap_or(0)
+}
+
+/// The parent spawns a helper, waits, and asks to merge; the helper tries
+/// to read outside its copy and then fixes calc.py. `seen_at_merge` gets
+/// calc.py of the root as it was when the parent asked to merge.
+fn helper_router(
+  project: PathBuf,
+  seen_at_merge: Arc<Mutex<Option<String>>>,
+) -> impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static {
+  move |req| {
+    if req.target != "/v1/chat/completions" {
+      return None;
+    }
+    if is_helper_request(req) {
+      return Some(match tool_results(req) {
+        0 => vec![serde_json::json!({"tool_calls": [
+          {"index": 0, "id": "h_up", "function": {"name": "read_file",
+            "arguments": "{\"path\":\"../workspace.json\"}"}},
+          {"index": 1, "id": "h_edit", "function": {"name": "edit_file",
+            "arguments": serde_json::json!({
+              "path": "calc.py",
+              "old_text": "return a - b",
+              "new_text": "return a + b"
+            }).to_string()}}
+        ]})],
+        _ => text_reply("Changed calc.py: add now adds."),
+      });
+    }
+    Some(match tool_results(req) {
+      0 => tool_call_reply(
+        "p_spawn",
+        "spawn_agent",
+        serde_json::json!({"task": HELPER_TASK, "name": "fix add"}),
+      ),
+      1 => tool_call_reply("p_wait", "wait_agents", serde_json::json!({})),
+      2 => {
+        *seen_at_merge.lock().unwrap() =
+          std::fs::read_to_string(project.join("calc.py")).ok();
+        tool_call_reply(
+          "p_merge",
+          "request_merge",
+          serde_json::json!({"name": "project-fix-add"}),
+        )
+      }
+      _ => text_reply("Merged the helper's fix."),
+    })
+  }
+}
+
+/// The `Landlock ...` part of an agent-mode status line.
+fn landlock_part(text: &str) -> Option<String> {
+  let line = text.lines().find(|l| l.starts_with("agent mode"))?;
+  line
+    .split(" · ")
+    .find(|p| p.starts_with("Landlock"))
+    .map(str::to_string)
+}
+
+#[test]
+fn agent_delegates_to_a_helper_and_merges_after_approval() {
+  let sb = Sandbox::new("helpers-merge");
+  let project = sb.git_project("calc.py", CALC_BEFORE);
+  let seen = Arc::new(Mutex::new(None));
+  let mock =
+    MockServer::routed(helper_router(project.clone(), Arc::clone(&seen)));
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "--yes", "fix add with a helper"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let err = stderr(&out);
+  assert_eq!(stdout(&out), "Merged the helper's fix.\n", "{err}");
+
+  // The parent was offered the helper tools and told about them.
+  let reqs = mock.requests();
+  let parent: Vec<&Request> =
+    reqs.iter().filter(|r| !is_helper_request(r)).collect();
+  let helper: Vec<&Request> =
+    reqs.iter().filter(|r| is_helper_request(r)).collect();
+  assert_eq!(parent.len(), 4, "{err}");
+  assert_eq!(helper.len(), 2, "{err}");
+  let names = tool_names(parent[0]);
+  for name in ["spawn_agent", "wait_agents", "agent_diff", "request_merge"] {
+    assert!(names.contains(&name.to_string()), "{names:?}");
+  }
+  let system = body(parent[0])["messages"][0]["content"].clone();
+  assert!(system.as_str().unwrap().contains("spawn_agent"), "{system}");
+  // The helper has the file tools but no helpers of its own, and got the
+  // task as its question.
+  let helper_tools = tool_names(helper[0]);
+  assert!(helper_tools.contains(&"edit_file".to_string()));
+  assert!(!helper_tools.contains(&"spawn_agent".to_string()));
+  let first = body(helper[0]);
+  let question = first["messages"]
+    .as_array()
+    .unwrap()
+    .last()
+    .unwrap()
+    .clone();
+  assert_eq!(question["content"], HELPER_TASK);
+
+  // The helper could not leave its copy of the project ...
+  let refused = tool_result(helper[1], "h_up");
+  assert!(refused.contains("outside"), "{refused}");
+  assert!(
+    tool_result(helper[1], "h_edit").contains("Edited `calc.py`"),
+    "{}",
+    tool_result(helper[1], "h_edit")
+  );
+  // ... and was locked in by the kernel like the parent.
+  let ws = sb.workspaces().join("project-fix-add");
+  let log = std::fs::read_to_string(ws.join(".chook/helper.log")).unwrap();
+  let parent_lock = landlock_part(&err).expect("parent status line");
+  assert_eq!(landlock_part(&log), Some(parent_lock.clone()), "{log}");
+  if cfg!(target_os = "linux")
+    && std::fs::read_to_string("/sys/kernel/security/lsm")
+      .is_ok_and(|l| l.contains("landlock"))
+  {
+    assert!(parent_lock.contains("fully enforced"), "{parent_lock}");
+  }
+
+  // wait_agents reported the finished helper.
+  let waited = tool_result(parent[2], "p_wait");
+  assert!(waited.contains("`project-fix-add`: done"), "{waited}");
+  assert!(waited.contains("files changed: 1"), "{waited}");
+  assert!(
+    waited.contains("Changed calc.py: add now adds."),
+    "{waited}"
+  );
+  assert!(
+    err.contains("✓ project-fix-add finished · 1 file changed"),
+    "{err}"
+  );
+
+  // The root stayed as it was until the merge ...
+  assert_eq!(seen.lock().unwrap().as_deref(), Some(CALC_BEFORE));
+  // ... which showed the diff and then happened.
+  assert!(
+    err.contains("Merge helper project-fix-add into main (1 file, +1 -1)"),
+    "{err}"
+  );
+  assert!(err.contains("+  return a + b"), "{err}");
+  let merged = tool_result(parent[3], "p_merge");
+  assert!(
+    merged.starts_with("Merged `project-fix-add` into `main`"),
+    "{merged}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    CALC_AFTER
+  );
+  assert_eq!(
+    tgit(&project, &["log", "--merges", "--format=%s"]),
+    "Merge chook helper project-fix-add"
+  );
+  assert_eq!(
+    tgit(&project, &["log", "-1", "--format=%s", "HEAD^2"]),
+    format!("{HELPER_TASK} (chook subagent, m)")
+  );
+  assert_eq!(tgit(&project, &["status", "--porcelain"]), "");
+
+  // The workspace stays, and the shell can list it.
+  let meta: serde_json::Value = serde_json::from_str(
+    &std::fs::read_to_string(ws.join("workspace.json")).unwrap(),
+  )
+  .unwrap();
+  assert_eq!(meta["state"], "merged");
+  let listed = sb.run(&["--workspaces"], &[]);
+  assert_ok(&listed);
+  assert!(
+    stdout(&listed).contains("project-fix-add"),
+    "{}",
+    stdout(&listed)
+  );
+  assert!(stdout(&listed).contains("merged"), "{}", stdout(&listed));
+}
+
+#[cfg(unix)]
+#[test]
+fn helper_merge_without_approval_leaves_the_project_alone() {
+  let sb = Sandbox::new("helpers-noapproval");
+  let project = sb.git_project("calc.py", CALC_BEFORE);
+  let seen = Arc::new(Mutex::new(None));
+  let mock =
+    MockServer::routed(helper_router(project.clone(), Arc::clone(&seen)));
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "fix add with a helper"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let parent: Vec<Request> = mock
+    .requests()
+    .into_iter()
+    .filter(|r| !is_helper_request(r))
+    .collect();
+  let result = tool_result(&parent[3], "p_merge");
+  assert!(
+    result.contains("user approval unavailable; rerun with --yes"),
+    "{result}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    CALC_BEFORE
+  );
+  assert_eq!(tgit(&project, &["rev-list", "--count", "HEAD"]), "1");
+  // The helper's work waits in its workspace.
+  let clone = sb.workspaces().join("project-fix-add").join("project");
+  assert_eq!(
+    std::fs::read_to_string(clone.join("calc.py")).unwrap(),
+    CALC_AFTER
+  );
+}
+
+#[test]
+fn helpers_are_absent_outside_a_git_repository() {
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "c1",
+      "spawn_agent",
+      serde_json::json!({"task": "do something"}),
+    ),
+    text_reply("Ok."),
+  ]);
+  let sb = Sandbox::new("helpers-nogit");
+  let project = sb.project("a.txt", "a\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["-a", "hi"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let reqs = mock.requests();
+  assert!(!tool_names(&reqs[0]).contains(&"spawn_agent".to_string()));
+  let system = body(&reqs[0])["messages"][0]["content"].clone();
+  assert!(
+    system
+      .as_str()
+      .unwrap()
+      .contains("Helper agents (spawn_agent) are not available here"),
+    "{system}"
+  );
+  // A model that calls the tool anyway is told why it cannot.
+  let result = tool_result(&reqs[1], "c1");
+  assert!(
+    result.contains("not the top of a git repository"),
+    "{result}"
+  );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_waiting_but_not_the_session() {
+  let sb = Sandbox::new("helpers-ctrlc");
+  let project = sb.git_project("calc.py", CALC_BEFORE);
+  let mock = MockServer::routed(|req| {
+    if req.target != "/v1/chat/completions" {
+      return None;
+    }
+    if is_helper_request(req) {
+      // A helper whose model takes far too long.
+      thread::sleep(Duration::from_secs(60));
+      return Some(text_reply("too late"));
+    }
+    Some(match tool_results(req) {
+      0 => tool_call_reply(
+        "p_spawn",
+        "spawn_agent",
+        serde_json::json!({"task": "HELPER: slow", "name": "slow"}),
+      ),
+      1 => tool_call_reply("p_wait", "wait_agents", serde_json::json!({})),
+      _ => text_reply("Stopped waiting."),
+    })
+  });
+  let mut cmd = sb.command(
+    &agent_args(&mock.url, &["-a", "--yes", "use a slow helper"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  cmd
+    .current_dir(&project)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+      cmd.pre_exec(|| {
+        libc::setsid();
+        Ok(())
+      });
+    }
+  }
+  let started = std::time::Instant::now();
+  let child = cmd.spawn().unwrap();
+  let pid = child.id() as i32;
+  // Ctrl+C once the parent waits for the helper.
+  let deadline = started + Duration::from_secs(20);
+  while mock
+    .requests()
+    .iter()
+    .filter(|r| !is_helper_request(r))
+    .count()
+    < 2
+    || !mock.requests().iter().any(is_helper_request)
+  {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "never got to the wait"
+    );
+    thread::sleep(Duration::from_millis(50));
+  }
+  thread::sleep(Duration::from_millis(800));
+  // SAFETY: plain kill(2) on our own child.
+  unsafe { libc::kill(pid, libc::SIGINT) };
+  let out = child.wait_with_output().unwrap();
+  assert_ok(&out);
+  assert!(started.elapsed() < Duration::from_secs(40));
+  assert_eq!(stdout(&out), "Stopped waiting.\n", "{}", stderr(&out));
+  let parent: Vec<Request> = mock
+    .requests()
+    .into_iter()
+    .filter(|r| !is_helper_request(r))
+    .collect();
+  let waited = tool_result(&parent[2], "p_wait");
+  assert!(waited.contains("The user stopped the wait"), "{waited}");
+  assert!(waited.contains("`project-slow`: running"), "{waited}");
+  // The session ended with the helper still running: it was stopped and
+  // its workspace kept.
+  assert!(stderr(&out).contains("stopping helpers that still run"));
+  let meta: serde_json::Value = serde_json::from_str(
+    &std::fs::read_to_string(
+      sb.workspaces().join("project-slow").join("workspace.json"),
+    )
+    .unwrap(),
+  )
+  .unwrap();
+  assert_eq!(meta["state"], "interrupted", "{meta}");
 }

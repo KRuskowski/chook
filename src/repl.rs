@@ -88,6 +88,17 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "[on|off]",
     "agent mode status; off/on stops or resumes offering the file tools",
   ),
+  (
+    "/agents",
+    "",
+    "helper agents of this project and their state",
+  ),
+  (
+    "/merge",
+    "NAME",
+    "review a helper's changes and merge them into the project",
+  ),
+  ("/drop", "NAME", "delete a helper's workspace (asks first)"),
   ("/exit", "", "leave (also /quit or Ctrl+D)"),
   ("/quit", "", ""),
 ];
@@ -159,6 +170,9 @@ enum Command {
   Save(Option<String>),
   Copy,
   Agent(Option<bool>),
+  Agents,
+  Merge(String),
+  Drop(String),
   Exit,
 }
 
@@ -244,6 +258,19 @@ fn parse_command(text: &str) -> Input {
       Some("on") => Input::Command(Command::Agent(Some(true))),
       Some("off") => Input::Command(Command::Agent(Some(false))),
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
+    },
+    "/agents" => plain(Command::Agents),
+    "/merge" | "/drop" => match arg {
+      Some(a) if !a.contains(char::is_whitespace) => {
+        Input::Command(if name == "/merge" {
+          Command::Merge(a)
+        } else {
+          Command::Drop(a)
+        })
+      }
+      _ => Input::Invalid(format!(
+        "use {name} NAME with the name of a helper (see /agents)"
+      )),
     },
     "/exit" | "/quit" => plain(Command::Exit),
     _ => Input::Invalid(unknown_command(name)),
@@ -820,6 +847,8 @@ impl Repl {
       self.session.model, self.session.provider.name
     ));
     loop {
+      // Helpers that finished while the last answer streamed in.
+      crate::anim::background_flush();
       let prompt = format!("{}{PROMPT_END}", self.session.model);
       let prefill = std::mem::take(&mut self.prefill);
       let line = tokio::task::block_in_place(|| {
@@ -895,6 +924,9 @@ impl Repl {
       Command::Save(file) => self.save_markdown(file),
       Command::Copy => self.copy(),
       Command::Agent(on) => self.agent(on),
+      Command::Agents => self.agents(),
+      Command::Merge(name) => self.merge(name),
+      Command::Drop(name) => self.drop_helper(name),
       Command::Exit => {}
     }
   }
@@ -1000,6 +1032,60 @@ impl Repl {
       Some(on) => agent.enabled = on,
     }
     note(agent.status());
+  }
+
+  /// `/agents`.
+  fn agents(&mut self) {
+    let Some(agent) = self.session.agent.as_ref() else {
+      note("helpers exist only in agent mode (chook -a in a git repository)");
+      return;
+    };
+    let h = match &agent.helpers {
+      Ok(h) => h,
+      Err(crate::helpers::Unavailable(why)) => {
+        note(format!("helpers are not available: {why}"));
+        return;
+      }
+    };
+    h.report_finished();
+    crate::anim::background_flush();
+    match h.list(None) {
+      Ok(list) if list.is_empty() => note("no helper workspaces yet"),
+      Ok(list) => {
+        for info in list {
+          println!(
+            "{}",
+            crate::helpers::table_line(&info.meta, info.elapsed_secs)
+          );
+        }
+        note(format!("workspaces in {}", h.workspaces_dir.display()));
+      }
+      Err(e) => print_error(&e),
+    }
+  }
+
+  /// `/merge NAME`: the same approval as the model's request_merge.
+  fn merge(&mut self, name: String) {
+    let Some(agent) = self.session.agent.as_mut() else {
+      note("helpers exist only in agent mode (chook -a in a git repository)");
+      return;
+    };
+    let (result, _) = tokio::task::block_in_place(|| agent.merge_helper(&name));
+    if !result.starts_with("Merged") {
+      note(result);
+    }
+  }
+
+  /// `/drop NAME`.
+  fn drop_helper(&mut self, name: String) {
+    let Some(agent) = self.session.agent.as_mut() else {
+      note("helpers exist only in agent mode (chook -a in a git repository)");
+      return;
+    };
+    match tokio::task::block_in_place(|| agent.drop_helper(&name)) {
+      Ok(text) => note(text),
+      Err(e) => warn(e),
+    }
   }
 
   /// Ctrl+G: edits `text` in the external editor and returns the text to
@@ -1182,6 +1268,17 @@ mod tests {
       cmd(Command::Save(Some("~/chat.md".into())))
     );
     assert_eq!(parse_input("/copy"), cmd(Command::Copy));
+    assert_eq!(parse_input("/agents"), cmd(Command::Agents));
+    assert_eq!(
+      parse_input("/merge proj-fix"),
+      cmd(Command::Merge("proj-fix".into()))
+    );
+    assert_eq!(
+      parse_input("/drop proj-fix"),
+      cmd(Command::Drop("proj-fix".into()))
+    );
+    assert!(matches!(parse_input("/merge"), Input::Invalid(_)));
+    assert!(matches!(parse_input("/drop a b"), Input::Invalid(_)));
     assert_eq!(parse_input("/exit"), cmd(Command::Exit));
     assert_eq!(parse_input("/quit"), cmd(Command::Exit));
   }

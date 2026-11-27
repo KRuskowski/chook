@@ -23,6 +23,15 @@ pub const PROVIDER_ENV: &str = "CHOOK_PROVIDER";
 pub const API_KEY_ENV: &str = "CHOOK_API_KEY";
 /// Overrides the location of the config file.
 pub const CONFIG_ENV: &str = "CHOOK_CONFIG";
+/// Overrides chook's data folder (conversations, history, audit log).
+/// Helper agents get their own this way.
+pub const DATA_DIR_ENV: &str = "CHOOK_DATA_DIR";
+
+/// Most helper agents running at once, unless `max_agents` says otherwise.
+pub const DEFAULT_MAX_AGENTS: usize = 3;
+/// Minutes a helper agent may run, unless `subagent_timeout` says
+/// otherwise.
+pub const DEFAULT_SUBAGENT_TIMEOUT_MIN: u64 = 15;
 
 /// How the key travels with each request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -98,8 +107,44 @@ pub struct FileConfig {
   pub system: Option<String>,
   /// Colour theme (see `chook --themes`).
   pub theme: Option<String>,
+  /// Where helper agents' workspaces live (default: `<data dir>/workspaces`).
+  pub workspaces_dir: Option<String>,
+  /// Most helper agents running at once; more are queued.
+  pub max_agents: Option<usize>,
+  /// Model for helper agents (default: the model of the session).
+  pub subagent_model: Option<String>,
+  /// Minutes a helper agent may run before it is stopped.
+  pub subagent_timeout: Option<u64>,
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+/// Settings for helper agents, with defaults filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subagents {
+  /// `None` when the system has no data folder and none is configured.
+  pub workspaces_dir: Option<PathBuf>,
+  pub max_agents: usize,
+  pub model: Option<String>,
+  pub timeout: std::time::Duration,
+}
+
+impl FileConfig {
+  pub fn subagents(&self) -> Subagents {
+    Subagents {
+      workspaces_dir: match &self.workspaces_dir {
+        Some(dir) => Some(expand_tilde(dir)),
+        None => data_dir().map(|d| d.join("workspaces")),
+      },
+      max_agents: self.max_agents.unwrap_or(DEFAULT_MAX_AGENTS),
+      model: self.subagent_model.clone(),
+      timeout: std::time::Duration::from_secs(
+        60 * self
+          .subagent_timeout
+          .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_MIN),
+      ),
+    }
+  }
 }
 
 /// A provider with everything resolved except the key.
@@ -175,9 +220,11 @@ pub fn config_path() -> Option<PathBuf> {
   dirs::config_dir().map(|d| d.join("chook").join("config.toml"))
 }
 
-// Used by the conversation store (chook-repl).
-#[allow(dead_code)]
+/// chook's data folder: `$CHOOK_DATA_DIR`, else `<data dir>/chook`.
 pub fn data_dir() -> Option<PathBuf> {
+  if let Some(dir) = std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty()) {
+    return Some(expand_tilde(&dir.to_string_lossy()));
+  }
   dirs::data_dir().map(|d| d.join("chook"))
 }
 
@@ -358,6 +405,16 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
         bail!("{}: auth query parameter name is empty", at());
       }
       _ => {}
+    }
+  }
+  for (key, value, max) in [
+    ("max_agents", file.max_agents.map(|v| v as u64), 16),
+    ("subagent_timeout", file.subagent_timeout, 24 * 60),
+  ] {
+    if let Some(value) = value
+      && !(1..=max).contains(&value)
+    {
+      bail!("{key} must be between 1 and {max} (got {value})");
     }
   }
   if let Some(default) = &file.default
@@ -664,6 +721,17 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # light terminals), or one of your own; `chook --themes` lists them.
 # theme = "ocean"
 
+# Helper agents (agent mode in a git repository; see docs/subagents.md).
+# Where their workspaces live (default: the "workspaces" folder in chook's
+# data folder):
+# workspaces_dir = "~/chook-workspaces"
+# How many run at once; more wait in a queue:
+# max_agents = 3
+# Their model (default: the model you are chatting with):
+# subagent_model = "mistral-small"
+# Minutes a helper may work before it is stopped:
+# subagent_timeout = 15
+
 # Keys: give one of key_env, key_file, key_cmd or key.
 #
 # [providers.mistral]
@@ -738,6 +806,11 @@ mod tests {
     let cfg = parse_file_config(&text).unwrap();
     assert_eq!(cfg.default.as_deref(), Some("openai"));
     assert_eq!(cfg.theme.as_deref(), Some("ocean"));
+    assert_eq!(cfg.max_agents, Some(3));
+    assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
+    let sub = cfg.subagents();
+    assert_eq!(sub.timeout, std::time::Duration::from_secs(15 * 60));
+    assert_eq!(sub.workspaces_dir, Some(expand_tilde("~/chook-workspaces")));
     assert_eq!(
       cfg.providers["vertex"].auth,
       Some(Auth::Header("x-goog-api-key".into()))
@@ -747,6 +820,18 @@ mod tests {
       cfg.providers["openai"].key_cmd.as_deref(),
       Some("pass show openai")
     );
+  }
+
+  #[test]
+  fn subagent_settings_have_defaults_and_limits() {
+    let sub = FileConfig::default().subagents();
+    assert_eq!(sub.max_agents, DEFAULT_MAX_AGENTS);
+    assert_eq!(sub.model, None);
+    assert_eq!(sub.timeout.as_secs(), DEFAULT_SUBAGENT_TIMEOUT_MIN * 60);
+    for bad in ["max_agents = 0", "max_agents = 99", "subagent_timeout = 0"] {
+      let e = format!("{:#}", parse_file_config(bad).unwrap_err());
+      assert!(e.contains("must be between"), "{bad}: {e}");
+    }
   }
 
   #[test]
