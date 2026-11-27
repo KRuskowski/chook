@@ -23,3 +23,7 @@
 - Pick a theme with `theme = "ocean"` in the settings file, for a single run with `chook --theme ocean`, or with the `CHOOK_THEME` environment variable.
 - Bring your Neovim colour scheme along: `chook --import-theme nvim:tokyonight` (with the name of your scheme) copies its colours into a chook theme, exactly as your Neovim shows them. Themes made for Sublime Text, TextMate or bat (`.tmTheme` files) work too: put them in chook's `themes` folder or name the file directly. docs/themes.md explains the details.
 - Your terminal's background colour is always kept; themes only change the colour of the text.
+- Ready-to-use downloads: a single file for Linux that runs on any distribution without installing anything else, and a `chook.exe` for Windows 10 and 11. Each download includes the manual page, tab completion for bash, zsh, fish and PowerShell, and a checksum file to confirm the download is intact.
+- A manual page (`man chook`) describing every option.
+- The program file is about a third smaller than before.
+- A README explaining what chook is, how to install it on Linux, macOS and Windows, how to connect it to your provider or your own server, and what to do when something goes wrong.

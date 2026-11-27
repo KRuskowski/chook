@@ -115,6 +115,10 @@ pub struct Cli {
 
   #[command(flatten)]
   pub theme: theme::ThemeArgs,
+
+  /// Write the man page chook.1 into this directory (for packaging).
+  #[arg(long, value_name = "DIR", hide = true)]
+  pub generate_man: Option<std::path::PathBuf>,
 }
 
 fn error_style() -> Style {
@@ -186,6 +190,13 @@ pub fn compose_prompt(args: &[String], stdin: Option<&str>) -> String {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
+  if let Some(dir) = &cli.generate_man {
+    let path = dir.join("chook.1");
+    let mut file = std::fs::File::create(&path)
+      .with_context(|| format!("cannot write {}", path.display()))?;
+    clap_mangen::Man::new(Cli::command()).render(&mut file)?;
+    return Ok(ExitCode::SUCCESS);
+  }
   if let Some(shell) = cli.completions {
     clap_complete::generate(
       shell,
@@ -282,6 +293,18 @@ mod tests {
   #[test]
   fn cli_definition_is_valid() {
     Cli::command().debug_assert();
+  }
+
+  #[test]
+  fn man_page_renders_without_hidden_flags() {
+    let mut page = Vec::new();
+    clap_mangen::Man::new(Cli::command())
+      .render(&mut page)
+      .unwrap();
+    let page = String::from_utf8(page).unwrap();
+    assert!(page.contains("completions"));
+    assert!(!page.contains("generate\\-man"));
+    assert!(!page.contains("generate-man"));
   }
 
   #[test]
