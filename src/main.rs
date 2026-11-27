@@ -7,6 +7,7 @@ mod presets;
 mod providers;
 mod render;
 mod repl;
+mod store;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
@@ -17,7 +18,7 @@ use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
 
 use chat::{Session, TurnOptions, stderr_colors, stdout_colors};
-use client::{Client, Message, Options};
+use client::{Client, Options};
 use config::{Overrides, Provider};
 
 const EXAMPLES: &str = "\
@@ -214,11 +215,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     return Ok(ExitCode::SUCCESS);
   }
   if cli.usage {
-    print_usage(&client).await?;
+    chat::print_usage(&client).await?;
     return Ok(ExitCode::SUCCESS);
   }
 
-  let Some(model) = provider.model.clone() else {
+  // A continued conversation brings its own model.
+  let model = provider.model.clone().or_else(|| {
+    cli
+      .continue_last
+      .then(|| store::last_model(&provider.name))
+      .flatten()
+  });
+  let Some(model) = model else {
     bail!(
       "provider `{}` has no default model; pass -m (see `chook -l`)",
       provider.name
@@ -240,56 +248,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         max_tokens: cli.max_tokens,
       },
     },
+    model_given: cli.model.is_some(),
+    system_given: cli.system.is_some(),
   };
 
   let interactive = cli.interactive
     || (prompt.trim().is_empty() && std::io::stdin().is_terminal());
-  if interactive || cli.continue_last {
-    return repl::run(session, prompt, interactive, cli.continue_last).await;
-  }
-  if prompt.trim().is_empty() {
+  if !interactive && !cli.continue_last && prompt.trim().is_empty() {
     bail!("nothing to ask: give a question or pipe some text in");
   }
-  let mut messages = Vec::new();
-  if let Some(system) = &session.system {
-    messages.push(Message::new("system", system.clone()));
-  }
-  messages.push(Message::new("user", prompt));
-  let turn = chat::run_turn(&session, &messages).await?;
-  Ok(if turn.interrupted {
-    ExitCode::from(130)
-  } else {
-    ExitCode::SUCCESS
-  })
-}
-
-async fn print_usage(client: &Client) -> Result<()> {
-  let info = client.key_info().await.context(
-    "this provider does not report usage (only LiteLLM gateways do)",
-  )?;
-  let name = info.key_alias.as_deref().unwrap_or("this key");
-  match info.max_budget {
-    Some(max) if max > 0.0 => {
-      let frac = (info.spend / max).clamp(0.0, 1.0);
-      let filled = (frac * 20.0).round() as usize;
-      let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-      println!(
-        "{name}: {} of ${max:.2}{}  {bar} {:.0}%",
-        chat::format_cost(info.spend),
-        info
-          .budget_duration
-          .as_deref()
-          .map(|d| format!(" per {d}"))
-          .unwrap_or_default(),
-        frac * 100.0
-      );
-    }
-    _ => println!("{name}: {} spent, no budget limit", info.spend),
-  }
-  if let Some(reset) = info.budget_reset_at.as_deref() {
-    println!("resets {}", reset.get(..10).unwrap_or(reset));
-  }
-  Ok(())
+  // One-shot questions go through the chat loop too, so they are saved and
+  // `chook -c` can continue them.
+  repl::run(session, prompt, interactive, cli.continue_last).await
 }
 
 #[cfg(test)]

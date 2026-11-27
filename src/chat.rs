@@ -5,7 +5,7 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use anstyle::{Effects, Reset, Style};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::client::{Budget, Client, Event, Message, Options};
@@ -35,6 +35,11 @@ pub struct Session {
   pub model: String,
   pub system: Option<String>,
   pub turn: TurnOptions,
+  /// The model was chosen on the command line (-m or CHOOK_MODEL), so a
+  /// continued conversation keeps it instead of its own.
+  pub model_given: bool,
+  /// Like `model_given`, for the system prompt (-s).
+  pub system_given: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -222,6 +227,36 @@ pub async fn run_turn(session: &Session, messages: &[Message]) -> Result<Turn> {
     print_footer(&session.model, &turn);
   }
   Ok(turn)
+}
+
+/// Prints spend and budget of the key (`--usage` and `/usage`).
+pub async fn print_usage(client: &Client) -> Result<()> {
+  let info = client.key_info().await.context(
+    "this provider does not report usage (only LiteLLM gateways do)",
+  )?;
+  let name = info.key_alias.as_deref().unwrap_or("this key");
+  match info.max_budget {
+    Some(max) if max > 0.0 => {
+      let frac = (info.spend / max).clamp(0.0, 1.0);
+      let filled = (frac * 20.0).round() as usize;
+      let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+      println!(
+        "{name}: {} of ${max:.2}{}  {bar} {:.0}%",
+        format_cost(info.spend),
+        info
+          .budget_duration
+          .as_deref()
+          .map(|d| format!(" per {d}"))
+          .unwrap_or_default(),
+        frac * 100.0
+      );
+    }
+    _ => println!("{name}: {} spent, no budget limit", info.spend),
+  }
+  if let Some(reset) = info.budget_reset_at.as_deref() {
+    println!("resets {}", reset.get(..10).unwrap_or(reset));
+  }
+  Ok(())
 }
 
 pub fn format_cost(usd: f64) -> String {
