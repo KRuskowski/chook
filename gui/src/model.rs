@@ -7,8 +7,9 @@ use std::collections::{HashMap, VecDeque};
 
 use chook_protocol::{
   self as p, ApprovalRequest, Decision, Effort, Event, HelperInfo, HelperState,
-  Id, InitializeResult, Message, Mode, ModelInfo, NoticeKind, Request,
-  Response, SandboxReport, SessionSummary, Status, method,
+  Id, InitializeResult, MemoryFact, MemoryFactDetails, MemoryList,
+  MemoryRegionKind, Message, Mode, ModelInfo, NoticeKind, Request, Response,
+  SandboxReport, SessionSummary, Status, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -130,6 +131,25 @@ pub enum Dialog {
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
+  /// The memory: facts, the highlighted one and its details.
+  Memory(Box<MemoryView>),
+}
+
+/// The memory dialog.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MemoryView {
+  /// `None` while `memory/list` is on its way.
+  pub list: Option<MemoryList>,
+  pub selected: usize,
+  /// The highlighted fact in full, once `memory/get` answered.
+  pub details: Option<MemoryFactDetails>,
+}
+
+impl MemoryView {
+  /// The highlighted fact.
+  pub fn fact(&self) -> Option<&MemoryFact> {
+    self.list.as_ref().and_then(|l| l.facts.get(self.selected))
+  }
 }
 
 /// What a request was for, to route its response.
@@ -146,6 +166,10 @@ enum Pending {
   Sessions,
   Helpers,
   HelperEvents(String),
+  MemoryList,
+  MemoryGet,
+  /// `memory/forget` or `memory/promote`: a notice, then the list again.
+  MemoryChanged(String),
   Plain,
 }
 
@@ -444,6 +468,28 @@ impl Model {
           }
         }
       }
+      Pending::MemoryList => {
+        if let (Ok(list), Some(Dialog::Memory(view))) =
+          (parse::<MemoryList>(result), &mut self.dialog)
+        {
+          view.selected = view.selected.min(list.facts.len().saturating_sub(1));
+          view.list = Some(list);
+          view.details = None;
+        }
+        self.memory_details();
+      }
+      Pending::MemoryGet => {
+        if let (Ok(d), Some(Dialog::Memory(view))) =
+          (parse::<MemoryFactDetails>(result), &mut self.dialog)
+          && view.fact().is_some_and(|f| f.name == d.fact.name)
+        {
+          view.details = Some(d);
+        }
+      }
+      Pending::MemoryChanged(what) => {
+        self.notice(NoticeKind::Note, what);
+        self.open_memory();
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -461,6 +507,15 @@ impl Model {
           picker.loading = false;
         }
         self.notice(NoticeKind::Error, message);
+      }
+      Pending::MemoryList => {
+        // Shown in the dialog: no memory in a plain chat, say.
+        if let Some(Dialog::Memory(view)) = &mut self.dialog {
+          view.list = Some(MemoryList {
+            off: Some(message),
+            ..MemoryList::default()
+          });
+        }
       }
       _ => self.notice(NoticeKind::Error, message),
     }
@@ -700,8 +755,27 @@ impl Model {
         self.approval_stage = ApprovalStage::ConfirmPermanent
       }
       Decision::Decline => self.approval_stage = ApprovalStage::Reason,
+      // With choices, yes is the first of them.
+      Decision::Yes if !req.choices.is_empty() => {
+        self.approval_pick(0);
+      }
       d => self.answer(d, None),
     }
+    true
+  }
+
+  /// Picks choice `i` of the approval on show (a yes with that choice).
+  /// Returns whether there is such a choice.
+  pub fn approval_pick(&mut self, i: usize) -> bool {
+    let Some(choice) = self
+      .approvals
+      .front()
+      .and_then(|r| r.choices.get(i))
+      .map(|c| c.id.clone())
+    else {
+      return false;
+    };
+    self.answer_with(Decision::Yes, None, Some(choice));
     true
   }
 
@@ -726,6 +800,15 @@ impl Model {
   /// Answers the approval on show; it leaves the queue at once (the
   /// `approval_resolved` event follows).
   pub fn answer(&mut self, decision: Decision, reason: Option<String>) {
+    self.answer_with(decision, reason, None);
+  }
+
+  fn answer_with(
+    &mut self,
+    decision: Decision,
+    reason: Option<String>,
+    choice: Option<String>,
+  ) {
     let Some(req) = self.approvals.pop_front() else {
       return;
     };
@@ -733,6 +816,9 @@ impl Model {
     let mut params = json!({"id": req.id, "decision": decision});
     if let Some(r) = reason {
       params["reason"] = json!(r);
+    }
+    if let Some(c) = choice {
+      params["choice"] = json!(c);
     }
     self.request(method::APPROVAL_ANSWER, params, Pending::Answer);
   }
@@ -1013,12 +1099,121 @@ impl Model {
     self.helpers.retain(|h| h.name != name);
   }
 
+  /// Opens the memory dialog (or refreshes it) and asks for the facts.
+  pub fn open_memory(&mut self) {
+    if !self.ready() {
+      return;
+    }
+    let selected = match &self.dialog {
+      Some(Dialog::Memory(v)) => v.selected,
+      _ => 0,
+    };
+    let list = match self.dialog.take() {
+      Some(Dialog::Memory(v)) => v.list,
+      _ => None,
+    };
+    self.dialog = Some(Dialog::Memory(Box::new(MemoryView {
+      list,
+      selected,
+      details: None,
+    })));
+    self.request(method::MEMORY_LIST, json!({}), Pending::MemoryList);
+  }
+
+  /// Asks for the highlighted fact in full.
+  fn memory_details(&mut self) {
+    let name = match &self.dialog {
+      Some(Dialog::Memory(v)) => v.fact().map(qualified),
+      _ => None,
+    };
+    if let Some(name) = name {
+      self.request(
+        method::MEMORY_GET,
+        json!({"name": name}),
+        Pending::MemoryGet,
+      );
+    }
+  }
+
+  /// Highlights fact `i` of the memory dialog.
+  pub fn memory_select(&mut self, i: usize) {
+    if let Some(Dialog::Memory(v)) = &mut self.dialog {
+      let n = v.list.as_ref().map_or(0, |l| l.facts.len());
+      if i < n && i != v.selected {
+        v.selected = i;
+        v.details = None;
+        self.memory_details();
+      }
+    }
+  }
+
+  /// Moves the highlight by `delta` facts.
+  pub fn memory_move(&mut self, delta: i32) {
+    let (at, n) = match &self.dialog {
+      Some(Dialog::Memory(v)) => {
+        (v.selected, v.list.as_ref().map_or(0, |l| l.facts.len()))
+      }
+      _ => return,
+    };
+    if n > 0 {
+      let i = (at as i64 + delta as i64).rem_euclid(n as i64) as usize;
+      self.memory_select(i);
+    }
+  }
+
+  /// Forgets the highlighted fact.
+  pub fn memory_forget(&mut self) {
+    let Some(Dialog::Memory(v)) = &self.dialog else {
+      return;
+    };
+    let Some(f) = v.fact() else {
+      return;
+    };
+    let what = format!("forgot {}", f.name);
+    let name = qualified(f);
+    self.request(
+      method::MEMORY_FORGET,
+      json!({"name": name}),
+      Pending::MemoryChanged(what),
+    );
+  }
+
+  /// Moves the highlighted fact to region `to`.
+  pub fn memory_promote(&mut self, to: MemoryRegionKind) {
+    let Some(Dialog::Memory(v)) = &self.dialog else {
+      return;
+    };
+    let Some(f) = v.fact() else {
+      return;
+    };
+    let label = serde_json::to_value(to)
+      .ok()
+      .and_then(|v| v.as_str().map(str::to_string))
+      .unwrap_or_default();
+    let what = format!("{} is kept for {label} now", f.name);
+    let name = qualified(f);
+    self.request(
+      method::MEMORY_PROMOTE,
+      json!({"name": name, "to": to}),
+      Pending::MemoryChanged(what),
+    );
+  }
+
   /// Asks the server to stop (the window is closing).
   pub fn shutdown(&mut self) {
     if self.ready() {
       self.request(method::SHUTDOWN, Value::Null, Pending::Plain);
     }
   }
+}
+
+/// A fact's name with its region, unambiguous for the memory methods.
+fn qualified(f: &MemoryFact) -> String {
+  let region = serde_json::to_value(f.region)
+    .ok()
+    .and_then(|v| v.as_str().map(str::to_string))
+    .unwrap_or_default();
+  format!("{region}/{}", f.name)
 }
 
 fn parse<T: DeserializeOwned>(v: Value) -> Result<T, serde_json::Error> {
@@ -1452,5 +1647,117 @@ mod tests {
     assert_eq!(m.phase, Phase::Exited("exit status 101".into()));
     assert!(m.approval().is_none());
     assert!(!m.submit("hello?"));
+  }
+
+  fn keep_notes(id: u64) -> String {
+    event(json!({"type": "approval_requested", "id": id,
+      "title": "keep the notes of login", "summary": "2 notes",
+      "diff": "- [uses-tokio] (project) — async runtime\n",
+      "verb": "keep them?", "class": "memory", "target": "memory",
+      "answers": ["yes", "no"],
+      "choices": [{"id": "project", "label": "keep them for the project"},
+                  {"id": "global", "label": "keep them everywhere"}]}))
+  }
+
+  #[test]
+  fn choices_answer_yes_with_the_one_picked() {
+    let mut m = ready(false);
+    m.line(&keep_notes(4));
+    assert_eq!(m.approval().unwrap().choices.len(), 2);
+    assert!(m.approval_pick(1));
+    let out = m.take_outbox();
+    assert_eq!(
+      out[0].params,
+      json!({"id": 4, "decision": "yes", "choice": "global"})
+    );
+    // y takes the first choice.
+    m.line(&keep_notes(5));
+    m.approval_choice(Decision::Yes);
+    assert_eq!(m.take_outbox()[0].params["choice"], "project");
+    // No choice that does not exist; no is still no.
+    m.line(&keep_notes(6));
+    assert!(!m.approval_pick(7));
+    m.approval_choice(Decision::No);
+    let out = m.take_outbox();
+    assert_eq!(out[0].params, json!({"id": 6, "decision": "no"}));
+  }
+
+  fn fact(name: &str, region: &str) -> Value {
+    json!({"name": name, "kind": "feedback", "region": region,
+           "region_label": region, "description": "d", "importance": 2,
+           "source": "main", "created": "2026-11-28T09:00:00Z",
+           "updated": "2026-11-28T09:00:00Z", "use_count": 0,
+           "superseded": false})
+  }
+
+  #[test]
+  fn the_memory_lists_shows_details_forgets_and_promotes() {
+    let mut m = ready(false);
+    m.open_memory();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/list"]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {
+        "facts": [fact("tabs", "session"), fact("short", "project")],
+        "regions": [
+          {"kind": "session", "label": "session", "facts": 1,
+           "writable": true},
+          {"kind": "project", "label": "project p", "facts": 1,
+           "writable": true}],
+        "enabled": true}})
+      .to_string(),
+    );
+    // The first fact in full.
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/get"]);
+    assert_eq!(out[0].params["name"], "session/tabs");
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 3, "result": {
+        "fact": fact("tabs", "session"), "body": "Use **tabs**."}})
+      .to_string(),
+    );
+    let Some(Dialog::Memory(v)) = &m.dialog else {
+      panic!("no memory dialog")
+    };
+    assert_eq!(v.details.as_ref().unwrap().body, "Use **tabs**.");
+    m.memory_promote(MemoryRegionKind::Project);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/promote"]);
+    assert_eq!(
+      out[0].params,
+      json!({"name": "session/tabs",
+                                     "to": "project"})
+    );
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 4,
+              "result": {"fact": fact("tabs", "project")}})
+      .to_string(),
+    );
+    // A notice, and the list again.
+    assert_eq!(m.take_notices().len(), 1);
+    assert_eq!(methods(&m.take_outbox()), ["memory/list"]);
+    m.memory_move(1);
+    m.memory_forget();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/get", "memory/forget"]);
+    assert_eq!(out[1].params["name"], "project/short");
+  }
+
+  #[test]
+  fn a_memory_that_cannot_be_listed_says_why() {
+    let mut m = ready(false);
+    m.open_memory();
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "error":
+      {"code": -32000, "message": "no memory in a plain chat"}})
+      .to_string(),
+    );
+    let Some(Dialog::Memory(v)) = &m.dialog else {
+      panic!("no memory dialog")
+    };
+    let list = v.list.as_ref().unwrap();
+    assert!(!list.enabled);
+    assert_eq!(list.off.as_deref(), Some("no memory in a plain chat"));
   }
 }

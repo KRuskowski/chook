@@ -286,3 +286,22 @@ fn the_start_screen_opens_typed_folders_only() {
   assert!(app.click("open-path"));
   assert_eq!(app.open_request, Some(here));
 }
+
+#[test]
+fn digits_pick_the_choices_of_a_request() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "approval_requested", "id": 8,
+    "title": "keep the notes of login", "verb": "keep them?",
+    "class": "memory", "target": "memory", "answers": ["yes", "no"],
+    "diff": "- [a] (note) — x\n",
+    "choices": [{"id": "project", "label": "for the project"},
+                {"id": "global", "label": "everywhere"}]}))]);
+  app.frame(size(), 0.0);
+  app.input(&InputEvent::typed('2'), &mut clip);
+  let out = app.outbox();
+  assert_eq!(
+    out[0].params,
+    json!({"id": 8, "decision": "yes", "choice": "global"})
+  );
+}

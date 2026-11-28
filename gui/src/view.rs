@@ -9,6 +9,7 @@
 use chook_protocol::{
   ApprovalRequest, Decision, HelperState, NoticeKind, Tier, TurnOutcome, Usage,
 };
+use chook_protocol::{MemoryKind, MemoryRegionKind};
 use gloomy_core::fonts::FontFace;
 use gloomy_core::layout::{Align, Direction, Justify, Layout};
 use gloomy_core::overlay::{self, ModalStyle};
@@ -222,6 +223,10 @@ fn header(app: &App) -> Widget {
         children.push(ui::button("Model", "models", Look::Flat, theme));
         children.push(ui::button("Sessions", "sessions", Look::Flat, theme));
         children.push(ui::button("New", "new", Look::Flat, theme));
+        let memory = m.status.as_ref().and_then(|s| s.memory.as_ref());
+        if memory.is_some() {
+          children.push(ui::button("Memory", "memory", Look::Flat, theme));
+        }
       }
     }
     Tab::Helper(name) => {
@@ -323,6 +328,15 @@ pub fn status_line(m: &Model, theme: &Theme) -> Rich {
   }
   if !s.helpers.is_empty() {
     r = dot(r).add(&format!("{} helpers", s.helpers.len()), p.lavender);
+  }
+  if let Some(mem) = s.memory.as_ref().filter(|m| m.enabled) {
+    let n = mem.facts;
+    let text = if n == 1 {
+      "1 note".into()
+    } else {
+      format!("{n} notes")
+    };
+    r = dot(r).add(&text, p.sky);
   }
   if let Some(server) = &m.server {
     let (text, color) = if server.sandbox.locked {
@@ -1066,6 +1080,30 @@ pub fn approval_dialog(
     children.push(diff);
   }
   match stage {
+    ApprovalStage::Choose if !req.choices.is_empty() => {
+      // Several ways to say yes: one button each, keys 1 to 9.
+      for (i, choice) in req.choices.iter().enumerate() {
+        let text = if i < 9 {
+          format!("{}  {}", choice.label, i + 1)
+        } else {
+          choice.label.clone()
+        };
+        let look = if i == 0 { Look::Primary } else { Look::Normal };
+        let mut b = ui::button(&text, &format!("choice:{i}"), look, theme);
+        if let Widget::Button { width, .. } = &mut b {
+          *width = Some(ui::button_width(&text).min(inner));
+        }
+        children.push(ui::row_end(8.0, 34.0, vec![b]));
+      }
+      let mut buttons = Vec::new();
+      if req.answers.contains(&Decision::No) {
+        buttons.push(ui::button("No  n", "approve:n", Look::Normal, theme));
+      }
+      if req.answers.contains(&Decision::Decline) {
+        buttons.push(ui::button("Deny  d…", "approve:d", Look::Danger, theme));
+      }
+      children.push(ui::row_end(8.0, 34.0, buttons));
+    }
     ApprovalStage::Choose => {
       if req.answers.contains(&Decision::Session) {
         let mut r = Rich::new().bold("s ", p.khaki).add(
@@ -1166,13 +1204,18 @@ pub fn approval_dialog(
 
 /// The diff of an approval as a scrolling list of coloured lines, each
 /// cut to `width`.
-pub fn diff_items(diff: &str, width: f32) -> Vec<Widget> {
+pub fn diff_items(diff: &str, width: f32, plain: bool) -> Vec<Widget> {
   let size = 12.5;
   diff
     .trim_end_matches('\n')
     .split('\n')
     .map(|line| {
-      let kind = diff_line(line);
+      // A list (the notes of a merge) is not a diff.
+      let kind = if plain {
+        crate::highlight::DiffLine::Context
+      } else {
+        diff_line(line)
+      };
       let text = line.replace('\t', "    ");
       let text = ui::fit(&text, FontFace::Mono, size, width - 24.0);
       let text = if text.is_empty() {
@@ -1423,6 +1466,174 @@ pub fn sessions_dialog(app: &App, inner: f32) -> Widget {
       ui::button("Resume", "resume", Look::Primary, theme),
     ],
   ));
+  ui::column(8.0, children)
+}
+
+fn kind_color(k: MemoryKind) -> Color {
+  let p = pal();
+  match k {
+    MemoryKind::User => p.khaki,
+    MemoryKind::Feedback => p.orange,
+    MemoryKind::Project => p.lime,
+    MemoryKind::Reference => p.turquoise,
+    MemoryKind::Note => p.grey70,
+  }
+}
+
+fn kind_name(k: MemoryKind) -> &'static str {
+  match k {
+    MemoryKind::User => "user",
+    MemoryKind::Feedback => "feedback",
+    MemoryKind::Project => "project",
+    MemoryKind::Reference => "reference",
+    MemoryKind::Note => "note",
+  }
+}
+
+/// The memory: what chook remembers here, a fact in full, and forgetting
+/// or keeping a fact further.
+pub fn memory_dialog(app: &App, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let Some(Dialog::Memory(view)) = &app.model.dialog else {
+    return Widget::container();
+  };
+  let mut children = vec![ui::label_in("Memory", 17.0, c.text, Some("bold"))];
+  let close = ui::button("Close", "close-dialog", Look::Normal, theme);
+  let Some(list) = &view.list else {
+    children.push(ui::label("loading…", 13.0, c.text_secondary));
+    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    return ui::column(8.0, children);
+  };
+  if !list.enabled {
+    let why = list.off.clone().unwrap_or_else(|| "switched off".into());
+    children.push(ui::markdown(
+      Some("memory-off".into()),
+      &format!("The memory is off here: {why}"),
+      small_md(theme, c.text_secondary, 13.5),
+    ));
+    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    return ui::column(8.0, children);
+  }
+  let regions =
+    list
+      .regions
+      .iter()
+      .enumerate()
+      .fold(Rich::new(), |r, (i, g)| {
+        let r = if i > 0 {
+          r.add("  ·  ", c.text_disabled)
+        } else {
+          r
+        };
+        r.add(&format!("{} {}", g.label, g.facts), c.text_secondary)
+      });
+  if !regions.is_empty() {
+    children.push(regions.label(12.5));
+  }
+  if list.facts.is_empty() {
+    children.push(ui::label("Nothing remembered yet.", 13.0, c.text_secondary));
+  }
+  let max_rows = ((app.size.y - 420.0) / 30.0).clamp(3.0, 10.0) as usize;
+  let start = view
+    .selected
+    .saturating_sub(max_rows / 2)
+    .min(list.facts.len().saturating_sub(max_rows));
+  for (i, f) in list.facts.iter().enumerate().skip(start).take(max_rows) {
+    let dots: String = (0..3)
+      .map(|n| if n < f.importance { '●' } else { '○' })
+      .collect();
+    children.push(ui::clickable_row(
+      inner,
+      28.0,
+      vec![
+        (
+          10.0,
+          ui::label_in(
+            &ui::fit(&f.name, FontFace::SansBold, 13.5, inner * 0.34),
+            13.5,
+            c.text,
+            Some("bold"),
+          ),
+        ),
+        (
+          inner * 0.38,
+          ui::label(kind_name(f.kind), 12.5, kind_color(f.kind)),
+        ),
+        (
+          inner * 0.52,
+          ui::label(
+            &ui::fit(&f.region_label, FontFace::Sans, 12.5, inner * 0.3),
+            12.5,
+            c.text_secondary,
+          ),
+        ),
+        (inner * 0.88, ui::label(&dots, 12.0, pal().khaki)),
+      ],
+      &format!("mem:{i}"),
+      i == view.selected,
+      theme,
+    ));
+  }
+  if let Some(f) = view.fact() {
+    children.push(ui::label(
+      &ui::fit(&f.description, FontFace::Sans, 13.5, inner),
+      13.5,
+      c.text,
+    ));
+    if let Some(d) = &view.details {
+      let mut body: String = d.body.chars().take(1200).collect();
+      if body.len() < d.body.len() {
+        body.push('…');
+      }
+      if !d.about.is_empty() {
+        body.push_str(&format!(
+          "
+
+*About:* {}",
+          d.about.join(", ")
+        ));
+      }
+      if !body.trim().is_empty() {
+        children.push(ui::markdown(
+          Some("memory-body".into()),
+          &body,
+          small_md(theme, c.text_secondary, 13.0),
+        ));
+      }
+    }
+    let writable = |k: MemoryRegionKind| {
+      list.regions.iter().any(|g| g.kind == k && g.writable)
+    };
+    let mut buttons =
+      vec![ui::button("Forget", "mem-forget", Look::Danger, theme)];
+    if matches!(
+      f.region,
+      MemoryRegionKind::Workspace | MemoryRegionKind::Session
+    ) && writable(MemoryRegionKind::Project)
+    {
+      buttons.push(ui::button(
+        "Keep for the project",
+        "mem-project",
+        Look::Normal,
+        theme,
+      ));
+    }
+    if f.region != MemoryRegionKind::Global
+      && writable(MemoryRegionKind::Global)
+    {
+      buttons.push(ui::button(
+        "Keep everywhere",
+        "mem-global",
+        Look::Normal,
+        theme,
+      ));
+    }
+    buttons.push(close);
+    children.push(ui::row_end(8.0, 34.0, buttons));
+  } else {
+    children.push(ui::row_end(8.0, 34.0, vec![close]));
+  }
   ui::column(8.0, children)
 }
 

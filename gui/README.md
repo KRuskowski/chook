@@ -1,6 +1,6 @@
 # chook-gui
 
-The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes in a dialog with the diff, picks models, effort and mode, follows helper agents in tabs and resumes saved conversations.
+The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes in a dialog with the diff, picks models, effort and mode, follows helper agents in tabs, resumes saved conversations and shows what chook remembers.
 
 ![A conversation](docs/transcript.png)
 
@@ -48,9 +48,11 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 | Enter / Shift+Enter | Send / new line |
 | Esc | Stop the running answer (an open approval is answered "stop") |
 | y, s, p, n, d | Approval: yes, yes for the session, always (asks to confirm the rule), no, deny with a reason |
+| 1 to 9 | Approval with several ways to say yes (keeping a helper's notes for the project or everywhere): pick one |
 | Ctrl+M | Model picker: ↑↓ model, ←→ effort, Enter applies |
 | Shift+Tab | Next mode (chat, plan, ask, auto-edit, yolo) |
 | Ctrl+O / Ctrl+N | Saved conversations (resume, rename) / new conversation |
+| Ctrl+Shift+M | Memory: the remembered facts, one in full, forget it or keep it for the project or everywhere |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab (main session, helpers) |
 
 ## Tests
@@ -74,4 +76,5 @@ No test opens a window.
 | --- | --- |
 | ![Splash with the sandbox report](docs/splash.png) | ![Approval](docs/approval.png) |
 | ![Model picker](docs/models.png) | ![Helper tab](docs/helper.png) |
+| ![Memory](docs/memory.png) | ![Keeping a helper's notes](docs/approval-choices.png) |
 | ![Start screen](docs/start.png) | |

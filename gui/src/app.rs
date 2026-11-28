@@ -115,6 +115,7 @@ impl App {
       ("ctrl+m", "models"),
       ("ctrl+o", "sessions"),
       ("ctrl+n", "new"),
+      ("ctrl+shift+m", "memory"),
       ("shift+tab", "mode"),
       ("ctrl+tab", "next-tab"),
       ("ctrl+shift+tab", "prev-tab"),
@@ -287,7 +288,7 @@ impl App {
         Some(d) if d.approval == req.id => d,
         _ => DiffCache {
           approval: req.id,
-          items: view::diff_items(&req.diff, inner),
+          items: view::diff_items(&req.diff, inner, req.class == "memory"),
           state: VirtualListState::default(),
         },
       };
@@ -319,6 +320,10 @@ impl App {
         Some(Dialog::Sessions { .. }) => {
           let width = (size.x - 48.0).clamp(300.0, 680.0);
           Some((view::sessions_dialog(self, width - 44.0), width))
+        }
+        Some(Dialog::Memory(_)) => {
+          let width = (size.x - 48.0).clamp(300.0, 820.0);
+          Some((view::memory_dialog(self, width - 44.0), width))
         }
         Some(Dialog::ConfirmDrop(name)) => Some((
           view::confirm(
@@ -402,7 +407,13 @@ impl App {
             "p" => Some(Decision::Permanent),
             "n" => Some(Decision::No),
             "d" => Some(Decision::Decline),
-            _ => None,
+            digit => {
+              // 1 to 9 pick a choice, where the request has choices.
+              if let Ok(n @ 1..=9) = digit.parse::<usize>() {
+                self.model.approval_pick(n - 1);
+              }
+              None
+            }
           },
           Some(Key::Escape) => {
             // As Ctrl+C in the terminal: the engine answers `quit`.
@@ -481,6 +492,11 @@ impl App {
           }
         }
       }
+      Some(Dialog::Memory(_)) => match key {
+        Some(Key::Up) => self.model.memory_move(-1),
+        Some(Key::Down) => self.model.memory_move(1),
+        _ => {}
+      },
       Some(Dialog::ConfirmDrop(_)) => {
         if key == Some(Key::Enter) {
           self.model.helper_drop_confirmed();
@@ -505,6 +521,7 @@ impl App {
         self.model.open_sessions();
       }
       "new" => self.model.new_session(),
+      "memory" => self.model.open_memory(),
       "mode" => self.model.cycle_mode(),
       "next-tab" => self.model.cycle_tab(true),
       "prev-tab" => self.model.cycle_tab(false),
@@ -584,7 +601,20 @@ impl App {
       ("cancel", _) => {
         self.model.cancel_turn();
       }
-      ("models", _) | ("sessions", _) | ("new", _) => self.shortcut(verb),
+      ("models", _) | ("sessions", _) | ("new", _) | ("memory", _) => {
+        self.shortcut(verb)
+      }
+      ("mem", i) => self.model.memory_select(arg_index(i)),
+      ("mem-forget", _) => self.model.memory_forget(),
+      ("mem-project", _) => self
+        .model
+        .memory_promote(chook_protocol::MemoryRegionKind::Project),
+      ("mem-global", _) => self
+        .model
+        .memory_promote(chook_protocol::MemoryRegionKind::Global),
+      ("choice", i) => {
+        self.model.approval_pick(arg_index(i));
+      }
       ("pick", i) => {
         let i: usize = arg_index(i);
         let again = matches!(

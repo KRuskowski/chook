@@ -311,3 +311,84 @@ fn helper_tab() {
   app.model.select_tab(1);
   check("helper", &mut app);
 }
+
+#[test]
+fn approval_with_choices() {
+  let mut app = session(true);
+  app.pump([event(json!({"type": "approval_requested", "id": 2,
+    "title": "keep the notes of the helper docs",
+    "summary": "docs saved 3 notes in its workspace",
+    "diff": "- [uses-tokio] (project) — the async runtime is tokio\n\
+             - [docs-style] (feedback) — doc comments say what, not how\n\
+             - [no-unwrap] (feedback) — no unwrap outside tests\n",
+    "verb": "keep them?", "class": "memory", "target": "memory",
+    "answers": ["yes", "no"],
+    "choices": [{"id": "project", "label": "Keep them for the project calc"},
+                {"id": "global", "label": "Keep them for every project"}]}))]);
+  check("approval-choices", &mut app);
+}
+
+#[test]
+fn memory() {
+  let mut app = session(true);
+  app.model.open_memory();
+  app.outbox();
+  let fact =
+    |name: &str, kind: &str, region: &str, label: &str, imp: u8, desc: &str| {
+      json!({"name": name, "kind": kind, "region": region,
+           "region_label": label, "description": desc, "importance": imp,
+           "source": "main", "created": "2026-11-20T09:00:00Z",
+           "updated": "2026-11-27T09:00:00Z", "use_count": 3,
+           "superseded": false})
+    };
+  let facts = vec![
+    fact(
+      "short-answers",
+      "user",
+      "global",
+      "global",
+      3,
+      "The user wants short answers without preamble",
+    ),
+    fact(
+      "uses-tokio",
+      "project",
+      "project",
+      "project calc",
+      2,
+      "The async runtime is tokio; no async-std",
+    ),
+    fact(
+      "docs-style",
+      "feedback",
+      "project",
+      "project calc",
+      1,
+      "Doc comments say what a function does, not how",
+    ),
+    fact(
+      "bench-folder",
+      "reference",
+      "project",
+      "project calc",
+      1,
+      "Benchmarks live in benches/, run with cargo bench",
+    ),
+  ];
+  let first = facts[1].clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+    "facts": facts,
+    "regions": [
+      {"kind": "project", "label": "project calc", "facts": 3,
+       "writable": true},
+      {"kind": "global", "label": "global", "facts": 1, "writable": true}],
+    "enabled": true}}))]);
+  app.model.memory_select(1);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+    "fact": first,
+    "body": "Every async function runs on **tokio** (multi-thread \
+             runtime). Do not add `async-std`.",
+    "about": ["file:Cargo.toml", "tool:cargo"]}}))]);
+  check("memory", &mut app);
+}
