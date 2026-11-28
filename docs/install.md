@@ -1,0 +1,127 @@
+# Installing chook
+
+Every way to install chook and its desktop app, and how to build it yourself.
+
+Every version on the [releases page](https://github.com/KRuskowski/chook/releases) comes with:
+
+| File | For |
+|---|---|
+| `chook_<version>-1_amd64.deb`, `chook_<version>-1_arm64.deb` | Debian, Ubuntu and their derivatives (x86_64, ARM64) |
+| `chook-<version>-x86_64.msi` | Windows 10 and 11, installer |
+| `chook-<version>-x86_64-windows.zip` | Windows 10 and 11, without installing |
+| `chook-<version>-x86_64-linux.tar.gz`, `chook-<version>-aarch64-linux.tar.gz` | any Linux distribution (fully static binary) |
+| `chook-gui_<version>-1_amd64.deb` | the desktop app for Debian 12, Ubuntu 22.04 and newer (x86_64) |
+| `chook-gui-<version>-x86_64-windows.zip` | the desktop app for Windows, without installing (the `.msi` already includes it) |
+| `chook-gui-<version>-x86_64-linux.tar.gz` | the desktop app for other Linux distributions (x86_64, glibc 2.31 or newer) |
+| `SHA256SUMS` | checksums of all of the above |
+
+## Check the download
+
+Download `SHA256SUMS` next to the file and compare the checksum. On Linux:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+In PowerShell on Windows (prints `True` if the file is intact):
+
+```powershell
+$file = 'chook-0.1.0-x86_64.msi'
+$line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -First 1
+(Get-FileHash $file -Algorithm SHA256).Hash -eq $line.Line.Split(' ')[0]
+```
+
+## Debian and Ubuntu
+
+```sh
+sudo apt install ./chook_0.1.0-1_amd64.deb
+```
+
+The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. There is no apt repository yet: to update, install the newer `.deb` the same way. To remove chook: `sudo apt remove chook`.
+
+For the desktop app, install its package together with chook's (x86_64 only):
+
+```sh
+sudo apt install ./chook_0.1.0-1_amd64.deb ./chook-gui_0.1.0-1_amd64.deb
+```
+
+It adds chook-gui to the app menu, with the graphics and keyboard libraries it needs. `sudo apt remove chook-gui` removes it again.
+
+## Windows installer (MSI)
+
+Double-click the `.msi`, or run it from a terminal:
+
+```powershell
+msiexec /i chook-0.1.0-x86_64.msi
+```
+
+- **Just for you (default):** no administrator rights needed. chook goes into `%LOCALAPPDATA%\Programs\chook` and that folder is added to your own `PATH`. Open a new terminal afterwards and run `chook --version`.
+- **Start menu:** the installer adds a **chook** entry. It opens a terminal window in your profile folder with chook running; the window stays open after chook ends, so you can read its messages or start it again. A second entry, **chook desktop**, opens the [desktop app](../README.md#the-desktop-app).
+- **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.1.0-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
+- **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.1.0-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
+- **Updates:** installing a newer `.msi` replaces the older version in the same scope (per user or per machine); there is no need to uninstall first.
+- **Uninstall:** *Settings → Apps → Installed apps → chook*, or `msiexec /x chook-0.1.0-x86_64.msi /qn`. This also takes the folder off the `PATH` again.
+- **PowerShell tab completion:** the installer puts the completion script next to `chook.exe`. To enable it, add this line to your PowerShell profile (`notepad $PROFILE`):
+
+  ```powershell
+  . "$env:LOCALAPPDATA\Programs\chook\completions\_chook.ps1"
+  ```
+
+  For a per-machine install use `"$env:ProgramFiles\chook\completions\_chook.ps1"`.
+
+**"Windows protected your PC":** chook is not signed with a code-signing certificate, so Microsoft Defender SmartScreen may warn about an unrecognised app when you open the installer or `chook.exe`. Check the download against `SHA256SUMS` as shown above, then click **More info** and **Run anyway**. Your browser may ask you to confirm the download for the same reason.
+
+## Windows without installing (zip)
+
+1. Unzip `chook-<version>-x86_64-windows.zip`, for example to `%LOCALAPPDATA%\Programs\chook`.
+2. Add that folder to your user `PATH`. In PowerShell:
+
+   ```powershell
+   $dir = "$env:LOCALAPPDATA\Programs\chook"
+   $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+   [Environment]::SetEnvironmentVariable('Path', "$path;$dir", 'User')
+   ```
+
+   Or use *Settings → System → About → Advanced system settings → Environment Variables*. Avoid `setx PATH "%PATH%;..."`: it copies the system PATH into your user PATH and cuts it off at 1024 characters.
+3. Open a new terminal and run `chook --version`.
+
+Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering. What works there and what differs from Linux: [docs/windows.md](windows.md).
+
+## Linux without a package (tar.gz)
+
+```sh
+tar xzf chook-*-x86_64-linux.tar.gz
+cd chook-*-x86_64-linux
+install -Dm755 chook ~/.local/bin/chook
+install -Dm644 chook.1 ~/.local/share/man/man1/chook.1
+```
+
+Use the `aarch64-linux` archive on ARM64 machines. Make sure `~/.local/bin` is on your `PATH` (most distributions add it automatically once the directory exists).
+
+## With Cargo
+
+On any platform with Rust 1.91 or newer, including macOS:
+
+```sh
+cargo install --git https://github.com/KRuskowski/chook chook
+```
+
+## Building from source
+
+```sh
+cargo build --release              # binary in target/release/chook
+cargo install --path crates/chook  # or build and install it
+cargo test --workspace
+```
+
+The repository is a Cargo workspace of three crates:
+
+- `crates/chook-protocol`: the types of the engine protocol (JSON-RPC over stdio), the only crate a program that drives chook needs;
+- `crates/chook-core`: the engine (providers, the chat and agent loop, file tools, permissions, sandbox, helper agents);
+- `crates/chook`: the `chook` program (command line, terminal UI, `chook serve`).
+
+[docs/architecture.md](architecture.md) shows how they fit together.
+
+The desktop app is in `gui/`, a Cargo workspace of its own so that building chook never pulls in its graphics libraries: `cd gui && cargo build --release` (see [gui/README.md](../gui/README.md)).
+
+`scripts/release.sh` builds all release files (Linux and Windows archives, packages and the installer, for chook and the desktop app) from a Linux machine; the comment at the top of the script lists what it needs.

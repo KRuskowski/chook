@@ -12,6 +12,7 @@ The first release of chook: an AI assistant for the terminal that works with any
 
 ### Everything in this release, in detail
 
+- The README is short now: what chook is, both animations, how to install it and the first commands. The full guide moved to docs/usage.md, every way to install it to docs/install.md.
 - The desktop app has an animation of its own in the README: opening a project, a question and its answer, a change approved in the app's dialog, a helper agent at work in its tab and merged, the memory, the helper workspaces and the model picker.
 - The desktop app's status line says "1 helper" instead of "1 helpers".
 - The desktop app no longer shows bits of what is behind a dialog or a notification through it. A notification that pops up over a dialog now covers it properly, instead of letting the dialog's button labels show through, and the dialog that shows a change no longer displays a "Jump to latest" button that did nothing.
