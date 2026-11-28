@@ -2,7 +2,9 @@
 
 The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes in a dialog with the diff, picks models, effort and mode, follows helper agents in tabs, resumes saved conversations and shows what chook remembers.
 
-![A conversation](docs/transcript.png)
+<p align="center"><img src="../docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed and answered with formatted text and a highlighted code block, a change approved in a dialog with its diff, a helper agent working live in its own tab and merged across two repositories, the memory, the helper workspaces, the model picker with tiers, effort levels and prices, and a parting chicken fact" width="840"></p>
+
+The animation is recorded from the app itself against a scripted chook (`scripts/demo/record-gui.sh`, see [scripts/demo/README.md](../scripts/demo/README.md#the-desktop-apps-gif)).
 
 ## How it works
 
@@ -104,4 +106,4 @@ No test opens a window.
 | ![A helper asks](docs/approval-helper.png) | ![Start screen](docs/start.png) |
 | ![A resumed conversation](docs/resumed.png) | ![Right-click menu on a code block](docs/menu.png) |
 | ![Editing a note](docs/memory-edit.png) | ![Workspaces](docs/workspaces.png) |
-| ![Merging two repositories](docs/merge-repos.png) | |
+| ![Merging two repositories](docs/merge-repos.png) | ![A conversation](docs/transcript.png) |

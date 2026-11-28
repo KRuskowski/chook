@@ -60,3 +60,42 @@ ffmpeg -ss 27 -i /tmp/raw/demo.gif -frames:v 1 /tmp/watch.png
 ```
 
 vhs records with a headless Chromium: no window opens.
+
+## The desktop app's GIF
+
+`docs/assets/gui-demo.gif`, in the README's desktop app section and at the top of `gui/README.md`, shows chook-gui. It is recorded from the app itself: `gui/examples/demo` drives the real model, views and input handling (typed text, key presses, clicks on buttons) and draws every frame headlessly on a software adapter, as the snapshot tests do. No window opens. The engine on the other end is a scripted stand-in for `chook serve --stdio` (`gui/examples/demo/engine.rs`): it reads the app's JSON-RPC requests and answers with the responses and events the real engine sends (docs/protocol.md), including approvals that wait for the app's answer and a helper agent working alongside. Nothing is real: no model, no files, no git.
+
+```sh
+scripts/demo/record-gui.sh
+```
+
+That builds the example (debug, without debug info), records the frames, and writes the GIF with ffmpeg and gifsicle. It takes under a minute after the build. The GIF runs for about 55 seconds at 1100×700 and is about 1.5 MB.
+
+Needs `cargo`, `ffmpeg`, `gifsicle` and a software GPU adapter (Mesa's lavapipe or llvmpipe). The fonts are the app's embedded ones plus two fallbacks for arrows and emoji, from Debian's `fonts-dejavu-core` and `fonts-noto-color-emoji`; nothing else on the machine changes the picture. Linux only: the demo gives itself a home folder through `HOME`, so the project shows as `~/projects/coop`.
+
+| Variable | Meaning |
+|---|---|
+| `KEEP_FRAMES=dir` | keep the frames (one PNG per distinct frame) and `frames.ffconcat`, their durations for ffmpeg |
+| `CHOOK_DEMO_FONTS=a.ttf:b.ttf` | other fallback fonts |
+
+How it stays the same from run to run: time moves in fixed steps of 50 ms per frame, not with the clock; the caret does not blink and tooltips stay away (both follow the wall clock); the typing rhythm and the streaming of answers come from fixed pseudo-random sequences. Every run gives the same frames with the same timing; glyph edges can differ by a few shades, as in the snapshot tests. Identical frames are merged into one longer frame, so pauses cost almost nothing in the file.
+
+What the recorder adds on top of the app: the mouse pointer and a ring where it clicks, and a caption for each shortcut (Ctrl+Tab, Ctrl+M, ...) in the bottom left corner.
+
+### The story
+
+1. The start screen; a click on the recent folder `coop` (two repositories, `api` and `web`).
+2. The splash: the chick, a chicken fact, the sandbox report.
+3. A question about `eggs_today`: reasoning, two tool lines, a streamed answer with a highlighted Rust block, and an edit whose diff waits in the approval dialog; a click on "Yes (y)".
+4. "hatch a helper for the egg docs": the model starts the helper `docs`, whose tab appears; Ctrl+Tab watches it read, edit and answer.
+5. The helper's toast closed, a click on Merge: the merge of both repositories in one dialog, a heading per repository, scrolled and answered with `y`.
+6. Ctrl+Shift+M, the memory, two notes down; Ctrl+Shift+W, the workspaces, down to the merged one; Ctrl+M, the model picker, effort raised to `max`.
+7. A parting chicken fact, with a chicken.
+
+### Changing it
+
+The story, with how long each moment stays on screen, is `story()` in `gui/examples/demo/main.rs`; the answers, events and their timing are in `engine.rs`. Which answer a message gets depends on its words (`helper` starts the helper, `fact` the chicken fact, anything else the egg fix). The story waits for states of the app (an approval on show, a helper finished) rather than for fixed times, so the engine's timing can change without breaking it; a wait that lasts longer than 30 seconds of recording time stops the recorder with the name of what it waited for.
+
+Toasts are closed before a dialog opens: a toast over a dialog currently shows the dialog's button labels through it (a drawing order issue in gloomy's overlay).
+
+To look at single frames, keep them: `KEEP_FRAMES=/tmp/frames scripts/demo/record-gui.sh`; the PNGs are numbered in order and `frames.ffconcat` says how long each one stays.
