@@ -38,6 +38,7 @@ pub const RENAME_ID: &str = "session-name";
 pub const PATH_ID: &str = "path";
 pub const HELPER_NAME_ID: &str = "helper-name";
 pub const MEM_NAME_ID: &str = "mem-name";
+pub const WS_FIELD_ID: &str = "ws-field";
 pub const MEM_DESC_ID: &str = "mem-desc";
 pub const MEM_BODY_ID: &str = "mem-body";
 
@@ -160,7 +161,101 @@ pub fn helper_status(h: &Helper) -> TabStatus {
     HelperState::Failed | HelperState::Timeout | HelperState::Interrupted => {
       TabStatus::Error
     }
+    HelperState::Dropped => TabStatus::None,
   }
+}
+
+/// The name of a helper state.
+pub fn state_name(s: HelperState) -> &'static str {
+  match s {
+    HelperState::Created => "created",
+    HelperState::Queued => "queued",
+    HelperState::Running => "running",
+    HelperState::Done => "done",
+    HelperState::Failed => "failed",
+    HelperState::Timeout => "timed out",
+    HelperState::Interrupted => "interrupted",
+    HelperState::Merged => "merged",
+    HelperState::Dropped => "dropped",
+  }
+}
+
+/// The colour of a helper state's dot.
+pub fn state_color(s: HelperState, theme: &Theme) -> Color {
+  let c = &theme.colors;
+  match s {
+    HelperState::Running => c.info,
+    HelperState::Created | HelperState::Queued => c.text_secondary,
+    HelperState::Done => c.success,
+    HelperState::Failed | HelperState::Timeout | HelperState::Interrupted => {
+      c.error
+    }
+    HelperState::Merged => pal().lavender,
+    HelperState::Dropped => c.text_disabled,
+  }
+}
+
+/// Seconds since 1970 of an RFC 3339 time (`2026-11-28T10:03:40+01:00`).
+pub fn rfc3339_secs(t: &str) -> Option<i64> {
+  let num = |a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
+  let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+  let (h, mi, s) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+  // Days from the civil date (Howard Hinnant's algorithm).
+  let y = if mo <= 2 { y - 1 } else { y };
+  let era = y.div_euclid(400);
+  let yoe = y - era * 400;
+  let mp = (mo + 9) % 12;
+  let doy = (153 * mp + 2) / 5 + d - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146_097 + doe - 719_468;
+  let mut secs = days * 86_400 + h * 3600 + mi * 60 + s;
+  // The offset: Z, or +hh:mm / -hh:mm after optional fractions.
+  let rest = &t[19..];
+  let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+  if let Some(sign) = rest.chars().next().filter(|c| *c == '+' || *c == '-') {
+    let oh: i64 = rest.get(1..3)?.parse().ok()?;
+    let om: i64 = rest.get(4..6)?.parse().ok()?;
+    let off = oh * 3600 + om * 60;
+    secs -= if sign == '+' { off } else { -off };
+  }
+  Some(secs)
+}
+
+/// How long ago, shortly: `40 s`, `5 min`, `3 h`, `2 d`.
+pub fn age(secs: i64) -> String {
+  let s = secs.max(0);
+  if s < 60 {
+    format!("{s} s")
+  } else if s < 3600 {
+    format!("{} min", s / 60)
+  } else if s < 86_400 {
+    format!("{} h", s / 3600)
+  } else {
+    format!("{} d", s / 86_400)
+  }
+}
+
+/// `64 KB`, `1.2 MB`.
+pub fn bytes(n: u64) -> String {
+  let n = n as f64;
+  if n >= 1e9 {
+    format!("{:.1} GB", n / 1e9)
+  } else if n >= 1e6 {
+    format!("{:.1} MB", n / 1e6)
+  } else if n >= 1e3 {
+    format!("{:.0} KB", n / 1e3)
+  } else {
+    format!("{n} B")
+  }
+}
+
+/// `+12 −3` of a diffstat.
+fn diffstat(added: Option<u64>, removed: Option<u64>) -> Rich {
+  let p = pal();
+  Rich::new()
+    .add(&format!("+{}", added.unwrap_or(0)), p.lime)
+    .add(" ", p.grey62)
+    .add(&format!("−{}", removed.unwrap_or(0)), p.coral)
 }
 
 fn tab_bar(m: &Model, theme: &Theme) -> Widget {
@@ -231,6 +326,14 @@ fn header(app: &App) -> Widget {
         children.push(ui::button("Model", "models", Look::Flat, theme));
         children.push(ui::button("Sessions", "sessions", Look::Flat, theme));
         children.push(ui::button("New", "new", Look::Flat, theme));
+        if m.server.as_ref().is_some_and(|s| s.capabilities.helpers) {
+          children.push(ui::button(
+            "Workspaces",
+            "workspaces",
+            Look::Flat,
+            theme,
+          ));
+        }
         let memory = m.status.as_ref().and_then(|s| s.memory.as_ref());
         if memory.is_some() {
           children.push(ui::button("Memory", "memory", Look::Flat, theme));
@@ -241,11 +344,10 @@ fn header(app: &App) -> Widget {
       let Some(h) = m.helper(name) else {
         return ui::row(8.0, 40.0, children);
       };
-      let state = format!("{:?}", h.state).to_lowercase();
       let mut line = Rich::new()
         .bold(&h.name, pal().lavender)
         .add("  ·  ", c.text_disabled)
-        .add(&state, status_color(helper_status(h), theme));
+        .add(state_name(h.state), state_color(h.state, theme));
       if let Some(model) = &h.model {
         line = line.add("  ·  ", c.text_disabled).add(model, c.text);
       }
@@ -273,23 +375,12 @@ fn header(app: &App) -> Widget {
           theme,
         ));
       }
-      if !h.active() {
+      if !h.active() && h.state != HelperState::Dropped {
         children.push(ui::button("Drop", "helper:drop", Look::Danger, theme));
       }
     }
   }
   ui::row(8.0, 40.0, children)
-}
-
-fn status_color(s: TabStatus, theme: &Theme) -> Color {
-  let c = &theme.colors;
-  match s {
-    TabStatus::Running => c.info,
-    TabStatus::Attention => c.warning,
-    TabStatus::Error => c.error,
-    TabStatus::Done => c.success,
-    TabStatus::None => c.text_secondary,
-  }
 }
 
 /// One piece of the status line: its text, and the action that gives it
@@ -1474,6 +1565,10 @@ pub fn diff_items(diff: &str, width: f32, plain: bool) -> Vec<Widget> {
       } else {
         text
       };
+      if line.starts_with("# repository ") {
+        // A merge of several repositories: each part has a header.
+        return ui::label_in(&text, size, pal().lavender, Some("bold"));
+      }
       ui::label_in(&text, size, diff_color(kind), Some("mono"))
     })
     .collect()
@@ -2006,6 +2101,330 @@ fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
     ],
   ));
   ui::column(8.0, children)
+}
+
+/// The workspace manager: the workspaces with their state, repositories,
+/// branch, commits ahead and behind, changes, size and age; the
+/// highlighted one with its files per repository; and the actions.
+pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let p = pal();
+  let Some(Dialog::Workspaces(view)) = &app.model.dialog else {
+    return Widget::container();
+  };
+  let mut children =
+    vec![ui::label_in("Workspaces", 17.0, c.text, Some("bold"))];
+  let close = ui::button("Close", "close-dialog", Look::Normal, theme);
+  let Some(list) = &view.list else {
+    children.push(ui::label(
+      "looking at the workspaces…",
+      13.0,
+      c.text_secondary,
+    ));
+    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    return ui::column(8.0, children);
+  };
+  if let Some(why) = &list.unavailable {
+    children.push(ui::markdown(
+      Some("ws-off".into()),
+      &format!("No workspaces here: {why}"),
+      small_md(theme, c.text_secondary, 13.5),
+    ));
+    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    return ui::column(8.0, children);
+  }
+  if !list.repos.is_empty() {
+    children.push(
+      Rich::new()
+        .add("repositories, in merge order: ", c.text_disabled)
+        .add(&list.repos.join(", "), c.text_secondary)
+        .label(12.5),
+    );
+  }
+  if list.workspaces.is_empty() {
+    children.push(ui::label(
+      "No helper workspaces yet. The model starts helpers for work that \
+       can run on its own.",
+      13.0,
+      c.text_secondary,
+    ));
+  }
+  let now = app.now_secs();
+  let max_rows = ((app.size.y - 470.0) / 30.0).clamp(3.0, 9.0) as usize;
+  let start = view
+    .selected
+    .saturating_sub(max_rows / 2)
+    .min(list.workspaces.len().saturating_sub(max_rows));
+  for (i, w) in list
+    .workspaces
+    .iter()
+    .enumerate()
+    .skip(start)
+    .take(max_rows)
+  {
+    let repos: Vec<&str> = w.repos.iter().map(|r| r.name.as_str()).collect();
+    let ahead: u64 = w.repos.iter().filter_map(|r| r.ahead).sum();
+    let behind: u64 = w.repos.iter().filter_map(|r| r.behind).sum();
+    let mut pieces = vec![
+      (8.0, ui::label("●", 12.0, state_color(w.state, theme))),
+      (
+        24.0,
+        ui::label_in(
+          &ui::fit(w.display_name(), FontFace::SansBold, 13.5, inner * 0.17),
+          13.5,
+          c.text,
+          Some("bold"),
+        ),
+      ),
+      (
+        inner * 0.21,
+        ui::label(state_name(w.state), 12.0, state_color(w.state, theme)),
+      ),
+      (
+        inner * 0.32,
+        ui::label(
+          &ui::fit(&repos.join(", "), FontFace::Sans, 12.0, inner * 0.13),
+          12.0,
+          c.text_secondary,
+        ),
+      ),
+      (
+        inner * 0.46,
+        ui::label(
+          &ui::fit(&w.branch, FontFace::Sans, 12.0, inner * 0.15),
+          12.0,
+          c.text_disabled,
+        ),
+      ),
+    ];
+    if w.state != chook_protocol::HelperState::Dropped {
+      pieces.push((
+        inner * 0.62,
+        Rich::new()
+          .add(&format!("↑{ahead}"), p.sky)
+          .add(" ", c.text)
+          .add(
+            &format!("↓{behind}"),
+            if behind > 0 { p.orange } else { p.grey62 },
+          )
+          .label(12.0),
+      ));
+      pieces.push((inner * 0.71, diffstat(w.added, w.removed).label(12.0)));
+    }
+    if let Some(b) = w.disk_bytes {
+      pieces.push((inner * 0.82, ui::label(&bytes(b), 12.0, c.text_secondary)));
+    }
+    if let Some(t) = rfc3339_secs(&w.created) {
+      pieces.push((
+        inner * 0.92,
+        ui::label(&age(now - t), 12.0, c.text_disabled),
+      ));
+    }
+    children.push(ui::clickable_row(
+      inner,
+      28.0,
+      pieces,
+      &format!("ws:{i}"),
+      i == view.selected,
+      theme,
+    ));
+  }
+  let Some(w) = view.selected() else {
+    let prune = ui::button("Prune", "ws-prune", Look::Normal, theme);
+    children.push(ui::row_end(8.0, 34.0, vec![prune, close]));
+    return ui::column(8.0, children);
+  };
+  // The highlighted workspace in full (once workspaces/get answered).
+  let d = view
+    .details
+    .as_ref()
+    .filter(|d| d.name == w.name)
+    .unwrap_or(w);
+  let mut head = Rich::new().bold(d.display_name(), p.lavender);
+  if d.short_name.is_some() {
+    head = head.add(&format!("  ({})", d.name), c.text_disabled);
+  }
+  if let Some(m) = &d.model {
+    head = head.add("  ·  ", c.text_disabled).add(m, c.text_secondary);
+  }
+  if d.live {
+    head = head.add("  ·  ", c.text_disabled).add("at work", c.info);
+  }
+  children.push(head.label(14.0));
+  let task = d.last_task.as_deref().unwrap_or(&d.task);
+  children.push(ui::label(
+    &ui::fit(task, FontFace::Sans, 13.0, inner),
+    13.0,
+    c.text,
+  ));
+  if let Some(e) = &d.error {
+    children.push(ui::label(
+      &ui::fit(e, FontFace::Sans, 12.5, inner),
+      12.5,
+      c.error,
+    ));
+  }
+  let mut file_rows = 0;
+  for r in &d.repos {
+    let mut line = Rich::new().bold(&r.name, c.text);
+    if let Some(into) = &r.into {
+      line = line.add(&format!("  → {into}"), c.text_secondary);
+    }
+    line = line
+      .add("  ·  ", c.text_disabled)
+      .add(&format!("↑{}", r.ahead.unwrap_or(0)), p.sky)
+      .add(" ", c.text)
+      .add(&format!("↓{}", r.behind.unwrap_or(0)), p.grey62)
+      .add("  ·  ", c.text_disabled)
+      .append(diffstat(r.added, r.removed))
+      .add(
+        &match r.files_changed.unwrap_or(0) {
+          1 => "  (1 file)".to_string(),
+          n => format!("  ({n} files)"),
+        },
+        c.text_disabled,
+      );
+    if let Some(m) = &r.merged_commit {
+      line = line
+        .add("  ·  merged ", c.text_disabled)
+        .add(m.get(..10).unwrap_or(m), p.lavender);
+    }
+    children.push(line.label(12.5));
+    let shown = 6usize.saturating_sub(file_rows).max(2);
+    for f in r.files.iter().take(shown) {
+      let stat = match (f.added, f.removed) {
+        (Some(a), Some(rm)) => diffstat(Some(a), Some(rm)),
+        _ => Rich::new().add("binary", c.text_disabled),
+      };
+      children.push(ui::clickable_row(
+        inner,
+        20.0,
+        vec![
+          (
+            18.0,
+            ui::label_in(
+              &ui::fit(&f.path, FontFace::Mono, 12.0, inner * 0.7),
+              12.0,
+              c.text_secondary,
+              Some("mono"),
+            ),
+          ),
+          (inner * 0.78, stat.label(12.0)),
+        ],
+        "",
+        false,
+        theme,
+      ));
+      file_rows += 1;
+    }
+    if r.files.len() > shown {
+      children.push(ui::label(
+        &format!("    … {} more", r.files.len() - shown),
+        12.0,
+        c.text_disabled,
+      ));
+    }
+  }
+  use chook_protocol::HelperState as S;
+  let finished =
+    matches!(d.state, S::Done | S::Failed | S::Timeout | S::Interrupted);
+  match &view.stage {
+    crate::model::WorkspaceStage::List => {
+      let mut buttons = Vec::new();
+      if d.this_session {
+        buttons.push(ui::button("Watch", "ws-watch", Look::Normal, theme));
+      }
+      if matches!(d.state, S::Done | S::Interrupted) {
+        buttons.push(ui::button("Merge", "ws-merge", Look::Primary, theme));
+      }
+      if finished {
+        buttons.push(ui::button("Resume", "ws-resume", Look::Normal, theme));
+      }
+      if d.state != S::Dropped {
+        buttons.push(ui::button("Rename", "ws-rename", Look::Flat, theme));
+      }
+      if !d.live && d.state != S::Dropped {
+        buttons.push(ui::button("Drop", "ws-drop", Look::Danger, theme));
+      }
+      buttons.push(ui::button("Prune", "ws-prune", Look::Flat, theme));
+      buttons.push(close);
+      children.push(ui::row_end(8.0, 34.0, buttons));
+    }
+    crate::model::WorkspaceStage::ConfirmDrop(name) => {
+      children.push(ui::markdown(
+        Some("ws-ask".into()),
+        &format!(
+          "Drop **{name}**? Its folder and its memory notes are deleted; \
+           whatever was not merged is gone."
+        ),
+        small_md(theme, c.text, 13.5),
+      ));
+      children.push(ui::row_end(
+        8.0,
+        34.0,
+        vec![
+          ui::button("Keep", "ws-back", Look::Normal, theme),
+          ui::button("Drop", "ws-confirm", Look::Danger, theme),
+        ],
+      ));
+    }
+    crate::model::WorkspaceStage::ConfirmPrune => {
+      children.push(ui::markdown(
+        Some("ws-ask".into()),
+        "Prune? Every **merged** workspace is deleted and dropped ones are \
+         forgotten. Workspaces that are not merged stay.",
+        small_md(theme, c.text, 13.5),
+      ));
+      children.push(ui::row_end(
+        8.0,
+        34.0,
+        vec![
+          ui::button("Keep", "ws-back", Look::Normal, theme),
+          ui::button("Prune", "ws-confirm", Look::Danger, theme),
+        ],
+      ));
+    }
+    crate::model::WorkspaceStage::Rename(_)
+    | crate::model::WorkspaceStage::Resume(_) => {
+      let rename =
+        matches!(view.stage, crate::model::WorkspaceStage::Rename(_));
+      let mut field = Widget::text_area(WS_FIELD_ID);
+      if let Widget::TextArea {
+        placeholder,
+        max_lines,
+        style,
+        value,
+        ..
+      } = &mut field
+      {
+        *placeholder = if rename {
+          "a new short name: letters, digits and dashes".into()
+        } else {
+          "what the helper should do next (Enter sends)".into()
+        };
+        *max_lines = if rename { 1 } else { 4 };
+        *style = TextAreaStyle::from_theme(theme);
+        style.padding = 8.0;
+        *value = app.ws_text.clone();
+      }
+      children.push(field);
+      children.push(ui::row_end(
+        8.0,
+        34.0,
+        vec![
+          ui::button("Back", "ws-back", Look::Normal, theme),
+          ui::button(
+            if rename { "Rename" } else { "Resume" },
+            "ws-confirm",
+            Look::Primary,
+            theme,
+          ),
+        ],
+      ));
+    }
+  }
+  ui::column(6.0, children)
 }
 
 /// A new short name for the helper `name`.

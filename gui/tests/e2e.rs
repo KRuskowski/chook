@@ -300,6 +300,21 @@ fn a_turn_with_an_approval_through_the_app() {
     Entry::Tool { title: Some(t), .. } if t.contains("notes.txt")
   )));
 
+  // The workspace manager: a folder that is no git repository has none,
+  // and says why.
+  app.model.open_workspaces();
+  run_until(&mut app, &mut conn, "the workspaces", |a| {
+    matches!(&a.model.dialog,
+               Some(Dialog::Workspaces(v)) if v.list.is_some())
+  });
+  let Some(Dialog::Workspaces(v)) = &app.model.dialog else {
+    panic!("no workspace manager")
+  };
+  let list = v.list.as_ref().unwrap();
+  assert!(list.workspaces.is_empty());
+  assert!(list.unavailable.is_some(), "{list:?}");
+  app.model.close_dialog();
+
   // Closing the window: shutdown, and the process ends.
   app.model.shutdown();
   for r in app.outbox() {

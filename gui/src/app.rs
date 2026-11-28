@@ -27,11 +27,13 @@ use gloomy_core::{
   hit_test,
 };
 
-use crate::model::{ApprovalStage, Dialog, Incoming, MODES, Model, Tab};
+use crate::model::{
+  ApprovalStage, Dialog, Incoming, MODES, Model, Tab, WorkspaceStage,
+};
 use crate::transcript::Transcript;
 use crate::view::{
   self, COMPOSER_ID, DIFF_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
-  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID,
+  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID, WS_FIELD_ID,
 };
 
 /// Which screen is up.
@@ -92,6 +94,11 @@ pub struct App {
   pub mem_name: String,
   pub mem_desc: String,
   pub mem_body: String,
+  /// The workspace manager's text field (a new name, a message).
+  pub ws_text: String,
+  /// Seconds since 1970 to show ages against; the clock when `None`
+  /// (snapshots pin it).
+  pub now_override: Option<i64>,
   /// Tooltips of buttons and status line pieces.
   pub tooltips: Tooltips,
   /// The right-click menu, while open.
@@ -129,6 +136,7 @@ impl App {
       ("ctrl+o", "sessions"),
       ("ctrl+n", "new"),
       ("ctrl+shift+m", "memory"),
+      ("ctrl+shift+w", "workspaces"),
       ("shift+tab", "mode"),
       ("ctrl+tab", "next-tab"),
       ("ctrl+shift+tab", "prev-tab"),
@@ -163,6 +171,8 @@ impl App {
       mem_name: String::new(),
       mem_desc: String::new(),
       mem_body: String::new(),
+      ws_text: String::new(),
+      now_override: None,
       tooltips: static_tooltips(),
       menu: None,
       close_request: false,
@@ -356,6 +366,10 @@ impl App {
         Some(Dialog::RenameHelper(name)) => {
           Some((view::rename_helper_dialog(self, name), 440.0))
         }
+        Some(Dialog::Workspaces(_)) => {
+          let width = (size.x - 40.0).clamp(300.0, 940.0);
+          Some((view::workspaces_dialog(self, width - 44.0), width))
+        }
         Some(Dialog::Memory(_)) => {
           let width = (size.x - 48.0).clamp(300.0, 820.0);
           Some((view::memory_dialog(self, width - 44.0), width))
@@ -520,6 +534,13 @@ impl App {
       _ => None,
     };
     if key == Some(Key::Escape) {
+      if let Some(Dialog::Workspaces(v)) = &self.model.dialog
+        && v.stage != WorkspaceStage::List
+      {
+        // Out of the question, back to the list.
+        self.model.workspace_stage(WorkspaceStage::List);
+        return;
+      }
       if self.model.memory_form().is_some() {
         // Out of the note form, back to the list.
         self.model.memory_cancel_edit();
@@ -569,6 +590,31 @@ impl App {
         Some(Key::Down) => self.model.memory_move(1),
         _ => {}
       },
+      Some(Dialog::Workspaces(v)) => {
+        let typing = matches!(
+          v.stage,
+          WorkspaceStage::Rename(_) | WorkspaceStage::Resume(_)
+        );
+        let asking = v.stage != WorkspaceStage::List;
+        match key {
+          _ if typing => {
+            if let Some(o) = self.overlay.as_mut() {
+              self.interaction.focused_id = Some(WS_FIELD_ID.into());
+              handle_input_event(o, &mut self.interaction, ev, clip);
+              self.text_events();
+            }
+          }
+          Some(Key::Enter) if asking => {
+            self.model.workspace_confirm("");
+          }
+          Some(Key::Up) => self.model.workspaces_move(-1),
+          Some(Key::Down) => self.model.workspaces_move(1),
+          Some(Key::Enter) => {
+            self.model.workspace_watch();
+          }
+          _ => {}
+        }
+      }
       Some(Dialog::ConfirmDrop(_)) => {
         if key == Some(Key::Enter) {
           self.model.helper_drop_confirmed();
@@ -597,6 +643,7 @@ impl App {
       }
       "new" => self.model.new_session(),
       "memory" => self.model.open_memory(),
+      "workspaces" => self.model.open_workspaces(),
       "mode" => self.model.cycle_mode(),
       "next-tab" => self.model.cycle_tab(true),
       "prev-tab" => self.model.cycle_tab(false),
@@ -613,6 +660,7 @@ impl App {
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
           MEM_NAME_ID => self.mem_name = text,
+          WS_FIELD_ID => self.ws_text = text,
           MEM_DESC_ID => self.mem_desc = text,
           MEM_BODY_ID => self.mem_body = text,
           HELPER_NAME_ID => self.helper_name = text,
@@ -632,6 +680,11 @@ impl App {
           HELPER_NAME_ID => {
             if self.model.helper_rename(&text) {
               self.helper_name.clear();
+            }
+          }
+          WS_FIELD_ID => {
+            if self.model.workspace_confirm(&text) {
+              self.ws_text.clear();
             }
           }
           MEM_NAME_ID => {
@@ -699,6 +752,47 @@ impl App {
     }
   }
 
+  /// Asks before a workspace action: a confirmation for drop and prune,
+  /// a text for rename and resume.
+  fn workspace_ask(&mut self, verb: &str) {
+    let Some(Dialog::Workspaces(v)) = &self.model.dialog else {
+      return;
+    };
+    let Some(w) = v.selected() else {
+      if verb == "ws-prune" {
+        self.model.workspace_stage(WorkspaceStage::ConfirmPrune);
+      }
+      return;
+    };
+    let name = w.name.clone();
+    let short = w.display_name().to_string();
+    let stage = match verb {
+      "ws-drop" => WorkspaceStage::ConfirmDrop(name),
+      "ws-prune" => WorkspaceStage::ConfirmPrune,
+      "ws-rename" => {
+        self.ws_text = short;
+        WorkspaceStage::Rename(name)
+      }
+      _ => {
+        self.ws_text.clear();
+        WorkspaceStage::Resume(name)
+      }
+    };
+    if matches!(stage, WorkspaceStage::Rename(_) | WorkspaceStage::Resume(_)) {
+      self.interaction.focused_id = Some(WS_FIELD_ID.into());
+    }
+    self.model.workspace_stage(stage);
+  }
+
+  /// Seconds since 1970, for ages.
+  pub fn now_secs(&self) -> i64 {
+    self.now_override.unwrap_or_else(|| {
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+    })
+  }
+
   fn save_note(&mut self) {
     let (name, desc, body) = (
       self.mem_name.clone(),
@@ -747,8 +841,26 @@ impl App {
       ("cancel", _) => {
         self.model.cancel_turn();
       }
-      ("models", _) | ("sessions", _) | ("new", _) | ("memory", _) => {
-        self.shortcut(verb)
+      ("models", _)
+      | ("sessions", _)
+      | ("new", _)
+      | ("memory", _)
+      | ("workspaces", _) => self.shortcut(verb),
+      ("ws", i) => self.model.workspaces_select(arg_index(i)),
+      ("ws-watch", _) => {
+        self.model.workspace_watch();
+      }
+      ("ws-merge", _) => self.model.workspace_merge(),
+      ("ws-drop", _)
+      | ("ws-rename", _)
+      | ("ws-resume", _)
+      | ("ws-prune", _) => self.workspace_ask(verb),
+      ("ws-back", _) => self.model.workspace_stage(WorkspaceStage::List),
+      ("ws-confirm", _) => {
+        let text = self.ws_text.clone();
+        if self.model.workspace_confirm(&text) {
+          self.ws_text.clear();
+        }
       }
       ("mem", i) => self.model.memory_select(arg_index(i)),
       ("mem-forget", _) => self.model.memory_forget(),
@@ -1056,6 +1168,22 @@ fn static_tooltips() -> Tooltips {
     ("approve:n", "No"),
     ("approve:d", "No, and tell the model why"),
     ("mem-new", "Write a note chook keeps"),
+    (
+      "workspaces",
+      "Helper workspaces: watch, merge, drop (**Ctrl+Shift+W**)",
+    ),
+    ("ws-watch", "Show this helper's tab"),
+    (
+      "ws-merge",
+      "Bring its changes into your repositories (asks first)",
+    ),
+    (
+      "ws-resume",
+      "Give the finished helper another task in its workspace",
+    ),
+    ("ws-rename", "Give the workspace another short name"),
+    ("ws-drop", "Delete the workspace's folder (asks first)"),
+    ("ws-prune", "Delete every merged workspace (asks first)"),
     ("mem-edit", "Change this note"),
     ("mem-forget", "Delete this note"),
     ("mem-project", "Keep this note for the whole project"),

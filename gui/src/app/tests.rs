@@ -454,3 +454,58 @@ fn the_note_form_works_with_the_keyboard() {
   assert!(app.model.memory_form().is_none());
   assert!(app.modal());
 }
+
+#[test]
+fn the_workspace_manager_opens_with_its_shortcut_and_asks_before_drop() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.input(
+    &InputEvent::key(Key::char('w'), Modifiers::CTRL_SHIFT),
+    &mut clip,
+  );
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/list"]);
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+    "workspaces": [{"name": "p-x", "short_name": "x", "state": "done",
+      "task": "t", "branch": "p-x", "this_session": false, "live": false,
+      "created": "2026-11-28T10:00:00Z", "multi": false,
+      "repos": [{"name": "p", "source": "/s", "path": "/w",
+                 "base_commit": "c"}]}],
+    "repos": ["p"]}}))]);
+  app.outbox();
+  app.frame(size(), 0.0);
+  assert!(app.click("ws-drop"));
+  app.frame(size(), 0.0);
+  // Esc goes back to the list without dropping.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.modal());
+  assert!(app.outbox().is_empty());
+  assert!(app.click("ws-drop"));
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/drop"]);
+  assert_eq!(out[0].params["name"], "p-x");
+  // Rename: the field starts with the short name.
+  assert!(app.click("ws-rename"));
+  app.frame(size(), 0.0);
+  app.input(&InputEvent::key(Key::char('a'), Modifiers::CTRL), &mut clip);
+  typed(&mut app, "y2", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(out[0].params, json!({"name": "p-x", "new_name": "y2"}));
+}
+
+#[test]
+fn ages_sizes_and_times_read_well() {
+  use crate::view::{age, bytes, rfc3339_secs};
+  let a = rfc3339_secs("2026-11-28T10:00:00+01:00").unwrap();
+  let b = rfc3339_secs("2026-11-28T09:00:00Z").unwrap();
+  assert_eq!(a, b);
+  assert_eq!(rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+  assert_eq!(rfc3339_secs("2000-03-01T00:00:00.123Z"), Some(951_868_800));
+  assert_eq!(age(30), "30 s");
+  assert_eq!(age(7200), "2 h");
+  assert_eq!(age(3 * 86_400), "3 d");
+  assert_eq!(bytes(64_678), "65 KB");
+  assert_eq!(bytes(1_200_000), "1.2 MB");
+}

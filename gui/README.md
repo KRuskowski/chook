@@ -63,6 +63,7 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 | Shift+Tab | Next mode (chat, plan, ask, auto-edit, yolo) |
 | Ctrl+O / Ctrl+N | Saved conversations (resume, rename) / new conversation |
 | Ctrl+Shift+M | Memory: the remembered facts, one in full, forget it or keep it for the project or everywhere |
+| Ctrl+Shift+W | Workspaces: every helper workspace of the project with state, repositories, branch, commits ahead/behind, changes, size and age; the highlighted one with its files per repository; watch, merge (through the approval dialog, grouped by repository), resume, rename, drop and prune (both ask first). ↑↓ choose, Enter watches |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab (main session, helpers) |
 | Right click | On a message or code block: Copy, Select all, Copy code block |
 | Ctrl+A, Ctrl+C | After clicking into the conversation: select all of it (across messages), copy |
@@ -80,7 +81,7 @@ cargo test --locked
 
 - Model and transcript tests run scripted JSON-RPC lines through the state machine.
 - `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note.
-- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full.
+- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and opens the workspace manager (the test folder is no git repository, so it says why there are none).
 
 No test opens a window.
 
@@ -93,4 +94,5 @@ No test opens a window.
 | ![Memory](docs/memory.png) | ![Keeping a helper's notes](docs/approval-choices.png) |
 | ![A helper asks](docs/approval-helper.png) | ![Start screen](docs/start.png) |
 | ![A resumed conversation](docs/resumed.png) | ![Right-click menu on a code block](docs/menu.png) |
-| ![Editing a note](docs/memory-edit.png) | |
+| ![Editing a note](docs/memory-edit.png) | ![Workspaces](docs/workspaces.png) |
+| ![Merging two repositories](docs/merge-repos.png) | |

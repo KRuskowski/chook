@@ -517,3 +517,77 @@ fn a_note_being_edited() {
   assert!(app.click("mem-edit"));
   check("memory-edit", &mut app);
 }
+
+/// Three workspaces: one of two repositories, done, with its files; one
+/// at work; one dropped.
+fn workspaces() -> Value {
+  let repo =
+    |name: &str, ahead: u64, behind: u64, add: u64, rm: u64, files: Value| {
+      json!({"name": name, "source": format!("/home/me/shop/{name}"),
+      "path": format!("/w/shop-price/{name}"), "base_commit": "b154f73b95e4",
+      "base_branch": "main", "into": "main", "ahead": ahead,
+      "behind": behind, "files_changed": files.as_array().unwrap().len(),
+      "added": add, "removed": rm, "files": files})
+    };
+  json!([
+    {"name": "shop-price", "short_name": "price", "state": "done",
+     "task": "Show the new price in api and web", "model": "gemini",
+     "branch": "shop-price", "this_session": true, "live": false,
+     "created": "2026-11-28T08:03:40+01:00", "disk_bytes": 64678,
+     "multi": true, "files_changed": 3, "added": 14, "removed": 3,
+     "repos": [
+       repo("web", 1, 0, 6, 2, json!([
+         {"path": "src/price.ts", "added": 5, "removed": 2},
+         {"path": "public/logo.png"}])),
+       repo("api", 2, 1, 8, 1, json!([
+         {"path": "src/routes/price.rs", "added": 8, "removed": 1}]))]},
+    {"name": "shop-docs", "short_name": "docs", "state": "running",
+     "task": "Document the price API", "model": "gpt-oss-120b",
+     "branch": "shop-docs", "this_session": true, "live": true,
+     "created": "2026-11-28T09:40:00+01:00", "disk_bytes": 1250000,
+     "multi": false, "files_changed": 1, "added": 40, "removed": 0,
+     "repos": [repo("api", 0, 0, 40, 0, json!([]))]},
+    {"name": "shop-css", "short_name": "css", "state": "dropped",
+     "task": "Try a darker theme", "branch": "shop-css",
+     "this_session": false, "live": false,
+     "created": "2026-11-25T14:00:00+01:00", "multi": false,
+     "repos": [{"name": "web", "source": "/home/me/shop/web",
+                "path": "/w/shop-css/web", "base_commit": "aa"}]}
+  ])
+}
+
+#[test]
+fn the_workspace_manager() {
+  let mut app = session(true);
+  // 2026-11-28 10:00 +01:00, for the ages.
+  app.now_override = Some(1_795_856_400);
+  app.model.open_workspaces();
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+    "workspaces": workspaces(), "repos": ["web", "api"],
+    "workspaces_dir": "/home/me/.local/share/chook/workspaces"}}))]);
+  app.outbox();
+  let first = workspaces()[0].clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": first}))]);
+  check("workspaces", &mut app);
+}
+
+#[test]
+fn a_merge_of_two_repositories() {
+  let mut app = session(true);
+  app.pump([event(json!({"type": "approval_requested", "id": 4,
+    "title": "merge helper shop-price",
+    "summary": "Merge helper shop-price into web (main), api (main) \
+                (3 files, +14 -3)",
+    "diff": "# repository web (2 files, +6 -2)\n\
+             diff --git a/web/src/price.ts b/web/src/price.ts\n\
+             @@ -3,4 +3,7 @@\n-export const price = 10;\n\
+             +export const price = 12;\n\
+             +export const currency = \"EUR\";\n\
+             # repository api (1 file, +8 -1)\n\
+             diff --git a/api/src/routes/price.rs b/api/src/routes/price.rs\n\
+             @@ -10,2 +10,9 @@\n-    10\n+    12\n",
+    "verb": "merge?", "class": "merge", "target": "merge call",
+    "answers": ["yes", "no", "decline"]}))]);
+  check("merge-repos", &mut app);
+}

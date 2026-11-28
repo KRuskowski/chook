@@ -9,7 +9,8 @@ use chook_protocol::{
   self as p, ApprovalRequest, Decision, Effort, Event, HelperInfo, HelperState,
   Id, InitializeResult, MemoryFact, MemoryFactDetails, MemoryKind, MemoryList,
   MemoryRegionKind, Message, Mode, ModelInfo, NoticeKind, Request, Response,
-  SandboxReport, SessionSummary, Status, method,
+  SandboxReport, SessionSummary, Status, WorkspaceInfo, WorkspaceList,
+  WorkspacePruned, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -140,6 +141,8 @@ pub enum Dialog {
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
+  /// The workspace manager.
+  Workspaces(Box<WorkspacesView>),
   /// A new short name for a helper.
   RenameHelper(String),
   /// The memory: facts, the highlighted one and its details.
@@ -156,6 +159,41 @@ pub struct MemoryView {
   pub details: Option<MemoryFactDetails>,
   /// A note being written or changed.
   pub edit: Option<MemoryEdit>,
+}
+
+/// The workspace manager: every helper workspace of the project.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkspacesView {
+  /// `None` while `workspaces/list` is on its way.
+  pub list: Option<WorkspaceList>,
+  pub selected: usize,
+  /// The highlighted workspace with its files (`workspaces/get`).
+  pub details: Option<WorkspaceInfo>,
+  /// A question or a text the dialog asks for before acting.
+  pub stage: WorkspaceStage,
+}
+
+impl WorkspacesView {
+  /// The highlighted workspace.
+  pub fn selected(&self) -> Option<&WorkspaceInfo> {
+    self
+      .list
+      .as_ref()
+      .and_then(|l| l.workspaces.get(self.selected))
+  }
+}
+
+/// What the workspace manager asks before an action.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WorkspaceStage {
+  #[default]
+  List,
+  ConfirmDrop(String),
+  ConfirmPrune,
+  /// A new short name for the workspace (the app's text field).
+  Rename(String),
+  /// The next message for a finished helper (the app's text field).
+  Resume(String),
 }
 
 /// The note form of the memory dialog. Its texts (name, description,
@@ -192,6 +230,11 @@ enum Pending {
   HelperEvents(String),
   MemoryList,
   MemoryGet,
+  Workspaces,
+  WorkspaceGet,
+  /// A `workspaces/*` change: notices, then the list again.
+  WorkspaceChanged,
+  WorkspacePruned,
   /// `session/history` after a resumed conversation started.
   History,
   /// `helpers/rename`: the old and the new name.
@@ -512,6 +555,41 @@ impl Model {
         if let Ok(h) = parse::<p::History>(result) {
           self.main.load_history(&h.messages);
         }
+      }
+      Pending::Workspaces => {
+        if let (Ok(list), Some(Dialog::Workspaces(view))) =
+          (parse::<WorkspaceList>(result), &mut self.dialog)
+        {
+          let n = list.workspaces.len();
+          view.selected = view.selected.min(n.saturating_sub(1));
+          view.list = Some(list);
+          view.details = None;
+        }
+        self.workspace_details();
+      }
+      Pending::WorkspaceGet => {
+        if let (Ok(w), Some(Dialog::Workspaces(view))) =
+          (parse::<WorkspaceInfo>(result), &mut self.dialog)
+          && view.selected().is_some_and(|s| s.name == w.name)
+        {
+          view.details = Some(w);
+        }
+      }
+      Pending::WorkspaceChanged => {
+        if let Ok(c) = parse::<p::Changed>(result) {
+          for n in c.notices {
+            self.notice(n.kind, n.text);
+          }
+        }
+        self.refresh_workspaces();
+      }
+      Pending::WorkspacePruned => {
+        if let Ok(pr) = parse::<WorkspacePruned>(result) {
+          for n in pr.notices {
+            self.notice(n.kind, n.text);
+          }
+        }
+        self.refresh_workspaces();
       }
       Pending::MemoryGet => {
         if let (Ok(d), Some(Dialog::Memory(view))) =
@@ -1219,6 +1297,175 @@ impl Model {
       json!({"name": name, "new_name": new_name}),
       Pending::HelperRenamed(name, new_name),
     );
+    true
+  }
+
+  /// Opens the workspace manager and asks for the workspaces.
+  pub fn open_workspaces(&mut self) {
+    if !self.ready() {
+      return;
+    }
+    let keep = match self.dialog.take() {
+      Some(Dialog::Workspaces(v)) => Some(*v),
+      _ => None,
+    };
+    let mut view = keep.unwrap_or_default();
+    view.stage = WorkspaceStage::List;
+    self.dialog = Some(Dialog::Workspaces(Box::new(view)));
+    self.request(method::WORKSPACES_LIST, Value::Null, Pending::Workspaces);
+  }
+
+  /// The list again, if the manager is open (after a change).
+  fn refresh_workspaces(&mut self) {
+    if let Some(Dialog::Workspaces(_)) = &self.dialog {
+      self.open_workspaces();
+    }
+  }
+
+  fn workspaces_view(&self) -> Option<&WorkspacesView> {
+    match &self.dialog {
+      Some(Dialog::Workspaces(v)) => Some(v),
+      _ => None,
+    }
+  }
+
+  fn workspaces_view_mut(&mut self) -> Option<&mut WorkspacesView> {
+    match &mut self.dialog {
+      Some(Dialog::Workspaces(v)) => Some(v),
+      _ => None,
+    }
+  }
+
+  /// The highlighted workspace's name.
+  fn workspace_name(&self) -> Option<String> {
+    self.workspaces_view()?.selected().map(|w| w.name.clone())
+  }
+
+  fn workspace_details(&mut self) {
+    if let Some(name) = self.workspace_name() {
+      self.request(
+        method::WORKSPACES_GET,
+        json!({"name": name}),
+        Pending::WorkspaceGet,
+      );
+    }
+  }
+
+  /// Highlights workspace `i`.
+  pub fn workspaces_select(&mut self, i: usize) {
+    let Some(v) = self.workspaces_view_mut() else {
+      return;
+    };
+    let n = v.list.as_ref().map_or(0, |l| l.workspaces.len());
+    if i < n && i != v.selected {
+      v.selected = i;
+      v.details = None;
+      v.stage = WorkspaceStage::List;
+      self.workspace_details();
+    }
+  }
+
+  /// Moves the highlight by `delta`.
+  pub fn workspaces_move(&mut self, delta: i32) {
+    let Some(v) = self.workspaces_view() else {
+      return;
+    };
+    let n = v.list.as_ref().map_or(0, |l| l.workspaces.len());
+    if n > 0 {
+      let i = (v.selected as i64 + delta as i64).rem_euclid(n as i64);
+      self.workspaces_select(i as usize);
+    }
+  }
+
+  /// Shows the helper tab of the highlighted workspace, when its helper
+  /// belongs to this session. Returns whether it did.
+  pub fn workspace_watch(&mut self) -> bool {
+    let Some(w) = self.workspaces_view().and_then(|v| v.selected()).cloned()
+    else {
+      return false;
+    };
+    if !w.this_session {
+      return false;
+    }
+    let name = w.display_name().to_string();
+    if self.helper(&name).is_none() {
+      self.helpers.push(Helper::new(&name, &w.name, w.state));
+      self.request(
+        method::HELPERS_EVENTS,
+        json!({"name": name, "limit": 200}),
+        Pending::HelperEvents(name.clone()),
+      );
+    }
+    let i = self
+      .helpers
+      .iter()
+      .position(|h| h.name == name || h.workspace == w.name)
+      .map_or(0, |i| i + 1);
+    self.dialog = None;
+    self.select_tab(i);
+    true
+  }
+
+  /// Merges the highlighted workspace; the engine asks first.
+  pub fn workspace_merge(&mut self) {
+    if let Some(name) = self.workspace_name() {
+      self.request(
+        method::WORKSPACES_MERGE,
+        json!({"name": name}),
+        Pending::WorkspaceChanged,
+      );
+    }
+  }
+
+  /// Sets what the manager asks before an action.
+  pub fn workspace_stage(&mut self, stage: WorkspaceStage) {
+    if let Some(v) = self.workspaces_view_mut() {
+      v.stage = stage;
+    }
+  }
+
+  /// Carries out the action the manager asked about; `text` is the
+  /// field's text (a new name, a message). Returns false when the text
+  /// is missing (the question stays).
+  pub fn workspace_confirm(&mut self, text: &str) -> bool {
+    let Some(stage) = self.workspaces_view().map(|v| v.stage.clone()) else {
+      return false;
+    };
+    let text = text.trim();
+    match stage {
+      WorkspaceStage::List => return false,
+      WorkspaceStage::ConfirmDrop(name) => self.request(
+        method::WORKSPACES_DROP,
+        json!({"name": name}),
+        Pending::WorkspaceChanged,
+      ),
+      WorkspaceStage::ConfirmPrune => self.request(
+        method::WORKSPACES_PRUNE,
+        Value::Null,
+        Pending::WorkspacePruned,
+      ),
+      WorkspaceStage::Rename(name) => {
+        if text.is_empty() {
+          return false;
+        }
+        self.request(
+          method::WORKSPACES_RENAME,
+          json!({"name": name, "new_name": text}),
+          Pending::WorkspaceChanged,
+        );
+      }
+      WorkspaceStage::Resume(name) => {
+        if text.is_empty() {
+          return false;
+        }
+        self.request(
+          method::WORKSPACES_RESUME,
+          json!({"name": name, "text": text}),
+          Pending::WorkspaceChanged,
+        );
+      }
+    }
+    self.workspace_stage(WorkspaceStage::List);
     true
   }
 
@@ -2212,5 +2459,158 @@ mod tests {
     assert_eq!(out[0].params["name"], "project/tabs");
     assert_eq!(out[0].params["importance"], 0);
     assert_eq!(out[0].params["kind"], "feedback");
+  }
+
+  fn workspace(name: &str, short: &str, state: &str, this: bool) -> Value {
+    json!({"name": name, "short_name": short, "state": state,
+      "task": "do it", "branch": name, "this_session": this, "live": false,
+      "created": "2026-11-28T10:03:40+01:00", "multi": true,
+      "repos": [
+        {"name": "web", "source": "/s/web", "path": "/w/web",
+         "base_commit": "b1", "into": "main", "ahead": 1, "behind": 0,
+         "files_changed": 1, "added": 3, "removed": 1},
+        {"name": "api", "source": "/s/api", "path": "/w/api",
+         "base_commit": "b2", "into": "main", "ahead": 2, "behind": 1,
+         "files_changed": 2, "added": 5, "removed": 0}],
+      "files_changed": 3, "added": 8, "removed": 1, "adopted": false})
+  }
+
+  fn listed(m: &mut Model, id: Id) {
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id, "result": {
+        "workspaces": [workspace("shop-price", "price", "done", true),
+                       workspace("shop-docs", "docs", "dropped", false)],
+        "repos": ["web", "api"]}})
+      .to_string(),
+    );
+  }
+
+  #[test]
+  fn the_workspace_manager_lists_shows_and_merges() {
+    let mut m = ready(true);
+    m.open_workspaces();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["workspaces/list"]);
+    listed(&mut m, out[0].id.clone());
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["workspaces/get"]);
+    assert_eq!(out[0].params["name"], "shop-price");
+    let mut full = workspace("shop-price", "price", "done", true);
+    full["repos"][0]["files"] = json!([{"path": "index.html", "added": 3,
+                                       "removed": 1}]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": full}).to_string(),
+    );
+    let Some(Dialog::Workspaces(v)) = &m.dialog else {
+      panic!("no manager")
+    };
+    assert_eq!(v.details.as_ref().unwrap().repos[0].files.len(), 1);
+    // Merge: the engine asks through the approval dialog.
+    m.workspace_merge();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["workspaces/merge"]);
+    assert_eq!(out[0].params, json!({"name": "shop-price"}));
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {"notices": [
+        {"kind": "note", "text": "Merged `shop-price`"}]}})
+      .to_string(),
+    );
+    // A notice, and the list again.
+    assert_eq!(m.take_notices().len(), 1);
+    assert_eq!(methods(&m.take_outbox()), ["workspaces/list"]);
+  }
+
+  #[test]
+  fn workspace_actions_ask_first() {
+    let mut m = ready(true);
+    m.open_workspaces();
+    let out = m.take_outbox();
+    listed(&mut m, out[0].id.clone());
+    m.take_outbox();
+    // Drop asks, then drops.
+    m.workspace_stage(WorkspaceStage::ConfirmDrop("shop-price".into()));
+    assert!(m.take_outbox().is_empty());
+    assert!(m.workspace_confirm(""));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["workspaces/drop"]);
+    // Rename and resume need a text.
+    m.workspace_stage(WorkspaceStage::Rename("shop-price".into()));
+    assert!(!m.workspace_confirm("  "));
+    assert!(m.workspace_confirm("cost"));
+    let out = m.take_outbox();
+    assert_eq!(
+      out[0].params,
+      json!({"name": "shop-price",
+                                     "new_name": "cost"})
+    );
+    m.workspace_stage(WorkspaceStage::Resume("shop-price".into()));
+    assert!(m.workspace_confirm("also the tests"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["workspaces/resume"]);
+    assert_eq!(out[0].params["text"], "also the tests");
+    // Prune asks too; its answer has its own shape.
+    m.workspace_stage(WorkspaceStage::ConfirmPrune);
+    assert!(m.workspace_confirm(""));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["workspaces/prune"]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+        "dropped": ["shop-price"], "removed": ["shop-price"],
+        "notices": [{"kind": "note", "text": "deleted 1"}]}})
+      .to_string(),
+    );
+    assert!(m.take_notices().iter().any(|(_, t)| t == "deleted 1"));
+  }
+
+  #[test]
+  fn watching_a_workspace_shows_its_helper_tab() {
+    let mut m = ready(true);
+    m.open_workspaces();
+    let out = m.take_outbox();
+    listed(&mut m, out[0].id.clone());
+    m.take_outbox();
+    assert!(m.workspace_watch());
+    assert_eq!(m.tab, Tab::Helper("price".into()));
+    assert!(m.dialog.is_none());
+    // Its events before the window saw it.
+    let out = m.take_outbox();
+    assert!(methods(&out).contains(&"helpers/events"));
+    // One of an earlier session has no tab to show.
+    m.open_workspaces();
+    let out = m.take_outbox();
+    listed(&mut m, out[0].id.clone());
+    m.take_outbox();
+    m.workspaces_move(1);
+    assert!(!m.workspace_watch());
+  }
+
+  #[test]
+  fn a_project_without_workspaces_says_why() {
+    let mut m = ready(true);
+    m.open_workspaces();
+    let out = m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+        "workspaces": [], "unavailable": "not a git repository",
+        "repos": []}})
+      .to_string(),
+    );
+    let Some(Dialog::Workspaces(v)) = &m.dialog else {
+      panic!("no manager")
+    };
+    assert_eq!(
+      v.list.as_ref().unwrap().unavailable.as_deref(),
+      Some("not a git repository")
+    );
+    assert!(m.take_outbox().is_empty(), "nothing to ask for");
+  }
+
+  #[test]
+  fn a_dropped_helper_keeps_its_tab_with_the_state() {
+    let mut m = ready(true);
+    m.line(&event(json!({"type": "helper_update", "name": "login",
+      "workspace": "p-login", "state": "dropped"})));
+    assert_eq!(m.helpers[0].state, HelperState::Dropped);
+    assert!(!m.helpers[0].active());
   }
 }
