@@ -4,6 +4,8 @@
 
 - The desktop app has an animation of its own in the README: opening a project, a question and its answer, a change approved in the app's dialog, a helper agent at work in its tab and merged, the memory, the helper workspaces and the model picker.
 - The desktop app's status line says "1 helper" instead of "1 helpers".
+- The desktop app no longer shows bits of what is behind a dialog or a notification through it. A notification that pops up over a dialog now covers it properly, instead of letting the dialog's button labels show through, and the dialog that shows a change no longer displays a "Jump to latest" button that did nothing.
+- The desktop app no longer gets slower and uses more memory the longer it stays open.
 - The desktop app comes ready to install now. On Windows, the chook installer puts it next to chook and adds a second Start menu entry, "chook desktop", which opens the app in its own window, without a terminal. Uninstalling removes both entries again. For Debian and Ubuntu there is a separate package, `chook-gui_<version>-1_amd64.deb`, to install together with chook's; it brings everything the app needs to draw its window and adds it to the app menu. It works on Debian 12, Ubuntu 22.04 and newer. Each release also has the app as a zip file for Windows and as an archive for other Linux systems, both with chook inside, so unpacking is enough.
 - The desktop app shows the chicken icon on Windows too: in Explorer, on the taskbar and in the Start menu.
 

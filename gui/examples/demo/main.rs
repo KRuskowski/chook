@@ -114,7 +114,6 @@ fn story(d: &mut Director) {
     a.model.helpers[0].state == HelperState::Done
   });
   d.wait(1.0);
-  d.dismiss_toasts();
   d.click("helper:merge");
   d.until("the merge question", |a| a.model.approval().is_some());
   d.wait(1.0);
@@ -125,7 +124,6 @@ fn story(d: &mut Director) {
     a.model.helpers[0].state == HelperState::Merged
   });
   d.wait(1.3);
-  d.dismiss_toasts();
   d.key("ctrl+tab", Some("Ctrl+Tab"));
   d.wait(0.6);
 
@@ -400,31 +398,6 @@ impl Director {
     self.step();
   }
 
-  /// Closes the toasts on show with their close buttons, so none covers
-  /// the next dialog.
-  fn dismiss_toasts(&mut self) {
-    while !self.app.toasts.is_empty() {
-      let Some(action) = self.find_prefix("toast:dismiss:") else {
-        break;
-      };
-      self.click(&action);
-      self.wait(0.2);
-    }
-  }
-
-  /// The first action on screen that starts with `prefix`.
-  fn find_prefix(&self, prefix: &str) -> Option<String> {
-    for x in (0..W).step_by(4) {
-      for y in (0..H).step_by(4) {
-        let hit = self.app.hit(Vec2::new(x as f32, y as f32));
-        if let Some(a) = hit.filter(|a| a.starts_with(prefix)) {
-          return Some(a);
-        }
-      }
-    }
-    None
-  }
-
   /// Moves `above` pixels above what reports `action` (into the diff
   /// over the approval's buttons) and turns the wheel by `amount`
   /// pixels.
@@ -453,12 +426,26 @@ impl Director {
       _ => None,
     };
     let captioned = caption.is_some();
-    let base = self.app.overlay.take();
-    let had_base = base.is_some();
-    let mut overlay = match caption {
-      Some(c) => view::stack(base.into_iter().chain([c]).collect(), size),
-      None => base,
-    };
+    let mut overlay = self.app.overlay.take();
+    let had_base = overlay.is_some();
+    // The caption goes on top as one more child of the app's overlay
+    // root rather than around it: gloomy draws each child of the root as
+    // a layer of its own, and a root nested in another as one layer, in
+    // which a dialog's text would show through a toast.
+    let mut appended = false;
+    if let Some(c) = caption {
+      match &mut overlay {
+        Some(Widget::Container {
+          layout, children, ..
+        }) if layout.direction == Direction::None => {
+          children.push(c);
+          appended = true;
+        }
+        _ => {
+          overlay = view::stack(overlay.into_iter().chain([c]).collect(), size)
+        }
+      }
+    }
     let mut image = self
       .renderer
       .render_with_overlay(
@@ -469,7 +456,11 @@ impl Director {
       )
       .expect("render");
     // The app's own layer back, without the caption.
+    if appended && let Some(Widget::Container { children, .. }) = &mut overlay {
+      children.pop();
+    }
     self.app.overlay = match (overlay, had_base, captioned) {
+      (o, true, _) if appended => o,
       (Some(Widget::Container { children, .. }), true, true) => {
         children.into_iter().next()
       }

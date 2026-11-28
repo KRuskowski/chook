@@ -69,7 +69,7 @@ vhs records with a headless Chromium: no window opens.
 scripts/demo/record-gui.sh
 ```
 
-That builds the example (debug, without debug info), records the frames, and writes the GIF with ffmpeg and gifsicle. It takes under a minute after the build. The GIF runs for about 55 seconds at 1100×700 and is about 1.5 MB.
+That builds the example (debug, without debug info), records the frames, and writes the GIF with ffmpeg and gifsicle. It takes under a minute after the build. The GIF runs for about 52 seconds at 1100×700 and is about 1.5 MB.
 
 Needs `cargo`, `ffmpeg`, `gifsicle` and a software GPU adapter (Mesa's lavapipe or llvmpipe). The fonts are the app's embedded ones plus two fallbacks for arrows and emoji, from Debian's `fonts-dejavu-core` and `fonts-noto-color-emoji`; nothing else on the machine changes the picture. Linux only: the demo gives itself a home folder through `HOME`, so the project shows as `~/projects/coop`.
 
