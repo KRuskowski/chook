@@ -217,7 +217,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 ```text
 > {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"client_name":"demo"}}
 < {"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"server_version":"0.1.0","capabilities":{"approvals":true,"helpers":true,"reasoning":false},"models":[{"id":"gemini","tier":"standard","levels":["low","high"],"start_level":"low","current":true}],"status":{"model":"gemini","provider":"work","mode":"ask","tools":true,"busy":false,"helpers":[]},"sandbox":{"root":"/home/me/app","locked":true,"lock":"Landlock fully enforced (ABI 7)","helpers":true}}}
-< {"jsonrpc":"2.0","method":"event","params":{"type":"session_started","resumed":false,"messages":0,"notes":["agent mode · root /home/me/app · ask · Landlock fully enforced (ABI 7)"]}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"session_started","resumed":false,"messages":0,"notes":["agent mode · root ~/app · ask · Landlock fully enforced (ABI 7)"]}}
 > {"jsonrpc":"2.0","id":2,"method":"turn/send","params":{"text":"fix add in calc.py"}}
 < {"jsonrpc":"2.0","id":2,"result":{"queued":false}}
 < {"jsonrpc":"2.0","method":"event","params":{"type":"user_message","text":"fix add in calc.py"}}

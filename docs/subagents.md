@@ -11,7 +11,7 @@ chook --allow spawn "the README and the CLI help disagree about the flags; \
 A typical run looks like this:
 
 ```
-agent mode · root /home/me/src/my-project · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · helpers: up to 3 at once · gemini · each locked in with Landlock
+agent mode · root ~/src/my-project · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · helpers: up to 3 at once · gemini · each locked in with Landlock
 ✓ started helper my-project-fix-readme
 ✓ started helper my-project-fix-help
 ◝ my-project-fix-readme (gemini) working… 41s
