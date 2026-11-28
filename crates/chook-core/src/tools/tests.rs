@@ -22,7 +22,7 @@ struct Fixture {
 
 fn fixture(access: Access) -> Fixture {
   let dir = tempfile::tempdir().unwrap();
-  let base = fs::canonicalize(dir.path()).unwrap();
+  let base = crate::paths::canonical(dir.path()).unwrap();
   let root = base.join("root");
   let outside = base.join("outside");
   fs::create_dir_all(&root).unwrap();

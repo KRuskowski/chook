@@ -584,7 +584,7 @@ fn dim_note(text: &str) {
 fn print_permissions(cli: &Cli) -> Result<ExitCode> {
   let file = config::load_file_config()?;
   let root = cli.root_dir()?;
-  let root = std::fs::canonicalize(&root)
+  let root = chook_core::paths::canonical(&root)
     .with_context(|| format!("cannot use {} as the folder", root.display()))?;
   let user_path = config::config_path();
   let s = settings::resolve(
