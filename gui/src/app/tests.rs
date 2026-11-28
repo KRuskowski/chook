@@ -2,7 +2,7 @@
 //! the transcript, without a window.
 
 use super::*;
-use gloomy_core::clipboard::MemoryClipboard;
+use gloomy_core::clipboard::{Clipboard, MemoryClipboard};
 use serde_json::{Value, json};
 
 fn line(v: Value) -> Incoming {
@@ -143,7 +143,8 @@ fn the_send_button_is_found_by_hit_testing() {
     .map(|(x, y)| Vec2::new(x as f32, y as f32))
     .find(|p| app.hit(*p).as_deref() == Some("send"))
     .expect("a send button");
-  app.pointer_down(hit, Modifiers::NONE, 0);
+  let mut clip = MemoryClipboard::new();
+  app.pointer_down(hit, Modifiers::NONE, 0, &mut clip);
   app.pointer_up(hit);
   let out = app.outbox();
   assert_eq!(out[0].params["text"], "via the button");
@@ -323,4 +324,133 @@ fn a_helper_is_renamed_from_its_tab() {
   let out = app.outbox();
   assert_eq!(methods(&out), ["helpers/rename"]);
   assert_eq!(out[0].params, json!({"name": "login", "new_name": "auth"}));
+}
+
+/// The window position of a point inside the first message card.
+fn first_message_point(app: &mut App) -> Vec2 {
+  let Some(Widget::VirtualList { bounds, .. }) =
+    find_list_mut(&mut app.ui, LIST_ID)
+  else {
+    panic!("no transcript")
+  };
+  Vec2::new(bounds.x + bounds.width - 60.0, bounds.y + 40.0)
+}
+
+fn with_messages() -> App {
+  let mut app = ready();
+  app.pump([
+    event(json!({"type": "user_message", "text": "alpha question"})),
+    event(json!({"type": "request_started", "model": "a"})),
+    event(json!({"type": "assistant_delta",
+                 "text": "beta answer\n\n```rust\nlet x = 1;\n```"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(
+      json!({"type": "turn_finished", "outcome": "answer", "model": "a",
+      "usage": {"elapsed_ms": 1}, "interrupted": false, "added": true,
+      "nothing": false, "retry": false, "max_rounds": 30}),
+    ),
+  ]);
+  app.frame(size(), 0.0);
+  app
+}
+
+#[test]
+fn ctrl_a_and_ctrl_c_copy_the_whole_transcript() {
+  let mut app = with_messages();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(LIST_ID.into());
+  app.input(&InputEvent::key(Key::char('a'), Modifiers::CTRL), &mut clip);
+  app.input(&InputEvent::key(Key::char('c'), Modifiers::CTRL), &mut clip);
+  let text = clip.get_text().unwrap_or_default();
+  assert!(text.contains("alpha question"), "{text:?}");
+  assert!(text.contains("beta answer"), "{text:?}");
+}
+
+#[test]
+fn the_right_click_menu_selects_and_copies() {
+  let mut app = with_messages();
+  let mut clip = MemoryClipboard::new();
+  let at = first_message_point(&mut app);
+  app.right_click(at);
+  let menu = app.menu.clone().expect("a menu over a message");
+  assert!(menu.contains(gloomy_core::text_area::SELECT_ALL_ACTION));
+  app.frame(size(), 0.0);
+  // Click "Select all", then open the menu again and click "Copy".
+  let entry = |app: &App, action: &str| {
+    (0..900)
+      .step_by(3)
+      .flat_map(|x| (0..700).step_by(3).map(move |y| (x, y)))
+      .map(|(x, y)| Vec2::new(x as f32, y as f32))
+      .find(|p| app.hit(*p).as_deref() == Some(action))
+  };
+  let p = entry(&app, gloomy_core::text_area::SELECT_ALL_ACTION).unwrap();
+  app.pointer_down(p, Modifiers::NONE, 0, &mut clip);
+  assert!(app.menu.is_none());
+  app.right_click(at);
+  app.frame(size(), 0.0);
+  let p = entry(&app, gloomy_core::text_area::COPY_ACTION).unwrap();
+  app.pointer_down(p, Modifiers::NONE, 10, &mut clip);
+  let text = clip.get_text().unwrap_or_default();
+  assert!(text.contains("beta answer"), "{text:?}");
+}
+
+#[test]
+fn tooltips_explain_buttons_and_status_line_pieces() {
+  let mut app = ready();
+  app.frame(size(), 0.0);
+  let find = |app: &App, action: &str| {
+    (0..900)
+      .step_by(2)
+      .flat_map(|x| (500..700).step_by(2).map(move |y| (x, y)))
+      .map(|(x, y)| Vec2::new(x as f32, y as f32))
+      .find(|p| app.hit(*p).as_deref() == Some(action))
+  };
+  let mode = find(&app, "status:mode").expect("the mode in the status line");
+  app.pointer_move(mode);
+  let later = Instant::now() + app.tooltips.delay;
+  let (text, _) = app.tooltips.visible(later).expect("a tooltip");
+  assert!(text.contains("ask"), "{text}");
+  // A click on the mode goes to the next one.
+  let mut clip = MemoryClipboard::new();
+  app.pointer_down(mode, Modifiers::NONE, 0, &mut clip);
+  assert_eq!(app.outbox()[0].params["mode"], "auto-edit");
+  let send = find(&app, "send").expect("the send button");
+  app.pointer_move(send);
+  let later = Instant::now() + app.tooltips.delay;
+  assert!(app.tooltips.visible(later).unwrap().0.contains("Enter"));
+}
+
+#[test]
+fn the_note_form_works_with_the_keyboard() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.model.open_memory();
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 2, "result": {
+    "facts": [], "regions": [{"kind": "project", "label": "project p",
+    "facts": 0, "writable": true}], "enabled": true}}))]);
+  app.frame(size(), 0.0);
+  assert!(app.click("mem-new"));
+  app.frame(size(), 0.0);
+  typed(&mut app, "short", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "short answers", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  app.frame(size(), 0.0);
+  typed(&mut app, "No preamble.", &mut clip);
+  assert!(app.click("mem-imp:2"));
+  app.frame(size(), 0.0);
+  app.input(&InputEvent::key(Key::Enter, Modifiers::CTRL), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/remember"]);
+  assert_eq!(
+    out[0].params,
+    json!({"name": "short", "description": "short answers",
+           "body": "No preamble.", "kind": "note", "importance": 2})
+  );
+  // Esc leaves a form, not the dialog.
+  assert!(app.click("mem-new"));
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.model.memory_form().is_none());
+  assert!(app.modal());
 }

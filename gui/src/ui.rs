@@ -59,6 +59,14 @@ impl Rich {
     self.text.is_empty()
   }
 
+  /// This line followed by `other`.
+  pub fn append(mut self, other: Rich) -> Rich {
+    self.markup.push_str(&other.markup);
+    self.text.push_str(&other.text);
+    self.bold |= other.bold;
+    self
+  }
+
   pub fn text(&self) -> &str {
     &self.text
   }
@@ -388,6 +396,32 @@ pub fn clickable_row(
     *h_ = Some(height);
   }
   w
+}
+
+/// A transparent button at `x`, `y` in a free-layout container: it
+/// gives what is drawn on top a hover highlight, a tooltip and a click.
+pub fn hotspot(
+  action: &str,
+  x: f32,
+  y: f32,
+  w: f32,
+  h: f32,
+  theme: &Theme,
+) -> Widget {
+  let c = &theme.colors;
+  let mut b = button_sized("", action, Look::Flat, theme, w, h);
+  if let Widget::Button { style, bounds, .. } = &mut b {
+    style.idle = BoxStyle::fill(with_alpha(c.background, 0.0));
+    style.hover = BoxStyle::fill(c.hover).with_radius(4.0);
+    style.active = style.hover.clone();
+    *bounds = gloomy_core::WidgetBounds {
+      x,
+      y,
+      width: w,
+      height: h,
+    };
+  }
+  b
 }
 
 /// Shortens `text` with an ellipsis to fit `max` pixels.

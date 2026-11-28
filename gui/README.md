@@ -39,6 +39,15 @@ target/release/chook-gui ~/projects/myapp
 
 It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Options after `--` go to `chook serve`, for example `chook-gui ~/app -- --mode ask`. Without a folder it opens a start screen with a path field and the recent folders.
 
+**Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
+
+## Packaging (sketch)
+
+`scripts/package-gui.sh` is a first take on packages; it is not part of `scripts/release.sh` or the release workflow yet.
+
+- **Linux .deb** (`scripts/package-gui.sh deb`): `chook-gui_<version>-1_amd64.deb`, built for glibc (`x86_64-unknown-linux-gnu`), with `packaging/linux/chook-gui.desktop` (icon `chook`, `StartupWMClass=chook-gui`, matching the window's app id). It depends on `chook`, whose package installs the program and the icon. The binary cannot be static like chook's: winit and wgpu open the Wayland/X11 and Vulkan/GL libraries at run time, which musl's static linking does not allow. `ldd` shows only libc, libm, libgcc_s and the dynamic loader; the rest is loaded on demand.
+- **Windows** (`scripts/package-gui.sh windows`): `cargo zigbuild --target x86_64-pc-windows-gnu` compiles everything, wgpu and winit included. Linking failed once: wgpu's DX12 backend links `d3dcompiler`, and zig's MinGW files have no import library for it. The script makes one from `packaging/windows/chook-gui-d3dcompiler.def` with `zig dlltool` (the DLL, `d3dcompiler_47.dll`, comes with Windows 8.1 and later); with it the build links and gives a 16 MB `chook-gui.exe` (PE32+, GUI subsystem). Not done: the icon inside the .exe (embed-resource, as for chook.exe), an installer, and running it on Windows at all; the build is only cross-compiled.
+
 **gloomy dependency.** gloomy is used by path (`../../gloomy`, a checkout next to this repository) while its branch is not published. When it is, `Cargo.toml` switches to a git dependency on `https://github.com/KRuskowski/gloomy`. Until then CI does not build `gui/`: a checkout of chook alone has no gloomy next to it.
 
 ## Keys
@@ -55,6 +64,10 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 | Ctrl+O / Ctrl+N | Saved conversations (resume, rename) / new conversation |
 | Ctrl+Shift+M | Memory: the remembered facts, one in full, forget it or keep it for the project or everywhere |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab (main session, helpers) |
+| Right click | On a message or code block: Copy, Select all, Copy code block |
+| Ctrl+A, Ctrl+C | After clicking into the conversation: select all of it (across messages), copy |
+
+Hovering a button or a piece of the status line shows what it does; the model, effort, mode and notes in the status line also open their picker (or switch the mode) when clicked.
 
 ## Tests
 
@@ -67,7 +80,7 @@ cargo test --locked
 
 - Model and transcript tests run scripted JSON-RPC lines through the state machine.
 - `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note.
-- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval with `y` and checks the written file.
+- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full.
 
 No test opens a window.
 
@@ -79,3 +92,5 @@ No test opens a window.
 | ![Model picker](docs/models.png) | ![Helper tab](docs/helper.png) |
 | ![Memory](docs/memory.png) | ![Keeping a helper's notes](docs/approval-choices.png) |
 | ![A helper asks](docs/approval-helper.png) | ![Start screen](docs/start.png) |
+| ![A resumed conversation](docs/resumed.png) | ![Right-click menu on a code block](docs/menu.png) |
+| ![Editing a note](docs/memory-edit.png) | |

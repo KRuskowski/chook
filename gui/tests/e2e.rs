@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
-use chook_gui::model::Phase;
+use chook_gui::model::{Dialog, Phase};
 use chook_gui::rpc::{self, Connection};
 use chook_gui::transcript::{Entry, ToolState};
 use chook_protocol::Decision;
@@ -269,6 +269,36 @@ fn a_turn_with_an_approval_through_the_app() {
   )));
   let status = app.model.status.clone().unwrap();
   assert_eq!(status.last.unwrap().prompt_tokens, Some(6));
+
+  // A new conversation, then back to this one: it comes back in full.
+  app.model.new_session();
+  run_until(&mut app, &mut conn, "the new conversation", |a| {
+    !a.model.main.has_messages()
+  });
+  app.model.open_sessions();
+  run_until(&mut app, &mut conn, "the saved conversations", |a| {
+    matches!(&a.model.dialog, Some(Dialog::Sessions { list: Some(l), .. })
+             if !l.is_empty())
+  });
+  app.model.resume(None);
+  run_until(&mut app, &mut conn, "the resumed conversation", |a| {
+    a.model.main.items().iter().any(|i| {
+      matches!(&i.entry, Entry::Assistant { text, .. }
+               if text == "Wrote the file.")
+    })
+  });
+  let entries: Vec<&Entry> =
+    app.model.main.items().iter().map(|i| &i.entry).collect();
+  assert!(matches!(entries[0], Entry::Session { resumed: true, .. }));
+  assert!(
+    entries
+      .iter()
+      .any(|e| matches!(e, Entry::User { text } if text == "write the notes"))
+  );
+  assert!(entries.iter().any(|e| matches!(
+    e,
+    Entry::Tool { title: Some(t), .. } if t.contains("notes.txt")
+  )));
 
   // Closing the window: shutdown, and the process ends.
   app.model.shutdown();

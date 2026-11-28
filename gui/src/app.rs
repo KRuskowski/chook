@@ -9,11 +9,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use chook_protocol::{Decision, Effort, Mode, NoticeKind, Request};
 use gloomy_core::clipboard::Clipboard;
 use gloomy_core::input::{InputEvent, Key, Modifiers, Shortcuts};
-use gloomy_core::overlay::{self, ToastKind, ToastQueue};
+use gloomy_core::overlay::{
+  self, ContextMenu, MENU_DISMISS_ACTION, ToastKind, ToastQueue, Tooltips,
+};
 use gloomy_core::tab_bar::{self, TabBarAction};
 use gloomy_core::text_area::{
   PointerEvent, TextEvent, handle_input_event, handle_pointer_event, scroll_at,
@@ -27,8 +30,8 @@ use gloomy_core::{
 use crate::model::{ApprovalStage, Dialog, Incoming, MODES, Model, Tab};
 use crate::transcript::Transcript;
 use crate::view::{
-  self, COMPOSER_ID, DIFF_ID, HELPER_NAME_ID, LIST_ID, PATH_ID, REASON_ID,
-  RENAME_ID,
+  self, COMPOSER_ID, DIFF_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
+  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID,
 };
 
 /// Which screen is up.
@@ -85,6 +88,14 @@ pub struct App {
   pub rename: String,
   pub helper_name: String,
   pub path_input: String,
+  /// The note form's fields in the memory dialog.
+  pub mem_name: String,
+  pub mem_desc: String,
+  pub mem_body: String,
+  /// Tooltips of buttons and status line pieces.
+  pub tooltips: Tooltips,
+  /// The right-click menu, while open.
+  pub menu: Option<ContextMenu>,
   /// A folder the user chose; the window glue starts chook there.
   pub open_request: Option<PathBuf>,
   /// The user went back to the folder choice; the glue stops chook.
@@ -149,6 +160,11 @@ impl App {
       helper_name: String::new(),
       path_input: String::new(),
       open_request: None,
+      mem_name: String::new(),
+      mem_desc: String::new(),
+      mem_body: String::new(),
+      tooltips: static_tooltips(),
+      menu: None,
       close_request: false,
     }
   }
@@ -229,6 +245,11 @@ impl App {
   /// Rebuilds both trees from the state and lays them out.
   pub fn rebuild(&mut self) {
     self.harvest();
+    for piece in view::status_pieces(&self.model, &self.theme) {
+      if let (Some(action), Some(tip)) = (piece.action, piece.tip) {
+        self.tooltips.set(action, tip);
+      }
+    }
     self.ui = match self.screen {
       Screen::Choose { .. } => view::chooser(self),
       Screen::Session => {
@@ -362,7 +383,28 @@ impl App {
     if let Some(t) = self.toasts.layer(size, &theme) {
       layers.push(t);
     }
+    if let Some(t) = self.tooltips.layer(Instant::now(), size, &theme) {
+      layers.push(t);
+    }
+    if let Some(menu) = &self.menu {
+      layers.push(menu.layer(size, &theme));
+    }
     view::stack(layers, size)
+  }
+
+  /// Opens the right-click menu at `pos` over a message, a code block or
+  /// a text field: Copy, Select all, Copy code block.
+  pub fn right_click(&mut self, pos: Vec2) {
+    self.tooltips.dismiss();
+    if self.modal() || self.screen != Screen::Session {
+      return;
+    }
+    let items = gloomy_core::text_area::context_menu_at(
+      &self.ui,
+      &mut self.interaction,
+      pos,
+    );
+    self.menu = (!items.is_empty()).then(|| ContextMenu::new(pos, items));
   }
 
   /// A modal dialog is open (keys and clicks go to it).
@@ -478,6 +520,11 @@ impl App {
       _ => None,
     };
     if key == Some(Key::Escape) {
+      if self.model.memory_form().is_some() {
+        // Out of the note form, back to the list.
+        self.model.memory_cancel_edit();
+        return;
+      }
       self.model.close_dialog();
       self.interaction.focused_id = Some(COMPOSER_ID.into());
       return;
@@ -514,6 +561,9 @@ impl App {
           self.text_events();
         }
       }
+      Some(Dialog::Memory(_)) if self.model.memory_form().is_some() => {
+        self.memory_form_key(ev, clip)
+      }
       Some(Dialog::Memory(_)) => match key {
         Some(Key::Up) => self.model.memory_move(-1),
         Some(Key::Down) => self.model.memory_move(1),
@@ -531,6 +581,9 @@ impl App {
   fn shortcut(&mut self, action: &str) {
     match action {
       "escape" => {
+        if self.menu.take().is_some() {
+          return;
+        }
         if !self.model.cancel_turn() {
           self.interaction.text_selections.clear();
           self.interaction.focused_id = Some(COMPOSER_ID.into());
@@ -559,6 +612,9 @@ impl App {
           COMPOSER_ID => self.composer = text,
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
+          MEM_NAME_ID => self.mem_name = text,
+          MEM_DESC_ID => self.mem_desc = text,
+          MEM_BODY_ID => self.mem_body = text,
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           _ => {}
@@ -578,6 +634,18 @@ impl App {
               self.helper_name.clear();
             }
           }
+          MEM_NAME_ID => {
+            self.mem_name = text;
+            self.interaction.focused_id = Some(MEM_DESC_ID.into());
+          }
+          MEM_DESC_ID => {
+            self.mem_desc = text;
+            self.interaction.focused_id = Some(MEM_BODY_ID.into());
+          }
+          MEM_BODY_ID => {
+            self.mem_body = text;
+            self.save_note();
+          }
           PATH_ID => self.open(Path::new(text.trim())),
           _ => {}
         },
@@ -591,6 +659,56 @@ impl App {
     } else {
       // Not sent (empty, or not connected): keep it.
       self.composer = text;
+    }
+  }
+
+  /// Keys of the memory dialog's note form: Tab moves between the
+  /// fields, the rest goes to the focused one.
+  fn memory_form_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    let fields: &[&str] =
+      if self.model.memory_form().is_some_and(|e| e.name.is_none()) {
+        &[MEM_NAME_ID, MEM_DESC_ID, MEM_BODY_ID]
+      } else {
+        &[MEM_DESC_ID, MEM_BODY_ID]
+      };
+    let at = fields
+      .iter()
+      .position(|f| self.interaction.focused_id.as_deref() == Some(*f));
+    if let InputEvent::Key {
+      key: Key::Tab,
+      mods,
+      ..
+    } = ev
+    {
+      let n = fields.len();
+      let i = at.unwrap_or(0);
+      let next = if mods.shift {
+        (i + n - 1) % n
+      } else {
+        (i + 1) % n
+      };
+      self.interaction.focused_id = Some(fields[next].into());
+      return;
+    }
+    if at.is_none() {
+      self.interaction.focused_id = Some(fields[0].into());
+    }
+    if let Some(o) = self.overlay.as_mut() {
+      handle_input_event(o, &mut self.interaction, ev, clip);
+      self.text_events();
+    }
+  }
+
+  fn save_note(&mut self) {
+    let (name, desc, body) = (
+      self.mem_name.clone(),
+      self.mem_desc.clone(),
+      self.mem_body.clone(),
+    );
+    if self.model.memory_save(&name, &desc, &body) {
+      self.mem_name.clear();
+      self.mem_desc.clear();
+      self.mem_body.clear();
     }
   }
 
@@ -634,6 +752,39 @@ impl App {
       }
       ("mem", i) => self.model.memory_select(arg_index(i)),
       ("mem-forget", _) => self.model.memory_forget(),
+      ("mem-new", _) => {
+        self.mem_name.clear();
+        self.mem_desc.clear();
+        self.mem_body.clear();
+        self.model.memory_new();
+        self.interaction.focused_id = Some(MEM_NAME_ID.into());
+      }
+      ("mem-edit", _) => {
+        if let Some((desc, body)) = self.model.memory_edit() {
+          self.mem_desc = desc;
+          self.mem_body = body;
+          self.interaction.focused_id = Some(MEM_DESC_ID.into());
+        }
+      }
+      ("mem-save", _) => self.save_note(),
+      ("mem-cancel", _) => self.model.memory_cancel_edit(),
+      ("mem-imp", n) => {
+        if let Ok(n) = n.parse() {
+          self.model.memory_set_importance(n);
+        }
+      }
+      ("mem-kind", k) => {
+        if let Ok(k) = serde_json::from_value(serde_json::json!(k)) {
+          self.model.memory_set_kind(k);
+        }
+      }
+      ("status", what) => match what {
+        "model" | "effort" => self.model.open_models(),
+        "mode" => self.model.cycle_mode(),
+        "notes" => self.model.open_memory(),
+        // The others only explain themselves in a tooltip.
+        _ => {}
+      },
       ("mem-project", _) => self
         .model
         .memory_promote(chook_protocol::MemoryRegionKind::Project),
@@ -787,7 +938,9 @@ impl App {
 
   pub fn pointer_move(&mut self, pos: Vec2) {
     self.interaction.update_mouse(pos);
-    self.interaction.hovered_action = self.hit(pos);
+    let hit = self.hit(pos);
+    self.tooltips.hover(hit.as_deref(), pos, Instant::now());
+    self.interaction.hovered_action = hit;
     let modal = self.modal();
     let tree = if modal {
       self.overlay.as_ref()
@@ -804,9 +957,28 @@ impl App {
   }
 
   /// The primary button went down at `pos`.
-  pub fn pointer_down(&mut self, pos: Vec2, mods: Modifiers, time_ms: u64) {
+  pub fn pointer_down(
+    &mut self,
+    pos: Vec2,
+    mods: Modifiers,
+    time_ms: u64,
+    clip: &mut dyn Clipboard,
+  ) {
     self.interaction.update_mouse(pos);
     self.interaction.set_pressed(true);
+    self.tooltips.dismiss();
+    if let Some(menu) = self.menu.take() {
+      // Any click closes the menu; an entry also runs.
+      let action = self.hit(pos).unwrap_or_else(|| MENU_DISMISS_ACTION.into());
+      gloomy_core::text_area::handle_context_action(
+        &mut self.ui,
+        &mut self.interaction,
+        &action,
+        menu.pos,
+        clip,
+      );
+      return;
+    }
     if let Some(action) = self.hit(pos)
       && self.click(&action)
     {
@@ -853,6 +1025,45 @@ impl App {
   pub fn shown(&self) -> &Transcript {
     self.model.shown()
   }
+}
+
+/// The tooltips of the buttons that are always there.
+fn static_tooltips() -> Tooltips {
+  let mut t = Tooltips::new();
+  for (action, text) in [
+    ("send", "Send the message (**Enter**)"),
+    ("cancel", "Stop the answer (**Esc**)"),
+    ("models", "Model, effort and mode (**Ctrl+M**)"),
+    (
+      "sessions",
+      "Saved conversations: resume, rename (**Ctrl+O**)",
+    ),
+    (
+      "new",
+      "A new conversation; this one stays saved (**Ctrl+N**)",
+    ),
+    ("memory", "What chook remembers (**Ctrl+Shift+M**)"),
+    ("helper:cancel", "Stop this helper; its work so far is kept"),
+    (
+      "helper:merge",
+      "Bring this helper's changes into the project",
+    ),
+    ("helper:drop", "Delete this helper's workspace"),
+    ("helper:rename", "Give this helper another short name"),
+    ("approve:y", "Yes, this once"),
+    ("approve:s", "Yes, and to every such call for the session"),
+    ("approve:p", "Yes, and add a permanent rule (asks first)"),
+    ("approve:n", "No"),
+    ("approve:d", "No, and tell the model why"),
+    ("mem-new", "Write a note chook keeps"),
+    ("mem-edit", "Change this note"),
+    ("mem-forget", "Delete this note"),
+    ("mem-project", "Keep this note for the whole project"),
+    ("mem-global", "Keep this note for every project"),
+  ] {
+    t.set(action, text);
+  }
+  t
 }
 
 /// Brings the cards of `cache` up to date with `t`: new entries get

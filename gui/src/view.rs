@@ -23,7 +23,8 @@ use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 use crate::app::{App, Screen};
 use crate::highlight::{diff_color, diff_line};
 use crate::model::{
-  ApprovalStage, Dialog, Helper, Model, Phase, Tab, effort_name, mode_name,
+  ApprovalStage, Dialog, Helper, MemoryEdit, Model, Phase, Tab, effort_name,
+  mode_name,
 };
 use crate::transcript::{Entry, Item, ToolState};
 use crate::ui::{self, Look, Rich};
@@ -36,6 +37,9 @@ pub const REASON_ID: &str = "reason";
 pub const RENAME_ID: &str = "session-name";
 pub const PATH_ID: &str = "path";
 pub const HELPER_NAME_ID: &str = "helper-name";
+pub const MEM_NAME_ID: &str = "mem-name";
+pub const MEM_DESC_ID: &str = "mem-desc";
+pub const MEM_BODY_ID: &str = "mem-body";
 
 /// The palette, for colours the theme has no name for.
 pub fn pal() -> PsychotropicPalette {
@@ -288,34 +292,105 @@ fn status_color(s: TabStatus, theme: &Theme) -> Color {
   }
 }
 
-/// The line under the composer: model, effort, mode, tokens, cost,
-/// budget, sandbox.
-pub fn status_line(m: &Model, theme: &Theme) -> Rich {
+/// One piece of the status line: its text, and the action that gives it
+/// a tooltip (and a click: the model opens the picker, the mode cycles).
+pub struct StatusPiece {
+  pub rich: Rich,
+  pub action: Option<&'static str>,
+  /// The tooltip.
+  pub tip: Option<String>,
+}
+
+fn piece(rich: Rich, action: &'static str, tip: String) -> StatusPiece {
+  StatusPiece {
+    rich,
+    action: Some(action),
+    tip: Some(tip),
+  }
+}
+
+fn mode_tip(mode: chook_protocol::Mode) -> &'static str {
+  use chook_protocol::Mode::*;
+  match mode {
+    Chat => "**chat**: no file tools",
+    Plan => "**plan**: the model only reads",
+    Ask => "**ask**: every change asks you first",
+    AutoEdit => "**auto-edit**: changes in the folder are made right away",
+    Yolo => "**yolo**: nothing asks (deny rules and the sandbox still apply)",
+  }
+}
+
+/// The pieces of the status line: model, effort, mode, tokens, cost,
+/// budget, helpers, notes, sandbox.
+pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
   let c = &theme.colors;
   let p = pal();
-  let dot = |r: Rich| r.add("  ·  ", c.text_disabled);
-  let mut r = Rich::new();
+  let plain = |rich: Rich| StatusPiece {
+    rich,
+    action: None,
+    tip: None,
+  };
+  let mut out = Vec::new();
   match &m.phase {
-    Phase::Starting => return r.add("starting chook…", c.text_secondary),
-    Phase::Failed(_) => return r.add("chook did not start", c.error),
+    Phase::Starting => {
+      out.push(plain(Rich::new().add("starting chook…", c.text_secondary)));
+      return out;
+    }
+    Phase::Failed(_) => {
+      out.push(plain(Rich::new().add("chook did not start", c.error)));
+      return out;
+    }
     Phase::Exited(why) => {
-      return r.add(&format!("chook stopped ({why})"), c.error);
+      let text = format!("chook stopped ({why})");
+      out.push(plain(Rich::new().add(&text, c.error)));
+      return out;
     }
     Phase::Ready => {}
   }
   let Some(s) = &m.status else {
-    return r;
+    return out;
   };
-  r = r.bold(&s.model, c.text);
+  out.push(piece(
+    Rich::new().bold(&s.model, c.text),
+    "status:model",
+    format!(
+      "**{}** via {}  ·  click or **Ctrl+M** to pick",
+      s.model, s.provider
+    ),
+  ));
   if let Some(e) = s.effort {
-    r = r.add(" ", c.text).add(effort_name(e), effort_color(e));
+    out.push(piece(
+      Rich::new().add(effort_name(e), effort_color(e)),
+      "status:effort",
+      "How hard the model thinks  ·  click or **Ctrl+M** to change".into(),
+    ));
   }
-  r = dot(r).add(mode_name(s.mode), mode_color(s.mode));
-  if let Some(t) = s.last.as_ref().and_then(usage_text) {
-    r = dot(r).add(&t, c.text_secondary);
+  out.push(piece(
+    Rich::new().add(mode_name(s.mode), mode_color(s.mode)),
+    "status:mode",
+    format!(
+      "{}  ·  click or **Shift+Tab** for the next mode",
+      mode_tip(s.mode)
+    ),
+  ));
+  if let Some(u) = &s.last
+    && let Some(t) = usage_text(u)
+  {
+    out.push(piece(
+      Rich::new().add(&t, c.text_secondary),
+      "status:tokens",
+      format!(
+        "The last answer: tokens in → out, {:.1} s",
+        u.elapsed_ms as f64 / 1000.0
+      ),
+    ));
   }
   if let Some(cost) = s.session_cost {
-    r = dot(r).add(&format!("{} session", dollars(cost)), c.text_secondary);
+    out.push(piece(
+      Rich::new().add(&format!("{} session", dollars(cost)), c.text_secondary),
+      "status:cost",
+      "What this conversation cost so far".into(),
+    ));
   }
   if let Some(spend) = s.budget.spend {
     let text = match s.budget.max {
@@ -329,10 +404,18 @@ pub fn status_line(m: &Model, theme: &Theme) -> Rich {
       Some(_) => p.green,
       None => c.text_secondary,
     };
-    r = dot(r).add(&text, color);
+    out.push(piece(
+      Rich::new().add(&text, color),
+      "status:budget",
+      "What the key has spent, and its limit".into(),
+    ));
   }
   if !s.helpers.is_empty() {
-    r = dot(r).add(&format!("{} helpers", s.helpers.len()), p.lavender);
+    out.push(piece(
+      Rich::new().add(&format!("{} helpers", s.helpers.len()), p.lavender),
+      "status:helpers",
+      format!("At work: {}", s.helpers.join(", ")),
+    ));
   }
   if let Some(mem) = s.memory.as_ref().filter(|m| m.enabled) {
     let n = mem.facts;
@@ -341,20 +424,93 @@ pub fn status_line(m: &Model, theme: &Theme) -> Rich {
     } else {
       format!("{n} notes")
     };
-    r = dot(r).add(&text, p.sky);
+    out.push(piece(
+      Rich::new().add(&text, p.sky),
+      "status:notes",
+      "What chook remembers here  ·  click or **Ctrl+Shift+M**".into(),
+    ));
   }
   if let Some(server) = &m.server {
-    let (text, color) = if server.sandbox.locked {
+    let sb = &server.sandbox;
+    let (text, color) = if sb.locked {
       ("sandboxed", p.green)
-    } else if server.sandbox.root.is_some() {
+    } else if sb.root.is_some() {
       ("not sandboxed", p.coral)
     } else {
       ("chat only", c.text_secondary)
     };
-    r = dot(r).add(text, color);
+    let mut tip = sb.lock.clone();
+    if let Some(n) = &sb.network {
+      tip.push_str(&format!("  ·  {n}"));
+    }
+    out.push(piece(Rich::new().add(text, color), "status:sandbox", tip));
   }
   if m.busy() {
-    r = dot(r).add("working…", c.info);
+    out.push(plain(Rich::new().add("working…", c.info)));
+  }
+  out
+}
+
+/// The status line as one row: each piece a label, the ones with an
+/// action over a transparent button (tooltip, click).
+pub fn status_bar(m: &Model, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let size = 12.5;
+  let gap = ui::label("  ·  ", size, c.text_disabled);
+  let gap_w = match &gap {
+    Widget::Label { width, .. } => *width,
+    _ => 0.0,
+  };
+  let mut children = Vec::new();
+  let mut buttons = Vec::new();
+  let mut x = 0.0;
+  for (i, piece) in status_pieces(m, theme).into_iter().enumerate() {
+    if i > 0 {
+      let mut g = gap.clone();
+      if let Widget::Label { x: gx, .. } = &mut g {
+        *gx = x;
+      }
+      children.push(g);
+      x += gap_w;
+    }
+    let mut label = piece.rich.label(size);
+    let w = match &mut label {
+      Widget::Label { x: lx, width, .. } => {
+        *lx = x;
+        *width
+      }
+      _ => 0.0,
+    };
+    if let Some(action) = piece.action {
+      buttons.push(ui::hotspot(action, x - 3.0, 0.0, w + 6.0, 20.0, theme));
+    }
+    children.push(label);
+    x += w;
+  }
+  // The buttons first: their hover fill goes under the text.
+  buttons.extend(children);
+  let mut row = ui::container(
+    Layout {
+      direction: Direction::None,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    buttons,
+  );
+  ui::set_height(&mut row, 20.0);
+  row
+}
+
+/// The status line as one coloured line of text.
+pub fn status_line(m: &Model, theme: &Theme) -> Rich {
+  let c = &theme.colors;
+  let mut r = Rich::new();
+  for (i, p) in status_pieces(m, theme).into_iter().enumerate() {
+    if i > 0 {
+      r = r.add("  ·  ", c.text_disabled);
+    }
+    r = r.append(p.rich);
   }
   r
 }
@@ -449,7 +605,8 @@ pub fn transcript_list(items: Vec<Widget>, theme: &Theme) -> Widget {
   {
     *flex = 1.0;
     *padding = 2.0;
-    *spacing = 10.0;
+    // Cards bring their own margin; tool lines sit close together.
+    *spacing = 2.0;
     *style = VirtualListStyle::from_theme(theme);
   }
   list
@@ -466,7 +623,7 @@ pub fn session(app: &App, list: Widget) -> Widget {
   if app.model.ready() {
     body_children.push(composer(app));
   }
-  body_children.push(status_line(&app.model, theme).label(12.5));
+  body_children.push(status_bar(&app.model, theme));
   let mut body = ui::container(
     Layout {
       direction: Direction::Column,
@@ -503,7 +660,7 @@ pub fn size_root(root: &mut Widget, size: Vec2) {
 // Transcript cards.
 
 fn card(style: BoxStyle, children: Vec<Widget>) -> Widget {
-  ui::container(
+  margin(ui::container(
     Layout {
       direction: Direction::Column,
       spacing: 6.0,
@@ -513,6 +670,72 @@ fn card(style: BoxStyle, children: Vec<Widget>) -> Widget {
     12.0,
     style,
     children,
+  ))
+}
+
+/// A line of the transcript (tool, approval, notice), indented to line
+/// up with the text of the cards.
+fn indented(mut w: Widget) -> Widget {
+  ui::set_flex(&mut w, 1.0);
+  let mut indent = ui::spacer_fixed(1.0);
+  if let Widget::Container { width, .. } = &mut indent {
+    *width = Some(14.0);
+  }
+  ui::container(
+    Layout {
+      direction: Direction::Row,
+      align_items: Align::Start,
+      ..Layout::default()
+    },
+    3.0,
+    BoxStyle::default(),
+    vec![indent, w],
+  )
+}
+
+/// Space above and below a card, so cards stand apart from the tight run
+/// of tool lines between them.
+fn margin(w: Widget) -> Widget {
+  ui::container(
+    Layout {
+      direction: Direction::Column,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    4.0,
+    BoxStyle::default(),
+    vec![w],
+  )
+}
+
+/// The control that folds and unfolds an answer's reasoning: a chevron
+/// and a label on a row that highlights under the pointer.
+fn disclosure(open: bool, words: usize, action: &str, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let text = if open {
+    "Reasoning".to_string()
+  } else {
+    format!("Reasoning  ·  {words} words")
+  };
+  let label = ui::label(&text, 12.5, c.text_secondary);
+  let w = match &label {
+    Widget::Label { width, .. } => *width,
+    _ => 0.0,
+  };
+  let chevron = if open { "−" } else { "+" };
+  ui::clickable_row(
+    w + 34.0,
+    24.0,
+    vec![
+      (
+        6.0,
+        ui::label_in(chevron, 14.0, pal().lavender, Some("bold")),
+      ),
+      (22.0, label),
+    ],
+    action,
+    false,
+    theme,
   )
 }
 
@@ -569,13 +792,45 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       card(BoxStyle::default(), children)
     }
-    Entry::User { text } => card(
-      BoxStyle::fill(c.surface).with_radius(10.0),
-      vec![
-        ui::label_in("you", 12.0, p.khaki, Some("bold")),
-        ui::markdown(body_id, text, ui::markdown_style(theme)),
-      ],
-    ),
+    Entry::User { text } => {
+      // A bubble on the right, only as wide as its text (up to four
+      // fifths of the transcript).
+      let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
+      if let Widget::Markdown {
+        fit_width,
+        max_width_fraction,
+        ..
+      } = &mut body
+      {
+        *fit_width = true;
+        *max_width_fraction = 0.8;
+      }
+      let bubble = ui::container(
+        Layout {
+          direction: Direction::Column,
+          align_items: Align::Stretch,
+          ..Layout::default()
+        },
+        12.0,
+        BoxStyle::fill(c.surface).with_radius(12.0),
+        vec![body],
+      );
+      let mut who = ui::label_in("you", 12.0, p.khaki, Some("bold"));
+      if let Widget::Label { text_align, .. } = &mut who {
+        *text_align = gloomy_core::widget::TextAlign::Right;
+      }
+      margin(ui::container(
+        Layout {
+          direction: Direction::Column,
+          spacing: 6.0,
+          align_items: Align::End,
+          ..Layout::default()
+        },
+        0.0,
+        BoxStyle::default(),
+        vec![who, bubble],
+      ))
+    }
     Entry::Assistant {
       text,
       reasoning,
@@ -588,18 +843,12 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       let mut children = vec![head.label(12.0)];
       if !reasoning.is_empty() {
-        let words = reasoning.split_whitespace().count();
-        let label = if *show_reasoning {
-          "Hide the reasoning".to_string()
-        } else {
-          format!("Show the reasoning ({words} words)")
-        };
-        let mut b =
-          ui::button(&label, &format!("reasoning:{id}"), Look::Flat, theme);
-        if let Widget::Button { height, .. } = &mut b {
-          *height = Some(26.0);
-        }
-        children.push(ui::row(0.0, 26.0, vec![b]));
+        children.push(disclosure(
+          *show_reasoning,
+          reasoning.split_whitespace().count(),
+          &format!("reasoning:{id}"),
+          theme,
+        ));
         if *show_reasoning {
           let mut s = small_md(theme, c.text_secondary, 13.0);
           s.emphasis = Some(c.text_secondary);
@@ -647,7 +896,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         // A step under the call before it.
         text = format!("↳ {text}");
       }
-      ui::column(0.0, vec![ui::markdown(body_id, &text, s)]).padded(4.0)
+      indented(ui::markdown(body_id, &text, s))
     }
     Entry::Change {
       title,
@@ -687,13 +936,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         r = r.add("  ", c.text).add(summary, c.text_secondary);
       }
       r = r.add("  →  ", c.text_disabled).add(&answer, color);
-      ui::container(
-        Layout::default(),
-        0.0,
-        BoxStyle::default(),
-        vec![r.label(13.0)],
-      )
-      .padded(4.0)
+      indented(r.label(13.0))
     }
     Entry::Turn {
       outcome,
@@ -718,13 +961,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       let mut s = small_md(theme, c.text_secondary, 12.5);
       s.strong = Some(color);
-      ui::container(
-        Layout::default(),
-        0.0,
-        BoxStyle::default(),
-        vec![ui::markdown(body_id, &text, s)],
-      )
-      .padded(4.0)
+      indented(ui::markdown(body_id, &text, s))
     }
     Entry::Error { text } => card(
       BoxStyle::fill(mix(c.error, c.background, 0.85)).with_radius(10.0),
@@ -732,28 +969,8 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     ),
     Entry::Note { kind, text } => {
       let s = small_md(theme, notice_color(*kind, theme), 12.5);
-      ui::container(
-        Layout::default(),
-        0.0,
-        BoxStyle::default(),
-        vec![ui::markdown(body_id, text, s)],
-      )
-      .padded(4.0)
+      indented(ui::markdown(body_id, text, s))
     }
-  }
-}
-
-/// Padding on all sides (gloomy containers have one padding value).
-trait Padded {
-  fn padded(self, pad: f32) -> Widget;
-}
-
-impl Padded for Widget {
-  fn padded(mut self, pad: f32) -> Widget {
-    if let Widget::Container { padding, .. } = &mut self {
-      *padding = pad;
-    }
-    self
   }
 }
 
@@ -1100,7 +1317,7 @@ pub fn approval_dialog(
       // Several ways to say yes: one button each, keys 1 to 9.
       for (i, choice) in req.choices.iter().enumerate() {
         let text = if i < 9 {
-          format!("{}  {}", choice.label, i + 1)
+          format!("{} ({})", choice.label, i + 1)
         } else {
           choice.label.clone()
         };
@@ -1113,10 +1330,10 @@ pub fn approval_dialog(
       }
       let mut buttons = Vec::new();
       if req.answers.contains(&Decision::No) {
-        buttons.push(ui::button("No  n", "approve:n", Look::Normal, theme));
+        buttons.push(ui::button("No (n)", "approve:n", Look::Normal, theme));
       }
       if req.answers.contains(&Decision::Decline) {
-        buttons.push(ui::button("Deny  d…", "approve:d", Look::Danger, theme));
+        buttons.push(ui::button("Deny (d)", "approve:d", Look::Danger, theme));
       }
       children.push(ui::row_end(8.0, 34.0, buttons));
     }
@@ -1149,16 +1366,16 @@ pub fn approval_dialog(
       let mut buttons = Vec::new();
       // For a helper, p is its session too: no rule in the config.
       let session = if helper.is_some() {
-        "Its session  s/p"
+        "Its session (s/p)"
       } else {
-        "Session  s"
+        "Session (s)"
       };
       for (d, text, look) in [
-        (Decision::Yes, "Yes  y", Look::Primary),
+        (Decision::Yes, "Yes (y)", Look::Primary),
         (Decision::Session, session, Look::Normal),
-        (Decision::Permanent, "Always  p…", Look::Normal),
-        (Decision::No, "No  n", Look::Normal),
-        (Decision::Decline, "Deny  d…", Look::Danger),
+        (Decision::Permanent, "Always (p)", Look::Normal),
+        (Decision::No, "No (n)", Look::Normal),
+        (Decision::Decline, "Deny (d)", Look::Danger),
       ] {
         if req.answers.contains(&d)
           && !(helper.is_some() && d == Decision::Permanent)
@@ -1191,7 +1408,7 @@ pub fn approval_dialog(
         vec![
           ui::button("Back", "approve:back", Look::Normal, theme),
           ui::button(
-            "Add the rule  ⏎",
+            "Add the rule (Enter)",
             "approve:confirm",
             Look::Primary,
             theme,
@@ -1549,6 +1766,9 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     children.push(ui::row_end(8.0, 34.0, vec![close]));
     return ui::column(8.0, children);
   }
+  if let Some(edit) = &view.edit {
+    return memory_form(app, edit, inner);
+  }
   let regions =
     list
       .regions
@@ -1621,12 +1841,7 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
         body.push('…');
       }
       if !d.about.is_empty() {
-        body.push_str(&format!(
-          "
-
-*About:* {}",
-          d.about.join(", ")
-        ));
+        body.push_str(&format!("\n\n*About:* {}", d.about.join(", ")));
       }
       if !body.trim().is_empty() {
         children.push(ui::markdown(
@@ -1641,6 +1856,9 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     };
     let mut buttons =
       vec![ui::button("Forget", "mem-forget", Look::Danger, theme)];
+    if view.details.is_some() {
+      buttons.push(ui::button("Edit", "mem-edit", Look::Normal, theme));
+    }
     if matches!(
       f.region,
       MemoryRegionKind::Workspace | MemoryRegionKind::Session
@@ -1663,11 +1881,130 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
         theme,
       ));
     }
+    buttons.push(ui::button("New note", "mem-new", Look::Normal, theme));
     buttons.push(close);
     children.push(ui::row_end(8.0, 34.0, buttons));
   } else {
-    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    let new = ui::button("New note", "mem-new", Look::Primary, theme);
+    children.push(ui::row_end(8.0, 34.0, vec![new, close]));
   }
+  ui::column(8.0, children)
+}
+
+fn form_field(
+  id: &str,
+  value: &str,
+  placeholder: &str,
+  lines: (usize, usize),
+  submit: SubmitMode,
+  theme: &Theme,
+) -> Widget {
+  let mut field = Widget::text_area(id);
+  if let Widget::TextArea {
+    placeholder: p,
+    min_lines,
+    max_lines,
+    style,
+    value: v,
+    submit: s,
+    ..
+  } = &mut field
+  {
+    *p = placeholder.into();
+    *min_lines = lines.0;
+    *max_lines = lines.1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 8.0;
+    *v = value.to_string();
+    *s = submit;
+  }
+  field
+}
+
+/// The note form: name (for a new note), kind, importance, description
+/// and body.
+fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let _ = inner;
+  let title = match &edit.name {
+    Some(name) => format!("Edit {}", name.rsplit('/').next().unwrap_or("")),
+    None => "New note".into(),
+  };
+  let mut children = vec![ui::label_in(&title, 17.0, c.text, Some("bold"))];
+  if edit.name.is_none() {
+    children.push(form_field(
+      MEM_NAME_ID,
+      &app.mem_name,
+      "name, e.g. prefers-short-answers",
+      (1, 1),
+      SubmitMode::Enter,
+      theme,
+    ));
+  }
+  let mut kinds = vec![ui::label("kind", 13.0, c.text_secondary)];
+  for k in [
+    MemoryKind::User,
+    MemoryKind::Feedback,
+    MemoryKind::Project,
+    MemoryKind::Reference,
+    MemoryKind::Note,
+  ] {
+    let look = if edit.kind == k {
+      Look::Selected
+    } else {
+      Look::Flat
+    };
+    kinds.push(ui::button(
+      kind_name(k),
+      &format!("mem-kind:{}", kind_name(k)),
+      look,
+      theme,
+    ));
+  }
+  children.push(ui::row(6.0, 34.0, kinds));
+  let mut imp = vec![ui::label("importance", 13.0, c.text_secondary)];
+  for (n, name) in ["trivia", "normal", "important", "essential"]
+    .into_iter()
+    .enumerate()
+  {
+    let look = if edit.importance as usize == n {
+      Look::Selected
+    } else {
+      Look::Flat
+    };
+    imp.push(ui::button(name, &format!("mem-imp:{n}"), look, theme));
+  }
+  children.push(ui::row(6.0, 34.0, imp));
+  children.push(form_field(
+    MEM_DESC_ID,
+    &app.mem_desc,
+    "one line: what it is and when it matters",
+    (1, 2),
+    SubmitMode::Enter,
+    theme,
+  ));
+  children.push(form_field(
+    MEM_BODY_ID,
+    &app.mem_body,
+    "details, in Markdown (optional)",
+    (3, 8),
+    SubmitMode::CtrlEnter,
+    theme,
+  ));
+  children.push(ui::label(
+    "Tab moves between the fields  ·  Ctrl+Enter saves  ·  Esc goes back",
+    12.0,
+    c.text_disabled,
+  ));
+  children.push(ui::row_end(
+    8.0,
+    34.0,
+    vec![
+      ui::button("Cancel", "mem-cancel", Look::Normal, theme),
+      ui::button("Save", "mem-save", Look::Primary, theme),
+    ],
+  ));
   ui::column(8.0, children)
 }
 

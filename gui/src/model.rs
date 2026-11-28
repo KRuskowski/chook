@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 
 use chook_protocol::{
   self as p, ApprovalRequest, Decision, Effort, Event, HelperInfo, HelperState,
-  Id, InitializeResult, MemoryFact, MemoryFactDetails, MemoryList,
+  Id, InitializeResult, MemoryFact, MemoryFactDetails, MemoryKind, MemoryList,
   MemoryRegionKind, Message, Mode, ModelInfo, NoticeKind, Request, Response,
   SandboxReport, SessionSummary, Status, method,
 };
@@ -154,6 +154,19 @@ pub struct MemoryView {
   pub selected: usize,
   /// The highlighted fact in full, once `memory/get` answered.
   pub details: Option<MemoryFactDetails>,
+  /// A note being written or changed.
+  pub edit: Option<MemoryEdit>,
+}
+
+/// The note form of the memory dialog. Its texts (name, description,
+/// body) live in the app's text fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryEdit {
+  /// The fact being changed (`region/name`); none for a new note.
+  pub name: Option<String>,
+  pub kind: MemoryKind,
+  /// 0 trivia, 1 normal, 2 important, 3 never to be forgotten.
+  pub importance: u8,
 }
 
 impl MemoryView {
@@ -179,6 +192,8 @@ enum Pending {
   HelperEvents(String),
   MemoryList,
   MemoryGet,
+  /// `session/history` after a resumed conversation started.
+  History,
   /// `helpers/rename`: the old and the new name.
   HelperRenamed(String, String),
   /// `memory/forget` or `memory/promote`: a notice, then the list again.
@@ -493,6 +508,11 @@ impl Model {
         }
         self.memory_details();
       }
+      Pending::History => {
+        if let Ok(h) = parse::<p::History>(result) {
+          self.main.load_history(&h.messages);
+        }
+      }
       Pending::MemoryGet => {
         if let (Ok(d), Some(Dialog::Memory(view))) =
           (parse::<MemoryFactDetails>(result), &mut self.dialog)
@@ -638,10 +658,16 @@ impl Model {
           self.approvals.retain(|a| a.helper.is_some());
         }
       }
-      Event::SessionStarted { .. } => {
+      Event::SessionStarted {
+        resumed, messages, ..
+      } => {
         self.queued.clear();
         self.approvals.retain(|a| a.helper.is_some());
         self.main.apply(&event);
+        if resumed && messages > 0 {
+          // The earlier messages, to show the conversation in full.
+          self.request(method::SESSION_HISTORY, Value::Null, Pending::History);
+        }
       }
       Event::HelperUpdate {
         name,
@@ -1234,6 +1260,7 @@ impl Model {
       list,
       selected,
       details: None,
+      edit: None,
     })));
     self.request(method::MEMORY_LIST, json!({}), Pending::MemoryList);
   }
@@ -1277,6 +1304,111 @@ impl Model {
       let i = (at as i64 + delta as i64).rem_euclid(n as i64) as usize;
       self.memory_select(i);
     }
+  }
+
+  /// Starts a new note in the memory dialog.
+  pub fn memory_new(&mut self) {
+    if let Some(Dialog::Memory(v)) = &mut self.dialog {
+      v.edit = Some(MemoryEdit {
+        name: None,
+        kind: MemoryKind::Note,
+        importance: 1,
+      });
+    }
+  }
+
+  /// Starts changing the highlighted fact. Returns its description and
+  /// body for the form's fields; none while its details are not there.
+  pub fn memory_edit(&mut self) -> Option<(String, String)> {
+    let Some(Dialog::Memory(v)) = &mut self.dialog else {
+      return None;
+    };
+    let d = v.details.clone()?;
+    v.edit = Some(MemoryEdit {
+      name: Some(qualified(&d.fact)),
+      kind: d.fact.kind,
+      importance: d.fact.importance,
+    });
+    Some((d.fact.description.clone(), d.body.clone()))
+  }
+
+  /// The note form, if one is open.
+  pub fn memory_form(&self) -> Option<&MemoryEdit> {
+    match &self.dialog {
+      Some(Dialog::Memory(v)) => v.edit.as_ref(),
+      _ => None,
+    }
+  }
+
+  fn memory_form_mut(&mut self) -> Option<&mut MemoryEdit> {
+    match &mut self.dialog {
+      Some(Dialog::Memory(v)) => v.edit.as_mut(),
+      _ => None,
+    }
+  }
+
+  pub fn memory_set_importance(&mut self, importance: u8) {
+    if let Some(e) = self.memory_form_mut() {
+      e.importance = importance.min(3);
+    }
+  }
+
+  pub fn memory_set_kind(&mut self, kind: MemoryKind) {
+    if let Some(e) = self.memory_form_mut() {
+      e.kind = kind;
+    }
+  }
+
+  /// Closes the note form without saving.
+  pub fn memory_cancel_edit(&mut self) {
+    if let Some(Dialog::Memory(v)) = &mut self.dialog {
+      v.edit = None;
+    }
+  }
+
+  /// Saves the note form: `memory/remember` for a new note,
+  /// `memory/update` for a changed one. Returns false (the form stays)
+  /// when a name or description is missing.
+  pub fn memory_save(
+    &mut self,
+    name: &str,
+    description: &str,
+    body: &str,
+  ) -> bool {
+    let Some(e) = self.memory_form().cloned() else {
+      return false;
+    };
+    let description = description.trim();
+    if description.is_empty() {
+      self.notice(NoticeKind::Warning, "a note needs a description");
+      return false;
+    }
+    match e.name {
+      None => {
+        let name = name.trim();
+        if name.is_empty() {
+          self.notice(NoticeKind::Warning, "a note needs a name");
+          return false;
+        }
+        let what = format!("remembered {name}");
+        self.request(
+          method::MEMORY_REMEMBER,
+          json!({"name": name, "description": description, "body": body,
+                 "kind": e.kind, "importance": e.importance}),
+          Pending::MemoryChanged(what),
+        );
+      }
+      Some(name) => {
+        let what = format!("saved {}", name.rsplit('/').next().unwrap_or(""));
+        self.request(
+          method::MEMORY_UPDATE,
+          json!({"name": name, "description": description, "body": body,
+                 "kind": e.kind, "importance": e.importance}),
+          Pending::MemoryChanged(what),
+        );
+      }
+    }
+    true
   }
 
   /// Forgets the highlighted fact.
@@ -1985,5 +2117,100 @@ mod tests {
       "workspace": "p-login", "event":
         {"type": "assistant_delta", "text": "hi"}})));
     assert_eq!(m.helpers.len(), 1);
+  }
+
+  #[test]
+  fn a_resumed_conversation_is_loaded_in_full() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "session_started", "id": "c1",
+      "title": "fix add", "resumed": true, "messages": 4,
+      "notes": ["continuing “fix add”"]})));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["session/history"]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+        "id": "c1", "title": "fix add", "messages": [
+          {"role": "user", "text": "fix add"},
+          {"role": "assistant", "text": "",
+           "tool_calls": [{"id": "c", "name": "edit_file",
+                           "title": "edit calc.py"}]},
+          {"role": "tool", "text": "Edited `calc.py` (+1 -1 lines).",
+           "tool_call_id": "c"},
+          {"role": "assistant", "text": "Done.", "model": "big"}]}})
+      .to_string(),
+    );
+    let kinds: Vec<&str> = m
+      .main
+      .items()
+      .iter()
+      .map(|i| match &i.entry {
+        Entry::Session { .. } => "session",
+        Entry::User { .. } => "user",
+        Entry::Tool { .. } => "tool",
+        Entry::Assistant { .. } => "assistant",
+        _ => "other",
+      })
+      .collect();
+    assert_eq!(kinds, ["session", "user", "tool", "assistant"]);
+    assert!(matches!(
+      &m.main.items()[2].entry,
+      Entry::Tool { title: Some(t), detail: Some(d), .. }
+        if t == "edit calc.py" && d.starts_with("Edited")
+    ));
+    // A new conversation asks for nothing.
+    m.line(&event(json!({"type": "session_started", "resumed": false,
+                         "messages": 0})));
+    assert!(m.take_outbox().is_empty());
+  }
+
+  #[test]
+  fn notes_are_written_and_changed_in_the_memory_dialog() {
+    let mut m = ready(false);
+    m.open_memory();
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {
+        "facts": [fact("tabs", "project")],
+        "regions": [{"kind": "project", "label": "project p", "facts": 1,
+                     "writable": true}],
+        "enabled": true}})
+      .to_string(),
+    );
+    m.take_outbox();
+    // A new note needs a name and a description.
+    m.memory_new();
+    m.memory_set_kind(MemoryKind::User);
+    m.memory_set_importance(3);
+    assert!(!m.memory_save("", "short answers", ""));
+    assert!(!m.memory_save("short", "  ", ""));
+    assert_eq!(m.take_notices().len(), 2);
+    assert!(m.memory_save("short", "short answers", "No preamble."));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/remember"]);
+    assert_eq!(
+      out[0].params,
+      json!({"name": "short", "description": "short answers",
+             "body": "No preamble.", "kind": "user", "importance": 3})
+    );
+    // Changing one needs its details first.
+    m.memory_cancel_edit();
+    assert!(m.memory_edit().is_none());
+    m.line(&json!({"jsonrpc": "2.0", "id": 99, "result": {}}).to_string());
+    if let Some(Dialog::Memory(v)) = &mut m.dialog {
+      v.details = Some(
+        serde_json::from_value(json!({"fact": fact("tabs", "project"),
+                                      "body": "Use tabs."}))
+        .unwrap(),
+      );
+    }
+    let (desc, body) = m.memory_edit().unwrap();
+    assert_eq!((desc.as_str(), body.as_str()), ("d", "Use tabs."));
+    m.memory_set_importance(0);
+    assert!(m.memory_save("", "tabs, always", "Use tabs."));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/update"]);
+    assert_eq!(out[0].params["name"], "project/tabs");
+    assert_eq!(out[0].params["importance"], 0);
+    assert_eq!(out[0].params["kind"], "feedback");
   }
 }

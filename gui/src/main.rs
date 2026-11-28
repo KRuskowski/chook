@@ -2,6 +2,9 @@
 //! owns the connection to `chook serve --stdio` and forwards between it
 //! and the app; everything else is in the library.
 
+// No console window next to the app on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -221,6 +224,20 @@ fn run(args: Args) -> anyhow::Result<()> {
           Some(&app.interaction),
         );
       }
+      // The input method's window at the caret of the focused field.
+      let tree = if app.modal() {
+        app.overlay.as_ref().unwrap_or(&app.ui)
+      } else {
+        &app.ui
+      };
+      win.update_text_input(tree, &app.interaction);
+      // The next frames: caret blink, a tooltip that is about to show.
+      if let Some(t) = app.interaction.next_caret_change(ctx.now) {
+        win.redraw_at(t);
+      }
+      if let Some(t) = app.tooltips.next_change(ctx.now) {
+        win.redraw_at(t);
+      }
     })
     .on_modifiers_changed(move |_, m| s2.borrow_mut().mods = m.state())
     .on_keyboard_input(move |win, ev| {
@@ -253,17 +270,18 @@ fn run(args: Args) -> anyhow::Result<()> {
       ));
     })
     .on_mouse_input(move |_, state, button| {
-      if button != MouseButton::Left {
-        return;
-      }
       let mut st = s6.borrow_mut();
       let now = st.started.elapsed().as_millis() as u64;
       let mods = Modifiers::from_winit(st.mods);
       let pos = st.app.interaction.mouse_pos;
-      if state == ElementState::Pressed {
-        st.app.pointer_down(pos, mods, now);
-      } else {
-        st.app.pointer_up(pos);
+      match (button, state) {
+        (MouseButton::Right, ElementState::Pressed) => st.app.right_click(pos),
+        (MouseButton::Left, ElementState::Pressed) => {
+          let State { app, clipboard, .. } = &mut *st;
+          app.pointer_down(pos, mods, now, clipboard.as_mut());
+        }
+        (MouseButton::Left, ElementState::Released) => st.app.pointer_up(pos),
+        _ => return,
       }
       st.exchange();
     })

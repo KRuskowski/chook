@@ -10,6 +10,7 @@
 //! the logic.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
 use chook_gui::model::{Dialog, Incoming};
@@ -218,7 +219,21 @@ fn check(name: &str, app: &mut App) {
 #[test]
 fn splash() {
   let mut app = session(true);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // The tooltip of the mode in the status line, as after a rest.
+  let at = find(&app, "status:mode").expect("the mode");
+  let rested = Instant::now() - app.tooltips.delay - Duration::from_millis(5);
+  app.tooltips.hover(Some("status:mode"), at, rested);
   check("splash", &mut app);
+}
+
+/// A point that reports `action`, searched on a grid.
+fn find(app: &App, action: &str) -> Option<Vec2> {
+  (0..W as i32)
+    .step_by(2)
+    .flat_map(|x| (0..H as i32).step_by(2).map(move |y| (x, y)))
+    .map(|(x, y)| Vec2::new(x as f32, y as f32))
+    .find(|p| app.hit(*p).as_deref() == Some(action))
 }
 
 #[test]
@@ -414,4 +429,91 @@ fn a_helpers_question() {
                     "quit"]}})),
   ]);
   check("approval-helper", &mut app);
+}
+
+#[test]
+fn a_resumed_conversation() {
+  let mut app = session(true);
+  app.pump([event(json!({"type": "session_started", "id": "c1",
+    "title": "Why does add(2, 3) give -1?", "resumed": true, "messages": 6,
+    "notes": ["continuing “Why does add(2, 3) give -1?” from 2026-11-27 \
+               18:02 · 6 earlier messages · claude-opus"]}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+    "id": "c1", "title": "Why does add(2, 3) give -1?", "messages": [
+      {"role": "user", "text": "Why does `add(2, 3)` give -1? Fix it."},
+      {"role": "assistant", "text": "",
+       "tool_calls": [{"id": "a", "name": "read_file",
+                       "title": "read src/calc.rs"}]},
+      {"role": "tool", "text": "42 lines", "tool_call_id": "a"},
+      {"role": "assistant", "text": "",
+       "tool_calls": [{"id": "b", "name": "edit_file",
+                       "title": "edit src/calc.rs"}]},
+      {"role": "tool", "text": "Edited `src/calc.rs` (+2 -2 lines).",
+       "tool_call_id": "b"},
+      {"role": "assistant", "model": "claude-opus",
+       "text": "`add` subtracted. It adds now:\n\n```rust\npub fn \
+                add(a: i64, b: i64) -> i64 {\n    a + b\n}\n```"},
+      {"role": "user", "text": "Thanks. Run the tests?"},
+      {"role": "assistant", "model": "claude-opus",
+       "text": "All **12** tests pass."}]}}))]);
+  check("resumed", &mut app);
+}
+
+#[test]
+fn a_context_menu_on_a_code_block() {
+  let mut app = session(true);
+  app.pump(transcript_lines());
+  app.pump([
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "claude-opus", "usage": {"elapsed_ms": 900},
+      "interrupted": false, "added": true, "nothing": false,
+      "retry": false, "max_rounds": 30})),
+  ]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // Right-click on the code block's first line.
+  let mut at = None;
+  for y in (100..640).step_by(4) {
+    let p = Vec2::new(200.0, y as f32);
+    if gloomy_core::text_area::code_block_at(&app.ui, &app.interaction, p)
+      .is_some()
+    {
+      at = Some(p);
+      break;
+    }
+  }
+  app.right_click(at.expect("a code block on screen"));
+  assert!(
+    app
+      .menu
+      .as_ref()
+      .unwrap()
+      .contains(gloomy_core::text_area::COPY_CODE_ACTION)
+  );
+  check("menu", &mut app);
+}
+
+#[test]
+fn a_note_being_edited() {
+  let mut app = session(true);
+  app.model.open_memory();
+  app.outbox();
+  let fact = json!({"name": "uses-tokio", "kind": "project",
+    "region": "project", "region_label": "project calc",
+    "description": "The async runtime is tokio; no async-std",
+    "importance": 2, "source": "main", "created": "2026-11-20T09:00:00Z",
+    "updated": "2026-11-27T09:00:00Z", "use_count": 3, "superseded": false});
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+    "facts": [fact.clone()],
+    "regions": [{"kind": "project", "label": "project calc", "facts": 1,
+                 "writable": true}],
+    "enabled": true}}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "fact": fact,
+    "body": "Every async function runs on **tokio** (multi-thread \
+             runtime). Do not add `async-std`."}}))]);
+  assert!(app.click("mem-edit"));
+  check("memory-edit", &mut app);
 }

@@ -5,8 +5,8 @@
 //! cards that changed and patches a streaming answer in place.
 
 use chook_protocol::{
-  ApprovalRequest, Decision, Event, NoticeKind, Outcome, TurnOutcome,
-  TurnSummary, Usage,
+  ApprovalRequest, Decision, Event, HistoryMessage, HistoryRole, NoticeKind,
+  Outcome, TurnOutcome, TurnSummary, Usage,
 };
 
 /// Where a line of work stands.
@@ -219,6 +219,68 @@ impl Transcript {
       } => Some(i.id),
       _ => None,
     })
+  }
+
+  /// Adds the messages of a resumed conversation after its start: the
+  /// questions, the answers, and each tool call as a finished line with
+  /// its result's summary.
+  pub fn load_history(&mut self, messages: &[HistoryMessage]) {
+    let mut entries = Vec::new();
+    let mut lines: Vec<(String, usize)> = Vec::new();
+    for m in messages {
+      match m.role {
+        HistoryRole::User => entries.push(Entry::User {
+          text: m.text.clone(),
+        }),
+        HistoryRole::Assistant => {
+          if !m.text.trim().is_empty() {
+            entries.push(Entry::Assistant {
+              text: m.text.clone(),
+              reasoning: String::new(),
+              streaming: false,
+              show_reasoning: false,
+            });
+          }
+          for call in &m.tool_calls {
+            lines.push((call.id.clone(), entries.len()));
+            entries.push(Entry::Tool {
+              id: Some(call.id.clone()),
+              tool: call.name.clone(),
+              label: call.title.clone(),
+              step: false,
+              state: ToolState::Done,
+              title: Some(call.title.clone()),
+              detail: None,
+            });
+          }
+        }
+        HistoryRole::Tool => {
+          let at = m.tool_call_id.as_ref().and_then(|id| {
+            lines.iter().find(|(l, _)| l == id).map(|(_, i)| *i)
+          });
+          if let Some(Entry::Tool { state, detail, .. }) =
+            at.and_then(|i| entries.get_mut(i))
+          {
+            *detail = (!m.text.is_empty()).then(|| m.text.clone());
+            if m.is_error {
+              *state = ToolState::Failed;
+            }
+          }
+        }
+      }
+    }
+    // After the start of the conversation, before anything newer.
+    let at = self
+      .items
+      .iter()
+      .position(|i| matches!(i.entry, Entry::Session { .. }))
+      .map_or(0, |i| i + 1);
+    let mut new = Vec::new();
+    for entry in entries {
+      let id = self.tick();
+      new.push(Item { id, rev: id, entry });
+    }
+    self.items.splice(at..at, new);
   }
 
   /// Adds an approval request to the transcript.

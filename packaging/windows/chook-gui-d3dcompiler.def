@@ -1,0 +1,13 @@
+; Import library for d3dcompiler_47.dll, which wgpu's DX12 backend links
+; as "d3dcompiler". zig's MinGW files have no such library; `zig dlltool`
+; makes one from this file (scripts/package-gui.sh). The DLL itself is
+; part of Windows 8.1 and later.
+LIBRARY d3dcompiler_47.dll
+EXPORTS
+D3DCompile
+D3DCompile2
+D3DCreateBlob
+D3DReflect
+D3DDisassemble
+D3DPreprocess
+D3DGetBlobPart

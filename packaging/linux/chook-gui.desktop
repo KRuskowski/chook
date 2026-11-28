@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=chook
+GenericName=AI Chat
+Comment=Chat with AI models that work in your project folder
+Exec=chook-gui %f
+Icon=chook
+Terminal=false
+StartupWMClass=chook-gui
+Categories=Development;Utility;
+Keywords=AI;LLM;chat;OpenAI;assistant;agent;
