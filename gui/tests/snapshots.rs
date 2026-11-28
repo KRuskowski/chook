@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
-use chook_gui::model::{Dialog, Incoming};
+use chook_gui::model::{Dialog, Incoming, Tab};
 use gloomy_core::{HeadlessConfig, HeadlessRenderer, Vec2};
 use gloomy_driver::diff::{DiffConfig, compare_images};
 use serde_json::{Value, json};
@@ -80,13 +80,19 @@ fn started() -> Incoming {
   )
 }
 
-/// A session in a project folder, initialized.
+/// A session in a project folder, initialized. Its requests so far:
+/// `initialize` (1), `helpers/list` (2) and `workspaces/list` (3).
 fn session(helpers: bool) -> App {
   let mut app =
     App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/calc"));
   app.outbox();
   app.pump([init(helpers), started()]);
   app.outbox();
+  if helpers {
+    // No helper workspaces in this project yet.
+    app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+      "workspaces": [], "repos": []}}))]);
+  }
   app
 }
 
@@ -172,8 +178,16 @@ fn no_adapter(name: &str, e: &anyhow::Error, required: bool) {
   eprintln!("no adapter, snapshot {name} skipped: {e}");
 }
 
+/// One renderer at a time: software adapters have crashed (SIGSEGV) when
+/// several tests created their devices at once.
+fn gpu() -> std::sync::MutexGuard<'static, ()> {
+  static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+  LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Renders the app's trees, or returns None without an adapter.
 fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
+  let _gpu = gpu();
   // The embedded fonts only, whatever the machine has installed.
   gloomy_core::fonts::set_system_fallback(false);
   let mut r = match HeadlessRenderer::new(HeadlessConfig {
@@ -437,7 +451,7 @@ fn memory() {
     ),
   ];
   let first = facts[1].clone();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
     "facts": facts,
     "regions": [
       {"kind": "project", "label": "project calc", "facts": 3,
@@ -446,7 +460,7 @@ fn memory() {
     "enabled": true}}))]);
   app.model.memory_select(1);
   app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 6, "result": {
     "fact": first,
     "body": "Every async function runs on **tokio** (multi-thread \
              runtime). Do not add `async-std`.",
@@ -485,7 +499,7 @@ fn a_resumed_conversation() {
     "notes": ["continuing “Why does add(2, 3) give -1?” from 2026-11-27 \
                18:02 · 6 earlier messages · claude-opus"]}))]);
   app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
     "id": "c1", "title": "Why does add(2, 3) give -1?", "messages": [
       {"role": "user", "text": "Why does `add(2, 3)` give -1? Fix it."},
       {"role": "assistant", "text": "",
@@ -550,13 +564,13 @@ fn a_note_being_edited() {
     "description": "The async runtime is tokio; no async-std",
     "importance": 2, "source": "main", "created": "2026-11-20T09:00:00Z",
     "updated": "2026-11-27T09:00:00Z", "use_count": 3, "superseded": false});
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
     "facts": [fact.clone()],
     "regions": [{"kind": "project", "label": "project calc", "facts": 1,
                  "writable": true}],
     "enabled": true}}))]);
   app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
     "fact": fact,
     "body": "Every async function runs on **tokio** (multi-thread \
              runtime). Do not add `async-std`."}}))]);
@@ -578,7 +592,7 @@ fn workspaces() -> Value {
   json!([
     {"name": "shop-price", "short_name": "price", "state": "done",
      "task": "Show the new price in api and web", "model": "gemini",
-     "branch": "shop-price", "this_session": true, "live": false,
+     "branch": "shop-price", "this_session": false, "live": false,
      "created": "2026-11-28T08:03:40+01:00", "disk_bytes": 64678,
      "multi": true, "files_changed": 3, "added": 14, "removed": 3,
      "repos": [
@@ -602,19 +616,39 @@ fn workspaces() -> Value {
   ])
 }
 
-#[test]
-fn the_workspace_manager() {
-  let mut app = session(true);
-  // 2026-11-28 10:00 +01:00, for the ages.
-  app.now_override = Some(1_795_856_400);
-  app.model.open_workspaces();
+/// A session whose sidebar lists the workspaces of `workspaces()`.
+fn with_workspaces() -> App {
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/shop"));
   app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+  app.pump([init(true), started()]);
+  let out = app.outbox();
+  let list = out
+    .iter()
+    .find(|r| r.method == "workspaces/list")
+    .expect("the workspaces are asked for")
+    .id
+    .clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": list, "result": {
     "workspaces": workspaces(), "repos": ["web", "api"],
     "workspaces_dir": "/home/me/.local/share/chook/workspaces"}}))]);
   app.outbox();
+  // 2026-11-28 10:00 +01:00, for the ages.
+  app.now_override = Some(1_795_856_400);
+  app
+}
+
+#[test]
+fn a_workspace_of_an_earlier_session() {
+  let mut app = with_workspaces();
+  app.settings.sidebar = true;
+  app.model.select(Tab::Workspace("shop-price".into()));
+  let out = app.outbox();
+  assert_eq!(out[0].method, "workspaces/get");
   let first = workspaces()[0].clone();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": first}))]);
+  app.pump([line(
+    json!({"jsonrpc": "2.0", "id": out[0].id, "result": first}),
+  )]);
   check("workspaces", &mut app);
 }
 
@@ -672,4 +706,125 @@ fn the_mode_picker() {
   assert!(app.click("status:mode"));
   app.model.mode_move(1);
   check("modes", &mut app);
+}
+
+/// What the glue does for session `id` of `app`: chook runs in `dir`
+/// and answered `initialize`.
+fn start_engine(app: &mut App, id: u64, dir: &Path) {
+  app.session_started(id, dir);
+  app.take_outbox_of(id);
+  app.pump_session(id, [init(true), started()]);
+  app.take_outbox_of(id);
+}
+
+#[test]
+fn two_sessions_in_tabs() {
+  // The first tab at work on calc; a second on the website asks a
+  // question while it is not on show.
+  let mut app = session(true);
+  app.pump(transcript_lines());
+  app.toasts.animate = false;
+  app.new_tab();
+  let second = app.session_id();
+  start_engine(&mut app, second, Path::new("/home/me/website"));
+  app.switch_session(0);
+  app.pump_session(second, [approval()]);
+  check("tabs", &mut app);
+}
+
+#[test]
+fn a_new_tab() {
+  let mut app = session(true);
+  app.recent = vec![
+    PathBuf::from("/home/me/projects/website"),
+    PathBuf::from("/home/me/notes"),
+  ];
+  app.new_tab();
+  check("new-tab", &mut app);
+}
+
+#[test]
+fn the_app_menu_and_a_sidebar_entry() {
+  let mut app = session(true);
+  app.pump([event(json!({"type": "helper_update", "name": "docs",
+      "workspace": "calc-docs", "state": "done",
+      "text": "calc-docs finished · 2 files changed"}))]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  // The pointer on the helper's entry brings out its actions.
+  let entry = find(&app, "side:1").expect("the helper's entry");
+  app.pointer_move(entry);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("app-menu"));
+  check("app-menu", &mut app);
+}
+
+/// The box (x0, y0, x1, y1) of the pixels in `r` that differ from the
+/// colour at its corner (the button's fill).
+fn ink(
+  img: &image::RgbaImage,
+  r: (u32, u32, u32, u32),
+) -> (f32, f32, f32, f32) {
+  let fill = *img.get_pixel(r.0 + 4, r.1 + r.3 / 2);
+  let far = |p: &image::Rgba<u8>| {
+    (0..3)
+      .map(|i| (p[i] as i32 - fill[i] as i32).abs())
+      .max()
+      .unwrap_or(0)
+      > 90
+  };
+  let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+  // Inside the button's corners, clear of its border.
+  for y in r.1 + 3..r.1 + r.3 - 3 {
+    for x in r.0 + 3..r.0 + r.2 - 3 {
+      if far(img.get_pixel(x, y)) {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + 1);
+        y1 = y1.max(y + 1);
+      }
+    }
+  }
+  assert!(x1 > x0, "no icon in {r:?}");
+  (x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+}
+
+/// Asserts that the icon in the button at `b` is centred to within a
+/// pixel.
+fn assert_centred(
+  what: &str,
+  img: &image::RgbaImage,
+  b: gloomy_core::WidgetBounds,
+) {
+  let r = (b.x as u32, b.y as u32, b.width as u32, b.height as u32);
+  let (x0, y0, x1, y1) = ink(img, r);
+  let dx = (x0 + x1) * 0.5 - (b.x + b.width * 0.5);
+  let dy = (y0 + y1) * 0.5 - (b.y + b.height * 0.5);
+  assert!(
+    dx.abs() <= 1.0 && dy.abs() <= 1.0,
+    "{what}: the icon is off centre by ({dx:+.1}, {dy:+.1})"
+  );
+}
+
+#[test]
+fn icons_sit_in_the_middle_of_their_buttons() {
+  use gloomy_core::text_area::absolute_bounds;
+  let mut app = session(true);
+  app.settings.sidebar = true;
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let Some(img) = render("icon-centring", &mut app) else {
+    return;
+  };
+  let send = absolute_bounds(&app.ui, &app.interaction, "send-stop").unwrap();
+  assert_centred("send", &img, send);
+  for action in ["models", "sessions", "new", "sidebar:toggle", "app-menu"] {
+    let id = format!("hdr:{action}");
+    let b = absolute_bounds(&app.ui, &app.interaction, &id).unwrap();
+    assert_centred(action, &img, b);
+  }
+  // Stop, while a turn runs.
+  app.pump([event(json!({"type": "user_message", "text": "q"}))]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let img = render("icon-centring", &mut app).unwrap();
+  assert_centred("stop", &img, send);
 }

@@ -1,6 +1,7 @@
-//! The widget trees: the start screen, the session (tabs, header,
-//! transcript or splash, side panel, composer, status line) and the
-//! overlay layer (popovers, the drop confirmation, toasts).
+//! The widget trees: the start screen, the session (the tab bar of the
+//! sessions, header, transcript or splash or a workspace's view, the
+//! memory panel, the sidebar of agents and workspaces, composer, status
+//! line) and the overlay layer (popovers, confirmations, toasts).
 //!
 //! Everything here is a function of the app's state; the app keeps the
 //! pieces that must survive a rebuild (the lists' scroll state and
@@ -24,16 +25,21 @@ use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 
 use crate::app::{App, Screen};
 use crate::model::{
-  ApprovalStage, Asked, Dialog, Helper, MemoryEdit, Model, Phase, Tab,
+  ApprovalStage, Asked, Dialog, MemoryEdit, Model, Phase, Tab, WorkspaceStage,
   effort_name, mode_name,
 };
 use crate::motion;
 use crate::transcript::{Entry, Item, ToolState};
 use crate::ui::{self, Icon, Look, Rich};
 
+pub mod sidebar;
+
 pub const LIST_ID: &str = "transcript";
 pub const COMPOSER_ID: &str = "composer";
+/// The tab bar of the sessions.
 pub const TABS_ID: &str = "tabs";
+/// The sidebar of agents and workspaces.
+pub const SIDEBAR_ID: &str = "sidebar";
 /// The approval card, as the holder of the keys y, s, p, n and d.
 pub const APPROVAL_ID: &str = "approval";
 /// The status line's row (popovers open above its pieces).
@@ -226,19 +232,6 @@ fn fence(text: &str) -> String {
 
 // The session screen.
 
-/// The status dot of a helper tab.
-pub fn helper_status(h: &Helper) -> TabStatus {
-  match h.state {
-    HelperState::Running => TabStatus::Running,
-    HelperState::Created | HelperState::Queued => TabStatus::None,
-    HelperState::Done | HelperState::Merged => TabStatus::Done,
-    HelperState::Failed | HelperState::Timeout | HelperState::Interrupted => {
-      TabStatus::Error
-    }
-    HelperState::Dropped => TabStatus::None,
-  }
-}
-
 /// The name of a helper state.
 pub fn state_name(s: HelperState) -> &'static str {
   match s {
@@ -348,57 +341,115 @@ fn pulse(app: &App, period: f32) -> f32 {
   0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
 }
 
-fn tab_bar(app: &App) -> Widget {
-  let m = &app.model;
+/// The tab bar of the sessions, when it shows: a tab per session (its
+/// folder), with a dot while it works or waits, and a button for a new
+/// one.
+fn session_tabs(app: &App) -> Option<Widget> {
+  if !app.tab_bar_shown() {
+    return None;
+  }
   let theme = &app.theme;
-  let title = m
-    .status
-    .as_ref()
-    .and_then(|s| s.title.clone())
-    .unwrap_or_else(|| "main".into());
-  let mut main = TabBarItem::new(title).closable(false).with_icon(Icon::Bird);
-  if m.approvals.iter().any(|a| a.tab == Tab::Main) {
-    main = main
-      .with_status(TabStatus::Attention)
-      .with_pulse(pulse(app, 0.9));
-  } else if m.busy() {
-    main = main
-      .with_status(TabStatus::Running)
-      .with_pulse(pulse(app, 1.6));
-  }
-  let mut tabs = vec![main];
-  for h in &m.helpers {
-    let waits = m
-      .approvals
-      .iter()
-      .any(|a| a.tab == Tab::Helper(h.name.clone()));
-    let mut t = TabBarItem::new(&h.name)
-      .closable(false)
-      .with_icon(Icon::Bot);
-    if waits {
-      t = t
-        .with_status(TabStatus::Attention)
-        .with_pulse(pulse(app, 0.9));
+  let mut items = Vec::new();
+  for t in app.tabs() {
+    let icon = if t.dir.is_some() {
+      Icon::FolderOpen
     } else {
-      t = t.with_status(helper_status(h));
-      if h.state == HelperState::Running {
-        t = t.with_pulse(pulse(app, 1.6));
-      }
+      Icon::Plus
+    };
+    let mut item = TabBarItem::new(&t.title).with_icon(icon);
+    if t.waiting {
+      item = item
+        .with_status(TabStatus::Attention)
+        .with_pulse(pulse(app, 0.9))
+        .with_badge("!");
+    } else if t.busy {
+      item = item
+        .with_status(TabStatus::Running)
+        .with_pulse(pulse(app, 1.6));
+    } else if t.failed {
+      item = item.with_status(TabStatus::Error);
     }
-    if h.unread > 0 {
-      t = t.with_badge(h.unread.to_string());
-    }
-    tabs.push(t);
+    items.push(item);
   }
-  let mut bar = Widget::tab_bar(TABS_ID, tabs);
+  let mut bar = Widget::tab_bar(TABS_ID, items);
   if let Widget::TabBar {
-    style, selected, ..
+    style,
+    selected,
+    flex,
+    ..
   } = &mut bar
   {
     *style = TabBarStyle::from_theme(theme);
-    *selected = m.tab_index();
+    *selected = app.session_index();
+    *flex = 1.0;
   }
-  bar
+  // The new tab button, over the bar's line, which runs on under it.
+  let style = TabBarStyle::from_theme(theme);
+  let mut plus = header_button(app, Icon::Plus, "", "tab:new", Look::Flat);
+  set_bounds(&mut plus, 4.0, 3.0, 34.0, 32.0);
+  let mut line = ui::container(
+    Layout::default(),
+    0.0,
+    BoxStyle::fill(style.divider),
+    vec![],
+  );
+  set_bounds(&mut line, 0.0, 37.0, 42.0, 1.0);
+  let mut holder = ui::container(
+    Layout {
+      direction: Direction::None,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![line, plus],
+  );
+  if let Widget::Container { width, height, .. } = &mut holder {
+    *width = Some(42.0);
+    *height = Some(38.0);
+  }
+  let mut row = ui::container(
+    Layout {
+      direction: Direction::Row,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::fill(style.background),
+    vec![bar, holder],
+  );
+  ui::set_height(&mut row, 38.0);
+  Some(row)
+}
+
+/// The icon of an action on a sidebar entry.
+pub fn verb_icon(verb: &str) -> Icon {
+  match verb {
+    "cancel" => Icon::CircleStop,
+    "merge" => Icon::GitMerge,
+    "resume" => Icon::Play,
+    "rename" => Icon::Pencil,
+    "drop" => Icon::Trash2,
+    _ => Icon::Eye,
+  }
+}
+
+/// A hint line of keys and what they do: each key as a keycap.
+pub fn hint_line(parts: &[(&str, &str)], theme: &Theme) -> Rich {
+  let c = &theme.colors;
+  let mut r = Rich::new();
+  for (i, (keys, what)) in parts.iter().enumerate() {
+    if i > 0 {
+      r = r.add("   ", c.text_disabled);
+    }
+    if !keys.is_empty() {
+      r = r.kbd(keys, c.text_secondary);
+    }
+    if !what.is_empty() {
+      let sep = if keys.is_empty() { "" } else { " " };
+      r = r.add(&format!("{sep}{what}"), c.text_disabled);
+    }
+  }
+  r
 }
 
 /// An icon button with an eased hover, a dip when pressed and an id
@@ -501,15 +552,6 @@ fn header(app: &App) -> Widget {
           "new",
           Look::Flat,
         ));
-        if m.server.as_ref().is_some_and(|s| s.capabilities.helpers) {
-          children.push(header_button(
-            app,
-            Icon::FolderGit2,
-            "",
-            "workspaces",
-            Look::Flat,
-          ));
-        }
         let memory = m.status.as_ref().and_then(|s| s.memory.as_ref());
         if memory.is_some() {
           children.push(header_button(
@@ -626,8 +668,127 @@ fn header(app: &App) -> Widget {
         ));
       }
     }
+    Tab::Workspace(_) => workspace_header(app, &mut children),
+  }
+  if app.screen == Screen::Session {
+    // On the right of every view: the sidebar and the app's menu.
+    let side = if app.settings.sidebar {
+      Icon::PanelRightClose
+    } else {
+      Icon::PanelRight
+    };
+    children.push(header_button(app, side, "", "sidebar:toggle", Look::Flat));
+    children.push(header_button(app, Icon::Menu, "", "app-menu", Look::Flat));
   }
   ui::row(8.0, 40.0, children)
+}
+
+/// The header of a workspace's view: its name, state and model, and its
+/// actions (merge, rename, drop, prune). A new name is typed in place
+/// of the old one.
+fn workspace_header(app: &App, children: &mut Vec<Widget>) {
+  use chook_protocol::HelperState as S;
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let Some(w) = app.model.shown_workspace() else {
+    return;
+  };
+  children.push(ui::icon(Icon::FolderGit2, 17.0, pal().khaki));
+  let renaming = matches!(
+    &app.model.workspaces.stage,
+    WorkspaceStage::Rename(n) if *n == w.name
+  );
+  if renaming {
+    let mut field = Widget::text_area(WS_FIELD_ID);
+    if let Widget::TextArea {
+      placeholder,
+      max_lines,
+      style,
+      value,
+      width,
+      ..
+    } = &mut field
+    {
+      *placeholder = "letters, digits and dashes".into();
+      *max_lines = 1;
+      *style = TextAreaStyle::from_theme(theme);
+      style.padding = 6.0;
+      *value = app.ws_text.clone();
+      *width = Some(220.0);
+    }
+    children.push(field);
+    children.push(header_button(
+      app,
+      Icon::Check,
+      "",
+      "ws-confirm",
+      Look::Primary,
+    ));
+    children.push(header_button(app, Icon::X, "", "ws-back", Look::Flat));
+  } else {
+    children.push(Rich::new().bold(w.display_name(), p_lav()).label(14.5));
+  }
+  let mut line = Rich::new()
+    .add("·  ", c.text_disabled)
+    .icon(state_icon(w.state), state_color(w.state, theme))
+    .add(state_name(w.state), state_color(w.state, theme));
+  if let Some(model) = &w.model {
+    line = line
+      .add("  ·  ", c.text_disabled)
+      .icon(Icon::Cpu, c.text_secondary)
+      .add(model, c.text);
+  }
+  if !w.this_session {
+    line = line
+      .add("  ·  ", c.text_disabled)
+      .add("an earlier session", c.text_disabled);
+  }
+  children.push(line.label(13.5));
+  children.push(ui::spacer());
+  if renaming {
+    return;
+  }
+  if app.model.workspace_resumable(&w.name) {
+    children.push(header_button(
+      app,
+      Icon::Play,
+      "Resume",
+      "ws-resume",
+      Look::Normal,
+    ));
+  }
+  if matches!(w.state, S::Done | S::Interrupted) {
+    children.push(header_button(
+      app,
+      Icon::GitMerge,
+      "Merge",
+      "ws-merge",
+      Look::Primary,
+    ));
+  }
+  if w.state != S::Dropped {
+    children.push(header_button(
+      app,
+      Icon::Pencil,
+      "",
+      "ws-rename",
+      Look::Flat,
+    ));
+  }
+  if !w.live && w.state != S::Dropped {
+    children.push(header_button(
+      app,
+      Icon::Trash2,
+      "Drop",
+      "ws-drop",
+      Look::Danger,
+    ));
+  }
+  children.push(header_button(app, Icon::Eraser, "", "ws-prune", Look::Flat));
+}
+
+fn p_lav() -> Color {
+  pal().lavender
 }
 
 /// One piece of the status line: its text, and the action that gives it
@@ -706,7 +867,7 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
     Rich::new().icon(Icon::Cpu, dim).bold(&s.model, c.text),
     "status:model",
     format!(
-      "**{}** via {}  ·  click or **Ctrl+M** to pick",
+      "**{}** via {}  ·  click or <kbd>Ctrl+M</kbd> to pick",
       s.model, s.provider
     ),
   ));
@@ -725,7 +886,7 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       .add(mode_name(s.mode), mode_color(s.mode)),
     "status:mode",
     format!(
-      "{}  ·  click to pick, **Shift+Tab** for the next mode",
+      "{}  ·  click to pick, <kbd>Shift+Tab</kbd> for the next mode",
       mode_tip(s.mode)
     ),
   ));
@@ -791,7 +952,7 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
     out.push(piece(
       Rich::new().icon(Icon::StickyNote, p.sky).add(&text, p.sky),
       "status:notes",
-      "What chook remembers here  ·  click or **Ctrl+Shift+M**".into(),
+      "What chook remembers here  ·  click or <kbd>Ctrl+Shift+M</kbd>".into(),
     ));
   }
   if let Some(server) = &m.server {
@@ -906,14 +1067,18 @@ pub fn status_line(m: &Model, theme: &Theme) -> Rich {
   r
 }
 
-/// The size of the Send/Stop button.
-const MORPH_W: f32 = 96.0;
+/// The size of the Send/Stop button: a square as tall as the one-line
+/// composer.
+const MORPH_W: f32 = 44.0;
 const MORPH_H: f32 = 41.6;
+/// The size of its icons.
+const MORPH_ICON: f32 = 19.0;
 
-/// The one button of the input row: Send while idle, Stop while the tab
-/// on show is at work. Between the two it morphs: the colour blends,
-/// the old face slides up and fades, the new one rises from below; a
-/// running Stop breathes.
+/// The one button of the input row, an icon only: Send while idle, Stop
+/// (a square) while the tab on show is at work. Between the two it
+/// morphs: the colour blends, the old icon slides up and fades, the new
+/// one rises from below; a running Stop breathes. gloomy centres a lone
+/// icon's ink in its box, so both sit in the middle of the button.
 fn send_stop(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
@@ -944,16 +1109,23 @@ fn send_stop(app: &App) -> Widget {
     style.active = BoxStyle::fill(mix(bg, c.text, 0.25)).with_radius(8.0);
   }
   set_bounds(&mut b, 0.0, 0.0, MORPH_W, MORPH_H);
-  let face = |icon: Icon, text: &str, color: Color, id: &str| {
-    let label = Rich::new().icon(icon, color).bold(text, color);
-    let mut l = label.label(15.0);
-    let (lw, lh) = match &l {
-      Widget::Label { width, height, .. } => (*width, *height),
-      _ => (60.0, 20.0),
-    };
-    if let Widget::Label { x, y, .. } = &mut l {
-      *x = ((MORPH_W - lw) * 0.5).round();
-      *y = ((MORPH_H - lh) * 0.5).round() + 1.0;
+  let face = |icon: Icon, color: Color, id: &str| {
+    // The icon's box over the whole button: gloomy centres the ink.
+    let mut l = ui::icon(icon, MORPH_ICON, color);
+    if let Widget::Label {
+      x,
+      y,
+      width,
+      height,
+      text_align,
+      ..
+    } = &mut l
+    {
+      *x = 0.0;
+      *y = 0.0;
+      *width = MORPH_W;
+      *height = MORPH_H;
+      *text_align = gloomy_core::widget::TextAlign::Center;
     }
     let mut holder = ui::container(
       Layout {
@@ -968,8 +1140,8 @@ fn send_stop(app: &App) -> Widget {
     ui::set_id(&mut holder, id);
     holder
   };
-  let send = face(Icon::SendHorizontal, "Send", c.background, "face:send");
-  let halt = face(Icon::Square, "Stop", c.text, "face:stop");
+  let send = face(Icon::SendHorizontal, c.background, "face:send");
+  let halt = face(Icon::Square, c.text, "face:stop");
   app.effect(
     "face:send",
     Effect::fade(1.0 - stop).shifted(0.0, -9.0 * stop),
@@ -1012,6 +1184,13 @@ fn composer(app: &App) -> Widget {
     }
     Tab::Main => "Message chook (Enter sends, Shift+Enter: new line)".into(),
     Tab::Helper(name) => format!("Message for {name} (Enter sends)"),
+    Tab::Workspace(name) => {
+      let short = m
+        .workspaces
+        .get(name)
+        .map_or(name.as_str(), |w| w.display_name());
+      format!("The next task for {short} (Enter resumes it)")
+    }
   };
   if let Widget::TextArea {
     placeholder: p,
@@ -1074,7 +1253,7 @@ fn elsewhere(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let who = match tab {
-    Tab::Main => "chook".to_string(),
+    Tab::Main | Tab::Workspace(_) => "chook".to_string(),
     Tab::Helper(n) => format!("helper {n}"),
   };
   let width = (app.size.x - 28.0).max(200.0);
@@ -1086,7 +1265,12 @@ fn elsewhere(app: &App) -> Option<Widget> {
     .add("  ", c.text)
     .bold(&req.verb, pal().khaki);
   if app.approval_focused() {
-    text = text.add("   y / n answer here", c.text_disabled);
+    text = text
+      .add("   ", c.text)
+      .kbd("Y", c.text_secondary)
+      .add(" ", c.text)
+      .kbd("N", c.text_secondary)
+      .add(" answer here", c.text_disabled);
   }
   let show = Rich::new()
     .icon(Icon::Eye, c.text_secondary)
@@ -1124,13 +1308,14 @@ pub fn transcript_list(items: Vec<Widget>, theme: &Theme) -> Widget {
   list
 }
 
-/// The session screen around `list` (the transcript, or the splash),
-/// with the side panel beside it when the memory or the workspaces are
-/// open.
+/// The session screen around `list` (the transcript, the splash or a
+/// workspace's view): the sessions' tab bar on top, the main column
+/// (header, view and memory panel, composer, status line) and the
+/// sidebar on the right.
 pub fn session(app: &App, list: Widget) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
-  // The transcript slides in from the side of a tab change.
+  // The view slides in from the side of a change in the sidebar.
   let shift = app.anim.borrow().value("tab-switch").unwrap_or(1.0);
   let mut body = ui::column(0.0, vec![list]);
   ui::set_flex(&mut body, 1.0);
@@ -1163,11 +1348,11 @@ pub fn session(app: &App, list: Widget) -> Widget {
   if let Some(e) = elsewhere(app) {
     body_children.push(e);
   }
-  if app.model.ready() {
+  if app.model.ready() && composer_shown(app) {
     body_children.push(composer(app));
   }
   body_children.push(status_bar(app));
-  let mut body = ui::container(
+  let mut main = ui::container(
     Layout {
       direction: Direction::Column,
       spacing: 10.0,
@@ -1178,7 +1363,27 @@ pub fn session(app: &App, list: Widget) -> Widget {
     BoxStyle::default(),
     body_children,
   );
-  ui::set_flex(&mut body, 1.0);
+  ui::set_flex(&mut main, 1.0);
+  let mut row = vec![main];
+  if let Some(side) = crate::view::sidebar::sidebar(app) {
+    row.push(side);
+  }
+  let mut row = ui::container(
+    Layout {
+      direction: Direction::Row,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    row,
+  );
+  ui::set_flex(&mut row, 1.0);
+  let mut children = Vec::new();
+  if let Some(t) = session_tabs(app) {
+    children.push(t);
+  }
+  children.push(row);
   let mut root = ui::container(
     Layout {
       direction: Direction::Column,
@@ -1187,10 +1392,19 @@ pub fn session(app: &App, list: Widget) -> Widget {
     },
     0.0,
     BoxStyle::fill(c.background),
-    vec![tab_bar(app), body],
+    children,
   );
   size_root(&mut root, app.size);
   root
+}
+
+/// The composer shows in the session's and the helpers' views, and in a
+/// finished workspace's, whose next task it takes.
+fn composer_shown(app: &App) -> bool {
+  match &app.model.tab {
+    Tab::Workspace(name) => app.model.workspace_resumable(name),
+    _ => true,
+  }
 }
 
 pub fn size_root(root: &mut Widget, size: Vec2) {
@@ -1686,10 +1900,11 @@ pub fn splash(app: &App) -> Widget {
       }
       children.push(ui::markdown(
         None,
-        "Type below and press **Enter**. **Shift+Enter** starts a new \
-         line, **Esc** stops a running answer, **Ctrl+M** picks the \
-         model, **Shift+Tab** the mode, **Ctrl+O** opens a saved \
-         conversation.",
+        "Type below and press <kbd>Enter</kbd>. <kbd>Shift+Enter</kbd> \
+         starts a new line, <kbd>Esc</kbd> stops a running answer, \
+         <kbd>Ctrl+M</kbd> picks the model, <kbd>Shift+Tab</kbd> the mode, \
+         <kbd>Ctrl+O</kbd> opens a saved conversation, <kbd>Ctrl+T</kbd> a \
+         new tab, <kbd>Ctrl+B</kbd> the sidebar.",
         small_md(theme, c.text_disabled, 12.5),
       ));
     }
@@ -1772,7 +1987,12 @@ pub fn chooser(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let width = (app.size.x - 80.0).clamp(280.0, 620.0);
-  let Screen::Choose { recent, error } = &app.screen else {
+  let Screen::Choose {
+    recent,
+    error,
+    here,
+  } = &app.screen
+  else {
     return Widget::container();
   };
   let mut children = vec![ui::spacer_fixed(40.0), mascot(app)];
@@ -1829,6 +2049,46 @@ pub fn chooser(app: &App) -> Widget {
   if let Some(e) = error {
     children.push(ui::label(e, 13.0, c.error));
   }
+  if let Some(dir) = here {
+    // A new tab: the folder of the tab it came from, again.
+    let name = dir
+      .file_name()
+      .map(|n| n.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    children.push(ui::spacer_fixed(4.0));
+    children.push(ui::row(
+      8.0,
+      36.0,
+      vec![
+        ui::icon_button(
+          Icon::FolderOpen,
+          &format!("{name} again"),
+          "here:open",
+          Look::Normal,
+          theme,
+        ),
+        ui::icon_button(
+          Icon::History,
+          &format!("Resume a conversation in {name}"),
+          "here:resume",
+          Look::Normal,
+          theme,
+        ),
+      ],
+    ));
+  }
+  if app.session_count() > 1 {
+    children.push(
+      hint_line(
+        &[
+          ("Ctrl+Tab", "back to the other tabs"),
+          ("Ctrl+W", "close this one"),
+        ],
+        theme,
+      )
+      .label(12.0),
+    );
+  }
   if !recent.is_empty() {
     children.push(ui::spacer_fixed(8.0));
     children.push(
@@ -1869,7 +2129,10 @@ pub fn chooser(app: &App) -> Widget {
     },
     0.0,
     BoxStyle::fill(c.background),
-    vec![centered(children, width)],
+    session_tabs(app)
+      .into_iter()
+      .chain([centered(children, width)])
+      .collect(),
   );
   size_root(&mut root, app.size);
   root
@@ -1882,8 +2145,13 @@ const FOLDED_LINES: usize = 14;
 /// Lines of a diff the approval card shows at most, unfolded.
 const UNFOLDED_LINES: usize = 600;
 
-/// A button of the approval card: an icon, a label and its key, with an
-/// eased hover.
+/// Text size of the approval card's buttons.
+const ANSWER_TEXT: f32 = 13.0;
+/// Height of the approval card's buttons.
+const ANSWER_H: f32 = 28.0;
+
+/// A compact button of the approval card: an icon, a label and its key
+/// as a keycap, with an eased hover.
 fn answer_button(
   app: &App,
   icon: Icon,
@@ -1892,14 +2160,33 @@ fn answer_button(
   action: &str,
   look: Look,
 ) -> Widget {
-  let label = if key.is_empty() {
-    ui::with_icon(icon, text)
-  } else {
-    format!("{}   {key}", ui::with_icon(icon, text))
+  let mut markup = format!("<size={ANSWER_TEXT}>{icon}  {}", ui::plain(text));
+  if !key.is_empty() {
+    markup.push_str("  ");
+    markup.push_str(&gloomy_core::kbd::markup(key));
+  }
+  markup.push_str("</size>");
+  let font = (look == Look::Primary).then(|| "bold".to_string());
+  let style = gloomy_core::rich_text::TextStyle {
+    font_family: font,
+    ..Default::default()
   };
-  let mut b = ui::button(&label, action, look, &app.theme);
+  let w = gloomy_core::rich_text::RichText::parse(&markup, style).width(16.0);
+  let mut b = ui::button_sized(
+    &markup,
+    action,
+    look,
+    &app.theme,
+    (w + 22.0).ceil(),
+    ANSWER_H,
+  );
   ui::ease_hover(&mut b, app.hover(action));
   b
+}
+
+/// A row of the approval card's buttons.
+fn answer_row(buttons: Vec<Widget>) -> Widget {
+  ui::row(6.0, ANSWER_H + 2.0, buttons)
 }
 
 /// The card of the approval on show, in the transcript of its tab
@@ -1981,7 +2268,7 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
   match stage {
     ApprovalStage::Choose if !req.choices.is_empty() => {
       // Several ways to say yes: one button each, keys 1 to 9.
-      let mut buttons = Vec::new();
+      let mut buttons: Vec<Widget> = Vec::new();
       for (i, choice) in req.choices.iter().enumerate() {
         let key = if i < 9 {
           (i + 1).to_string()
@@ -2003,7 +2290,7 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
           app,
           Icon::X,
           "No",
-          "n",
+          "N",
           "approve:n",
           Look::Normal,
         ));
@@ -2013,12 +2300,12 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
           app,
           Icon::Ban,
           "Deny",
-          "d",
+          "D",
           "approve:d",
           Look::Danger,
         ));
       }
-      children.push(ui::row(8.0, 34.0, buttons));
+      children.push(answer_row(buttons));
     }
     ApprovalStage::Choose => {
       if req.answers.contains(&Decision::Session) {
@@ -2027,8 +2314,10 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
         } else {
           format!("allows every {} this session", req.target)
         };
-        let mut r =
-          Rich::new().bold("s ", p.khaki).add(&what, c.text_secondary);
+        let mut r = Rich::new()
+          .kbd("S", p.khaki)
+          .add(" ", c.text)
+          .add(&what, c.text_secondary);
         if helper.is_none()
           && let Some(rule) = &req.session_rule
         {
@@ -2039,12 +2328,12 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
       let mut buttons = Vec::new();
       // For a helper, p is its session too: no rule in the config.
       let (session, session_key) = if helper.is_some() {
-        ("Its session", "s/p")
+        ("Its session", "S")
       } else {
-        ("Session", "s")
+        ("Session", "S")
       };
       for (d, icon, text, key, look) in [
-        (Decision::Yes, Icon::Check, "Yes", "y", Look::Primary),
+        (Decision::Yes, Icon::Check, "Yes", "Y", Look::Primary),
         (
           Decision::Session,
           Icon::CheckCheck,
@@ -2056,11 +2345,11 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
           Decision::Permanent,
           Icon::Infinity,
           "Always",
-          "p",
+          "P",
           Look::Normal,
         ),
-        (Decision::No, Icon::X, "No", "n", Look::Normal),
-        (Decision::Decline, Icon::Ban, "Deny", "d", Look::Danger),
+        (Decision::No, Icon::X, "No", "N", Look::Normal),
+        (Decision::Decline, Icon::Ban, "Deny", "D", Look::Danger),
       ] {
         if req.answers.contains(&d)
           && !(helper.is_some() && d == Decision::Permanent)
@@ -2069,7 +2358,7 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
           buttons.push(answer_button(app, icon, text, key, &action, look));
         }
       }
-      children.push(ui::row(8.0, 34.0, buttons));
+      children.push(answer_row(buttons));
     }
     ApprovalStage::ConfirmPermanent => {
       let rule = req.permanent_rule.clone().unwrap_or_default();
@@ -2084,28 +2373,24 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
         ),
         small_md(theme, c.text, 13.5),
       ));
-      children.push(ui::row(
-        8.0,
-        34.0,
-        vec![
-          answer_button(
-            app,
-            Icon::Infinity,
-            "Add the rule",
-            "Enter",
-            "approve:confirm",
-            Look::Primary,
-          ),
-          answer_button(
-            app,
-            Icon::Undo2,
-            "Back",
-            "Esc",
-            "approve:back",
-            Look::Normal,
-          ),
-        ],
-      ));
+      children.push(answer_row(vec![
+        answer_button(
+          app,
+          Icon::Infinity,
+          "Add the rule",
+          "Enter",
+          "approve:confirm",
+          Look::Primary,
+        ),
+        answer_button(
+          app,
+          Icon::Undo2,
+          "Back",
+          "Esc",
+          "approve:back",
+          Look::Normal,
+        ),
+      ]));
     }
     ApprovalStage::Reason => {
       let mut area = Widget::text_area(REASON_ID);
@@ -2124,34 +2409,32 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
         *value = app.reason.clone();
       }
       children.push(area);
-      children.push(ui::row(
-        8.0,
-        34.0,
-        vec![
-          answer_button(
-            app,
-            Icon::Ban,
-            "Deny",
-            "Enter",
-            "approve:confirm",
-            Look::Danger,
-          ),
-          answer_button(
-            app,
-            Icon::Undo2,
-            "Back",
-            "Esc",
-            "approve:back",
-            Look::Normal,
-          ),
-        ],
-      ));
+      children.push(answer_row(vec![
+        answer_button(
+          app,
+          Icon::Ban,
+          "Deny",
+          "Enter",
+          "approve:confirm",
+          Look::Danger,
+        ),
+        answer_button(
+          app,
+          Icon::Undo2,
+          "Back",
+          "Esc",
+          "approve:back",
+          Look::Normal,
+        ),
+      ]));
     }
   }
   let mut foot = if focused {
     Rich::new()
       .icon(Icon::Keyboard, c.text_disabled)
-      .add("keys answer  ·  Esc stops the turn", c.text_disabled)
+      .add("keys answer  ·  ", c.text_disabled)
+      .kbd("Esc", c.text_secondary)
+      .add(" stops the turn", c.text_disabled)
   } else {
     Rich::new()
       .icon(Icon::Keyboard, p.lavender)
@@ -2261,10 +2544,15 @@ pub fn popover(app: &App) -> Option<(Widget, f32, Placement)> {
   }
 }
 
-/// A popover's title: an icon and a name, with a hint on the right.
-fn popover_title(icon: Icon, title: &str, hint: &str, theme: &Theme) -> Widget {
+/// A popover's title: an icon and a name, with its keys on the right.
+fn popover_title(
+  icon: Icon,
+  title: &str,
+  keys: &[(&str, &str)],
+  theme: &Theme,
+) -> Widget {
   let c = &theme.colors;
-  let mut hint = ui::label(hint, 11.5, c.text_disabled);
+  let mut hint = hint_line(keys, theme).label(11.5);
   ui::set_flex(&mut hint, 0.0);
   ui::row(
     6.0,
@@ -2364,7 +2652,12 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   let mut children = vec![popover_title(
     Icon::Cpu,
     "Model",
-    "↑↓ model  ·  ←→ effort  ·  Enter  ·  $ per M tokens in / out",
+    &[
+      ("↑↓", "model"),
+      ("←→", "effort"),
+      ("Enter", ""),
+      ("", "$ per M tokens in / out"),
+    ],
     theme,
   )];
   if picker.loading && m.models.is_empty() {
@@ -2475,7 +2768,12 @@ pub fn effort_popover(app: &App, inner: f32) -> Widget {
   ui::column(
     8.0,
     vec![
-      popover_title(Icon::Gauge, "Effort", "←→ or drag  ·  Esc", theme),
+      popover_title(
+        Icon::Gauge,
+        "Effort",
+        &[("←→", "or drag"), ("Esc", "")],
+        theme,
+      ),
       Rich::new()
         .add("How hard ", c.text_secondary)
         .bold(model, c.text)
@@ -2498,7 +2796,7 @@ pub fn mode_popover(app: &App, inner: f32) -> Widget {
   let mut children = vec![popover_title(
     Icon::Shield,
     "Mode",
-    "↑↓  ·  Enter  ·  Shift+Tab",
+    &[("↑↓", ""), ("Enter", ""), ("Shift+Tab", "next")],
     theme,
   )];
   for (i, mode) in crate::model::MODES.into_iter().enumerate() {
@@ -2547,7 +2845,7 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   let mut children = vec![popover_title(
     Icon::History,
     "Conversations",
-    "↑↓  ·  Enter resumes  ·  Esc",
+    &[("↑↓", ""), ("Enter", "resumes"), ("Esc", "")],
     theme,
   )];
   match list {
@@ -2635,32 +2933,36 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   ui::column(6.0, children)
 }
 
-/// The width the side panel takes (with its gap), 0 when it is closed.
-pub fn panel_width(app: &App) -> f32 {
-  let (share, max) = match &app.model.dialog {
-    Some(Dialog::Memory(_)) => (0.46, 620.0),
-    Some(Dialog::Workspaces(_)) => (0.58, 760.0),
-    _ => return 0.0,
-  };
-  (app.size.x * share).clamp(380.0, max) + 12.0
+/// The width the sidebar takes, 0 when it is hidden.
+pub fn sidebar_width(app: &App) -> f32 {
+  if app.sidebar_shown() {
+    app.settings.sidebar_width
+  } else {
+    0.0
+  }
 }
 
-/// The side panel beside the transcript: the memory or the workspaces,
-/// with a title and a close button. It slides in from the right.
+/// The width the side panel takes (with its gap), 0 when it is closed.
+pub fn panel_width(app: &App) -> f32 {
+  if !matches!(&app.model.dialog, Some(Dialog::Memory(_))) {
+    return 0.0;
+  }
+  let room = app.size.x - sidebar_width(app);
+  (room * 0.46).clamp(340.0, 620.0) + 12.0
+}
+
+/// The side panel beside the transcript: the memory, with a title and a
+/// close button. It slides in from the right.
 fn panel(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let (icon, title) = match &app.model.dialog {
     Some(Dialog::Memory(_)) => (Icon::Brain, "Memory"),
-    Some(Dialog::Workspaces(_)) => (Icon::FolderGit2, "Workspaces"),
     _ => return None,
   };
   let width = panel_width(app) - 12.0;
   let inner = width - 32.0;
-  let body = match &app.model.dialog {
-    Some(Dialog::Memory(_)) => memory_dialog(app, inner),
-    _ => workspaces_dialog(app, inner),
-  };
+  let body = memory_dialog(app, inner);
   let mut close =
     header_button(app, Icon::PanelRightClose, "", "panel:close", Look::Flat);
   ui::set_flex(&mut close, 0.0);
@@ -3007,11 +3309,17 @@ fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
     SubmitMode::CtrlEnter,
     theme,
   ));
-  children.push(ui::label(
-    "Tab moves between the fields  ·  Ctrl+Enter saves  ·  Esc goes back",
-    12.0,
-    c.text_disabled,
-  ));
+  children.push(
+    hint_line(
+      &[
+        ("Tab", "moves between the fields"),
+        ("Ctrl+Enter", "saves"),
+        ("Esc", "goes back"),
+      ],
+      theme,
+    )
+    .label(12.0),
+  );
   children.push(ui::row_end(
     8.0,
     34.0,
@@ -3023,164 +3331,63 @@ fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
   ui::column(8.0, children)
 }
 
-/// The workspace manager: the workspaces with their state, repositories,
-/// branch, commits ahead and behind, changes, size and age; the
-/// highlighted one with its files per repository; and the actions.
-pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
+/// A workspace's view, in place of a transcript: what it was asked to
+/// do, its repositories with branch, commits ahead and behind, changes
+/// and files, and the question its header's actions ask (drop, prune).
+/// A finished one takes its next task in the composer below.
+pub fn workspace_page(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let p = pal();
-  let Some(Dialog::Workspaces(view)) = &app.model.dialog else {
-    return Widget::container();
-  };
+  let room = app.size.x - sidebar_width(app) - panel_width(app) - 28.0;
+  let inner = (room - 40.0).clamp(280.0, 900.0);
   let mut children = Vec::new();
-  let Some(list) = &view.list else {
+  let Some(d) = app.model.shown_workspace() else {
     children.push(
       Rich::new()
         .icon(Icon::LoaderCircle, c.info)
-        .add("looking at the workspaces…", c.text_secondary)
+        .add("looking at the workspace…", c.text_secondary)
         .label(13.0),
     );
-    return ui::column(8.0, children);
+    return page(children);
   };
-  if let Some(why) = &list.unavailable {
-    children.push(ui::markdown(
-      Some("ws-off".into()),
-      &format!("{} No workspaces here: {why}", Icon::FolderGit2),
-      small_md(theme, c.text_secondary, 13.5),
-    ));
-    return ui::column(8.0, children);
-  }
-  if !list.repos.is_empty() {
+  let list = app.model.workspaces.list.as_ref();
+  if let Some(l) = list.filter(|l| !l.repos.is_empty()) {
     children.push(
       Rich::new()
         .add("repositories, in merge order: ", c.text_disabled)
-        .add(&list.repos.join(", "), c.text_secondary)
+        .add(&l.repos.join(", "), c.text_secondary)
         .label(12.5),
     );
   }
-  if list.workspaces.is_empty() {
-    children.push(ui::markdown(
-      Some("ws-empty".into()),
-      &format!(
-        "{} No helper workspaces yet. The model hatches helpers for work \
-         that can run on its own.",
-        Icon::Egg
-      ),
-      small_md(theme, c.text_secondary, 13.0),
-    ));
-  }
-  let now = app.now_secs();
-  let max_rows = ((app.size.y - 470.0) / 30.0).clamp(3.0, 9.0) as usize;
-  let start = view
-    .selected
-    .saturating_sub(max_rows / 2)
-    .min(list.workspaces.len().saturating_sub(max_rows));
-  for (i, w) in list
-    .workspaces
-    .iter()
-    .enumerate()
-    .skip(start)
-    .take(max_rows)
-  {
-    let repos: Vec<&str> = w.repos.iter().map(|r| r.name.as_str()).collect();
-    let ahead: u64 = w.repos.iter().filter_map(|r| r.ahead).sum();
-    let behind: u64 = w.repos.iter().filter_map(|r| r.behind).sum();
-    let mut pieces = vec![
-      (
-        6.0,
-        ui::icon(state_icon(w.state), 13.0, state_color(w.state, theme)),
-      ),
-      (
-        24.0,
-        ui::label_in(
-          &ui::fit(w.display_name(), FontFace::SansBold, 13.5, inner * 0.17),
-          13.5,
-          c.text,
-          Some("bold"),
-        ),
-      ),
-      (
-        inner * 0.21,
-        ui::label(state_name(w.state), 12.0, state_color(w.state, theme)),
-      ),
-      (
-        inner * 0.32,
-        ui::label(
-          &ui::fit(&repos.join(", "), FontFace::Sans, 12.0, inner * 0.13),
-          12.0,
-          c.text_secondary,
-        ),
-      ),
-      (
-        inner * 0.46,
-        ui::label(
-          &ui::fit(&w.branch, FontFace::Sans, 12.0, inner * 0.15),
-          12.0,
-          c.text_disabled,
-        ),
-      ),
-    ];
-    if w.state != chook_protocol::HelperState::Dropped {
-      pieces.push((
-        inner * 0.62,
-        Rich::new()
-          .add(&format!("↑{ahead}"), p.sky)
-          .add(" ", c.text)
-          .add(
-            &format!("↓{behind}"),
-            if behind > 0 { p.orange } else { p.grey62 },
-          )
-          .label(12.0),
-      ));
-      pieces.push((inner * 0.71, diffstat(w.added, w.removed).label(12.0)));
-    }
-    if let Some(b) = w.disk_bytes {
-      pieces.push((inner * 0.82, ui::label(&bytes(b), 12.0, c.text_secondary)));
-    }
-    if let Some(t) = rfc3339_secs(&w.created) {
-      pieces.push((
-        inner * 0.92,
-        ui::label(&age(now - t), 12.0, c.text_disabled),
-      ));
-    }
-    children.push(ui::clickable_row(
-      inner,
-      28.0,
-      pieces,
-      &format!("ws:{i}"),
-      i == view.selected,
-      theme,
-    ));
-  }
-  let Some(w) = view.selected() else {
-    let prune =
-      ui::icon_button(Icon::Eraser, "Prune", "ws-prune", Look::Normal, theme);
-    children.push(ui::row_end(8.0, 34.0, vec![prune]));
-    return ui::column(8.0, children);
-  };
-  // The highlighted workspace in full (once workspaces/get answered).
-  let d = view
-    .details
-    .as_ref()
-    .filter(|d| d.name == w.name)
-    .unwrap_or(w);
   let mut head = Rich::new().bold(d.display_name(), p.lavender);
   if d.short_name.is_some() {
     head = head.add(&format!("  ({})", d.name), c.text_disabled);
   }
-  if let Some(m) = &d.model {
-    head = head.add("  ·  ", c.text_disabled).add(m, c.text_secondary);
+  head = head
+    .add("  ·  ", c.text_disabled)
+    .add(&format!("branch {}", d.branch), c.text_secondary);
+  if let Some(b) = d.disk_bytes {
+    head = head
+      .add("  ·  ", c.text_disabled)
+      .add(&bytes(b), c.text_secondary);
+  }
+  if let Some(t) = rfc3339_secs(&d.created) {
+    head = head
+      .add("  ·  ", c.text_disabled)
+      .add(&format!("{} ago", age(app.now_secs() - t)), c.text_disabled);
   }
   if d.live {
     head = head.add("  ·  ", c.text_disabled).add("at work", c.info);
   }
   children.push(head.label(14.0));
   let task = d.last_task.as_deref().unwrap_or(&d.task);
-  children.push(ui::label(
-    &ui::fit(task, FontFace::Sans, 13.0, inner),
-    13.0,
-    c.text,
+  let mut s = small_md(theme, c.text, 14.0);
+  s.emphasis = Some(p.sand);
+  children.push(ui::markdown(
+    Some("ws-task".into()),
+    &format!("*Task:* {task}"),
+    s,
   ));
   if let Some(e) = &d.error {
     children.push(ui::label(
@@ -3191,7 +3398,9 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
   }
   let mut file_rows = 0;
   for r in &d.repos {
-    let mut line = Rich::new().bold(&r.name, c.text);
+    let mut line = Rich::new()
+      .icon(Icon::GitBranch, c.text_disabled)
+      .bold(&r.name, c.text);
     if let Some(into) = &r.into {
       line = line.add(&format!("  → {into}"), c.text_secondary);
     }
@@ -3214,8 +3423,8 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
         .add("  ·  merged ", c.text_disabled)
         .add(m.get(..10).unwrap_or(m), p.lavender);
     }
-    children.push(line.label(12.5));
-    let shown = 6usize.saturating_sub(file_rows).max(2);
+    children.push(line.label(13.0));
+    let shown = 12usize.saturating_sub(file_rows).max(3);
     for f in r.files.iter().take(shown) {
       let stat = match (f.added, f.removed) {
         (Some(a), Some(rm)) => diffstat(Some(a), Some(rm)),
@@ -3223,18 +3432,18 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
       };
       children.push(ui::clickable_row(
         inner,
-        20.0,
+        22.0,
         vec![
           (
-            18.0,
+            22.0,
             ui::label_in(
-              &ui::fit(&f.path, FontFace::Mono, 12.0, inner * 0.7),
-              12.0,
+              &ui::fit(&f.path, FontFace::Mono, 12.5, inner * 0.7),
+              12.5,
               c.text_secondary,
               Some("mono"),
             ),
           ),
-          (inner * 0.78, stat.label(12.0)),
+          (inner * 0.78, stat.label(12.5)),
         ],
         "",
         false,
@@ -3250,153 +3459,78 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
       ));
     }
   }
-  use chook_protocol::HelperState as S;
-  let finished =
-    matches!(d.state, S::Done | S::Failed | S::Timeout | S::Interrupted);
-  match &view.stage {
-    crate::model::WorkspaceStage::List => {
-      let mut buttons = Vec::new();
-      if d.this_session {
-        buttons.push(ui::icon_button(
-          Icon::Eye,
-          "Watch",
-          "ws-watch",
-          Look::Normal,
-          theme,
-        ));
-      }
-      if matches!(d.state, S::Done | S::Interrupted) {
-        buttons.push(ui::icon_button(
-          Icon::GitMerge,
-          "Merge",
-          "ws-merge",
-          Look::Primary,
-          theme,
-        ));
-      }
-      if finished {
-        buttons.push(ui::icon_button(
-          Icon::Play,
-          "Resume",
-          "ws-resume",
-          Look::Normal,
-          theme,
-        ));
-      }
-      if d.state != S::Dropped {
-        buttons.push(ui::icon_button(
-          Icon::Pencil,
-          "",
-          "ws-rename",
-          Look::Flat,
-          theme,
-        ));
-      }
-      if !d.live && d.state != S::Dropped {
-        buttons.push(ui::icon_button(
-          Icon::Trash2,
-          "Drop",
-          "ws-drop",
-          Look::Danger,
-          theme,
-        ));
-      }
-      buttons.push(ui::icon_button(
-        Icon::Eraser,
-        "",
-        "ws-prune",
-        Look::Flat,
-        theme,
-      ));
-      children.push(ui::row_end(8.0, 34.0, buttons));
-    }
-    crate::model::WorkspaceStage::ConfirmDrop(name) => {
-      children.push(ui::markdown(
-        Some("ws-ask".into()),
-        &format!(
-          "Drop **{name}**? Its folder and its memory notes are deleted; \
-           whatever was not merged is gone."
-        ),
-        small_md(theme, c.text, 13.5),
-      ));
-      children.push(ui::row_end(
-        8.0,
-        34.0,
-        vec![
-          ui::icon_button(Icon::Undo2, "Keep", "ws-back", Look::Normal, theme),
-          ui::icon_button(
-            Icon::Trash2,
-            "Drop",
-            "ws-confirm",
-            Look::Danger,
-            theme,
-          ),
-        ],
-      ));
-    }
-    crate::model::WorkspaceStage::ConfirmPrune => {
-      children.push(ui::markdown(
-        Some("ws-ask".into()),
-        "Prune? Every **merged** workspace is deleted and dropped ones are \
-         forgotten. Workspaces that are not merged stay.",
-        small_md(theme, c.text, 13.5),
-      ));
-      children.push(ui::row_end(
-        8.0,
-        34.0,
-        vec![
-          ui::icon_button(Icon::Undo2, "Keep", "ws-back", Look::Normal, theme),
-          ui::icon_button(
-            Icon::Eraser,
-            "Prune",
-            "ws-confirm",
-            Look::Danger,
-            theme,
-          ),
-        ],
-      ));
-    }
-    crate::model::WorkspaceStage::Rename(_)
-    | crate::model::WorkspaceStage::Resume(_) => {
-      let rename =
-        matches!(view.stage, crate::model::WorkspaceStage::Rename(_));
-      let mut field = Widget::text_area(WS_FIELD_ID);
-      if let Widget::TextArea {
-        placeholder,
-        max_lines,
-        style,
-        value,
-        ..
-      } = &mut field
-      {
-        *placeholder = if rename {
-          "a new short name: letters, digits and dashes".into()
-        } else {
-          "what the helper should do next (Enter sends)".into()
-        };
-        *max_lines = if rename { 1 } else { 4 };
-        *style = TextAreaStyle::from_theme(theme);
-        style.padding = 8.0;
-        *value = app.ws_text.clone();
-      }
-      children.push(field);
-      children.push(ui::row_end(
-        8.0,
-        34.0,
-        vec![
-          ui::icon_button(Icon::Undo2, "Back", "ws-back", Look::Normal, theme),
-          ui::icon_button(
-            if rename { Icon::Pencil } else { Icon::Play },
-            if rename { "Rename" } else { "Resume" },
-            "ws-confirm",
-            Look::Primary,
-            theme,
-          ),
-        ],
-      ));
-    }
+  if let Some(summary) = d.summary.as_deref().filter(|s| !s.is_empty()) {
+    children.push(ui::markdown(
+      Some("ws-summary".into()),
+      summary,
+      small_md(theme, c.text_secondary, 13.0),
+    ));
   }
-  ui::column(6.0, children)
+  let ask = match &app.model.workspaces.stage {
+    WorkspaceStage::ConfirmDrop(name) => Some((
+      format!(
+        "Drop **{name}**? Its folder and its memory notes are deleted; \
+         whatever was not merged is gone."
+      ),
+      Icon::Trash2,
+      "Drop",
+    )),
+    WorkspaceStage::ConfirmPrune => Some((
+      "Prune? Every **merged** workspace is deleted and dropped ones are \
+       forgotten. Workspaces that are not merged stay."
+        .to_string(),
+      Icon::Eraser,
+      "Prune",
+    )),
+    _ => None,
+  };
+  if let Some((text, icon, verb)) = ask {
+    let card_children = vec![
+      ui::markdown(Some("ws-ask".into()), &text, small_md(theme, c.text, 13.5)),
+      ui::row(
+        8.0,
+        34.0,
+        vec![
+          ui::icon_button(icon, verb, "ws-confirm", Look::Danger, theme),
+          ui::icon_button(Icon::Undo2, "Keep", "ws-back", Look::Normal, theme),
+          hint_line(&[("Enter", verb), ("Esc", "keep")], theme).label(12.0),
+        ],
+      ),
+    ];
+    children.push(card(
+      BoxStyle::fill(mix(c.surface, c.background, 0.25))
+        .with_radius(12.0)
+        .with_border(mix(c.border, c.warning, 0.5), 1.5),
+      card_children,
+    ));
+  } else if app.model.workspace_resumable(&d.name) {
+    children.push(
+      hint_line(&[("Enter", "in the message field resumes it")], theme)
+        .label(12.0),
+    );
+  }
+  page(children)
+}
+
+/// A page of a view: its children in a padded column at the top.
+fn page(children: Vec<Widget>) -> Widget {
+  let mut col = ui::container(
+    Layout {
+      direction: Direction::Column,
+      spacing: 8.0,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    14.0,
+    BoxStyle::default(),
+    children,
+  );
+  ui::set_flex(&mut col, 1.0);
+  if let Widget::Container { scrollable, id, .. } = &mut col {
+    *scrollable = true;
+    *id = Some("ws-page".into());
+  }
+  col
 }
 
 /// The modal style for a dialog `width` wide.

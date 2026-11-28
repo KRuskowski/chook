@@ -63,6 +63,11 @@ pub struct Engine {
   answers: HashMap<u64, (f64, String)>,
   state: State,
   rng: u64,
+  /// The project folder it reports.
+  root: String,
+  /// How long its pauses are, as a share of the scripts' (a second
+  /// session in the recording goes faster).
+  pace: f64,
 }
 
 fn response(id: &Value, result: Value) -> Value {
@@ -86,6 +91,15 @@ fn notes(text: &str) -> Value {
 }
 
 impl Engine {
+  /// An engine for the project at `root` (as the user knows the path)
+  /// whose pauses take `pace` of the time the scripts say.
+  pub fn at(root: &str, pace: f64) -> Engine {
+    let mut e = Engine::new();
+    e.root = root.to_string();
+    e.pace = pace;
+    e
+  }
+
   pub fn new() -> Engine {
     Engine {
       scripts: Vec::new(),
@@ -102,6 +116,8 @@ impl Engine {
         helper_state: "running",
       },
       rng: 7,
+      root: ROOT.into(),
+      pace: 1.0,
     }
   }
 
@@ -118,8 +134,8 @@ impl Engine {
         Step::Send(response(&id, self.initialized())),
         Step::Send(event(json!({
           "type": "session_started", "resumed": false, "messages": 0,
-          "notes": [format!("agent mode · root {ROOT} · ask · Landlock \
-                             fully enforced (ABI 7)")]}))),
+          "notes": [format!("agent mode · root {} · ask · Landlock \
+                             fully enforced (ABI 7)", self.root)]}))),
       ],
       "turn/send" => {
         let text = params["text"].as_str().unwrap_or_default().to_string();
@@ -225,7 +241,7 @@ impl Engine {
           break;
         };
         match step {
-          Step::Wait(secs) => script.at += secs,
+          Step::Wait(secs) => script.at += secs * self.pace,
           Step::Send(v) => out.push(checked(v)),
           Step::Await(id) => match self.answers.get(&id) {
             Some((t, _)) => script.at = script.at.max(*t),
@@ -274,7 +290,7 @@ impl Engine {
                        "reasoning": true, "helper_approvals": true},
       "models": self.models(),
       "status": self.status(),
-      "sandbox": {"root": ROOT, "locked": true,
+      "sandbox": {"root": self.root, "locked": true,
                   "lock": "Landlock fully enforced (ABI 7)",
                   "network": "network: TCP only to the provider",
                   "helpers": true},
@@ -661,7 +677,13 @@ impl Engine {
   }
 
   fn workspace_list(&self) -> Value {
-    json!({"workspaces": self.workspaces(false), "repos": ["api", "web"],
+    // Only the coop project has workspaces.
+    let list = if self.root == ROOT {
+      self.workspaces(false)
+    } else {
+      Vec::new()
+    };
+    json!({"workspaces": list, "repos": ["api", "web"],
            "workspaces_dir": "~/.local/share/chook/workspaces"})
   }
 

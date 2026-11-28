@@ -4,7 +4,7 @@
 
 An AI assistant that works on your files, in a window or in the terminal, with any OpenAI-compatible API and with Claude.
 
-<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed while the chick pecks and answered with formatted text and a highlighted code block, a change approved on a card in the conversation, the effort meter and the modes opening right on the status line, a helper agent working live in its own tab and its merge reviewed there, the memory and the helper workspaces in a side panel, the model picker with tiers, effort levels and prices, and a parting chicken fact" width="840"></p>
+<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed while the chick pecks and answered with formatted text and a highlighted code block, a change approved on a card in the conversation with compact buttons that show their keys, a helper agent starting and the sidebar coming out with it, the helper watched live from its sidebar entry and its merge reviewed there, a workspace of an earlier conversation with its files, a second session opened in a new tab whose question pops up while the first tab is on show, answered there and the tab closed, and a parting chicken fact" width="840"></p>
 
 <p align="center"><img src="docs/assets/demo.gif" alt="chook in the terminal: a streamed answer with a code block, fixing a failing test after a look at the diff, a helper agent pecking away in the helper panel and answering a message, merging its work from /workspaces, the model remembering a preference, and a chicken fact" width="840"></p>
 

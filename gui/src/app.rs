@@ -8,10 +8,17 @@
 //! connection and sends what the model puts in its outbox.
 //!
 //! Choices are made inline: an approval is a card in the transcript of
-//! its tab, the model, effort, mode and conversations open as popovers
-//! next to what opened them, the memory and the workspaces as a panel
-//! beside the transcript, and a helper's new name in its header. Only
-//! dropping a helper asks in a modal dialog.
+//! its view, the model, effort, mode and conversations open as popovers
+//! next to what opened them, the memory as a panel beside the
+//! transcript, and a helper's new name in its header. The sidebar on
+//! the right lists the session's agents and workspaces; a click shows
+//! one. Only dropping a helper and closing a busy tab ask in a modal
+//! dialog.
+//!
+//! Several sessions (tabs, each its own folder and `chook serve`) share
+//! the window: the one on show lives in the app's fields, the others
+//! are parked (`sessions.rs`) and keep taking in what their engines
+//! send.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +48,8 @@ use crate::model::{
   ApprovalStage, Dialog, Incoming, MODES, Model, Tab, WorkspaceStage,
 };
 use crate::motion;
+use crate::start::Settings;
+pub use crate::start::TabsMode;
 use crate::transcript::{Entry, Transcript};
 use crate::view::{
   self, APPROVAL_ID, COMPOSER_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
@@ -48,13 +57,19 @@ use crate::view::{
   WS_FIELD_ID,
 };
 
+mod sessions;
+
+pub use sessions::TabInfo;
+
 /// Which screen is up.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
-  /// Choosing a project folder.
+  /// Choosing a project folder: the recent ones, and for a new tab the
+  /// folder of the tab it was opened from (`here`).
   Choose {
     recent: Vec<PathBuf>,
     error: Option<String>,
+    here: Option<PathBuf>,
   },
   /// A session with `chook serve` (starting, running or failed).
   Session,
@@ -139,15 +154,49 @@ pub struct App {
   tab_direction: f32,
   /// Seconds the clock showed when the running turn began.
   turn_started: Option<f64>,
+  /// When each running helper of this session was first seen running.
+  helper_started: HashMap<String, f64>,
+  /// Open the saved conversations once chook is ready (a new tab that
+  /// resumes one).
+  resume_after_start: bool,
+  /// The sidebar showed itself for this session's first helper.
+  auto_shown: bool,
+  /// The approval of this session last announced while it was parked.
+  alerted: Option<(u64, Option<String>)>,
+  /// The id of the session on show.
+  session_id: u64,
+
+  // Shared by every session.
+  /// The sessions, in tab order; the one on show has nothing parked.
+  sessions: Vec<sessions::SessionSlot>,
+  next_session_id: u64,
+  /// The app's settings (tab bar, sidebar); the glue saves them when
+  /// `settings_changed` is set.
+  pub settings: Settings,
+  pub settings_changed: bool,
+  /// The recently opened folders, for the start screen of a new tab.
+  pub recent: Vec<PathBuf>,
+  /// Sessions closed since the glue last looked: their last requests
+  /// (shutdown) to send before their process is closed.
+  closed: Vec<(u64, Vec<Request>)>,
+  /// Closing this session waits for a yes (a turn or helpers run).
+  confirm_close: Option<u64>,
+  /// The sidebar's width when a drag of its edge began, and where.
+  sidebar_drag: Option<(f32, f32)>,
+  /// The text the toasts of a parked session start with, while it takes
+  /// in lines.
+  toast_prefix: Option<String>,
 }
 
 impl App {
   /// The start screen, with the recent folders.
   pub fn choose(size: Vec2, recent: Vec<PathBuf>) -> App {
     let mut app = App::empty(size);
+    app.recent = recent.clone();
     app.screen = Screen::Choose {
       recent,
       error: None,
+      here: None,
     };
     app.interaction.focused_id = Some(PATH_ID.into());
     app
@@ -174,8 +223,19 @@ impl App {
       ("ctrl+shift+tab", "prev-tab"),
       ("ctrl+page_down", "next-tab"),
       ("ctrl+page_up", "prev-tab"),
+      ("ctrl+t", "new-tab"),
+      ("ctrl+w", "close-tab"),
+      ("ctrl+b", "sidebar"),
     ] {
       shortcuts.bind(chord, action).expect("valid chord");
+    }
+    for n in 1..=9 {
+      let action = format!("entry:{}", n - 1);
+      for m in ["ctrl", "alt"] {
+        shortcuts
+          .bind(&format!("{m}+{n}"), &action)
+          .expect("valid chord");
+      }
     }
     let anim = Animator::new();
     let mut toasts = ToastQueue::new();
@@ -219,6 +279,20 @@ impl App {
       last_tab: Tab::Main,
       tab_direction: 1.0,
       turn_started: None,
+      helper_started: HashMap::new(),
+      resume_after_start: false,
+      auto_shown: false,
+      alerted: None,
+      session_id: 1,
+      sessions: vec![sessions::SessionSlot::active(1)],
+      next_session_id: 2,
+      settings: Settings::default(),
+      settings_changed: false,
+      recent: Vec::new(),
+      closed: Vec::new(),
+      confirm_close: None,
+      sidebar_drag: None,
+      toast_prefix: None,
     }
   }
 
@@ -238,26 +312,43 @@ impl App {
     self.list_tab = None;
     self.ui = Widget::container();
     self.overlay = None;
-    self.interaction = InteractionState::default();
+    // The interaction state is shared by the sessions: only what was
+    // this session's goes.
+    self.interaction.text_selections.clear();
+    self.interaction.list_selections.clear();
     self.interaction.focused_id = Some(COMPOSER_ID.into());
     self.asked = None;
     self.active_card = None;
     self.popover_anchor = None;
+    self.helper_started.clear();
+    self.auto_shown = false;
+    self.alerted = None;
+    self.last_tab = Tab::Main;
   }
 
-  /// Back to the folder choice, with `error` if starting failed.
+  /// Back to the folder choice in this session, with `error` if
+  /// starting failed. The other sessions stay as they are.
   pub fn back_to_choice(
     &mut self,
     recent: Vec<PathBuf>,
     error: Option<String>,
   ) {
-    let size = self.size;
-    let reduced = self.anim.get_mut().reduced_motion();
-    *self = App::choose(size, recent);
-    self.set_reduced_motion(reduced);
-    if let Screen::Choose { error: e, .. } = &mut self.screen {
-      *e = error;
-    }
+    self.recent = recent.clone();
+    let here = None;
+    self.reset_session(Screen::Choose {
+      recent,
+      error,
+      here,
+    });
+  }
+
+  /// This session back to `screen` with nothing in it.
+  fn reset_session(&mut self, screen: Screen) {
+    let mut fresh = sessions::Parked::new(self.session_id, screen);
+    self.swap_session(&mut fresh);
+    self.interaction.focused_id = Some(PATH_ID.into());
+    self.ui = Widget::container();
+    self.overlay = None;
   }
 
   /// The requests to send to the server.
@@ -265,11 +356,14 @@ impl App {
     self.model.take_outbox()
   }
 
-  /// Takes in what the reader threads delivered.
+  /// Takes in what the reader threads delivered for the session on
+  /// show (see [`pump_session`](Self::pump_session) for any session).
   pub fn pump(&mut self, incoming: impl IntoIterator<Item = Incoming>) {
+    let was_ready = self.model.ready();
     for i in incoming {
       self.model.handle(i);
     }
+    let prefix = self.toast_prefix.clone().unwrap_or_default();
     for (kind, text) in self.model.take_notices() {
       let (k, secs, icon) = match kind {
         NoticeKind::Note => (ToastKind::Info, 4.0, ui_icon::Info),
@@ -279,10 +373,22 @@ impl App {
         }
         NoticeKind::Error => (ToastKind::Error, 10.0, ui_icon::OctagonAlert),
       };
-      self.toasts.push(format!("{icon}  {text}"), k, secs);
+      self.toasts.push(format!("{icon}  {prefix}{text}"), k, secs);
     }
     if let Some(text) = self.model.composer_refill.take() {
       self.composer = text;
+    }
+    // The first helper of the session brings the sidebar out.
+    if !self.model.helpers.is_empty() && !self.auto_shown {
+      self.auto_shown = true;
+      if !self.settings.sidebar {
+        self.settings.sidebar = true;
+        self.anim.get_mut().remove("sidebar-in");
+      }
+    }
+    if !was_ready && self.model.ready() && self.resume_after_start {
+      self.resume_after_start = false;
+      self.shortcut("sessions");
     }
     self.sync_asked();
   }
@@ -424,6 +530,29 @@ impl App {
         self.tooltips.set(action, tip);
       }
     }
+    if self.sidebar_shown() {
+      // The entries' buttons and keys.
+      for i in 0..self.model.targets().len() {
+        if i < 9 {
+          let key = format!("Show it <kbd>Ctrl+{}</kbd>", i + 1);
+          self.tooltips.set(format!("side:{i}"), key);
+        }
+        for (verb, _) in self.entry_actions(i) {
+          self
+            .tooltips
+            .set(format!("side-act:{verb}:{i}"), verb_tip(verb));
+        }
+      }
+    }
+    for (i, t) in self.tabs().into_iter().enumerate() {
+      let dir = t
+        .dir
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "a folder to choose".into());
+      self
+        .tooltips
+        .set(format!("{}:select:{i}", view::TABS_ID), format!("`{dir}`"));
+    }
     self.ui = match self.screen {
       Screen::Choose { .. } => view::chooser(self),
       Screen::Session => {
@@ -444,19 +573,27 @@ impl App {
   /// Notices what moves: a tab change, a turn starting.
   fn track_motion(&mut self) {
     let tab = self.model.tab.clone();
+    let now = self.anim.get_mut().now();
+    // When each helper began running, for the time in the sidebar.
+    let running: Vec<String> = self
+      .model
+      .helpers
+      .iter()
+      .filter(|h| h.state == chook_protocol::HelperState::Running)
+      .map(|h| h.name.clone())
+      .collect();
+    // The session's own turn goes under the empty name.
+    let mut running = running;
+    if self.model.busy() {
+      running.push(String::new());
+    }
+    self.helper_started.retain(|n, _| running.contains(n));
+    for n in running {
+      self.helper_started.entry(n).or_insert(now);
+    }
     if tab != self.last_tab {
-      let index = |t: &Tab| match t {
-        Tab::Main => 0,
-        Tab::Helper(n) => {
-          self
-            .model
-            .helpers
-            .iter()
-            .position(|h| &h.name == n)
-            .unwrap_or(0)
-            + 1
-        }
-      };
+      let targets = self.model.targets();
+      let index = |t: &Tab| targets.iter().position(|x| x == t).unwrap_or(0);
       self.tab_direction = if index(&tab) >= index(&self.last_tab) {
         1.0
       } else {
@@ -486,13 +623,30 @@ impl App {
     match &self.model.tab {
       Tab::Main => self.model.busy(),
       Tab::Helper(n) => self.model.helper(n).is_some_and(|h| h.active()),
+      Tab::Workspace(_) => false,
     }
+  }
+
+  /// Seconds the session's running turn has taken so far.
+  pub(crate) fn turn_secs_main(&self) -> f64 {
+    self.helper_secs("").unwrap_or(0.0)
+  }
+
+  /// Seconds helper `name` has been running, as far as this window saw.
+  pub(crate) fn helper_secs(&self, name: &str) -> Option<f64> {
+    let now = self.anim.borrow().now();
+    self.helper_started.get(name).map(|t| now - t)
   }
 
   /// The transcript list (or the splash) of the tab on show, with the
   /// card of the approval on show and the "working" row.
   fn transcript(&mut self) -> Widget {
     let tab = self.model.tab.clone();
+    if let Tab::Workspace(_) = tab {
+      // A workspace has no conversation: its view.
+      self.list_tab = None;
+      return view::workspace_page(self);
+    }
     let mut cache = self.lists.remove(&tab).unwrap_or_default();
     // The card that showed the approval before is built afresh, as an
     // answered line.
@@ -597,7 +751,26 @@ impl App {
     let size = self.size;
     let theme = self.theme.clone();
     let mut layers = Vec::new();
-    if let Some(Dialog::ConfirmDrop(name)) = &self.model.dialog {
+    if let Some(id) = self.confirm_close {
+      let title = self
+        .tabs()
+        .into_iter()
+        .find(|t| t.id == id)
+        .map(|t| t.title)
+        .unwrap_or_default();
+      let body = view::confirm(
+        &format!("{}  Close “{title}”?", ui_icon::X),
+        "A turn or helpers are still at work in this tab. Closing it \
+         stops them; the conversation stays saved.",
+        &[("Keep", "close:keep"), ("Close", "close:confirm")],
+        &theme,
+      );
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, 440.0),
+      ));
+    } else if let Some(Dialog::ConfirmDrop(name)) = &self.model.dialog {
       let body = view::confirm(
         &format!("{}  Drop “{name}”?", ui_icon::Trash2),
         "Its workspace and everything in it that was not merged is \
@@ -655,11 +828,84 @@ impl App {
     view::stack(layers, size)
   }
 
+  /// The app's menu, below its button in the header: tabs, the
+  /// sidebar, and when the tab bar shows.
+  pub fn open_app_menu(&mut self) {
+    use gloomy_core::overlay::MenuItem;
+    let pos = self
+      .anchor_rect("app-menu")
+      .map(|(p, s)| Vec2::new(p.x + s.x - 230.0, p.y + s.y + 4.0))
+      .unwrap_or(Vec2::new(self.size.x - 240.0, 60.0));
+    let mut items = Vec::new();
+    if self.settings.tabs != TabsMode::Never {
+      items.push(
+        MenuItem::new(format!("{}  New tab", ui_icon::Plus), "tab:new")
+          .with_keys("Ctrl+T"),
+      );
+    }
+    if self.sessions.len() > 1 || self.screen == Screen::Session {
+      items.push(
+        MenuItem::new(format!("{}  Close tab", ui_icon::X), "tab:close")
+          .with_keys("Ctrl+W"),
+      );
+    }
+    let side = if self.settings.sidebar {
+      "Hide the sidebar"
+    } else {
+      "Show the sidebar"
+    };
+    items.push(
+      MenuItem::new(
+        format!("{}  {side}", ui_icon::PanelRight),
+        "sidebar:toggle",
+      )
+      .with_keys("Ctrl+B"),
+    );
+    for (mode, text) in [
+      (TabsMode::Auto, "Tab bar: with several sessions"),
+      (TabsMode::Always, "Tab bar: always"),
+      (TabsMode::Never, "Tab bar: never"),
+    ] {
+      let mark = if self.settings.tabs == mode {
+        ui_icon::Check
+      } else {
+        ui_icon::Minus
+      };
+      items.push(MenuItem::new(
+        format!("{mark}  {text}"),
+        format!("set-tabs:{}", mode.name()),
+      ));
+    }
+    self.tooltips.dismiss();
+    self.menu = Some(ContextMenu::new(pos, items));
+  }
+
   /// Opens the right-click menu at `pos` over a message, a code block or
-  /// a text field: Copy, Select all, Copy code block.
+  /// a text field: Copy, Select all, Copy code block. Over an entry of
+  /// the sidebar: what can be done to it.
   pub fn right_click(&mut self, pos: Vec2) {
     self.tooltips.dismiss();
     if self.modal() || self.screen != Screen::Session {
+      return;
+    }
+    let entry = self.hit(pos).and_then(|a| {
+      let i = a.strip_prefix("side:")?;
+      i.parse::<usize>().ok()
+    });
+    if let Some(i) = entry {
+      use gloomy_core::overlay::MenuItem;
+      let items = self
+        .entry_actions(i)
+        .into_iter()
+        .map(|(verb, label)| {
+          let icon = view::verb_icon(verb);
+          MenuItem::new(
+            format!("{icon}  {label}"),
+            format!("side-act:{verb}:{i}"),
+          )
+        })
+        .collect();
+      self.menu = Some(ContextMenu::new(pos, items));
       return;
     }
     let mut items = gloomy_core::text_area::context_menu_at(
@@ -682,11 +928,12 @@ impl App {
     self.menu = (!items.is_empty()).then(|| ContextMenu::new(pos, items));
   }
 
-  /// A modal dialog is open (keys and clicks go to it). Only the
-  /// confirmation of a drop is modal.
+  /// A modal dialog is open (keys and clicks go to it): the
+  /// confirmation of a drop, or of closing a busy tab.
   pub fn modal(&self) -> bool {
-    self.screen == Screen::Session
-      && matches!(self.model.dialog, Some(Dialog::ConfirmDrop(_)))
+    self.confirm_close.is_some()
+      || (self.screen == Screen::Session
+        && matches!(self.model.dialog, Some(Dialog::ConfirmDrop(_))))
   }
 
   /// A popover is open: the model, effort, mode or conversations.
@@ -703,13 +950,23 @@ impl App {
       )
   }
 
-  /// The side panel is open: the memory or the workspaces.
+  /// The side panel (the memory) is open.
   pub fn panel_open(&self) -> bool {
     self.screen == Screen::Session
-      && matches!(
-        self.model.dialog,
-        Some(Dialog::Memory(_) | Dialog::Workspaces(_))
-      )
+      && matches!(self.model.dialog, Some(Dialog::Memory(_)))
+  }
+
+  /// The sidebar is shown (in a session).
+  pub fn sidebar_shown(&self) -> bool {
+    self.screen == Screen::Session && self.settings.sidebar
+  }
+
+  /// Shows or hides the sidebar, and remembers it.
+  pub fn toggle_sidebar(&mut self) {
+    self.settings.sidebar = !self.settings.sidebar;
+    self.settings_changed = true;
+    // It slides in again next time.
+    self.anim.get_mut().remove("sidebar-in");
   }
 
   // Input.
@@ -721,14 +978,30 @@ impl App {
   }
 
   fn route_input(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    let key = plain_key(ev);
+    if let Some(id) = self.confirm_close {
+      if key == Some(Key::Escape) {
+        self.confirm_close = None;
+      } else if key == Some(Key::Enter) {
+        self.close_session_now(id);
+      }
+      return;
+    }
     if let Screen::Choose { .. } = self.screen {
+      // The tabs' keys work here too: back to another session.
+      if let Some(action) = self.shortcuts.action_for(ev)
+        && matches!(action, "new-tab" | "close-tab" | "next-tab" | "prev-tab")
+      {
+        let action = action.to_string();
+        self.shortcut(&action);
+        return;
+      }
       self.interaction.focused_id = Some(PATH_ID.into());
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
       self.text_events();
       return;
     }
     self.tooltips.dismiss();
-    let key = plain_key(ev);
     if self.modal() {
       if key == Some(Key::Escape) {
         self.model.close_dialog();
@@ -755,6 +1028,42 @@ impl App {
     if self.panel_open() && !self.focus_is(COMPOSER_ID) {
       self.panel_key(ev, clip);
       return;
+    }
+    if matches!(self.model.tab, Tab::Workspace(_))
+      && matches!(
+        self.model.workspaces.stage,
+        WorkspaceStage::Rename(_) | WorkspaceStage::Resume(_)
+      )
+      && !self.focus_is(COMPOSER_ID)
+    {
+      // The new name typed in the workspace's header.
+      if key == Some(Key::Escape) {
+        self.model.workspace_stage(WorkspaceStage::List);
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+        return;
+      }
+      self.interaction.focused_id = Some(WS_FIELD_ID.into());
+      handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
+      self.text_events();
+      return;
+    }
+    if matches!(self.model.tab, Tab::Workspace(_))
+      && matches!(
+        self.model.workspaces.stage,
+        WorkspaceStage::ConfirmDrop(_) | WorkspaceStage::ConfirmPrune
+      )
+    {
+      match key {
+        Some(Key::Enter) => {
+          self.model.workspace_confirm("");
+          return;
+        }
+        Some(Key::Escape) => {
+          self.model.workspace_stage(WorkspaceStage::List);
+          return;
+        }
+        _ => {}
+      }
     }
     if self.panel_open() && key == Some(Key::Escape) && !self.model.busy() {
       self.model.close_dialog();
@@ -913,13 +1222,6 @@ impl App {
   fn panel_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
     let key = plain_key(ev);
     if key == Some(Key::Escape) {
-      if let Some(Dialog::Workspaces(v)) = &self.model.dialog
-        && v.stage != WorkspaceStage::List
-      {
-        // Out of the question, back to the list.
-        self.model.workspace_stage(WorkspaceStage::List);
-        return;
-      }
       if self.model.memory_form().is_some() {
         // Out of the note form, back to the list.
         self.model.memory_cancel_edit();
@@ -938,29 +1240,6 @@ impl App {
         Some(Key::Down) => self.model.memory_move(1),
         _ => {}
       },
-      Some(Dialog::Workspaces(v)) => {
-        let typing = matches!(
-          v.stage,
-          WorkspaceStage::Rename(_) | WorkspaceStage::Resume(_)
-        );
-        let asking = v.stage != WorkspaceStage::List;
-        match key {
-          _ if typing => {
-            self.interaction.focused_id = Some(WS_FIELD_ID.into());
-            handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
-            self.text_events();
-          }
-          Some(Key::Enter) if asking => {
-            self.model.workspace_confirm("");
-          }
-          Some(Key::Up) => self.model.workspaces_move(-1),
-          Some(Key::Down) => self.model.workspaces_move(1),
-          Some(Key::Enter) => {
-            self.model.workspace_watch();
-          }
-          _ => {}
-        }
-      }
       _ => {}
     }
   }
@@ -988,14 +1267,124 @@ impl App {
         self.model.open_memory();
       }
       "workspaces" => {
-        self.interaction.focused_id = None;
+        // The workspaces are in the sidebar: out with it, and the list
+        // fresh.
+        if !self.settings.sidebar {
+          self.toggle_sidebar();
+        }
         self.model.open_workspaces();
       }
+      "sidebar" => self.toggle_sidebar(),
       "mode" => self.model.cycle_mode(),
+      // Several sessions: the tabs; one: its agents.
+      "next-tab" if self.sessions.len() > 1 => self.cycle_session(true),
+      "prev-tab" if self.sessions.len() > 1 => self.cycle_session(false),
       "next-tab" => self.model.cycle_tab(true),
       "prev-tab" => self.model.cycle_tab(false),
+      "new-tab" => self.new_tab(),
+      "close-tab" => self.close_session(self.session_index()),
+      _ => {
+        if let Some(i) = action.strip_prefix("entry:") {
+          self.select_entry(arg_index(i));
+        }
+      }
+    }
+  }
+
+  /// Shows entry `i` of the sidebar (the session, its helpers, the
+  /// other workspaces).
+  pub fn select_entry(&mut self, i: usize) {
+    if let Some(tab) = self.model.targets().get(i).cloned() {
+      self.select_target(tab);
+    }
+  }
+
+  /// Shows `tab` in the main view.
+  pub fn select_target(&mut self, tab: Tab) {
+    self.model.select(tab);
+    if self.popover_open() {
+      self.close_popover();
+    }
+    self.interaction.focused_id = Some(COMPOSER_ID.into());
+  }
+
+  /// Does `verb` to sidebar entry `i`: shows it first, so what follows
+  /// (an approval card, a question, the composer) is on show.
+  pub fn entry_action(&mut self, verb: &str, i: usize) {
+    let Some(tab) = self.model.targets().get(i).cloned() else {
+      return;
+    };
+    self.select_target(tab.clone());
+    match (&tab, verb) {
+      (_, "show") => {}
+      (Tab::Helper(name), "cancel") => self.model.helper_cancel(name),
+      (Tab::Helper(name), "merge") => self.model.helper_merge(name),
+      (Tab::Helper(name), "drop") => self.model.helper_drop(name),
+      (Tab::Helper(name), "rename") => {
+        self.helper_name = name.clone();
+        self.interaction.focused_id = Some(HELPER_NAME_ID.into());
+        self.model.helper_rename_open(name);
+      }
+      (Tab::Helper(_), "resume") => {
+        // A helper of this session takes its next task in its view.
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
+      (Tab::Workspace(_), "merge") => self.model.workspace_merge(),
+      (Tab::Workspace(_), "resume") => {
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
+      (Tab::Workspace(_), v) => self.workspace_ask(&format!("ws-{v}")),
       _ => {}
     }
+  }
+
+  /// What can be done to sidebar entry `i`, as (verb, label, icon), in
+  /// the order the menu and the hover buttons show them.
+  pub fn entry_actions(&self, i: usize) -> Vec<(&'static str, &'static str)> {
+    use chook_protocol::HelperState as S;
+    let Some(tab) = self.model.targets().get(i).cloned() else {
+      return Vec::new();
+    };
+    let mut out = vec![("show", "Show")];
+    match &tab {
+      Tab::Main => {}
+      Tab::Helper(name) => {
+        let Some(h) = self.model.helper(name) else {
+          return out;
+        };
+        if h.active() {
+          out.push(("cancel", "Cancel"));
+        }
+        if matches!(h.state, S::Done | S::Interrupted) {
+          out.push(("merge", "Merge"));
+        }
+        if !h.active() && h.state != S::Dropped && h.state != S::Merged {
+          out.push(("resume", "Resume"));
+        }
+        out.push(("rename", "Rename"));
+        if !h.active() && h.state != S::Dropped {
+          out.push(("drop", "Drop"));
+        }
+      }
+      Tab::Workspace(name) => {
+        let Some(w) = self.model.workspaces.get(name) else {
+          return out;
+        };
+        if matches!(w.state, S::Done | S::Interrupted) {
+          out.push(("merge", "Merge"));
+        }
+        if self.model.workspace_resumable(name) {
+          out.push(("resume", "Resume"));
+        }
+        if w.state != S::Dropped {
+          out.push(("rename", "Rename"));
+        }
+        if !w.live && w.state != S::Dropped {
+          out.push(("drop", "Drop"));
+        }
+      }
+    }
+    out
   }
 
   /// Opens a popover with `open`, anchored to `anchor`; the same
@@ -1090,6 +1479,7 @@ impl App {
         self.model.cancel_turn();
       }
       Tab::Helper(name) => self.model.helper_cancel(&name),
+      Tab::Workspace(_) => {}
     }
   }
 
@@ -1128,13 +1518,10 @@ impl App {
     self.text_events();
   }
 
-  /// Asks before a workspace action: a confirmation for drop and prune,
-  /// a text for rename and resume.
+  /// Asks before an action on the workspace on show: a confirmation
+  /// for drop and prune, a new name for rename (in its header).
   fn workspace_ask(&mut self, verb: &str) {
-    let Some(Dialog::Workspaces(v)) = &self.model.dialog else {
-      return;
-    };
-    let Some(w) = v.selected() else {
+    let Some(w) = self.model.shown_workspace() else {
       if verb == "ws-prune" {
         self.model.workspace_stage(WorkspaceStage::ConfirmPrune);
       }
@@ -1208,11 +1595,14 @@ impl App {
     }
     let shown_helper = match &self.model.tab {
       Tab::Helper(n) => Some(n.clone()),
-      Tab::Main => None,
+      Tab::Main | Tab::Workspace(_) => None,
     };
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
     match (verb, arg) {
-      ("modal", "scrim") => self.model.close_dialog(),
+      ("modal", "scrim") => {
+        self.confirm_close = None;
+        self.model.close_dialog();
+      }
       ("modal", "card") => {}
       _ if action == POPOVER_DISMISS_ACTION => self.close_popover(),
       _ if action == POPOVER_CARD_ACTION => {}
@@ -1226,23 +1616,75 @@ impl App {
       }
       ("sessions", _) => self.shortcut("sessions"),
       ("new", _) | ("memory", _) | ("workspaces", _) => self.shortcut(verb),
+      ("sidebar", "toggle") => self.toggle_sidebar(),
+      ("sidebar", "resize") => {}
+      ("side", i) => self.select_entry(arg_index(i)),
+      ("side-act", rest) => {
+        if let Some((verb, i)) = rest.split_once(':') {
+          self.entry_action(verb, arg_index(i));
+        }
+      }
+      ("prune", _) => {
+        // From the sidebar: on a workspace's view, which asks.
+        if !matches!(self.model.tab, Tab::Workspace(_))
+          && let Some(w) = self.model.listed_workspaces().first()
+        {
+          let name = w.name.clone();
+          self.model.select_workspace(&name);
+        }
+        self.model.workspace_stage(WorkspaceStage::ConfirmPrune);
+      }
+      ("tab", "new") => self.new_tab(),
+      ("tab", "close") => self.close_session(self.session_index()),
+      ("close", "confirm") => {
+        if let Some(id) = self.confirm_close {
+          self.close_session_now(id);
+        }
+      }
+      ("close", "keep") => self.confirm_close = None,
+      ("session", rest) => {
+        if let Some(id) = rest.strip_prefix("show:") {
+          let id: u64 = id.parse().unwrap_or(0);
+          if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+            self.switch_session(i);
+          }
+          self.toasts.dismiss_action(action);
+        }
+      }
+      ("app-menu", _) => self.open_app_menu(),
+      ("set-tabs", mode) => {
+        if let Some(m) = TabsMode::parse(mode) {
+          self.settings.tabs = m;
+          self.settings_changed = true;
+        }
+      }
+      ("here", "open") => {
+        if let Screen::Choose { here: Some(d), .. } = &self.screen {
+          let d = d.clone();
+          self.open(&d);
+        }
+      }
+      ("here", "resume") => {
+        if let Screen::Choose { here: Some(d), .. } = &self.screen {
+          let d = d.clone();
+          self.resume_after_start = true;
+          self.open(&d);
+        }
+      }
       ("panel", "close") => {
         self.model.close_dialog();
         self.interaction.focused_id = Some(COMPOSER_ID.into());
       }
       ("panel", "focus") => self.interaction.focused_id = None,
-      ("ws", i) => {
-        self.interaction.focused_id = None;
-        self.model.workspaces_select(arg_index(i));
-      }
-      ("ws-watch", _) => {
-        self.model.workspace_watch();
-      }
       ("ws-merge", _) => self.model.workspace_merge(),
-      ("ws-drop", _)
-      | ("ws-rename", _)
-      | ("ws-resume", _)
-      | ("ws-prune", _) => self.workspace_ask(verb),
+      ("ws-resume", _) => {
+        // The composer of a finished workspace's view gives its next
+        // task.
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
+      ("ws-drop", _) | ("ws-rename", _) | ("ws-prune", _) => {
+        self.workspace_ask(verb)
+      }
       ("ws-back", _) => self.model.workspace_stage(WorkspaceStage::List),
       ("ws-confirm", _) => {
         let text = self.ws_text.clone();
@@ -1351,16 +1793,7 @@ impl App {
       }
       ("approval", "show") => {
         if let Some(tab) = self.model.approval_tab().cloned() {
-          let i = match &tab {
-            Tab::Main => 0,
-            Tab::Helper(n) => self
-              .model
-              .helpers
-              .iter()
-              .position(|h| &h.name == n)
-              .map_or(0, |i| i + 1),
-          };
-          self.model.select_tab(i);
+          self.model.select(tab);
           self.interaction.focused_id = Some(APPROVAL_ID.into());
         }
       }
@@ -1437,11 +1870,16 @@ impl App {
         self.open(&p);
       }
       _ => {
-        if let Some((_, TabBarAction::Select(i))) =
-          tab_bar::parse_action(action)
-        {
-          self.model.select_tab(i);
-          return true;
+        match tab_bar::parse_action(action) {
+          Some((view::TABS_ID, TabBarAction::Select(i))) => {
+            self.switch_session(i);
+            return true;
+          }
+          Some((view::TABS_ID, TabBarAction::Close(i))) => {
+            self.close_session(i);
+            return true;
+          }
+          _ => {}
         }
         if action == jump_action(LIST_ID) {
           if let Some(Widget::VirtualList { state, .. }) =
@@ -1494,6 +1932,16 @@ impl App {
 
   pub fn pointer_move(&mut self, pos: Vec2) {
     self.interaction.update_mouse(pos);
+    if let Some((x0, w0)) = self.sidebar_drag {
+      // The edge follows the pointer; the sidebar grows to the left.
+      let max = (self.size.x * 0.5).clamp(crate::start::SIDEBAR_MIN, 9999.0);
+      let w = (w0 + x0 - pos.x).clamp(
+        crate::start::SIDEBAR_MIN,
+        crate::start::SIDEBAR_MAX.min(max),
+      );
+      self.settings.sidebar_width = w.round();
+      return;
+    }
     let hit = self.hit(pos);
     self.tooltips.hover(hit.as_deref(), pos, Instant::now());
     // Dragging along the effort meter sets the effort under the pointer.
@@ -1528,6 +1976,14 @@ impl App {
     if let Some(menu) = self.menu.take() {
       // Any click closes the menu; an entry also runs.
       let action = self.hit(pos).unwrap_or_else(|| MENU_DISMISS_ACTION.into());
+      use gloomy_core::text_area::{
+        COPY_ACTION, COPY_CODE_ACTION, SELECT_ALL_ACTION,
+      };
+      let text = [COPY_ACTION, COPY_CODE_ACTION, SELECT_ALL_ACTION];
+      if menu.contains(&action) && !text.contains(&action.as_str()) {
+        self.click(&action);
+        return;
+      }
       gloomy_core::text_area::handle_context_action(
         &mut self.ui,
         &mut self.interaction,
@@ -1535,6 +1991,11 @@ impl App {
         menu.pos,
         clip,
       );
+      return;
+    }
+    if self.hit(pos).as_deref() == Some("sidebar:resize") {
+      // Dragging the sidebar's edge changes its width.
+      self.sidebar_drag = Some((pos.x, self.settings.sidebar_width));
       return;
     }
     if let Some(action) = self.hit(pos) {
@@ -1563,6 +2024,10 @@ impl App {
 
   pub fn pointer_up(&mut self, pos: Vec2) {
     self.interaction.set_pressed(false);
+    if self.sidebar_drag.take().is_some() {
+      self.settings_changed = true;
+      return;
+    }
     let mut interaction = std::mem::take(&mut self.interaction);
     if let Some(t) = self.pointer_tree() {
       handle_pointer_event(t, &mut interaction, PointerEvent::Up { pos });
@@ -1585,22 +2050,23 @@ impl App {
   }
 }
 
-/// The tooltips of the buttons that are always there.
+/// The tooltips of the buttons that are always there. Keys show as
+/// keycaps.
 fn static_tooltips() -> Tooltips {
   let mut t = Tooltips::new();
   for (action, text) in [
-    ("send", "Send the message (**Enter**)"),
-    ("cancel", "Stop (**Esc**); what is done so far is kept"),
-    ("models", "Model, effort and mode (**Ctrl+M**)"),
+    ("send", "Send (<kbd>Enter</kbd>)"),
+    ("cancel", "Stop (<kbd>Esc</kbd>)"),
+    ("models", "Model, effort and mode <kbd>Ctrl+M</kbd>"),
     (
       "sessions",
-      "Saved conversations: resume, rename (**Ctrl+O**)",
+      "Saved conversations: resume, rename <kbd>Ctrl+O</kbd>",
     ),
     (
       "new",
-      "A new conversation; this one stays saved (**Ctrl+N**)",
+      "A new conversation; this one stays saved <kbd>Ctrl+N</kbd>",
     ),
-    ("memory", "What chook remembers (**Ctrl+Shift+M**)"),
+    ("memory", "What chook remembers <kbd>Ctrl+Shift+M</kbd>"),
     ("helper:cancel", "Stop this helper; its work so far is kept"),
     (
       "helper:merge",
@@ -1608,47 +2074,74 @@ fn static_tooltips() -> Tooltips {
     ),
     ("helper:drop", "Delete this helper's workspace (asks first)"),
     ("helper:rename", "Give this helper another short name"),
-    ("approve:y", "Yes, this once (**y**)"),
+    ("approve:y", "Yes, this once <kbd>Y</kbd>"),
     (
       "approve:s",
-      "Yes, and to every such call for the session (**s**)",
+      "Yes, and to every such call for the session <kbd>S</kbd>",
     ),
     (
       "approve:p",
-      "Yes, and add a permanent rule (**p**, asks first)",
+      "Yes, and add a permanent rule <kbd>P</kbd> (asks first)",
     ),
-    ("approve:n", "No (**n**)"),
-    ("approve:d", "No, and tell the model why (**d**)"),
+    ("approve:n", "No <kbd>N</kbd>"),
+    ("approve:d", "No, and tell the model why <kbd>D</kbd>"),
+    ("approve:confirm", "Go ahead <kbd>Enter</kbd>"),
+    ("approve:back", "Back to the answers <kbd>Esc</kbd>"),
     ("diff:toggle", "Show the whole change, or less of it"),
-    ("approval:show", "Show the question in its tab"),
+    ("approval:show", "Show the question where it was asked"),
     ("mem-new", "Write a note chook keeps"),
     (
-      "workspaces",
-      "Helper workspaces: watch, merge, drop (**Ctrl+Shift+W**)",
+      "sidebar:toggle",
+      "The agents and workspaces of this session <kbd>Ctrl+B</kbd>",
     ),
-    ("panel:close", "Close the panel (**Esc**)"),
-    ("ws-watch", "Show this helper's tab"),
+    (
+      "sidebar:resize",
+      "Drag to make the sidebar wider or narrower",
+    ),
+    ("app-menu", "Tabs and the sidebar"),
+    (
+      "tab:new",
+      "A new tab: another folder or conversation <kbd>Ctrl+T</kbd>",
+    ),
+    ("prune", "Delete every merged workspace (asks first)"),
+    ("here:open", "This folder again, in a session of its own"),
+    ("here:resume", "Pick a saved conversation of this folder"),
+    ("panel:close", "Close the panel <kbd>Esc</kbd>"),
     (
       "ws-merge",
       "Bring its changes into your repositories (asks first)",
     ),
     (
       "ws-resume",
-      "Give the finished helper another task in its workspace",
+      "Give it its next task: type it in the message field",
     ),
     ("ws-rename", "Give the workspace another short name"),
     ("ws-drop", "Delete the workspace's folder (asks first)"),
     ("ws-prune", "Delete every merged workspace (asks first)"),
+    ("ws-confirm", "Go ahead <kbd>Enter</kbd>"),
+    ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),
     ("mem-forget", "Delete this note"),
     ("mem-project", "Keep this note for the whole project"),
     ("mem-global", "Keep this note for every project"),
-    ("rename-helper", "Rename (**Enter**)"),
-    ("rename-helper:cancel", "Keep the name (**Esc**)"),
+    ("rename-helper", "Rename <kbd>Enter</kbd>"),
+    ("rename-helper:cancel", "Keep the name <kbd>Esc</kbd>"),
   ] {
     t.set(action, text);
   }
   t
+}
+
+/// The tooltip of an action on a sidebar entry.
+fn verb_tip(verb: &str) -> &'static str {
+  match verb {
+    "cancel" => "Stop it; its work so far is kept",
+    "merge" => "Bring its changes into the project (asks first)",
+    "resume" => "Give it its next task, in the message field",
+    "rename" => "Give it another short name",
+    "drop" => "Delete its workspace (asks first)",
+    _ => "Show it",
+  }
 }
 
 /// Brings the cards of `cache` up to date with `t`: new entries get

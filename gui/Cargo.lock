@@ -1060,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "gloomy-app"
 version = "0.1.0"
-source = "git+https://github.com/KRuskowski/gloomy?rev=d05954492da1128e3bcac12f514e6c7d01a49964#d05954492da1128e3bcac12f514e6c7d01a49964"
+source = "git+https://github.com/KRuskowski/gloomy?rev=7557fb2c62b4fec13a07f2f6a6b2596a0837102e#7557fb2c62b4fec13a07f2f6a6b2596a0837102e"
 dependencies = [
  "anyhow",
  "gloomy-core",
@@ -1073,7 +1073,7 @@ dependencies = [
 [[package]]
 name = "gloomy-core"
 version = "0.1.0"
-source = "git+https://github.com/KRuskowski/gloomy?rev=d05954492da1128e3bcac12f514e6c7d01a49964#d05954492da1128e3bcac12f514e6c7d01a49964"
+source = "git+https://github.com/KRuskowski/gloomy?rev=7557fb2c62b4fec13a07f2f6a6b2596a0837102e#7557fb2c62b4fec13a07f2f6a6b2596a0837102e"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1099,7 +1099,7 @@ dependencies = [
 [[package]]
 name = "gloomy-driver"
 version = "0.1.0"
-source = "git+https://github.com/KRuskowski/gloomy?rev=d05954492da1128e3bcac12f514e6c7d01a49964#d05954492da1128e3bcac12f514e6c7d01a49964"
+source = "git+https://github.com/KRuskowski/gloomy?rev=7557fb2c62b4fec13a07f2f6a6b2596a0837102e#7557fb2c62b4fec13a07f2f6a6b2596a0837102e"
 dependencies = [
  "anyhow",
  "glam",

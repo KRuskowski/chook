@@ -14,10 +14,13 @@
 //! - [`view`], [`ui`], [`highlight`]: the gloomy widgets.
 //! - [`motion`]: the chick, the shimmer and the animations' timings.
 //! - [`rpc`]: the child process and its reader threads.
+//! - [`hub`]: one child process per session (tab), between them and
+//!   the app.
 //! - [`start`]: the command line, finding chook, recent folders.
 
 pub mod app;
 pub mod highlight;
+pub mod hub;
 pub mod model;
 pub mod motion;
 pub mod rpc;

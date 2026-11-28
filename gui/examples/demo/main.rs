@@ -58,6 +58,7 @@ fn main() -> anyhow::Result<()> {
   // path of the recording machine shows. Set before any thread starts.
   let home = std::path::absolute(out.join("home"))?;
   std::fs::create_dir_all(home.join("projects/coop"))?;
+  std::fs::create_dir_all(home.join("projects/calc"))?;
   // SAFETY: no other thread runs yet.
   unsafe { std::env::set_var("HOME", &home) };
   // The embedded fonts, plus the fallbacks named here (arrows, emoji),
@@ -83,107 +84,110 @@ fn main() -> anyhow::Result<()> {
 
 /// What happens, and how long each moment stays on screen.
 fn story(d: &mut Director) {
-  use chook_gui::model::Dialog;
+  use chook_gui::model::Tab;
   use chook_protocol::HelperState;
 
   // The start screen; the project is one of the recent folders.
-  d.wait(1.0);
+  d.wait(0.8);
   d.click("recent:0");
   d.until("chook to start", |a| a.model.ready());
   // The splash: the chick hops in, a chicken fact, the sandbox.
-  d.wait(1.2);
+  d.wait(1.0);
 
   // A question: Send turns into Stop, the chick pecks, a change asks
-  // first in a card right in the conversation.
+  // first in a card right in the conversation, its keys as keycaps.
   d.type_text("Why does `eggs_today` say 0 for Henrietta?");
   d.wait(0.2);
   d.key("enter", None);
   d.until("the approval", |a| a.model.approval().is_some());
-  d.wait(1.3);
+  d.wait(1.2);
   d.click("approve:y");
   d.until("the answer", |a| !a.model.busy());
-  d.wait(0.8);
+  d.wait(0.6);
 
-  // The status line: the effort meter and the modes open in place.
-  d.click("status:effort");
-  d.wait(0.3);
-  d.click("effort-set:xhigh");
-  d.wait(0.4);
-  d.key("escape", Some("Esc"));
-  d.click("status:mode");
-  d.wait(0.4);
-  d.click("mode-pick:3");
-  d.wait(0.8);
-
-  // A helper: started by the model, watched in its tab, merged there.
+  // A helper: the sidebar comes out with it, its state pulsing.
   d.type_text("hatch a helper for docs");
   d.key("enter", None);
   d.until("the helper", |a| !a.model.helpers.is_empty());
-  d.wait(0.6);
-  d.key("ctrl+tab", Some("Ctrl+Tab"));
+  d.wait(1.0);
+  // A click on its entry: its own view, live.
+  d.click("side:1");
   d.until("the helper's work", |a| {
     a.model.helpers[0].state == HelperState::Done
   });
-  d.wait(0.5);
+  d.wait(0.4);
   d.click("helper:merge");
   d.until("the merge question", |a| a.model.approval().is_some());
-  d.wait(0.6);
+  d.wait(0.5);
   d.click("diff:toggle");
-  d.wait(0.8);
-  d.key("y", Some("y"));
+  d.wait(0.6);
+  d.key("y", Some("Y"));
   d.until("the merge", |a| {
     a.model.helpers[0].state == HelperState::Merged
   });
-  d.wait(0.8);
-  d.key("ctrl+tab", Some("Ctrl+Tab"));
-  d.wait(0.4);
-
-  // What chook remembers, in a panel beside the conversation.
-  d.key("ctrl+shift+m", Some("Ctrl+Shift+M"));
-  d.until("the memory", |a| {
-    matches!(&a.model.dialog,
-             Some(Dialog::Memory(v)) if v.details.is_some())
-  });
-  d.wait(0.6);
-  d.key("down", Some("↓"));
-  d.wait(0.7);
-  d.key("escape", Some("Esc"));
-  d.wait(0.2);
-
-  // The helper workspaces of the project.
-  d.key("ctrl+shift+w", Some("Ctrl+Shift+W"));
-  d.until("the workspaces", |a| {
-    matches!(&a.model.dialog,
-             Some(Dialog::Workspaces(v)) if v.details.is_some())
-  });
-  d.wait(0.9);
-  d.key("escape", Some("Esc"));
-  d.wait(0.2);
-
-  // The model picker: tiers, effort levels, prices; a click takes one.
-  d.click("status:model");
-  d.until(
-    "the models",
-    |a| matches!(&a.model.dialog, Some(Dialog::Models(p)) if !p.loading),
-  );
   d.wait(0.5);
-  d.key("up", Some("↑"));
+  // A workspace of an earlier session, from the sidebar.
+  d.until("the workspaces", |a| a.model.targets().len() > 3);
+  let feeder = d
+    .app
+    .model
+    .targets()
+    .iter()
+    .position(|t| matches!(t, Tab::Workspace(n) if n == "coop-feeder"));
+  d.click(&format!("side:{}", feeder.expect("the feeder workspace")));
+  d.until("its files", |a| {
+    a.model
+      .shown_workspace()
+      .is_some_and(|w| !w.repos[0].files.is_empty())
+  });
+  d.wait(1.1);
+  d.key("ctrl+1", Some("Ctrl+1"));
   d.wait(0.4);
+
+  // A second session in a tab: another folder, its own engine.
+  d.key("ctrl+t", Some("Ctrl+T"));
+  d.wait(0.8);
+  d.click("recent:1");
+  d.until("the second session", |a| a.model.ready());
+  d.wait(0.6);
+  d.type_text("fix eggs_today here too");
+  d.key("enter", None);
+  // Back to the first tab: the question arrives in the other one.
+  d.key("ctrl+tab", Some("Ctrl+Tab"));
+  d.until("the question in the other tab", |a| {
+    a.tabs().iter().any(|t| t.waiting)
+  });
+  d.wait(1.2);
+  let show = d
+    .app
+    .toasts
+    .toasts()
+    .iter()
+    .find_map(|t| t.action.as_ref().map(|a| a.1.clone()))
+    .expect("the toast's button");
+  d.click(&show);
+  d.wait(0.6);
+  d.key("y", Some("Y"));
+  d.wait(0.8);
+  // Closing a tab at work asks first; its engine then stops.
+  d.key("ctrl+w", Some("Ctrl+W"));
+  d.wait(0.9);
   d.key("enter", Some("Enter"));
-  d.wait(0.7);
+  d.wait(0.5);
 
   // A parting chicken fact.
   d.type_text("one more chicken fact?");
   d.key("enter", None);
   d.until("the fact", |a| !a.model.busy());
-  d.wait(2.1);
+  d.wait(1.6);
 }
 
 /// Plays the story: the app, the scripted engine, the clock and the
 /// frames.
 struct Director {
   app: App,
-  engine: Engine,
+  /// The scripted engine of each session.
+  engines: std::collections::HashMap<u64, Engine>,
   home: PathBuf,
   clip: MemoryClipboard,
   renderer: HeadlessRenderer,
@@ -221,7 +225,7 @@ impl Director {
     eprintln!("adapter: {}", renderer.adapter_info().name);
     Ok(Director {
       app,
-      engine: Engine::new(),
+      engines: std::collections::HashMap::new(),
       home,
       clip: MemoryClipboard::new(),
       renderer,
@@ -245,31 +249,48 @@ impl Director {
     (self.rng >> 33) as f64 / (1u64 << 31) as f64
   }
 
-  /// What `main.rs` does between the window and `chook serve`: starts
-  /// a session for a chosen folder, moves lines both ways.
+  /// What the window's hub does between the sessions and their `chook
+  /// serve`: starts a scripted engine for each chosen folder, ends
+  /// those of closed tabs, moves lines both ways.
   fn exchange(&mut self) {
-    if let Some(dir) = self.app.open_request.take() {
+    for (id, dir) in self.app.take_open_requests() {
       // The folder as the user knows it, `~/projects/coop`.
       let shown = match dir.strip_prefix(&self.home) {
         Ok(rest) => Path::new("~").join(rest),
         Err(_) => dir,
       };
-      self.app.start_session(&shown);
+      self.app.session_started(id, &shown);
       quiet(&mut self.app);
-      self.engine = Engine::new();
+      let root = shown.to_string_lossy().into_owned();
+      // The second session's answers come quicker: the film is short.
+      let pace = if self.engines.is_empty() { 1.0 } else { 0.35 };
+      self.engines.insert(id, Engine::at(&root, pace));
+    }
+    for (id, _) in self.app.take_closed() {
+      self.engines.remove(&id);
     }
     // Lines that answer at once arrive in the same frame.
     for _ in 0..8 {
-      let incoming = self.engine.poll(self.t);
-      let quiet = incoming.is_empty();
-      self.app.pump(incoming);
-      let requests = self.app.outbox();
-      if quiet && requests.is_empty() {
-        break;
+      let mut quiet = true;
+      for id in self.app.session_ids() {
+        let Some(engine) = self.engines.get_mut(&id) else {
+          continue;
+        };
+        let incoming = engine.poll(self.t);
+        quiet &= incoming.is_empty();
+        if !incoming.is_empty() {
+          self.app.pump_session(id, incoming);
+        }
+        let requests = self.app.take_outbox_of(id);
+        quiet &= requests.is_empty();
+        let engine = self.engines.get_mut(&id).expect("still there");
+        for r in requests {
+          let line = serde_json::to_string(&r).expect("a request");
+          engine.request(&line, self.t);
+        }
       }
-      for r in requests {
-        let line = serde_json::to_string(&r).expect("a request");
-        self.engine.request(&line, self.t);
+      if quiet {
+        break;
       }
     }
   }
@@ -293,9 +314,13 @@ impl Director {
   /// Frames until `done` holds.
   fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
     let end = self.t + PATIENCE;
+    let from = self.t;
     while !done(&self.app) {
       assert!(self.t < end, "waited in vain for {what}");
       self.step();
+    }
+    if std::env::var_os("DEMO_TIMES").is_some() {
+      eprintln!("{:5.1} s  {what} (waited {:.1} s)", self.t, self.t - from);
     }
   }
 

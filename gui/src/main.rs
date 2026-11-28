@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
-use chook_gui::model::Incoming;
+use chook_gui::hub::Hub;
 use chook_gui::rpc::{Connection, Wake};
 use chook_gui::start::{self, Args};
 use gloomy_app::GloomyApp;
@@ -29,9 +29,10 @@ const HEIGHT: u32 = 780;
 /// Everything the window callbacks share.
 struct State {
   app: App,
-  conn: Option<Connection>,
+  hub: Hub,
   args: Args,
   recent_file: Option<PathBuf>,
+  settings_file: Option<PathBuf>,
   clipboard: Box<dyn Clipboard>,
   mods: winit::keyboard::ModifiersState,
   started: Instant,
@@ -47,75 +48,43 @@ impl State {
       .unwrap_or_default()
   }
 
-  /// Starts chook in `dir`; back to the folder choice if that fails.
-  fn open(&mut self, dir: &Path) {
-    self.conn = None;
-    let Some(chook) = start::find_chook(self.args.chook.as_deref()) else {
-      let why = match &self.args.chook {
-        Some(p) => format!("no chook program at {}", p.display()),
-        None => "chook was not found next to chook-gui or on PATH; \
-                 pass --chook PATH"
-          .to_string(),
-      };
-      self.app.back_to_choice(self.recent(), Some(why));
-      return;
-    };
-    match Connection::spawn(
-      &chook,
-      dir,
-      &self.args.serve_args,
-      self.wake.clone(),
-    ) {
-      Ok(conn) => {
-        self.conn = Some(conn);
-        self.app.start_session(dir);
-        if let Some(file) = &self.recent_file {
-          let list = start::remember(&self.recent(), dir);
-          let _ = start::save_recent(file, &list);
-        }
-      }
-      Err(e) => {
-        let why = format!("cannot start {}: {e}", chook.display());
-        self.app.back_to_choice(self.recent(), Some(why));
-      }
-    }
-  }
-
-  /// Moves lines from the server to the app and requests back.
+  /// Starts and stops the sessions' chook processes, moves lines from
+  /// them to the app and requests back, and saves the app's files.
   fn exchange(&mut self) {
-    if let Some(dir) = self.app.open_request.take() {
-      self.open(&dir);
-    }
-    if self.app.close_request {
-      self.app.close_request = false;
-      if let Some(mut c) = self.conn.take() {
-        c.close(Duration::from_secs(3));
-      }
-      self.app.back_to_choice(self.recent(), None);
-      return;
-    }
-    let Some(conn) = self.conn.as_mut() else {
-      return;
+    let State {
+      app,
+      hub,
+      args,
+      wake,
+      ..
+    } = self;
+    let mut spawn = |dir: &Path| -> Result<Connection, String> {
+      let Some(chook) = start::find_chook(args.chook.as_deref()) else {
+        return Err(match &args.chook {
+          Some(p) => format!("no chook program at {}", p.display()),
+          None => "chook was not found next to chook-gui or on PATH; \
+                   pass --chook PATH"
+            .to_string(),
+        });
+      };
+      Connection::spawn(&chook, dir, &args.serve_args, wake.clone())
+        .map_err(|e| format!("cannot start {}: {e}", chook.display()))
     };
-    let mut incoming = conn.drain();
-    for i in &mut incoming {
-      if let Incoming::Closed(why) = i {
-        // Give the process a moment to report how it ended.
-        let deadline = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < deadline {
-          if let Some(status) = conn.exit_status() {
-            *why = format!("chook serve ended: {status}");
-            break;
-          }
-          std::thread::sleep(Duration::from_millis(20));
-        }
+    let opened = hub.exchange(app, &mut spawn);
+    if let Some(file) = &self.recent_file
+      && !opened.is_empty()
+    {
+      let mut list = self.recent();
+      for dir in &opened {
+        list = start::remember(&list, dir);
       }
+      let _ = start::save_recent(file, &list);
+      self.app.recent = list;
     }
-    self.app.pump(incoming);
-    for request in self.app.outbox() {
-      if conn.send(&request).is_err() {
-        break;
-      }
+    if std::mem::take(&mut self.app.settings_changed)
+      && let Some(file) = &self.settings_file
+    {
+      let _ = start::save_settings(file, &self.app.settings);
     }
   }
 }
@@ -167,20 +136,26 @@ fn run(args: Args) -> anyhow::Result<()> {
   if args.reduced_motion {
     app.set_reduced_motion(true);
   }
+  let settings_file = start::settings_file();
+  if let Some(file) = &settings_file {
+    app.settings = start::load_settings(file);
+  }
+  if let Some(dir) = dir {
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    app.open_request = Some(dir);
+  }
   let state = Rc::new(RefCell::new(State {
     app,
-    conn: None,
+    hub: Hub::new(),
     args,
     recent_file,
+    settings_file,
     clipboard: Box::new(SystemClipboard::new()),
     mods: Default::default(),
     started: Instant::now(),
     wake,
   }));
-  if let Some(dir) = dir {
-    let dir = std::path::absolute(&dir).unwrap_or(dir);
-    state.borrow_mut().open(&dir);
-  }
+  state.borrow_mut().exchange();
 
   let s = |st: &Rc<RefCell<State>>| st.clone();
   let (s1, s2, s3, s4, s5, s6, s7) = (
@@ -304,15 +279,9 @@ fn run(args: Args) -> anyhow::Result<()> {
     })
     .run()?;
 
-  // The window is gone: let the engine stop its helpers and exit.
+  // The window is gone: let every engine stop its helpers and exit.
   let mut st = state.borrow_mut();
-  st.app.model.shutdown();
-  let requests = st.app.outbox();
-  if let Some(conn) = st.conn.as_mut() {
-    for r in &requests {
-      let _ = conn.send(r);
-    }
-    conn.close(Duration::from_secs(5));
-  }
+  let State { app, hub, .. } = &mut *st;
+  hub.shutdown(app, Duration::from_secs(5));
   Ok(())
 }

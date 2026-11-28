@@ -21,8 +21,8 @@ path = "src/main.rs"
 [dependencies]
 chook-protocol = { path = "../crates/chook-protocol" }
 # gloomy at a fixed commit; move `rev` forward to take a newer gloomy.
-gloomy-core = { git = "https://github.com/KRuskowski/gloomy", rev = "d05954492da1128e3bcac12f514e6c7d01a49964", features = ["clipboard"] }
-gloomy-app = { git = "https://github.com/KRuskowski/gloomy", rev = "d05954492da1128e3bcac12f514e6c7d01a49964" }
+gloomy-core = { git = "https://github.com/KRuskowski/gloomy", rev = "7557fb2c62b4fec13a07f2f6a6b2596a0837102e", features = ["clipboard"] }
+gloomy-app = { git = "https://github.com/KRuskowski/gloomy", rev = "7557fb2c62b4fec13a07f2f6a6b2596a0837102e" }
 # The versions gloomy builds on.
 winit = "0.29"
 image = { version = "0.25.9", default-features = false, features = ["png"] }
@@ -37,7 +37,7 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-fa
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-gloomy-driver = { git = "https://github.com/KRuskowski/gloomy", rev = "d05954492da1128e3bcac12f514e6c7d01a49964" }
+gloomy-driver = { git = "https://github.com/KRuskowski/gloomy", rev = "7557fb2c62b4fec13a07f2f6a6b2596a0837102e" }
 
 [profile.release]
 lto = "thin"

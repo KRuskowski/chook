@@ -27,7 +27,6 @@ pub fn plain(text: &str) -> String {
 pub struct Rich {
   markup: String,
   text: String,
-  bold: bool,
 }
 
 impl Rich {
@@ -50,6 +49,17 @@ impl Rich {
     self.add(&format!("{icon} "), color)
   }
 
+  /// Appends `keys` as a keycap (a small bordered box, gloomy's
+  /// `<kbd>`) in `color`.
+  pub fn kbd(mut self, keys: &str, color: Color) -> Rich {
+    let k = plain(keys);
+    self
+      .markup
+      .push_str(&format!("<kbd><color=\"{}\">{k}</color></kbd>", hex(color)));
+    self.text.push_str(&k);
+    self
+  }
+
   /// Appends `text` in `color`, bold.
   pub fn bold(mut self, text: &str, color: Color) -> Rich {
     let t = plain(text);
@@ -57,7 +67,6 @@ impl Rich {
       .markup
       .push_str(&format!("<b><color=\"{}\">{t}</color></b>", hex(color)));
     self.text.push_str(&t);
-    self.bold = true;
     self
   }
 
@@ -69,7 +78,6 @@ impl Rich {
   pub fn append(mut self, other: Rich) -> Rich {
     self.markup.push_str(&other.markup);
     self.text.push_str(&other.text);
-    self.bold |= other.bold;
     self
   }
 
@@ -77,13 +85,19 @@ impl Rich {
     &self.text
   }
 
+  /// The width of this line at `size`, as gloomy draws it (keycaps
+  /// with their boxes).
+  pub fn width(&self, size: f32) -> f32 {
+    use gloomy_core::rich_text::{RichText, TextStyle};
+    let style = TextStyle {
+      font_size: Some(size),
+      ..Default::default()
+    };
+    RichText::parse(&self.markup, style).width(size)
+  }
+
   /// A label of this line at `size`.
   pub fn label(&self, size: f32) -> Widget {
-    let face = if self.bold {
-      FontFace::SansBold
-    } else {
-      FontFace::Sans
-    };
     let mut w = Widget::label(self.markup.clone());
     if let Widget::Label {
       size: s,
@@ -93,7 +107,7 @@ impl Rich {
     } = &mut w
     {
       *s = size;
-      *width = fonts::measure(face, size, &self.text).ceil() + 2.0;
+      *width = self.width(size).ceil() + 2.0;
       *height = (size * 1.35).ceil();
     }
     w

@@ -92,6 +92,32 @@ pub enum Entry {
   },
 }
 
+/// What a conversation's turns took so far: tokens, dollars (when the
+/// provider says) and time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Totals {
+  pub tokens_in: u64,
+  pub tokens_out: u64,
+  pub cost: Option<f64>,
+  pub ms: u64,
+}
+
+impl Totals {
+  fn add(&mut self, u: &Usage) {
+    self.tokens_in += u.prompt_tokens.unwrap_or(0);
+    self.tokens_out += u.completion_tokens.unwrap_or(0);
+    if let Some(c) = u.cost {
+      self.cost = Some(self.cost.unwrap_or(0.0) + c);
+    }
+    self.ms += u.elapsed_ms;
+  }
+
+  /// Tokens in and out together.
+  pub fn tokens(&self) -> u64 {
+    self.tokens_in + self.tokens_out
+  }
+}
+
 /// An entry with its stable id and revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -112,6 +138,8 @@ pub struct Transcript {
   pub busy: bool,
   /// The question of a turn that brought nothing back, for the composer.
   pub returned: Option<String>,
+  /// What the finished turns took.
+  pub totals: Totals,
 }
 
 impl Transcript {
@@ -129,6 +157,56 @@ impl Transcript {
 
   pub fn is_empty(&self) -> bool {
     self.items.is_empty()
+  }
+
+  /// What the conversation does now, in a few words, for the sidebar:
+  /// the running tool, "writing", "thinking"; none when nothing runs.
+  pub fn activity(&self) -> Option<String> {
+    if !self.busy {
+      return None;
+    }
+    for i in self.items.iter().rev() {
+      match &i.entry {
+        Entry::Tool {
+          state: ToolState::Running,
+          label,
+          ..
+        } => return Some(format!("{label}…")),
+        Entry::Tool {
+          state: ToolState::Preparing,
+          tool,
+          ..
+        } => return Some(format!("preparing {tool}…")),
+        Entry::Assistant {
+          streaming: true,
+          text,
+          ..
+        } => {
+          let what = if text.is_empty() {
+            "thinking…"
+          } else {
+            "writing…"
+          };
+          return Some(what.into());
+        }
+        Entry::User { .. } => return Some("thinking…".into()),
+        _ => {}
+      }
+    }
+    Some("working…".into())
+  }
+
+  /// The first line of the last answer, without Markdown's marks, if
+  /// there is one.
+  pub fn last_answer(&self) -> Option<String> {
+    self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Assistant { text, .. } if !text.trim().is_empty() => {
+        let line = text.lines().find(|l| !l.trim().is_empty())?;
+        let line = line.trim_start_matches(['#', '-', '*', '>', ' ']);
+        Some(line.replace("**", "").replace('`', ""))
+      }
+      _ => None,
+    })
   }
 
   /// True when the user has asked something in this conversation.
@@ -308,6 +386,7 @@ impl Transcript {
         self.items.clear();
         self.current = None;
         self.busy = false;
+        self.totals = Totals::default();
         self.push(Entry::Session {
           title: title.clone(),
           resumed: *resumed,
@@ -467,6 +546,7 @@ impl Transcript {
   fn turn_finished(&mut self, s: &TurnSummary) {
     self.finish_request();
     self.busy = false;
+    self.totals.add(&s.usage);
     // Lines of work that never got a final form.
     self.remove_where(|e| {
       matches!(

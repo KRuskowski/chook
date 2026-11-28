@@ -481,13 +481,17 @@ fn the_note_form_works_with_the_keyboard() {
 }
 
 #[test]
-fn the_workspace_manager_opens_with_its_shortcut_and_asks_before_drop() {
+fn a_workspace_shows_from_the_sidebar_and_asks_before_drop() {
   let mut app = ready();
   let mut clip = MemoryClipboard::new();
+  assert!(!app.sidebar_shown());
+  // Ctrl+Shift+W: the sidebar comes out with the workspaces, fresh.
   app.input(
     &InputEvent::key(Key::char('w'), Modifiers::CTRL_SHIFT),
     &mut clip,
   );
+  assert!(app.sidebar_shown());
+  assert!(app.settings_changed, "remembered");
   let out = app.outbox();
   assert_eq!(methods(&out), ["workspaces/list"]);
   app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
@@ -498,20 +502,28 @@ fn the_workspace_manager_opens_with_its_shortcut_and_asks_before_drop() {
                  "base_commit": "c"}]}],
     "repos": ["p"]}}))]);
   app.outbox();
+  settled(&mut app);
+  // Its entry, found where it is drawn, shows its view.
+  let at = spot(&app, "side:1").expect("the workspace's entry");
+  app.pointer_down(at, Modifiers::NONE, 0, &mut clip);
+  app.pointer_up(at);
+  assert_eq!(app.model.tab, Tab::Workspace("p-x".into()));
+  assert_eq!(methods(&app.outbox()), ["workspaces/get"]);
   app.frame(size(), 0.0);
   assert!(app.click("ws-drop"));
   app.frame(size(), 0.0);
-  // Esc goes back to the list without dropping.
+  // Esc keeps it.
   app.input(&key(Key::Escape), &mut clip);
-  assert!(app.panel_open());
+  assert_eq!(app.model.workspaces.stage, WorkspaceStage::List);
   assert!(app.outbox().is_empty());
   assert!(app.click("ws-drop"));
   app.input(&key(Key::Enter), &mut clip);
   let out = app.outbox();
   assert_eq!(methods(&out), ["workspaces/drop"]);
   assert_eq!(out[0].params["name"], "p-x");
-  // Rename: the field starts with the short name.
+  // Rename: in the header, the field starts with the short name.
   assert!(app.click("ws-rename"));
+  assert_eq!(app.ws_text, "x");
   app.frame(size(), 0.0);
   app.input(&InputEvent::key(Key::char('a'), Modifiers::CTRL), &mut clip);
   typed(&mut app, "y2", &mut clip);
@@ -695,10 +707,18 @@ fn a_long_diff_folds_and_unfolds_in_the_card() {
 
 fn walk(w: &Widget, f: &mut dyn FnMut(&Widget)) {
   f(w);
-  if let Widget::Container { children, .. } = w {
-    for c in children {
-      walk(c, f);
+  match w {
+    Widget::Container { children, .. } => {
+      for c in children {
+        walk(c, f);
+      }
     }
+    Widget::VirtualList { items, .. } => {
+      for c in items {
+        walk(c, f);
+      }
+    }
+    _ => {}
   }
 }
 
@@ -878,4 +898,423 @@ fn only_dropping_a_helper_is_a_modal_dialog() {
   app.input(&key(Key::Escape), &mut clip);
   assert!(!app.modal());
   assert!(app.outbox().is_empty());
+}
+
+// The sidebar, the sessions in tabs, keycaps.
+
+/// The `initialize` answer of a server with helpers.
+fn init_with_helpers() -> Incoming {
+  line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+    "protocol_version": 1, "server_version": "0.1.0",
+    "capabilities": {"approvals": true, "helpers": true,
+                     "reasoning": false, "helper_approvals": true},
+    "models": [{"id": "a", "levels": [], "current": true}],
+    "status": {"model": "a", "provider": "p", "mode": "ask",
+               "tools": true, "busy": false, "helpers": []},
+    "sandbox": {"root": "/p", "locked": true, "lock": "Landlock",
+                "helpers": true}}}))
+}
+
+/// An app whose server has helpers and answered `initialize`.
+fn ready_with_helpers() -> App {
+  let mut app = App::session(size(), Path::new("/p"));
+  app.outbox();
+  app.pump([
+    init_with_helpers(),
+    event(json!({"type": "session_started", "resumed": false,
+                 "messages": 0})),
+  ]);
+  app.outbox();
+  app.frame(size(), 0.0);
+  app
+}
+
+fn helper_update(name: &str, state: &str) -> Incoming {
+  event(json!({"type": "helper_update", "name": name,
+    "workspace": format!("p-{name}"), "state": state}))
+}
+
+fn helper_event(name: &str, e: Value) -> Incoming {
+  event(json!({"type": "helper", "name": name,
+    "workspace": format!("p-{name}"), "event": e}))
+}
+
+/// Every text in the main tree, markup included.
+fn texts(app: &App) -> Vec<String> {
+  let mut out = Vec::new();
+  walk(&app.ui, &mut |w| match w {
+    Widget::Label { text, .. } | Widget::Button { text, .. } => {
+      out.push(text.clone())
+    }
+    _ => {}
+  });
+  out
+}
+
+fn chord(app: &mut App, c: &str, clip: &mut MemoryClipboard) {
+  let c = gloomy_core::input::Chord::parse(c).unwrap();
+  app.input(
+    &InputEvent::Key {
+      key: c.key,
+      mods: c.mods,
+      text: None,
+    },
+    clip,
+  );
+}
+
+fn click_at(app: &mut App, action: &str, clip: &mut MemoryClipboard) {
+  let at = spot(app, action).unwrap_or_else(|| panic!("no {action} shown"));
+  app.pointer_down(at, Modifiers::NONE, 0, clip);
+  app.pointer_up(at);
+}
+
+#[test]
+fn the_first_helper_brings_out_the_sidebar_and_a_click_shows_it() {
+  let mut app = ready_with_helpers();
+  let mut clip = MemoryClipboard::new();
+  assert!(!app.sidebar_shown(), "hidden until there is a helper");
+  app.pump([
+    helper_update("docs", "running"),
+    helper_event("docs", json!({"type": "user_message", "text": "docs"})),
+    helper_event(
+      "docs",
+      json!({"type": "tool_started", "id": "t", "tool": "read",
+             "label": "reading src/lib.rs"}),
+    ),
+  ]);
+  assert!(app.sidebar_shown());
+  assert!(
+    !app.settings_changed,
+    "shown for the helper, not remembered"
+  );
+  settled(&mut app);
+  // The entry says what the helper does now.
+  assert!(
+    texts(&app)
+      .iter()
+      .any(|t| t.contains("reading src/lib.rs…"))
+  );
+  click_at(&mut app, "side:1", &mut clip);
+  assert_eq!(app.model.tab, Tab::Helper("docs".into()));
+  // Ctrl and Alt with a digit jump to entries.
+  chord(&mut app, "ctrl+1", &mut clip);
+  assert_eq!(app.model.tab, Tab::Main);
+  chord(&mut app, "alt+2", &mut clip);
+  assert_eq!(app.model.tab, Tab::Helper("docs".into()));
+  chord(&mut app, "ctrl+9", &mut clip);
+  assert_eq!(app.model.tab, Tab::Helper("docs".into()), "no ninth entry");
+}
+
+#[test]
+fn a_sidebar_entry_offers_its_actions_on_hover_and_right_click() {
+  let mut app = ready_with_helpers();
+  let mut clip = MemoryClipboard::new();
+  app.pump([helper_update("docs", "running")]);
+  app.outbox();
+  settled(&mut app);
+  // No buttons until the pointer is on the entry.
+  assert!(spot(&app, "side-act:cancel:1").is_none());
+  let entry = spot(&app, "side:1").unwrap();
+  app.pointer_move(entry);
+  settled(&mut app);
+  click_at(&mut app, "side-act:cancel:1", &mut clip);
+  assert_eq!(methods(&app.outbox()), ["helpers/cancel"]);
+  // Done: merge, resume, rename and drop; on a right click too.
+  app.pump([helper_update("docs", "done")]);
+  app.outbox();
+  settled(&mut app);
+  let verbs: Vec<&str> = app.entry_actions(1).iter().map(|a| a.0).collect();
+  assert_eq!(verbs, ["show", "merge", "resume", "rename", "drop"]);
+  app.right_click(entry);
+  let menu = app.menu.clone().expect("the entry's menu");
+  assert!(menu.contains("side-act:merge:1"));
+  assert!(menu.contains("side-act:drop:1"));
+  app.frame(size(), 0.0);
+  click_at(&mut app, "side-act:merge:1", &mut clip);
+  assert!(app.menu.is_none());
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["helpers/merge"]);
+  assert_eq!(app.model.tab, Tab::Helper("docs".into()), "shown first");
+  // Drop asks in a dialog; rename types the name in the header.
+  app.entry_action("drop", 1);
+  assert!(app.modal());
+  app.model.close_dialog();
+  app.entry_action("rename", 1);
+  assert_eq!(app.helper_name, "docs");
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(HELPER_NAME_ID));
+}
+
+#[test]
+fn a_waiting_helper_is_marked_in_the_sidebar() {
+  let mut app = ready_with_helpers();
+  app.pump([
+    helper_update("docs", "running"),
+    helper_event(
+      "docs",
+      json!({"type": "approval_requested", "id": 7,
+        "title": "edit_file a.rs", "summary": "", "diff": "",
+        "verb": "apply?", "class": "edit", "target": "edit of a.rs",
+        "answers": ["yes", "no"]}),
+    ),
+  ]);
+  settled(&mut app);
+  assert!(
+    texts(&app)
+      .iter()
+      .any(|t| t.contains("waits for your answer"))
+  );
+}
+
+#[test]
+fn the_sidebar_hides_remembers_and_its_edge_drags() {
+  let mut app = ready_with_helpers();
+  let mut clip = MemoryClipboard::new();
+  chord(&mut app, "ctrl+b", &mut clip);
+  assert!(app.sidebar_shown());
+  assert!(std::mem::take(&mut app.settings_changed));
+  settled(&mut app);
+  let w0 = app.settings.sidebar_width;
+  let edge = spot(&app, "sidebar:resize").expect("the edge");
+  app.pointer_down(edge, Modifiers::NONE, 0, &mut clip);
+  app.pointer_move(edge - Vec2::new(60.0, 0.0));
+  assert_eq!(app.settings.sidebar_width, w0 + 60.0);
+  // Never wider than half the window.
+  app.pointer_move(Vec2::new(0.0, edge.y));
+  assert_eq!(app.settings.sidebar_width, size().x * 0.5);
+  app.pointer_up(Vec2::new(0.0, edge.y));
+  assert!(
+    std::mem::take(&mut app.settings_changed),
+    "the width is kept"
+  );
+  assert!(app.click("sidebar:toggle"));
+  assert!(!app.sidebar_shown());
+  assert!(app.settings_changed);
+}
+
+/// What the glue does for session `id`: it runs chook now, and chook
+/// answered `initialize`.
+fn start_engine(app: &mut App, id: u64, dir: &Path) {
+  app.session_started(id, dir);
+  app.take_outbox_of(id);
+  app.pump_session(
+    id,
+    [
+      init_with_helpers(),
+      event(json!({"type": "session_started", "resumed": false,
+                   "messages": 0})),
+    ],
+  );
+  app.take_outbox_of(id);
+}
+
+#[test]
+fn tabs_are_sessions_and_a_question_in_another_one_is_announced() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  // A folder that exists, to open again in the new tab.
+  app.dir = Some(PathBuf::from("/"));
+  let first = app.session_id();
+  assert!(!app.tab_bar_shown());
+  chord(&mut app, "ctrl+t", &mut clip);
+  assert_eq!(app.session_count(), 2);
+  assert!(app.tab_bar_shown());
+  let second = app.session_id();
+  // The new tab asks for a folder; this one again is a click away.
+  let Screen::Choose { here, .. } = &app.screen else {
+    panic!("a folder choice")
+  };
+  assert_eq!(here.as_deref(), Some(Path::new("/")));
+  assert!(app.click("here:open"));
+  assert_eq!(app.take_open_requests(), [(second, PathBuf::from("/"))]);
+  start_engine(&mut app, second, Path::new("/"));
+  assert!(app.model.ready());
+  // Back to the first: its conversation is as it was.
+  chord(&mut app, "ctrl+tab", &mut clip);
+  assert_eq!(app.session_id(), first);
+  assert_eq!(app.session_index(), 0);
+  // A question in the second tab: a badge and a toast that leads there.
+  app.pump_session(second, [approval(9)]);
+  assert!(app.model.approval().is_none());
+  let tabs = app.tabs();
+  assert!(tabs[1].waiting && !tabs[0].waiting);
+  let show = format!("session:show:{second}");
+  let toast = app.toasts.toasts().last().cloned().unwrap();
+  assert_eq!(toast.action.as_ref().map(|a| a.1.as_str()), Some(&*show));
+  assert!(toast.text.contains("edit_file a.rs"), "{}", toast.text);
+  // Its requests still go out, to its own engine.
+  app.with_session(second, |a| a.model.cancel_turn());
+  assert!(app.outbox().is_empty(), "not this tab's");
+  assert!(app.click(&show));
+  assert_eq!(app.session_id(), second);
+  assert!(app.approval_focused(), "the card has the keys");
+  assert!(app.toasts.toasts().iter().all(|t| t.id != toast.id));
+  app.input(&InputEvent::typed('y'), &mut clip);
+  let out = app.take_outbox_of(second);
+  assert_eq!(out[0].params, json!({"id": 9, "decision": "yes"}));
+  // Ctrl+PgUp and PgDn switch too.
+  chord(&mut app, "ctrl+page_up", &mut clip);
+  assert_eq!(app.session_id(), first);
+  chord(&mut app, "ctrl+page_down", &mut clip);
+  assert_eq!(app.session_id(), second);
+}
+
+#[test]
+fn closing_a_busy_tab_asks_and_ends_its_engine() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  let first = app.session_id();
+  chord(&mut app, "ctrl+t", &mut clip);
+  let second = app.session_id();
+  app.open(Path::new("/"));
+  app.take_open_requests();
+  start_engine(&mut app, second, Path::new("/"));
+  busy(&mut app);
+  chord(&mut app, "ctrl+w", &mut clip);
+  assert_eq!(app.close_asked(), Some(second), "a turn runs: it asks");
+  assert!(app.modal());
+  app.input(&key(Key::Escape), &mut clip);
+  assert_eq!(app.close_asked(), None);
+  assert_eq!(app.session_count(), 2);
+  chord(&mut app, "ctrl+w", &mut clip);
+  app.frame(size(), 0.0);
+  assert!(app.click("close:confirm"));
+  assert_eq!(app.session_count(), 1);
+  assert_eq!(app.session_id(), first);
+  // Its engine is told to stop; the glue then ends the process.
+  let closed = app.take_closed();
+  assert_eq!(closed.len(), 1);
+  assert_eq!(closed[0].0, second);
+  assert_eq!(methods(&closed[0].1), ["shutdown"]);
+  assert!(!app.tab_bar_shown());
+  // The last tab closes to the folder choice; the window stays.
+  chord(&mut app, "ctrl+w", &mut clip);
+  assert!(matches!(app.screen, Screen::Choose { .. }));
+  assert_eq!(app.session_count(), 1);
+  assert_eq!(app.take_closed()[0].0, first);
+}
+
+#[test]
+fn the_tab_bar_follows_its_setting() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  assert!(!app.tab_bar_shown(), "auto: one session, no bar");
+  app.settings.tabs = TabsMode::Always;
+  assert!(app.tab_bar_shown());
+  settled(&mut app);
+  assert!(spot(&app, "tab:new").is_some(), "a button for a new tab");
+  // From the menu.
+  assert!(app.click("app-menu"));
+  let menu = app.menu.clone().expect("the app's menu");
+  assert!(
+    menu
+      .items
+      .iter()
+      .any(|i| i.keys.as_deref() == Some("Ctrl+T"))
+  );
+  app.frame(size(), 0.0);
+  click_at(&mut app, "set-tabs:never", &mut clip);
+  assert_eq!(app.settings.tabs, TabsMode::Never);
+  assert!(app.settings_changed);
+  assert!(!app.tab_bar_shown());
+  // Never: no second session is offered.
+  chord(&mut app, "ctrl+t", &mut clip);
+  assert_eq!(app.session_count(), 1);
+  assert!(
+    app
+      .toasts
+      .toasts()
+      .last()
+      .unwrap()
+      .text
+      .contains("switched off")
+  );
+  app.click("app-menu");
+  assert!(!app.menu.as_ref().unwrap().contains("tab:new"));
+}
+
+#[test]
+fn the_send_button_is_an_icon_with_its_key_in_the_tooltip() {
+  let mut app = ready();
+  settled(&mut app);
+  let at = spot(&app, "send").unwrap();
+  // No words on it: the icon alone.
+  let mut faces = Vec::new();
+  walk(&app.ui, &mut |w| {
+    if let Widget::Container {
+      id: Some(id),
+      children,
+      ..
+    } = w
+      && id.starts_with("face:")
+    {
+      for c in children {
+        if let Widget::Label { text, .. } = c {
+          faces.push(text.clone());
+        }
+      }
+    }
+  });
+  assert_eq!(
+    faces,
+    [
+      gloomy_core::Icon::SendHorizontal.text(),
+      gloomy_core::Icon::Square.text()
+    ]
+  );
+  assert!(app.hit(at).is_some());
+  assert_eq!(
+    app.tooltips.text_for("send"),
+    Some("Send (<kbd>Enter</kbd>)")
+  );
+  assert_eq!(
+    app.tooltips.text_for("cancel"),
+    Some("Stop (<kbd>Esc</kbd>)")
+  );
+}
+
+#[test]
+fn approval_buttons_are_compact_with_their_keys_as_keycaps() {
+  let mut app = ready();
+  app.pump([approval(3)]);
+  settled(&mut app);
+  let mut found = Vec::new();
+  walk(&app.ui, &mut |w| {
+    if let Widget::Button {
+      action,
+      text,
+      height,
+      ..
+    } = w
+      && action.starts_with("approve:")
+    {
+      found.push((action.clone(), text.clone(), *height));
+    }
+  });
+  let keys: Vec<(&str, &str)> = [
+    ("approve:y", "<kbd>Y</kbd>"),
+    ("approve:s", "<kbd>S</kbd>"),
+    ("approve:p", "<kbd>P</kbd>"),
+    ("approve:n", "<kbd>N</kbd>"),
+    ("approve:d", "<kbd>D</kbd>"),
+  ]
+  .to_vec();
+  for (action, kbd) in keys {
+    let (_, text, h) = found
+      .iter()
+      .find(|f| f.0 == action)
+      .unwrap_or_else(|| panic!("no {action}"));
+    assert!(text.contains(kbd), "{text}");
+    assert!(h.unwrap() <= 28.0);
+  }
+  // One row: they sit side by side.
+  let ys: Vec<f32> = ["approve:y", "approve:d"]
+    .iter()
+    .map(|a| spot(&app, a).unwrap().y)
+    .collect();
+  assert!((ys[0] - ys[1]).abs() < 4.0);
+  // The card's own hints use keycaps too.
+  assert!(texts(&app).iter().any(|t| t.contains("<kbd>")
+    && t.contains("Esc")
+    && t.contains("stops the turn")));
 }

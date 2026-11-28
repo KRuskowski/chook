@@ -2,7 +2,9 @@
 //! if needed, against a mock OpenAI-compatible provider on a local port.
 //! The app (model and views, no window) sends a message from its
 //! composer, answers the approval of a file write with the `y` key, and
-//! sees the streamed answer; the file is written in the project.
+//! sees the streamed answer; the file is written in the project. A
+//! second test runs two sessions in tabs, each with its own process,
+//! and answers a question that arrives in the tab that is not on show.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
+use chook_gui::hub::Hub;
 use chook_gui::model::{Dialog, Phase};
 use chook_gui::rpc::{self, Connection};
 use chook_gui::transcript::{Entry, ToolState};
@@ -130,12 +133,45 @@ fn serve(mut stream: TcpStream) {
   );
 }
 
-fn scratch() -> PathBuf {
-  let dir =
-    std::env::temp_dir().join(format!("chook-gui-e2e-{}", std::process::id()));
+fn scratch(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir()
+    .join(format!("chook-gui-e2e-{name}-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&dir);
   std::fs::create_dir_all(dir.join("project")).unwrap();
   dir
+}
+
+/// `chook serve --stdio` in `project` against the mock provider at
+/// `url`, with a home, config and data folders of its own in `home`.
+fn serve_command(
+  chook: &Path,
+  url: &str,
+  project: &Path,
+  home: &Path,
+) -> Command {
+  let mut cmd = Command::new(chook);
+  cmd
+    .args(["serve", "--stdio", "--url", url, "-m", "mock-a"])
+    .args(["--mode", "ask"])
+    .env_clear()
+    .current_dir(project)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+    if let Some(v) = std::env::var_os(var) {
+      cmd.env(var, v);
+    }
+  }
+  cmd
+    .env("HOME", home)
+    .env("USERPROFILE", home)
+    .env("APPDATA", home.join("appdata"))
+    .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+    .env("XDG_DATA_HOME", home.join("xdg-data"))
+    .env("CHOOK_CONFIG", home.join("config.toml"))
+    .env("CHOOK_API_KEY", "sk-test");
+  cmd
 }
 
 /// Sends what the app wants sent and takes in what arrived, until
@@ -170,31 +206,10 @@ fn a_turn_with_an_approval_through_the_app() {
   let chook = chook_bin();
   assert!(chook.is_file(), "no chook at {}", chook.display());
   let url = mock_provider();
-  let dir = scratch();
+  let dir = scratch("one");
   let project = dir.join("project");
 
-  let mut cmd = Command::new(&chook);
-  cmd
-    .args(["serve", "--stdio", "--url", &url, "-m", "mock-a"])
-    .args(["--mode", "ask"])
-    .env_clear()
-    .current_dir(&project)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-  for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
-    if let Some(v) = std::env::var_os(var) {
-      cmd.env(var, v);
-    }
-  }
-  cmd
-    .env("HOME", &dir)
-    .env("USERPROFILE", &dir)
-    .env("APPDATA", dir.join("appdata"))
-    .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-    .env("XDG_DATA_HOME", dir.join("xdg-data"))
-    .env("CHOOK_CONFIG", dir.join("config.toml"))
-    .env("CHOOK_API_KEY", "sk-test");
+  let cmd = serve_command(&chook, &url, &project, &dir);
   let mut conn = Connection::spawn_command(cmd, rpc::no_wake()).unwrap();
   let mut app = App::session(Vec2::new(1000.0, 700.0), &project);
 
@@ -302,20 +317,15 @@ fn a_turn_with_an_approval_through_the_app() {
     Entry::Tool { title: Some(t), .. } if t.contains("notes.txt")
   )));
 
-  // The workspace manager: a folder that is no git repository has none,
-  // and says why.
+  // The sidebar's workspaces: a folder that is no git repository has
+  // none, and says why.
   app.model.open_workspaces();
   run_until(&mut app, &mut conn, "the workspaces", |a| {
-    matches!(&a.model.dialog,
-               Some(Dialog::Workspaces(v)) if v.list.is_some())
+    a.model.workspaces.list.is_some()
   });
-  let Some(Dialog::Workspaces(v)) = &app.model.dialog else {
-    panic!("no workspace manager")
-  };
-  let list = v.list.as_ref().unwrap();
+  let list = app.model.workspaces.list.as_ref().unwrap();
   assert!(list.workspaces.is_empty());
   assert!(list.unavailable.is_some(), "{list:?}");
-  app.model.close_dialog();
 
   // Closing the window: shutdown, and the process ends.
   app.model.shutdown();
@@ -327,5 +337,146 @@ fn a_turn_with_an_approval_through_the_app() {
     assert!(Instant::now() < deadline, "chook serve did not exit");
     thread::sleep(Duration::from_millis(50));
   }
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs the hub until `done` says so.
+fn hub_until(
+  app: &mut App,
+  hub: &mut Hub,
+  spawn: &mut dyn FnMut(&Path) -> Result<Connection, String>,
+  what: &str,
+  mut done: impl FnMut(&mut App) -> bool,
+) {
+  let deadline = Instant::now() + STEP;
+  loop {
+    hub.exchange(app, spawn);
+    app.frame(Vec2::new(1000.0, 700.0), 0.016);
+    if done(app) {
+      return;
+    }
+    assert!(Instant::now() < deadline, "timed out waiting for {what}");
+    thread::sleep(Duration::from_millis(20));
+  }
+}
+
+fn press(app: &mut App, chord: &str, clip: &mut MemoryClipboard) {
+  let c = gloomy_core::input::Chord::parse(chord).unwrap();
+  let text = match &c.key {
+    gloomy_core::Key::Character(s)
+      if c.mods == gloomy_core::Modifiers::NONE =>
+    {
+      Some(s.clone())
+    }
+    _ => None,
+  };
+  app.input(
+    &InputEvent::Key {
+      key: c.key,
+      mods: c.mods,
+      text,
+    },
+    clip,
+  );
+}
+
+#[test]
+fn two_sessions_in_tabs_and_a_question_from_the_one_not_on_show() {
+  let chook = chook_bin();
+  let url = mock_provider();
+  let dir = scratch("tabs");
+  let (a_dir, b_dir) = (dir.join("project"), dir.join("other"));
+  std::fs::create_dir_all(&b_dir).unwrap();
+  let mut spawn = |project: &Path| {
+    let cmd = serve_command(&chook, &url, project, &dir);
+    Connection::spawn_command(cmd, rpc::no_wake()).map_err(|e| e.to_string())
+  };
+  let mut hub = Hub::new();
+  let mut clip = MemoryClipboard::new();
+  let mut app = App::choose(Vec2::new(1000.0, 700.0), Vec::new());
+  app.open_request = Some(a_dir.clone());
+  hub_until(&mut app, &mut hub, &mut spawn, "the first session", |a| {
+    a.model.ready() && !a.model.main.is_empty()
+  });
+  let first = app.session_id();
+  assert!(!app.tab_bar_shown(), "one session: no tab bar");
+
+  // A second tab, in another folder, with its own process.
+  press(&mut app, "ctrl+t", &mut clip);
+  assert_eq!(app.session_count(), 2);
+  assert!(app.tab_bar_shown());
+  app.frame(Vec2::new(1000.0, 700.0), 0.016);
+  for c in b_dir.to_string_lossy().chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  press(&mut app, "enter", &mut clip);
+  hub_until(&mut app, &mut hub, &mut spawn, "the second session", |a| {
+    a.model.ready() && !a.model.main.is_empty()
+  });
+  let second = app.session_id();
+  assert_ne!(first, second);
+  assert_eq!(hub.len(), 2);
+  assert_eq!(app.dir.as_deref(), Some(b_dir.as_path()));
+
+  // A message in the second tab, then back to the first before the
+  // answer comes: the question arrives in the tab that is not on show.
+  for c in "write the notes".chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  press(&mut app, "enter", &mut clip);
+  press(&mut app, "ctrl+tab", &mut clip);
+  assert_eq!(app.session_id(), first);
+  let show = format!("session:show:{second}");
+  hub_until(
+    &mut app,
+    &mut hub,
+    &mut spawn,
+    "the background question",
+    |a| a.tabs().iter().any(|t| t.id == second && t.waiting),
+  );
+  assert_eq!(app.session_id(), first, "the first tab stays on show");
+  assert!(app.model.approval().is_none(), "not this tab's question");
+  let toast = app
+    .toasts
+    .toasts()
+    .iter()
+    .find(|t| t.action.as_ref().is_some_and(|(_, a)| *a == show))
+    .cloned()
+    .expect("a toast that leads to the question");
+  assert!(toast.text.contains("other"), "{}", toast.text);
+  assert!(toast.text.contains("write_file"), "{}", toast.text);
+
+  // The toast's button shows the second tab, where the card has the
+  // keys.
+  assert!(app.click(&show));
+  assert_eq!(app.session_id(), second);
+  assert!(app.approval_focused());
+  assert!(app.toasts.toasts().iter().all(|t| t.id != toast.id));
+  app.input(&InputEvent::typed('y'), &mut clip);
+  hub_until(&mut app, &mut hub, &mut spawn, "the answer", |a| {
+    !a.model.busy()
+      && a.model.main.items().iter().any(|i| {
+        matches!(&i.entry, Entry::Assistant { text, .. }
+                 if text == "Wrote the file.")
+      })
+  });
+  assert_eq!(
+    std::fs::read_to_string(b_dir.join("notes.txt")).unwrap(),
+    "from the gui\n"
+  );
+  assert!(!a_dir.join("notes.txt").exists(), "only the second folder");
+
+  // Closing the idle tab ends its process; the first one stays.
+  press(&mut app, "ctrl+w", &mut clip);
+  assert!(app.close_asked().is_none(), "nothing runs: no question");
+  assert_eq!(app.session_id(), first);
+  hub.exchange(&mut app, &mut spawn);
+  assert_eq!(hub.len(), 1);
+  assert!(hub.has(first) && !hub.has(second));
+  assert!(!app.tab_bar_shown());
+  assert!(app.model.ready());
+
+  hub.shutdown(&mut app, Duration::from_secs(10));
+  assert!(hub.is_empty());
   let _ = std::fs::remove_dir_all(&dir);
 }

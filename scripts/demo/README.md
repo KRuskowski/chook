@@ -63,13 +63,13 @@ vhs records with a headless Chromium: no window opens.
 
 ## The desktop app's GIF
 
-`docs/assets/gui-demo.gif`, in the README's desktop app section and at the top of `gui/README.md`, shows chook-gui. It is recorded from the app itself: `gui/examples/demo` drives the real model, views and input handling (typed text, key presses, clicks on buttons) and draws every frame headlessly on a software adapter, as the snapshot tests do. No window opens. The engine on the other end is a scripted stand-in for `chook serve --stdio` (`gui/examples/demo/engine.rs`): it reads the app's JSON-RPC requests and answers with the responses and events the real engine sends (docs/protocol.md), including approvals that wait for the app's answer and a helper agent working alongside. Nothing is real: no model, no files, no git.
+`docs/assets/gui-demo.gif`, in the README's desktop app section and at the top of `gui/README.md`, shows chook-gui. It is recorded from the app itself: `gui/examples/demo` drives the real model, views and input handling (typed text, key presses, clicks on buttons) and draws every frame headlessly on a software adapter, as the snapshot tests do. No window opens. The engine on the other end is a scripted stand-in for `chook serve --stdio` (`gui/examples/demo/engine.rs`), one per tab: it reads the app's JSON-RPC requests and answers with the responses and events the real engine sends (docs/protocol.md), including approvals that wait for the app's answer and a helper agent working alongside. Nothing is real: no model, no files, no git.
 
 ```sh
 scripts/demo/record-gui.sh
 ```
 
-That builds the example (debug, without debug info), records the frames, and writes the GIF with ffmpeg and gifsicle. It takes under a minute after the build. The GIF runs for about 47 seconds at 1100×700 and is about 2.4 MB. The app's animations run on the recording's own clock (a fixed step per frame), so they come out the same every time.
+That builds the example (debug, without debug info), records the frames, and writes the GIF with ffmpeg and gifsicle. It takes under a minute after the build. The GIF runs for about 45 seconds at 1100×700 and is about 2.5 MB. The app's animations run on the recording's own clock (a fixed step per frame), so they come out the same every time.
 
 Needs `cargo`, `ffmpeg`, `gifsicle` and a software GPU adapter (Mesa's lavapipe or llvmpipe). The fonts are the app's embedded ones plus two fallbacks for arrows and emoji, from Debian's `fonts-dejavu-core` and `fonts-noto-color-emoji`; nothing else on the machine changes the picture. Linux only: the demo gives itself a home folder through `HOME`, so the project shows as `~/projects/coop`.
 
@@ -77,6 +77,7 @@ Needs `cargo`, `ffmpeg`, `gifsicle` and a software GPU adapter (Mesa's lavapipe 
 |---|---|
 | `KEEP_FRAMES=dir` | keep the frames (one PNG per distinct frame) and `frames.ffconcat`, their durations for ffmpeg |
 | `CHOOK_DEMO_FONTS=a.ttf:b.ttf` | other fallback fonts |
+| `DEMO_TIMES=1` | print when each wait of the story ended, to tune its length |
 
 How it stays the same from run to run: time moves in fixed steps of 50 ms per frame, not with the clock; the caret does not blink and tooltips stay away (both follow the wall clock); the typing rhythm and the streaming of answers come from fixed pseudo-random sequences. Every run gives the same frames with the same timing; glyph edges can differ by a few shades, as in the snapshot tests. Identical frames are merged into one longer frame, so pauses cost almost nothing in the file.
 
@@ -86,11 +87,12 @@ What the recorder adds on top of the app: the mouse pointer and a ring where it 
 
 1. The start screen; a click on the recent folder `coop` (two repositories, `api` and `web`).
 2. The splash: the chick, a chicken fact, the sandbox report.
-3. A question about `eggs_today`: reasoning, two tool lines, a streamed answer with a highlighted Rust block, and an edit whose diff waits in the approval dialog; a click on "Yes (y)".
-4. "hatch a helper for the egg docs": the model starts the helper `docs`, whose tab appears; Ctrl+Tab watches it read, edit and answer.
-5. The helper's toast closed, a click on Merge: the merge of both repositories in one dialog, a heading per repository, scrolled and answered with `y`.
-6. Ctrl+Shift+M, the memory, two notes down; Ctrl+Shift+W, the workspaces, down to the merged one; Ctrl+M, the model picker, effort raised to `max`.
-7. A parting chicken fact, with a chicken.
+3. A question about `eggs_today`: reasoning, two tool lines, a streamed answer with a highlighted Rust block, and an edit whose diff waits on a card in the conversation; a click on its compact "Yes" button with the keycap Y.
+4. "hatch a helper for docs": the model starts the helper `docs` and the sidebar comes out with it, its entry pulsing; a click on the entry watches it read, edit and answer.
+5. A click on Merge: the merge of both repositories reviewed on a card in the helper's view, unfolded and answered with Y.
+6. A click on the workspace `feeder` of an earlier conversation: its view with the repositories and changed files; Ctrl+1 back to chook.
+7. Ctrl+T: a new tab with the folder choice; a click on the recent folder `calc` starts a second session with an engine of its own. A message there, then Ctrl+Tab back to `coop`: the question arrives in the tab that is not on show, with a dot on its tab and a notification; its Show button leads there, Y answers it, and Ctrl+W closes the tab (it is still at work, so it asks; Enter).
+8. A parting chicken fact, with a chicken.
 
 ### Changing it
 

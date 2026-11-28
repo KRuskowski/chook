@@ -1,6 +1,6 @@
-//! Starting up: the command line, finding the `chook` program, and the
-//! list of recently opened project folders (the app's only file of its
-//! own).
+//! Starting up: the command line, finding the `chook` program, the
+//! list of recently opened project folders and the app's settings (the
+//! app's only files of its own, in `<config dir>/chook-gui/`).
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -145,9 +145,164 @@ pub fn save_recent(file: &Path, list: &[PathBuf]) -> std::io::Result<()> {
   std::fs::write(file, text)
 }
 
+/// When the tab bar (one tab per session) shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabsMode {
+  /// While there is more than one session.
+  #[default]
+  Auto,
+  Always,
+  /// Never; and no second session is offered.
+  Never,
+}
+
+impl TabsMode {
+  pub fn name(self) -> &'static str {
+    match self {
+      TabsMode::Auto => "auto",
+      TabsMode::Always => "always",
+      TabsMode::Never => "never",
+    }
+  }
+
+  pub fn parse(s: &str) -> Option<TabsMode> {
+    match s {
+      "auto" => Some(TabsMode::Auto),
+      "always" => Some(TabsMode::Always),
+      "never" => Some(TabsMode::Never),
+      _ => None,
+    }
+  }
+}
+
+/// The sidebar's width when nobody chose one.
+pub const SIDEBAR_WIDTH: f32 = 300.0;
+/// The narrowest and widest the sidebar can be dragged.
+pub const SIDEBAR_MIN: f32 = 220.0;
+pub const SIDEBAR_MAX: f32 = 520.0;
+
+/// The app's settings: `<config dir>/chook-gui/settings.toml`, flat
+/// `key = value` lines.
+///
+/// ```toml
+/// tabs = "auto"        # "auto" | "always" | "never"
+/// sidebar = "hidden"   # "shown" | "hidden"
+/// sidebar_width = 300
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+  pub tabs: TabsMode,
+  /// The sidebar is shown (else hidden until the first helper starts).
+  pub sidebar: bool,
+  pub sidebar_width: f32,
+}
+
+impl Default for Settings {
+  fn default() -> Settings {
+    Settings {
+      tabs: TabsMode::Auto,
+      sidebar: false,
+      sidebar_width: SIDEBAR_WIDTH,
+    }
+  }
+}
+
+impl Settings {
+  /// Reads settings from the file's text; unknown keys and bad values
+  /// are skipped, missing ones keep their defaults.
+  pub fn parse(text: &str) -> Settings {
+    let mut s = Settings::default();
+    for line in text.lines() {
+      let line = line.split('#').next().unwrap_or("").trim();
+      let Some((key, value)) = line.split_once('=') else {
+        continue;
+      };
+      let value = value.trim().trim_matches('"');
+      match key.trim() {
+        "tabs" => {
+          if let Some(t) = TabsMode::parse(value) {
+            s.tabs = t;
+          }
+        }
+        "sidebar" => match value {
+          "shown" => s.sidebar = true,
+          "hidden" => s.sidebar = false,
+          _ => {}
+        },
+        "sidebar_width" => {
+          if let Ok(w) = value.parse::<f32>() {
+            s.sidebar_width = w.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+          }
+        }
+        _ => {}
+      }
+    }
+    s
+  }
+
+  /// The file's text.
+  pub fn to_text(&self) -> String {
+    format!(
+      "# chook-gui settings\n\
+       # tabs: \"auto\" (when there are several sessions), \"always\" or \
+       \"never\"\n\
+       tabs = \"{}\"\n\
+       sidebar = \"{}\"\n\
+       sidebar_width = {}\n",
+      self.tabs.name(),
+      if self.sidebar { "shown" } else { "hidden" },
+      self.sidebar_width.round()
+    )
+  }
+}
+
+/// The settings file: `<config dir>/chook-gui/settings.toml`.
+pub fn settings_file() -> Option<PathBuf> {
+  dirs::config_dir().map(|d| d.join("chook-gui").join("settings.toml"))
+}
+
+/// Reads the settings; the defaults when there is no file yet.
+pub fn load_settings(file: &Path) -> Settings {
+  std::fs::read_to_string(file)
+    .map(|t| Settings::parse(&t))
+    .unwrap_or_default()
+}
+
+/// Writes the settings.
+pub fn save_settings(file: &Path, s: &Settings) -> std::io::Result<()> {
+  if let Some(dir) = file.parent() {
+    std::fs::create_dir_all(dir)?;
+  }
+  std::fs::write(file, s.to_text())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn settings_read_what_they_write_and_skip_the_rest() {
+    let s = Settings {
+      tabs: TabsMode::Always,
+      sidebar: true,
+      sidebar_width: 333.0,
+    };
+    assert_eq!(Settings::parse(&s.to_text()), s);
+    let odd = "tabs = never\nsidebar = \"wide\"\nsidebar_width = 9999\n\
+               colour = 3\n# tabs = always\njunk\n";
+    let p = Settings::parse(odd);
+    assert_eq!(p.tabs, TabsMode::Never);
+    assert!(!p.sidebar);
+    assert_eq!(p.sidebar_width, SIDEBAR_MAX);
+    assert_eq!(Settings::parse(""), Settings::default());
+    let dir = std::env::temp_dir()
+      .join(format!("chook-gui-settings-{}", std::process::id()));
+    let file = dir.join("chook-gui").join("settings.toml");
+    assert_eq!(load_settings(&file), Settings::default());
+    save_settings(&file, &s).unwrap();
+    assert_eq!(load_settings(&file), s);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   fn args(a: &[&str]) -> Result<Args, String> {
     parse_args(a.iter().map(OsString::from))
