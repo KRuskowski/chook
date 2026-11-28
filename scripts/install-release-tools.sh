@@ -5,10 +5,13 @@
 # on PATH by themselves. The GitHub release workflow runs this too, so a
 # local build uses the same versions as CI.
 #
-#   cargo-zigbuild  cross-compiles with Zig as C compiler and linker
-#   cargo-deb       builds the Debian packages
-#   zig             checked against its published SHA-256
-#   Rust targets    the two musl targets and Windows (MinGW, UCRT)
+#   cargo-zigbuild  cross-compiles with Zig as C compiler and linker; also
+#                   links the desktop app against an old glibc
+#   cargo-deb       builds chook's Debian packages
+#   zig             checked against its published SHA-256; `zig dlltool`
+#                   makes the desktop app's d3dcompiler import library
+#   Rust targets    the two musl targets, Windows (MinGW, UCRT) and glibc
+#                   x86_64 Linux for the desktop app
 #
 # With passwordless sudo on Debian or Ubuntu, it also installs llvm and
 # clang through apt when no resource compiler for the Windows icon is found
@@ -16,7 +19,8 @@
 #
 # Not installed here: Docker (scripts/package-msi.sh runs wixl in a
 # debian:trixie container unless `wixl` is on PATH), tar, gzip, zip,
-# sha256sum, curl.
+# sha256sum, curl, and for the desktop app's packages dpkg-deb, readelf
+# and objdump (binutils).
 #
 # Usage: scripts/install-release-tools.sh
 
@@ -87,7 +91,7 @@ main() {
   fi
   mkdir -p target/tools
   rustup target add "${LINUX_TARGET}" "${LINUX_ARM_TARGET}" \
-    "${WINDOWS_TARGET}"
+    "${WINDOWS_TARGET}" "${GUI_LINUX_TARGET}"
   install_crate cargo-zigbuild "${CARGO_ZIGBUILD_VERSION}"
   install_crate cargo-deb "${CARGO_DEB_VERSION}"
   install_zig

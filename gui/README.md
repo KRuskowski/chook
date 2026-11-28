@@ -25,7 +25,7 @@ chook-gui (gloomy, wgpu, winit)          chook serve --stdio (locked)
 | `src/start.rs` | Command line, finding `chook`, recent folders. |
 | `src/main.rs` | The window. |
 
-The reader thread calls a `Wake` callback after every line. gloomy's event loop still redraws every frame, so it is a no-op for now; once gloomy's `GloomyApp::waker` is available, `main.rs` passes `Arc::new(move || waker.wake())` and the window sleeps while nothing happens.
+The reader thread calls a `Wake` callback after every line, which `main.rs` wires to gloomy's `GloomyApp::waker`: the window redraws only when something happens (a line from chook, input, an animation, the caret blinking) and sleeps otherwise.
 
 ## Building and running
 
@@ -41,12 +41,19 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 
 **Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
 
-## Packaging (sketch)
+## Packaging
 
-`scripts/package-gui.sh` is a first take on packages; it is not part of `scripts/release.sh` or the release workflow yet.
+`scripts/release.sh` builds the app's release files next to chook's, through `scripts/package-gui.sh` and `scripts/package-msi.sh`; the release workflow runs the same scripts and tests the packages.
 
-- **Linux .deb** (`scripts/package-gui.sh deb`): `chook-gui_<version>-1_amd64.deb`, built for glibc (`x86_64-unknown-linux-gnu`), with `packaging/linux/chook-gui.desktop` (icon `chook`, `StartupWMClass=chook-gui`, matching the window's app id). It depends on `chook`, whose package installs the program and the icon. The binary cannot be static like chook's: winit and wgpu open the Wayland/X11 and Vulkan/GL libraries at run time, which musl's static linking does not allow. `ldd` shows only libc, libm, libgcc_s and the dynamic loader; the rest is loaded on demand.
-- **Windows** (`scripts/package-gui.sh windows`): `cargo zigbuild --target x86_64-pc-windows-gnu` compiles everything, wgpu and winit included. Linking failed once: wgpu's DX12 backend links `d3dcompiler`, and zig's MinGW files have no import library for it. The script makes one from `packaging/windows/chook-gui-d3dcompiler.def` with `zig dlltool` (the DLL, `d3dcompiler_47.dll`, comes with Windows 8.1 and later); with it the build links and gives a 16 MB `chook-gui.exe` (PE32+, GUI subsystem). Not done: the icon inside the .exe (embed-resource, as for chook.exe), an installer, and running it on Windows at all; the build is only cross-compiled.
+- **Windows installer**: chook's MSI (`chook-<version>-x86_64.msi`) installs `chook-gui.exe` next to `chook.exe` and adds a second Start menu entry, "chook desktop", which starts the app without a console window. `scripts/test-msi.ps1` checks both entries, `chook-gui --version` and that uninstalling removes them.
+- **Windows zip** (`chook-gui-<version>-x86_64-windows.zip`): `chook-gui.exe` with `chook.exe` next to it.
+- **Linux .deb** (`chook-gui_<version>-1_amd64.deb`), with `packaging/linux/chook-gui.desktop` (icon `chook`, `StartupWMClass=chook-gui`, matching the window's app id). It depends on `chook`, whose package installs the program and the icon, and on the libraries the app opens at run time. `scripts/test-deb.sh` installs it with chook's package in clean Debian and Ubuntu containers.
+- **Linux tarball** (`chook-gui-<version>-x86_64-linux.tar.gz`): `chook-gui` with `chook` next to it, the desktop entry and the icon.
+
+How the binaries are built (`scripts/lib.sh`):
+
+- **Linux**: the binary cannot be static like chook's: winit and wgpu open the Wayland/X11 and Vulkan/GL libraries at run time, which musl's static linking does not allow. `cargo zigbuild --target x86_64-unknown-linux-gnu.2.31` links it against glibc 2.31, so it runs on Debian 11, Ubuntu 20.04 and newer; it links only libc, libm, libpthread, libdl and the dynamic loader. `scripts/package-gui.sh` fails when a newer glibc symbol or another linked library shows up. Opened at run time: libxkbcommon and libwayland-client for Wayland; libX11, libX11-xcb, libxcb, libXcursor, libXi and libxkbcommon-x11 for X11; libvulkan or libEGL and the driver behind it. The .deb depends on all of them and recommends Mesa's drivers.
+- **Windows**: `cargo zigbuild --target x86_64-pc-windows-gnu`. wgpu's DX12 backend links `d3dcompiler`, and zig's MinGW files have no import library for it; the script makes one from `packaging/windows/chook-gui-d3dcompiler.def` with `zig dlltool` (the DLL, `d3dcompiler_47.dll`, comes with Windows 8.1 and later). `build.rs` embeds the chicken icon (`packaging/windows/chook-gui.rc`) as chook's build does for `chook.exe`; without a resource compiler the build only warns. The window itself gets the icon and the app id `chook-gui` at run time. CI also builds the app with MSVC on Windows.
 
 **gloomy dependency.** gloomy comes from https://github.com/KRuskowski/gloomy, pinned to one commit (`rev` in `Cargo.toml`); move `rev` forward to take a newer gloomy.
 
@@ -74,13 +81,15 @@ Hovering a button or a piece of the status line shows what it does; the model, e
 
 ```sh
 cd gui
-cargo fmt --check
+cargo fmt --check -p chook-gui
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+GLOOMY_SYSTEM_FONTS=0 cargo test --locked
 ```
 
+CI runs the same on Ubuntu 24.04 with Mesa's software Vulkan driver (`mesa-vulkan-drivers`), and builds the app on Windows.
+
 - Model and transcript tests run scripted JSON-RPC lines through the state machine.
-- `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note.
+- `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note, unless `CHOOK_GUI_REQUIRE_ADAPTER=1` is set (as in CI): then they fail.
 - `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and opens the workspace manager (the test folder is no git repository, so it says why there are none).
 
 No test opens a window.

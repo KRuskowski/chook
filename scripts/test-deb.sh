@@ -6,6 +6,12 @@
 # everything away again. arm64 packages run through QEMU user emulation
 # (binfmt_misc), which the host must have set up.
 #
+# The desktop app's package (chook-gui_*.deb) is installed together with
+# the chook package of the same architecture from the same folder: the
+# program runs (`--version`; no display is needed for that), the
+# libraries it opens at run time came with its dependencies, the app menu
+# entry is valid, and `apt remove` takes it away again.
+#
 # Usage: scripts/test-deb.sh [DEB...]   (default: dist/chook_*.deb)
 # TEST_IMAGES overrides the image list (space separated).
 
@@ -89,6 +95,80 @@ fi
 echo "apt remove: all $(echo "${files}" | wc -l) files gone"
 '
 
+# Runs inside the container, with the packages mounted at /pkg: $1 is
+# chook-gui, $2 the chook package it depends on.
+# shellcheck disable=SC2016  # expanded by the container's shell
+readonly IN_CONTAINER_GUI='
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends desktop-file-utils \
+  > /dev/null
+apt-get install -y -qq --no-install-recommends "/pkg/$1" "/pkg/$2" \
+  > /dev/null
+echo "installed: $(dpkg-query -W -f "\${Package} \${Version}" chook-gui)"
+
+chook-gui --version
+chook-gui --help | grep -q chook
+
+# What winit and wgpu open at run time (scripts/package-gui.sh): one of
+# Vulkan or EGL, everything else always.
+libs="$(ldconfig -p)"
+for lib in libxkbcommon.so.0 libwayland-client.so.0 libX11.so.6 \
+  libX11-xcb.so.1 libxcb.so.1 libXcursor.so.1 libXi.so.6 \
+  libxkbcommon-x11.so.0; do
+  if ! echo "${libs}" | grep -qF "${lib} "; then
+    echo "${lib} is missing after installing chook-gui" >&2
+    exit 1
+  fi
+done
+if ! echo "${libs}" | grep -qE "lib(vulkan\.so\.1|EGL\.so\.1) "; then
+  echo "neither libvulkan.so.1 nor libEGL.so.1 after installing" >&2
+  exit 1
+fi
+echo "run-time libraries: ok"
+
+desktop=/usr/share/applications/chook-gui.desktop
+desktop-file-validate "${desktop}"
+grep -qx "Exec=chook-gui %f" "${desktop}"
+grep -qx "Icon=chook" "${desktop}"
+test -s /usr/share/icons/hicolor/scalable/apps/chook.svg
+echo "app menu entry: ok"
+
+files="$(dpkg -L chook-gui | while read -r p; do [ -f "${p}" ] \
+  && echo "${p}"; done)"
+apt-get remove -y -qq chook-gui > /dev/null
+for f in ${files}; do
+  if [ -e "${f}" ]; then
+    echo "left behind after apt remove: ${f}" >&2
+    exit 1
+  fi
+done
+echo "apt remove: all $(echo "${files}" | wc -l) files gone"
+'
+
+# Tests the package $1 on image $2: chook alone, or chook-gui with chook.
+run_test() {
+  local deb="$1"
+  local image="$2"
+  local arch dir
+  arch="$(dpkg-deb --field "${deb}" Architecture)"
+  dir="$(realpath "$(dirname "${deb}")")"
+  local script="${IN_CONTAINER}"
+  local args=("$(basename "${deb}")")
+  if [[ "$(dpkg-deb --field "${deb}" Package)" == "chook-gui" ]]; then
+    local chook=("${dir}"/chook_*_"${arch}".deb)
+    if [[ ! -f "${chook[0]}" ]]; then
+      err "no chook_*_${arch}.deb next to ${deb}, which chook-gui needs"
+      return 1
+    fi
+    script="${IN_CONTAINER_GUI}"
+    args+=("$(basename "${chook[0]}")")
+  fi
+  docker run --rm --platform "linux/${arch}" --volume "${dir}:/pkg:ro" \
+    "${image}" sh -c "${script}" sh "${args[@]}"
+}
+
 main() {
   enter_repo
   require docker dpkg-deb
@@ -107,9 +187,7 @@ main() {
     arch="$(dpkg-deb --field "${deb}" Architecture)"
     for image in "${images[@]}"; do
       echo "=== $(basename "${deb}") on ${image} (linux/${arch})"
-      if docker run --rm --platform "linux/${arch}" \
-        --volume "$(realpath "$(dirname "${deb}")"):/pkg:ro" \
-        "${image}" sh -c "${IN_CONTAINER}" sh "$(basename "${deb}")"; then
+      if run_test "${deb}" "${image}"; then
         echo "=== PASS $(basename "${deb}") on ${image}"
       else
         echo "=== FAIL $(basename "${deb}") on ${image}"

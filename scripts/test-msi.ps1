@@ -2,7 +2,8 @@
 .SYNOPSIS
   Installs, upgrades and uninstalls the chook MSI silently and checks each
   step: files, PATH entry, Add/Remove Programs data, a fresh shell finding
-  chook, and that uninstalling leaves nothing behind.
+  chook, the desktop app chook-gui.exe and both Start menu entries, and
+  that uninstalling leaves nothing behind.
 
 .DESCRIPTION
   Per-user install by default (no admin rights needed). With -OldMsi, that
@@ -29,7 +30,9 @@ $UpgradeCode = '{4FA11303-5328-4C07-9645-012D08ED5754}'
 $DefaultDir = Join-Path $env:LOCALAPPDATA 'Programs\chook'
 $Dir = if ($InstallDir) { $InstallDir.TrimEnd('\') } else { $DefaultDir }
 $Installer = New-Object -ComObject WindowsInstaller.Installer
-$Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'chook.lnk'
+$Programs = [Environment]::GetFolderPath('Programs')
+$Shortcut = Join-Path $Programs 'chook.lnk'
+$GuiShortcut = Join-Path $Programs 'chook desktop.lnk'
 
 function Fail([string] $Message) {
   Write-Host "FAIL: $Message"
@@ -88,6 +91,36 @@ function Invoke-Msiexec([string[]] $Arguments, [string] $Log) {
   return $p.ExitCode
 }
 
+# Runs the desktop app with $Arguments and returns what it printed. It is
+# a window program (no console), so its output is redirected to a file.
+function Invoke-Gui([string[]] $Arguments) {
+  $out = Join-Path $LogDir 'chook-gui-out.txt'
+  $p = Start-Process (Join-Path $Dir 'chook-gui.exe') -ArgumentList $Arguments `
+    -RedirectStandardOutput $out -NoNewWindow -Wait -PassThru
+  $text = (Get-Content -Raw $out).Trim()
+  Remove-Item $out
+  return @{ Output = $text; Code = $p.ExitCode }
+}
+
+# Checks the Start menu entry $Path: it runs $Target with $Arguments and
+# shows the icon cached by Windows Installer.
+function Test-Shortcut([string] $Path, [string] $Target, [string] $Arguments) {
+  if (-not (Test-Path $Path)) { Fail "no Start menu entry $Path" }
+  $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+  if ($lnk.TargetPath -ne $Target) {
+    Fail "$Path`: target $($lnk.TargetPath), expected $Target"
+  }
+  if ($lnk.Arguments -ne $Arguments) {
+    Fail "$Path`: arguments $($lnk.Arguments)"
+  }
+  if (-not $lnk.IconLocation.StartsWith(
+      (Join-Path $env:APPDATA 'Microsoft\Installer'))) {
+    Fail "$Path`: icon $($lnk.IconLocation)"
+  }
+  Pass ("Start menu: $Path -> $($lnk.TargetPath) $($lnk.Arguments), " +
+    "icon $($lnk.IconLocation)")
+}
+
 function Install-Package([string] $Package, [string] $Log) {
   $msiArgs = @('/i', "`"$((Resolve-Path $Package).Path)`"")
   if ($InstallDir) { $msiArgs += "INSTALLDIR=`"$InstallDir\`"" }
@@ -97,8 +130,9 @@ function Install-Package([string] $Package, [string] $Log) {
 }
 
 # Checks an installed package of MSI version $Version. With $Expected,
-# chook --version must print that version (an upgrade test package may
-# reuse a newer chook.exe, so the old package passes none).
+# chook --version and chook-gui --version must print that version (an
+# upgrade test package may reuse newer programs, so the old package passes
+# none).
 function Test-Installed([string] $Version, [string] $Expected) {
   $products = @(Get-ChookProducts)
   if ($products.Count -ne 1) {
@@ -118,8 +152,8 @@ function Test-Installed([string] $Version, [string] $Expected) {
   if ($url -ne 'https://github.com/KRuskowski/chook') { Fail "URL is $url" }
   if ($context -ne '0') { Fail 'not installed per user' }
 
-  foreach ($file in 'chook.exe', 'LICENSE.txt', 'README.md',
-    'CHANGELOG.md', 'completions\_chook.ps1') {
+  foreach ($file in 'chook.exe', 'chook-gui.exe', 'LICENSE.txt',
+    'README.md', 'CHANGELOG.md', 'completions\_chook.ps1') {
     if (-not (Test-Path (Join-Path $Dir $file))) { Fail "missing $file" }
   }
   Pass "files in $Dir"
@@ -144,24 +178,18 @@ function Test-Installed([string] $Version, [string] $Expected) {
   }
   Pass 'chook --providers'
 
-  if (-not (Test-Path $Shortcut)) { Fail "no Start menu entry $Shortcut" }
-  $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
   $comspec = [Environment]::GetEnvironmentVariable('ComSpec', 'Machine')
   $comspec = [Environment]::ExpandEnvironmentVariables($comspec)
   $exe = Join-Path $Dir 'chook.exe'
-  if ($lnk.TargetPath -ne $comspec) {
-    Fail "shortcut target $($lnk.TargetPath)"
+  Test-Shortcut $Shortcut $comspec "/k cd /d `"%USERPROFILE%`" & `"$exe`""
+
+  $run = Invoke-Gui @('--version')
+  if ($run.Code -ne 0) { Fail "chook-gui --version exited with $($run.Code)" }
+  if ($Expected -and $run.Output -ne "chook-gui $Expected") {
+    Fail "chook-gui --version printed '$($run.Output)'"
   }
-  $arguments = "/k cd /d `"%USERPROFILE%`" & `"$exe`""
-  if ($lnk.Arguments -ne $arguments) {
-    Fail "shortcut arguments $($lnk.Arguments)"
-  }
-  if (-not $lnk.IconLocation.StartsWith(
-      (Join-Path $env:APPDATA 'Microsoft\Installer'))) {
-    Fail "shortcut icon $($lnk.IconLocation)"
-  }
-  Pass ("Start menu: $Shortcut -> $($lnk.TargetPath) $($lnk.Arguments), " +
-    "icon $($lnk.IconLocation)")
+  Pass "chook-gui --version -> $($run.Output)"
+  Test-Shortcut $GuiShortcut (Join-Path $Dir 'chook-gui.exe') ''
   $icon = [Environment]::ExpandEnvironmentVariables(
     (Get-ProductInfo $code 'ProductIcon'))
   if (-not $icon -or -not (Test-Path $icon)) {
@@ -202,9 +230,11 @@ if (@(Get-ChookProducts).Count -ne 0) {
 if (Test-Path $Dir) { Fail "$Dir still exists" }
 if (@(Get-PathEntries).Count -ne 0) { Fail 'the PATH entry is still there' }
 if (Test-Path 'HKCU:\Software\chook') { Fail 'HKCU\Software\chook remains' }
-if (Test-Path $Shortcut) { Fail "the Start menu entry $Shortcut remains" }
+foreach ($lnk in $Shortcut, $GuiShortcut) {
+  if (Test-Path $lnk) { Fail "the Start menu entry $lnk remains" }
+}
 $iconCache = Join-Path $env:APPDATA "Microsoft\Installer\$code"
 if (Test-Path $iconCache) { Fail "the cached icons in $iconCache remain" }
 Pass ('uninstall removed the files, the folder, the PATH entry, the Start ' +
-  'menu entry, the cached icons and the key')
+  'menu entries, the cached icons and the key')
 Write-Host 'PASS'

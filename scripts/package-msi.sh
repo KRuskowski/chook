@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Builds the Windows installer from the MinGW (UCRT) build of chook.exe:
+# Builds the Windows installer from the MinGW (UCRT) builds of chook.exe
+# and the desktop app chook-gui.exe (gui/):
 #
 #   dist/chook-<version>-x86_64.msi
 #
@@ -8,12 +9,13 @@
 # msitools (LGPL, runs on Linux). Without `wixl` on PATH, it runs in a
 # debian:trixie container through Docker, which is also what the GitHub
 # release workflow does. After building, the HKMU registry root is fixed
-# up and the Environment table is checked so that uninstalling removes the
-# PATH entry again.
+# up, the Environment table is checked so that uninstalling removes the
+# PATH entry again, and the Shortcut table for the two Start menu entries.
 #
 # For testing upgrades, CHOOK_MSI_VERSION=0.0.9 builds the package with
-# another version (chook.exe itself is unchanged), and CHOOK_MSI_DIR (a
-# path relative to the repository) puts it somewhere else than dist/.
+# another version (the programs themselves are unchanged), and
+# CHOOK_MSI_DIR (a path relative to the repository) puts it somewhere else
+# than dist/.
 #
 # Usage: scripts/package-msi.sh
 
@@ -50,13 +52,39 @@ compile_msi() {
     die "unexpected Environment table in ${out}; the PATH entry would not" \
       "be removed on uninstall (see the comment in chook.wxs)"
   fi
+  check_shortcuts "$(msiinfo export "${out}" Shortcut)" "${out}"
 }
 
-# Copies chook.exe and the files installed next to it into STAGE_DIR.
+# Checks the Shortcut table $1 of the MSI $2: the terminal entry runs
+# chook.exe through cmd, the desktop app's entry chook-gui.exe directly,
+# both in the Start menu with the cached chook icon.
+check_shortcuts() {
+  local table="$1"
+  local out="$2"
+  # Columns: Shortcut, Directory_, Name, Component_, Target, Arguments,
+  # Description, Hotkey, Icon_, IconIndex, ...
+  local rows
+  rows="$(tail -n +4 <<< "${table}" | cut -f 1-5,9 | LC_ALL=C sort)"
+  local want
+  want="$(printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+    StartMenu ProgramMenuFolder chook StartMenu '[%ComSpec]' chook.ico \
+    StartMenuGui ProgramMenuFolder 'chook desktop' StartMenuGui \
+    '[INSTALLDIR]chook-gui.exe' chook.ico)"
+  if [[ "${rows}" != "${want}" ]]; then
+    echo "${table}" >&2
+    die "unexpected Shortcut table in ${out}; expected the Start menu" \
+      "entries 'chook' (cmd running chook.exe) and 'chook desktop'" \
+      "(chook-gui.exe)"
+  fi
+}
+
+# Copies chook.exe, chook-gui.exe and the files installed next to them
+# into STAGE_DIR.
 stage() {
   rm -rf "${STAGE_DIR}"
   mkdir -p "${STAGE_DIR}/completions"
   cp "target/${WINDOWS_TARGET}/release/chook.exe" "${STAGE_DIR}/"
+  cp "gui/target/${WINDOWS_TARGET}/release/chook-gui.exe" "${STAGE_DIR}/"
   cp LICENSE "${STAGE_DIR}/LICENSE.txt"
   cp README.md CHANGELOG.md "${STAGE_DIR}/"
   cp "${GENERATED_DIR}/completions/_chook.ps1" "${STAGE_DIR}/completions/"
@@ -83,6 +111,7 @@ main() {
 
   generate_assets
   build_target "${WINDOWS_TARGET}"
+  build_gui_windows
   stage
   mkdir -p "${out_dir}"
   rm -f "${out}"
@@ -104,6 +133,7 @@ main() {
         scripts/package-msi.sh --compile ${msi_version} ${out}
       "
   fi
+  rm -rf "${STAGE_DIR}"
   ls -l "${out}"
 }
 
