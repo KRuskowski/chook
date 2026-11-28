@@ -305,3 +305,22 @@ fn digits_pick_the_choices_of_a_request() {
     json!({"id": 8, "decision": "yes", "choice": "global"})
   );
 }
+
+#[test]
+fn a_helper_is_renamed_from_its_tab() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "helper_update", "name": "login",
+    "workspace": "p-login", "state": "running"}))]);
+  app.model.select_tab(1);
+  app.frame(size(), 0.0);
+  assert!(app.click("helper:rename"));
+  app.frame(size(), 0.0);
+  // The field starts with the old name; replace it.
+  app.input(&InputEvent::key(Key::char('a'), Modifiers::CTRL), &mut clip);
+  typed(&mut app, "auth", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["helpers/rename"]);
+  assert_eq!(out[0].params, json!({"name": "login", "new_name": "auth"}));
+}

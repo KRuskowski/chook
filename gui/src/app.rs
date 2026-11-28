@@ -27,7 +27,8 @@ use gloomy_core::{
 use crate::model::{ApprovalStage, Dialog, Incoming, MODES, Model, Tab};
 use crate::transcript::Transcript;
 use crate::view::{
-  self, COMPOSER_ID, DIFF_ID, LIST_ID, PATH_ID, REASON_ID, RENAME_ID,
+  self, COMPOSER_ID, DIFF_ID, HELPER_NAME_ID, LIST_ID, PATH_ID, REASON_ID,
+  RENAME_ID,
 };
 
 /// Which screen is up.
@@ -82,6 +83,7 @@ pub struct App {
   pub composer: String,
   pub reason: String,
   pub rename: String,
+  pub helper_name: String,
   pub path_input: String,
   /// A folder the user chose; the window glue starts chook there.
   pub open_request: Option<PathBuf>,
@@ -144,6 +146,7 @@ impl App {
       composer: String::new(),
       reason: String::new(),
       rename: String::new(),
+      helper_name: String::new(),
       path_input: String::new(),
       open_request: None,
       close_request: false,
@@ -205,14 +208,22 @@ impl App {
   }
 
   /// Advances time by `dt` seconds and rebuilds the trees for `size`.
-  pub fn frame(&mut self, size: Vec2, dt: f32) {
+  /// Returns true while something moves (eased scrolling) and needs the
+  /// next frame.
+  pub fn frame(&mut self, size: Vec2, dt: f32) -> bool {
     self.size = size;
     self.toasts.tick(dt);
-    gloomy_core::tick(&mut self.ui, dt);
+    let mut moving = gloomy_core::tick(&mut self.ui, dt);
     if let Some(o) = &mut self.overlay {
-      gloomy_core::tick(o, dt);
+      moving |= gloomy_core::tick(o, dt);
     }
     self.rebuild();
+    moving
+  }
+
+  /// Seconds until the next toast goes away, if one is shown.
+  pub fn next_expiry(&self) -> Option<f32> {
+    self.toasts.next_expiry()
   }
 
   /// Rebuilds both trees from the state and lays them out.
@@ -321,6 +332,9 @@ impl App {
           let width = (size.x - 48.0).clamp(300.0, 680.0);
           Some((view::sessions_dialog(self, width - 44.0), width))
         }
+        Some(Dialog::RenameHelper(name)) => {
+          Some((view::rename_helper_dialog(self, name), 440.0))
+        }
         Some(Dialog::Memory(_)) => {
           let width = (size.x - 48.0).clamp(300.0, 820.0);
           Some((view::memory_dialog(self, width - 44.0), width))
@@ -386,6 +400,7 @@ impl App {
       // goes to the composer.
       self.interaction.focused_id = Some(COMPOSER_ID.into());
       self.interaction.text_selections.clear();
+      self.interaction.list_selections.clear();
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
     }
     self.text_events();
@@ -492,6 +507,13 @@ impl App {
           }
         }
       }
+      Some(Dialog::RenameHelper(_)) => {
+        if let Some(o) = self.overlay.as_mut() {
+          self.interaction.focused_id = Some(HELPER_NAME_ID.into());
+          handle_input_event(o, &mut self.interaction, ev, clip);
+          self.text_events();
+        }
+      }
       Some(Dialog::Memory(_)) => match key {
         Some(Key::Up) => self.model.memory_move(-1),
         Some(Key::Down) => self.model.memory_move(1),
@@ -537,6 +559,7 @@ impl App {
           COMPOSER_ID => self.composer = text,
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
+          HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           _ => {}
         },
@@ -549,6 +572,11 @@ impl App {
           RENAME_ID => {
             self.rename.clear();
             self.model.rename(&text);
+          }
+          HELPER_NAME_ID => {
+            if self.model.helper_rename(&text) {
+              self.helper_name.clear();
+            }
           }
           PATH_ID => self.open(Path::new(text.trim())),
           _ => {}
@@ -678,10 +706,21 @@ impl App {
           "cancel" => self.model.helper_cancel(&name),
           "merge" => self.model.helper_merge(&name),
           "drop" => self.model.helper_drop(&name),
+          "rename" => {
+            self.helper_name = name.clone();
+            self.interaction.focused_id = Some(HELPER_NAME_ID.into());
+            self.model.helper_rename_open(&name);
+          }
           _ => return false,
         }
       }
       ("drop", "confirm") => self.model.helper_drop_confirmed(),
+      ("rename-helper", _) => {
+        let name = self.helper_name.clone();
+        if self.model.helper_rename(&name) {
+          self.helper_name.clear();
+        }
+      }
       ("drop", "keep") => self.model.close_dialog(),
       ("reasoning", id) => {
         if let Ok(id) = id.parse() {

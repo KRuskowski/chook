@@ -42,7 +42,7 @@ fn init(helpers: bool) -> Incoming {
   line(json!({"jsonrpc": "2.0", "id": 1, "result": {
     "protocol_version": 1, "server_version": "0.1.0",
     "capabilities": {"approvals": true, "helpers": helpers,
-                     "reasoning": true},
+                     "reasoning": true, "helper_approvals": helpers},
     "models": [
       {"id": "gemini-flash", "tier": "light", "levels": ["low", "high"],
        "price": {"input": 0.3, "output": 2.5}, "current": false},
@@ -153,6 +153,8 @@ fn approval() -> Incoming {
 
 /// Renders the app's trees, or returns None without an adapter.
 fn render(app: &mut App) -> Option<image::RgbaImage> {
+  // The embedded fonts only, whatever the machine has installed.
+  gloomy_core::fonts::set_system_fallback(false);
   let mut r = match HeadlessRenderer::new(HeadlessConfig {
     width: W,
     height: H,
@@ -391,4 +393,25 @@ fn memory() {
              runtime). Do not add `async-std`.",
     "about": ["file:Cargo.toml", "tool:cargo"]}}))]);
   check("memory", &mut app);
+}
+
+#[test]
+fn a_helpers_question() {
+  let mut app = session(true);
+  app.pump([
+    event(json!({"type": "helper_update", "name": "deps",
+      "workspace": "calc-deps", "state": "running"})),
+    event(json!({"type": "helper", "name": "deps",
+      "workspace": "calc-deps", "event": {
+        "type": "approval_requested", "id": 1,
+        "title": "edit_file Cargo.toml",
+        "summary": "Edit Cargo.toml (+1 -0)",
+        "diff": "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -6,3 +6,4 @@\n \
+                  [dependencies]\n serde = \"1\"\n+tokio = \"1\"\n",
+        "verb": "apply?", "class": "edit",
+        "target": "edit of Cargo.toml",
+        "answers": ["yes", "session", "permanent", "no", "decline",
+                    "quit"]}})),
+  ]);
+  check("approval-helper", &mut app);
 }

@@ -6,14 +6,16 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
 use chook_gui::model::Incoming;
-use chook_gui::rpc::{self, Connection, Wake};
+use chook_gui::rpc::{Connection, Wake};
 use chook_gui::start::{self, Args};
 use gloomy_app::GloomyApp;
 use gloomy_core::clipboard::{Clipboard, SystemClipboard};
+use gloomy_core::cursor::cursor_icon_at;
 use gloomy_core::input::{InputEvent, Modifiers};
 use gloomy_core::{Vec2, compute_layout};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
@@ -30,7 +32,6 @@ struct State {
   clipboard: Box<dyn Clipboard>,
   mods: winit::keyboard::ModifiersState,
   started: Instant,
-  last_frame: Instant,
   wake: Wake,
 }
 
@@ -149,6 +150,16 @@ fn run(args: Args) -> anyhow::Result<()> {
     .map(start::load_recent)
     .unwrap_or_default();
   let dir = args.dir.clone();
+  let mut window = GloomyApp::new()
+    .with_title("chook")
+    .with_size(WIDTH, HEIGHT)
+    .with_app_id("chook-gui");
+  if let Some((rgba, w, h)) = chook_gui::icon_rgba() {
+    window = window.with_window_icon(rgba, w, h);
+  }
+  // The reader threads wake the window when chook serve writes.
+  let waker = window.waker()?;
+  let wake: Wake = Arc::new(move || waker.wake());
   let state = Rc::new(RefCell::new(State {
     app: App::choose(size, recent),
     conn: None,
@@ -157,22 +168,13 @@ fn run(args: Args) -> anyhow::Result<()> {
     clipboard: Box::new(SystemClipboard::new()),
     mods: Default::default(),
     started: Instant::now(),
-    last_frame: Instant::now(),
-    // gloomy redraws every frame for now; see rpc::Wake for the waker.
-    wake: rpc::no_wake(),
+    wake,
   }));
   if let Some(dir) = dir {
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     state.borrow_mut().open(&dir);
   }
 
-  let mut window = GloomyApp::new()
-    .with_title("chook")
-    .with_size(WIDTH, HEIGHT)
-    .with_app_id("chook-gui");
-  if let Some((rgba, w, h)) = chook_gui::icon_rgba() {
-    window = window.with_window_icon(rgba, w, h);
-  }
   let s = |st: &Rc<RefCell<State>>| st.clone();
   let (s1, s2, s3, s4, s5, s6, s7) = (
     s(&state),
@@ -187,11 +189,16 @@ fn run(args: Args) -> anyhow::Result<()> {
     .on_draw(move |win, ctx| {
       let mut st = s1.borrow_mut();
       st.exchange();
-      let dt = st.last_frame.elapsed().as_secs_f32().min(0.25);
-      st.last_frame = Instant::now();
+      let dt = ctx.dt.min(0.25);
       let size = win.renderer.size();
       let app = &mut st.app;
-      app.frame(size, dt);
+      if app.frame(size, dt) {
+        // Eased scrolling: the next frame follows at once.
+        win.request_redraw();
+      }
+      if let Some(secs) = app.next_expiry() {
+        win.redraw_after(Duration::from_secs_f32(secs.max(0.0) + 0.01));
+      }
       let bg = app.theme.colors.background;
       win
         .renderer
@@ -233,8 +240,17 @@ fn run(args: Args) -> anyhow::Result<()> {
         app.input(&ev, clipboard.as_mut());
       }
     })
-    .on_cursor_move(move |_, x, y| {
-      s5.borrow_mut().app.pointer_move(Vec2::new(x, y));
+    .on_cursor_move(move |win, x, y| {
+      let mut st = s5.borrow_mut();
+      let pos = Vec2::new(x, y);
+      st.app.pointer_move(pos);
+      let app = &st.app;
+      win.set_cursor_icon(cursor_icon_at(
+        &app.ui,
+        app.overlay.as_ref(),
+        &app.interaction,
+        pos,
+      ));
     })
     .on_mouse_input(move |_, state, button| {
       if button != MouseButton::Left {

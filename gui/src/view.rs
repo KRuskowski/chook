@@ -35,6 +35,7 @@ pub const DIFF_ID: &str = "diff";
 pub const REASON_ID: &str = "reason";
 pub const RENAME_ID: &str = "session-name";
 pub const PATH_ID: &str = "path";
+pub const HELPER_NAME_ID: &str = "helper-name";
 
 /// The palette, for colours the theme has no name for.
 pub fn pal() -> PsychotropicPalette {
@@ -165,16 +166,19 @@ fn tab_bar(m: &Model, theme: &Theme) -> Widget {
     .and_then(|s| s.title.clone())
     .unwrap_or_else(|| "main".into());
   let mut main = TabBarItem::new(title).closable(false);
-  if !m.approvals.is_empty() {
+  if m.approvals.iter().any(|a| a.helper.is_none()) {
     main = main.with_status(TabStatus::Attention);
   } else if m.busy() {
     main = main.with_status(TabStatus::Running);
   }
   let mut tabs = vec![main];
   for h in &m.helpers {
-    let mut t = TabBarItem::new(&h.name)
-      .with_status(helper_status(h))
-      .closable(false);
+    let status = if m.helper_waits(&h.name) {
+      TabStatus::Attention
+    } else {
+      helper_status(h)
+    };
+    let mut t = TabBarItem::new(&h.name).with_status(status).closable(false);
     if h.unread > 0 {
       t = t.with_badge(h.unread.to_string());
     }
@@ -248,6 +252,7 @@ fn header(app: &App) -> Widget {
       }
       children.push(line.label(14.0));
       children.push(ui::spacer());
+      children.push(ui::button("Rename", "helper:rename", Look::Flat, theme));
       if h.active() {
         children.push(ui::button(
           "Cancel",
@@ -1066,13 +1071,24 @@ pub fn approval_dialog(
   let theme = &app.theme;
   let c = &theme.colors;
   let p = pal();
-  let mut children = vec![
+  let helper = app.model.approval_helper();
+  let mut children = Vec::new();
+  if let Some(name) = helper {
+    children.push(
+      Rich::new()
+        .add("helper ", c.text_secondary)
+        .bold(name, p.lavender)
+        .add(" asks", c.text_secondary)
+        .label(13.0),
+    );
+  }
+  children.push(
     Rich::new()
       .bold(&req.title, c.text)
       .add("  ", c.text)
       .bold(&req.verb, p.khaki)
       .label(16.0),
-  ];
+  );
   if !req.summary.is_empty() {
     children.push(ui::label(&req.summary, 13.0, c.text_secondary));
   }
@@ -1105,7 +1121,17 @@ pub fn approval_dialog(
       children.push(ui::row_end(8.0, 34.0, buttons));
     }
     ApprovalStage::Choose => {
-      if req.answers.contains(&Decision::Session) {
+      if req.answers.contains(&Decision::Session) && helper.is_some() {
+        children.push(
+          Rich::new()
+            .bold("s ", p.khaki)
+            .add(
+              &format!("allows every {} for this helper's session", req.target),
+              c.text_secondary,
+            )
+            .label(12.5),
+        );
+      } else if req.answers.contains(&Decision::Session) {
         let mut r = Rich::new().bold("s ", p.khaki).add(
           &format!("allows every {} this session", req.target),
           c.text_secondary,
@@ -1121,14 +1147,22 @@ pub fn approval_dialog(
         }
       }
       let mut buttons = Vec::new();
+      // For a helper, p is its session too: no rule in the config.
+      let session = if helper.is_some() {
+        "Its session  s/p"
+      } else {
+        "Session  s"
+      };
       for (d, text, look) in [
         (Decision::Yes, "Yes  y", Look::Primary),
-        (Decision::Session, "Session  s", Look::Normal),
+        (Decision::Session, session, Look::Normal),
         (Decision::Permanent, "Always  p…", Look::Normal),
         (Decision::No, "No  n", Look::Normal),
         (Decision::Decline, "Deny  d…", Look::Danger),
       ] {
-        if req.answers.contains(&d) {
+        if req.answers.contains(&d)
+          && !(helper.is_some() && d == Decision::Permanent)
+        {
           buttons.push(ui::button(
             text,
             &format!("approve:{}", d.letter()),
@@ -1635,6 +1669,43 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     children.push(ui::row_end(8.0, 34.0, vec![close]));
   }
   ui::column(8.0, children)
+}
+
+/// A new short name for the helper `name`.
+pub fn rename_helper_dialog(app: &App, name: &str) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let mut field = Widget::text_area(HELPER_NAME_ID);
+  if let Widget::TextArea {
+    placeholder,
+    max_lines,
+    style,
+    value,
+    ..
+  } = &mut field
+  {
+    *placeholder = "letters, digits and dashes".into();
+    *max_lines = 1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 8.0;
+    *value = app.helper_name.clone();
+  }
+  ui::column(
+    10.0,
+    vec![
+      ui::label_in(&format!("Rename {name}"), 17.0, c.text, Some("bold")),
+      ui::label("The old name keeps working.", 13.0, c.text_secondary),
+      field,
+      ui::row_end(
+        8.0,
+        34.0,
+        vec![
+          ui::button("Cancel", "close-dialog", Look::Normal, theme),
+          ui::button("Rename", "rename-helper", Look::Primary, theme),
+        ],
+      ),
+    ],
+  )
 }
 
 /// The modal style for a dialog `width` wide.

@@ -90,6 +90,15 @@ impl Helper {
   }
 }
 
+/// An approval request waiting for the user: one of the session's own
+/// (answered with `approval/answer`) or a helper's (`helpers/approve`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+  pub req: ApprovalRequest,
+  /// The helper that asks; none for the session itself.
+  pub helper: Option<String>,
+}
+
 /// Which tab is shown.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Tab {
@@ -131,6 +140,8 @@ pub enum Dialog {
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
+  /// A new short name for a helper.
+  RenameHelper(String),
   /// The memory: facts, the highlighted one and its details.
   Memory(Box<MemoryView>),
 }
@@ -168,6 +179,8 @@ enum Pending {
   HelperEvents(String),
   MemoryList,
   MemoryGet,
+  /// `helpers/rename`: the old and the new name.
+  HelperRenamed(String, String),
   /// `memory/forget` or `memory/promote`: a notice, then the list again.
   MemoryChanged(String),
   Plain,
@@ -221,7 +234,7 @@ pub struct Model {
   pub tab: Tab,
   /// Approval requests of the main session, oldest first; the first is
   /// shown.
-  pub approvals: VecDeque<ApprovalRequest>,
+  pub approvals: VecDeque<Asked>,
   pub approval_stage: ApprovalStage,
   pub dialog: Option<Dialog>,
   /// Messages sent while a turn ran, not yet in the conversation.
@@ -269,6 +282,8 @@ impl Model {
         "protocol_version": p::PROTOCOL_VERSION,
         "client_name": "chook-gui",
         "client_version": env!("CARGO_PKG_VERSION"),
+        // Helpers' questions come to this window, not `unavailable`.
+        "helper_approvals": true,
       }),
       Pending::Initialize,
     );
@@ -490,6 +505,24 @@ impl Model {
         self.notice(NoticeKind::Note, what);
         self.open_memory();
       }
+      Pending::HelperRenamed(old, new) => {
+        if let Ok(c) = parse::<p::Changed>(result) {
+          for n in c.notices {
+            self.notice(n.kind, n.text);
+          }
+        }
+        if let Some(h) = self.helper_mut(&old) {
+          h.name = new.clone();
+        }
+        if self.tab == Tab::Helper(old.clone()) {
+          self.tab = Tab::Helper(new.clone());
+        }
+        for a in &mut self.approvals {
+          if a.helper.as_deref() == Some(old.as_str()) {
+            a.helper = Some(new.clone());
+          }
+        }
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -572,17 +605,10 @@ impl Model {
       Event::Notice { kind, text } => self.notice(kind, text),
       Event::ApprovalRequested(req) => {
         self.main.approval(&req);
-        if self.approvals.is_empty() {
-          self.approval_stage = ApprovalStage::Choose;
-        }
-        self.approvals.push_back(req);
+        self.ask(req, None);
       }
       Event::ApprovalResolved { id, .. } => {
-        let front = self.approvals.front().map(|a| a.id);
-        self.approvals.retain(|a| a.id != id);
-        if front == Some(id) {
-          self.approval_stage = ApprovalStage::Choose;
-        }
+        self.resolved(id, None);
         self.main.apply(&event);
       }
       Event::UserMessage { ref text } => {
@@ -609,12 +635,12 @@ impl Model {
         }
         // A cancel answers the approvals it stopped.
         if !self.busy() {
-          self.approvals.clear();
+          self.approvals.retain(|a| a.helper.is_some());
         }
       }
       Event::SessionStarted { .. } => {
         self.queued.clear();
-        self.approvals.clear();
+        self.approvals.retain(|a| a.helper.is_some());
         self.main.apply(&event);
       }
       Event::HelperUpdate {
@@ -634,6 +660,39 @@ impl Model {
         self.main.apply(&other);
       }
     }
+  }
+
+  /// Queues an approval request.
+  fn ask(&mut self, req: ApprovalRequest, helper: Option<String>) {
+    let dup = self
+      .approvals
+      .iter()
+      .any(|a| a.req.id == req.id && a.helper == helper);
+    if dup {
+      return;
+    }
+    if self.approvals.is_empty() {
+      self.approval_stage = ApprovalStage::Choose;
+    }
+    self.approvals.push_back(Asked { req, helper });
+  }
+
+  /// An approval request was answered (here, elsewhere or by a cancel).
+  fn resolved(&mut self, id: u64, helper: Option<&str>) {
+    let is = |a: &Asked| a.req.id == id && a.helper.as_deref() == helper;
+    let front = self.approvals.front().is_some_and(is);
+    self.approvals.retain(|a| !is(a));
+    if front {
+      self.approval_stage = ApprovalStage::Choose;
+    }
+  }
+
+  /// The helpers' questions reach this window (the server agreed).
+  pub fn helper_approvals(&self) -> bool {
+    self
+      .server
+      .as_ref()
+      .is_some_and(|s| s.capabilities.helper_approvals)
   }
 
   fn helper_update(
@@ -673,6 +732,13 @@ impl Model {
       self
         .helpers
         .push(Helper::new(name, workspace, HelperState::Running));
+    }
+    match &event {
+      Event::ApprovalRequested(req) if self.helper_approvals() => {
+        self.ask(req.clone(), Some(name.to_string()));
+      }
+      Event::ApprovalResolved { id, .. } => self.resolved(*id, Some(name)),
+      _ => {}
     }
     let shown = self.tab == Tab::Helper(name.to_string());
     let h = self.helper_mut(name).expect("added above");
@@ -737,15 +803,34 @@ impl Model {
 
   /// The approval request on show.
   pub fn approval(&self) -> Option<&ApprovalRequest> {
-    self.approvals.front()
+    self.approvals.front().map(|a| &a.req)
+  }
+
+  /// The helper that asks the question on show; none for the session.
+  pub fn approval_helper(&self) -> Option<&str> {
+    self.approvals.front().and_then(|a| a.helper.as_deref())
+  }
+
+  /// Helper `name` waits for an answer.
+  pub fn helper_waits(&self, name: &str) -> bool {
+    self
+      .approvals
+      .iter()
+      .any(|a| a.helper.as_deref() == Some(name))
   }
 
   /// A key or button of the approval dialog: `y`, `s`, `p`, `n`, `d`.
   /// `p` and `d` first ask for a confirmation or a reason. Returns
   /// whether the choice was taken.
   pub fn approval_choice(&mut self, decision: Decision) -> bool {
-    let Some(req) = self.approvals.front() else {
+    let Some(asked) = self.approvals.front() else {
       return false;
+    };
+    let req = &asked.req;
+    // A helper cannot write a permanent rule: p is yes for its session.
+    let decision = match (&asked.helper, decision) {
+      (Some(_), Decision::Permanent) => Decision::Session,
+      (_, d) => d,
     };
     if !req.answers.contains(&decision) {
       return false;
@@ -770,7 +855,7 @@ impl Model {
     let Some(choice) = self
       .approvals
       .front()
-      .and_then(|r| r.choices.get(i))
+      .and_then(|a| a.req.choices.get(i))
       .map(|c| c.id.clone())
     else {
       return false;
@@ -809,11 +894,19 @@ impl Model {
     reason: Option<String>,
     choice: Option<String>,
   ) {
-    let Some(req) = self.approvals.pop_front() else {
+    let Some(Asked { req, helper }) = self.approvals.pop_front() else {
       return;
     };
     self.approval_stage = ApprovalStage::Choose;
     let mut params = json!({"id": req.id, "decision": decision});
+    if let Some(name) = helper {
+      params["name"] = json!(name);
+      if let Some(r) = reason {
+        params["reason"] = json!(r);
+      }
+      self.request(method::HELPERS_APPROVE, params, Pending::Answer);
+      return;
+    }
     if let Some(r) = reason {
       params["reason"] = json!(r);
     }
@@ -1076,6 +1169,31 @@ impl Model {
       json!({"name": name}),
       Pending::Changed,
     );
+  }
+
+  /// Asks for a new short name for a helper.
+  pub fn helper_rename_open(&mut self, name: &str) {
+    self.dialog = Some(Dialog::RenameHelper(name.to_string()));
+  }
+
+  /// Renames the helper the dialog is about. Returns false (and keeps
+  /// the dialog) for an empty name.
+  pub fn helper_rename(&mut self, new_name: &str) -> bool {
+    let new_name = new_name.trim().to_string();
+    let Some(Dialog::RenameHelper(name)) = &self.dialog else {
+      return false;
+    };
+    if new_name.is_empty() {
+      return false;
+    }
+    let name = name.clone();
+    self.dialog = None;
+    self.request(
+      method::HELPERS_RENAME,
+      json!({"name": name, "new_name": new_name}),
+      Pending::HelperRenamed(name, new_name),
+    );
+    true
   }
 
   /// Asks before dropping a helper's workspace.
@@ -1759,5 +1877,113 @@ mod tests {
     let list = v.list.as_ref().unwrap();
     assert!(!list.enabled);
     assert_eq!(list.off.as_deref(), Some("no memory in a plain chat"));
+  }
+
+  fn helper_asks(id: u64) -> String {
+    event(
+      json!({"type": "helper", "name": "login", "workspace": "p-login",
+      "event": {"type": "approval_requested", "id": id,
+        "title": "edit_file Cargo.toml", "summary": "Edit Cargo.toml (+1 -0)",
+        "diff": "+tokio = \"1\"\n", "verb": "apply?", "class": "edit",
+        "target": "edit of Cargo.toml",
+        "answers": ["yes", "session", "permanent", "no", "decline", "quit"]}}),
+    )
+  }
+
+  /// A session whose server sends helpers' questions here.
+  fn with_helper_approvals() -> Model {
+    let mut m = Model::new();
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["helper_approvals"], true);
+    let mut init: Value = serde_json::from_str(&init_line(true)).unwrap();
+    init["result"]["capabilities"]["helper_approvals"] = json!(true);
+    m.line(&init.to_string());
+    m.take_outbox();
+    m
+  }
+
+  #[test]
+  fn helpers_questions_are_answered_with_helpers_approve() {
+    let mut m = with_helper_approvals();
+    assert!(m.helper_approvals());
+    m.line(&helper_asks(3));
+    assert_eq!(m.approval_helper(), Some("login"));
+    assert!(m.helper_waits("login"));
+    // The helper's transcript shows the question too.
+    assert_eq!(m.helpers[0].transcript.len(), 1);
+    m.approval_choice(Decision::Yes);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["helpers/approve"]);
+    assert_eq!(
+      out[0].params,
+      json!({"name": "login", "id": 3, "decision": "yes"})
+    );
+    // p is yes for the helper's session: no permanent rule.
+    m.line(&helper_asks(4));
+    m.approval_choice(Decision::Permanent);
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["decision"], "session");
+    // d with a reason.
+    m.line(&helper_asks(5));
+    m.approval_choice(Decision::Decline);
+    m.approval_confirm("not that crate");
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["reason"], "not that crate");
+    assert_eq!(out[0].method, "helpers/approve");
+  }
+
+  #[test]
+  fn a_helpers_question_answered_elsewhere_leaves_the_queue() {
+    let mut m = with_helper_approvals();
+    m.line(&helper_asks(7));
+    // The session's own question with the same id is another one.
+    m.line(&approval(7));
+    assert_eq!(m.approvals.len(), 2);
+    m.line(&event(json!({"type": "helper", "name": "login",
+      "workspace": "p-login", "event":
+        {"type": "approval_resolved", "id": 7, "decision": "unavailable"}})));
+    assert_eq!(m.approvals.len(), 1);
+    assert_eq!(m.approval_helper(), None);
+    // The end of the session's turn leaves helpers' questions alone.
+    m.line(&helper_asks(8));
+    m.line(&event(json!({"type": "turn_finished", "outcome": "quit",
+      "model": "big", "usage": {"elapsed_ms": 1}, "interrupted": false,
+      "added": false, "nothing": false, "retry": false, "max_rounds": 30})));
+    assert_eq!(m.approvals.len(), 1);
+    assert_eq!(m.approval_helper(), Some("login"));
+  }
+
+  #[test]
+  fn without_the_capability_helpers_questions_are_only_shown() {
+    let mut m = ready(true);
+    m.line(&helper_asks(3));
+    assert!(m.approval().is_none());
+    assert_eq!(m.helpers[0].transcript.len(), 1);
+  }
+
+  #[test]
+  fn helpers_can_be_renamed() {
+    let mut m = ready(true);
+    m.line(&event(json!({"type": "helper_update", "name": "login",
+      "workspace": "p-login", "state": "running"})));
+    m.select_tab(1);
+    m.helper_rename_open("login");
+    assert!(!m.helper_rename("  "), "a name is needed");
+    assert!(m.helper_rename("auth"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["helpers/rename"]);
+    assert_eq!(out[0].params, json!({"name": "login", "new_name": "auth"}));
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {"notices": [
+        {"kind": "note", "text": "login is now auth"}]}})
+      .to_string(),
+    );
+    assert_eq!(m.helpers[0].name, "auth");
+    assert_eq!(m.tab, Tab::Helper("auth".into()));
+    // Events under the workspace name still find it.
+    m.line(&event(json!({"type": "helper", "name": "p-login",
+      "workspace": "p-login", "event":
+        {"type": "assistant_delta", "text": "hi"}})));
+    assert_eq!(m.helpers.len(), 1);
   }
 }

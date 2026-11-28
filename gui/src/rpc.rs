@@ -21,13 +21,12 @@ use crate::model::Incoming;
 /// Wakes the window's event loop from a reader thread, so a line that
 /// arrives while the window is idle gets drawn.
 ///
-/// gloomy's event loop still draws every frame, so the app passes a
-/// no-op today. Once `gloomy_app::Waker` (an `EventLoopProxy` behind
-/// `GloomyApp::waker`) lands, the app wraps it: `let w = app.waker();
-/// Arc::new(move || w.wake())`. Nothing else changes.
+/// gloomy's windows draw only when something happens, so the window
+/// passes `GloomyApp::waker` (an `EventLoopProxy`) wrapped as
+/// `Arc::new(move || waker.wake())`; tests pass [`no_wake`].
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// A waker that does nothing (tests, and the always-redrawing loop).
+/// A waker that does nothing (tests, headless use).
 pub fn no_wake() -> Wake {
   Arc::new(|| {})
 }
