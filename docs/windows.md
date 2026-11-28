@@ -1,6 +1,6 @@
 # chook on Windows
 
-chook runs on Windows 10 and 11 with the same features as on Linux, except for the kernel sandbox. This page lists what works, what is not confined, and the known limits. Installing is described in the [README](../README.md#windows-installer-msi).
+chook runs on Windows 10 and 11 with the same features as on Linux, except for the kernel sandbox. This page lists what works, what is not confined, and the known limits. Installing is described in the [install guide](install.md#windows-installer-msi).
 
 ## What works
 
