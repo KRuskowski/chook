@@ -40,6 +40,7 @@ landlock.workspace = true
 
 [target."cfg(windows)".dependencies]
 rpassword.workspace = true
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -48,4 +49,10 @@ tempfile.workspace = true
 # (CHOOK_MEMORY_BENCH=1); starts itself again as child processes.
 [[test]]
 name = "memory"
+harness = false
+
+# The AppContainer sandbox (Windows only; elsewhere it only says so);
+# starts itself again inside the sandbox.
+[[test]]
+name = "appcontainer"
 harness = false

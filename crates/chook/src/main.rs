@@ -231,8 +231,8 @@ pub struct Cli {
   #[arg(long, help_heading = "Files and permissions")]
   pub allow_secrets: bool,
 
-  /// Do not apply the Linux kernel lock (Landlock); for debugging. The
-  /// path checks still apply.
+  /// Do not apply the kernel sandbox (Landlock on Linux, an AppContainer
+  /// on Windows); for debugging. The path checks still apply.
   #[arg(long, help_heading = "Files and permissions")]
   pub no_lockdown: bool,
 
@@ -305,6 +305,10 @@ fn error_style() -> Style {
 /// [`lockdown`]). Everything that needs files outside the project folder,
 /// such as the config and the key, is done first.
 fn main() -> ExitCode {
+  // Windows: in the sandboxed copy of a session, take what the unconfined
+  // chook that started it hands over (see chook_core::appcontainer).
+  #[cfg(windows)]
+  chook_core::appcontainer::receive_handoff();
   // The helper supervisor (see `supervisor`) is this binary too, started
   // by chook itself; it is not a command for people, so not in --help.
   if std::env::args_os()
@@ -361,6 +365,11 @@ fn stdin_has_input() -> bool {
 
 /// Reads piped stdin, if any.
 fn read_stdin() -> Result<Option<String>> {
+  // In the Windows sandbox the unconfined chook has read it already.
+  #[cfg(windows)]
+  if let Some(text) = chook_core::appcontainer::handed_stdin() {
+    return Ok(text);
+  }
   let mut stdin = std::io::stdin();
   if !stdin_has_input() {
     return Ok(None);
@@ -524,7 +533,13 @@ fn start(cli: Cli) -> Result<ExitCode> {
   let agent = if cli.chat_only(&file_config) {
     None
   } else {
-    Some(start_tools(&cli, &provider, &model, &file_config)?)
+    Some(start_tools(
+      &cli,
+      &provider,
+      &model,
+      &file_config,
+      stdin.as_deref(),
+    )?)
   };
   let effort = cli.effort.or_else(|| {
     file_config
@@ -618,6 +633,15 @@ type Started = (
 );
 
 fn start_supervisor(mut setup: supervisor::Setup, fallback: bool) -> Started {
+  // In the Windows sandbox: the supervisor the unconfined chook started.
+  #[cfg(windows)]
+  if let Some((client, helpers_error)) =
+    chook_core::appcontainer::take_supervisor()
+  {
+    let client =
+      client.map(|(client, conf)| (Arc::new(Mutex::new(client)), conf));
+    return (client, helpers_error);
+  }
   let mut helpers_error = None;
   loop {
     match supervisor::Client::spawn(&setup) {
@@ -660,7 +684,11 @@ fn start_tools(
   provider: &Provider,
   model: &str,
   file: &FileConfig,
+  piped: Option<&str>,
 ) -> Result<Agent> {
+  // Only the Windows sandbox needs the piped input again.
+  #[cfg(not(windows))]
+  let _ = piped;
   let root = cli.root_dir()?;
   let data = config::data_dir().context(
     "this system has no data folder for chook; the file tools need one for \
@@ -676,7 +704,10 @@ fn start_tools(
     &root,
     &cli.settings_flags(),
   )?;
-  if let Some(warning) = settings.ignored_warning() {
+  // Windows: this process is about to start the sandboxed copy of
+  // itself, which says all of this itself (see the lock below).
+  let warden = settings.kernel_sandbox() && starts_confined_copy();
+  if !warden && let Some(warning) = settings.ignored_warning() {
     dim_note(&warning);
   }
   // The memory and the instruction files: read now, while the config
@@ -698,7 +729,7 @@ fn start_tools(
 
   // The supervisor: started before the lock, which forbids starting
   // programs.
-  let lock_planned = settings.landlock && lockdown::kernel_abi().is_some();
+  let lock_planned = settings.kernel_sandbox() && lockdown::available();
   let helper_setup = helpers::setup(&helpers::Plan {
     root: root.clone(),
     settings: file.subagents(),
@@ -722,6 +753,8 @@ fn start_tools(
     } else {
       (None, None)
     };
+  #[cfg(windows)]
+  let carried_error = helpers_error.clone();
   let helpers = match (&helper_setup, &supervisor, helpers_error) {
     (Err(u), _, _) => Err(u.clone()),
     (Ok(_), _, Some(why)) => Err(helpers::Unavailable(why)),
@@ -734,10 +767,11 @@ fn start_tools(
   };
   if let Ok(h) = &helpers
     && h.confinement == supervisor::Confinement::None
+    && !warden
   {
     dim_note("helpers are not kernel-sandboxed on this system");
   }
-  let lock = if settings.landlock {
+  let lock = if settings.kernel_sandbox() {
     let ports = (settings.network == Network::Provider)
       .then(|| lockdown::connect_ports(&provider.url, &settings::proxy_urls()));
     // The memory folder stays writable: SQLite keeps its WAL files next to
@@ -748,12 +782,27 @@ fn start_tools(
       .with_extra(&settings.extra_read, &settings.extra_write)
       .with_extra(&[], &memory_rw)
       .with_connect(ports);
-    Lock::Applied(lockdown::restrict_with(&rules)?)
+    #[cfg(not(windows))]
+    let report = lockdown::restrict_with(&rules)?;
+    // Returns only in the sandboxed copy, or when the session cannot be
+    // sandboxed; otherwise this process waits for the copy and exits.
+    #[cfg(windows)]
+    let report = {
+      std::fs::create_dir_all(&data)
+        .with_context(|| format!("cannot create {}", data.display()))?;
+      let carry =
+        carry(file, provider, piped, supervisor.as_ref(), carried_error);
+      lockdown::confine(&rules, carry)?
+    };
+    if warden && let Some(warning) = settings.ignored_warning() {
+      dim_note(&warning);
+    }
+    Lock::Applied(report)
   } else {
     Lock::Skipped(
       settings
-        .landlock_off
-        .clone()
+        .kernel_sandbox_off()
+        .cloned()
         .unwrap_or_else(|| "switched off".into()),
     )
   };
@@ -767,6 +816,74 @@ fn start_tools(
     )
     .with_memory(memory),
   )
+}
+
+/// True when the kernel sandbox means starting a sandboxed copy of this
+/// process (Windows, outside the AppContainer).
+#[cfg(windows)]
+fn starts_confined_copy() -> bool {
+  !chook_core::appcontainer::inside()
+}
+
+#[cfg(not(windows))]
+fn starts_confined_copy() -> bool {
+  false
+}
+
+/// What the sandboxed copy gets from this process (Windows).
+#[cfg(windows)]
+fn carry(
+  file: &FileConfig,
+  provider: &Provider,
+  piped: Option<&str>,
+  supervisor: Option<&(
+    Arc<Mutex<supervisor::Client>>,
+    supervisor::Confinement,
+  )>,
+  helpers_error: Option<String>,
+) -> chook_core::appcontainer::Carry {
+  let kind = if helpers::is_helper() {
+    "helper"
+  } else if std::env::args_os().nth(1).is_some_and(|a| a == serve::ARG) {
+    "engine"
+  } else {
+    "session"
+  };
+  // chook's own files in the config folder, which on Windows is the data
+  // folder: sealed, so that the sandbox can neither read nor change them.
+  // The themes and the global instructions stay readable inside.
+  use chook_core::appcontainer::Seal;
+  let config_path = config::config_path();
+  let mut seal = Vec::new();
+  let mut read_only = Vec::new();
+  if let Some(dir) = config_path.as_ref().and_then(|p| p.parent()) {
+    seal.push(Seal::file(dir.join("config.toml")));
+    seal.push(Seal::folder(dir.join("keys")));
+    for (path, folder) in
+      [(dir.join("themes"), true), (dir.join("CHOOK.md"), false)]
+    {
+      read_only.push(path.clone());
+      seal.push(Seal { path, folder });
+    }
+  }
+  if let Some(path) = &config_path {
+    seal.push(Seal::file(path));
+  }
+  seal.extend(keystore::default_dir().map(Seal::folder));
+  chook_core::appcontainer::Carry {
+    kind,
+    config: config_path.zip(file.text.as_deref().map(str::to_string)),
+    provider: provider.name.clone(),
+    key: provider.key.clone(),
+    provider_url: provider.url.clone(),
+    proxies: settings::proxy_urls(),
+    stdin: piped.map(str::to_string),
+    supervisor: supervisor.map(|(client, _)| Arc::clone(client)),
+    confinement: supervisor.map(|(_, conf)| *conf),
+    helpers_error,
+    seal,
+    read_only,
+  }
 }
 
 /// `chook --login [PROVIDER]`.

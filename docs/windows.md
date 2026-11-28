@@ -1,6 +1,6 @@
 # chook on Windows
 
-chook runs on Windows 10 and 11 with the same features as on Linux, except for the kernel sandbox. This page lists what works, what is not confined, and the known limits. Installing is described in the [install guide](install.md#windows-installer-msi).
+chook runs on Windows 10 and 11 with the same features as on Linux. Instead of Linux's Landlock, the operating system locks chook into the project folder with an AppContainer. This page lists what works, how the sandbox works and what it does not cover, and the known limits. Installing is described in the [install guide](install.md#windows-installer-msi).
 
 ## What works
 
@@ -20,14 +20,56 @@ Checked on Windows 11 (25H2) with PowerShell 5.1 and cmd.exe:
 
 Use Windows Terminal (the default on Windows 11) for the best rendering. Helper agents need [Git for Windows](https://git-scm.com/download/win) on the `PATH`.
 
+## The sandbox (AppContainer)
+
+On Linux the kernel (Landlock) locks chook into the project folder. On Windows an **AppContainer** does the same: a program in an AppContainer can open none of your files unless they have been opened to it explicitly. The startup line says so:
+
+```
+agent mode · root C:\src\app · auto-edit · AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders) · network not limited to the provider: an AppContainer gets the whole network or none
+```
+
+Windows can only put a program into an AppContainer when it starts, so chook starts itself a second time: the chook you started stays outside, opens exactly the folders Landlock allows on Linux to the sandbox, starts the sandboxed chook, waits for it and takes everything back when it ends. You do not see the difference; the chat, Ctrl+C, Ctrl+G, `/login`, piped input and helpers all work as before.
+
+What the sandboxed chook can reach:
+
+| | |
+|---|---|
+| The project folder | read and change |
+| chook's data folder (conversations, audit log, input history, memory, helper workspaces) | read and change |
+| The extra folders of `[sandbox]` | `extra_read` read only, `extra_write` read and change |
+| Your themes and your global `CHOOK.md` | read only |
+| chook's program | read and run |
+| Windows' own system files | read only, as for every AppContainer program |
+| Anything else: your other files, your user folder, other drives | nothing |
+
+It cannot start any program either: it runs in a *job object* that allows only one process, kills it when the outer chook ends and cannot be left. Ctrl+G, `/login`, permanent rules, git and helpers go through the *supervisor*, which stays outside, as on Linux ([permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for)).
+
+Details:
+
+- **Your settings and keys.** On Windows chook's config file and key folder lie in its data folder (`%APPDATA%\chook`). So that the sandbox can neither read nor change them, chook makes them stop inheriting access from that folder (they keep exactly the access they had); the same goes for `CHOOK.md`, the `themes` folder and the `sandbox` folder. If one of them does not exist yet, chook creates it (an empty `config.toml` or `CHOOK.md`), so that the sandboxed chook cannot create it instead. `chook --init-config` still fills an empty `config.toml`.
+- **How the access is given.** chook adds an entry for the session's AppContainer to the access list of each folder above, which Windows passes on to every file inside, and removes it again when the session ends. This takes about a second per 20 000 files, at the start and at the end. The startup line mentions it when it took longer than a second. Starting chook in your whole home folder or a whole drive is refused for this reason (the session then runs without the sandbox, and says so).
+- **One AppContainer per session.** Each session and each helper gets its own AppContainer profile (`chook.session.…`, `chook.engine.…`, `chook.helper.…`), so sessions and helpers cannot reach each other's folders. chook deletes the profile when the session ends.
+- **After a crash.** chook writes down what it opened before it opens anything, in the `sandbox` folder next to the config file. When chook is killed or the computer crashes, the next chook that starts removes what is left over. Closing the terminal window is handled right away.
+- **Under ssh.** Over an ssh login the sandboxed chook also needs to use the window station and desktop of that login; chook allows it for the session and removes it again.
+
 ## What is not confined
 
-On Linux the kernel (Landlock) locks chook into the project folder, forbids it to start programs and limits its network connections. Windows has nothing chook can switch on from the inside, so:
+- **The network.** The AppContainer may use the whole network (the internet and the local network). `network = "provider"`, which on Linux limits connections to the provider's port, cannot be enforced: Windows offers AppContainers the network only as a whole, and limiting it further would need firewall rules, which need administrator rights.
+- **A provider on this computer.** Windows does not let AppContainer programs connect to this computer (`localhost`, `127.0.0.1`, or the computer's own address). With such a provider (Ollama on the same computer, for example) or a proxy there, chook runs without the sandbox and the startup line says why: `AppContainer not enforced (127.0.0.1 is this computer, and Windows does not let programs in an AppContainer connect to it; chook's path checks still apply)`. An administrator could exempt one AppContainer from this rule, but chook uses a new one for every session.
+- **The supervisor**, which runs git, your editor and the helpers, is not confined on any system; it accepts only a fixed set of checked requests ([subagents.md](subagents.md#why-a-supervisor)).
+- **Hard links** inside the project to files elsewhere share those files' access list, so such a file is opened to the sandbox too, as it is on Linux.
+- **Files that do not inherit access** (inheritance switched off by hand) inside the project stay out of reach of the sandbox.
 
-- **Your chook session** relies on chook's own checks: every path a tool uses is resolved (links included) and must lie inside the project folder or an extra folder of your settings; chook's own settings, keys and data stay out of reach; modes, rules, approvals and the audit log work exactly as on Linux. The startup line says `Landlock not enforced (Landlock exists only on Linux)`.
-- **Helper agents** are ordinary child processes with your user's rights, each working in its own clone and held there by the same path checks. chook says `helpers are not kernel-sandboxed on this system` when it starts them.
-- **The network** is not restricted: `network = "provider"` has no effect.
-- **The supervisor**, which runs git and starts helpers, is not confined on any system; it accepts only a fixed set of checked requests ([subagents.md](subagents.md#why-a-supervisor)).
+When the sandbox cannot be set up (an old Windows, a policy that forbids AppContainers, a drive without access lists such as FAT), chook says so on the startup line (`AppContainer not enforced (…)`) and runs with its own path checks, as before. It never runs without the sandbox silently.
+
+To switch the sandbox off, set this in your config file, or start chook with `--no-lockdown`:
+
+```toml
+[sandbox]
+appcontainer = false
+```
+
+A project's `.chook/config.toml` cannot switch it off. Without the sandbox, chook's own checks still apply: every path a tool uses is resolved (links included) and must lie inside the project folder or an extra folder of your settings; chook's own settings, keys and data stay out of reach; modes, rules, approvals and the audit log work exactly as on Linux.
 
 There is still no tool that runs commands, on Windows as everywhere else.
 
@@ -41,6 +83,8 @@ There is still no tool that runs commands, on Windows as everywhere else.
 | Memory | `%APPDATA%\chook\memory\memory.db` |
 | Helper workspaces | `%APPDATA%\chook\workspaces\` (setting `workspaces_dir`) |
 | Your own themes | `%APPDATA%\chook\themes\` |
+| Records of what the sandbox may open, until it ends | `%APPDATA%\chook\sandbox\` |
+| The sandbox's own temporary folder, while it runs | `%LOCALAPPDATA%\Packages\chook.…\` |
 
 `CHOOK_CONFIG` and `CHOOK_DATA_DIR` move them, as on Linux.
 
@@ -58,13 +102,15 @@ An editor that hands the file to an already open window and returns at once must
 
 `/login` and `chook --login` keep keys in the Windows Credential Manager (service `chook`, the provider's name as the account). Windows does not offer the Credential Manager to every kind of login: after an ssh login with a key, in a service, or in a scheduled task that runs without a saved password it cannot be reached. With `key_store = "auto"` (the default) chook then keeps the key in a file of its own in `%APPDATA%\chook\keys\` and finds it there later; `/login` says so when it saves. With `key_store = "keyring"` chook refuses instead and says why.
 
+The sandboxed chook never reads the Credential Manager, the key file or the config file itself: the chook outside reads them (and runs a `key_cmd`) and hands the result in, as chook on Linux reads them before the lock goes on. `/login` saves through the supervisor.
+
 ## The desktop app
 
-The installer puts the desktop app, `chook-gui.exe`, next to `chook.exe` and adds a **chook desktop** entry to the Start menu that opens it without a console window; the zip `chook-gui-<version>-x86_64-windows.zip` has both programs. The app starts the `chook.exe` next to it and draws with Direct3D 12 or Vulkan. It has the same protection as chook itself on Windows, as described above: the app never touches your files, and chook's own checks hold chook in the project folder. The installer test (`scripts/test-msi.ps1`, also tried on Windows 11) installs, upgrades and removes the app and runs `chook-gui --version`; the window itself has only been tried on Linux so far, not yet on Windows.
+The installer puts the desktop app, `chook-gui.exe`, next to `chook.exe` and adds a **chook desktop** entry to the Start menu that opens it without a console window; the zip `chook-gui-<version>-x86_64-windows.zip` has both programs. The app starts the `chook.exe` next to it and draws with Direct3D 12 or Vulkan. It has the same protection as chook itself on Windows, as described above: the app never touches your files, and the chook behind it runs in an AppContainer that holds it in the project folder. The installer test (`scripts/test-msi.ps1`, also tried on Windows 11) installs, upgrades and removes the app and runs `chook-gui --version`; the window itself has only been tried on Linux so far, not yet on Windows.
 
 ## Known limits
 
-- No kernel sandbox, as described above.
+- The network is not limited to the provider, and a provider on the same computer means no sandbox, as described above.
 - The size `/workspaces` shows for a workspace counts files that git shares with your project through hard links in full.
 - When git is set to convert line endings (`core.autocrlf = true`, the default of Git for Windows), a merged helper's files get Windows line endings in your project, as with any other git merge there.
-- Every question from the shell in a git repository starts with two short lines on stderr (`helpers are not kernel-sandboxed on this system` and the `Landlock not enforced` line); they say that the sandbox is weaker than on Linux.
+- Projects with very many files (a large `node_modules` or build folder) take longer to start and to end, as described above.

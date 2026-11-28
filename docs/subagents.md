@@ -105,7 +105,7 @@ When chook ends while helpers still work (for example after a one-shot question 
 
 ### Why a supervisor
 
-On Linux, chook locks itself in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [permissions.md](permissions.md#landlock-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. The supervisor is not locked, which is why it is kept small and strict:
+On Linux, chook locks itself in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [permissions.md](permissions.md#landlock-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. On Windows it is the same, with an AppContainer instead of Landlock: the chook you start launches the supervisor, then starts the sandboxed copy of itself and hands it the pipes. The supervisor is not locked, which is why it is kept small and strict:
 
 - It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?, repos?, session?}`, `start_agent{workspace, task, model}`, `resume{workspace, text, model?, short_name?}`, `status{workspace?}`, `inspect{workspace?, files}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `prune`, `shell{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}` and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
 - It never runs a shell or a command made from the model's text (`shell` starts your own shell for you, on your terminal, only when `[sandbox] exec` lists it and only from the chat). Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`), and commit ids from records are checked to be hex; every path it touches is a checked name below the workspaces folder, or one of your project's repositories.
@@ -115,7 +115,7 @@ On Linux, chook locks itself in with Landlock: after startup it can only touch t
 - It runs in its own process group, so Ctrl+C in the terminal stops the answer but not the helpers.
 - It exits when chook does (when the pipe closes), stopping the helpers that still run.
 
-The supervisor starts whenever the file tools and the Landlock lock are on, and also without the lock when the folder is the top of a git repository or holds some. The helper requests work only then; otherwise there are no helper tools, and the model is told why.
+The supervisor starts whenever the file tools and the Landlock lock (on Windows, the AppContainer) are on, and also without the lock when the folder is the top of a git repository or holds some. The helper requests work only then; otherwise there are no helper tools, and the model is told why.
 
 ### Helpers
 
@@ -129,15 +129,17 @@ A helper applies its changes without asking: it works on a copy, and you review 
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Your chook session | Landlock: project folder and data folder only, no programs | path checks | path checks |
+| Your chook session | Landlock: project folder and data folder only, no programs | AppContainer: the same folders, no programs | path checks |
 | Supervisor | not confined; fixed requests only (see above) | same | same |
-| Each helper | Landlock: its clone, its `.chook` folder and the memory folder only, no programs | path checks only | path checks only |
+| Each helper | Landlock: its clone, its `.chook` folder and the memory folder only, no programs | AppContainer of its own: the same folders, no programs | path checks only |
 
 On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or the record of its workspace (a helper with several repositories can reach the copy `workspace.json` in its folder, which chook does not trust).
 
-Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there (see [windows.md](windows.md) for Windows).
+On Windows each helper does the same in Windows' way: it starts a copy of itself in an AppContainer of its own, with a job object, opened to exactly those folders; its log starts with `… · AppContainer fully enforced (profile chook.helper.…, 3 folders) · …`. It cannot reach your project or other workspaces either. When a helper is stopped, what was opened for it is taken back right away (see [windows.md](windows.md#the-sandbox-appcontainer)).
 
-Not confined anywhere: the supervisor itself. With `network = "provider"`, helpers, like your session, can open TCP connections only to the provider's port.
+macOS can only confine a process from the outside, when it is started (a Seatbelt profile). The supervisor starts every helper through one function meant for exactly that, but it does not confine them there yet: chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there.
+
+Not confined anywhere: the supervisor itself. With `network = "provider"`, helpers, like your session, can open TCP connections only to the provider's port (on Linux 6.7 and later; not on Windows).
 
 ## Settings
 

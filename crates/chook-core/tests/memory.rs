@@ -16,6 +16,9 @@
 //! - `CHOOK_MEMORY_BENCH=1`: cold open, recall p50/p95 at 5,000 and
 //!   50,000 facts (run with `--release`).
 
+// The Landlock parts are Linux only; elsewhere their imports go unused.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+
 use chook_core::{lockdown, memory};
 
 use std::path::{Path, PathBuf};

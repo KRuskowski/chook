@@ -404,6 +404,10 @@ fn create_private_dir(dir: &Path) -> Result<()> {
   builder
     .create(dir)
     .with_context(|| format!("cannot create {}", dir.display()))?;
+  // Windows: the key folder lies in the data folder, which a sandboxed
+  // session may use; sealed, it never inherits that access.
+  crate::config::seal_on_windows(dir)
+    .with_context(|| format!("cannot protect {}", dir.display()))?;
   Ok(())
 }
 

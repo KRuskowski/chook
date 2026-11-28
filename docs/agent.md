@@ -86,21 +86,24 @@ A conversation is limited to 30 rounds of tool calls per question. After that ch
 
 1. **Path confinement.** Every path is resolved (links followed) and must lie inside the folder, or an extra folder from `[sandbox]`. Files that look like secrets are refused unless you pass `--allow-secrets`; `.git` is never changed; chook's own config, keys and data folder are out of reach even inside the folder.
 2. **Modes and rules** decide what runs, what asks and what is refused, as above.
-3. **Landlock on Linux** locks the whole process into the folder, chook's data folder and the extra folders, forbids starting programs, and with `network = "provider"` limits TCP connections to the provider's port. The startup line says how much of it holds:
+3. **The kernel sandbox** locks the whole process into the folder, chook's data folder and the extra folders and forbids starting programs: Landlock on Linux, which with `network = "provider"` also limits TCP connections to the provider's port, and an AppContainer with a job object on Windows. The startup line says how much of it holds:
 
    ```
    agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
+   agent mode · root C:\src\app · auto-edit · AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders) · network not limited to the provider: an AppContainer gets the whole network or none
    ```
 
 4. **The audit log** records every call with its outcome and the rule (or mode) that decided it.
 
-Details, and what Landlock does not cover: [permissions.md](permissions.md#the-sandbox).
+Details, and what the sandbox does not cover: [permissions.md](permissions.md#the-sandbox).
 
-Because of the lock, a few things go through the *supervisor*, a second chook process started before the lock: Ctrl+G opens your editor through it, `/login` keeps keys and settings through it, and `p` at a prompt writes the rule through it. You do not notice the difference. `/save` can only write inside the folder (or chook's data folder) and says so otherwise.
+Because of the lock, a few things go through the *supervisor*, a second chook process started before the lock (on Windows, outside the AppContainer): Ctrl+G opens your editor through it, `/login` keeps keys and settings through it, and `p` at a prompt writes the rule through it. You do not notice the difference. `/save` can only write inside the folder (or chook's data folder) and says so otherwise.
 
 ## Windows and macOS
 
-Landlock exists only on Linux. On Windows and macOS the modes, rules, path checks, approvals and the audit log work the same; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted. [windows.md](windows.md) has the details for Windows.
+On Windows chook runs in an AppContainer instead of under Landlock: the same folders, no programs, but the network is not limited to the provider's port, and a provider on the same computer (`localhost`) means chook runs without it. [windows.md](windows.md#the-sandbox-appcontainer) has the details.
+
+macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and the audit log work the same there; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted.
 
 ## In the interactive chat
 

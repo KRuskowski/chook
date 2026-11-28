@@ -225,7 +225,13 @@ fn start(cli: Cli) -> Result<ExitCode> {
   let agent = if cli.chat_only(&file_config) {
     None
   } else {
-    Some(crate::start_tools(&cli, &provider, &model, &file_config)?)
+    Some(crate::start_tools(
+      &cli,
+      &provider,
+      &model,
+      &file_config,
+      None,
+    )?)
   };
   // The log: how the engine is confined, as the terminal shows it.
   if let Some(a) = &agent {

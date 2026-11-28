@@ -516,6 +516,7 @@ impl Helpers {
   pub fn status(&self) -> String {
     let lock = match self.confinement {
       Confinement::Landlock => "each locked in with Landlock",
+      Confinement::AppContainer => "each in its own AppContainer",
       Confinement::None => "not kernel-sandboxed on this system",
     };
     let repos = if self.repos.len() > 1 {

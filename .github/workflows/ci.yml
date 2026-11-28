@@ -88,6 +88,9 @@ jobs:
           rustup toolchain install "$env:RUST_TOOLCHAIN" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN"
       - run: cargo build --locked --workspace --all-targets
+      # The AppContainer sandbox for real: a process in the sandbox reaches
+      # only its folders, starts no programs, and nothing is left behind.
+      - run: cargo test --locked -p chook-core --test appcontainer
       # The desktop app with MSVC; d3dcompiler and rc.exe (for the icon)
       # come with the Windows SDK on the runner.
       - run: cargo build --locked --manifest-path gui/Cargo.toml

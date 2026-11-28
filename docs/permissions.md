@@ -117,7 +117,7 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `[sandbox] exec` with fewer programs, and `network = "provider"`;
 - `[memory] enabled = false`.
 
-Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `network = "any"`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
+Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
 ```
 ignored in /home/me/src/app/.chook/config.toml (a project file can only tighten): permissions.allow, permissions.mode = "yolo" (looser than auto-edit)
@@ -160,6 +160,7 @@ The question is asked on the terminal itself (`/dev/tty`, `CONIN$` on Windows), 
 ```toml
 [sandbox]
 landlock = true            # false: chook's own path checks only (like --no-lockdown)
+appcontainer = true        # the same on Windows
 extra_read = ["~/notes"]   # more folders the model may read
 extra_write = ["~/scratch"] # more folders it may read and change
 exec = ["editor"]          # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces); [] neither
@@ -184,6 +185,12 @@ agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · 
 
 `landlock = false` or `--no-lockdown` switches the lock off; the path checks, modes and rules still apply.
 
+### AppContainer (Windows)
+
+On Windows chook runs in an AppContainer inside a job object instead: it can read and write the same folders as under Landlock (the project folder, chook's data folder, the extra folders), read Windows' own system files, your themes and your global `CHOOK.md`, and start no programs. chook's config file and keys, which on Windows lie in the data folder, stay out of its reach. Since Windows can confine a program only when it starts, the chook you start stays outside, starts a sandboxed copy of itself and waits for it. The startup line says `AppContainer fully enforced (profile …)`.
+
+`appcontainer = false` or `--no-lockdown` switches it off. When it cannot be set up, or the provider runs on the same computer (Windows does not let AppContainer programs connect to it), the startup line says `AppContainer not enforced (…)` with the reason and chook runs with the path checks. [windows.md](windows.md#the-sandbox-appcontainer) has the details.
+
 ### Network
 
 With `network = "provider"` (the default), a locked chook may open TCP connections only to:
@@ -196,14 +203,17 @@ Opening a listening TCP port is refused as well. This needs Landlock ABI 4 (Linu
 
 Because of this, `/login` to a provider on a different port cannot reach it in a locked session; set `network = "any"` or log in from a new chook. `network = "any"` leaves the network alone.
 
+On Windows the AppContainer gets the whole network or none, so `network = "provider"` cannot be enforced there; the startup line says `network not limited to the provider`. Limiting it further would need firewall rules, which need administrator rights.
+
 ### What the sandbox does not cover
 
-- **Programs.** There is no tool that runs commands. Landlock forbids starting programs; the few things chook starts for you go through the supervisor (below).
+- **Programs.** There is no tool that runs commands. Landlock (on Windows, the job object) forbids starting programs; the few things chook starts for you go through the supervisor (below).
 - **Unix sockets.** Name lookups through systemd-resolved and the Wayland clipboard need them; the file tools cannot open sockets anyway.
 - **UDP**, see above.
-- **What came before the lock.** The config file and the API key are read, and a `key_cmd` is run, before the lock goes on.
+- **What came before the lock.** The config file and the API key are read, and a `key_cmd` is run, before the lock goes on (on Windows, by the chook outside the AppContainer).
 - **Hard links** inside the folder to files outside it cannot be told apart from ordinary files.
-- **Windows and macOS** have no Landlock. Modes, rules, the project file's limits, the path checks and the supervisor work the same there; the startup line says "Landlock not enforced (Landlock exists only on Linux)" and the network is not restricted.
+- **The network on Windows**, and a provider on the same computer there, see above.
+- **macOS** has no sandbox for chook yet. Modes, rules, the project file's limits, the path checks and the supervisor work the same there; the startup line says "Landlock not enforced (Landlock exists only on Linux)" and the network is not restricted.
 
 ## The supervisor: what the locked chook asks for
 
@@ -217,7 +227,7 @@ A locked chook cannot write its config folder or start programs. So that this do
 
 It also runs git and the [helper agents](subagents.md), in a git repository. The supervisor never runs a shell or a command made from the model's text, accepts nothing but these fixed requests, and finds your config file and key store itself; the locked chook cannot point it anywhere else.
 
-The supervisor starts whenever the file tools and the Landlock lock are on, and in a git repository for the helpers. Without the lock chook does these things itself.
+The supervisor starts whenever the file tools and the Landlock lock (on Windows, the AppContainer) are on, and in a git repository for the helpers. Without the lock chook does these things itself.
 
 ## The audit log
 

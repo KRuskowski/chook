@@ -13,6 +13,9 @@
 //! It needs network access for the HTTPS check; set `CHOOK_TEST_OFFLINE=1`
 //! to skip that part.
 
+// Elsewhere main() only says that it skips, leaving the rest unused.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, dead_code))]
+
 use chook_core::{audit, lockdown, sandbox, tools};
 
 use std::process::ExitCode;

@@ -229,6 +229,8 @@ pub const MAX_MEMORY_BUDGET: usize = 64_000;
 pub struct SandboxConfig {
   /// Apply Landlock (Linux); false leaves only the path checks.
   pub landlock: Option<bool>,
+  /// Run in an AppContainer (Windows); false leaves only the path checks.
+  pub appcontainer: Option<bool>,
   /// More folders the tools may read (absolute or `~/`).
   #[serde(default)]
   pub extra_read: Vec<toml::Spanned<String>>,
@@ -468,6 +470,12 @@ pub fn current_or_first_file_config() -> Result<FileConfig> {
 }
 
 fn read_file_config(path: &Path) -> Result<FileConfig> {
+  // In the AppContainer the file is out of reach: the warden read it.
+  #[cfg(windows)]
+  if let Some(text) = crate::appcontainer::handed_config(path) {
+    return parse_file_config(&text)
+      .map_err(|e| anyhow!("config file {}, {e:#}", path.display()));
+  }
   match std::fs::read_to_string(path) {
     Ok(text) => parse_file_config(&text)
       .map_err(|e| anyhow!("config file {}, {e:#}", path.display())),
@@ -1078,10 +1086,19 @@ impl Provider {
     if def.url.is_empty() {
       bail!("provider `{}` has no url in the config file", def.name);
     }
-    let key = def
-      .key
-      .resolve()
-      .with_context(|| format!("no key for provider `{}`", def.name))?;
+    // In the AppContainer neither key files, nor the key store, nor a
+    // key_cmd can be reached: the warden got the key.
+    #[cfg(windows)]
+    let handed = crate::appcontainer::handed_key(&def.name);
+    #[cfg(not(windows))]
+    let handed: Option<Option<String>> = None;
+    let key = match handed {
+      Some(key) => key,
+      None => def
+        .key
+        .resolve()
+        .with_context(|| format!("no key for provider `{}`", def.name))?,
+    };
     if key.is_none() && def.auth != Auth::None {
       bail!(
         "provider `{}` needs a key: run `chook --login {}`, or set key_env, \
@@ -1180,7 +1197,8 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # deny = ["read:secrets/**", "edit:Cargo.lock"]
 
 # The sandbox. On Linux the Landlock kernel lock keeps chook inside the
-# folder; false leaves only chook's own path checks. Extra folders are
+# folder, on Windows an AppContainer does; false leaves only chook's own
+# path checks. Extra folders are
 # absolute or start with ~/; the tools see them under their full path.
 # exec lists what chook may start for you: "editor" (Ctrl+G) and "shell"
 # (a shell in a helper's workspace, from /workspaces); [] switches both
@@ -1189,6 +1207,7 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # [sandbox]
 # landlock = true
+# appcontainer = true
 # extra_read = ["~/notes"]
 # extra_write = ["~/scratch"]
 # exec = ["editor"]
@@ -1298,6 +1317,7 @@ pub fn edit_config_at(
       Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
       Err(_) => Ok(()),
     })
+    .and_then(|_| seal_on_windows(&tmp))
     .and_then(|_| std::fs::rename(&tmp, path));
   if written.is_err() {
     let _ = std::fs::remove_file(&tmp);
@@ -1447,7 +1467,9 @@ pub fn add_rule_at(
 /// Writes the commented template config. Refuses to overwrite.
 pub fn init_config() -> Result<PathBuf> {
   let path = config_path().context("no config directory on this system")?;
-  if path.exists() {
+  // An empty file may be the placeholder the Windows sandbox keeps there.
+  let empty = std::fs::metadata(&path).is_ok_and(|m| m.len() == 0);
+  if path.exists() && !empty {
     bail!("{} already exists; edit it instead", path.display());
   }
   if let Some(dir) = path.parent() {
@@ -1455,8 +1477,19 @@ pub fn init_config() -> Result<PathBuf> {
       .with_context(|| format!("cannot create {}", dir.display()))?;
   }
   std::fs::write(&path, TEMPLATE)
+    .and_then(|_| seal_on_windows(&path))
     .with_context(|| format!("cannot write {}", path.display()))?;
   Ok(path)
+}
+
+/// Windows: keeps a sandboxed session's access to the data folder, where
+/// the config file lies, from reaching a newly written config file (see
+/// `appcontainer::seal`). Elsewhere nothing.
+pub(crate) fn seal_on_windows(path: &Path) -> std::io::Result<()> {
+  #[cfg(windows)]
+  crate::appcontainer::seal(path).map_err(std::io::Error::other)?;
+  let _ = path;
+  Ok(())
 }
 
 #[cfg(test)]

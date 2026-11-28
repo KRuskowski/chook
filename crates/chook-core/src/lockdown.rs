@@ -1,5 +1,7 @@
 //! Kernel-enforced confinement of the whole chook process with Landlock
-//! (Linux 5.13 and later). Elsewhere this is a no-op that says so.
+//! (Linux 5.13 and later). On Windows the same rules go to an
+//! AppContainer instead (see [`confine`] and `appcontainer.rs`); elsewhere
+//! this is a no-op that says so.
 //!
 //! The userspace checks in [`crate::sandbox`] decide what the model's tools
 //! may touch; this module makes the kernel enforce a slightly wider fence
@@ -143,6 +145,14 @@ impl Rules {
   /// the folders named by `SSL_CERT_FILE` and `SSL_CERT_DIR`, the folder of
   /// the real `resolv.conf`, and [`DEVICES`].
   pub fn for_session(root: &Path, data_dir: &Path) -> Rules {
+    // Windows: the system files an AppContainer needs are readable for
+    // every AppContainer anyway, and the Unix paths mean nothing there.
+    if cfg!(windows) {
+      return Rules {
+        read_write: vec![root.to_path_buf(), data_dir.to_path_buf()],
+        ..Rules::default()
+      };
+    }
     let mut read_only: Vec<PathBuf> =
       SYSTEM_READ_ONLY.iter().map(PathBuf::from).collect();
     if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
@@ -214,8 +224,30 @@ pub fn kernel_abi() -> Option<i32> {
   imp::kernel_abi()
 }
 
+/// The kernel sandbox of this system, for reports.
+pub fn mechanism() -> &'static str {
+  if cfg!(windows) {
+    "AppContainer"
+  } else {
+    "Landlock"
+  }
+}
+
+/// Whether this system can confine sessions at all (Landlock in the
+/// kernel, or Windows).
+pub fn available() -> bool {
+  cfg!(windows) || kernel_abi().is_some()
+}
+
 /// Whether this kernel can restrict the network, for reports.
 pub fn network_support() -> Option<String> {
+  if cfg!(windows) {
+    return Some(
+      "not limited to the provider: an AppContainer gets the whole network \
+       or none"
+        .into(),
+    );
+  }
   if !cfg!(target_os = "linux") {
     return Some("not restricted: Landlock exists only on Linux".into());
   }
@@ -277,14 +309,15 @@ pub struct Report {
 }
 
 impl Report {
-  /// One line for the user, e.g. `Landlock: fully enforced (ABI 7)`.
+  /// One line for the user, e.g. `Landlock: fully enforced (ABI 7)` or
+  /// `AppContainer: fully enforced (profile ...)`.
   pub fn summary(&self) -> String {
     let level = match self.level {
       Level::Full => "fully enforced",
       Level::Partial => "partially enforced",
       Level::NotEnforced => "not enforced",
     };
-    format!("Landlock: {level} ({})", self.detail)
+    format!("{}: {level} ({})", mechanism(), self.detail)
   }
 }
 
@@ -310,6 +343,19 @@ pub fn restrict_with(rules: &Rules) -> Result<Report> {
       .with_context(|| format!("cannot create {}", data_dir.display()))?;
   }
   restrict(rules)
+}
+
+/// Windows: confines the session to `rules` in an AppContainer. This
+/// process starts a confined copy of itself, hands it `carry` and exits
+/// with its exit code, so the call returns only in that copy (with the
+/// report) or when the session cannot be confined (with a report that
+/// says why; the session then goes on with the path checks).
+#[cfg(windows)]
+pub fn confine(
+  rules: &Rules,
+  carry: crate::appcontainer::Carry,
+) -> Result<Report> {
+  crate::appcontainer::confine(rules, carry)
 }
 
 /// Restricts the whole process to `rules`, irreversibly. Fails when the
@@ -479,16 +525,21 @@ mod imp {
   }
 
   pub fn restrict(rules: &Rules) -> Result<Report> {
+    let detail = if cfg!(windows) {
+      "Windows confines a process only when it starts".to_string()
+    } else {
+      "Landlock exists only on Linux".to_string()
+    };
     Ok(Report {
       level: Level::NotEnforced,
-      detail: "Landlock exists only on Linux".to_string(),
+      detail,
       rules: rules.clone(),
       skipped: Vec::new(),
       network: match rules.connect {
         None => Net::Any,
-        Some(_) => Net::Unavailable(
-          "not restricted: Landlock exists only on Linux".to_string(),
-        ),
+        Some(_) => {
+          Net::Unavailable(super::network_support().unwrap_or_default())
+        }
       },
     })
   }

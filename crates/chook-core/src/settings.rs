@@ -63,6 +63,10 @@ pub struct Settings {
   pub landlock: bool,
   /// Why Landlock is off, when it is.
   pub landlock_off: Option<String>,
+  /// Run in an AppContainer (Windows).
+  pub appcontainer: bool,
+  /// Why the AppContainer is off, when it is.
+  pub appcontainer_off: Option<String>,
   /// Canonical extra folders.
   pub extra_read: Vec<PathBuf>,
   pub extra_write: Vec<PathBuf>,
@@ -92,6 +96,25 @@ pub struct WorkspaceSettings {
 }
 
 impl Settings {
+  /// The kernel sandbox of this system is wanted: Landlock, or an
+  /// AppContainer on Windows.
+  pub fn kernel_sandbox(&self) -> bool {
+    if cfg!(windows) {
+      self.appcontainer
+    } else {
+      self.landlock
+    }
+  }
+
+  /// Why the kernel sandbox of this system is off, when it is.
+  pub fn kernel_sandbox_off(&self) -> Option<&String> {
+    if cfg!(windows) {
+      self.appcontainer_off.as_ref()
+    } else {
+      self.landlock_off.as_ref()
+    }
+  }
+
   /// The warning about ignored project settings, if any.
   pub fn ignored_warning(&self) -> Option<String> {
     let file = self.project_file.as_ref()?;
@@ -145,6 +168,7 @@ struct ProjectPermissions {
 #[derive(Debug, Default, Deserialize)]
 struct ProjectSandbox {
   landlock: Option<bool>,
+  appcontainer: Option<bool>,
   exec: Option<Vec<String>>,
   network: Option<Network>,
 }
@@ -152,7 +176,7 @@ struct ProjectSandbox {
 /// Keys a project file may set, per table.
 const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("permissions", &["mode", "ask", "deny"]),
-  ("sandbox", &["landlock", "exec", "network"]),
+  ("sandbox", &["landlock", "appcontainer", "exec", "network"]),
   ("memory", &["enabled"]),
   ("workspace", &["repos", "order"]),
 ];
@@ -167,6 +191,7 @@ struct Project {
   rules: Vec<Rule>,
   mode: Option<Mode>,
   landlock: Option<bool>,
+  appcontainer: Option<bool>,
   exec: Option<Vec<String>>,
   network: Option<Network>,
   memory: Option<bool>,
@@ -259,6 +284,7 @@ fn parse_project(
     rules,
     mode: typed.permissions.mode,
     landlock: typed.sandbox.landlock,
+    appcontainer: typed.sandbox.appcontainer,
     exec: typed.sandbox.exec,
     network: typed.sandbox.network,
     memory: typed.memory.enabled,
@@ -306,6 +332,9 @@ pub fn resolve(
   let mut landlock = sandbox.landlock.unwrap_or(true);
   let mut landlock_off =
     (!landlock).then(|| "[sandbox] landlock = false".to_string());
+  let mut appcontainer = sandbox.appcontainer.unwrap_or(true);
+  let mut appcontainer_off =
+    (!appcontainer).then(|| "[sandbox] appcontainer = false".to_string());
   let mut exec: Vec<String> = sandbox
     .exec
     .clone()
@@ -360,6 +389,12 @@ pub fn resolve(
       }
       _ => {}
     }
+    match project.appcontainer {
+      Some(false) if appcontainer => {
+        ignored.push("sandbox.appcontainer = false".to_string())
+      }
+      _ => {}
+    }
     if let Some(list) = project.exec {
       for p in &list {
         if !exec.contains(p) {
@@ -408,6 +443,8 @@ pub fn resolve(
   if flags.no_lockdown {
     landlock = false;
     landlock_off = Some("--no-lockdown".to_string());
+    appcontainer = false;
+    appcontainer_off = Some("--no-lockdown".to_string());
   }
   if flags.no_memory {
     memory.enabled = false;
@@ -420,6 +457,8 @@ pub fn resolve(
     perms: Permissions::new(rules),
     landlock,
     landlock_off,
+    appcontainer,
+    appcontainer_off,
     extra_read,
     extra_write,
     exec,
@@ -581,17 +620,24 @@ pub fn report(
   }
   line(String::new());
   line("sandbox:".into());
-  line(match &s.landlock_off {
-    None => format!(
-      "  landlock: on{}",
-      if cfg!(target_os = "linux") {
-        ""
-      } else {
-        " (but Landlock exists only on Linux; path checks only here)"
-      }
-    ),
-    Some(why) => format!("  landlock: off ({why}); path checks only"),
-  });
+  if cfg!(windows) {
+    line(match &s.appcontainer_off {
+      None => "  appcontainer: on".to_string(),
+      Some(why) => format!("  appcontainer: off ({why}); path checks only"),
+    });
+  } else {
+    line(match &s.landlock_off {
+      None => format!(
+        "  landlock: on{}",
+        if cfg!(target_os = "linux") {
+          ""
+        } else {
+          " (but Landlock exists only on Linux; path checks only here)"
+        }
+      ),
+      Some(why) => format!("  landlock: off ({why}); path checks only"),
+    });
+  }
   let paths = |list: &[PathBuf]| {
     if list.is_empty() {
       "none".to_string()
@@ -615,6 +661,10 @@ pub fn report(
   ));
   let net = match (s.network, provider_url) {
     (Network::Any, _) => "any (not restricted)".to_string(),
+    (Network::Provider, Some(_)) if cfg!(windows) => format!(
+      "provider ({})",
+      crate::lockdown::network_support().unwrap_or_default()
+    ),
     (Network::Provider, Some(url)) => {
       let ports = crate::lockdown::connect_ports(url, &proxy_urls());
       format!(

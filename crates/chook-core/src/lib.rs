@@ -10,6 +10,8 @@
 
 pub mod agent;
 pub mod anthropic;
+#[cfg(windows)]
+pub mod appcontainer;
 pub mod audit;
 pub mod chat;
 pub mod client;

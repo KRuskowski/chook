@@ -69,11 +69,13 @@
 //!
 //! Helpers are started through a [`Launcher`]. On Linux the helper locks
 //! itself in with Landlock at startup like any agent-mode chook, so the
-//! launcher has nothing to add. Windows (AppContainer plus a job object)
-//! and macOS (Seatbelt) can only confine a process from outside, at
-//! launch; their launchers are where that goes. For now they start the
-//! helper unconfined, with the path checks of the file tools only, and say
-//! so.
+//! launcher has nothing to add. On Windows the helper does the same in
+//! its own way: it starts a copy of itself in an AppContainer and a job
+//! object, and that copy is the helper (see `appcontainer.rs`); the
+//! launcher only takes back what a killed helper left behind. macOS
+//! (Seatbelt) can only confine a process from outside, at launch; for now
+//! its launcher starts the helper unconfined, with the path checks of the
+//! file tools only, and says so.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -282,6 +284,9 @@ impl Request {
 pub enum Confinement {
   /// Each helper locks itself in with Landlock when it starts.
   Landlock,
+  /// Each helper starts a copy of itself in an AppContainer (Windows).
+  #[serde(rename = "appcontainer")]
+  AppContainer,
   /// Path checks only.
   None,
 }
@@ -503,6 +508,9 @@ pub trait Launcher: Send + Sync {
 
   /// Starts the helper with piped stdin and stdout and stderr in the log.
   fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child>;
+
+  /// Called after a helper process ended, however it ended.
+  fn ended(&self) {}
 }
 
 /// The command shared by all launchers.
@@ -542,17 +550,37 @@ impl Launcher for SelfLandlock {
   }
 }
 
-/// Windows and macOS: no kernel confinement yet.
+/// Windows: like on Linux, the helper confines itself when it starts. It
+/// cannot lock itself in, so it starts a copy of itself in an
+/// AppContainer and waits for it (see `appcontainer.rs`). A helper that is
+/// stopped is killed with that warden, which leaves its grants behind;
+/// they are taken back right after.
+#[cfg(windows)]
+struct SelfAppContainer;
+
+#[cfg(windows)]
+impl Launcher for SelfAppContainer {
+  fn confinement(&self) -> Confinement {
+    Confinement::AppContainer
+  }
+
+  fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+    base_command(spec)?.spawn()
+  }
+
+  fn ended(&self) {
+    let _ = crate::appcontainer::cleanup_stale();
+  }
+}
+
+/// macOS and others: no kernel confinement yet.
 ///
-/// TODO(windows): create the helper in an AppContainer whose only file
-/// grants are `spec.root`, `spec.data_dir` and `spec.memory_dir`, inside a
-/// job object that kills it with the supervisor (CreateProcessW with
-/// PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES). TODO(macos): run it under
-/// a Seatbelt profile allowing the same folders.
-#[cfg(not(target_os = "linux"))]
+/// TODO(macos): run it under a Seatbelt profile allowing `spec.root`,
+/// `spec.data_dir` and `spec.memory_dir`.
+#[cfg(not(any(target_os = "linux", windows)))]
 struct Unconfined;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Launcher for Unconfined {
   fn confinement(&self) -> Confinement {
     Confinement::None
@@ -566,7 +594,9 @@ impl Launcher for Unconfined {
 pub fn platform_launcher() -> Box<dyn Launcher> {
   #[cfg(target_os = "linux")]
   return Box::new(SelfLandlock);
-  #[cfg(not(target_os = "linux"))]
+  #[cfg(windows)]
+  return Box::new(SelfAppContainer);
+  #[cfg(not(any(target_os = "linux", windows)))]
   return Box::new(Unconfined);
 }
 
@@ -1723,6 +1753,12 @@ impl Supervisor {
 
   /// Runs the helper process to its end.
   fn execute(&self, name: &str) -> Outcome {
+    let outcome = self.run_process(name);
+    self.launcher.ended();
+    outcome
+  }
+
+  fn run_process(&self, name: &str) -> Outcome {
     let meta = {
       let _guard = self.meta_lock.lock().unwrap();
       match self.ws().load(name) {
@@ -2089,14 +2125,15 @@ fn add_rule(class: &str, glob: Option<&str>, policy: &str) -> Result<Reply> {
 }
 
 /// How the helper says it was confined, from its startup line
-/// (`agent mode · root ... · Landlock fully enforced (ABI 7)`).
+/// (`agent mode · root ... · Landlock fully enforced (ABI 7)`, or
+/// `AppContainer fully enforced (...)` on Windows).
 fn lock_line(data_dir: &Path) -> Option<String> {
   let text =
     std::fs::read_to_string(data_dir.join(workspace::LOG_FILE)).ok()?;
   let line = text.lines().find(|l| l.starts_with("agent mode"))?;
   line
     .split(" · ")
-    .find(|p| p.starts_with("Landlock"))
+    .find(|p| p.starts_with("Landlock") || p.starts_with("AppContainer"))
     .map(str::to_string)
 }
 
@@ -2109,10 +2146,16 @@ fn lock_line(data_dir: &Path) -> Option<String> {
 pub type EventSink = Arc<dyn Fn(String, p::Event) + Send + Sync>;
 
 pub struct Client {
-  child: Child,
-  stdin: Option<ChildStdin>,
+  /// None in a confined copy on Windows, whose warden started the
+  /// supervisor (see `appcontainer.rs`).
+  child: Option<Child>,
+  stdin: Option<Box<dyn Write + Send>>,
   /// Read directly until the reader thread takes it over.
-  stdout: Option<BufReader<ChildStdout>>,
+  stdout: Option<BufReader<Box<dyn std::io::Read + Send>>>,
+  /// The raw pipe handles (as numbers, for `Send`), for handing them to
+  /// a confined copy.
+  #[cfg(windows)]
+  pipes: Option<(usize, usize)>,
   /// The replies, from the reader thread, which sorts out the relayed
   /// helper events.
   replies: Option<std::sync::mpsc::Receiver<String>>,
@@ -2148,11 +2191,21 @@ impl Client {
     let mut child =
       cmd.spawn().context("cannot start the helper supervisor")?;
     let stdin = child.stdin.take().expect("piped");
-    let stdout = BufReader::new(child.stdout.take().expect("piped"));
+    let stdout = child.stdout.take().expect("piped");
+    #[cfg(windows)]
+    let pipes = {
+      use std::os::windows::io::AsRawHandle;
+      Some((
+        stdin.as_raw_handle() as usize,
+        stdout.as_raw_handle() as usize,
+      ))
+    };
     let mut client = Client {
-      child,
-      stdin: Some(stdin),
-      stdout: Some(stdout),
+      child: Some(child),
+      stdin: Some(Box::new(stdin)),
+      stdout: Some(BufReader::new(Box::new(stdout))),
+      #[cfg(windows)]
+      pipes,
       replies: None,
       ready: false,
       sink: Arc::new(Mutex::new(None)),
@@ -2161,6 +2214,52 @@ impl Client {
     let ready = client.exchange(&line)?;
     client.ready = true;
     Ok((client, ready))
+  }
+
+  /// The connection a warden started and handed over (Windows, see
+  /// `appcontainer.rs`): the setup is answered already.
+  #[cfg(windows)]
+  pub fn from_pipes(stdin: std::fs::File, stdout: std::fs::File) -> Client {
+    Client {
+      child: None,
+      stdin: Some(Box::new(stdin)),
+      stdout: Some(BufReader::new(Box::new(stdout))),
+      pipes: None,
+      replies: None,
+      ready: true,
+      sink: Arc::new(Mutex::new(None)),
+    }
+  }
+
+  /// The pipe handles, for a confined copy to inherit.
+  #[cfg(windows)]
+  pub fn pipes(&self) -> Option<(usize, usize)> {
+    self
+      .pipes
+      .filter(|_| self.stdin.is_some() && self.stdout.is_some())
+  }
+
+  /// Closes this process's ends of the pipes once a confined copy has
+  /// its own: the supervisor stops when the copy's close.
+  #[cfg(windows)]
+  pub fn release_pipes(&mut self) {
+    self.stdin = None;
+    self.stdout = None;
+    self.pipes = None;
+  }
+
+  /// Waits up to `limit` for the supervisor process to end.
+  pub fn wait_exit(&mut self, limit: Duration) {
+    let Some(child) = self.child.as_mut() else {
+      return;
+    };
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+      if !matches!(child.try_wait(), Ok(None)) {
+        return;
+      }
+      std::thread::sleep(POLL);
+    }
   }
 
   /// Where relayed helper events go (asked for with `events` in the
@@ -2294,13 +2393,7 @@ impl Client {
         self.exchange(&serde_json::to_string(&Request::Shutdown).unwrap());
     }
     self.stdin = None;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while Instant::now() < deadline {
-      if !matches!(self.child.try_wait(), Ok(None)) {
-        return;
-      }
-      std::thread::sleep(POLL);
-    }
+    self.wait_exit(Duration::from_secs(12));
   }
 }
 

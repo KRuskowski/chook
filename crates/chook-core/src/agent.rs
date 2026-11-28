@@ -82,10 +82,12 @@ fn nobody() -> Approver {
 /// How the kernel lock was set up at startup.
 #[derive(Debug, Clone)]
 pub enum Lock {
-  /// `--no-lockdown` or `[sandbox] landlock = false`: only the path checks
-  /// apply. The text says which.
+  /// `--no-lockdown`, `[sandbox] landlock = false` or (Windows)
+  /// `[sandbox] appcontainer = false`: only the path checks apply. The
+  /// text says which.
   Skipped(String),
-  /// Landlock was requested; the report says how much of it holds.
+  /// Landlock (Windows: an AppContainer) was requested; the report says
+  /// how much of it holds.
   Applied(Report),
 }
 
@@ -96,14 +98,17 @@ impl Lock {
     matches!(self, Lock::Applied(r) if r.level != Level::NotEnforced)
   }
 
-  /// For the status line, e.g. `Landlock fully enforced (ABI 7)`.
+  /// For the status line, e.g. `Landlock fully enforced (ABI 7)` or
+  /// `AppContainer fully enforced (profile ...)`.
   pub fn describe(&self) -> String {
+    let name = crate::lockdown::mechanism();
     match self {
-      Lock::Skipped(why) => format!("Landlock off ({why})"),
+      Lock::Skipped(why) => format!("{name} off ({why})"),
       Lock::Applied(report) => {
         let summary = report.summary();
-        let rest = summary.strip_prefix("Landlock: ").unwrap_or(&summary);
-        format!("Landlock {rest}")
+        let prefix = format!("{name}: ");
+        let rest = summary.strip_prefix(&prefix).unwrap_or(&summary);
+        format!("{name} {rest}")
       }
     }
   }

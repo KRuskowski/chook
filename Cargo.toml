@@ -56,6 +56,8 @@ landlock = "0.4.8"
 # Reading the key without echo in the Windows console (Unix uses termios).
 rpassword = "7.5.5"
 enable-ansi-support = "0.3.1"
+# The AppContainer sandbox on Windows (chook-core/src/appcontainer.rs).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 tempfile = "3.27.0"
 embed-resource = "3.0.12"
 schemars = "1.2.3"
