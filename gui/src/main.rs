@@ -163,8 +163,12 @@ fn run(args: Args) -> anyhow::Result<()> {
   // The reader threads wake the window when chook serve writes.
   let waker = window.waker()?;
   let wake: Wake = Arc::new(move || waker.wake());
+  let mut app = App::choose(size, recent);
+  if args.reduced_motion {
+    app.set_reduced_motion(true);
+  }
   let state = Rc::new(RefCell::new(State {
-    app: App::choose(size, recent),
+    app,
     conn: None,
     args,
     recent_file,
@@ -196,11 +200,15 @@ fn run(args: Args) -> anyhow::Result<()> {
       let size = win.renderer.size();
       let app = &mut st.app;
       if app.frame(size, dt) {
-        // Eased scrolling: the next frame follows at once.
+        // Eased scrolling, an animation: the next frame follows at once.
         win.request_redraw();
       }
       if let Some(secs) = app.next_expiry() {
         win.redraw_after(Duration::from_secs_f32(secs.max(0.0) + 0.01));
+      }
+      // The chick's next pose (a dozen a second while chook works).
+      if let Some(secs) = app.next_pose() {
+        win.redraw_after(Duration::from_secs_f32(secs.max(0.0) + 0.001));
       }
       let bg = app.theme.colors.background;
       win
@@ -225,7 +233,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         );
       }
       // The input method's window at the caret of the focused field.
-      let tree = if app.modal() {
+      let tree = if app.modal() || app.popover_open() {
         app.overlay.as_ref().unwrap_or(&app.ui)
       } else {
         &app.ui

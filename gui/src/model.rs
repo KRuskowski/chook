@@ -98,6 +98,9 @@ pub struct Asked {
   pub req: ApprovalRequest,
   /// The helper that asks; none for the session itself.
   pub helper: Option<String>,
+  /// The tab whose transcript shows the question: the asking helper's,
+  /// the merged helper's for a merge started from its tab, else main.
+  pub tab: Tab,
 }
 
 /// Which tab is shown.
@@ -130,10 +133,19 @@ pub struct Picker {
   pub loading: bool,
 }
 
-/// A dialog other than an approval.
+/// A dialog other than an approval. The window shows the model, effort,
+/// mode and sessions pickers as popovers, the memory and the workspaces
+/// as a side panel, a helper's new name in its tab, and only the drop
+/// confirmation as a modal dialog.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dialog {
   Models(Picker),
+  /// The effort meter of the model in use.
+  Effort,
+  /// The modes, with the highlighted one.
+  Mode {
+    selected: usize,
+  },
   /// Saved conversations; `None` while `session/list` is on its way.
   Sessions {
     list: Option<Vec<SessionSummary>>,
@@ -224,6 +236,8 @@ enum Pending {
   Models,
   /// A request whose result is `Changed` (notices).
   Changed,
+  /// `helpers/merge` of a helper: notices; its questions are over.
+  Merged,
   SessionInfo,
   Sessions,
   Helpers,
@@ -304,6 +318,12 @@ pub struct Model {
   notices: Vec<(NoticeKind, String)>,
   /// The server's stderr, newest last.
   pub log: VecDeque<String>,
+  /// The helper whose merge was asked for from its tab: its merge
+  /// questions show in that tab.
+  merging: Option<String>,
+  /// Main session questions shown in a helper's tab: request id and
+  /// helper.
+  routed: Vec<(u64, String)>,
 }
 
 impl Default for Model {
@@ -333,6 +353,8 @@ impl Model {
       composer_refill: None,
       notices: Vec::new(),
       log: VecDeque::new(),
+      merging: None,
+      routed: Vec::new(),
     };
     m.request(
       method::INITIALIZE,
@@ -503,7 +525,10 @@ impl Model {
           picker.effort = self.status.as_ref().and_then(|s| s.effort);
         }
       }
-      Pending::Changed => {
+      Pending::Changed | Pending::Merged => {
+        if matches!(pending, Pending::Merged) {
+          self.merging = None;
+        }
         if let Ok(c) = parse::<p::Changed>(result) {
           for n in c.notices {
             self.notice(n.kind, n.text);
@@ -648,6 +673,10 @@ impl Model {
           });
         }
       }
+      Pending::Merged => {
+        self.merging = None;
+        self.notice(NoticeKind::Error, message);
+      }
       _ => self.notice(NoticeKind::Error, message),
     }
   }
@@ -702,12 +731,40 @@ impl Model {
       Event::StatusChanged(s) => self.status = Some(s),
       Event::Notice { kind, text } => self.notice(kind, text),
       Event::ApprovalRequested(req) => {
-        self.main.approval(&req);
-        self.ask(req, None);
+        // A merge asked for from a helper's tab is reviewed there.
+        let merged = self
+          .merging
+          .clone()
+          .filter(|_| matches!(req.class.as_str(), "merge" | "memory"))
+          .filter(|n| self.helper(n).is_some());
+        let tab = match merged {
+          Some(name) => {
+            if let Some(h) = self.helper_mut(&name) {
+              h.transcript.approval(&req);
+            }
+            self.routed.push((req.id, name.clone()));
+            Tab::Helper(name)
+          }
+          None => {
+            self.main.approval(&req);
+            Tab::Main
+          }
+        };
+        self.ask(req, None, tab);
       }
       Event::ApprovalResolved { id, .. } => {
         self.resolved(id, None);
-        self.main.apply(&event);
+        match self.routed.iter().position(|r| r.0 == id) {
+          Some(i) => {
+            let (_, name) = self.routed.remove(i);
+            if let Some(h) = self.helper_mut(&name) {
+              h.transcript.apply(&event);
+            }
+          }
+          None => {
+            self.main.apply(&event);
+          }
+        }
       }
       Event::UserMessage { ref text } => {
         if let Some(i) = self.queued.iter().position(|q| q == text) {
@@ -766,8 +823,8 @@ impl Model {
     }
   }
 
-  /// Queues an approval request.
-  fn ask(&mut self, req: ApprovalRequest, helper: Option<String>) {
+  /// Queues an approval request, shown in `tab`.
+  fn ask(&mut self, req: ApprovalRequest, helper: Option<String>, tab: Tab) {
     let dup = self
       .approvals
       .iter()
@@ -778,7 +835,7 @@ impl Model {
     if self.approvals.is_empty() {
       self.approval_stage = ApprovalStage::Choose;
     }
-    self.approvals.push_back(Asked { req, helper });
+    self.approvals.push_back(Asked { req, helper, tab });
   }
 
   /// An approval request was answered (here, elsewhere or by a cancel).
@@ -839,7 +896,8 @@ impl Model {
     }
     match &event {
       Event::ApprovalRequested(req) if self.helper_approvals() => {
-        self.ask(req.clone(), Some(name.to_string()));
+        let tab = Tab::Helper(name.to_string());
+        self.ask(req.clone(), Some(name.to_string()), tab);
       }
       Event::ApprovalResolved { id, .. } => self.resolved(*id, Some(name)),
       _ => {}
@@ -913,6 +971,11 @@ impl Model {
   /// The helper that asks the question on show; none for the session.
   pub fn approval_helper(&self) -> Option<&str> {
     self.approvals.front().and_then(|a| a.helper.as_deref())
+  }
+
+  /// The tab whose transcript shows the question on show.
+  pub fn approval_tab(&self) -> Option<&Tab> {
+    self.approvals.front().map(|a| &a.tab)
   }
 
   /// Helper `name` waits for an answer.
@@ -998,7 +1061,7 @@ impl Model {
     reason: Option<String>,
     choice: Option<String>,
   ) {
-    let Some(Asked { req, helper }) = self.approvals.pop_front() else {
+    let Some(Asked { req, helper, .. }) = self.approvals.pop_front() else {
       return;
     };
     self.approval_stage = ApprovalStage::Choose;
@@ -1123,6 +1186,75 @@ impl Model {
       params["effort"] = json!(e);
     }
     self.request(method::MODEL_SET, params, Pending::Changed);
+  }
+
+  /// The effort levels the model in use takes, lowest first.
+  pub fn effort_levels(&self) -> Vec<Effort> {
+    let current = self.current_model();
+    self
+      .models
+      .iter()
+      .find(|m| Some(m.id.as_str()) == current)
+      .map(|m| m.levels.clone())
+      .unwrap_or_default()
+  }
+
+  /// Opens the effort meter of the model in use (if it has levels).
+  pub fn open_effort(&mut self) {
+    if self.ready() && !self.effort_levels().is_empty() {
+      self.dialog = Some(Dialog::Effort);
+    }
+  }
+
+  /// Moves the effort of the model in use by `delta` levels, at once.
+  pub fn effort_step(&mut self, delta: i32) {
+    let levels = self.effort_levels();
+    if levels.is_empty() {
+      return;
+    }
+    let now = self.status.as_ref().and_then(|s| s.effort);
+    let at = now
+      .and_then(|e| levels.iter().position(|l| *l == e))
+      .unwrap_or(0) as i32;
+    let i = (at + delta).clamp(0, levels.len() as i32 - 1) as usize;
+    if Some(levels[i]) != now {
+      self.set_effort(levels[i]);
+      // Shown at once, so the next step starts from it; the engine's
+      // status_changed confirms it.
+      if let Some(s) = &mut self.status {
+        s.effort = Some(levels[i]);
+      }
+    }
+  }
+
+  /// Opens the mode picker with the mode in use highlighted.
+  pub fn open_mode(&mut self) {
+    if !self.ready() {
+      return;
+    }
+    let now = self.status.as_ref().map(|s| s.mode);
+    let selected = MODES.iter().position(|m| Some(*m) == now).unwrap_or(0);
+    self.dialog = Some(Dialog::Mode { selected });
+  }
+
+  /// Moves the mode picker's highlight.
+  pub fn mode_move(&mut self, delta: i32) {
+    if let Some(Dialog::Mode { selected }) = &mut self.dialog {
+      let n = MODES.len() as i64;
+      *selected = (*selected as i64 + delta as i64).rem_euclid(n) as usize;
+    }
+  }
+
+  /// Switches to mode `i` of [`MODES`] and closes the picker.
+  pub fn mode_pick(&mut self, i: usize) {
+    if let Some(m) = MODES.get(i) {
+      if matches!(self.dialog, Some(Dialog::Mode { .. })) {
+        self.dialog = None;
+      }
+      if self.status.as_ref().map(|s| s.mode) != Some(*m) {
+        self.set_mode(*m);
+      }
+    }
   }
 
   pub fn set_effort(&mut self, effort: Effort) {
@@ -1266,12 +1398,14 @@ impl Model {
     );
   }
 
-  /// Merges a helper's work; the engine asks through an approval first.
+  /// Merges a helper's work; the engine asks through an approval first,
+  /// which is shown in the helper's tab.
   pub fn helper_merge(&mut self, name: &str) {
+    self.merging = Some(name.to_string());
     self.request(
       method::HELPERS_MERGE,
       json!({"name": name}),
-      Pending::Changed,
+      Pending::Merged,
     );
   }
 

@@ -191,6 +191,8 @@ fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
     }
   };
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // Everything that slides or fades in has arrived.
+  app.settle();
   let image = r
     .render_with_overlay(
       &mut app.ui,
@@ -315,7 +317,7 @@ fn streaming_transcript_with_code() {
 }
 
 #[test]
-fn approval_dialog_with_diff() {
+fn approval_card_with_diff() {
   let mut app = session(true);
   app.pump(transcript_lines().into_iter().take(10));
   app.pump([approval()]);
@@ -470,6 +472,8 @@ fn a_helpers_question() {
         "answers": ["yes", "session", "permanent", "no", "decline",
                     "quit"]}})),
   ]);
+  // The question is a card in the helper's tab.
+  app.model.select_tab(1);
   check("approval-helper", &mut app);
 }
 
@@ -617,6 +621,21 @@ fn the_workspace_manager() {
 #[test]
 fn a_merge_of_two_repositories() {
   let mut app = session(true);
+  // Merged from the helper's tab: the question shows there.
+  app.pump([
+    event(json!({"type": "helper_update", "name": "price",
+      "workspace": "shop-price", "state": "done", "model": "gemini"})),
+    event(json!({"type": "helper", "name": "price",
+      "workspace": "shop-price", "event": {"type": "user_message",
+        "text": "Show the new price in api and web"}})),
+    event(json!({"type": "helper", "name": "price",
+      "workspace": "shop-price", "event": {"type": "assistant_delta",
+        "text": "Both show 12 EUR now."}})),
+  ]);
+  app.model.select_tab(1);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("helper:merge"));
+  app.outbox();
   app.pump([event(json!({"type": "approval_requested", "id": 4,
     "title": "merge helper shop-price",
     "summary": "Merge helper shop-price into web (main), api (main) \
@@ -632,4 +651,25 @@ fn a_merge_of_two_repositories() {
     "verb": "merge?", "class": "merge", "target": "merge call",
     "answers": ["yes", "no", "decline"]}))]);
   check("merge-repos", &mut app);
+}
+
+#[test]
+fn the_effort_meter() {
+  let mut app = session(true);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("status:effort"));
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // The pointer rests on "xhigh".
+  app.interaction.hovered_action = Some("effort-set:xhigh".into());
+  check("effort", &mut app);
+}
+
+#[test]
+fn the_mode_picker() {
+  let mut app = session(true);
+  app.pump(transcript_lines().into_iter().take(10));
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("status:mode"));
+  app.model.mode_move(1);
+  check("modes", &mut app);
 }

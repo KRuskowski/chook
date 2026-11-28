@@ -98,8 +98,10 @@ fn approval_keys_answer_and_p_and_d_ask_first() {
   let mut clip = MemoryClipboard::new();
   app.pump([approval(1)]);
   app.frame(size(), 0.0);
-  assert!(app.modal());
-  // Typing goes to the dialog, not the composer.
+  // No dialog: the card in the transcript has the keys.
+  assert!(!app.modal());
+  assert!(app.approval_focused());
+  // Typing goes to the card, not the composer.
   app.input(&InputEvent::typed('p'), &mut clip);
   assert!(app.composer.is_empty());
   assert!(app.outbox().is_empty(), "p asks for a confirmation");
@@ -118,7 +120,8 @@ fn approval_keys_answer_and_p_and_d_ask_first() {
     out[0].params,
     json!({"id": 2, "decision": "decline", "reason": "not this file"})
   );
-  assert!(!app.modal());
+  assert!(!app.approval_focused());
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(COMPOSER_ID));
 }
 
 #[test]
@@ -156,6 +159,7 @@ fn the_model_picker_works_with_keys() {
   let mut clip = MemoryClipboard::new();
   app.input(&InputEvent::key(Key::char('m'), Modifiers::CTRL), &mut clip);
   assert_eq!(methods(&app.outbox()), ["model/list"]);
+  assert!(app.popover_open());
   app.input(&key(Key::Down), &mut clip);
   app.input(&key(Key::Right), &mut clip);
   app.frame(size(), 0.0);
@@ -187,7 +191,7 @@ fn the_sessions_dialog_renames_from_its_field() {
   assert_eq!(methods(&out), ["session/rename"]);
   assert_eq!(out[0].params["name"], "release");
   app.input(&key(Key::Escape), &mut clip);
-  assert!(!app.modal());
+  assert!(!app.popover_open());
 }
 
 /// The Markdown widget of the card for entry `id`, with its source.
@@ -239,7 +243,8 @@ fn a_streaming_answer_updates_its_card_in_place() {
     Some(Widget::VirtualList { items, .. }) => items.len(),
     _ => 0,
   };
-  assert_eq!(n, app.shown().len());
+  // The cards, and the chick's row while the turn runs.
+  assert_eq!(n, app.shown().len() + 1);
 }
 
 #[test]
@@ -328,11 +333,8 @@ fn a_helper_is_renamed_from_its_tab() {
 
 /// The window position of a point inside the first message card.
 fn first_message_point(app: &mut App) -> Vec2 {
-  let Some(Widget::VirtualList { bounds, .. }) =
-    find_list_mut(&mut app.ui, LIST_ID)
-  else {
-    panic!("no transcript")
-  };
+  let bounds =
+    absolute_bounds(&app.ui, &app.interaction, LIST_ID).expect("no transcript");
   Vec2::new(bounds.x + bounds.width - 60.0, bounds.y + 40.0)
 }
 
@@ -410,10 +412,14 @@ fn tooltips_explain_buttons_and_status_line_pieces() {
   let later = Instant::now() + app.tooltips.delay;
   let (text, _) = app.tooltips.visible(later).expect("a tooltip");
   assert!(text.contains("ask"), "{text}");
-  // A click on the mode goes to the next one.
+  // A click on the mode opens the modes; one more picks one.
   let mut clip = MemoryClipboard::new();
   app.pointer_down(mode, Modifiers::NONE, 0, &mut clip);
+  assert!(matches!(app.model.dialog, Some(Dialog::Mode { .. })));
+  assert!(app.click("mode-pick:3"));
   assert_eq!(app.outbox()[0].params["mode"], "auto-edit");
+  assert!(!app.popover_open());
+  app.frame(size(), 0.0);
   let send = find(&app, "send").expect("the send button");
   app.pointer_move(send);
   let later = Instant::now() + app.tooltips.delay;
@@ -470,7 +476,8 @@ fn the_note_form_works_with_the_keyboard() {
   assert!(app.click("mem-new"));
   app.input(&key(Key::Escape), &mut clip);
   assert!(app.model.memory_form().is_none());
-  assert!(app.modal());
+  assert!(app.panel_open());
+  assert!(!app.modal());
 }
 
 #[test]
@@ -496,7 +503,7 @@ fn the_workspace_manager_opens_with_its_shortcut_and_asks_before_drop() {
   app.frame(size(), 0.0);
   // Esc goes back to the list without dropping.
   app.input(&key(Key::Escape), &mut clip);
-  assert!(app.modal());
+  assert!(app.panel_open());
   assert!(app.outbox().is_empty());
   assert!(app.click("ws-drop"));
   app.input(&key(Key::Enter), &mut clip);
@@ -526,4 +533,349 @@ fn ages_sizes_and_times_read_well() {
   assert_eq!(age(3 * 86_400), "3 d");
   assert_eq!(bytes(64_678), "65 KB");
   assert_eq!(bytes(1_200_000), "1.2 MB");
+}
+
+/// Rebuilds with everything that slides or fades in arrived.
+fn settled(app: &mut App) {
+  app.frame(size(), 0.0);
+  app.settle();
+}
+
+/// A point that reports `action`, searched on a grid over the window.
+fn spot(app: &App, action: &str) -> Option<Vec2> {
+  (0..900)
+    .step_by(3)
+    .flat_map(|x| (0..700).step_by(3).map(move |y| (x, y)))
+    .map(|(x, y)| Vec2::new(x as f32, y as f32))
+    .find(|p| app.hit(*p).as_deref() == Some(action))
+}
+
+/// A turn that runs: the user's message.
+fn busy(app: &mut App) {
+  app.pump([event(json!({"type": "user_message", "text": "q"}))]);
+}
+
+fn turn_done() -> Incoming {
+  event(
+    json!({"type": "turn_finished", "outcome": "answer", "model": "a",
+    "usage": {"elapsed_ms": 1}, "interrupted": false, "added": true,
+    "nothing": false, "retry": false, "max_rounds": 30}),
+  )
+}
+
+#[test]
+fn send_and_stop_are_one_button_that_morphs() {
+  let mut app = ready();
+  app.set_reduced_motion(false);
+  let mut clip = MemoryClipboard::new();
+  settled(&mut app);
+  let at = spot(&app, "send").expect("the send button");
+  assert!(spot(&app, "cancel").is_none(), "no separate stop button");
+  // A turn runs: the same button stops it.
+  busy(&mut app);
+  assert!(app.frame(size(), 0.016), "the button morphs");
+  assert_eq!(app.hit(at).as_deref(), Some("cancel"));
+  assert!(app.anim.borrow().is_moving("send-stop"));
+  app.pointer_down(at, Modifiers::NONE, 0, &mut clip);
+  app.pointer_up(at);
+  assert_eq!(methods(&app.outbox()), ["turn/cancel"]);
+  // Esc still stops too.
+  app.input(&key(Key::Escape), &mut clip);
+  assert_eq!(methods(&app.outbox()), ["turn/cancel"]);
+  // The morph ends, and the faces swapped places.
+  for _ in 0..40 {
+    app.frame(size(), 0.016);
+  }
+  assert!(!app.anim.borrow().is_moving("send-stop"));
+  assert_eq!(app.anim.borrow().value("send-stop"), Some(1.0));
+  let send_face = app.interaction.effect("face:send").unwrap();
+  assert_eq!(send_face.opacity, 0.0);
+  // The turn is over: Send again.
+  app.pump([turn_done()]);
+  app.frame(size(), 0.016);
+  assert_eq!(app.hit(at).as_deref(), Some("send"));
+}
+
+#[test]
+fn reduced_motion_stops_every_animation() {
+  let mut app = ready();
+  app.set_reduced_motion(true);
+  settled(&mut app);
+  busy(&mut app);
+  app.pump([approval(4)]);
+  // The Stop face, the card and the chick: all where they end, at once.
+  assert!(!app.frame(size(), 0.016), "nothing moves");
+  assert_eq!(app.anim.borrow().value("send-stop"), Some(1.0));
+  assert_eq!(app.next_pose(), None, "the chick does not peck");
+  assert!(app.interaction.effect("approval-card").is_none());
+  assert!(!app.toasts.animate);
+}
+
+#[test]
+fn the_approval_is_a_card_in_the_transcript_answered_by_click() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([approval(5)]);
+  settled(&mut app);
+  app.settle();
+  assert!(app.overlay.is_none(), "no dialog over the window");
+  let yes = spot(&app, "approve:y").expect("the card's yes button");
+  // It is part of the main tree, in the transcript.
+  let in_ui = hit_test(&app.ui, yes, Some(&app.interaction)).map(|h| h.action);
+  assert_eq!(in_ui.as_deref(), Some("approve:y"));
+  // The composer still works while it waits.
+  let composer = spot(&app, "send").unwrap();
+  let _ = composer;
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  typed(&mut app, "yes but", &mut clip);
+  assert_eq!(app.composer, "yes but");
+  assert!(app.outbox().is_empty(), "typing does not answer");
+  // A click answers.
+  app.pointer_down(yes, Modifiers::NONE, 0, &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["approval/answer"]);
+  assert_eq!(out[0].params, json!({"id": 5, "decision": "yes"}));
+}
+
+#[test]
+fn the_card_takes_the_keys_back_with_a_click() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([approval(6)]);
+  settled(&mut app);
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  settled(&mut app);
+  assert!(!app.approval_focused());
+  assert!(app.click("approval:focus"));
+  app.input(&InputEvent::typed('n'), &mut clip);
+  let out = app.outbox();
+  assert_eq!(out[0].params, json!({"id": 6, "decision": "no"}));
+}
+
+#[test]
+fn a_long_diff_folds_and_unfolds_in_the_card() {
+  let mut app = ready();
+  let diff: String = (0..40).map(|i| format!("+line {i}\n")).collect();
+  app.pump([event(json!({"type": "approval_requested", "id": 7,
+    "title": "write_file big.txt", "summary": "Write big.txt (+40)",
+    "diff": diff, "verb": "apply?", "class": "edit",
+    "target": "edit of big.txt", "answers": ["yes", "no"]}))]);
+  settled(&mut app);
+  let shown = |app: &mut App| {
+    let Some(Widget::VirtualList { items, .. }) =
+      find_list_mut(&mut app.ui, LIST_ID)
+    else {
+      panic!("no transcript")
+    };
+    let mut lines = 0;
+    for item in items.iter() {
+      walk(item, &mut |w| {
+        if let Widget::Markdown {
+          id: Some(id),
+          source,
+          ..
+        } = w
+          && id.ends_with("-diff")
+        {
+          lines = source.matches("+line").count();
+        }
+      });
+    }
+    lines
+  };
+  assert_eq!(shown(&mut app), 14);
+  assert!(spot(&app, "diff:toggle").is_some());
+  assert!(app.click("diff:toggle"));
+  settled(&mut app);
+  assert_eq!(shown(&mut app), 40);
+  assert!(app.click("diff:toggle"));
+  settled(&mut app);
+  assert_eq!(shown(&mut app), 14);
+}
+
+fn walk(w: &Widget, f: &mut dyn FnMut(&Widget)) {
+  f(w);
+  if let Widget::Container { children, .. } = w {
+    for c in children {
+      walk(c, f);
+    }
+  }
+}
+
+/// The app with model `b` (effort levels low and high) in use.
+fn with_levels() -> App {
+  let mut app = ready();
+  app.pump([event(json!({"type": "status_changed", "model": "b",
+    "provider": "p", "effort": "low", "mode": "ask", "tools": true,
+    "busy": false, "helpers": []}))]);
+  settled(&mut app);
+  app
+}
+
+#[test]
+fn the_effort_meter_opens_on_the_status_line_and_applies_at_once() {
+  let mut app = with_levels();
+  let mut clip = MemoryClipboard::new();
+  let effort = spot(&app, "status:effort").expect("the effort piece");
+  app.pointer_down(effort, Modifiers::NONE, 0, &mut clip);
+  app.pointer_up(effort);
+  assert!(matches!(app.model.dialog, Some(Dialog::Effort)));
+  settled(&mut app);
+  // The popover opens above the piece it belongs to.
+  let high = spot(&app, "effort-set:high").expect("the meter");
+  assert!(high.y < effort.y);
+  app.pointer_down(high, Modifiers::NONE, 0, &mut clip);
+  app.pointer_up(high);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["effort/set"]);
+  assert_eq!(out[0].params["effort"], "high");
+  // The arrows step through the levels, applying each.
+  app.input(&key(Key::Right), &mut clip);
+  assert!(app.outbox().is_empty(), "high is the top");
+  app.input(&key(Key::Left), &mut clip);
+  assert_eq!(app.outbox()[0].params["effort"], "low");
+  // Dragging along the meter sets the level under the pointer.
+  settled(&mut app);
+  let low = spot(&app, "effort-set:low").unwrap();
+  let high = spot(&app, "effort-set:high").unwrap();
+  app.pointer_down(low, Modifiers::NONE, 0, &mut clip);
+  app.outbox();
+  app.pointer_move(high);
+  assert_eq!(app.outbox()[0].params["effort"], "high");
+  app.pointer_up(high);
+  // Esc closes it.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(!app.popover_open());
+}
+
+#[test]
+fn a_click_on_a_model_in_its_popover_takes_it() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  let model = spot(&app, "status:model").expect("the model piece");
+  app.pointer_down(model, Modifiers::NONE, 0, &mut clip);
+  assert_eq!(methods(&app.outbox()), ["model/list"]);
+  settled(&mut app);
+  let b = spot(&app, "pick:1").expect("model b in the popover");
+  assert!(b.y < model.y, "above the status line");
+  app.pointer_down(b, Modifiers::NONE, 0, &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["model/set"]);
+  assert_eq!(out[0].params["model"], "b");
+  assert!(!app.popover_open());
+}
+
+#[test]
+fn the_mode_popover_picks_with_keys_and_closes_on_a_click_outside() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  assert!(app.click("status:mode"));
+  settled(&mut app);
+  assert!(spot(&app, "mode-pick:0").is_some());
+  // A click anywhere else closes it, choosing nothing.
+  let outside = Vec2::new(850.0, 120.0);
+  assert_eq!(
+    app.hit(outside).as_deref(),
+    Some(gloomy_core::overlay::POPOVER_DISMISS_ACTION)
+  );
+  app.pointer_down(outside, Modifiers::NONE, 0, &mut clip);
+  assert!(!app.popover_open());
+  assert!(app.outbox().is_empty());
+  // Again, with the keys: ask is highlighted, down twice is yolo.
+  assert!(app.click("status:mode"));
+  app.input(&key(Key::Down), &mut clip);
+  app.input(&key(Key::Down), &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  assert_eq!(app.outbox()[0].params["mode"], "yolo");
+  assert!(!app.popover_open());
+}
+
+#[test]
+fn a_merge_from_a_helper_tab_is_reviewed_in_that_tab() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "helper_update", "name": "login",
+    "workspace": "p-login", "state": "done"}))]);
+  app.model.select_tab(1);
+  settled(&mut app);
+  assert!(app.click("helper:merge"));
+  assert_eq!(methods(&app.outbox()), ["helpers/merge"]);
+  app.pump([event(json!({"type": "approval_requested", "id": 9,
+    "title": "merge helper p-login", "summary": "Merge (1 file)",
+    "diff": "+x\n", "verb": "merge?", "class": "merge",
+    "target": "merge call", "answers": ["yes", "no", "decline"]}))]);
+  settled(&mut app);
+  assert_eq!(app.model.approval_tab(), Some(&Tab::Helper("login".into())));
+  assert!(
+    spot(&app, "approve:y").is_some(),
+    "the card in the helper tab"
+  );
+  assert!(spot(&app, "approval:show").is_none());
+  app.input(&InputEvent::typed('y'), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["approval/answer"]);
+  assert_eq!(out[0].params, json!({"id": 9, "decision": "yes"}));
+  // The answer shows in the helper's transcript, not in main's.
+  app.pump([event(json!({"type": "approval_resolved", "id": 9,
+    "decision": "yes"}))]);
+  let answered = |t: &Transcript| {
+    t.items().iter().any(|i| {
+      matches!(
+        i.entry,
+        Entry::Approval {
+          decision: Some(_),
+          ..
+        }
+      )
+    })
+  };
+  assert!(answered(&app.model.helper("login").unwrap().transcript));
+  assert!(!answered(&app.model.main));
+}
+
+#[test]
+fn a_question_in_another_tab_shows_a_bar_that_leads_there() {
+  let mut app = ready();
+  // The server sends the helpers' questions to this window.
+  if let Some(s) = &mut app.model.server {
+    s.capabilities.helper_approvals = true;
+  }
+  app.pump([
+    event(json!({"type": "helper_update", "name": "deps",
+      "workspace": "p-deps", "state": "running"})),
+    event(
+      json!({"type": "helper", "name": "deps", "workspace": "p-deps",
+      "event": {"type": "approval_requested", "id": 1,
+        "title": "edit_file Cargo.toml", "verb": "apply?", "class": "edit",
+        "target": "edit of Cargo.toml", "answers": ["yes", "no"]}}),
+    ),
+  ]);
+  settled(&mut app);
+  assert_eq!(app.model.tab, Tab::Main);
+  assert!(spot(&app, "approve:y").is_none());
+  let bar = spot(&app, "approval:show").expect("the bar");
+  let mut clip = MemoryClipboard::new();
+  app.pointer_down(bar, Modifiers::NONE, 0, &mut clip);
+  assert_eq!(app.model.tab, Tab::Helper("deps".into()));
+  settled(&mut app);
+  assert!(spot(&app, "approve:y").is_some());
+}
+
+#[test]
+fn only_dropping_a_helper_is_a_modal_dialog() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "helper_update", "name": "login",
+    "workspace": "p-login", "state": "done"}))]);
+  app.model.select_tab(1);
+  settled(&mut app);
+  assert!(app.click("helper:drop"));
+  settled(&mut app);
+  assert!(app.modal());
+  // Keys and clicks go to the dialog only.
+  typed(&mut app, "x", &mut clip);
+  assert!(app.composer.is_empty());
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(!app.modal());
+  assert!(app.outbox().is_empty());
 }

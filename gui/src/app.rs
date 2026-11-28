@@ -1,39 +1,51 @@
 //! The app between the model and the window: it keeps the widget trees
 //! and what must survive rebuilding them (the lists' cards and scroll
-//! positions, the text fields), turns keys, clicks and the wheel into
-//! model calls, and turns notices into toasts.
+//! positions, the text fields, the animations), turns keys, clicks and
+//! the wheel into model calls, and turns notices into toasts.
 //!
 //! It owns no process and no window, so tests drive it headlessly with
 //! scripted protocol lines; the window glue (`main.rs`) owns the
 //! connection and sends what the model puts in its outbox.
+//!
+//! Choices are made inline: an approval is a card in the transcript of
+//! its tab, the model, effort, mode and conversations open as popovers
+//! next to what opened them, the memory and the workspaces as a panel
+//! beside the transcript, and a helper's new name in its header. Only
+//! dropping a helper asks in a modal dialog.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chook_protocol::{Decision, Effort, Mode, NoticeKind, Request};
+use gloomy_core::animation::{Animator, Easing, Effect};
 use gloomy_core::clipboard::Clipboard;
 use gloomy_core::input::{InputEvent, Key, Modifiers, Shortcuts};
 use gloomy_core::overlay::{
-  self, ContextMenu, MENU_DISMISS_ACTION, ToastKind, ToastQueue, Tooltips,
+  self, ContextMenu, MENU_DISMISS_ACTION, POPOVER_CARD_ACTION,
+  POPOVER_DISMISS_ACTION, ToastKind, ToastQueue, Tooltips,
 };
 use gloomy_core::tab_bar::{self, TabBarAction};
 use gloomy_core::text_area::{
-  PointerEvent, TextEvent, handle_input_event, handle_pointer_event, scroll_at,
+  PointerEvent, TextEvent, absolute_bounds, handle_input_event,
+  handle_pointer_event, scroll_at,
 };
 use gloomy_core::virtual_list::{find_list_mut, jump_action};
 use gloomy_core::{
-  InteractionState, Theme, Vec2, VirtualListState, Widget, compute_layout,
-  hit_test,
+  Icon as ui_icon, InteractionState, Theme, Vec2, VirtualListState, Widget,
+  compute_layout, hit_test,
 };
 
 use crate::model::{
   ApprovalStage, Dialog, Incoming, MODES, Model, Tab, WorkspaceStage,
 };
-use crate::transcript::Transcript;
+use crate::motion;
+use crate::transcript::{Entry, Transcript};
 use crate::view::{
-  self, COMPOSER_ID, DIFF_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
-  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID, WS_FIELD_ID,
+  self, APPROVAL_ID, COMPOSER_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
+  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID, STATUS_ID,
+  WS_FIELD_ID,
 };
 
 /// Which screen is up.
@@ -55,15 +67,13 @@ struct ListCache {
   /// Entry id and revision of each card.
   keys: Vec<(u64, u64)>,
   state: VirtualListState,
+  /// The list on show ends with the "working" row, which is not an
+  /// entry.
+  working: bool,
 }
 
-/// The diff list of the approval on show.
-#[derive(Debug)]
-struct DiffCache {
-  approval: u64,
-  items: Vec<Widget>,
-  state: VirtualListState,
-}
+/// Revision that no entry has: the card is rebuilt at the next sync.
+const STALE: u64 = u64::MAX;
 
 /// The app.
 pub struct App {
@@ -75,7 +85,7 @@ pub struct App {
   pub size: Vec2,
   /// The main widget tree, as last built.
   pub ui: Widget,
-  /// The overlay layer (dialogs, toasts), as last built.
+  /// The overlay layer (popovers, dialogs, toasts), as last built.
   pub overlay: Option<Widget>,
   pub interaction: InteractionState,
   pub toasts: ToastQueue,
@@ -83,18 +93,17 @@ pub struct App {
   lists: HashMap<Tab, ListCache>,
   /// The tab whose list is in `ui`.
   list_tab: Option<Tab>,
-  diff: Option<DiffCache>,
   /// The text fields' values.
   pub composer: String,
   pub reason: String,
   pub rename: String,
   pub helper_name: String,
   pub path_input: String,
-  /// The note form's fields in the memory dialog.
+  /// The note form's fields in the memory panel.
   pub mem_name: String,
   pub mem_desc: String,
   pub mem_body: String,
-  /// The workspace manager's text field (a new name, a message).
+  /// The workspace panel's text field (a new name, a message).
   pub ws_text: String,
   /// Seconds since 1970 to show ages against; the clock when `None`
   /// (snapshots pin it).
@@ -107,6 +116,29 @@ pub struct App {
   pub open_request: Option<PathBuf>,
   /// The user went back to the folder choice; the glue stops chook.
   pub close_request: bool,
+  /// The animations. Views read them while building, hence the cell.
+  pub anim: RefCell<Animator>,
+  /// Fades and moves the views asked for while building, put into
+  /// `interaction.effects` afterwards.
+  effects: RefCell<Vec<(String, Effect)>>,
+  /// The status line's pieces with actions: action, x and width in the
+  /// line, recorded while building it (popovers open next to them).
+  pub(crate) status_spots: RefCell<Vec<(String, f32, f32)>>,
+  /// What the open popover is anchored to: a status line action
+  /// (`status:model`) or a header button's action (`sessions`).
+  popover_anchor: Option<String>,
+  /// The approval on show when last looked: its request id and helper.
+  asked: Option<(u64, Option<String>)>,
+  /// The card of the approval on show: its tab and entry id.
+  active_card: Option<(Tab, u64)>,
+  /// Approvals whose diff is unfolded, by tab and entry id.
+  pub(crate) unfolded: HashSet<(Tab, u64)>,
+  /// The tab shown at the last rebuild, for the tab change animation.
+  last_tab: Tab,
+  /// The direction of the last tab change: 1 to the right, -1 left.
+  tab_direction: f32,
+  /// Seconds the clock showed when the running turn began.
+  turn_started: Option<f64>,
 }
 
 impl App {
@@ -145,9 +177,11 @@ impl App {
     ] {
       shortcuts.bind(chord, action).expect("valid chord");
     }
+    let anim = Animator::new();
     let mut toasts = ToastQueue::new();
     // Clear of the composer and the status line.
     toasts.margin = Vec2::new(20.0, 120.0);
+    toasts.animate = !anim.reduced_motion();
     App {
       screen: Screen::Session,
       model: Model::new(),
@@ -161,7 +195,6 @@ impl App {
       shortcuts,
       lists: HashMap::new(),
       list_tab: None,
-      diff: None,
       composer: String::new(),
       reason: String::new(),
       rename: String::new(),
@@ -176,7 +209,24 @@ impl App {
       tooltips: static_tooltips(),
       menu: None,
       close_request: false,
+      anim: RefCell::new(anim),
+      effects: RefCell::new(Vec::new()),
+      status_spots: RefCell::new(Vec::new()),
+      popover_anchor: None,
+      asked: None,
+      active_card: None,
+      unfolded: HashSet::new(),
+      last_tab: Tab::Main,
+      tab_direction: 1.0,
+      turn_started: None,
     }
+  }
+
+  /// Switches animations off (or on again): every motion jumps to its
+  /// end and loops stand still.
+  pub fn set_reduced_motion(&mut self, reduced: bool) {
+    self.anim.get_mut().set_reduced_motion(reduced);
+    self.toasts.animate = !reduced;
   }
 
   /// Starts over with a fresh model for `dir`.
@@ -186,11 +236,13 @@ impl App {
     self.dir = Some(dir.to_path_buf());
     self.lists.clear();
     self.list_tab = None;
-    self.diff = None;
     self.ui = Widget::container();
     self.overlay = None;
     self.interaction = InteractionState::default();
     self.interaction.focused_id = Some(COMPOSER_ID.into());
+    self.asked = None;
+    self.active_card = None;
+    self.popover_anchor = None;
   }
 
   /// Back to the folder choice, with `error` if starting failed.
@@ -200,7 +252,9 @@ impl App {
     error: Option<String>,
   ) {
     let size = self.size;
+    let reduced = self.anim.get_mut().reduced_motion();
     *self = App::choose(size, recent);
+    self.set_reduced_motion(reduced);
     if let Screen::Choose { error: e, .. } = &mut self.screen {
       *e = error;
     }
@@ -217,16 +271,37 @@ impl App {
       self.model.handle(i);
     }
     for (kind, text) in self.model.take_notices() {
-      let (k, secs) = match kind {
-        NoticeKind::Note => (ToastKind::Info, 4.0),
-        NoticeKind::Approval => (ToastKind::Success, 4.0),
-        NoticeKind::Warning => (ToastKind::Warning, 7.0),
-        NoticeKind::Error => (ToastKind::Error, 10.0),
+      let (k, secs, icon) = match kind {
+        NoticeKind::Note => (ToastKind::Info, 4.0, ui_icon::Info),
+        NoticeKind::Approval => (ToastKind::Success, 4.0, ui_icon::ShieldCheck),
+        NoticeKind::Warning => {
+          (ToastKind::Warning, 7.0, ui_icon::TriangleAlert)
+        }
+        NoticeKind::Error => (ToastKind::Error, 10.0, ui_icon::OctagonAlert),
       };
-      self.toasts.push(text, k, secs);
+      self.toasts.push(format!("{icon}  {text}"), k, secs);
     }
     if let Some(text) = self.model.composer_refill.take() {
       self.composer = text;
+    }
+    self.sync_asked();
+  }
+
+  /// A new question takes the keys (y, s, p, n and d answer it); when
+  /// the last one is answered they go back to the composer.
+  fn sync_asked(&mut self) {
+    let asked = self
+      .model
+      .approvals
+      .front()
+      .map(|a| (a.req.id, a.helper.clone()));
+    if asked != self.asked {
+      self.asked = asked.clone();
+      if asked.is_some() {
+        self.interaction.focused_id = Some(APPROVAL_ID.into());
+      } else if self.focus_is(APPROVAL_ID) || self.focus_is(REASON_ID) {
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
     }
     if self.model.approval_stage == ApprovalStage::Reason {
       self.interaction.focused_id = Some(REASON_ID.into());
@@ -234,17 +309,26 @@ impl App {
   }
 
   /// Advances time by `dt` seconds and rebuilds the trees for `size`.
-  /// Returns true while something moves (eased scrolling) and needs the
-  /// next frame.
+  /// Returns true while something moves (eased scrolling, an animation)
+  /// and needs the next frame.
   pub fn frame(&mut self, size: Vec2, dt: f32) -> bool {
     self.size = size;
+    self.anim.get_mut().tick(dt);
     self.toasts.tick(dt);
     let mut moving = gloomy_core::tick(&mut self.ui, dt);
     if let Some(o) = &mut self.overlay {
       moving |= gloomy_core::tick(o, dt);
     }
     self.rebuild();
-    moving
+    moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
+  }
+
+  /// Ends every animation where it is going and rebuilds: what a
+  /// snapshot shows.
+  pub fn settle(&mut self) {
+    self.anim.get_mut().settle();
+    self.toasts.settle();
+    self.rebuild();
   }
 
   /// Seconds until the next toast goes away, if one is shown.
@@ -252,9 +336,89 @@ impl App {
     self.toasts.next_expiry()
   }
 
+  /// Seconds until a stepped animation (the chick) shows its next pose.
+  pub fn next_pose(&self) -> Option<f32> {
+    self.anim.borrow().next_change()
+  }
+
+  // Helpers for the views.
+
+  /// The value of the tween `id` going to `target` in `secs` seconds.
+  pub(crate) fn tween(&self, id: &str, target: f32, secs: f32) -> f32 {
+    self
+      .anim
+      .borrow_mut()
+      .tween(id, target, secs, Easing::OutCubic)
+  }
+
+  /// As [`tween`](Self::tween), but a new `id` starts at `from`.
+  pub(crate) fn tween_from(
+    &self,
+    id: &str,
+    from: f32,
+    target: f32,
+    secs: f32,
+  ) -> f32 {
+    self
+      .anim
+      .borrow_mut()
+      .tween_from(id, from, target, secs, Easing::OutCubic)
+  }
+
+  /// The hover fade of what reports `action`, from 0 to 1.
+  pub(crate) fn hover(&self, action: &str) -> f32 {
+    let on = self.interaction.hovered_action.as_deref() == Some(action);
+    self.tween(&format!("hover:{action}"), on as u8 as f32, motion::HOVER)
+  }
+
+  /// The pose of a stepped loop: the chick, the shimmer.
+  pub(crate) fn step(&self) -> usize {
+    self
+      .anim
+      .borrow_mut()
+      .steps(motion::STEPS_PER_SEC, usize::MAX / 2)
+  }
+
+  /// Seconds since the running turn began.
+  pub(crate) fn turn_secs(&self) -> f64 {
+    let now = self.anim.borrow().now();
+    self.turn_started.map_or(0.0, |t| now - t)
+  }
+
+  /// Fades or moves the container `id` in this frame.
+  pub(crate) fn effect(&self, id: &str, effect: Effect) {
+    if !effect.is_identity() {
+      self.effects.borrow_mut().push((id.to_string(), effect));
+    }
+  }
+
+  /// The direction of the last tab change: 1 to the right, -1 left.
+  pub(crate) fn tab_direction(&self) -> f32 {
+    self.tab_direction
+  }
+
+  /// Whether reduced motion is on.
+  pub fn reduced_motion(&self) -> bool {
+    self.anim.borrow().reduced_motion()
+  }
+
+  fn focus_is(&self, id: &str) -> bool {
+    self.interaction.focused_id.as_deref() == Some(id)
+  }
+
+  /// The approval card has the keys.
+  pub fn approval_focused(&self) -> bool {
+    self.model.approval().is_some()
+      && (self.focus_is(APPROVAL_ID)
+        || self.interaction.focused_id.is_none()
+        || self.model.approval_stage != ApprovalStage::Choose)
+  }
+
   /// Rebuilds both trees from the state and lays them out.
   pub fn rebuild(&mut self) {
     self.harvest();
+    self.track_motion();
+    self.effects.get_mut().clear();
     for piece in view::status_pieces(&self.model, &self.theme) {
       if let (Some(action), Some(tip)) = (piece.action, piece.tip) {
         self.tooltips.set(action, tip);
@@ -263,30 +427,7 @@ impl App {
     self.ui = match self.screen {
       Screen::Choose { .. } => view::chooser(self),
       Screen::Session => {
-        let tab = self.model.tab.clone();
-        let mut cache = self.lists.remove(&tab).unwrap_or_default();
-        sync(&mut cache, self.model.shown(), &self.theme);
-        let splash = tab == Tab::Main && !self.model.main.has_messages();
-        let list = if splash {
-          self.lists.insert(tab, cache);
-          self.list_tab = None;
-          view::splash(self)
-        } else {
-          let mut list = view::transcript_list(cache.items, &self.theme);
-          if let Widget::VirtualList { state, .. } = &mut list {
-            *state = cache.state;
-          }
-          self.lists.insert(
-            tab.clone(),
-            ListCache {
-              items: Vec::new(),
-              keys: cache.keys,
-              state: VirtualListState::default(),
-            },
-          );
-          self.list_tab = Some(tab);
-          list
-        };
+        let list = self.transcript();
         view::session(self, list)
       }
     };
@@ -297,9 +438,131 @@ impl App {
       o.mark_dirty();
       compute_layout(o, 0.0, 0.0, self.size.x, self.size.y);
     }
+    self.interaction.effects = self.effects.get_mut().drain(..).collect();
   }
 
-  /// Moves the lists' cards and scroll state out of the old trees.
+  /// Notices what moves: a tab change, a turn starting.
+  fn track_motion(&mut self) {
+    let tab = self.model.tab.clone();
+    if tab != self.last_tab {
+      let index = |t: &Tab| match t {
+        Tab::Main => 0,
+        Tab::Helper(n) => {
+          self
+            .model
+            .helpers
+            .iter()
+            .position(|h| &h.name == n)
+            .unwrap_or(0)
+            + 1
+        }
+      };
+      self.tab_direction = if index(&tab) >= index(&self.last_tab) {
+        1.0
+      } else {
+        -1.0
+      };
+      self.anim.get_mut().start(
+        "tab-switch",
+        0.0,
+        1.0,
+        motion::TAB_SWITCH,
+        Easing::OutCubic,
+      );
+      self.last_tab = tab;
+    }
+    let busy = self.shown_busy();
+    let now = self.anim.get_mut().now();
+    match (busy, self.turn_started) {
+      (true, None) => self.turn_started = Some(now),
+      (false, Some(_)) => self.turn_started = None,
+      _ => {}
+    }
+  }
+
+  /// The tab on show is at work: the main session's turn, or the
+  /// helper of the tab.
+  pub fn shown_busy(&self) -> bool {
+    match &self.model.tab {
+      Tab::Main => self.model.busy(),
+      Tab::Helper(n) => self.model.helper(n).is_some_and(|h| h.active()),
+    }
+  }
+
+  /// The transcript list (or the splash) of the tab on show, with the
+  /// card of the approval on show and the "working" row.
+  fn transcript(&mut self) -> Widget {
+    let tab = self.model.tab.clone();
+    let mut cache = self.lists.remove(&tab).unwrap_or_default();
+    // The card that showed the approval before is built afresh, as an
+    // answered line.
+    let active = self.active_entry(&tab);
+    if let Some((t, id)) = self.active_card.clone()
+      && t == tab
+      && active != Some(id)
+      && let Some(k) = cache.keys.iter_mut().find(|k| k.0 == id)
+    {
+      k.1 = STALE;
+    }
+    sync(&mut cache, self.model.shown(), &self.theme);
+    let splash =
+      tab == Tab::Main && !self.model.main.has_messages() && active.is_none();
+    if splash {
+      self.lists.insert(tab, cache);
+      self.list_tab = None;
+      return view::splash(self);
+    }
+    let mut items = std::mem::take(&mut cache.items);
+    if let Some(id) = active
+      && let Some(i) = cache.keys.iter().position(|k| k.0 == id)
+      && let Some(asked) = self.model.approvals.front().cloned()
+    {
+      items[i] = view::approval_card(self, &tab, id, &asked);
+      cache.state.invalidate(i);
+      // Built anew every frame: not kept as the entry's card.
+      cache.keys[i].1 = STALE;
+      self.active_card = Some((tab.clone(), id));
+    } else if self.active_card.as_ref().is_some_and(|(t, _)| *t == tab) {
+      self.active_card = None;
+    }
+    let working = self.shown_busy() && active.is_none();
+    if working {
+      items.push(view::working_row(self));
+      cache.state.invalidate(items.len() - 1);
+    } else if cache.working {
+      cache.state.invalidate(items.len());
+    }
+    let mut list = view::transcript_list(items, &self.theme);
+    if let Widget::VirtualList { state, .. } = &mut list {
+      *state = std::mem::take(&mut cache.state);
+    }
+    cache.working = working;
+    self.lists.insert(tab.clone(), cache);
+    self.list_tab = Some(tab);
+    list
+  }
+
+  /// The entry id of the card of the approval on show, if it is in
+  /// `tab`'s transcript.
+  fn active_entry(&self, tab: &Tab) -> Option<u64> {
+    if self.model.approval_tab() != Some(tab) {
+      return None;
+    }
+    let req = self.model.approval()?;
+    self
+      .model
+      .shown()
+      .items()
+      .iter()
+      .rev()
+      .find(|i| {
+        matches!(&i.entry, Entry::Approval { id, decision: None, .. }
+                 if *id == req.id)
+      })
+      .map(|i| i.id)
+  }
+
+  /// Moves the lists' cards and scroll state out of the old tree.
   fn harvest(&mut self) {
     if let Some(tab) = self.list_tab.take()
       && let Some(Widget::VirtualList { items, state, .. }) =
@@ -307,92 +570,78 @@ impl App {
     {
       let cache = self.lists.entry(tab).or_default();
       cache.items = std::mem::take(items);
+      if cache.working {
+        cache.items.pop();
+      }
       cache.state = std::mem::take(state);
     }
-    if let Some(o) = &mut self.overlay
-      && let Some(d) = &mut self.diff
-      && let Some(Widget::VirtualList { items, state, .. }) =
-        find_list_mut(o, DIFF_ID)
-    {
-      d.items = std::mem::take(items);
-      d.state = std::mem::take(state);
+  }
+
+  /// Window rectangle (top-left, size) of the thing `anchor` names: a
+  /// status line piece (`status:model`) or a header button.
+  fn anchor_rect(&self, anchor: &str) -> Option<(Vec2, Vec2)> {
+    if anchor.starts_with("status:") {
+      let line = absolute_bounds(&self.ui, &self.interaction, STATUS_ID)?;
+      let spots = self.status_spots.borrow();
+      let (_, x, w) = spots.iter().find(|s| s.0 == anchor)?;
+      return Some((
+        Vec2::new(line.x + x - 3.0, line.y),
+        Vec2::new(w + 6.0, line.height),
+      ));
     }
+    let b = absolute_bounds(&self.ui, &self.interaction, &view::hdr(anchor))?;
+    Some((Vec2::new(b.x, b.y), Vec2::new(b.width, b.height)))
   }
 
   fn build_overlay(&mut self) -> Option<Widget> {
     let size = self.size;
     let theme = self.theme.clone();
     let mut layers = Vec::new();
-    if let Some(req) = self.model.approval().cloned() {
-      let width = (size.x - 48.0).clamp(300.0, 820.0);
-      let inner = width - 44.0;
-      let cache = match self.diff.take() {
-        Some(d) if d.approval == req.id => d,
-        _ => DiffCache {
-          approval: req.id,
-          items: view::diff_items(&req.diff, inner, req.class == "memory"),
-          state: VirtualListState::default(),
-        },
-      };
-      let lines = cache.items.len() as f32;
-      let height = (lines * 17.0 + 18.0).min(size.y * 0.45).max(60.0);
-      let mut list = view::diff_list(cache.items, height, &theme);
-      if let Widget::VirtualList { state, .. } = &mut list {
-        *state = cache.state;
-      }
-      self.diff = Some(DiffCache {
-        approval: req.id,
-        items: Vec::new(),
-        state: VirtualListState::default(),
-      });
-      let stage = self.model.approval_stage.clone();
-      let dialog = view::approval_dialog(self, &req, &stage, list, inner);
+    if let Some(Dialog::ConfirmDrop(name)) = &self.model.dialog {
+      let body = view::confirm(
+        &format!("{}  Drop “{name}”?", ui_icon::Trash2),
+        "Its workspace and everything in it that was not merged is \
+         deleted. This cannot be undone.",
+        &[("Keep", "drop:keep"), ("Drop", "drop:confirm")],
+        &theme,
+      );
       layers.push(overlay::modal_layer(
-        dialog,
+        body,
         size,
-        &view::modal_style(&theme, width),
+        &view::modal_style(&theme, 440.0),
       ));
-    } else {
-      self.diff = None;
-      let dialog = match &self.model.dialog {
-        Some(Dialog::Models(_)) => {
-          let width = (size.x - 48.0).clamp(300.0, 720.0);
-          Some((view::models_dialog(self, width - 44.0), width))
-        }
-        Some(Dialog::Sessions { .. }) => {
-          let width = (size.x - 48.0).clamp(300.0, 680.0);
-          Some((view::sessions_dialog(self, width - 44.0), width))
-        }
-        Some(Dialog::RenameHelper(name)) => {
-          Some((view::rename_helper_dialog(self, name), 440.0))
-        }
-        Some(Dialog::Workspaces(_)) => {
-          let width = (size.x - 40.0).clamp(300.0, 940.0);
-          Some((view::workspaces_dialog(self, width - 44.0), width))
-        }
-        Some(Dialog::Memory(_)) => {
-          let width = (size.x - 48.0).clamp(300.0, 820.0);
-          Some((view::memory_dialog(self, width - 44.0), width))
-        }
-        Some(Dialog::ConfirmDrop(name)) => Some((
-          view::confirm(
-            &format!("Drop “{name}”?"),
-            "Its workspace and everything in it that was not merged is \
-             deleted. This cannot be undone.",
-            &[("Keep", "drop:keep"), ("Drop", "drop:confirm")],
-            &theme,
-          ),
-          440.0,
-        )),
-        None => None,
+    } else if let Some((body, width, placement)) = view::popover(self) {
+      let fallback = match &self.model.dialog {
+        Some(Dialog::Sessions { .. }) => "sessions",
+        Some(Dialog::Effort) => "status:effort",
+        Some(Dialog::Mode { .. }) => "status:mode",
+        _ => "status:model",
       };
-      if let Some((body, width)) = dialog {
-        layers.push(overlay::modal_layer(
-          body,
-          size,
-          &view::modal_style(&theme, width),
-        ));
-      }
+      let anchor = self.popover_anchor.as_deref().unwrap_or(fallback);
+      let rect = self
+        .anchor_rect(anchor)
+        .or_else(|| self.anchor_rect(fallback))
+        .unwrap_or((Vec2::new(16.0, size.y - 30.0), Vec2::new(80.0, 20.0)));
+      let mut style = overlay::PopoverStyle::from_theme(&theme);
+      style.width = width;
+      style.id = view::POPOVER_ID.into();
+      let placement = if anchor.starts_with("status:") {
+        overlay::Placement::Above
+      } else {
+        placement
+      };
+      // The card fades in and slides from its anchor.
+      let shown = self.tween_from("popover-in", 0.0, 1.0, motion::POP);
+      let away = if placement == overlay::Placement::Above {
+        8.0
+      } else {
+        -8.0
+      };
+      self.effect(
+        view::POPOVER_ID,
+        Effect::fade(shown).shifted(0.0, (1.0 - shown) * away),
+      );
+      layers.push(overlay::popover_layer(body, rect, placement, size, &style));
     }
     if let Some(t) = self.toasts.layer(size, &theme) {
       layers.push(t);
@@ -413,36 +662,105 @@ impl App {
     if self.modal() || self.screen != Screen::Session {
       return;
     }
-    let items = gloomy_core::text_area::context_menu_at(
+    let mut items = gloomy_core::text_area::context_menu_at(
       &self.ui,
       &mut self.interaction,
       pos,
     );
+    for item in &mut items {
+      use gloomy_core::text_area::{
+        COPY_ACTION, COPY_CODE_ACTION, SELECT_ALL_ACTION,
+      };
+      let icon = match item.action.as_str() {
+        COPY_ACTION => ui_icon::Copy,
+        SELECT_ALL_ACTION => ui_icon::ListChecks,
+        COPY_CODE_ACTION => ui_icon::Terminal,
+        _ => continue,
+      };
+      item.label = format!("{icon}  {}", item.label);
+    }
     self.menu = (!items.is_empty()).then(|| ContextMenu::new(pos, items));
   }
 
-  /// A modal dialog is open (keys and clicks go to it).
+  /// A modal dialog is open (keys and clicks go to it). Only the
+  /// confirmation of a drop is modal.
   pub fn modal(&self) -> bool {
     self.screen == Screen::Session
-      && (self.model.approval().is_some() || self.model.dialog.is_some())
+      && matches!(self.model.dialog, Some(Dialog::ConfirmDrop(_)))
+  }
+
+  /// A popover is open: the model, effort, mode or conversations.
+  pub fn popover_open(&self) -> bool {
+    self.screen == Screen::Session
+      && matches!(
+        self.model.dialog,
+        Some(
+          Dialog::Models(_)
+            | Dialog::Effort
+            | Dialog::Mode { .. }
+            | Dialog::Sessions { .. }
+        )
+      )
+  }
+
+  /// The side panel is open: the memory or the workspaces.
+  pub fn panel_open(&self) -> bool {
+    self.screen == Screen::Session
+      && matches!(
+        self.model.dialog,
+        Some(Dialog::Memory(_) | Dialog::Workspaces(_))
+      )
   }
 
   // Input.
 
   /// A key press or IME text.
   pub fn input(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    self.route_input(ev, clip);
+    self.sync_asked();
+  }
+
+  fn route_input(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
     if let Screen::Choose { .. } = self.screen {
       self.interaction.focused_id = Some(PATH_ID.into());
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
       self.text_events();
       return;
     }
-    if self.model.approval().is_some() {
-      self.approval_key(ev, clip);
+    self.tooltips.dismiss();
+    let key = plain_key(ev);
+    if self.modal() {
+      if key == Some(Key::Escape) {
+        self.model.close_dialog();
+      } else if key == Some(Key::Enter) {
+        self.model.helper_drop_confirmed();
+      }
       return;
     }
-    if self.model.dialog.is_some() {
-      self.dialog_key(ev, clip);
+    if self.popover_open() {
+      self.popover_key(ev, clip);
+      return;
+    }
+    if matches!(self.model.dialog, Some(Dialog::RenameHelper(_))) {
+      if key == Some(Key::Escape) {
+        self.model.close_dialog();
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+        return;
+      }
+      self.interaction.focused_id = Some(HELPER_NAME_ID.into());
+      handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
+      self.text_events();
+      return;
+    }
+    if self.panel_open() && !self.focus_is(COMPOSER_ID) {
+      self.panel_key(ev, clip);
+      return;
+    }
+    if self.panel_open() && key == Some(Key::Escape) && !self.model.busy() {
+      self.model.close_dialog();
+      return;
+    }
+    if self.approval_focused() && self.approval_key(ev, clip) {
       return;
     }
     if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string) {
@@ -462,16 +780,16 @@ impl App {
     self.text_events();
   }
 
-  fn approval_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
-    let key = match ev {
-      InputEvent::Key { key, mods, .. } if *mods == Modifiers::NONE => {
-        Some(key.clone())
-      }
-      _ => None,
-    };
+  /// Keys of the approval card. Returns whether the key was used.
+  fn approval_key(
+    &mut self,
+    ev: &InputEvent,
+    clip: &mut dyn Clipboard,
+  ) -> bool {
+    let key = plain_key(ev);
     match self.model.approval_stage {
       ApprovalStage::Choose => {
-        let decision = match key {
+        let decision = match &key {
           Some(Key::Character(c)) => match c.as_str() {
             "y" => Some(Decision::Yes),
             "s" => Some(Decision::Session),
@@ -489,32 +807,37 @@ impl App {
           Some(Key::Escape) => {
             // As Ctrl+C in the terminal: the engine answers `quit`.
             self.model.cancel_turn();
-            None
+            return true;
           }
-          _ => None,
+          _ => return typing(ev),
         };
         if let Some(d) = decision {
           self.decide(d);
         }
+        true
       }
-      ApprovalStage::ConfirmPermanent => match key {
-        Some(Key::Enter) => self.model.approval_confirm(""),
-        Some(Key::Character(c)) if c == "y" => self.model.approval_confirm(""),
-        Some(Key::Escape) => self.model.approval_back(),
-        Some(Key::Character(c)) if c == "n" => self.model.approval_back(),
-        _ => {}
-      },
+      ApprovalStage::ConfirmPermanent => {
+        match key {
+          Some(Key::Enter) => self.model.approval_confirm(""),
+          Some(Key::Character(c)) if c == "y" => {
+            self.model.approval_confirm("")
+          }
+          Some(Key::Escape) => self.model.approval_back(),
+          Some(Key::Character(c)) if c == "n" => self.model.approval_back(),
+          _ => {}
+        }
+        true
+      }
       ApprovalStage::Reason => {
         if key == Some(Key::Escape) {
           self.model.approval_back();
-          return;
+          self.interaction.focused_id = Some(APPROVAL_ID.into());
+          return true;
         }
-        let Some(o) = self.overlay.as_mut() else {
-          return;
-        };
         self.interaction.focused_id = Some(REASON_ID.into());
-        handle_input_event(o, &mut self.interaction, ev, clip);
+        handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
         self.text_events();
+        true
       }
     }
   }
@@ -526,13 +849,69 @@ impl App {
     }
   }
 
-  fn dialog_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
-    let key = match ev {
-      InputEvent::Key { key, mods, .. } if *mods == Modifiers::NONE => {
-        Some(key.clone())
+  /// Keys of the open popover.
+  fn popover_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    let key = plain_key(ev);
+    if key == Some(Key::Escape) {
+      self.close_popover();
+      return;
+    }
+    match &self.model.dialog {
+      Some(Dialog::Models(_)) => match key {
+        Some(Key::Up) => self.model.picker_move(-1),
+        Some(Key::Down) => self.model.picker_move(1),
+        Some(Key::Left) => self.model.picker_effort(-1),
+        Some(Key::Right) => self.model.picker_effort(1),
+        Some(Key::Enter) => self.model.picker_apply(),
+        _ => {}
+      },
+      Some(Dialog::Effort) => match key {
+        Some(Key::Left | Key::Down) => self.model.effort_step(-1),
+        Some(Key::Right | Key::Up) => self.model.effort_step(1),
+        Some(Key::Enter) => self.close_popover(),
+        _ => {}
+      },
+      Some(Dialog::Mode { selected }) => {
+        let i = *selected;
+        match key {
+          Some(Key::Up) => self.model.mode_move(-1),
+          Some(Key::Down) => self.model.mode_move(1),
+          Some(Key::Enter) => self.model.mode_pick(i),
+          _ => {}
+        }
       }
-      _ => None,
-    };
+      Some(Dialog::Sessions { .. }) => {
+        let renaming = self.focus_is(RENAME_ID);
+        match key {
+          Some(Key::Up) if !renaming => self.model.sessions_move(-1),
+          Some(Key::Down) if !renaming => self.model.sessions_move(1),
+          Some(Key::Enter) if !renaming => self.model.resume(None),
+          _ => {
+            if let Some(o) = self.overlay.as_mut() {
+              self.interaction.focused_id = Some(RENAME_ID.into());
+              handle_input_event(o, &mut self.interaction, ev, clip);
+              self.text_events();
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    if !self.popover_open() {
+      self.popover_anchor = None;
+      self.interaction.focused_id = Some(COMPOSER_ID.into());
+    }
+  }
+
+  fn close_popover(&mut self) {
+    self.model.close_dialog();
+    self.popover_anchor = None;
+    self.interaction.focused_id = Some(COMPOSER_ID.into());
+  }
+
+  /// Keys of the side panel (memory, workspaces) while it has focus.
+  fn panel_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    let key = plain_key(ev);
     if key == Some(Key::Escape) {
       if let Some(Dialog::Workspaces(v)) = &self.model.dialog
         && v.stage != WorkspaceStage::List
@@ -551,37 +930,6 @@ impl App {
       return;
     }
     match &self.model.dialog {
-      Some(Dialog::Models(_)) => match key {
-        Some(Key::Up) => self.model.picker_move(-1),
-        Some(Key::Down) => self.model.picker_move(1),
-        Some(Key::Left) => self.model.picker_effort(-1),
-        Some(Key::Right) => self.model.picker_effort(1),
-        Some(Key::Enter) => self.model.picker_apply(),
-        _ => {}
-      },
-      Some(Dialog::Sessions { .. }) => {
-        let renaming =
-          self.interaction.focused_id.as_deref() == Some(RENAME_ID);
-        match key {
-          Some(Key::Up) if !renaming => self.model.sessions_move(-1),
-          Some(Key::Down) if !renaming => self.model.sessions_move(1),
-          Some(Key::Enter) if !renaming => self.model.resume(None),
-          _ => {
-            if let Some(o) = self.overlay.as_mut() {
-              self.interaction.focused_id = Some(RENAME_ID.into());
-              handle_input_event(o, &mut self.interaction, ev, clip);
-              self.text_events();
-            }
-          }
-        }
-      }
-      Some(Dialog::RenameHelper(_)) => {
-        if let Some(o) = self.overlay.as_mut() {
-          self.interaction.focused_id = Some(HELPER_NAME_ID.into());
-          handle_input_event(o, &mut self.interaction, ev, clip);
-          self.text_events();
-        }
-      }
       Some(Dialog::Memory(_)) if self.model.memory_form().is_some() => {
         self.memory_form_key(ev, clip)
       }
@@ -598,11 +946,9 @@ impl App {
         let asking = v.stage != WorkspaceStage::List;
         match key {
           _ if typing => {
-            if let Some(o) = self.overlay.as_mut() {
-              self.interaction.focused_id = Some(WS_FIELD_ID.into());
-              handle_input_event(o, &mut self.interaction, ev, clip);
-              self.text_events();
-            }
+            self.interaction.focused_id = Some(WS_FIELD_ID.into());
+            handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
+            self.text_events();
           }
           Some(Key::Enter) if asking => {
             self.model.workspace_confirm("");
@@ -615,12 +961,7 @@ impl App {
           _ => {}
         }
       }
-      Some(Dialog::ConfirmDrop(_)) => {
-        if key == Some(Key::Enter) {
-          self.model.helper_drop_confirmed();
-        }
-      }
-      None => {}
+      _ => {}
     }
   }
 
@@ -635,19 +976,39 @@ impl App {
           self.interaction.focused_id = Some(COMPOSER_ID.into());
         }
       }
-      "models" => self.model.open_models(),
+      "models" => self.open_popover("status:model", |m| m.open_models()),
       "sessions" => {
         self.rename.clear();
         self.interaction.focused_id = None;
-        self.model.open_sessions();
+        self.open_popover("sessions", |m| m.open_sessions());
       }
       "new" => self.model.new_session(),
-      "memory" => self.model.open_memory(),
-      "workspaces" => self.model.open_workspaces(),
+      "memory" => {
+        self.interaction.focused_id = None;
+        self.model.open_memory();
+      }
+      "workspaces" => {
+        self.interaction.focused_id = None;
+        self.model.open_workspaces();
+      }
       "mode" => self.model.cycle_mode(),
       "next-tab" => self.model.cycle_tab(true),
       "prev-tab" => self.model.cycle_tab(false),
       _ => {}
+    }
+  }
+
+  /// Opens a popover with `open`, anchored to `anchor`; the same
+  /// anchor again closes it.
+  fn open_popover(&mut self, anchor: &str, open: impl FnOnce(&mut Model)) {
+    if self.popover_open() && self.popover_anchor.as_deref() == Some(anchor) {
+      self.close_popover();
+      return;
+    }
+    open(&mut self.model);
+    if self.popover_open() {
+      self.popover_anchor = Some(anchor.to_string());
+      self.anim.get_mut().remove("popover-in");
     }
   }
 
@@ -680,6 +1041,7 @@ impl App {
           HELPER_NAME_ID => {
             if self.model.helper_rename(&text) {
               self.helper_name.clear();
+              self.interaction.focused_id = Some(COMPOSER_ID.into());
             }
           }
           WS_FIELD_ID => {
@@ -715,7 +1077,23 @@ impl App {
     }
   }
 
-  /// Keys of the memory dialog's note form: Tab moves between the
+  /// What the button of the input row does now: `send`, or `cancel`
+  /// while the tab on show is at work.
+  pub fn send_or_stop(&self) -> &'static str {
+    if self.shown_busy() { "cancel" } else { "send" }
+  }
+
+  /// Stops what the tab on show is doing: the turn, or the helper.
+  fn stop(&mut self) {
+    match self.model.tab.clone() {
+      Tab::Main => {
+        self.model.cancel_turn();
+      }
+      Tab::Helper(name) => self.model.helper_cancel(&name),
+    }
+  }
+
+  /// Keys of the memory panel's note form: Tab moves between the
   /// fields, the rest goes to the focused one.
   fn memory_form_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
     let fields: &[&str] =
@@ -746,10 +1124,8 @@ impl App {
     if at.is_none() {
       self.interaction.focused_id = Some(fields[0].into());
     }
-    if let Some(o) = self.overlay.as_mut() {
-      handle_input_event(o, &mut self.interaction, ev, clip);
-      self.text_events();
-    }
+    handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
+    self.text_events();
   }
 
   /// Asks before a workspace action: a confirmation for drop and prune,
@@ -780,6 +1156,8 @@ impl App {
     };
     if matches!(stage, WorkspaceStage::Rename(_) | WorkspaceStage::Resume(_)) {
       self.interaction.focused_id = Some(WS_FIELD_ID.into());
+    } else {
+      self.interaction.focused_id = None;
     }
     self.model.workspace_stage(stage);
   }
@@ -819,6 +1197,12 @@ impl App {
   /// A click on something that reported `action`. Returns whether it
   /// was used.
   pub fn click(&mut self, action: &str) -> bool {
+    let used = self.route_click(action);
+    self.sync_asked();
+    used
+  }
+
+  fn route_click(&mut self, action: &str) -> bool {
     if self.toasts.handle_action(action) {
       return true;
     }
@@ -828,25 +1212,29 @@ impl App {
     };
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
     match (verb, arg) {
-      ("modal", "scrim") => {
-        if self.model.approval().is_none() {
-          self.model.close_dialog();
-        }
-      }
+      ("modal", "scrim") => self.model.close_dialog(),
       ("modal", "card") => {}
+      _ if action == POPOVER_DISMISS_ACTION => self.close_popover(),
+      _ if action == POPOVER_CARD_ACTION => {}
       ("send", _) => {
         let text = self.composer.clone();
         self.send(text);
       }
-      ("cancel", _) => {
-        self.model.cancel_turn();
+      ("cancel", _) => self.stop(),
+      ("models", _) => {
+        self.open_popover("models", |m| m.open_models());
       }
-      ("models", _)
-      | ("sessions", _)
-      | ("new", _)
-      | ("memory", _)
-      | ("workspaces", _) => self.shortcut(verb),
-      ("ws", i) => self.model.workspaces_select(arg_index(i)),
+      ("sessions", _) => self.shortcut("sessions"),
+      ("new", _) | ("memory", _) | ("workspaces", _) => self.shortcut(verb),
+      ("panel", "close") => {
+        self.model.close_dialog();
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
+      ("panel", "focus") => self.interaction.focused_id = None,
+      ("ws", i) => {
+        self.interaction.focused_id = None;
+        self.model.workspaces_select(arg_index(i));
+      }
       ("ws-watch", _) => {
         self.model.workspace_watch();
       }
@@ -862,7 +1250,10 @@ impl App {
           self.ws_text.clear();
         }
       }
-      ("mem", i) => self.model.memory_select(arg_index(i)),
+      ("mem", i) => {
+        self.interaction.focused_id = None;
+        self.model.memory_select(arg_index(i));
+      }
       ("mem-forget", _) => self.model.memory_forget(),
       ("mem-new", _) => {
         self.mem_name.clear();
@@ -891,9 +1282,10 @@ impl App {
         }
       }
       ("status", what) => match what {
-        "model" | "effort" => self.model.open_models(),
-        "mode" => self.model.cycle_mode(),
-        "notes" => self.model.open_memory(),
+        "model" => self.open_popover(action, |m| m.open_models()),
+        "effort" => self.open_popover(action, |m| m.open_effort()),
+        "mode" => self.open_popover(action, |m| m.open_mode()),
+        "notes" => self.shortcut("memory"),
         // The others only explain themselves in a tooltip.
         _ => {}
       },
@@ -907,21 +1299,26 @@ impl App {
         self.model.approval_pick(arg_index(i));
       }
       ("pick", i) => {
+        // One click picks a model: the highlighted one with the effort
+        // shown for it, another with its own.
         let i: usize = arg_index(i);
-        let again = matches!(
-          &self.model.dialog,
-          Some(Dialog::Models(p)) if p.selected == i
-        );
-        if again {
-          self.model.picker_apply();
-        } else {
-          self.model.picker_select(i);
-        }
+        self.model.picker_select(i);
+        self.model.picker_apply();
+        self.popover_anchor = None;
       }
       ("effort", e) => {
         if let Some(e) = parse_effort(e) {
           self.model.picker_set_effort(e);
         }
+      }
+      ("effort-set", e) => {
+        if let Some(e) = parse_effort(e) {
+          self.set_effort(e);
+        }
+      }
+      ("mode-pick", i) => {
+        self.model.mode_pick(arg_index(i));
+        self.popover_anchor = None;
       }
       ("mode", m) => {
         if let Some(m) = MODES.iter().find(|x| view_mode(**x) == m) {
@@ -929,7 +1326,7 @@ impl App {
         }
       }
       ("apply-model", _) => self.model.picker_apply(),
-      ("close-dialog", _) => self.model.close_dialog(),
+      ("close-dialog", _) => self.close_popover(),
       ("resume", "") => self.model.resume(None),
       ("resume", i) => {
         let i = arg_index(i);
@@ -949,15 +1346,44 @@ impl App {
         let name = std::mem::take(&mut self.rename);
         self.model.rename(&name);
       }
+      ("approval", "focus") => {
+        self.interaction.focused_id = Some(APPROVAL_ID.into());
+      }
+      ("approval", "show") => {
+        if let Some(tab) = self.model.approval_tab().cloned() {
+          let i = match &tab {
+            Tab::Main => 0,
+            Tab::Helper(n) => self
+              .model
+              .helpers
+              .iter()
+              .position(|h| &h.name == n)
+              .map_or(0, |i| i + 1),
+          };
+          self.model.select_tab(i);
+          self.interaction.focused_id = Some(APPROVAL_ID.into());
+        }
+      }
+      ("diff", "toggle") => {
+        if let Some((tab, id)) = self.active_card.clone()
+          && !self.unfolded.remove(&(tab.clone(), id))
+        {
+          self.unfolded.insert((tab, id));
+        }
+      }
       ("approve", "confirm") => {
         let reason = std::mem::take(&mut self.reason);
         self.model.approval_confirm(&reason);
       }
-      ("approve", "back") => self.model.approval_back(),
+      ("approve", "back") => {
+        self.model.approval_back();
+        self.interaction.focused_id = Some(APPROVAL_ID.into());
+      }
       ("approve", letter) => {
         let d: Option<Decision> =
           serde_json::from_value(serde_json::json!(letter)).ok();
         if let Some(d) = d {
+          self.interaction.focused_id = Some(APPROVAL_ID.into());
           self.decide(d);
         }
       }
@@ -978,10 +1404,15 @@ impl App {
         }
       }
       ("drop", "confirm") => self.model.helper_drop_confirmed(),
+      ("rename-helper", "cancel") => {
+        self.model.close_dialog();
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
       ("rename-helper", _) => {
         let name = self.helper_name.clone();
         if self.model.helper_rename(&name) {
           self.helper_name.clear();
+          self.interaction.focused_id = Some(COMPOSER_ID.into());
         }
       }
       ("drop", "keep") => self.model.close_dialog(),
@@ -1026,6 +1457,17 @@ impl App {
     true
   }
 
+  /// Sets the effort of the model in use from the effort meter.
+  fn set_effort(&mut self, e: Effort) {
+    let now = self.model.status.as_ref().and_then(|s| s.effort);
+    if now != Some(e) {
+      self.model.set_effort(e);
+      if let Some(s) = &mut self.model.status {
+        s.effort = Some(e);
+      }
+    }
+  }
+
   /// The action under `pos`: the overlay first, then (without a modal)
   /// the main tree.
   pub fn hit(&self, pos: Vec2) -> Option<String> {
@@ -1040,8 +1482,10 @@ impl App {
     hit_test(&self.ui, pos, Some(&self.interaction)).map(|h| h.action)
   }
 
+  /// The tree pointer events go to: the overlay while a modal or a
+  /// popover is open.
   fn pointer_tree(&mut self) -> Option<&mut Widget> {
-    if self.modal() {
+    if self.modal() || self.popover_open() {
       self.overlay.as_mut()
     } else {
       Some(&mut self.ui)
@@ -1052,20 +1496,22 @@ impl App {
     self.interaction.update_mouse(pos);
     let hit = self.hit(pos);
     self.tooltips.hover(hit.as_deref(), pos, Instant::now());
-    self.interaction.hovered_action = hit;
-    let modal = self.modal();
-    let tree = if modal {
-      self.overlay.as_ref()
-    } else {
-      Some(&self.ui)
-    };
-    if let Some(t) = tree {
-      handle_pointer_event(
-        t,
-        &mut self.interaction,
-        PointerEvent::Move { pos },
-      );
+    // Dragging along the effort meter sets the effort under the pointer.
+    if self.interaction.is_pressed
+      && let Some(Dialog::Effort) = &self.model.dialog
+      && let Some(e) = hit
+        .as_deref()
+        .and_then(|a| a.strip_prefix("effort-set:"))
+        .and_then(parse_effort)
+    {
+      self.set_effort(e);
     }
+    self.interaction.hovered_action = hit;
+    let mut interaction = std::mem::take(&mut self.interaction);
+    if let Some(t) = self.pointer_tree() {
+      handle_pointer_event(t, &mut interaction, PointerEvent::Move { pos });
+    }
+    self.interaction = interaction;
   }
 
   /// The primary button went down at `pos`.
@@ -1091,37 +1537,37 @@ impl App {
       );
       return;
     }
-    if let Some(action) = self.hit(pos)
-      && self.click(&action)
-    {
-      return;
+    if let Some(action) = self.hit(pos) {
+      // A pressed button dips for a moment.
+      self.anim.get_mut().start(
+        &format!("press:{action}"),
+        1.0,
+        0.0,
+        0.18,
+        Easing::OutQuad,
+      );
+      if self.click(&action) {
+        return;
+      }
     }
-    let modal = self.modal();
-    let tree = if modal {
-      self.overlay.as_ref()
-    } else {
-      Some(&self.ui)
-    };
-    if let Some(t) = tree {
+    let mut interaction = std::mem::take(&mut self.interaction);
+    if let Some(t) = self.pointer_tree() {
       handle_pointer_event(
         t,
-        &mut self.interaction,
+        &mut interaction,
         PointerEvent::Down { pos, mods, time_ms },
       );
     }
+    self.interaction = interaction;
   }
 
   pub fn pointer_up(&mut self, pos: Vec2) {
     self.interaction.set_pressed(false);
-    let modal = self.modal();
-    let tree = if modal {
-      self.overlay.as_ref()
-    } else {
-      Some(&self.ui)
-    };
-    if let Some(t) = tree {
-      handle_pointer_event(t, &mut self.interaction, PointerEvent::Up { pos });
+    let mut interaction = std::mem::take(&mut self.interaction);
+    if let Some(t) = self.pointer_tree() {
+      handle_pointer_event(t, &mut interaction, PointerEvent::Up { pos });
     }
+    self.interaction = interaction;
   }
 
   /// The wheel at `pos`; positive `dy` scrolls towards the end.
@@ -1144,7 +1590,7 @@ fn static_tooltips() -> Tooltips {
   let mut t = Tooltips::new();
   for (action, text) in [
     ("send", "Send the message (**Enter**)"),
-    ("cancel", "Stop the answer (**Esc**)"),
+    ("cancel", "Stop (**Esc**); what is done so far is kept"),
     ("models", "Model, effort and mode (**Ctrl+M**)"),
     (
       "sessions",
@@ -1158,20 +1604,29 @@ fn static_tooltips() -> Tooltips {
     ("helper:cancel", "Stop this helper; its work so far is kept"),
     (
       "helper:merge",
-      "Bring this helper's changes into the project",
+      "Bring this helper's changes into the project (asks first)",
     ),
-    ("helper:drop", "Delete this helper's workspace"),
+    ("helper:drop", "Delete this helper's workspace (asks first)"),
     ("helper:rename", "Give this helper another short name"),
-    ("approve:y", "Yes, this once"),
-    ("approve:s", "Yes, and to every such call for the session"),
-    ("approve:p", "Yes, and add a permanent rule (asks first)"),
-    ("approve:n", "No"),
-    ("approve:d", "No, and tell the model why"),
+    ("approve:y", "Yes, this once (**y**)"),
+    (
+      "approve:s",
+      "Yes, and to every such call for the session (**s**)",
+    ),
+    (
+      "approve:p",
+      "Yes, and add a permanent rule (**p**, asks first)",
+    ),
+    ("approve:n", "No (**n**)"),
+    ("approve:d", "No, and tell the model why (**d**)"),
+    ("diff:toggle", "Show the whole change, or less of it"),
+    ("approval:show", "Show the question in its tab"),
     ("mem-new", "Write a note chook keeps"),
     (
       "workspaces",
       "Helper workspaces: watch, merge, drop (**Ctrl+Shift+W**)",
     ),
+    ("panel:close", "Close the panel (**Esc**)"),
     ("ws-watch", "Show this helper's tab"),
     (
       "ws-merge",
@@ -1188,6 +1643,8 @@ fn static_tooltips() -> Tooltips {
     ("mem-forget", "Delete this note"),
     ("mem-project", "Keep this note for the whole project"),
     ("mem-global", "Keep this note for every project"),
+    ("rename-helper", "Rename (**Enter**)"),
+    ("rename-helper:cancel", "Keep the name (**Esc**)"),
   ] {
     t.set(action, text);
   }
@@ -1215,15 +1672,16 @@ fn sync(cache: &mut ListCache, t: &Transcript, theme: &Theme) {
     let widget = match prev {
       Some(j) if old_keys[j].1 == item.rev => {
         kept += 1;
-        old[j]
-          .take()
+        old
+          .get_mut(j)
+          .and_then(Option::take)
           .unwrap_or_else(|| view::entry_widget(item, theme))
       }
       Some(j) => {
         kept += 1;
         changed.push(i);
         let mut new = view::entry_widget(item, theme);
-        if let Some(o) = old[j].take() {
+        if let Some(o) = old.get_mut(j).and_then(Option::take) {
           keep_markdown(o, &mut new);
         }
         new
@@ -1299,6 +1757,16 @@ fn replace_markdown(w: &mut Widget, old: &mut HashMap<String, Widget>) {
       }
     }
     _ => {}
+  }
+}
+
+/// The key of a press without modifiers.
+fn plain_key(ev: &InputEvent) -> Option<Key> {
+  match ev {
+    InputEvent::Key { key, mods, .. } if *mods == Modifiers::NONE => {
+      Some(key.clone())
+    }
+    _ => None,
   }
 }
 

@@ -1,38 +1,49 @@
 //! The widget trees: the start screen, the session (tabs, header,
-//! transcript or splash, composer, status bar) and the overlay layer
-//! (approval dialog, model picker, sessions, confirmations, toasts).
+//! transcript or splash, side panel, composer, status line) and the
+//! overlay layer (popovers, the drop confirmation, toasts).
 //!
 //! Everything here is a function of the app's state; the app keeps the
 //! pieces that must survive a rebuild (the lists' scroll state and
-//! cards, the text fields' values).
+//! cards, the text fields' values, the animations).
 
 use chook_protocol::{
-  ApprovalRequest, Decision, HelperState, NoticeKind, Tier, TurnOutcome, Usage,
+  Decision, HelperState, NoticeKind, Tier, TurnOutcome, Usage,
 };
 use chook_protocol::{MemoryKind, MemoryRegionKind};
+use gloomy_core::animation::Effect;
 use gloomy_core::fonts::FontFace;
 use gloomy_core::layout::{Align, Direction, Justify, Layout};
-use gloomy_core::overlay::{self, ModalStyle};
+use gloomy_core::layout_engine::set_bounds;
+use gloomy_core::overlay::{self, ModalStyle, Placement};
 use gloomy_core::style::BoxStyle;
 use gloomy_core::tab_bar::{TabBarItem, TabBarStyle, TabStatus};
 use gloomy_core::text_area::{SubmitMode, TextAreaStyle};
-use gloomy_core::theme::mix;
+use gloomy_core::theme::{mix, with_alpha};
 use gloomy_core::widget::Color;
 use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 
 use crate::app::{App, Screen};
-use crate::highlight::{diff_color, diff_line};
 use crate::model::{
-  ApprovalStage, Dialog, Helper, MemoryEdit, Model, Phase, Tab, effort_name,
-  mode_name,
+  ApprovalStage, Asked, Dialog, Helper, MemoryEdit, Model, Phase, Tab,
+  effort_name, mode_name,
 };
+use crate::motion;
 use crate::transcript::{Entry, Item, ToolState};
-use crate::ui::{self, Look, Rich};
+use crate::ui::{self, Icon, Look, Rich};
 
 pub const LIST_ID: &str = "transcript";
 pub const COMPOSER_ID: &str = "composer";
 pub const TABS_ID: &str = "tabs";
-pub const DIFF_ID: &str = "diff";
+/// The approval card, as the holder of the keys y, s, p, n and d.
+pub const APPROVAL_ID: &str = "approval";
+/// The status line's row (popovers open above its pieces).
+pub const STATUS_ID: &str = "status";
+/// The card of the open popover.
+pub const POPOVER_ID: &str = "popover";
+/// The side panel (memory, workspaces).
+pub const PANEL_ID: &str = "panel";
+/// The transcript, for the tab change.
+pub const BODY_ID: &str = "transcript-body";
 pub const REASON_ID: &str = "reason";
 pub const RENAME_ID: &str = "session-name";
 pub const PATH_ID: &str = "path";
@@ -58,6 +69,69 @@ pub fn mode_color(mode: chook_protocol::Mode) -> Color {
     Ask => p.khaki,
     AutoEdit => p.lime,
     Yolo => p.coral,
+  }
+}
+
+/// The icon of a mode.
+pub fn mode_icon(mode: chook_protocol::Mode) -> Icon {
+  use chook_protocol::Mode::*;
+  match mode {
+    Chat => Icon::MessageCircle,
+    Plan => Icon::Map,
+    Ask => Icon::Hand,
+    AutoEdit => Icon::PencilLine,
+    Yolo => Icon::Flame,
+  }
+}
+
+/// What a mode does, in a few words.
+pub fn mode_blurb(mode: chook_protocol::Mode) -> &'static str {
+  use chook_protocol::Mode::*;
+  match mode {
+    Chat => "talk only, no file tools",
+    Plan => "reads the project, changes nothing",
+    Ask => "every change asks you first",
+    AutoEdit => "changes in the folder happen right away",
+    Yolo => "nothing asks; deny rules and sandbox still apply",
+  }
+}
+
+/// The icon of a tool, by the tool's name.
+pub fn tool_icon(tool: &str) -> Icon {
+  let t = tool.to_ascii_lowercase();
+  let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+  if has(&["read", "view", "cat"]) {
+    Icon::FileText
+  } else if has(&["write", "edit", "patch", "replace"]) {
+    Icon::FilePen
+  } else if has(&["search", "grep", "glob", "find"]) {
+    Icon::Search
+  } else if has(&["run", "shell", "bash", "exec", "command", "test"]) {
+    Icon::Terminal
+  } else if has(&["spawn", "helper", "hatch", "merge"]) {
+    Icon::GitFork
+  } else if has(&["memory", "remember", "recall", "forget", "note"]) {
+    Icon::Brain
+  } else if has(&["list", "ls", "tree"]) {
+    Icon::List
+  } else if has(&["web", "fetch", "http", "url"]) {
+    Icon::Globe
+  } else {
+    Icon::Wrench
+  }
+}
+
+/// The icon of a helper state.
+pub fn state_icon(s: HelperState) -> Icon {
+  match s {
+    HelperState::Created | HelperState::Queued => Icon::Hourglass,
+    HelperState::Running => Icon::LoaderCircle,
+    HelperState::Done => Icon::CircleCheck,
+    HelperState::Failed => Icon::CircleX,
+    HelperState::Timeout => Icon::TimerOff,
+    HelperState::Interrupted => Icon::CirclePause,
+    HelperState::Merged => Icon::GitMerge,
+    HelperState::Dropped => Icon::Trash2,
   }
 }
 
@@ -258,26 +332,59 @@ fn diffstat(added: Option<u64>, removed: Option<u64>) -> Rich {
     .add(&format!("−{}", removed.unwrap_or(0)), p.coral)
 }
 
-fn tab_bar(m: &Model, theme: &Theme) -> Widget {
+/// The id of the holder of header button `action`, for anchoring.
+pub fn hdr(action: &str) -> String {
+  format!("hdr:{action}")
+}
+
+/// A smooth pulse from 0 to 1 and back every `period` seconds, stepped
+/// a dozen times a second (see [`motion::STEPS_PER_SEC`]).
+fn pulse(app: &App, period: f32) -> f32 {
+  if app.reduced_motion() {
+    return 0.0;
+  }
+  let t = app.step() as f32 / motion::STEPS_PER_SEC;
+  let phase = (t / period).fract();
+  0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
+}
+
+fn tab_bar(app: &App) -> Widget {
+  let m = &app.model;
+  let theme = &app.theme;
   let title = m
     .status
     .as_ref()
     .and_then(|s| s.title.clone())
     .unwrap_or_else(|| "main".into());
-  let mut main = TabBarItem::new(title).closable(false);
-  if m.approvals.iter().any(|a| a.helper.is_none()) {
-    main = main.with_status(TabStatus::Attention);
+  let mut main = TabBarItem::new(title).closable(false).with_icon(Icon::Bird);
+  if m.approvals.iter().any(|a| a.tab == Tab::Main) {
+    main = main
+      .with_status(TabStatus::Attention)
+      .with_pulse(pulse(app, 0.9));
   } else if m.busy() {
-    main = main.with_status(TabStatus::Running);
+    main = main
+      .with_status(TabStatus::Running)
+      .with_pulse(pulse(app, 1.6));
   }
   let mut tabs = vec![main];
   for h in &m.helpers {
-    let status = if m.helper_waits(&h.name) {
-      TabStatus::Attention
+    let waits = m
+      .approvals
+      .iter()
+      .any(|a| a.tab == Tab::Helper(h.name.clone()));
+    let mut t = TabBarItem::new(&h.name)
+      .closable(false)
+      .with_icon(Icon::Bot);
+    if waits {
+      t = t
+        .with_status(TabStatus::Attention)
+        .with_pulse(pulse(app, 0.9));
     } else {
-      helper_status(h)
-    };
-    let mut t = TabBarItem::new(&h.name).with_status(status).closable(false);
+      t = t.with_status(helper_status(h));
+      if h.state == HelperState::Running {
+        t = t.with_pulse(pulse(app, 1.6));
+      }
+    }
     if h.unread > 0 {
       t = t.with_badge(h.unread.to_string());
     }
@@ -294,6 +401,54 @@ fn tab_bar(m: &Model, theme: &Theme) -> Widget {
   bar
 }
 
+/// An icon button with an eased hover, a dip when pressed and an id
+/// for anchoring popovers to it.
+pub fn header_button(
+  app: &App,
+  icon: Icon,
+  text: &str,
+  action: &str,
+  look: Look,
+) -> Widget {
+  let mut b = ui::icon_button(icon, text, action, look, &app.theme);
+  if look == Look::Flat {
+    ui::ease_hover(&mut b, app.hover(action));
+  }
+  let (w, h) = match &b {
+    Widget::Button { width, height, .. } => {
+      (width.unwrap_or(34.0), height.unwrap_or(32.0))
+    }
+    _ => (34.0, 32.0),
+  };
+  set_bounds(&mut b, 0.0, 0.0, w, h);
+  let id = hdr(action);
+  let dip = app.anim.borrow().value(&format!("press:{action}"));
+  if let Some(d) = dip.filter(|d| *d > 0.0) {
+    app.effect(&id, Effect::shift(0.0, d * 1.5));
+  }
+  let mut holder = ui::container(
+    Layout {
+      direction: Direction::None,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![b],
+  );
+  if let Widget::Container {
+    width,
+    height,
+    id: i,
+    ..
+  } = &mut holder
+  {
+    *width = Some(w);
+    *height = Some(h);
+    *i = Some(id);
+  }
+  holder
+}
+
 fn header(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
@@ -307,6 +462,7 @@ fn header(app: &App) -> Widget {
         .and_then(|d| d.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "chook".into());
+      children.push(ui::icon(Icon::FolderOpen, 16.0, pal().khaki));
       children.push(ui::label_in(&name, 15.0, c.text, Some("bold")));
       if let Some(d) = &app.dir {
         let path = ui::fit(&d.to_string_lossy(), FontFace::Sans, 12.0, 360.0);
@@ -314,29 +470,55 @@ fn header(app: &App) -> Widget {
       }
       children.push(ui::spacer());
       if matches!(m.phase, Phase::Failed(_) | Phase::Exited(_)) {
-        children.push(ui::button(
+        children.push(header_button(
+          app,
+          Icon::RotateCcw,
           "Restart chook",
           "reopen",
           Look::Primary,
-          theme,
         ));
-        children.push(ui::button("Other folder", "choose", Look::Flat, theme));
+        children.push(header_button(
+          app,
+          Icon::Folder,
+          "Other folder",
+          "choose",
+          Look::Flat,
+        ));
       }
       if m.ready() {
-        children.push(ui::button("Model", "models", Look::Flat, theme));
-        children.push(ui::button("Sessions", "sessions", Look::Flat, theme));
-        children.push(ui::button("New", "new", Look::Flat, theme));
+        children.push(header_button(app, Icon::Cpu, "", "models", Look::Flat));
+        children.push(header_button(
+          app,
+          Icon::History,
+          "",
+          "sessions",
+          Look::Flat,
+        ));
+        children.push(header_button(
+          app,
+          Icon::SquarePen,
+          "",
+          "new",
+          Look::Flat,
+        ));
         if m.server.as_ref().is_some_and(|s| s.capabilities.helpers) {
-          children.push(ui::button(
-            "Workspaces",
+          children.push(header_button(
+            app,
+            Icon::FolderGit2,
+            "",
             "workspaces",
             Look::Flat,
-            theme,
           ));
         }
         let memory = m.status.as_ref().and_then(|s| s.memory.as_ref());
         if memory.is_some() {
-          children.push(ui::button("Memory", "memory", Look::Flat, theme));
+          children.push(header_button(
+            app,
+            Icon::Brain,
+            "",
+            "memory",
+            Look::Flat,
+          ));
         }
       }
     }
@@ -344,39 +526,104 @@ fn header(app: &App) -> Widget {
       let Some(h) = m.helper(name) else {
         return ui::row(8.0, 40.0, children);
       };
+      children.push(ui::icon(Icon::Bot, 17.0, pal().lavender));
+      let renaming =
+        matches!(&m.dialog, Some(Dialog::RenameHelper(n)) if n == &h.name);
+      if renaming {
+        // The new name, typed right where the old one stands.
+        let mut field = Widget::text_area(HELPER_NAME_ID);
+        if let Widget::TextArea {
+          placeholder,
+          max_lines,
+          style,
+          value,
+          width,
+          ..
+        } = &mut field
+        {
+          *placeholder = "letters, digits and dashes".into();
+          *max_lines = 1;
+          *style = TextAreaStyle::from_theme(theme);
+          style.padding = 6.0;
+          *value = app.helper_name.clone();
+          *width = Some(220.0);
+        }
+        children.push(field);
+        children.push(header_button(
+          app,
+          Icon::Check,
+          "",
+          "rename-helper",
+          Look::Primary,
+        ));
+        children.push(header_button(
+          app,
+          Icon::X,
+          "",
+          "rename-helper:cancel",
+          Look::Flat,
+        ));
+        children.push(ui::label(
+          "the old name keeps working",
+          12.0,
+          c.text_disabled,
+        ));
+      } else {
+        children.push(Rich::new().bold(&h.name, pal().lavender).label(14.5));
+      }
       let mut line = Rich::new()
-        .bold(&h.name, pal().lavender)
-        .add("  ·  ", c.text_disabled)
+        .add("·  ", c.text_disabled)
+        .icon(state_icon(h.state), state_color(h.state, theme))
         .add(state_name(h.state), state_color(h.state, theme));
       if let Some(model) = &h.model {
-        line = line.add("  ·  ", c.text_disabled).add(model, c.text);
+        line = line
+          .add("  ·  ", c.text_disabled)
+          .icon(Icon::Cpu, c.text_secondary)
+          .add(model, c.text);
       }
       if let Some(files) = h.files_changed {
         line = line
           .add("  ·  ", c.text_disabled)
+          .icon(Icon::Files, c.text_secondary)
           .add(&format!("{files} files changed"), c.text_secondary);
       }
-      children.push(line.label(14.0));
+      children.push(line.label(13.5));
       children.push(ui::spacer());
-      children.push(ui::button("Rename", "helper:rename", Look::Flat, theme));
+      if !renaming {
+        children.push(header_button(
+          app,
+          Icon::Pencil,
+          "",
+          "helper:rename",
+          Look::Flat,
+        ));
+      }
       if h.active() {
-        children.push(ui::button(
+        children.push(header_button(
+          app,
+          Icon::CircleStop,
           "Cancel",
           "helper:cancel",
           Look::Normal,
-          theme,
         ));
       }
       if matches!(h.state, HelperState::Done | HelperState::Interrupted) {
-        children.push(ui::button(
+        children.push(header_button(
+          app,
+          Icon::GitMerge,
           "Merge",
           "helper:merge",
           Look::Primary,
-          theme,
         ));
       }
       if !h.active() && h.state != HelperState::Dropped {
-        children.push(ui::button("Drop", "helper:drop", Look::Danger, theme));
+        children.push(header_button(
+          app,
+          Icon::Trash2,
+          "Drop",
+          "helper:drop",
+          Look::Danger,
+        ));
       }
     }
   }
@@ -384,7 +631,8 @@ fn header(app: &App) -> Widget {
 }
 
 /// One piece of the status line: its text, and the action that gives it
-/// a tooltip (and a click: the model opens the picker, the mode cycles).
+/// a tooltip (and a click: the model, effort and mode open their
+/// popovers, the notes the memory).
 pub struct StatusPiece {
   pub rich: Rich,
   pub action: Option<&'static str>,
@@ -416,6 +664,7 @@ fn mode_tip(mode: chook_protocol::Mode) -> &'static str {
 pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
   let c = &theme.colors;
   let p = pal();
+  let dim = c.text_disabled;
   let plain = |rich: Rich| StatusPiece {
     rich,
     action: None,
@@ -424,16 +673,28 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
   let mut out = Vec::new();
   match &m.phase {
     Phase::Starting => {
-      out.push(plain(Rich::new().add("starting chook…", c.text_secondary)));
+      out.push(plain(
+        Rich::new()
+          .icon(Icon::Hourglass, c.text_secondary)
+          .add("starting chook…", c.text_secondary),
+      ));
       return out;
     }
     Phase::Failed(_) => {
-      out.push(plain(Rich::new().add("chook did not start", c.error)));
+      out.push(plain(
+        Rich::new()
+          .icon(Icon::OctagonAlert, c.error)
+          .add("chook did not start", c.error),
+      ));
       return out;
     }
     Phase::Exited(why) => {
       let text = format!("chook stopped ({why})");
-      out.push(plain(Rich::new().add(&text, c.error)));
+      out.push(plain(
+        Rich::new()
+          .icon(Icon::OctagonAlert, c.error)
+          .add(&text, c.error),
+      ));
       return out;
     }
     Phase::Ready => {}
@@ -442,7 +703,7 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
     return out;
   };
   out.push(piece(
-    Rich::new().bold(&s.model, c.text),
+    Rich::new().icon(Icon::Cpu, dim).bold(&s.model, c.text),
     "status:model",
     format!(
       "**{}** via {}  ·  click or **Ctrl+M** to pick",
@@ -451,16 +712,20 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
   ));
   if let Some(e) = s.effort {
     out.push(piece(
-      Rich::new().add(effort_name(e), effort_color(e)),
+      Rich::new()
+        .icon(Icon::Gauge, dim)
+        .add(effort_name(e), effort_color(e)),
       "status:effort",
-      "How hard the model thinks  ·  click or **Ctrl+M** to change".into(),
+      "How hard the model thinks  ·  click to change".into(),
     ));
   }
   out.push(piece(
-    Rich::new().add(mode_name(s.mode), mode_color(s.mode)),
+    Rich::new()
+      .icon(mode_icon(s.mode), mode_color(s.mode))
+      .add(mode_name(s.mode), mode_color(s.mode)),
     "status:mode",
     format!(
-      "{}  ·  click or **Shift+Tab** for the next mode",
+      "{}  ·  click to pick, **Shift+Tab** for the next mode",
       mode_tip(s.mode)
     ),
   ));
@@ -468,7 +733,7 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
     && let Some(t) = usage_text(u)
   {
     out.push(piece(
-      Rich::new().add(&t, c.text_secondary),
+      Rich::new().icon(Icon::Zap, dim).add(&t, c.text_secondary),
       "status:tokens",
       format!(
         "The last answer: tokens in → out, {:.1} s",
@@ -478,7 +743,9 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
   }
   if let Some(cost) = s.session_cost {
     out.push(piece(
-      Rich::new().add(&format!("{} session", dollars(cost)), c.text_secondary),
+      Rich::new()
+        .icon(Icon::Coins, dim)
+        .add(&format!("{} session", dollars(cost)), c.text_secondary),
       "status:cost",
       "What this conversation cost so far".into(),
     ));
@@ -496,7 +763,7 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       None => c.text_secondary,
     };
     out.push(piece(
-      Rich::new().add(&text, color),
+      Rich::new().icon(Icon::Wallet, dim).add(&text, color),
       "status:budget",
       "What the key has spent, and its limit".into(),
     ));
@@ -507,7 +774,9 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       n => format!("{n} helpers"),
     };
     out.push(piece(
-      Rich::new().add(&text, p.lavender),
+      Rich::new()
+        .icon(Icon::Users, p.lavender)
+        .add(&text, p.lavender),
       "status:helpers",
       format!("At work: {}", s.helpers.join(", ")),
     ));
@@ -520,25 +789,29 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       format!("{n} notes")
     };
     out.push(piece(
-      Rich::new().add(&text, p.sky),
+      Rich::new().icon(Icon::StickyNote, p.sky).add(&text, p.sky),
       "status:notes",
       "What chook remembers here  ·  click or **Ctrl+Shift+M**".into(),
     ));
   }
   if let Some(server) = &m.server {
     let sb = &server.sandbox;
-    let (text, color) = if sb.locked {
-      ("sandboxed", p.green)
+    let (text, color, icon) = if sb.locked {
+      ("sandboxed", p.green, Icon::Lock)
     } else if sb.root.is_some() {
-      ("not sandboxed", p.coral)
+      ("not sandboxed", p.coral, Icon::LockOpen)
     } else {
-      ("chat only", c.text_secondary)
+      ("chat only", c.text_secondary, Icon::MessageCircle)
     };
     let mut tip = sb.lock.clone();
     if let Some(n) = &sb.network {
       tip.push_str(&format!("  ·  {n}"));
     }
-    out.push(piece(Rich::new().add(text, color), "status:sandbox", tip));
+    out.push(piece(
+      Rich::new().icon(icon, color).add(text, color),
+      "status:sandbox",
+      tip,
+    ));
   }
   if m.busy() {
     out.push(plain(Rich::new().add("working…", c.info)));
@@ -547,8 +820,10 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
 }
 
 /// The status line as one row: each piece a label, the ones with an
-/// action over a transparent button (tooltip, click).
-pub fn status_bar(m: &Model, theme: &Theme) -> Widget {
+/// action over a transparent button (tooltip, click). While a turn runs
+/// the last piece is the pecking chick.
+pub fn status_bar(app: &App) -> Widget {
+  let theme = &app.theme;
   let c = &theme.colors;
   let size = 12.5;
   let gap = ui::label("  ·  ", size, c.text_disabled);
@@ -558,8 +833,24 @@ pub fn status_bar(m: &Model, theme: &Theme) -> Widget {
   };
   let mut children = Vec::new();
   let mut buttons = Vec::new();
+  let mut spots = Vec::new();
   let mut x = 0.0;
-  for (i, piece) in status_pieces(m, theme).into_iter().enumerate() {
+  let busy = app.model.busy();
+  for (i, piece) in status_pieces(&app.model, theme).into_iter().enumerate() {
+    let mut rich = piece.rich;
+    if busy && piece.action.is_none() && rich.text() == "working…" {
+      // The chick pecks while chook works.
+      let step = app.step();
+      rich = Rich::new()
+        .bold(motion::chick(step), pal().khaki)
+        .add(" ", c.text)
+        .append(motion::shimmer(
+          "working…",
+          step % 14,
+          mix(c.info, c.background, 0.25),
+          c.text,
+        ));
+    }
     if i > 0 {
       let mut g = gap.clone();
       if let Widget::Label { x: gx, .. } = &mut g {
@@ -568,7 +859,7 @@ pub fn status_bar(m: &Model, theme: &Theme) -> Widget {
       children.push(g);
       x += gap_w;
     }
-    let mut label = piece.rich.label(size);
+    let mut label = rich.label(size);
     let w = match &mut label {
       Widget::Label { x: lx, width, .. } => {
         *lx = x;
@@ -577,11 +868,15 @@ pub fn status_bar(m: &Model, theme: &Theme) -> Widget {
       _ => 0.0,
     };
     if let Some(action) = piece.action {
-      buttons.push(ui::hotspot(action, x - 3.0, 0.0, w + 6.0, 20.0, theme));
+      let mut spot = ui::hotspot(action, x - 3.0, 0.0, w + 6.0, 20.0, theme);
+      ui::ease_hover(&mut spot, app.hover(action));
+      buttons.push(spot);
+      spots.push((action.to_string(), x, w));
     }
     children.push(label);
     x += w;
   }
+  *app.status_spots.borrow_mut() = spots;
   // The buttons first: their hover fill goes under the text.
   buttons.extend(children);
   let mut row = ui::container(
@@ -594,6 +889,7 @@ pub fn status_bar(m: &Model, theme: &Theme) -> Widget {
     buttons,
   );
   ui::set_height(&mut row, 20.0);
+  ui::set_id(&mut row, STATUS_ID);
   row
 }
 
@@ -608,6 +904,102 @@ pub fn status_line(m: &Model, theme: &Theme) -> Rich {
     r = r.append(p.rich);
   }
   r
+}
+
+/// The size of the Send/Stop button.
+const MORPH_W: f32 = 96.0;
+const MORPH_H: f32 = 41.6;
+
+/// The one button of the input row: Send while idle, Stop while the tab
+/// on show is at work. Between the two it morphs: the colour blends,
+/// the old face slides up and fades, the new one rises from below; a
+/// running Stop breathes.
+fn send_stop(app: &App) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let action = app.send_or_stop();
+  let stop = app.tween(
+    "send-stop",
+    (action == "cancel") as u8 as f32,
+    motion::MORPH,
+  );
+  let hover = app.hover(action);
+  let danger = mix(c.error, c.background, 0.35);
+  let mut bg = mix(c.primary, danger, stop);
+  bg = mix(bg, c.text, 0.12 * hover);
+  let breath = if action == "cancel" {
+    pulse(app, 1.6)
+  } else {
+    0.0
+  };
+  let mut b =
+    ui::button_sized("", action, Look::Primary, theme, MORPH_W, MORPH_H);
+  if let Widget::Button { style, .. } = &mut b {
+    let border = with_alpha(c.error, 0.25 + 0.5 * breath * stop);
+    let fill = BoxStyle::fill(bg)
+      .with_radius(8.0)
+      .with_border(if stop > 0.5 { border } else { bg }, 1.5);
+    style.idle = fill.clone();
+    style.hover = fill.clone();
+    style.active = BoxStyle::fill(mix(bg, c.text, 0.25)).with_radius(8.0);
+  }
+  set_bounds(&mut b, 0.0, 0.0, MORPH_W, MORPH_H);
+  let face = |icon: Icon, text: &str, color: Color, id: &str| {
+    let label = Rich::new().icon(icon, color).bold(text, color);
+    let mut l = label.label(15.0);
+    let (lw, lh) = match &l {
+      Widget::Label { width, height, .. } => (*width, *height),
+      _ => (60.0, 20.0),
+    };
+    if let Widget::Label { x, y, .. } = &mut l {
+      *x = ((MORPH_W - lw) * 0.5).round();
+      *y = ((MORPH_H - lh) * 0.5).round() + 1.0;
+    }
+    let mut holder = ui::container(
+      Layout {
+        direction: Direction::None,
+        ..Layout::default()
+      },
+      0.0,
+      BoxStyle::default(),
+      vec![l],
+    );
+    set_bounds(&mut holder, 0.0, 0.0, MORPH_W, MORPH_H);
+    ui::set_id(&mut holder, id);
+    holder
+  };
+  let send = face(Icon::SendHorizontal, "Send", c.background, "face:send");
+  let halt = face(Icon::Square, "Stop", c.text, "face:stop");
+  app.effect(
+    "face:send",
+    Effect::fade(1.0 - stop).shifted(0.0, -9.0 * stop),
+  );
+  app.effect(
+    "face:stop",
+    Effect::fade(stop).shifted(0.0, 9.0 * (1.0 - stop)),
+  );
+  let dip = app.anim.borrow().value(&format!("press:{action}"));
+  if let Some(d) = dip.filter(|d| *d > 0.0) {
+    app.effect("send-stop", Effect::shift(0.0, d * 1.5));
+  }
+  let mut holder = ui::container(
+    Layout {
+      direction: Direction::None,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![b, send, halt],
+  );
+  if let Widget::Container {
+    width, height, id, ..
+  } = &mut holder
+  {
+    *width = Some(MORPH_W);
+    *height = Some(MORPH_H);
+    *id = Some("send-stop".into());
+  }
+  holder
 }
 
 fn composer(app: &App) -> Widget {
@@ -639,25 +1031,6 @@ fn composer(app: &App) -> Widget {
     *flex = 1.0;
     *value = app.composer.clone();
   }
-  let mut children = vec![area];
-  if m.tab == Tab::Main && m.busy() {
-    children.push(ui::button_sized(
-      "Stop",
-      "cancel",
-      Look::Danger,
-      theme,
-      72.0,
-      41.6,
-    ));
-  }
-  children.push(ui::button_sized(
-    "Send",
-    "send",
-    Look::Primary,
-    theme,
-    76.0,
-    41.6,
-  ));
   ui::container(
     Layout {
       direction: Direction::Row,
@@ -667,7 +1040,7 @@ fn composer(app: &App) -> Widget {
     },
     0.0,
     BoxStyle::default(),
-    children,
+    vec![area, send_stop(app)],
   )
 }
 
@@ -676,7 +1049,9 @@ fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
     return None;
   }
   let c = &theme.colors;
-  let mut r = Rich::new().bold("Queued: ", c.warning);
+  let mut r = Rich::new()
+    .icon(Icon::Layers, c.warning)
+    .bold("Queued: ", c.warning);
   for (i, q) in m.queued.iter().enumerate() {
     if i > 0 {
       r = r.add("  ·  ", c.text_disabled);
@@ -685,6 +1060,48 @@ fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
     r = r.add(&ui::fit(one, FontFace::Sans, 12.5, 240.0), c.text_secondary);
   }
   Some(r.label(12.5))
+}
+
+/// A bar above the composer when the question on show waits in another
+/// tab: who asks and what, and a click to go there.
+fn elsewhere(app: &App) -> Option<Widget> {
+  let m = &app.model;
+  let tab = m.approval_tab()?;
+  if *tab == m.tab {
+    return None;
+  }
+  let req = m.approval()?;
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let who = match tab {
+    Tab::Main => "chook".to_string(),
+    Tab::Helper(n) => format!("helper {n}"),
+  };
+  let width = (app.size.x - 28.0).max(200.0);
+  let mut text = Rich::new()
+    .icon(Icon::ShieldAlert, c.warning)
+    .bold(&who, pal().lavender)
+    .add(" asks: ", c.text_secondary)
+    .add(&req.title, c.text)
+    .add("  ", c.text)
+    .bold(&req.verb, pal().khaki);
+  if app.approval_focused() {
+    text = text.add("   y / n answer here", c.text_disabled);
+  }
+  let show = Rich::new()
+    .icon(Icon::Eye, c.text_secondary)
+    .add("Show", c.text_secondary)
+    .label(13.0);
+  let mut row = ui::clickable_row(
+    width,
+    30.0,
+    vec![(10.0, text.label(13.0)), (width - 80.0, show)],
+    "approval:show",
+    true,
+    theme,
+  );
+  ui::ease_hover_row(&mut row, app.hover("approval:show"));
+  Some(row)
 }
 
 /// The transcript list with `items` (the app keeps them between frames).
@@ -707,18 +1124,49 @@ pub fn transcript_list(items: Vec<Widget>, theme: &Theme) -> Widget {
   list
 }
 
-/// The session screen around `list` (the transcript, or the splash).
+/// The session screen around `list` (the transcript, or the splash),
+/// with the side panel beside it when the memory or the workspaces are
+/// open.
 pub fn session(app: &App, list: Widget) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
-  let mut body_children = vec![header(app), list];
+  // The transcript slides in from the side of a tab change.
+  let shift = app.anim.borrow().value("tab-switch").unwrap_or(1.0);
+  let mut body = ui::column(0.0, vec![list]);
+  ui::set_flex(&mut body, 1.0);
+  ui::set_id(&mut body, BODY_ID);
+  app.effect(
+    BODY_ID,
+    Effect::fade(0.35 + 0.65 * shift)
+      .shifted((1.0 - shift) * 28.0 * app.tab_direction(), 0.0),
+  );
+  let mut middle = vec![body];
+  if let Some(p) = panel(app) {
+    middle.push(p);
+  }
+  let mut middle = ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 12.0,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    middle,
+  );
+  ui::set_flex(&mut middle, 1.0);
+  let mut body_children = vec![header(app), middle];
   if let Some(q) = queued(&app.model, theme) {
     body_children.push(q);
+  }
+  if let Some(e) = elsewhere(app) {
+    body_children.push(e);
   }
   if app.model.ready() {
     body_children.push(composer(app));
   }
-  body_children.push(status_bar(&app.model, theme));
+  body_children.push(status_bar(app));
   let mut body = ui::container(
     Layout {
       direction: Direction::Column,
@@ -739,7 +1187,7 @@ pub fn session(app: &App, list: Widget) -> Widget {
     },
     0.0,
     BoxStyle::fill(c.background),
-    vec![tab_bar(&app.model, theme), body],
+    vec![tab_bar(app), body],
   );
   size_root(&mut root, app.size);
   root
@@ -817,15 +1265,16 @@ fn disclosure(open: bool, words: usize, action: &str, theme: &Theme) -> Widget {
     Widget::Label { width, .. } => *width,
     _ => 0.0,
   };
-  let chevron = if open { "−" } else { "+" };
+  let chevron = if open {
+    Icon::ChevronDown
+  } else {
+    Icon::ChevronRight
+  };
   ui::clickable_row(
     w + 34.0,
     24.0,
     vec![
-      (
-        6.0,
-        ui::label_in(chevron, 14.0, pal().lavender, Some("bold")),
-      ),
+      (5.0, ui::icon(chevron, 14.0, pal().lavender)),
       (22.0, label),
     ],
     action,
@@ -860,14 +1309,12 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       messages,
       notes,
     } => {
-      let mut head = Rich::new().bold(
-        if *resumed {
-          "Conversation resumed"
-        } else {
-          "New conversation"
-        },
-        p.khaki,
-      );
+      let (icon, what) = if *resumed {
+        (Icon::History, "Conversation resumed")
+      } else {
+        (Icon::Sprout, "New conversation")
+      };
+      let mut head = Rich::new().icon(icon, p.khaki).bold(what, p.khaki);
       if let Some(t) = title {
         head = head.add("  ·  ", c.text_disabled).add(t, c.text);
       }
@@ -910,7 +1357,8 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         BoxStyle::fill(c.surface).with_radius(12.0),
         vec![body],
       );
-      let mut who = ui::label_in("you", 12.0, p.khaki, Some("bold"));
+      let who = Rich::new().icon(Icon::User, p.khaki).bold("you", p.khaki);
+      let mut who = who.label(12.0);
       if let Widget::Label { text_align, .. } = &mut who {
         *text_align = gloomy_core::widget::TextAlign::Right;
       }
@@ -932,9 +1380,14 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       streaming,
       show_reasoning,
     } => {
-      let mut head = Rich::new().bold("chook", p.lavender);
+      let mut head = Rich::new()
+        .icon(Icon::Bird, p.lavender)
+        .bold("chook", p.lavender);
       if *streaming {
-        head = head.add("  ·  writing…", c.text_disabled);
+        head = head
+          .add("  ·  ", c.text_disabled)
+          .icon(Icon::Feather, c.text_disabled)
+          .add("writing…", c.text_disabled);
       }
       let mut children = vec![head.label(12.0)];
       if !reasoning.is_empty() {
@@ -968,12 +1421,13 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       tool,
       ..
     } => {
+      // The tool's own icon once done; how it stands before and if not.
       let (dot, color) = match state {
-        ToolState::Preparing => ("○", c.text_disabled),
-        ToolState::Running => ("◌", c.info),
-        ToolState::Done => ("●", c.success),
-        ToolState::Failed => ("●", c.error),
-        ToolState::Skipped => ("●", c.text_disabled),
+        ToolState::Preparing => (Icon::CircleDashed, c.text_disabled),
+        ToolState::Running => (Icon::LoaderCircle, c.info),
+        ToolState::Done => (tool_icon(tool), c.success),
+        ToolState::Failed => (Icon::CircleX, c.error),
+        ToolState::Skipped => (Icon::CircleSlash, c.text_disabled),
       };
       let what = match state {
         ToolState::Preparing => format!("preparing {tool}…"),
@@ -989,7 +1443,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       s.strong = Some(color);
       if *step {
         // A step under the call before it.
-        text = format!("↳ {text}");
+        text = format!("{} {text}", Icon::CornerDownRight);
       }
       indented(ui::markdown(body_id, &text, s))
     }
@@ -1004,7 +1458,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         BoxStyle::fill(mix(c.surface, c.background, 0.5)).with_radius(10.0),
         vec![
           Rich::new()
-            .bold("● ", c.success)
+            .icon(Icon::FileDiff, c.success)
             .bold(title, c.text)
             .add("  ", c.text)
             .add(summary, c.text_secondary)
@@ -1019,14 +1473,14 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       decision,
       ..
     } => {
-      let (answer, color) = match decision {
-        None => ("waiting for you".to_string(), c.warning),
+      let (answer, color, icon) = match decision {
+        None => ("waiting".to_string(), c.warning, Icon::ShieldAlert),
         Some(d @ (Decision::Yes | Decision::Session | Decision::Permanent)) => {
-          (decision_text(*d).to_string(), c.success)
+          (decision_text(*d).to_string(), c.success, Icon::ShieldCheck)
         }
-        Some(d) => (decision_text(*d).to_string(), c.error),
+        Some(d) => (decision_text(*d).to_string(), c.error, Icon::ShieldOff),
       };
-      let mut r = Rich::new().bold("? ", c.warning).add(title, c.text);
+      let mut r = Rich::new().icon(icon, color).add(title, c.text);
       if !summary.is_empty() {
         r = r.add("  ", c.text).add(summary, c.text_secondary);
       }
@@ -1039,14 +1493,18 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       error,
       ..
     } => {
-      let (what, color) = match outcome {
-        TurnOutcome::Answer => ("answered", c.text_secondary),
-        TurnOutcome::Stopped => ("stopped", c.warning),
-        TurnOutcome::Quit => ("stopped at the approval", c.warning),
-        TurnOutcome::Rounds => ("too many rounds of tools", c.warning),
-        TurnOutcome::Error => ("failed", c.error),
+      let (what, color, icon) = match outcome {
+        TurnOutcome::Answer => ("answered", c.text_secondary, Icon::Check),
+        TurnOutcome::Stopped => ("stopped", c.warning, Icon::CircleStop),
+        TurnOutcome::Quit => {
+          ("stopped at the approval", c.warning, Icon::CircleStop)
+        }
+        TurnOutcome::Rounds => {
+          ("too many rounds of tools", c.warning, Icon::RefreshCw)
+        }
+        TurnOutcome::Error => ("failed", c.error, Icon::CircleX),
       };
-      let mut text = format!("**{what}**");
+      let mut text = format!("**{icon} {what}**");
       if let Some(u) = usage_text(usage) {
         text.push_str(&format!(" · {u}"));
       }
@@ -1060,11 +1518,21 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     }
     Entry::Error { text } => card(
       BoxStyle::fill(mix(c.error, c.background, 0.85)).with_radius(10.0),
-      vec![ui::markdown(body_id, text, small_md(theme, c.text, 13.5))],
+      vec![ui::markdown(
+        body_id,
+        &format!("{}  {text}", Icon::OctagonAlert),
+        small_md(theme, c.text, 13.5),
+      )],
     ),
     Entry::Note { kind, text } => {
+      let icon = match kind {
+        NoticeKind::Note => Icon::Info,
+        NoticeKind::Warning => Icon::TriangleAlert,
+        NoticeKind::Error => Icon::CircleAlert,
+        NoticeKind::Approval => Icon::ShieldCheck,
+      };
       let s = small_md(theme, notice_color(*kind, theme), 12.5);
-      indented(ui::markdown(body_id, text, s))
+      indented(ui::markdown(body_id, &format!("{icon} {text}"), s))
     }
   }
 }
@@ -1103,9 +1571,17 @@ fn centered(children: Vec<Widget>, width: f32) -> Widget {
   outer
 }
 
-fn mascot(theme: &Theme) -> Widget {
-  let _ = theme;
-  ui::label_in("(•>", 40.0, pal().khaki, Some("bold"))
+/// The chick of the splash and the start screen. It hops in once when
+/// the screen appears (no loop: an idle window stays idle).
+fn mascot(app: &App) -> Widget {
+  let hop = app.tween_from("mascot", 0.0, 1.0, 0.6);
+  let lift = (hop * std::f32::consts::PI).sin() * 10.0 * (1.0 - hop * 0.4);
+  let face = if hop < 0.98 { "(^>" } else { "(•>" };
+  let chick = ui::label_in(face, 40.0, pal().khaki, Some("bold"));
+  let mut holder = ui::column(0.0, vec![chick]);
+  ui::set_id(&mut holder, "mascot");
+  app.effect("mascot", Effect::fade(0.3 + 0.7 * hop).shifted(0.0, -lift));
+  holder
 }
 
 /// The splash in place of an empty transcript: the chicken, a fact, the
@@ -1116,8 +1592,9 @@ pub fn splash(app: &App) -> Widget {
   let c = &theme.colors;
   let p = pal();
   let m = &app.model;
-  let width = (app.size.x - 80.0).clamp(280.0, 640.0);
-  let mut children = vec![ui::spacer_fixed(24.0), mascot(theme)];
+  let room = app.size.x - panel_width(app);
+  let width = (room - 80.0).clamp(280.0, 640.0);
+  let mut children = vec![ui::spacer_fixed(24.0), mascot(app)];
   let version = m
     .server
     .as_ref()
@@ -1226,25 +1703,38 @@ fn sandbox_card(m: &Model, theme: &Theme) -> Widget {
   let mut lines = Vec::new();
   if let Some(server) = &m.server {
     let sb = &server.sandbox;
-    let row = |k: &str, v: &str, color: Color| {
-      let mut key = ui::label(k, 13.0, c.text_disabled);
+    let row = |icon: Icon, k: &str, v: &str, color: Color| {
+      let mut key = Rich::new()
+        .icon(icon, c.text_disabled)
+        .add(k, c.text_disabled)
+        .label(13.0);
       if let Widget::Label { width, .. } = &mut key {
-        *width = 70.0;
+        *width = 92.0;
       }
       ui::row(0.0, 20.0, vec![key, ui::label(v, 13.0, color)])
     };
     if let Some(root) = &sb.root {
-      lines.push(row("folder", root, c.text));
+      lines.push(row(Icon::Folder, "folder", root, c.text));
     } else {
-      lines.push(row("folder", "none: a plain chat", c.text_secondary));
+      lines.push(row(
+        Icon::Folder,
+        "folder",
+        "none: a plain chat",
+        c.text_secondary,
+      ));
     }
     lines.push(row(
+      if sb.locked {
+        Icon::Lock
+      } else {
+        Icon::LockOpen
+      },
       "lock",
       &sb.lock,
       if sb.locked { p.green } else { p.coral },
     ));
     if let Some(n) = &sb.network {
-      lines.push(row("network", n, c.text_secondary));
+      lines.push(row(Icon::Globe, "network", n, c.text_secondary));
     }
     let helpers = if sb.helpers {
       "available".to_string()
@@ -1253,14 +1743,19 @@ fn sandbox_card(m: &Model, theme: &Theme) -> Widget {
         .clone()
         .unwrap_or_else(|| "not available".into())
     };
-    lines.push(row("helpers", &helpers, c.text_secondary));
+    lines.push(row(Icon::Bot, "helpers", &helpers, c.text_secondary));
     if let Some(s) = &m.status {
       let model = format!("{} via {}", s.model, s.provider);
-      lines.push(row("model", &model, c.text));
-      lines.push(row("mode", mode_name(s.mode), mode_color(s.mode)));
+      lines.push(row(Icon::Cpu, "model", &model, c.text));
+      lines.push(row(
+        mode_icon(s.mode),
+        "mode",
+        mode_name(s.mode),
+        mode_color(s.mode),
+      ));
     }
     if let Some(e) = &server.models_error {
-      lines.push(row("models", e, c.warning));
+      lines.push(row(Icon::TriangleAlert, "models", e, c.warning));
     }
   }
   card(
@@ -1280,7 +1775,7 @@ pub fn chooser(app: &App) -> Widget {
   let Screen::Choose { recent, error } = &app.screen else {
     return Widget::container();
   };
-  let mut children = vec![ui::spacer_fixed(40.0), mascot(theme)];
+  let mut children = vec![ui::spacer_fixed(40.0), mascot(app)];
   children.push(ui::label_in(
     "Open a project folder",
     22.0,
@@ -1321,7 +1816,14 @@ pub fn chooser(app: &App) -> Widget {
     BoxStyle::default(),
     vec![
       path,
-      ui::button_sized("Open", "open-path", Look::Primary, theme, 80.0, 37.0),
+      ui::button_sized(
+        &ui::with_icon(Icon::FolderOpen, "Open"),
+        "open-path",
+        Look::Primary,
+        theme,
+        96.0,
+        37.0,
+      ),
     ],
   ));
   if let Some(e) = error {
@@ -1329,12 +1831,12 @@ pub fn chooser(app: &App) -> Widget {
   }
   if !recent.is_empty() {
     children.push(ui::spacer_fixed(8.0));
-    children.push(ui::label_in(
-      "Recent folders",
-      13.0,
-      c.text_secondary,
-      Some("bold"),
-    ));
+    children.push(
+      Rich::new()
+        .icon(Icon::History, c.text_secondary)
+        .bold("Recent folders", c.text_secondary)
+        .label(13.0),
+    );
     for (i, dir) in recent.iter().enumerate() {
       let name = dir
         .file_name()
@@ -1342,17 +1844,21 @@ pub fn chooser(app: &App) -> Widget {
         .unwrap_or_default();
       let full =
         ui::fit(&dir.to_string_lossy(), FontFace::Sans, 12.5, width - 200.0);
-      children.push(ui::clickable_row(
+      let action = format!("recent:{i}");
+      let mut row = ui::clickable_row(
         width,
         34.0,
         vec![
-          (12.0, ui::label_in(&name, 14.0, c.text, Some("bold"))),
+          (12.0, ui::icon(Icon::Folder, 15.0, pal().khaki)),
+          (38.0, ui::label_in(&name, 14.0, c.text, Some("bold"))),
           (180.0, ui::label(&full, 12.5, c.text_disabled)),
         ],
-        &format!("recent:{i}"),
+        &action,
         false,
         theme,
-      ));
+      );
+      ui::ease_hover_row(&mut row, app.hover(&action));
+      children.push(row);
     }
   }
   let mut root = ui::container(
@@ -1371,142 +1877,232 @@ pub fn chooser(app: &App) -> Widget {
 
 // The overlay.
 
-/// The approval dialog's body. `diff` is the list of diff lines (kept by
-/// the app between frames for its scroll position).
-pub fn approval_dialog(
+/// Lines of a diff the approval card shows before "Show all".
+const FOLDED_LINES: usize = 14;
+/// Lines of a diff the approval card shows at most, unfolded.
+const UNFOLDED_LINES: usize = 600;
+
+/// A button of the approval card: an icon, a label and its key, with an
+/// eased hover.
+fn answer_button(
   app: &App,
-  req: &ApprovalRequest,
-  stage: &ApprovalStage,
-  diff: Widget,
-  inner: f32,
+  icon: Icon,
+  text: &str,
+  key: &str,
+  action: &str,
+  look: Look,
 ) -> Widget {
+  let label = if key.is_empty() {
+    ui::with_icon(icon, text)
+  } else {
+    format!("{}   {key}", ui::with_icon(icon, text))
+  };
+  let mut b = ui::button(&label, action, look, &app.theme);
+  ui::ease_hover(&mut b, app.hover(action));
+  b
+}
+
+/// The card of the approval on show, in the transcript of its tab
+/// (entry `id` of `tab`): what is asked, the change (folded when long),
+/// and the answers as buttons with their keys. `p` asks to confirm the
+/// rule and `d` for a reason, both right in the card. It slides in when
+/// it arrives and its border breathes while it waits.
+pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let p = pal();
-  let helper = app.model.approval_helper();
+  let req = &asked.req;
+  let helper = asked.helper.as_deref();
+  let stage = &app.model.approval_stage;
+  let focused = app.approval_focused();
   let mut children = Vec::new();
+  let mut head = Rich::new()
+    .icon(Icon::ShieldAlert, c.warning)
+    .bold(&req.title, c.text)
+    .add("  ", c.text)
+    .bold(&req.verb, p.khaki);
   if let Some(name) = helper {
-    children.push(
-      Rich::new()
-        .add("helper ", c.text_secondary)
-        .bold(name, p.lavender)
-        .add(" asks", c.text_secondary)
-        .label(13.0),
-    );
+    head = head
+      .add("   ", c.text)
+      .icon(Icon::Bot, p.lavender)
+      .add("helper ", c.text_secondary)
+      .bold(name, p.lavender)
+      .add(" asks", c.text_secondary);
   }
-  children.push(
-    Rich::new()
-      .bold(&req.title, c.text)
-      .add("  ", c.text)
-      .bold(&req.verb, p.khaki)
-      .label(16.0),
-  );
+  children.push(head.label(15.0));
   if !req.summary.is_empty() {
     children.push(ui::label(&req.summary, 13.0, c.text_secondary));
   }
+  let lines: Vec<&str> = req.diff.trim_end_matches('\n').split('\n').collect();
   if !req.diff.is_empty() {
-    children.push(diff);
+    let unfolded = app.unfolded.contains(&(tab.clone(), id));
+    let shown = if unfolded {
+      UNFOLDED_LINES
+    } else {
+      FOLDED_LINES
+    };
+    let text = lines[..lines.len().min(shown)].join("\n");
+    let source = if req.class == "memory" {
+      // The notes of a merge: a list, not a diff.
+      text
+    } else {
+      let f = fence(&text);
+      format!("{f}diff\n{text}\n{f}")
+    };
+    let mut style = ui::markdown_style(theme);
+    style.font_size = 13.0;
+    children.push(ui::markdown(Some(format!("e{id}-diff")), &source, style));
+    if lines.len() > FOLDED_LINES {
+      let (icon, what) = if unfolded {
+        (Icon::ChevronUp, "Show less".to_string())
+      } else {
+        (Icon::ChevronDown, format!("Show all {} lines", lines.len()))
+      };
+      let label = Rich::new()
+        .icon(icon, p.lavender)
+        .add(&what, c.text_secondary)
+        .label(12.5);
+      let w = match &label {
+        Widget::Label { width, .. } => *width,
+        _ => 120.0,
+      };
+      let mut toggle = ui::clickable_row(
+        w + 18.0,
+        24.0,
+        vec![(8.0, label)],
+        "diff:toggle",
+        false,
+        theme,
+      );
+      ui::ease_hover_row(&mut toggle, app.hover("diff:toggle"));
+      children.push(toggle);
+    }
   }
   match stage {
     ApprovalStage::Choose if !req.choices.is_empty() => {
       // Several ways to say yes: one button each, keys 1 to 9.
+      let mut buttons = Vec::new();
       for (i, choice) in req.choices.iter().enumerate() {
-        let text = if i < 9 {
-          format!("{} ({})", choice.label, i + 1)
+        let key = if i < 9 {
+          (i + 1).to_string()
         } else {
-          choice.label.clone()
+          String::new()
         };
         let look = if i == 0 { Look::Primary } else { Look::Normal };
-        let mut b = ui::button(&text, &format!("choice:{i}"), look, theme);
-        if let Widget::Button { width, .. } = &mut b {
-          *width = Some(ui::button_width(&text).min(inner));
-        }
-        children.push(ui::row_end(8.0, 34.0, vec![b]));
+        buttons.push(answer_button(
+          app,
+          Icon::Check,
+          &choice.label,
+          &key,
+          &format!("choice:{i}"),
+          look,
+        ));
       }
-      let mut buttons = Vec::new();
       if req.answers.contains(&Decision::No) {
-        buttons.push(ui::button("No (n)", "approve:n", Look::Normal, theme));
+        buttons.push(answer_button(
+          app,
+          Icon::X,
+          "No",
+          "n",
+          "approve:n",
+          Look::Normal,
+        ));
       }
       if req.answers.contains(&Decision::Decline) {
-        buttons.push(ui::button("Deny (d)", "approve:d", Look::Danger, theme));
+        buttons.push(answer_button(
+          app,
+          Icon::Ban,
+          "Deny",
+          "d",
+          "approve:d",
+          Look::Danger,
+        ));
       }
-      children.push(ui::row_end(8.0, 34.0, buttons));
+      children.push(ui::row(8.0, 34.0, buttons));
     }
     ApprovalStage::Choose => {
-      if req.answers.contains(&Decision::Session) && helper.is_some() {
-        children.push(
-          Rich::new()
-            .bold("s ", p.khaki)
-            .add(
-              &format!("allows every {} for this helper's session", req.target),
-              c.text_secondary,
-            )
-            .label(12.5),
-        );
-      } else if req.answers.contains(&Decision::Session) {
-        let mut r = Rich::new().bold("s ", p.khaki).add(
-          &format!("allows every {} this session", req.target),
-          c.text_secondary,
-        );
-        if let Some(rule) = &req.session_rule {
+      if req.answers.contains(&Decision::Session) {
+        let what = if helper.is_some() {
+          format!("allows every {} for this helper's session", req.target)
+        } else {
+          format!("allows every {} this session", req.target)
+        };
+        let mut r =
+          Rich::new().bold("s ", p.khaki).add(&what, c.text_secondary);
+        if helper.is_none()
+          && let Some(rule) = &req.session_rule
+        {
           r = r.add(&format!("  ({rule})"), c.text_disabled);
         }
-        let text = ui::fit(r.text(), FontFace::Sans, 12.5, inner);
-        if text == r.text() {
-          children.push(r.label(12.5));
-        } else {
-          children.push(ui::label(&text, 12.5, c.text_secondary));
-        }
+        children.push(r.label(12.5));
       }
       let mut buttons = Vec::new();
       // For a helper, p is its session too: no rule in the config.
-      let session = if helper.is_some() {
-        "Its session (s/p)"
+      let (session, session_key) = if helper.is_some() {
+        ("Its session", "s/p")
       } else {
-        "Session (s)"
+        ("Session", "s")
       };
-      for (d, text, look) in [
-        (Decision::Yes, "Yes (y)", Look::Primary),
-        (Decision::Session, session, Look::Normal),
-        (Decision::Permanent, "Always (p)", Look::Normal),
-        (Decision::No, "No (n)", Look::Normal),
-        (Decision::Decline, "Deny (d)", Look::Danger),
+      for (d, icon, text, key, look) in [
+        (Decision::Yes, Icon::Check, "Yes", "y", Look::Primary),
+        (
+          Decision::Session,
+          Icon::CheckCheck,
+          session,
+          session_key,
+          Look::Normal,
+        ),
+        (
+          Decision::Permanent,
+          Icon::Infinity,
+          "Always",
+          "p",
+          Look::Normal,
+        ),
+        (Decision::No, Icon::X, "No", "n", Look::Normal),
+        (Decision::Decline, Icon::Ban, "Deny", "d", Look::Danger),
       ] {
         if req.answers.contains(&d)
           && !(helper.is_some() && d == Decision::Permanent)
         {
-          buttons.push(ui::button(
-            text,
-            &format!("approve:{}", d.letter()),
-            look,
-            theme,
-          ));
+          let action = format!("approve:{}", d.letter());
+          buttons.push(answer_button(app, icon, text, key, &action, look));
         }
       }
-      children.push(ui::row_end(8.0, 34.0, buttons));
+      children.push(ui::row(8.0, 34.0, buttons));
     }
     ApprovalStage::ConfirmPermanent => {
       let rule = req.permanent_rule.clone().unwrap_or_default();
       let file = req.permanent_file.clone().unwrap_or_default();
       let f = fence(&rule);
       children.push(ui::markdown(
-        Some("permanent".into()),
+        Some(format!("e{id}-permanent")),
         &format!(
-          "This rule goes into `{file}` and applies from now on:\n\n\
-           {f}toml\n{rule}\n{f}"
+          "{} This rule goes into `{file}` and applies from now on:\n\n\
+           {f}toml\n{rule}\n{f}",
+          Icon::Infinity
         ),
         small_md(theme, c.text, 13.5),
       ));
-      children.push(ui::row_end(
+      children.push(ui::row(
         8.0,
         34.0,
         vec![
-          ui::button("Back", "approve:back", Look::Normal, theme),
-          ui::button(
-            "Add the rule (Enter)",
+          answer_button(
+            app,
+            Icon::Infinity,
+            "Add the rule",
+            "Enter",
             "approve:confirm",
             Look::Primary,
-            theme,
+          ),
+          answer_button(
+            app,
+            Icon::Undo2,
+            "Back",
+            "Esc",
+            "approve:back",
+            Look::Normal,
           ),
         ],
       ));
@@ -1528,104 +2124,271 @@ pub fn approval_dialog(
         *value = app.reason.clone();
       }
       children.push(area);
-      children.push(ui::row_end(
+      children.push(ui::row(
         8.0,
         34.0,
         vec![
-          ui::button("Back", "approve:back", Look::Normal, theme),
-          ui::button("Deny", "approve:confirm", Look::Danger, theme),
+          answer_button(
+            app,
+            Icon::Ban,
+            "Deny",
+            "Enter",
+            "approve:confirm",
+            Look::Danger,
+          ),
+          answer_button(
+            app,
+            Icon::Undo2,
+            "Back",
+            "Esc",
+            "approve:back",
+            Look::Normal,
+          ),
         ],
       ));
     }
   }
-  if app.model.approvals.len() > 1 {
-    children.push(ui::label(
-      &format!("{} more waiting", app.model.approvals.len() - 1),
-      12.0,
-      c.text_disabled,
-    ));
+  let mut foot = if focused {
+    Rich::new()
+      .icon(Icon::Keyboard, c.text_disabled)
+      .add("keys answer  ·  Esc stops the turn", c.text_disabled)
+  } else {
+    Rich::new()
+      .icon(Icon::Keyboard, p.lavender)
+      .add("Click here to answer with the keys", c.text_secondary)
+  };
+  let waiting = app.model.approvals.len().saturating_sub(1);
+  if waiting > 0 {
+    foot = foot.add(&format!("  ·  {waiting} more waiting"), c.text_disabled);
   }
-  ui::column(10.0, children)
-}
-
-/// The diff of an approval as a scrolling list of coloured lines, each
-/// cut to `width`.
-pub fn diff_items(diff: &str, width: f32, plain: bool) -> Vec<Widget> {
-  let size = 12.5;
-  diff
-    .trim_end_matches('\n')
-    .split('\n')
-    .map(|line| {
-      // A list (the notes of a merge) is not a diff.
-      let kind = if plain {
-        crate::highlight::DiffLine::Context
-      } else {
-        diff_line(line)
-      };
-      let text = line.replace('\t', "    ");
-      let text = ui::fit(&text, FontFace::Mono, size, width - 24.0);
-      let text = if text.is_empty() {
-        " ".to_string()
-      } else {
-        text
-      };
-      if line.starts_with("# repository ") {
-        // A merge of several repositories: each part has a header.
-        return ui::label_in(&text, size, pal().lavender, Some("bold"));
-      }
-      ui::label_in(&text, size, diff_color(kind), Some("mono"))
-    })
-    .collect()
-}
-
-/// The list widget around diff lines, `height` high.
-pub fn diff_list(items: Vec<Widget>, height: f32, theme: &Theme) -> Widget {
-  let mut list = Widget::virtual_list(DIFF_ID, items);
-  if let Widget::VirtualList {
-    height: h,
-    padding,
-    spacing,
-    style,
-    stick_to_bottom,
-    ..
-  } = &mut list
+  let foot = foot.label(12.0);
+  if focused {
+    children.push(foot);
+  } else {
+    let w = match &foot {
+      Widget::Label { width, .. } => *width,
+      _ => 200.0,
+    };
+    let mut row = ui::clickable_row(
+      w + 16.0,
+      22.0,
+      vec![(8.0, foot)],
+      "approval:focus",
+      false,
+      theme,
+    );
+    ui::ease_hover_row(&mut row, app.hover("approval:focus"));
+    children.push(row);
+  }
+  // It arrives with a slide, then its border breathes while it waits.
+  let key = format!("card:{}:{}", req.id, helper.unwrap_or(""));
+  let shown = app.tween_from(&key, 0.0, 1.0, motion::ARRIVE);
+  let breath = pulse(app, 1.8);
+  let border = mix(mix(c.border, c.warning, 0.45), c.warning, breath * 0.55);
+  let style = BoxStyle::fill(mix(c.surface, c.background, 0.25))
+    .with_radius(12.0)
+    .with_border(border, 1.5);
+  let mut w = card(style, children);
+  if let Widget::Container { children, .. } = &mut w
+    && let Some(inner) = children.first_mut()
   {
-    *h = Some(height);
-    *padding = 8.0;
-    *spacing = 0.0;
-    *stick_to_bottom = false;
-    let mut s = VirtualListStyle::from_theme(theme);
-    s.background = BoxStyle::fill(gloomy_core::srgb_hex("#121212"))
-      .with_radius(8.0)
-      .with_border(theme.colors.border, 1.0);
-    *style = s;
+    ui::set_id(inner, "approval-card");
   }
-  list
+  app.effect(
+    "approval-card",
+    Effect::fade(shown).shifted(0.0, (1.0 - shown) * 16.0),
+  );
+  w
 }
 
-/// The model picker: models with tier, levels and price, the effort of
-/// the highlighted one, and the modes.
-pub fn models_dialog(app: &App, inner: f32) -> Widget {
+/// The last row of the transcript while the tab on show is at work: the
+/// chick pecking, a shimmering verb and the seconds so far.
+pub fn working_row(app: &App) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let p = pal();
+  let step = app.step();
+  let secs = app.turn_secs();
+  let verb = format!("{}…", motion::verb(secs));
+  let mut line = Rich::new()
+    .bold(motion::chick(step), p.khaki)
+    .add("   ", c.text)
+    .append(motion::shimmer(
+      &verb,
+      step % (verb.chars().count() + 6),
+      mix(c.text_secondary, c.background, 0.2),
+      p.khaki,
+    ));
+  if secs >= 1.0 {
+    line = line.add(&format!("  ·  {:.0} s", secs.floor()), c.text_disabled);
+  }
+  // Grain for the chick: dots that hop as it pecks.
+  let hop = |n: usize| {
+    if (step / 2 + n).is_multiple_of(4) {
+      "•"
+    } else {
+      "·"
+    }
+  };
+  line = line.add(
+    &format!("   {} {} {}", hop(0), hop(1), hop(2)),
+    mix(p.sand, c.background, 0.3),
+  );
+  indented(line.label(14.0))
+}
+
+/// The body, width and side of the open popover, if one is open.
+pub fn popover(app: &App) -> Option<(Widget, f32, Placement)> {
+  let size = app.size;
+  match &app.model.dialog {
+    Some(Dialog::Models(_)) => {
+      let w = (size.x - 32.0).clamp(300.0, 600.0);
+      Some((models_popover(app, w - 20.0), w, Placement::Below))
+    }
+    Some(Dialog::Effort) => {
+      let n = app.model.effort_levels().len().max(1) as f32;
+      let w = (n * 84.0 + 20.0).max(300.0);
+      Some((effort_popover(app, w - 20.0), w, Placement::Above))
+    }
+    Some(Dialog::Mode { .. }) => {
+      Some((mode_popover(app, 380.0), 400.0, Placement::Above))
+    }
+    Some(Dialog::Sessions { .. }) => {
+      let w = (size.x - 32.0).clamp(300.0, 520.0);
+      Some((sessions_popover(app, w - 20.0), w, Placement::Below))
+    }
+    _ => None,
+  }
+}
+
+/// A popover's title: an icon and a name, with a hint on the right.
+fn popover_title(icon: Icon, title: &str, hint: &str, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let mut hint = ui::label(hint, 11.5, c.text_disabled);
+  ui::set_flex(&mut hint, 0.0);
+  ui::row(
+    6.0,
+    26.0,
+    vec![
+      ui::icon(icon, 16.0, pal().khaki),
+      ui::label_in(title, 15.0, c.text, Some("bold")),
+      ui::spacer(),
+      hint,
+    ],
+  )
+}
+
+/// A segmented meter of effort `levels` with `at` lit, `width` wide:
+/// each level a button (`effort-set:…` or `effort:…`, by `prefix`). The
+/// lit part slides to a new level.
+fn effort_meter(
+  app: &App,
+  levels: &[chook_protocol::Effort],
+  at: Option<chook_protocol::Effort>,
+  prefix: &str,
+  width: f32,
+) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let n = levels.len().max(1);
+  let index = at.and_then(|e| levels.iter().position(|l| *l == e));
+  let target = index.map_or(-1.0, |i| i as f32);
+  let fill = app.tween(&format!("meter:{prefix}"), target, 0.22);
+  let gap = 4.0;
+  let seg = ((width - gap * (n as f32 - 1.0)) / n as f32).floor();
+  let mut children = Vec::new();
+  for (i, l) in levels.iter().enumerate() {
+    let x = i as f32 * (seg + gap);
+    // Lit up to the (moving) level; the one under the pointer glows.
+    let lit = (fill - i as f32 + 1.0).clamp(0.0, 1.0);
+    let action = format!("{prefix}:{}", effort_name(*l));
+    let hover = app.hover(&action);
+    let color = effort_color(*l);
+    let bg = mix(mix(c.hover, color, 0.18 + 0.12 * hover), color, lit * 0.75);
+    let mut b = ui::button_sized("", &action, Look::Flat, theme, seg, 30.0);
+    if let Widget::Button { style, .. } = &mut b {
+      let radius = 6.0;
+      style.idle = BoxStyle::fill(bg).with_radius(radius);
+      style.hover = style.idle.clone();
+      style.active = BoxStyle::fill(mix(bg, c.text, 0.2)).with_radius(radius);
+    }
+    set_bounds(&mut b, x, 0.0, seg, 30.0);
+    children.push(b);
+    let text_color = if lit > 0.5 {
+      c.background
+    } else {
+      c.text_secondary
+    };
+    let face = if index == Some(i) { Some("bold") } else { None };
+    let mut name = ui::label_in(effort_name(*l), 13.0, text_color, face);
+    if let Widget::Label {
+      x: lx,
+      y,
+      width: lw,
+      ..
+    } = &mut name
+    {
+      *lx = x + ((seg - *lw) * 0.5).round();
+      *y = 7.0;
+    }
+    children.push(name);
+  }
+  let mut row = ui::container(
+    Layout {
+      direction: Direction::None,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    children,
+  );
+  if let Widget::Container {
+    width: w, height, ..
+  } = &mut row
+  {
+    *w = Some(width);
+    *height = Some(30.0);
+  }
+  row
+}
+
+/// The model picker: models with tier, levels and price, and the effort
+/// of the highlighted one. A click on a model takes it.
+pub fn models_popover(app: &App, inner: f32) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let m = &app.model;
   let Some(Dialog::Models(picker)) = &m.dialog else {
     return Widget::container();
   };
-  let mut children = vec![ui::label_in("Model", 17.0, c.text, Some("bold"))];
+  let mut children = vec![popover_title(
+    Icon::Cpu,
+    "Model",
+    "↑↓ model  ·  ←→ effort  ·  Enter  ·  $ per M tokens in / out",
+    theme,
+  )];
   if picker.loading && m.models.is_empty() {
-    children.push(ui::label("asking the provider…", 13.0, c.text_secondary));
+    children.push(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add("asking the provider…", c.text_secondary)
+        .label(13.0),
+    );
   }
   // Show at most this many rows around the highlighted one.
-  let max_rows = ((app.size.y - 330.0) / 32.0).clamp(3.0, 14.0) as usize;
+  let max_rows = ((app.size.y - 300.0) / 32.0).clamp(3.0, 14.0) as usize;
   let start = picker
     .selected
     .saturating_sub(max_rows / 2)
     .min(m.models.len().saturating_sub(max_rows));
   for (i, info) in m.models.iter().enumerate().skip(start).take(max_rows) {
-    let marker = if info.current { "●" } else { " " };
+    let marker = if info.current {
+      ui::icon(Icon::Check, 14.0, c.success)
+    } else {
+      ui::label(" ", 13.0, c.text)
+    };
     let mut pieces = vec![
-      (10.0, ui::label(marker, 13.0, c.success)),
+      (8.0, marker),
       (
         28.0,
         ui::label_in(
@@ -1635,11 +2398,16 @@ pub fn models_dialog(app: &App, inner: f32) -> Widget {
           Some("bold"),
         ),
       ),
-      (
-        inner * 0.40,
-        ui::label(tier_name(info.tier), 12.5, tier_color(info.tier)),
-      ),
     ];
+    if info.tier.is_some() {
+      pieces.push((
+        inner * 0.40,
+        Rich::new()
+          .icon(Icon::Sparkles, tier_color(info.tier))
+          .add(tier_name(info.tier), tier_color(info.tier))
+          .label(12.5),
+      ));
+    }
     let levels =
       info
         .levels
@@ -1650,11 +2418,11 @@ pub fn models_dialog(app: &App, inner: f32) -> Widget {
           r.add(level_short(*l), effort_color(*l))
         });
     if !levels.is_empty() {
-      pieces.push((inner * 0.53, levels.label(12.5)));
+      pieces.push((inner * 0.56, levels.label(12.5)));
     }
     if let Some(price) = info.price {
       pieces.push((
-        inner * 0.82,
+        inner * 0.84,
         ui::label(
           &format!("${} / ${}", trim(price.input), trim(price.output)),
           12.5,
@@ -1662,66 +2430,97 @@ pub fn models_dialog(app: &App, inner: f32) -> Widget {
         ),
       ));
     }
-    children.push(ui::clickable_row(
+    let action = format!("pick:{i}");
+    let mut row = ui::clickable_row(
       inner,
       30.0,
       pieces,
-      &format!("pick:{i}"),
+      &action,
       i == picker.selected,
       theme,
-    ));
+    );
+    ui::ease_hover_row(&mut row, app.hover(&action));
+    children.push(row);
   }
   if let Some(info) = m.models.get(picker.selected)
     && !info.levels.is_empty()
   {
-    let mut row = vec![ui::label("effort", 13.0, c.text_secondary)];
-    for l in &info.levels {
-      let look = if picker.effort == Some(*l) {
-        Look::Selected
-      } else {
-        Look::Flat
-      };
-      row.push(ui::button(
-        effort_name(*l),
-        &format!("effort:{}", effort_name(*l)),
-        look,
-        theme,
-      ));
-    }
-    children.push(ui::row(6.0, 34.0, row));
+    children.push(
+      Rich::new()
+        .icon(Icon::Gauge, c.text_disabled)
+        .add("effort for ", c.text_secondary)
+        .bold(&info.id, c.text)
+        .label(12.5),
+    );
+    children.push(effort_meter(
+      app,
+      &info.levels,
+      picker.effort,
+      "effort",
+      inner,
+    ));
   }
-  if let Some(s) = &m.status {
-    let mut row = vec![ui::label("mode", 13.0, c.text_secondary)];
-    for mode in crate::model::MODES {
-      let look = if s.mode == mode {
-        Look::Selected
-      } else {
-        Look::Flat
-      };
-      row.push(ui::button(
-        mode_name(mode),
-        &format!("mode:{}", mode_name(mode)),
-        look,
-        theme,
-      ));
-    }
-    children.push(ui::row(6.0, 34.0, row));
-  }
-  children.push(ui::label(
-    "↑↓ model  ·  ←→ effort  ·  Enter applies  ·  Esc closes  ·  \
-     prices per million tokens in / out",
-    12.0,
-    c.text_disabled,
-  ));
-  children.push(ui::row_end(
+  ui::column(6.0, children)
+}
+
+/// The effort meter of the model in use: click or drag along it, or the
+/// arrow keys; each change applies at once.
+pub fn effort_popover(app: &App, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let levels = m.effort_levels();
+  let at = m.status.as_ref().and_then(|s| s.effort);
+  let model = m.current_model().unwrap_or("the model");
+  ui::column(
     8.0,
-    34.0,
     vec![
-      ui::button("Close", "close-dialog", Look::Normal, theme),
-      ui::button("Apply", "apply-model", Look::Primary, theme),
+      popover_title(Icon::Gauge, "Effort", "←→ or drag  ·  Esc", theme),
+      Rich::new()
+        .add("How hard ", c.text_secondary)
+        .bold(model, c.text)
+        .add(" thinks: more is slower and costs more.", c.text_secondary)
+        .label(12.5),
+      effort_meter(app, &levels, at, "effort-set", inner),
     ],
-  ));
-  ui::column(8.0, children)
+  )
+}
+
+/// The modes, each with its icon and what it does; a click switches.
+pub fn mode_popover(app: &App, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let Some(Dialog::Mode { selected }) = &m.dialog else {
+    return Widget::container();
+  };
+  let now = m.status.as_ref().map(|s| s.mode);
+  let mut children = vec![popover_title(
+    Icon::Shield,
+    "Mode",
+    "↑↓  ·  Enter  ·  Shift+Tab",
+    theme,
+  )];
+  for (i, mode) in crate::model::MODES.into_iter().enumerate() {
+    let action = format!("mode-pick:{i}");
+    let color = mode_color(mode);
+    let mut pieces = vec![
+      (10.0, ui::icon(mode_icon(mode), 16.0, color)),
+      (
+        36.0,
+        ui::label_in(mode_name(mode), 14.0, c.text, Some("bold")),
+      ),
+      (122.0, ui::label(mode_blurb(mode), 12.5, c.text_secondary)),
+    ];
+    if now == Some(mode) {
+      pieces.push((inner - 24.0, ui::icon(Icon::Check, 14.0, c.success)));
+    }
+    let mut row =
+      ui::clickable_row(inner, 32.0, pieces, &action, i == *selected, theme);
+    ui::ease_hover_row(&mut row, app.hover(&action));
+    children.push(row);
+  }
+  ui::column(4.0, children)
 }
 
 /// An effort level in the picker's level column.
@@ -1737,22 +2536,33 @@ fn trim(v: f64) -> String {
   s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Saved conversations, and renaming the current one.
-pub fn sessions_dialog(app: &App, inner: f32) -> Widget {
+/// Saved conversations, and renaming the current one: a popover below
+/// the header's button.
+pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let Some(Dialog::Sessions { list, selected }) = &app.model.dialog else {
     return Widget::container();
   };
-  let mut children =
-    vec![ui::label_in("Conversations", 17.0, c.text, Some("bold"))];
+  let mut children = vec![popover_title(
+    Icon::History,
+    "Conversations",
+    "↑↓  ·  Enter resumes  ·  Esc",
+    theme,
+  )];
   match list {
-    None => children.push(ui::label("loading…", 13.0, c.text_secondary)),
-    Some(list) if list.is_empty() => children.push(ui::label(
-      "No saved conversations yet.",
-      13.0,
-      c.text_secondary,
-    )),
+    None => children.push(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add("loading…", c.text_secondary)
+        .label(13.0),
+    ),
+    Some(list) if list.is_empty() => children.push(
+      Rich::new()
+        .icon(Icon::Inbox, c.text_disabled)
+        .add("No saved conversations yet.", c.text_secondary)
+        .label(13.0),
+    ),
     Some(list) => {
       let max_rows = ((app.size.y - 300.0) / 36.0).clamp(3.0, 12.0) as usize;
       let start = selected
@@ -1760,22 +2570,26 @@ pub fn sessions_dialog(app: &App, inner: f32) -> Widget {
         .min(list.len().saturating_sub(max_rows));
       for (i, s) in list.iter().enumerate().skip(start).take(max_rows) {
         let when = s.updated.get(..16).unwrap_or(&s.updated).replace('T', " ");
-        let title = ui::fit(&s.title, FontFace::SansBold, 14.0, inner * 0.55);
-        children.push(ui::clickable_row(
+        let title = ui::fit(&s.title, FontFace::SansBold, 14.0, inner * 0.5);
+        let action = format!("resume:{i}");
+        let mut row = ui::clickable_row(
           inner,
           34.0,
           vec![
-            (10.0, ui::label_in(&title, 14.0, c.text, Some("bold"))),
-            (inner * 0.6, ui::label(&when, 12.0, c.text_secondary)),
+            (10.0, ui::icon(Icon::MessageSquare, 14.0, c.text_disabled)),
+            (32.0, ui::label_in(&title, 14.0, c.text, Some("bold"))),
+            (inner * 0.58, ui::label(&when, 12.0, c.text_secondary)),
             (
-              inner * 0.82,
+              inner * 0.84,
               ui::label(&format!("{} msgs", s.messages), 12.0, c.text_disabled),
             ),
           ],
-          &format!("resume:{i}"),
+          &action,
           i == *selected,
           theme,
-        ));
+        );
+        ui::ease_hover_row(&mut row, app.hover(&action));
+        children.push(row);
       }
     }
   }
@@ -1805,18 +2619,85 @@ pub fn sessions_dialog(app: &App, inner: f32) -> Widget {
     },
     0.0,
     BoxStyle::default(),
-    vec![rename, ui::button("Rename", "rename", Look::Normal, theme)],
+    vec![
+      rename,
+      ui::icon_button(Icon::Pencil, "Rename", "rename", Look::Normal, theme),
+    ],
   ));
   children.push(ui::row_end(
     8.0,
     34.0,
     vec![
-      ui::button("Close", "close-dialog", Look::Normal, theme),
-      ui::button("New conversation", "new", Look::Normal, theme),
-      ui::button("Resume", "resume", Look::Primary, theme),
+      ui::icon_button(Icon::SquarePen, "New", "new", Look::Normal, theme),
+      ui::icon_button(Icon::Play, "Resume", "resume", Look::Primary, theme),
     ],
   ));
-  ui::column(8.0, children)
+  ui::column(6.0, children)
+}
+
+/// The width the side panel takes (with its gap), 0 when it is closed.
+pub fn panel_width(app: &App) -> f32 {
+  let (share, max) = match &app.model.dialog {
+    Some(Dialog::Memory(_)) => (0.46, 620.0),
+    Some(Dialog::Workspaces(_)) => (0.58, 760.0),
+    _ => return 0.0,
+  };
+  (app.size.x * share).clamp(380.0, max) + 12.0
+}
+
+/// The side panel beside the transcript: the memory or the workspaces,
+/// with a title and a close button. It slides in from the right.
+fn panel(app: &App) -> Option<Widget> {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let (icon, title) = match &app.model.dialog {
+    Some(Dialog::Memory(_)) => (Icon::Brain, "Memory"),
+    Some(Dialog::Workspaces(_)) => (Icon::FolderGit2, "Workspaces"),
+    _ => return None,
+  };
+  let width = panel_width(app) - 12.0;
+  let inner = width - 32.0;
+  let body = match &app.model.dialog {
+    Some(Dialog::Memory(_)) => memory_dialog(app, inner),
+    _ => workspaces_dialog(app, inner),
+  };
+  let mut close =
+    header_button(app, Icon::PanelRightClose, "", "panel:close", Look::Flat);
+  ui::set_flex(&mut close, 0.0);
+  let head = ui::row(
+    8.0,
+    32.0,
+    vec![
+      ui::icon(icon, 18.0, pal().khaki),
+      ui::label_in(title, 16.0, c.text, Some("bold")),
+      ui::spacer(),
+      close,
+    ],
+  );
+  let mut p = ui::container(
+    Layout {
+      direction: Direction::Column,
+      spacing: 8.0,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    14.0,
+    BoxStyle::fill(c.surface)
+      .with_radius(12.0)
+      .with_border(c.border, 1.0)
+      .with_shadow((0.0, 6.0), 18.0, (0.0, 0.0, 0.0, 0.45)),
+    vec![head, body],
+  );
+  if let Widget::Container { width: w, .. } = &mut p {
+    *w = Some(width);
+  }
+  ui::set_id(&mut p, PANEL_ID);
+  let shown = app.tween_from("panel-in", 0.0, 1.0, motion::ARRIVE);
+  app.effect(
+    PANEL_ID,
+    Effect::fade(shown).shifted((1.0 - shown) * 40.0, 0.0),
+  );
+  Some(p)
 }
 
 fn kind_color(k: MemoryKind) -> Color {
@@ -1848,21 +2729,23 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
   let Some(Dialog::Memory(view)) = &app.model.dialog else {
     return Widget::container();
   };
-  let mut children = vec![ui::label_in("Memory", 17.0, c.text, Some("bold"))];
-  let close = ui::button("Close", "close-dialog", Look::Normal, theme);
+  let mut children = Vec::new();
   let Some(list) = &view.list else {
-    children.push(ui::label("loading…", 13.0, c.text_secondary));
-    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    children.push(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add("loading…", c.text_secondary)
+        .label(13.0),
+    );
     return ui::column(8.0, children);
   };
   if !list.enabled {
     let why = list.off.clone().unwrap_or_else(|| "switched off".into());
     children.push(ui::markdown(
       Some("memory-off".into()),
-      &format!("The memory is off here: {why}"),
+      &format!("{} The memory is off here: {why}", Icon::ShieldOff),
       small_md(theme, c.text_secondary, 13.5),
     ));
-    children.push(ui::row_end(8.0, 34.0, vec![close]));
     return ui::column(8.0, children);
   }
   if let Some(edit) = &view.edit {
@@ -1885,7 +2768,12 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     children.push(regions.label(12.5));
   }
   if list.facts.is_empty() {
-    children.push(ui::label("Nothing remembered yet.", 13.0, c.text_secondary));
+    children.push(
+      Rich::new()
+        .icon(Icon::Egg, pal().sand)
+        .add("Nothing remembered yet. An empty nest.", c.text_secondary)
+        .label(13.0),
+    );
   }
   let max_rows = ((app.size.y - 420.0) / 30.0).clamp(3.0, 10.0) as usize;
   let start = view
@@ -1893,9 +2781,13 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     .saturating_sub(max_rows / 2)
     .min(list.facts.len().saturating_sub(max_rows));
   for (i, f) in list.facts.iter().enumerate().skip(start).take(max_rows) {
-    let dots: String = (0..3)
-      .map(|n| if n < f.importance { '●' } else { '○' })
-      .collect();
+    let stars = (0..3).fold(Rich::new(), |r, n| {
+      let lit = n < f.importance;
+      r.add(
+        &Icon::Star.text(),
+        if lit { pal().khaki } else { c.text_disabled },
+      )
+    });
     children.push(ui::clickable_row(
       inner,
       28.0,
@@ -1921,7 +2813,7 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
             c.text_secondary,
           ),
         ),
-        (inner * 0.88, ui::label(&dots, 12.0, pal().khaki)),
+        (inner * 0.86, stars.label(12.0)),
       ],
       &format!("mem:{i}"),
       i == view.selected,
@@ -1953,18 +2845,30 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     let writable = |k: MemoryRegionKind| {
       list.regions.iter().any(|g| g.kind == k && g.writable)
     };
-    let mut buttons =
-      vec![ui::button("Forget", "mem-forget", Look::Danger, theme)];
+    let mut buttons = vec![ui::icon_button(
+      Icon::Eraser,
+      "",
+      "mem-forget",
+      Look::Danger,
+      theme,
+    )];
     if view.details.is_some() {
-      buttons.push(ui::button("Edit", "mem-edit", Look::Normal, theme));
+      buttons.push(ui::icon_button(
+        Icon::Pencil,
+        "Edit",
+        "mem-edit",
+        Look::Normal,
+        theme,
+      ));
     }
     if matches!(
       f.region,
       MemoryRegionKind::Workspace | MemoryRegionKind::Session
     ) && writable(MemoryRegionKind::Project)
     {
-      buttons.push(ui::button(
-        "Keep for the project",
+      buttons.push(ui::icon_button(
+        Icon::FolderOpen,
+        "Project",
         "mem-project",
         Look::Normal,
         theme,
@@ -1973,19 +2877,26 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
     if f.region != MemoryRegionKind::Global
       && writable(MemoryRegionKind::Global)
     {
-      buttons.push(ui::button(
-        "Keep everywhere",
+      buttons.push(ui::icon_button(
+        Icon::Globe,
+        "Everywhere",
         "mem-global",
         Look::Normal,
         theme,
       ));
     }
-    buttons.push(ui::button("New note", "mem-new", Look::Normal, theme));
-    buttons.push(close);
+    buttons.push(ui::icon_button(
+      Icon::Plus,
+      "",
+      "mem-new",
+      Look::Normal,
+      theme,
+    ));
     children.push(ui::row_end(8.0, 34.0, buttons));
   } else {
-    let new = ui::button("New note", "mem-new", Look::Primary, theme);
-    children.push(ui::row_end(8.0, 34.0, vec![new, close]));
+    let new =
+      ui::icon_button(Icon::Plus, "New note", "mem-new", Look::Primary, theme);
+    children.push(ui::row_end(8.0, 34.0, vec![new]));
   }
   ui::column(8.0, children)
 }
@@ -2030,7 +2941,12 @@ fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
     Some(name) => format!("Edit {}", name.rsplit('/').next().unwrap_or("")),
     None => "New note".into(),
   };
-  let mut children = vec![ui::label_in(&title, 17.0, c.text, Some("bold"))];
+  let mut children = vec![
+    Rich::new()
+      .icon(Icon::NotebookPen, pal().khaki)
+      .bold(&title, c.text)
+      .label(15.0),
+  ];
   if edit.name.is_none() {
     children.push(form_field(
       MEM_NAME_ID,
@@ -2100,8 +3016,8 @@ fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
     8.0,
     34.0,
     vec![
-      ui::button("Cancel", "mem-cancel", Look::Normal, theme),
-      ui::button("Save", "mem-save", Look::Primary, theme),
+      ui::icon_button(Icon::Undo2, "Cancel", "mem-cancel", Look::Normal, theme),
+      ui::icon_button(Icon::Check, "Save", "mem-save", Look::Primary, theme),
     ],
   ));
   ui::column(8.0, children)
@@ -2117,25 +3033,22 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
   let Some(Dialog::Workspaces(view)) = &app.model.dialog else {
     return Widget::container();
   };
-  let mut children =
-    vec![ui::label_in("Workspaces", 17.0, c.text, Some("bold"))];
-  let close = ui::button("Close", "close-dialog", Look::Normal, theme);
+  let mut children = Vec::new();
   let Some(list) = &view.list else {
-    children.push(ui::label(
-      "looking at the workspaces…",
-      13.0,
-      c.text_secondary,
-    ));
-    children.push(ui::row_end(8.0, 34.0, vec![close]));
+    children.push(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add("looking at the workspaces…", c.text_secondary)
+        .label(13.0),
+    );
     return ui::column(8.0, children);
   };
   if let Some(why) = &list.unavailable {
     children.push(ui::markdown(
       Some("ws-off".into()),
-      &format!("No workspaces here: {why}"),
+      &format!("{} No workspaces here: {why}", Icon::FolderGit2),
       small_md(theme, c.text_secondary, 13.5),
     ));
-    children.push(ui::row_end(8.0, 34.0, vec![close]));
     return ui::column(8.0, children);
   }
   if !list.repos.is_empty() {
@@ -2147,11 +3060,14 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
     );
   }
   if list.workspaces.is_empty() {
-    children.push(ui::label(
-      "No helper workspaces yet. The model starts helpers for work that \
-       can run on its own.",
-      13.0,
-      c.text_secondary,
+    children.push(ui::markdown(
+      Some("ws-empty".into()),
+      &format!(
+        "{} No helper workspaces yet. The model hatches helpers for work \
+         that can run on its own.",
+        Icon::Egg
+      ),
+      small_md(theme, c.text_secondary, 13.0),
     ));
   }
   let now = app.now_secs();
@@ -2171,7 +3087,10 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
     let ahead: u64 = w.repos.iter().filter_map(|r| r.ahead).sum();
     let behind: u64 = w.repos.iter().filter_map(|r| r.behind).sum();
     let mut pieces = vec![
-      (8.0, ui::label("●", 12.0, state_color(w.state, theme))),
+      (
+        6.0,
+        ui::icon(state_icon(w.state), 13.0, state_color(w.state, theme)),
+      ),
       (
         24.0,
         ui::label_in(
@@ -2235,8 +3154,9 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
     ));
   }
   let Some(w) = view.selected() else {
-    let prune = ui::button("Prune", "ws-prune", Look::Normal, theme);
-    children.push(ui::row_end(8.0, 34.0, vec![prune, close]));
+    let prune =
+      ui::icon_button(Icon::Eraser, "Prune", "ws-prune", Look::Normal, theme);
+    children.push(ui::row_end(8.0, 34.0, vec![prune]));
     return ui::column(8.0, children);
   };
   // The highlighted workspace in full (once workspaces/get answered).
@@ -2337,22 +3257,57 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
     crate::model::WorkspaceStage::List => {
       let mut buttons = Vec::new();
       if d.this_session {
-        buttons.push(ui::button("Watch", "ws-watch", Look::Normal, theme));
+        buttons.push(ui::icon_button(
+          Icon::Eye,
+          "Watch",
+          "ws-watch",
+          Look::Normal,
+          theme,
+        ));
       }
       if matches!(d.state, S::Done | S::Interrupted) {
-        buttons.push(ui::button("Merge", "ws-merge", Look::Primary, theme));
+        buttons.push(ui::icon_button(
+          Icon::GitMerge,
+          "Merge",
+          "ws-merge",
+          Look::Primary,
+          theme,
+        ));
       }
       if finished {
-        buttons.push(ui::button("Resume", "ws-resume", Look::Normal, theme));
+        buttons.push(ui::icon_button(
+          Icon::Play,
+          "Resume",
+          "ws-resume",
+          Look::Normal,
+          theme,
+        ));
       }
       if d.state != S::Dropped {
-        buttons.push(ui::button("Rename", "ws-rename", Look::Flat, theme));
+        buttons.push(ui::icon_button(
+          Icon::Pencil,
+          "",
+          "ws-rename",
+          Look::Flat,
+          theme,
+        ));
       }
       if !d.live && d.state != S::Dropped {
-        buttons.push(ui::button("Drop", "ws-drop", Look::Danger, theme));
+        buttons.push(ui::icon_button(
+          Icon::Trash2,
+          "Drop",
+          "ws-drop",
+          Look::Danger,
+          theme,
+        ));
       }
-      buttons.push(ui::button("Prune", "ws-prune", Look::Flat, theme));
-      buttons.push(close);
+      buttons.push(ui::icon_button(
+        Icon::Eraser,
+        "",
+        "ws-prune",
+        Look::Flat,
+        theme,
+      ));
       children.push(ui::row_end(8.0, 34.0, buttons));
     }
     crate::model::WorkspaceStage::ConfirmDrop(name) => {
@@ -2368,8 +3323,14 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
         8.0,
         34.0,
         vec![
-          ui::button("Keep", "ws-back", Look::Normal, theme),
-          ui::button("Drop", "ws-confirm", Look::Danger, theme),
+          ui::icon_button(Icon::Undo2, "Keep", "ws-back", Look::Normal, theme),
+          ui::icon_button(
+            Icon::Trash2,
+            "Drop",
+            "ws-confirm",
+            Look::Danger,
+            theme,
+          ),
         ],
       ));
     }
@@ -2384,8 +3345,14 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
         8.0,
         34.0,
         vec![
-          ui::button("Keep", "ws-back", Look::Normal, theme),
-          ui::button("Prune", "ws-confirm", Look::Danger, theme),
+          ui::icon_button(Icon::Undo2, "Keep", "ws-back", Look::Normal, theme),
+          ui::icon_button(
+            Icon::Eraser,
+            "Prune",
+            "ws-confirm",
+            Look::Danger,
+            theme,
+          ),
         ],
       ));
     }
@@ -2417,8 +3384,9 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
         8.0,
         34.0,
         vec![
-          ui::button("Back", "ws-back", Look::Normal, theme),
-          ui::button(
+          ui::icon_button(Icon::Undo2, "Back", "ws-back", Look::Normal, theme),
+          ui::icon_button(
+            if rename { Icon::Pencil } else { Icon::Play },
             if rename { "Rename" } else { "Resume" },
             "ws-confirm",
             Look::Primary,
@@ -2429,43 +3397,6 @@ pub fn workspaces_dialog(app: &App, inner: f32) -> Widget {
     }
   }
   ui::column(6.0, children)
-}
-
-/// A new short name for the helper `name`.
-pub fn rename_helper_dialog(app: &App, name: &str) -> Widget {
-  let theme = &app.theme;
-  let c = &theme.colors;
-  let mut field = Widget::text_area(HELPER_NAME_ID);
-  if let Widget::TextArea {
-    placeholder,
-    max_lines,
-    style,
-    value,
-    ..
-  } = &mut field
-  {
-    *placeholder = "letters, digits and dashes".into();
-    *max_lines = 1;
-    *style = TextAreaStyle::from_theme(theme);
-    style.padding = 8.0;
-    *value = app.helper_name.clone();
-  }
-  ui::column(
-    10.0,
-    vec![
-      ui::label_in(&format!("Rename {name}"), 17.0, c.text, Some("bold")),
-      ui::label("The old name keeps working.", 13.0, c.text_secondary),
-      field,
-      ui::row_end(
-        8.0,
-        34.0,
-        vec![
-          ui::button("Cancel", "close-dialog", Look::Normal, theme),
-          ui::button("Rename", "rename-helper", Look::Primary, theme),
-        ],
-      ),
-    ],
-  )
 }
 
 /// The modal style for a dialog `width` wide.

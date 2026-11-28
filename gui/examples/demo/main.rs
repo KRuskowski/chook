@@ -87,59 +87,68 @@ fn story(d: &mut Director) {
   use chook_protocol::HelperState;
 
   // The start screen; the project is one of the recent folders.
-  d.wait(1.2);
+  d.wait(1.0);
   d.click("recent:0");
   d.until("chook to start", |a| a.model.ready());
-  // The splash: the chick, a chicken fact, the sandbox.
-  d.wait(2.2);
+  // The splash: the chick hops in, a chicken fact, the sandbox.
+  d.wait(1.2);
 
-  // A question, a streamed answer with code, a change that asks first.
+  // A question: Send turns into Stop, the chick pecks, a change asks
+  // first in a card right in the conversation.
   d.type_text("Why does `eggs_today` say 0 for Henrietta?");
-  d.wait(0.3);
-  d.key("enter", None);
-  d.until("the approval", |a| a.model.approval().is_some());
-  d.wait(1.8);
-  d.click("approve:y");
-  d.until("the answer", |a| !a.model.busy());
-  d.wait(1.5);
-
-  // A helper: started by the model, watched in its tab, merged.
-  d.type_text("hatch a helper for the egg docs");
   d.wait(0.2);
   d.key("enter", None);
+  d.until("the approval", |a| a.model.approval().is_some());
+  d.wait(1.3);
+  d.click("approve:y");
+  d.until("the answer", |a| !a.model.busy());
+  d.wait(0.8);
+
+  // The status line: the effort meter and the modes open in place.
+  d.click("status:effort");
+  d.wait(0.3);
+  d.click("effort-set:xhigh");
+  d.wait(0.4);
+  d.key("escape", Some("Esc"));
+  d.click("status:mode");
+  d.wait(0.4);
+  d.click("mode-pick:3");
+  d.wait(0.8);
+
+  // A helper: started by the model, watched in its tab, merged there.
+  d.type_text("hatch a helper for docs");
+  d.key("enter", None);
   d.until("the helper", |a| !a.model.helpers.is_empty());
-  d.wait(1.2);
+  d.wait(0.6);
   d.key("ctrl+tab", Some("Ctrl+Tab"));
   d.until("the helper's work", |a| {
     a.model.helpers[0].state == HelperState::Done
   });
-  d.wait(1.0);
+  d.wait(0.5);
   d.click("helper:merge");
   d.until("the merge question", |a| a.model.approval().is_some());
-  d.wait(1.0);
-  d.scroll_above("approve:y", 140.0, 200.0);
   d.wait(0.6);
+  d.click("diff:toggle");
+  d.wait(0.8);
   d.key("y", Some("y"));
   d.until("the merge", |a| {
     a.model.helpers[0].state == HelperState::Merged
   });
-  d.wait(1.3);
+  d.wait(0.8);
   d.key("ctrl+tab", Some("Ctrl+Tab"));
-  d.wait(0.6);
+  d.wait(0.4);
 
-  // What chook remembers.
+  // What chook remembers, in a panel beside the conversation.
   d.key("ctrl+shift+m", Some("Ctrl+Shift+M"));
   d.until("the memory", |a| {
     matches!(&a.model.dialog,
              Some(Dialog::Memory(v)) if v.details.is_some())
   });
-  d.wait(0.9);
-  for _ in 0..2 {
-    d.key("down", Some("↓"));
-    d.wait(0.8);
-  }
+  d.wait(0.6);
+  d.key("down", Some("↓"));
+  d.wait(0.7);
   d.key("escape", Some("Esc"));
-  d.wait(0.3);
+  d.wait(0.2);
 
   // The helper workspaces of the project.
   d.key("ctrl+shift+w", Some("Ctrl+Shift+W"));
@@ -147,44 +156,27 @@ fn story(d: &mut Director) {
     matches!(&a.model.dialog,
              Some(Dialog::Workspaces(v)) if v.details.is_some())
   });
-  d.wait(0.6);
-  for _ in 0..2 {
-    d.key("down", Some("↓"));
-    d.wait(0.7);
-  }
-  d.wait(0.5);
+  d.wait(0.9);
   d.key("escape", Some("Esc"));
-  d.wait(0.3);
+  d.wait(0.2);
 
-  // The model picker: tiers, effort levels, prices.
-  d.key("ctrl+m", Some("Ctrl+M"));
+  // The model picker: tiers, effort levels, prices; a click takes one.
+  d.click("status:model");
   d.until(
     "the models",
     |a| matches!(&a.model.dialog, Some(Dialog::Models(p)) if !p.loading),
   );
-  d.wait(0.8);
-  for _ in 0..2 {
-    d.key("up", Some("↑"));
-    d.wait(0.4);
-  }
-  for _ in 0..2 {
-    d.key("down", Some("↓"));
-    d.wait(0.25);
-  }
-  d.wait(0.2);
-  for _ in 0..2 {
-    d.key("right", Some("→"));
-    d.wait(0.45);
-  }
+  d.wait(0.5);
+  d.key("up", Some("↑"));
+  d.wait(0.4);
   d.key("enter", Some("Enter"));
-  d.wait(1.0);
+  d.wait(0.7);
 
   // A parting chicken fact.
-  d.type_text("thanks! one more chicken fact?");
-  d.wait(0.2);
+  d.type_text("one more chicken fact?");
   d.key("enter", None);
   d.until("the fact", |a| !a.model.busy());
-  d.wait(3.5);
+  d.wait(2.1);
 }
 
 /// Plays the story: the app, the scripted engine, the clock and the
@@ -396,20 +388,6 @@ impl Director {
     self.app.pointer_up(to);
     self.exchange();
     self.step();
-  }
-
-  /// Moves `above` pixels above what reports `action` (into the diff
-  /// over the approval's buttons) and turns the wheel by `amount`
-  /// pixels.
-  fn scroll_above(&mut self, action: &str, above: f32, amount: f32) {
-    let at = self.find(action);
-    let to = Vec2::new(W as f32 * 0.5, at.y - above);
-    self.glide(to);
-    for _ in 0..3 {
-      self.app.scroll(to, amount / 3.0);
-      self.step();
-      self.step();
-    }
   }
 
   fn hide_pointer(&mut self) {

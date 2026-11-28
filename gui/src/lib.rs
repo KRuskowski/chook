@@ -12,12 +12,14 @@
 //! - [`app`]: widget trees, input routing and actions on top of the
 //!   model, still without a window.
 //! - [`view`], [`ui`], [`highlight`]: the gloomy widgets.
+//! - [`motion`]: the chick, the shimmer and the animations' timings.
 //! - [`rpc`]: the child process and its reader threads.
 //! - [`start`]: the command line, finding chook, recent folders.
 
 pub mod app;
 pub mod highlight;
 pub mod model;
+pub mod motion;
 pub mod rpc;
 pub mod start;
 pub mod transcript;

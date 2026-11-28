@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The desktop app asks before a change right in the conversation now, on a card with the change and a button for each answer, instead of in a dialog that covers everything. The keys y, s, p, n and d still answer it. Long changes are folded; "Show all" unfolds them. Saying no with a reason, and confirming a rule that allows a change from now on, also happen on the card.
+- The desktop app has one button next to the message field instead of two: Send while chook waits for you, Stop while it works. The button changes with a small animation. Esc still stops.
+- In the desktop app, the model, the effort and the mode are chosen right where they are shown, on the status line: a click opens a small menu just above it. The effort is a row of levels you can click, drag along or move through with the arrow keys; each change applies at once. Saved conversations open in a small menu under their button at the top.
+- The desktop app shows the memory and the helper workspaces in a panel beside the conversation instead of a dialog, so the conversation stays in view. A helper is renamed right in its tab. Only deleting a helper's work still asks in a dialog, since it cannot be undone.
+- In the desktop app, merging a helper's work from its tab is reviewed in that tab. When a question waits in another tab, a bar above the message field says who asks and takes you there with a click.
+- The desktop app uses icons throughout: on the buttons, the tabs, each step chook takes (reading, changing, searching, running commands, starting helpers, remembering), the status line, helper states, notifications and menus. Buttons that show only an icon explain themselves when you rest the mouse on them.
+- The desktop app comes to life a little: while chook works, a chick pecks at the end of the conversation, as in the terminal, and the tabs of working helpers glow softly. Cards and menus fade in, notifications slide in from the side, and switching tabs slides the conversation across. Start the app with `--reduced-motion`, or set `GLOOMY_REDUCED_MOTION=1`, to keep everything still.
+- The animation of the desktop app in the README shows the new look.
+
 - The desktop app has an animation of its own in the README: opening a project, a question and its answer, a change approved in the app's dialog, a helper agent at work in its tab and merged, the memory, the helper workspaces and the model picker.
 - The desktop app's status line says "1 helper" instead of "1 helpers".
 - The desktop app no longer shows bits of what is behind a dialog or a notification through it. A notification that pops up over a dialog now covers it properly, instead of letting the dialog's button labels show through, and the dialog that shows a change no longer displays a "Jump to latest" button that did nothing.

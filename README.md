@@ -327,9 +327,9 @@ Every conversation is saved after each answer. `chook -c` continues the most rec
 
 ## The desktop app
 
-<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed and answered with formatted text and a highlighted code block, a change approved in a dialog with its diff, a helper agent working live in its own tab and merged across two repositories, the memory, the helper workspaces, the model picker with tiers, effort levels and prices, and a parting chicken fact" width="840"></p>
+<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed while the chick pecks and answered with formatted text and a highlighted code block, a change approved on a card in the conversation, the effort meter and the modes opening right on the status line, a helper agent working live in its own tab and its merge reviewed there, the memory and the helper workspaces in a side panel, the model picker with tiers, effort levels and prices, and a parting chicken fact" width="840"></p>
 
-chook-gui shows chook in a window: the conversation as cards with formatted answers and coloured code, a dialog with the exact change before anything is written (yes, yes for the session, always, no, or no with a reason), pickers for the model, effort and mode, helper agents in tabs, saved conversations, the memory and the helper workspaces. It starts chook in the project folder you choose and talks to it like any other program would (see below), so chook keeps its protection: on Linux the kernel locks it into the folder, and the app itself never touches your files.
+chook-gui shows chook in a window: the conversation as cards with formatted answers and coloured code, a card right in the conversation with the exact change before anything is written (yes, yes for the session, always, no, or no with a reason), the model, effort and mode chosen right on the status line, helper agents in tabs, saved conversations, and the memory and the helper workspaces in a panel beside the conversation. It starts chook in the project folder you choose and talks to it like any other program would (see below), so chook keeps its protection: on Linux the kernel locks it into the folder, and the app itself never touches your files.
 
 How to get it:
 

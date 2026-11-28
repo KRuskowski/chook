@@ -1,6 +1,7 @@
 //! Small builders for gloomy widgets: labels measured to their text,
-//! coloured rich labels, buttons, containers and clickable rows.
+//! coloured rich labels, icons, buttons, containers and clickable rows.
 
+pub use gloomy_core::Icon;
 use gloomy_core::fonts::{self, FontFace};
 use gloomy_core::layout::{Align, Direction, Justify, Layout};
 use gloomy_core::style::{BoxStyle, ButtonStyle};
@@ -42,6 +43,11 @@ impl Rich {
       .push_str(&format!("<color=\"{}\">{t}</color>", hex(color)));
     self.text.push_str(&t);
     self
+  }
+
+  /// Appends `icon` in `color` and a space after it.
+  pub fn icon(self, icon: Icon, color: Color) -> Rich {
+    self.add(&format!("{icon} "), color)
   }
 
   /// Appends `text` in `color`, bold.
@@ -130,6 +136,63 @@ pub fn label_in(
     *f = font.map(str::to_string);
   }
   w
+}
+
+/// `icon` alone, in a square of `size` pixels.
+pub fn icon(icon: Icon, size: f32, color: Color) -> Widget {
+  gloomy_core::icons::icon_label(icon, size, color)
+}
+
+/// `text` with `icon` in front, for buttons.
+pub fn with_icon(icon: Icon, text: &str) -> String {
+  if text.is_empty() {
+    icon.text()
+  } else {
+    format!("{icon}  {text}")
+  }
+}
+
+/// A button with `icon` in front of `text` (or the icon alone).
+pub fn icon_button(
+  icon: Icon,
+  text: &str,
+  action: &str,
+  look: Look,
+  theme: &Theme,
+) -> Widget {
+  let label = with_icon(icon, text);
+  let width = if text.is_empty() {
+    34.0
+  } else {
+    button_width(&label)
+  };
+  button_sized(&label, action, look, theme, width, 32.0)
+}
+
+/// Fades a button's resting fill towards its hover fill by `hover`
+/// (0 to 1), for hover feedback that eases in and out.
+pub fn ease_hover(button: &mut Widget, hover: f32) {
+  if let Widget::Button { style, .. } = button {
+    let idle = style.idle.background.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    let over = style.hover.background.unwrap_or(idle);
+    let c = (
+      idle.0 + (over.0 - idle.0) * hover,
+      idle.1 + (over.1 - idle.1) * hover,
+      idle.2 + (over.2 - idle.2) * hover,
+      idle.3 + (over.3 - idle.3) * hover,
+    );
+    style.idle.background = Some(c);
+    style.hover.background = Some(c);
+  }
+}
+
+/// [`ease_hover`] for a [`clickable_row`] (its button comes first).
+pub fn ease_hover_row(row: &mut Widget, hover: f32) {
+  if let Widget::Container { children, .. } = row
+    && let Some(b) = children.first_mut()
+  {
+    ease_hover(b, hover);
+  }
 }
 
 /// How a button looks.

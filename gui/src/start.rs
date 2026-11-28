@@ -16,6 +16,8 @@ pub struct Args {
   pub serve_args: Vec<String>,
   pub help: bool,
   pub version: bool,
+  /// No animations: nothing slides, fades or pecks.
+  pub reduced_motion: bool,
 }
 
 pub const USAGE: &str = "\
@@ -25,6 +27,8 @@ Usage: chook-gui [DIR] [--chook PATH] [-- SERVE-OPTIONS...]
 
   DIR            the project folder (default: choose one in the window)
   --chook PATH   the chook program (default: next to chook-gui, else PATH)
+  --reduced-motion
+                 no animations (also GLOOMY_REDUCED_MOTION=1)
   -- ...         options for `chook serve --stdio`, e.g. -- --mode ask
   -h, --help     this text
   -V, --version  the version
@@ -45,6 +49,7 @@ pub fn parse_args(
       }
       "-h" | "--help" => out.help = true,
       "-V" | "--version" => out.version = true,
+      "--reduced-motion" => out.reduced_motion = true,
       "--chook" => {
         let path = it.next().ok_or("--chook needs a path")?;
         out.chook = Some(PathBuf::from(path));
@@ -164,6 +169,8 @@ mod tests {
     assert!(args(&["--bogus"]).is_err());
     assert!(args(&["a", "b"]).is_err());
     assert!(args(&["--chook"]).is_err());
+    assert!(args(&["--reduced-motion", "p"]).unwrap().reduced_motion);
+    assert!(!args(&["p"]).unwrap().reduced_motion);
   }
 
   #[test]

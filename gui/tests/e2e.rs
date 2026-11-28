@@ -235,7 +235,9 @@ fn a_turn_with_an_approval_through_the_app() {
   assert_eq!(req.verb, "apply?");
   assert!(req.diff.contains("+from the gui"), "{req:?}");
   assert!(req.answers.contains(&Decision::Permanent));
-  assert!(app.overlay.is_some(), "the dialog is up");
+  // A card in the transcript, with the keys.
+  assert!(!app.modal(), "no dialog");
+  assert!(app.approval_focused(), "the card has the keys");
   assert!(!project.join("notes.txt").exists(), "not before the yes");
   app.input(&InputEvent::typed('y'), &mut clip);
   assert!(app.model.approval().is_none());

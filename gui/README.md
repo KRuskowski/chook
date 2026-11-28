@@ -1,8 +1,8 @@
 # chook-gui
 
-The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes in a dialog with the diff, picks models, effort and mode, follows helper agents in tabs, resumes saved conversations and shows what chook remembers.
+The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes on a card in the conversation with the diff, picks models, effort and mode right on the status line, follows helper agents in tabs, resumes saved conversations and shows what chook remembers in a panel beside the conversation. Choices are made in place: popovers next to what opened them, cards and panels instead of dialogs; only deleting a helper's workspace asks in a dialog. Icons ([Lucide](https://lucide.dev), through gloomy) mark the buttons, tools, states and status, and things move a little: Send turns into Stop, cards slide in, the chick pecks while chook works. `--reduced-motion` (or `GLOOMY_REDUCED_MOTION=1`) keeps everything still.
 
-<p align="center"><img src="../docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed and answered with formatted text and a highlighted code block, a change approved in a dialog with its diff, a helper agent working live in its own tab and merged across two repositories, the memory, the helper workspaces, the model picker with tiers, effort levels and prices, and a parting chicken fact" width="840"></p>
+<p align="center"><img src="../docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed while the chick pecks and answered with formatted text and a highlighted code block, a change approved on a card in the conversation, the effort meter and the modes opening right on the status line, a helper agent working live in its own tab and its merge reviewed there, the memory and the helper workspaces in a side panel, the model picker with tiers, effort levels and prices, and a parting chicken fact" width="840"></p>
 
 The animation is recorded from the app itself against a scripted chook (`scripts/demo/record-gui.sh`, see [scripts/demo/README.md](../scripts/demo/README.md#the-desktop-apps-gif)).
 
@@ -21,13 +21,14 @@ chook-gui (gloomy, wgpu, winit)          chook serve --stdio (locked)
 | `src/model.rs` | The state machine: protocol lines in, state and requests out. No window, no process, tested with scripted lines. |
 | `src/transcript.rs` | A conversation as cards (user, answer, reasoning, tool lines, changes, approvals), built from events. |
 | `src/app.rs` | Widget trees, keyboard, mouse and actions on top of the model, still without a window. |
-| `src/view.rs`, `src/ui.rs` | The screens and the gloomy widgets. |
+| `src/view.rs`, `src/ui.rs` | The screens, popovers, cards and panels, and the gloomy widgets. |
+| `src/motion.rs` | The pecking chick, the shimmer and the timings of the animations (gloomy's `Animator` runs them). |
 | `src/highlight.rs` | Code blocks through syntect with chook's psychotropic theme (`../themes/psychotropic.tmTheme`), diffs by line. |
 | `src/rpc.rs` | The child process and its reader threads. |
 | `src/start.rs` | Command line, finding `chook`, recent folders. |
 | `src/main.rs` | The window. |
 
-The reader thread calls a `Wake` callback after every line, which `main.rs` wires to gloomy's `GloomyApp::waker`: the window redraws only when something happens (a line from chook, input, an animation, the caret blinking) and sleeps otherwise.
+The reader thread calls a `Wake` callback after every line, which `main.rs` wires to gloomy's `GloomyApp::waker`: the window redraws only when something happens (a line from chook, input, an animation, the caret blinking) and sleeps otherwise. Animations ask for frames only while they move; the chick and the shimmer step a dozen times a second, so a running turn does not redraw at the display's full rate.
 
 ## Building and running
 
@@ -64,20 +65,21 @@ How the binaries are built (`scripts/lib.sh`):
 | Keys | Action |
 | --- | --- |
 | Enter / Shift+Enter | Send / new line |
-| Esc | Stop the running answer (an open approval is answered "stop") |
-| y, s, p, n, d | Approval: yes, yes for the session, always (asks to confirm the rule), no, deny with a reason |
+| Esc | Stop the running answer (a waiting approval is answered "stop"); the button next to the message field is Stop while a turn runs |
+| y, s, p, n, d | Approval card: yes, yes for the session, always (asks to confirm the rule, in the card), no, deny with a reason (typed in the card). The card has these keys when it arrives; after clicking into the message field, a click on the card's "answer with the keys" line gives them back |
 | y, s/p, n, d for a helper | A helper's question (its tab shows a dot): p is yes for the helper's session, since a helper cannot add a permanent rule |
 | 1 to 9 | Approval with several ways to say yes (keeping a helper's notes for the project or everywhere): pick one |
-| Ctrl+M | Model picker: ↑↓ model, ←→ effort, Enter applies |
+| Ctrl+M | Model popover on the status line: ↑↓ model, ←→ effort, Enter applies; a click on a model takes it |
+| Click on effort, mode | The effort meter (click, drag or ←→; each change applies at once) or the modes (↑↓ Enter, or a click) open above the status line |
 | Shift+Tab | Next mode (chat, plan, ask, auto-edit, yolo) |
-| Ctrl+O / Ctrl+N | Saved conversations (resume, rename) / new conversation |
-| Ctrl+Shift+M | Memory: the remembered facts, one in full, forget it or keep it for the project or everywhere |
-| Ctrl+Shift+W | Workspaces: every helper workspace of the project with state, repositories, branch, commits ahead/behind, changes, size and age; the highlighted one with its files per repository; watch, merge (through the approval dialog, grouped by repository), resume, rename, drop and prune (both ask first). ↑↓ choose, Enter watches |
+| Ctrl+O / Ctrl+N | Saved conversations in a popover below the header (resume, rename) / new conversation |
+| Ctrl+Shift+M | Memory, in a panel beside the conversation: the remembered facts, one in full, forget it or keep it for the project or everywhere |
+| Ctrl+Shift+W | Workspaces, in a panel beside the conversation: every helper workspace of the project with state, repositories, branch, commits ahead/behind, changes, size and age; the highlighted one with its files per repository; watch, merge (through an approval card, grouped by repository), resume, rename, drop and prune (both ask first, in the panel). ↑↓ choose, Enter watches, Esc closes |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab (main session, helpers) |
 | Right click | On a message or code block: Copy, Select all, Copy code block |
 | Ctrl+A, Ctrl+C | After clicking into the conversation: select all of it (across messages), copy |
 
-Hovering a button or a piece of the status line shows what it does; the model, effort, mode and notes in the status line also open their picker (or switch the mode) when clicked.
+Hovering a button or a piece of the status line shows what it does (the header's buttons are icons only); the model, effort, mode and notes in the status line also open their popover or panel when clicked. A helper's merge asked for from its tab is reviewed on a card in that tab; a question waiting in another tab shows a bar above the message field that leads there.
 
 ## Tests
 
@@ -92,7 +94,7 @@ CI runs the same on Ubuntu 24.04 with Mesa's software Vulkan driver (`mesa-vulka
 
 - Model and transcript tests run scripted JSON-RPC lines through the state machine.
 - `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note, unless `CHOOK_GUI_REQUIRE_ADAPTER=1` is set (as in CI): then they fail.
-- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and opens the workspace manager (the test folder is no git repository, so it says why there are none).
+- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval card with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and opens the workspace manager (the test folder is no git repository, so it says why there are none).
 
 No test opens a window.
 
@@ -100,10 +102,11 @@ No test opens a window.
 
 | | |
 | --- | --- |
-| ![Splash with the sandbox report](docs/splash.png) | ![Approval](docs/approval.png) |
-| ![Model picker](docs/models.png) | ![Helper tab](docs/helper.png) |
+| ![Splash with the sandbox report](docs/splash.png) | ![An approval card in the conversation](docs/approval.png) |
+| ![The model popover](docs/models.png) | ![Helper tab](docs/helper.png) |
+| ![The effort meter](docs/effort.png) | ![The modes](docs/modes.png) |
 | ![Memory](docs/memory.png) | ![Keeping a helper's notes](docs/approval-choices.png) |
 | ![A helper asks](docs/approval-helper.png) | ![Start screen](docs/start.png) |
 | ![A resumed conversation](docs/resumed.png) | ![Right-click menu on a code block](docs/menu.png) |
 | ![Editing a note](docs/memory-edit.png) | ![Workspaces](docs/workspaces.png) |
-| ![Merging two repositories](docs/merge-repos.png) | ![A conversation](docs/transcript.png) |
+| ![Merging two repositories, reviewed in the helper's tab](docs/merge-repos.png) | ![A conversation while the chick pecks](docs/transcript.png) |

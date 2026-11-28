@@ -47,6 +47,7 @@ struct Script {
 struct State {
   model: String,
   effort: String,
+  mode: String,
   busy: bool,
   helpers: Vec<String>,
   spend: f64,
@@ -92,6 +93,7 @@ impl Engine {
       state: State {
         model: MODEL.into(),
         effort: "high".into(),
+        mode: "ask".into(),
         busy: false,
         helpers: Vec::new(),
         spend: 12.48,
@@ -151,6 +153,12 @@ impl Engine {
         let effort = params["effort"].as_str().unwrap_or("high");
         self.state.effort = effort.to_string();
         let text = format!("{} at effort {effort}", self.state.model);
+        vec![Step::Status, Step::Send(response(&id, notes(&text)))]
+      }
+      "mode/set" => {
+        let mode = params["mode"].as_str().unwrap_or("ask");
+        self.state.mode = mode.to_string();
+        let text = format!("mode: {mode}");
         vec![Step::Status, Step::Send(response(&id, notes(&text)))]
       }
       "model/set" => {
@@ -301,7 +309,7 @@ impl Engine {
     let s = &self.state;
     let mut v = json!({
       "model": s.model, "effort": s.effort, "provider": "work",
-      "mode": "ask", "tools": true, "busy": s.busy,
+      "mode": s.mode, "tools": true, "busy": s.busy,
       "helpers": s.helpers,
       "budget": {"spend": s.spend, "max": 50.0},
       "session_cost": s.cost,
