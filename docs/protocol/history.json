@@ -1,0 +1,124 @@
+{
+  "$defs": {
+    "HistoryMessage": {
+      "description": "One message of a saved conversation.",
+      "properties": {
+        "interrupted": {
+          "default": false,
+          "description": "The answer was stopped before it was complete.",
+          "type": "boolean"
+        },
+        "is_error": {
+          "default": false,
+          "description": "For a tool result: the call failed.",
+          "type": "boolean"
+        },
+        "model": {
+          "default": null,
+          "description": "The model that wrote an answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/HistoryRole"
+        },
+        "text": {
+          "description": "The question or the answer (Markdown); for a tool result the one\nline the terminal shows (`120 lines`), not the full output.",
+          "type": "string"
+        },
+        "tool_call_id": {
+          "default": null,
+          "description": "For a tool result: the call it answers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "default": [],
+          "description": "The tool calls of an answer.",
+          "items": {
+            "$ref": "#/$defs/HistoryToolCall"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "role",
+        "text"
+      ],
+      "type": "object"
+    },
+    "HistoryRole": {
+      "description": "Who wrote a message of a conversation.",
+      "oneOf": [
+        {
+          "enum": [
+            "user",
+            "assistant"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "The result of a tool call.",
+          "type": "string"
+        }
+      ]
+    },
+    "HistoryToolCall": {
+      "description": "A tool call of an answer, as the terminal's line shows it.",
+      "properties": {
+        "id": {
+          "description": "What the result's `tool_call_id` refers to.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The tool, e.g. `read_file`.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The call, e.g. `read src/main.rs`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "title"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The current conversation, message by message.",
+  "properties": {
+    "id": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "messages": {
+      "items": {
+        "$ref": "#/$defs/HistoryMessage"
+      },
+      "type": "array"
+    },
+    "title": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "messages"
+  ],
+  "title": "History",
+  "type": "object"
+}

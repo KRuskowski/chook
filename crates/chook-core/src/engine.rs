@@ -340,6 +340,14 @@ impl Engine {
     async move { f.await? }
   }
 
+  /// The messages of the current conversation.
+  pub fn history(
+    &self,
+  ) -> impl Future<Output = Result<chook_protocol::History>> + Send + 'static
+  {
+    self.call_sync(|st| crate::proto::history(&st.conv))
+  }
+
   /// Names the current conversation.
   pub fn rename(
     &self,

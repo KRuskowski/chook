@@ -46,6 +46,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/resume` | `{id?}` | `SessionInfo`; without an id, the most recent conversation |
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
 | `session/rename` | `{name}` | `SessionInfo` |
+| `session/history` | none | `{id?, title?, messages: [HistoryMessage]}`: the current conversation message by message, to show a resumed one in full |
 | `turn/send` | `{text}` | `{queued}`; the turn runs in the background, its events end with `turn_finished` |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
@@ -81,6 +82,8 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?}`.
 
 `HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`.
+
+`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error}`; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
 
 ### Cancelling
 

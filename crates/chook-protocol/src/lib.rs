@@ -178,6 +178,9 @@ pub mod method {
   pub const SESSION_LIST: &str = "session/list";
   /// [`crate::RenameParams`] → [`crate::SessionInfo`].
   pub const SESSION_RENAME: &str = "session/rename";
+  /// No params → [`crate::History`]: the messages of the current
+  /// conversation, for a client that shows a resumed one in full.
+  pub const SESSION_HISTORY: &str = "session/history";
   /// [`crate::SendParams`] → [`crate::Accepted`]. The turn runs in the
   /// background; its events follow, ending with `turn_finished`.
   pub const TURN_SEND: &str = "turn/send";
@@ -242,7 +245,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 30] = [
+  pub const ALL: [&str; 31] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -250,6 +253,7 @@ pub mod method {
     SESSION_RESUME,
     SESSION_LIST,
     SESSION_RENAME,
+    SESSION_HISTORY,
     TURN_SEND,
     TURN_RETRY,
     TURN_CANCEL,
@@ -899,6 +903,65 @@ pub struct RenameParams {
   pub name: String,
 }
 
+/// Who wrote a message of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryRole {
+  User,
+  Assistant,
+  /// The result of a tool call.
+  Tool,
+}
+
+/// A tool call of an answer, as the terminal's line shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HistoryToolCall {
+  /// What the result's `tool_call_id` refers to.
+  pub id: String,
+  /// The tool, e.g. `read_file`.
+  pub name: String,
+  /// The call, e.g. `read src/main.rs`.
+  pub title: String,
+}
+
+/// One message of a saved conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HistoryMessage {
+  pub role: HistoryRole,
+  /// The question or the answer (Markdown); for a tool result the one
+  /// line the terminal shows (`120 lines`), not the full output.
+  pub text: String,
+  /// The model that wrote an answer.
+  #[serde(default)]
+  pub model: Option<String>,
+  /// The answer was stopped before it was complete.
+  #[serde(default)]
+  pub interrupted: bool,
+  /// The tool calls of an answer.
+  #[serde(default)]
+  pub tool_calls: Vec<HistoryToolCall>,
+  /// For a tool result: the call it answers.
+  #[serde(default)]
+  pub tool_call_id: Option<String>,
+  /// For a tool result: the call failed.
+  #[serde(default)]
+  pub is_error: bool,
+}
+
+/// The current conversation, message by message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct History {
+  #[serde(default)]
+  pub id: Option<String>,
+  #[serde(default)]
+  pub title: Option<String>,
+  pub messages: Vec<HistoryMessage>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SessionList {
@@ -1356,6 +1419,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("status.json", one::<Status>()),
     ("session-info.json", one::<SessionInfo>()),
     ("session-list.json", one::<SessionList>()),
+    ("history.json", one::<History>()),
     ("resume-params.json", one::<ResumeParams>()),
     ("rename-params.json", one::<RenameParams>()),
     ("send-params.json", one::<SendParams>()),

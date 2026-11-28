@@ -427,6 +427,34 @@ fn a_whole_turn_over_json_rpc() {
     "{tool}"
   );
 
+  // The conversation, message by message, for a client's transcript.
+  let history = server.send("session/history", json!(null));
+  let history = server.response(history, &mut events);
+  let messages = history["result"]["messages"].as_array().unwrap().clone();
+  let roles: Vec<&str> = messages
+    .iter()
+    .map(|m| m["role"].as_str().unwrap())
+    .collect();
+  assert_eq!(
+    roles,
+    ["user", "assistant", "tool", "assistant"],
+    "{history}"
+  );
+  assert_eq!(messages[0]["text"], "write the notes");
+  let call = &messages[1]["tool_calls"][0];
+  assert_eq!(call["name"], "write_file", "{history}");
+  assert!(
+    call["title"].as_str().unwrap().contains("notes.txt"),
+    "{history}"
+  );
+  assert_eq!(messages[2]["tool_call_id"], call["id"]);
+  assert!(
+    messages[2]["text"].as_str().unwrap().len() < 200,
+    "a summary, not the output: {history}"
+  );
+  assert_eq!(messages[3]["text"], "Wrote the file.");
+  assert_eq!(messages[3]["model"], "mock-a");
+
   // Status, a bad method, and the end.
   let status = server.send("status", json!(null));
   let status = server.response(status, &mut events);

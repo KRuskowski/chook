@@ -114,6 +114,62 @@ pub fn model_info(id: &str, current: bool) -> p::ModelInfo {
 }
 
 /// The protocol's form of a saved conversation.
+/// The messages of a conversation as `session/history` sends them: tool
+/// calls with the titles of the terminal's lines, tool results cut to
+/// their one-line summary.
+pub fn history(conv: &crate::store::Conversation) -> p::History {
+  use std::collections::HashMap;
+  let mut tool_names: HashMap<&str, &str> = HashMap::new();
+  let mut messages = Vec::new();
+  for e in &conv.messages {
+    let role = match e.role.as_str() {
+      "user" => p::HistoryRole::User,
+      "assistant" => p::HistoryRole::Assistant,
+      "tool" => p::HistoryRole::Tool,
+      _ => continue,
+    };
+    let calls: Vec<p::HistoryToolCall> = e
+      .tool_calls
+      .iter()
+      .flatten()
+      .map(|c| {
+        tool_names.insert(&c.id, &c.name);
+        p::HistoryToolCall {
+          id: c.id.clone(),
+          name: c.name.clone(),
+          title: crate::agent::describe(c, None),
+        }
+      })
+      .collect();
+    let text = if role == p::HistoryRole::Tool {
+      let name = e
+        .tool_call_id
+        .as_deref()
+        .and_then(|id| tool_names.get(id))
+        .copied()
+        .unwrap_or("");
+      crate::agent::result_summary(name, &e.content)
+        .unwrap_or_else(|| crate::engine::preview(&e.content, 160))
+    } else {
+      e.content.clone()
+    };
+    messages.push(p::HistoryMessage {
+      role,
+      text,
+      model: e.model.clone(),
+      interrupted: e.interrupted,
+      tool_calls: calls,
+      tool_call_id: e.tool_call_id.clone(),
+      is_error: e.is_error,
+    });
+  }
+  p::History {
+    id: conv.id.clone(),
+    title: (!conv.messages.is_empty()).then(|| conv.title()),
+    messages,
+  }
+}
+
 pub fn session_summary(s: &crate::store::Summary) -> p::SessionSummary {
   p::SessionSummary {
     id: s.id.clone(),

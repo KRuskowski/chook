@@ -521,6 +521,7 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::SESSION_RENAME => {
       with_params!(p::RenameParams, |p| later!(engine.rename(p.name)))
     }
+    method::SESSION_HISTORY => later!(engine.history()),
     method::TURN_SEND => with_params!(p::SendParams, |p| {
       if p.text.trim().is_empty() {
         ready(Err(rpc_error(
