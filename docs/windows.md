@@ -58,6 +58,10 @@ An editor that hands the file to an already open window and returns at once must
 
 `/login` and `chook --login` keep keys in the Windows Credential Manager (service `chook`, the provider's name as the account). Windows does not offer the Credential Manager to every kind of login: after an ssh login with a key, in a service, or in a scheduled task that runs without a saved password it cannot be reached. With `key_store = "auto"` (the default) chook then keeps the key in a file of its own in `%APPDATA%\chook\keys\` and finds it there later; `/login` says so when it saves. With `key_store = "keyring"` chook refuses instead and says why.
 
+## The desktop app
+
+The installer puts the desktop app, `chook-gui.exe`, next to `chook.exe` and adds a **chook desktop** entry to the Start menu that opens it without a console window; the zip `chook-gui-<version>-x86_64-windows.zip` has both programs. The app starts the `chook.exe` next to it and draws with Direct3D 12 or Vulkan. It has the same protection as chook itself on Windows, as described above: the app never touches your files, and chook's own checks hold chook in the project folder. The installer test (`scripts/test-msi.ps1`, also tried on Windows 11) installs, upgrades and removes the app and runs `chook-gui --version`; the window itself has only been tried on Linux so far, not yet on Windows.
+
 ## Known limits
 
 - No kernel sandbox, as described above.

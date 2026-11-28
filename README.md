@@ -30,6 +30,7 @@ $ chook --chat               # a plain chat, no file tools
 - **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
 - **Ctrl+C** stops an answer without killing your terminal session.
 - **Shell completions** for bash, zsh, fish and PowerShell, and a man page.
+- **A desktop app**, chook-gui, for those who prefer a window to a terminal: formatted answers, a dialog with the diff before every change, model and mode pickers, helper agents in tabs, saved conversations and the memory. It drives the same chook underneath, with the same protection. See [The desktop app](#the-desktop-app).
 
 ## Install
 
@@ -41,6 +42,9 @@ Every version on the [releases page](https://github.com/KRuskowski/chook/release
 | `chook-<version>-x86_64.msi` | Windows 10 and 11, installer |
 | `chook-<version>-x86_64-windows.zip` | Windows 10 and 11, without installing |
 | `chook-<version>-x86_64-linux.tar.gz`, `chook-<version>-aarch64-linux.tar.gz` | any Linux distribution (fully static binary) |
+| `chook-gui_<version>-1_amd64.deb` | the desktop app for Debian 12, Ubuntu 22.04 and newer (x86_64) |
+| `chook-gui-<version>-x86_64-windows.zip` | the desktop app for Windows, without installing (the `.msi` already includes it) |
+| `chook-gui-<version>-x86_64-linux.tar.gz` | the desktop app for other Linux distributions (x86_64, glibc 2.31 or newer) |
 | `SHA256SUMS` | checksums of all of the above |
 
 ### Check the download
@@ -67,6 +71,14 @@ sudo apt install ./chook_0.1.0-1_amd64.deb
 
 The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. There is no apt repository yet: to update, install the newer `.deb` the same way. To remove chook: `sudo apt remove chook`.
 
+For the desktop app, install its package together with chook's (x86_64 only):
+
+```sh
+sudo apt install ./chook_0.1.0-1_amd64.deb ./chook-gui_0.1.0-1_amd64.deb
+```
+
+It adds chook-gui to the app menu, with the graphics and keyboard libraries it needs. `sudo apt remove chook-gui` removes it again.
+
 ### Windows installer (MSI)
 
 Double-click the `.msi`, or run it from a terminal:
@@ -76,7 +88,7 @@ msiexec /i chook-0.1.0-x86_64.msi
 ```
 
 - **Just for you (default):** no administrator rights needed. chook goes into `%LOCALAPPDATA%\Programs\chook` and that folder is added to your own `PATH`. Open a new terminal afterwards and run `chook --version`.
-- **Start menu:** the installer adds a **chook** entry. It opens a terminal window in your profile folder with chook running; the window stays open after chook ends, so you can read its messages or start it again.
+- **Start menu:** the installer adds a **chook** entry. It opens a terminal window in your profile folder with chook running; the window stays open after chook ends, so you can read its messages or start it again. A second entry, **chook desktop**, opens the [desktop app](#the-desktop-app).
 - **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.1.0-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
 - **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.1.0-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
 - **Updates:** installing a newer `.msi` replaces the older version in the same scope (per user or per machine); there is no need to uninstall first.
@@ -313,6 +325,20 @@ Every conversation is saved after each answer. `chook -c` continues the most rec
  ╰─ ↑↓ choose · Enter resume · Esc leave ─────────────────────────────────────╯
 ```
 
+## The desktop app
+
+<img src="gui/docs/transcript.png" alt="chook-gui: a conversation with a formatted answer and a code block" width="560">
+
+chook-gui shows chook in a window: the conversation as cards with formatted answers and coloured code, a dialog with the exact change before anything is written (yes, yes for the session, always, no, or no with a reason), pickers for the model, effort and mode, helper agents in tabs, saved conversations, the memory and the helper workspaces. It starts chook in the project folder you choose and talks to it like any other program would (see below), so chook keeps its protection: on Linux the kernel locks it into the folder, and the app itself never touches your files.
+
+How to get it:
+
+- **Windows:** the installer (`.msi`) includes it; open **chook desktop** from the Start menu. Without installing, unzip `chook-gui-<version>-x86_64-windows.zip` and run `chook-gui.exe`; the zip has `chook.exe` next to it.
+- **Debian and Ubuntu:** install `chook-gui_<version>-1_amd64.deb` together with chook's package (see [Debian and Ubuntu](#debian-and-ubuntu)) and open **chook** from the app menu, or run `chook-gui` in a project folder.
+- **Other Linux distributions:** unpack `chook-gui-<version>-x86_64-linux.tar.gz`; it has `chook` next to `chook-gui`. The app needs a Vulkan or OpenGL driver (Mesa's drivers do) and opens on Wayland and X11.
+
+`chook-gui ~/projects/app` opens a folder directly; without one, the app starts with a list of recent folders. The keys, screenshots and how it is built are in [gui/README.md](gui/README.md).
+
 ## Driving chook from other programs
 
 `chook serve --stdio` runs chook's engine as a JSON-RPC 2.0 server on standard input and output, one message per line: a program starts it, sends `initialize` and then messages, and gets the answer as it is written, the tool calls, approval requests to answer and the token counts as events. It takes the same options as a chat (`-m`, `--mode`, `--root`, ...), and on Linux it locks itself into the project folder before it reads anything, like chook in the terminal. [docs/protocol.md](docs/protocol.md) describes the methods and events; `scripts/serve-client.py` is a small example client.
@@ -392,7 +418,9 @@ The repository is a Cargo workspace of three crates:
 
 [docs/architecture.md](docs/architecture.md) shows how they fit together.
 
-`scripts/release.sh` builds the Linux (static musl) and Windows release archives from a Linux machine; the comment at the top of the script lists what it needs.
+The desktop app is in `gui/`, a Cargo workspace of its own so that building chook never pulls in its graphics libraries: `cd gui && cargo build --release` (see [gui/README.md](gui/README.md)).
+
+`scripts/release.sh` builds all release files (Linux and Windows archives, packages and the installer, for chook and the desktop app) from a Linux machine; the comment at the top of the script lists what it needs.
 
 ## License
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The desktop app comes ready to install now. On Windows, the chook installer puts it next to chook and adds a second Start menu entry, "chook desktop", which opens the app in its own window, without a terminal. Uninstalling removes both entries again. For Debian and Ubuntu there is a separate package, `chook-gui_<version>-1_amd64.deb`, to install together with chook's; it brings everything the app needs to draw its window and adds it to the app menu. It works on Debian 12, Ubuntu 22.04 and newer. Each release also has the app as a zip file for Windows and as an archive for other Linux systems, both with chook inside, so unpacking is enough.
+- The desktop app shows the chicken icon on Windows too: in Explorer, on the taskbar and in the Start menu.
+
 - The animation at the top of the README is new: it shows the helper panel, watching and talking to a helper, `/workspaces`, the memory and the coloured status line.
 - The line under the banner, and a workspace's details in `/workspaces`, now show your home folder as `~` (`root ~/projects/app`), which is shorter and keeps your user name off screenshots.
 - Windows: helper agents work now. Before, they could not start at all (git said "could not create work tree dir ... Invalid argument"), because chook handed git folder names in a special Windows form (`\\?\D:\...`) that git cannot use. Folder names also show up in their normal form everywhere now, for example in the line under the banner.
