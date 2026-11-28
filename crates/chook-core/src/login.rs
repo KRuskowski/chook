@@ -743,7 +743,7 @@ const YELLOW: Style =
   Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
 
 /// Runs blocking terminal input without stalling the async runtime.
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
   use tokio::runtime::{Handle, RuntimeFlavor};
   match Handle::try_current() {
     Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
