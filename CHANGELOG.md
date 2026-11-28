@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The desktop app's status line no longer says "working…": the conversation already shows the pecking chick while chook works. When the sidebar is open and the line gets too long, the least important parts (tokens first) give way instead of running under the sidebar.
 - The desktop app asks before a change right in the conversation now, on a card with the change and a button for each answer, instead of in a dialog that covers everything. The keys y, s, p, n and d still answer it. Long changes are folded; "Show all" unfolds them. Saying no with a reason, and confirming a rule that allows a change from now on, also happen on the card.
 - The desktop app has one button next to the message field instead of two: Send while chook waits for you, Stop while it works. The button changes with a small animation. Esc still stops.
 - In the desktop app, the model, the effort and the mode are chosen right where they are shown, on the status line: a click opens a small menu just above it. The effort is a row of levels you can click, drag along or move through with the arrow keys; each change applies at once. Saved conversations open in a small menu under their button at the top.

@@ -445,6 +445,54 @@ fn the_status_line_counts_helpers() {
 }
 
 #[test]
+fn the_status_line_leaves_working_to_the_conversation() {
+  let mut app = ready();
+  app.pump([event(
+    json!({"type": "status_changed", "model": "a", "provider": "p",
+           "mode": "ask", "tools": true, "busy": true, "helpers": []}),
+  )]);
+  assert!(app.model.busy());
+  let line = view::status_line(&app.model, &app.theme);
+  assert!(!line.text().contains("working"), "{}", line.text());
+}
+
+#[test]
+fn the_status_line_gives_way_beside_the_sidebar() {
+  let mut app = ready();
+  app.pump([event(
+    json!({"type": "status_changed", "model": "a", "provider": "p",
+           "mode": "ask", "tools": true, "busy": false,
+           "helpers": ["docs", "tests"]}),
+  )]);
+  let all = view::status_pieces(&app.model, &app.theme);
+  let actions = |ps: &[view::StatusPiece]| -> Vec<&'static str> {
+    ps.iter().filter_map(|p| p.action).collect()
+  };
+  assert!(
+    actions(&all).contains(&"status:helpers"),
+    "{:?}",
+    actions(&all)
+  );
+  let roomy = view::fit_status(
+    view::status_pieces(&app.model, &app.theme),
+    10_000.0,
+    20.0,
+    12.5,
+  );
+  assert_eq!(actions(&roomy), actions(&all));
+  let tight = view::fit_status(
+    view::status_pieces(&app.model, &app.theme),
+    120.0,
+    20.0,
+    12.5,
+  );
+  let kept = actions(&tight);
+  assert!(!kept.contains(&"status:helpers"), "{kept:?}");
+  assert!(kept.contains(&"status:model"), "{kept:?}");
+  assert!(kept.contains(&"status:mode"), "{kept:?}");
+}
+
+#[test]
 fn the_note_form_works_with_the_keyboard() {
   let mut app = ready();
   let mut clip = MemoryClipboard::new();

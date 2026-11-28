@@ -974,15 +974,50 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       tip,
     ));
   }
-  if m.busy() {
-    out.push(plain(Rich::new().add("working…", c.info)));
-  }
   out
 }
 
+/// Status pieces in the order they give way when the line does not fit
+/// beside the sidebar: the model, its effort and the mode stay longest.
+const STATUS_DROP_ORDER: [&str; 6] = [
+  "status:tokens",
+  "status:notes",
+  "status:helpers",
+  "status:cost",
+  "status:sandbox",
+  "status:budget",
+];
+
+/// Leaves out the least important status pieces until the rest fit in
+/// `room` pixels, so the line never runs under the sidebar.
+pub fn fit_status(
+  mut pieces: Vec<StatusPiece>,
+  room: f32,
+  gap_w: f32,
+  size: f32,
+) -> Vec<StatusPiece> {
+  let width = |ps: &[StatusPiece]| -> f32 {
+    let labels: f32 = ps
+      .iter()
+      .map(|p| match p.rich.clone().label(size) {
+        Widget::Label { width, .. } => width,
+        _ => 0.0,
+      })
+      .sum();
+    labels + gap_w * ps.len().saturating_sub(1) as f32
+  };
+  for action in STATUS_DROP_ORDER {
+    if width(&pieces) <= room {
+      break;
+    }
+    pieces.retain(|p| p.action != Some(action));
+  }
+  pieces
+}
+
 /// The status line as one row: each piece a label, the ones with an
-/// action over a transparent button (tooltip, click). While a turn runs
-/// the last piece is the pecking chick.
+/// action over a transparent button (tooltip, click). Whether chook is
+/// at work shows in the conversation (the pecking chick), not here.
 pub fn status_bar(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
@@ -996,22 +1031,10 @@ pub fn status_bar(app: &App) -> Widget {
   let mut buttons = Vec::new();
   let mut spots = Vec::new();
   let mut x = 0.0;
-  let busy = app.model.busy();
-  for (i, piece) in status_pieces(&app.model, theme).into_iter().enumerate() {
-    let mut rich = piece.rich;
-    if busy && piece.action.is_none() && rich.text() == "working…" {
-      // The chick pecks while chook works.
-      let step = app.step();
-      rich = Rich::new()
-        .bold(motion::chick(step), pal().khaki)
-        .add(" ", c.text)
-        .append(motion::shimmer(
-          "working…",
-          step % 14,
-          mix(c.info, c.background, 0.25),
-          c.text,
-        ));
-    }
+  let room = app.size.x - sidebar_width(app) - 28.0;
+  let pieces = fit_status(status_pieces(&app.model, theme), room, gap_w, size);
+  for (i, piece) in pieces.into_iter().enumerate() {
+    let rich = piece.rich;
     if i > 0 {
       let mut g = gap.clone();
       if let Widget::Label { x: gx, .. } = &mut g {
