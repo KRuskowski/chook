@@ -1,0 +1,4 @@
+// Windows resources of chook-gui.exe, compiled by gui/build.rs
+// (embed-resource). Paths are relative to this file. The icon is the first
+// one in the file, so Explorer, the taskbar and shortcuts show it.
+1 ICON "../icons/chook.ico"

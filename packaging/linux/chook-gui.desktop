@@ -7,5 +7,5 @@ Exec=chook-gui %f
 Icon=chook
 Terminal=false
 StartupWMClass=chook-gui
-Categories=Development;Utility;
+Categories=Utility;
 Keywords=AI;LLM;chat;OpenAI;assistant;agent;

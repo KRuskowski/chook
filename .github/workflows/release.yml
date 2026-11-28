@@ -4,7 +4,8 @@
 #
 # The build runs the same scripts as a local release build:
 #   scripts/install-release-tools.sh   pinned cargo-zigbuild, cargo-deb, zig
-#   scripts/release.sh                 everything in dist/, SHA256SUMS
+#   scripts/release.sh                 everything in dist/, SHA256SUMS,
+#                                      chook and the desktop app (gui/)
 #   scripts/test-deb.sh                apt install/remove in containers
 #   scripts/test-msi.ps1               silent install/upgrade/uninstall
 #   scripts/release-notes.sh           the CHANGELOG.md section
@@ -49,8 +50,11 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
       - run: scripts/install-release-tools.sh
       - run: scripts/release.sh
-      - name: Test the amd64 Debian package
-        run: scripts/test-deb.sh dist/chook_*_amd64.deb
+      # chook-gui's package is installed together with chook's.
+      - name: Test the amd64 Debian packages
+        run: >-
+          scripts/test-deb.sh dist/chook_*_amd64.deb
+          dist/chook-gui_*_amd64.deb
       - name: Build an older MSI for the upgrade test
         env:
           CHOOK_MSI_VERSION: "0.0.1"

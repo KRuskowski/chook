@@ -8,13 +8,19 @@
 #   chook-<version>-x86_64-windows.zip     chook.exe (MinGW, UCRT)
 #   chook_<version>-1_amd64.deb            Debian/Ubuntu package
 #   chook_<version>-1_arm64.deb            Debian/Ubuntu package (arm64)
-#   chook-<version>-x86_64.msi             Windows installer
+#   chook-<version>-x86_64.msi             Windows installer, with the
+#                                          desktop app
+#   chook-gui_<version>-1_amd64.deb        desktop app, Debian/Ubuntu
+#   chook-gui-<version>-x86_64-linux.tar.gz
+#                                          desktop app (glibc) and chook
+#   chook-gui-<version>-x86_64-windows.zip desktop app and chook.exe
 #   SHA256SUMS
 #
-# Each archive also carries the man page, shell completions (bash, zsh,
-# fish, PowerShell), README.md, CHANGELOG.md and LICENSE. The packages are
-# built by scripts/package-deb.sh and scripts/package-msi.sh; the GitHub
-# release workflow runs this same script.
+# Each chook archive also carries the man page, shell completions (bash,
+# zsh, fish, PowerShell), README.md, CHANGELOG.md and LICENSE. The
+# packages are built by scripts/package-deb.sh, scripts/package-msi.sh and
+# scripts/package-gui.sh (the desktop app in gui/, whose version must be
+# chook's); the GitHub release workflow runs this same script.
 #
 # All targets are cross-compiled with cargo-zigbuild, which uses Zig as the
 # C compiler and linker, so no musl or MinGW toolchain has to be installed.
@@ -22,7 +28,8 @@
 #
 #   scripts/install-release-tools.sh
 #
-# The MSI also needs Docker, or wixl (msitools) on PATH.
+# The MSI also needs Docker, or wixl (msitools) on PATH; the desktop app's
+# packages need dpkg-deb, readelf and objdump.
 #
 # Usage: scripts/release.sh
 
@@ -46,11 +53,7 @@ linux_archive() {
   local target="$2"
   stage_common "dist/${name}"
   cp "target/${target}/release/chook" "dist/${name}/chook"
-  find "dist/${name}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
-  tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
-    --mtime="@${SOURCE_DATE_EPOCH}" -cf - "${name}" \
-    | gzip -n -9 > "dist/${name}.tar.gz"
-  rm -rf "dist/${name}"
+  pack_tar_gz "${name}"
 }
 
 # Writes dist/$1.zip with chook.exe.
@@ -58,20 +61,20 @@ windows_archive() {
   local name="$1"
   stage_common "dist/${name}"
   cp "target/${WINDOWS_TARGET}/release/chook.exe" "dist/${name}/"
-  find "dist/${name}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
-  (
-    cd dist
-    find "${name}" -print | LC_ALL=C sort | zip -q -X -9 "${name}.zip" -@
-  )
-  rm -rf "dist/${name}"
+  pack_zip "${name}"
 }
 
 main() {
   enter_repo
-  require cargo cargo-zigbuild cargo-deb zig tar gzip zip sha256sum
+  require cargo cargo-zigbuild cargo-deb zig tar gzip zip sha256sum \
+    dpkg-deb readelf objdump
 
   local version
   version="$(crate_version)"
+  if [[ "$(gui_version)" != "${version}" ]]; then
+    die "gui/Cargo.toml has version $(gui_version), chook ${version};" \
+      "release both with the same version"
+  fi
   rm -rf dist
   mkdir -p dist
 
@@ -87,6 +90,7 @@ main() {
   windows_archive "chook-${version}-x86_64-windows"
   scripts/package-deb.sh "${LINUX_TARGET}" "${LINUX_ARM_TARGET}"
   scripts/package-msi.sh
+  scripts/package-gui.sh deb tarball windows
 
   (
     cd dist

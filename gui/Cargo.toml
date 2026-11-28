@@ -32,6 +32,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 
+[build-dependencies]
+# As in the root workspace: the icon in chook-gui.exe (build.rs).
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 gloomy-driver = { git = "https://github.com/KRuskowski/gloomy", rev = "5de7820a63580a78aab333eca89d18c148af057f" }
 

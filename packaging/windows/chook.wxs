@@ -10,9 +10,10 @@
     msiexec /i chook.msi /qn ALLUSERS=1   per machine (elevated), into
                                           %ProgramFiles%\chook
 
-  The install folder is appended to the PATH of the same scope, and a
-  "chook" entry goes into the Start menu of the same scope; uninstalling
-  removes both.
+  The install folder, with chook.exe and the desktop app chook-gui.exe, is
+  appended to the PATH of the same scope. Two entries go into the Start
+  menu of the same scope: "chook" (the terminal program) and "chook
+  desktop" (the app). Uninstalling removes all of it.
 
   NEVER change the UpgradeCode: it ties all versions together so that a
   newer MSI replaces an older one (MajorUpgrade). Keep the component GUIDs
@@ -72,6 +73,16 @@
                      Guid="449B0AF0-9D59-4C0E-905E-D4C79688E532">
             <File Id="ChookExe" Name="chook.exe" KeyPath="yes"
                   Source="$(var.StageDir)/chook.exe"/>
+          </Component>
+          <!--
+            The desktop app. It starts the chook.exe next to it. Added in
+            0.1.0 as a component of its own, so the GUIDs of the others
+            stay as they were.
+          -->
+          <Component Id="ChookGuiExe" Win64="yes"
+                     Guid="E3C7E961-FE43-4456-9906-C317741BB6C7">
+            <File Id="ChookGuiExe" Name="chook-gui.exe" KeyPath="yes"
+                  Source="$(var.StageDir)/chook-gui.exe"/>
           </Component>
           <Component Id="Docs" Win64="yes"
                      Guid="82028EF8-3EFE-4F1F-9F5B-77BD55E7196E">
@@ -152,16 +163,36 @@
           <RegistryValue Root="HKMU" Key="Software\chook" Name="StartMenu"
                          Type="integer" Value="1" KeyPath="yes"/>
         </Component>
+        <!--
+          The desktop app's entry starts chook-gui.exe directly: it is a
+          window program, no console opens. Its own component with its own
+          registry key path, following the same rules as StartMenu above
+          (HKMU, one component for both scopes, the cached chook.ico),
+          because StartMenu must keep its GUID and therefore its contents.
+          No working directory: the app asks for the project folder.
+        -->
+        <Component Id="StartMenuGui" Win64="yes"
+                   Guid="80F80AB1-8464-432A-9B0B-68F854CDE9BB">
+          <Shortcut Id="StartMenuGui" Name="chook desktop"
+                    Description="Chat with AI models in a window"
+                    Target="[INSTALLDIR]chook-gui.exe"
+                    Icon="chook.ico" IconIndex="0"/>
+          <RegistryValue Root="HKMU" Key="Software\chook"
+                         Name="StartMenuGui" Type="integer" Value="1"
+                         KeyPath="yes"/>
+        </Component>
       </Directory>
     </Directory>
 
     <Feature Id="Main" Title="chook" Level="1">
       <ComponentRef Id="ChookExe"/>
+      <ComponentRef Id="ChookGuiExe"/>
       <ComponentRef Id="Docs"/>
       <ComponentRef Id="PsCompletion"/>
       <ComponentRef Id="PathUser"/>
       <ComponentRef Id="PathMachine"/>
       <ComponentRef Id="StartMenu"/>
+      <ComponentRef Id="StartMenuGui"/>
     </Feature>
   </Product>
 </Wix>
