@@ -330,9 +330,13 @@ pub async fn login(
       format!("Key saved to {} (only you can read it).", place.location())
     }
     Place::File(_) => format!(
-      "Key saved to {} (only you can read it; no system keyring is \
-       running).",
-      place.location()
+      "Key saved to {} (only you can read it; {}).",
+      place.location(),
+      if cfg!(windows) {
+        "the Windows Credential Manager cannot be reached in this session"
+      } else {
+        "no system keyring is running"
+      }
     ),
   });
   let mut fields: Vec<(&str, String)> = Vec::new();

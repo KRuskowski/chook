@@ -17,6 +17,10 @@
 //! address in the environment there is no check at all, so libdbus never
 //! tries to launch a bus either.
 //!
+//! On Windows, a session that cannot reach the Credential Manager (an ssh
+//! login with a key, a service) is treated the same way as a Linux session
+//! without a Secret Service: see [`unreachable_store`].
+//!
 //! The `key_store` setting picks the place: `auto` (the default) as
 //! described, `keyring` for the credential store only, `file` for files
 //! only. Reading looks in the keyring first and then in the file, so a key
@@ -103,6 +107,25 @@ pub fn use_keyring(
        the session bus ({SECRETS_NAME} has no owner). chook does not start \
        one; unlock or start your keyring (GNOME Keyring, KWallet, \
        KeePassXC), or set key_store = \"file\""
+    )),
+  }
+}
+
+/// The decision when this system's built-in store cannot be reached in
+/// this session. Windows refuses the Credential Manager to logons without
+/// stored credentials (`ERROR_NO_SUCH_LOGON_SESSION`): an ssh login with a
+/// key, a service, a task that runs without saving the password. That is
+/// like a Linux session without a Secret Service: `auto` uses the key
+/// file, `keyring` cannot work.
+pub fn unreachable_store(mode: Mode) -> Result<bool, String> {
+  match mode {
+    Mode::File | Mode::Auto => Ok(false),
+    Mode::Keyring => Err(format!(
+      "key_store = \"keyring\" is set, but the {} cannot be reached in \
+       this session (Windows does not offer it after an ssh login with a \
+       key, for example); log in with your password, or set key_store = \
+       \"file\"",
+      keyring_name()
     )),
   }
 }
@@ -221,6 +244,9 @@ impl Store {
     match self.probe {
       Probe::Never => use_keyring(self.mode, false, || false),
       Probe::System => {
+        if self.mode != Mode::File && !system::reachable() {
+          return unreachable_store(self.mode);
+        }
         use_keyring(self.mode, cfg!(any(windows, target_os = "macos")), || {
           system::running()
         })
@@ -427,6 +453,27 @@ mod system {
     false
   }
 
+  /// Whether the Credential Manager can be used in this session: reading
+  /// an entry that does not exist says "not found" where it can, and
+  /// `ERROR_NO_SUCH_LOGON_SESSION` (`NoStorageAccess`) where it cannot.
+  /// Asked once per process.
+  #[cfg(windows)]
+  pub fn reachable() -> bool {
+    static REACHABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REACHABLE.get_or_init(|| {
+      let probe = keyring::Entry::new(SERVICE, "chook-probe")
+        .and_then(|e| e.get_password());
+      !matches!(probe, Err(keyring::Error::NoStorageAccess(_)))
+    })
+  }
+
+  /// Elsewhere the store is either there or, on Linux, asked about with
+  /// [`running`].
+  #[cfg(not(windows))]
+  pub fn reachable() -> bool {
+    true
+  }
+
   /// Whether `account` has an entry, without unlocking anything.
   #[cfg(target_os = "linux")]
   pub fn exists(account: &str) -> bool {
@@ -572,6 +619,15 @@ mod tests {
     assert_eq!(use_keyring(Mode::Keyring, false, || true), Ok(true));
     let err = use_keyring(Mode::Keyring, false, || false).unwrap_err();
     assert!(err.contains("no Secret Service is running"), "{err}");
+    assert!(err.contains("key_store = \"file\""), "{err}");
+  }
+
+  #[test]
+  fn an_unreachable_credential_manager_means_the_key_file() {
+    assert_eq!(unreachable_store(Mode::Auto), Ok(false));
+    assert_eq!(unreachable_store(Mode::File), Ok(false));
+    let err = unreachable_store(Mode::Keyring).unwrap_err();
+    assert!(err.contains("cannot be reached"), "{err}");
     assert!(err.contains("key_store = \"file\""), "{err}");
   }
 
