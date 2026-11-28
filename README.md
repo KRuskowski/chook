@@ -216,11 +216,23 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/copy` | copy the last answer to the clipboard |
 | `/mode` | how much the model may do without asking (Shift+Tab steps through the modes) |
 | `/permissions` | what the model may do: classes, rules and their sources; change a class for this session |
+| `/helpers` | this session's helper agents: state, what they do, tokens, cost, time |
+| `/watch <name>` | watch a helper live and talk to it; `/main` goes back |
 | `/help` | list all commands |
 
 Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the box for you to send. Up and Down bring back earlier messages, Ctrl+R searches them, Tab completes commands and model names, Ctrl+C empties the box, Ctrl+L clears the screen, and Ctrl+D leaves.
 
-There is some poultry: a chick hatches when the chat starts and leaves a chicken fact under the banner, a small chicken in the status line dozes off when you leave it alone, cheers when an answer arrives and concentrates (`(ò>`) at effort `xhigh` and `max`, helper agents are counted as chicks, and `/cluck` has a chicken fact. Set `fun = false` in the settings file (or `CHOOK_ANIMATIONS=off`) to keep it all quiet. `CHOOK_SEED=1` makes the silly words and facts repeat the same way every run, for demos and recordings.
+When the model starts [helper agents](docs/subagents.md), a panel under the status line lists them, one row each: a coloured dot for its state, its short name, what it does right now, its tokens and cost, and how long it has run. Pick one and you see its work live, in a view of its own, and what you type goes to it:
+
+| Key | What it does |
+|---|---|
+| Alt+↓, Alt+↑ (or Ctrl+↓, Ctrl+↑) | select a helper in the panel; Enter watches it, `c` cancels it, `m` merges, `d` drops, `r` renames |
+| Alt+1 … Alt+9 | watch helper 1 to 9 |
+| Alt+0, or Esc on an empty box | back to the main agent; its conversation is just as you left it |
+
+This also works while the main agent is busy waiting for its helpers. A helper that needs your yes (because of an `ask` rule) asks you in the chat, with its name in front. [docs/tui.md](docs/tui.md) describes the screen, all keys and the helper views.
+
+There is some poultry: a chick hatches when the chat starts and leaves a chicken fact under the banner, a small chicken in the status line dozes off when you leave it alone, cheers when an answer arrives and concentrates (`(ò>`) at effort `xhigh` and `max`, helper agents are counted as chicks (and peck away in the helper panel while they work), and `/cluck` has a chicken fact. Set `fun = false` in the settings file (or `CHOOK_ANIMATIONS=off`) to keep it all quiet. `CHOOK_SEED=1` makes the silly words and facts repeat the same way every run, for demos and recordings.
 
 When the output is not a terminal (piped into a file or another program), answers are printed exactly as before: plain text, no margins, no markers.
 

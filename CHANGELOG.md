@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The chat's screen has a fixed order now: the conversation at the top, then the input box, then the status line with what the session costs, and under it a new panel with your helper agents, one row each: a coloured dot for its state, its short name, what it is doing right now, the tokens and money it has used, and how long it has been at it. While a helper works, a little chick pecks in its row. The panel takes no space when there are no helpers, and never more than six rows.
+- Watch a helper and talk to it: press Alt+1 (Alt+2, …) or pick it in the panel with Alt+↓ and Enter, or type `/watch login`. The window then shows everything that helper has done so far and follows it live; what you type goes to that helper, and it answers as soon as it is done with its current step. Alt+0, Esc or `/main` bring you back to your own conversation, exactly as you left it. This works even while the main assistant is busy waiting for its helpers, and the panel always shows what the main assistant is doing.
+- From the panel you can also stop a helper (`c`), review and merge its work (`m`), delete its workspace (`d`, asks first) and give it a new name (`r`). New commands: `/helpers` lists this session's helpers, `/cancel NAME` stops one, `/nick NAME NEW` renames one.
+- Helpers can now ask you: when a rule in your settings says a change needs your yes, a helper used to skip it. Now the question comes to you in the chat, with the helper's name in front, and the helper carries on with your answer. The helper panel and the status line show who is waiting for you.
+- The status line has more colour: what the session cost so far and the last answer's tokens now stand out from the rest.
+- For programs that drive chook (see docs/protocol.md): they can now answer helpers' questions themselves and rename helpers.
+- When the helper panel is on screen, the moving helper lines in the conversation are left out (the panel shows the same); the line saying that a helper finished is still printed.
+
 - chook can now be driven by other programs: `chook serve --stdio` offers everything the chat does (asking questions, answers as they are written, approving changes, switching models and modes, resuming conversations) to a program that talks to it. This is the groundwork for a desktop app. It is protected like chook in the terminal: on Linux it can only reach the project folder it works in.
 - Helper agents can now get a short name from the model, such as "login" or "docs". The name shows up in the helper's line while it works, and the model can use it to check on the helper and look at its work.
 - Helpers now report everything they do while they work, and can be sent further instructions while they run. The chat does not show this yet, apart from the helper's line; it is the groundwork for watching helpers live and talking to them.

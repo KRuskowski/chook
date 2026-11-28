@@ -29,6 +29,12 @@ pub struct Status {
   /// Tokens and time of the last answer (`last 211→108 · 1.5s`); the
   /// first thing left out when space is short.
   pub last: Option<String>,
+  /// The main agent is working on a turn.
+  pub busy: bool,
+  /// The helper whose view is open (`watching login`); shown first.
+  pub viewing: Option<String>,
+  /// Somebody waits for an approval: `login asks · Alt+1`.
+  pub badge: Option<String>,
 }
 
 /// One part of the line: the order in which it is left out when the line
@@ -67,7 +73,14 @@ impl Status {
   /// The parts in display order.
   fn parts(&self, t: &Theme) -> Vec<Part> {
     let part = |rank, style, text: String| Part { rank, style, text };
-    let mut parts = vec![part(10, t.heading, self.model.clone())];
+    let mut parts = Vec::new();
+    if let Some(name) = &self.viewing {
+      parts.push(part(12, t.heading.bold(), format!("watching {name}")));
+    }
+    if let Some(badge) = &self.badge {
+      parts.push(part(11, t.inline_code.bold(), badge.clone()));
+    }
+    parts.push(part(10, t.heading, self.model.clone()));
     if let Some(e) = self.effort {
       parts.push(part(9, crate::theme::effort_style(e, t), e.meter()));
     }
@@ -94,10 +107,11 @@ impl Status {
       ));
     }
     if let Some(cost) = self.session_cost {
-      parts.push(part(3, t.dim, format!("session {}", format_cost(cost))));
+      let text = format!("session {}", format_cost(cost));
+      parts.push(part(3, t.inline_code, text));
     }
     if let Some(last) = &self.last {
-      parts.push(part(0, t.dim, last.clone()));
+      parts.push(part(0, t.quote, last.clone()));
     }
     parts
   }
@@ -165,6 +179,7 @@ mod tests {
       session_cost: Some(0.0042),
       fun: false,
       last: None,
+      ..Status::default()
     }
   }
 
@@ -278,12 +293,33 @@ mod tests {
     assert!(line.contains(&colour(t.inline_code, "ask")));
     assert!(line.contains(&colour(t.list_marker, "chicks: 1")));
     assert!(line.contains(&colour(t.diff_added, "$1.50 of $50.00")));
-    assert!(line.contains(&colour(t.dim, "session $0.00420")));
+    assert!(line.contains(&colour(t.inline_code, "session $0.00420")));
     assert!(line.contains(&colour(t.dim, " · ")));
     // Colour never changes what is shown or how it is cut.
     for width in [12, 30, 60, 200] {
       assert_eq!(wrap::strip_ansi(&s.styled(width, true)), s.line(width));
     }
+  }
+
+  #[test]
+  fn the_viewed_helper_and_a_waiting_approval_come_first_and_stay() {
+    let t = theme::current();
+    let s = Status {
+      viewing: Some("login".into()),
+      badge: Some("main asks · Alt+0".into()),
+      last: Some("last 1→2 · 1s".into()),
+      ..full()
+    };
+    assert_eq!(
+      s.line(200),
+      "watching login · main asks · Alt+0 · gemini · gateway · ask · 2 \
+       helpers running · $1.50 of $50.00 · session $0.00420 · last 1→2 · 1s"
+    );
+    assert_eq!(s.line(40), "watching login · main asks · Alt+0");
+    let line = s.styled(200, true);
+    assert!(line.contains(&colour(t.heading.bold(), "watching login")));
+    assert!(line.contains(&colour(t.inline_code.bold(), "main asks · Alt+0")));
+    assert!(line.contains(&colour(t.quote, "last 1→2 · 1s")));
   }
 
   #[test]

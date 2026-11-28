@@ -190,6 +190,12 @@ impl Change<'_> {
   }
 }
 
+/// A change laid out for a terminal `columns` wide, as a string (the
+/// helper view draws it into its own transcript).
+pub fn change_text(change: &Change, columns: usize, colors: bool) -> String {
+  render_change_layout(change, columns, colors)
+}
+
 /// ` ● edit_file calc.py`, `   ⎿ Edit calc.py (+1 -1)` and the diff
 /// indented below, its long lines cut at the edge.
 fn render_change_layout(

@@ -276,7 +276,7 @@ pub fn format_cost(usd: f64) -> String {
 
 /// `model · 71→30 tokens · 64 cached · $0.00002 · 2.3s · $1.50 of $50.00
 /// used`. `budget` already includes this turn's cost.
-fn footer_text(
+pub fn footer_text(
   model: &str,
   usage: &Usage,
   budget: &Budget,
