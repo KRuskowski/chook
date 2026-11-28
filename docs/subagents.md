@@ -11,7 +11,7 @@ chook --allow spawn "the README and the CLI help disagree about the flags; \
 A typical run looks like this:
 
 ```
-agent mode · root /home/me/src/my-project · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · helpers: up to 3 at once · gemini · each locked in with Landlock
+agent mode · root ~/src/my-project · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · helpers: up to 3 at once · gemini · each locked in with Landlock
 ✓ started helper my-project-fix-readme
 ✓ started helper my-project-fix-help
 ◝ my-project-fix-readme (gemini) working… 41s
@@ -135,7 +135,7 @@ A helper applies its changes without asking: it works on a copy, and you review 
 
 On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or the record of its workspace (a helper with several repositories can reach the copy `workspace.json` in its folder, which chook does not trust).
 
-Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there.
+Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there (see [windows.md](windows.md) for Windows).
 
 Not confined anywhere: the supervisor itself. With `network = "provider"`, helpers, like your session, can open TCP connections only to the provider's port.
 

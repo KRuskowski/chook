@@ -89,7 +89,7 @@ A conversation is limited to 30 rounds of tool calls per question. After that ch
 3. **Landlock on Linux** locks the whole process into the folder, chook's data folder and the extra folders, forbids starting programs, and with `network = "provider"` limits TCP connections to the provider's port. The startup line says how much of it holds:
 
    ```
-   agent mode · root /home/me/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
+   agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
    ```
 
 4. **The audit log** records every call with its outcome and the rule (or mode) that decided it.
@@ -100,7 +100,7 @@ Because of the lock, a few things go through the *supervisor*, a second chook pr
 
 ## Windows and macOS
 
-Landlock exists only on Linux. On Windows and macOS the modes, rules, path checks, approvals and the audit log work the same; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted.
+Landlock exists only on Linux. On Windows and macOS the modes, rules, path checks, approvals and the audit log work the same; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted. [windows.md](windows.md) has the details for Windows.
 
 ## In the interactive chat
 

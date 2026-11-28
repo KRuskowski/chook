@@ -69,8 +69,8 @@ pub fn collect_with(
   }
   candidates.push((root.join(FILE_NAME), Trust::Repository));
   candidates.push((root.join(".chook/instructions.md"), Trust::Repository));
-  let root_canon = std::fs::canonicalize(root).unwrap_or(root.to_path_buf());
-  let cwd_canon = std::fs::canonicalize(cwd).unwrap_or(cwd.to_path_buf());
+  let root_canon = crate::paths::canonical(root).unwrap_or(root.to_path_buf());
+  let cwd_canon = crate::paths::canonical(cwd).unwrap_or(cwd.to_path_buf());
   if let Ok(rel) = cwd_canon.strip_prefix(&root_canon) {
     let mut dir = root_canon.clone();
     for part in rel.components() {
@@ -145,7 +145,7 @@ mod tests {
   #[test]
   fn collects_in_order_with_trust_and_limits() {
     let temp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let base = crate::paths::canonical(temp.path()).unwrap();
     let user = base.join("cfg");
     let root = base.join("repo");
     let cwd = root.join("src/memory");

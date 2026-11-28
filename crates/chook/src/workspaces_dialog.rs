@@ -467,7 +467,8 @@ fn print_details(w: &WorkspaceInfo) {
     text.push('\n');
   }
   if let Some(p) = &w.path {
-    text.push_str(&ui::paint(DIM, &format!("folder: {p}"), colors));
+    let shown = chook_core::config::tilde(std::path::Path::new(p));
+    text.push_str(&ui::paint(DIM, &format!("folder: {shown}"), colors));
     text.push('\n');
   }
   ui::print_text(text.trim_end(), "  ");

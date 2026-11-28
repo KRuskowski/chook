@@ -157,7 +157,7 @@ impl Sandbox {
   /// Locks the tools into `root`, which must be an existing folder.
   pub fn new(root: impl AsRef<Path>, access: Access) -> io::Result<Sandbox> {
     let given = root.as_ref();
-    let root = fs::canonicalize(given)?;
+    let root = crate::paths::canonical(given)?;
     if !root.is_dir() {
       return Err(io::Error::other(format!(
         "{} is not a folder",
@@ -199,8 +199,8 @@ impl Sandbox {
   /// exist yet are protected by the canonical form of their folder.
   pub fn protect(mut self, paths: &[PathBuf]) -> Self {
     for p in paths {
-      let p = fs::canonicalize(p).unwrap_or_else(|_| {
-        match (p.parent().map(fs::canonicalize), p.file_name()) {
+      let p = crate::paths::canonical(p).unwrap_or_else(|_| {
+        match (p.parent().map(crate::paths::canonical), p.file_name()) {
           (Some(Ok(dir)), Some(name)) => dir.join(name),
           _ => p.clone(),
         }
@@ -478,7 +478,7 @@ impl Sandbox {
         ToolError::new(format!("Cannot access `{input}`: {e}"))
       }
     })?;
-    let canonical = fs::canonicalize(&existing).map_err(|e| {
+    let canonical = crate::paths::canonical(&existing).map_err(|e| {
       if e.kind() == io::ErrorKind::NotFound {
         ToolError::new(format!(
           "`{input}` contains a symbolic link whose target does not exist."
@@ -930,7 +930,7 @@ mod tests {
   #[test]
   fn locate_resolves_links_to_the_canonical_path() {
     let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap().join("root");
+    let root = crate::paths::canonical(dir.path()).unwrap().join("root");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/a.rs"), "x").unwrap();
     std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
@@ -957,7 +957,7 @@ mod tests {
   #[test]
   fn protected_paths_are_refused_even_inside_the_root() {
     let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
+    let root = crate::paths::canonical(dir.path()).unwrap();
     fs::create_dir(root.join("data")).unwrap();
     fs::write(root.join("config.toml"), "").unwrap();
     let sb = Sandbox::new(&root, Access::ReadWrite).unwrap().protect(&[

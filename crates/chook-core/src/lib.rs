@@ -24,6 +24,7 @@ pub mod lockdown;
 pub mod login;
 pub mod memory;
 pub mod models;
+pub mod paths;
 pub mod permissions;
 pub mod presets;
 pub mod proto;

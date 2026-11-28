@@ -64,6 +64,20 @@ def note(text):
   print(text, file=sys.stderr, flush=True)
 
 
+def ask_terminal(question):
+  """Asks on the terminal itself, so that it works with piped stdin too."""
+  if sys.platform == "win32":
+    with open("CONOUT$", "w", encoding="utf-8") as out:
+      out.write(question)
+      out.flush()
+    with open("CONIN$", "r", encoding="utf-8") as console:
+      return console.readline()
+  with open("/dev/tty", "r+", encoding="utf-8") as tty:
+    tty.write(question)
+    tty.flush()
+    return tty.readline()
+
+
 def approve(event, mode):
   """The decision for an approval request."""
   note(f"\n[approval] {event['title']}: {event['summary']}")
@@ -74,10 +88,7 @@ def approve(event, mode):
   if mode == "no":
     return "no", "declined by the reference client"
   try:
-    with open("/dev/tty", "r+", encoding="utf-8") as tty:
-      tty.write(f"{event['verb']} [y/n] ")
-      tty.flush()
-      answer = tty.readline().strip().lower()
+    answer = ask_terminal(f"{event['verb']} [y/n] ").strip().lower()
   except OSError:
     return "unavailable", None
   return ("yes", None) if answer in ("y", "yes") else ("no", None)
@@ -122,6 +133,11 @@ def run_turn(client, text, approve_mode):
 
 
 def main():
+  if sys.platform == "win32":
+    # Piped output would otherwise be in the ANSI code page, which cannot
+    # hold most of what a model writes.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
   argv = sys.argv[1:]
   serve_args = []
   if "--" in argv:

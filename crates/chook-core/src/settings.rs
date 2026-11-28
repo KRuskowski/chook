@@ -442,8 +442,8 @@ fn extra_paths(
 ) -> Result<Vec<PathBuf>> {
   let key = if write { "extra_write" } else { "extra_read" };
   let canonical_of = |p: &Path| {
-    std::fs::canonicalize(p).unwrap_or_else(|_| {
-      match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+    crate::paths::canonical(p).unwrap_or_else(|_| {
+      match (p.parent().map(crate::paths::canonical), p.file_name()) {
         (Some(Ok(dir)), Some(name)) => dir.join(name),
         _ => p.to_path_buf(),
       }
@@ -455,7 +455,7 @@ fn extra_paths(
     .flat_map(|p| [p.to_path_buf(), p.with_file_name("keys")])
     .map(|p| canonical_of(&p))
     .collect();
-  let home = dirs::home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+  let home = dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
   let mut out = Vec::new();
   for entry in list {
     let given = entry.get_ref().trim();
@@ -478,7 +478,7 @@ fn extra_paths(
       }
       return Err(fail("must be an absolute path or start with ~/".into()));
     }
-    let canonical = std::fs::canonicalize(&path)
+    let canonical = crate::paths::canonical(&path)
       .map_err(|e| fail(format!("cannot be used: {e}")))?;
     if canonical.parent().is_none() {
       return Err(fail("is the whole file system".into()));
@@ -672,7 +672,7 @@ pub fn broad_root(root: &Path) -> Option<&'static str> {
   if root.parent().is_none() {
     return Some("the whole file system");
   }
-  let home = dirs::home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+  let home = dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
   (home.as_deref() == Some(root)).then_some("your whole home folder")
 }
 
@@ -699,7 +699,7 @@ mod tests {
 
   fn dirs() -> Dirs {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
     let root = base.join("proj");
     std::fs::create_dir_all(root.join(".chook")).unwrap();
     let config = base.join("cfg").join("config.toml");

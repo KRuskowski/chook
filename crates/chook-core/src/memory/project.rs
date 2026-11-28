@@ -8,7 +8,7 @@ use super::types::{ProjectRef, WorkspaceRef};
 /// The canonical form of a folder, or the folder itself when it does not
 /// exist (a workspace that was already removed).
 pub fn canonical(path: &Path) -> PathBuf {
-  std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+  crate::paths::canonical(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The URL of the `origin` remote in the repository at `root`. Reads the

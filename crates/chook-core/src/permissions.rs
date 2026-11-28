@@ -475,7 +475,7 @@ fn matches_or_ancestor(m: &GlobMatcher, path: &str) -> bool {
 fn slashed(path: &Path) -> String {
   let text = path.to_string_lossy();
   if cfg!(windows) {
-    // Canonical paths on Windows carry the verbatim prefix `\\?\`.
+    // Canonical paths that keep the verbatim prefix `\\?\` (see paths.rs).
     let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
     text.replace('\\', "/")
   } else {
@@ -653,7 +653,7 @@ fn path_pattern(glob: &str, home: Option<&Path>) -> Result<Pattern, RuleError> {
         "`~` cannot be expanded: this system has no home folder".into(),
       ));
     };
-    let home = std::fs::canonicalize(home).unwrap_or(home.to_path_buf());
+    let home = crate::paths::canonical(home).unwrap_or(home.to_path_buf());
     let rest = glob.trim_start_matches('~').trim_start_matches('/');
     let mut text = slashed(&home);
     if !rest.is_empty() {
@@ -690,7 +690,7 @@ fn canonical_prefix(glob: &str) -> String {
   for n in (1..=literal).rev() {
     let prefix = parts[..n].join("/");
     let prefix = if prefix.is_empty() { "/" } else { &prefix };
-    if let Ok(canonical) = std::fs::canonicalize(prefix) {
+    if let Ok(canonical) = crate::paths::canonical(prefix) {
       let mut out = slashed(&canonical);
       for rest in &parts[n..] {
         if !out.ends_with('/') {
@@ -732,7 +732,7 @@ pub fn exact_glob(
     return escape_glob(rel);
   }
   if let Some(home) = home {
-    let home = std::fs::canonicalize(home).unwrap_or(home.to_path_buf());
+    let home = crate::paths::canonical(home).unwrap_or(home.to_path_buf());
     if let Ok(rest) = abs.strip_prefix(&home)
       && rest.components().next().is_some()
     {
@@ -1024,7 +1024,7 @@ mod tests {
   #[test]
   fn absolute_and_home_globs_match_absolute_paths() {
     let home = tempfile::tempdir().unwrap();
-    let home_path = std::fs::canonicalize(home.path()).unwrap();
+    let home_path = crate::paths::canonical(home.path()).unwrap();
     let notes = home_path.join("notes");
     std::fs::create_dir(&notes).unwrap();
     let r = parse_rule(
@@ -1068,7 +1068,7 @@ mod tests {
   #[test]
   fn absolute_globs_follow_links_in_their_literal_part() {
     let dir = tempfile::tempdir().unwrap();
-    let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+    let real = crate::paths::canonical(dir.path()).unwrap().join("real");
     std::fs::create_dir(&real).unwrap();
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1315,7 +1315,7 @@ mod tests {
       Policy::Ask
     );
     let home = tempfile::tempdir().unwrap();
-    let home = std::fs::canonicalize(home.path()).unwrap();
+    let home = crate::paths::canonical(home.path()).unwrap();
     let abs = home.join("proj/src/main.rs");
     assert_eq!(exact_glob(None, &abs, Some(&home)), "~/proj/src/main.rs");
     assert_eq!(

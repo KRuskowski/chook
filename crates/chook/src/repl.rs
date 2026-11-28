@@ -1953,9 +1953,8 @@ impl Repl {
         }
         Policy::Ask => {
           let question = format!("{}start a shell in {ws}?", margin());
-          use crate::login::Prompter;
           let yes = tokio::task::block_in_place(|| {
-            crate::login::Terminal.confirm(&question, true)
+            crate::approval::chat_confirm(&question, true)
           });
           if !yes.unwrap_or(false) {
             return;
@@ -1969,7 +1968,9 @@ impl Repl {
     note(format!("a shell in {ws}; leave it with exit to come back"));
     let engine = self.engine.clone();
     let name = ws.to_string();
-    match tokio::task::block_in_place(|| engine.workspace_shell(&name)) {
+    let done = tokio::task::block_in_place(|| engine.workspace_shell(&name));
+    tui::reclaim_console();
+    match done {
       Ok(path) => note(format!("back from {}", path.display())),
       Err(e) => warn(format!("{e:#}")),
     }
@@ -2432,6 +2433,13 @@ impl Repl {
   /// put back on the input line. While the sandbox lock is on, the
   /// supervisor starts the editor (chook itself may not start programs).
   async fn open_editor(&self, text: String) -> String {
+    let text = self.run_editor(text).await;
+    tui::reclaim_console();
+    text
+  }
+
+  /// The work of [`Self::open_editor`], without tidying up after it.
+  async fn run_editor(&self, text: String) -> String {
     let access = match self.engine.editor_access().await {
       Ok(a) => a,
       Err(e) => {
@@ -2451,9 +2459,8 @@ impl Repl {
         }
         Policy::Ask => {
           let question = format!("{}start your editor?", margin());
-          use crate::login::Prompter;
           let yes = tokio::task::block_in_place(|| {
-            crate::login::Terminal.confirm(&question, true)
+            crate::approval::chat_confirm(&question, true)
           });
           if !yes.unwrap_or(false) {
             return text;
@@ -2647,7 +2654,7 @@ impl crate::login::Prompter for ChatPrompter<'_> {
   }
 
   fn line(&mut self, prompt: &str) -> Result<Option<String>> {
-    crate::login::Terminal.line(&format!("{}{prompt}", margin()))
+    crate::approval::chat_line(&format!("{}{prompt}", margin()))
   }
 
   fn secret(&mut self, prompt: &str) -> Result<Option<String>> {
@@ -2655,7 +2662,7 @@ impl crate::login::Prompter for ChatPrompter<'_> {
   }
 
   fn confirm(&mut self, question: &str, default: bool) -> Result<bool> {
-    crate::login::Terminal.confirm(&format!("{}{question}", margin()), default)
+    crate::approval::chat_confirm(&format!("{}{question}", margin()), default)
   }
 
   fn say(&mut self, text: &str) {

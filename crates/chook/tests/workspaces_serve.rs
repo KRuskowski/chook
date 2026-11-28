@@ -670,8 +670,10 @@ fn a_workspace_of_two_repositories_from_spawn_to_prune() {
   let folder = home.join("ws/shop-price");
   let log = std::fs::read_to_string(folder.join(".chook/helper.log")).unwrap();
   let status = log.lines().find(|l| l.starts_with("agent mode")).unwrap();
+  // The folder is in the helper's HOME, so it is shown with `~`.
+  let sep = std::path::MAIN_SEPARATOR;
   assert!(
-    status.contains(&format!("root {}", folder.display())),
+    status.contains(&format!("root ~{sep}ws{sep}shop-price ")),
     "{status}"
   );
   if landlock_available() {

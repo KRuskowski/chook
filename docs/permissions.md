@@ -179,7 +179,7 @@ Every path the model sends is resolved first: relative paths are joined to the p
 On Linux 5.13 and later, chook asks the kernel to lock the whole process in when it starts. After that, chook itself can only read and write inside the project folder, chook's data folder and the extra folders, read the system files that HTTPS and name lookups need, and start no programs at all. Even a bug in chook or a swapped symbolic link cannot reach anything else. The startup line says how much of it holds:
 
 ```
-agent mode · root /home/me/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
+agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
 ```
 
 `landlock = false` or `--no-lockdown` switches the lock off; the path checks, modes and rules still apply.

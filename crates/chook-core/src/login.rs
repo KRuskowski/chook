@@ -330,9 +330,13 @@ pub async fn login(
       format!("Key saved to {} (only you can read it).", place.location())
     }
     Place::File(_) => format!(
-      "Key saved to {} (only you can read it; no system keyring is \
-       running).",
-      place.location()
+      "Key saved to {} (only you can read it; {}).",
+      place.location(),
+      if cfg!(windows) {
+        "the Windows Credential Manager cannot be reached in this session"
+      } else {
+        "no system keyring is running"
+      }
     ),
   });
   let mut fields: Vec<(&str, String)> = Vec::new();
@@ -739,7 +743,7 @@ const YELLOW: Style =
   Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
 
 /// Runs blocking terminal input without stalling the async runtime.
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
   use tokio::runtime::{Handle, RuntimeFlavor};
   match Handle::try_current() {
     Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {

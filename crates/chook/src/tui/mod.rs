@@ -535,6 +535,15 @@ fn set_canonical(on: bool) {
 #[cfg(not(unix))]
 fn set_canonical(_on: bool) {}
 
+/// Switches the console's escape sequences back on after another program
+/// ran on it (the editor, a shell). cmd.exe and others may switch them
+/// off on their way out, and chook's screen would then show raw codes.
+/// Nothing to do elsewhere.
+pub fn reclaim_console() {
+  #[cfg(windows)]
+  let _ = enable_ansi_support::enable_ansi_support();
+}
+
 /// The next key or paste within `timeout`; None when nothing came.
 fn next_event(timeout: Duration) -> io::Result<Option<Event>> {
   if !event::poll(timeout)? {

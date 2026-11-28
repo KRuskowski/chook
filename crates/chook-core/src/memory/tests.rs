@@ -26,7 +26,7 @@ struct Fixture {
 impl Fixture {
   fn new() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let base = crate::paths::canonical(temp.path()).unwrap();
     let db = base.join("data/memory");
     Fixture {
       _temp: temp,

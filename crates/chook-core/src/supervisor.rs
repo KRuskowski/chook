@@ -1949,9 +1949,37 @@ fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
   })
 }
 
-#[cfg(not(unix))]
+/// Windows: the editor on the console, like the shell (see
+/// [`console_stdio`]); the supervisor's own stdin and stdout are its pipes
+/// to chook.
+#[cfg(windows)]
+fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
+  crate::editor::edit_with(editor, text, console_stdio)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
   crate::editor::edit(editor, text)
+}
+
+/// Connects `cmd` to the console: stdin to `CONIN$`, stdout and stderr to
+/// `CONOUT$`. Both are opened for reading and writing: a program asks the
+/// console where its cursor is and how its input is set up through these
+/// handles, and that needs read access. With write access only, cmd.exe
+/// got no answer and wrote its prompt and its echo over earlier lines.
+#[cfg(windows)]
+fn console_stdio(cmd: &mut Command) -> std::io::Result<()> {
+  let open = |name: &str| {
+    std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open(name)
+  };
+  cmd
+    .stdin(Stdio::from(open("CONIN$")?))
+    .stdout(Stdio::from(open("CONOUT$")?))
+    .stderr(Stdio::from(open("CONOUT$")?));
+  Ok(())
 }
 
 /// The user's own shell (`$SHELL`, else `/bin/sh`) in `dir`, on the
@@ -1986,26 +2014,23 @@ fn shell_on_terminal(dir: &Path) -> Result<()> {
 }
 
 /// Windows: `%COMSPEC%` (else `cmd.exe`) in `dir`, on the console.
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn shell_on_terminal(dir: &Path) -> Result<()> {
-  let open = |name: &str, write: bool| {
-    std::fs::OpenOptions::new()
-      .read(!write)
-      .write(write)
-      .open(name)
-      .context("there is no console for a shell")
-  };
   let shell = std::env::var_os("COMSPEC")
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| "cmd.exe".into());
-  Command::new(&shell)
-    .current_dir(dir)
-    .stdin(Stdio::from(open("CONIN$", false)?))
-    .stdout(Stdio::from(open("CONOUT$", true)?))
-    .stderr(Stdio::from(open("CONOUT$", true)?))
+  let mut cmd = Command::new(&shell);
+  cmd.current_dir(dir);
+  console_stdio(&mut cmd).context("there is no console for a shell")?;
+  cmd
     .status()
     .with_context(|| format!("cannot start {}", Path::new(&shell).display()))?;
   Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn shell_on_terminal(_dir: &Path) -> Result<()> {
+  bail!("starting a shell is not supported on this system")
 }
 
 /// Keeps a login: the key in the key store, the settings in the user

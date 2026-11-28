@@ -397,7 +397,7 @@ pub fn repo_set(
   }
   for entry in listed {
     let path = repo_entry(root, entry)?;
-    let path = std::fs::canonicalize(&path).with_context(|| {
+    let path = crate::paths::canonical(&path).with_context(|| {
       format!(
         "[workspace] repos: `{entry}` ({}) does not exist",
         path.display()
@@ -420,7 +420,7 @@ pub fn repo_set(
           .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
           .map(|e| e.path())
           .filter(|p| is_repo(p))
-          .filter_map(|p| std::fs::canonicalize(p).ok())
+          .filter_map(|p| crate::paths::canonical(p).ok())
           .collect()
       })
       .unwrap_or_default();
@@ -524,7 +524,7 @@ pub struct Workspaces {
 impl Workspaces {
   /// A project that is one git repository; see [`Workspaces::open_with`].
   pub fn open(root: &Path, dir: &Path) -> Result<Workspaces> {
-    let canonical = std::fs::canonicalize(root)
+    let canonical = crate::paths::canonical(root)
       .with_context(|| format!("cannot find {}", root.display()))?;
     let repos = vec![RepoSpec {
       name: project_name(&canonical),
@@ -541,11 +541,11 @@ impl Workspaces {
     dir: &Path,
     repos: Vec<RepoSpec>,
   ) -> Result<Workspaces> {
-    let root = std::fs::canonicalize(root)
+    let root = crate::paths::canonical(root)
       .with_context(|| format!("cannot find {}", root.display()))?;
     std::fs::create_dir_all(dir)
       .with_context(|| format!("cannot create {}", dir.display()))?;
-    let dir = std::fs::canonicalize(dir)
+    let dir = crate::paths::canonical(dir)
       .with_context(|| format!("cannot find {}", dir.display()))?;
     if repos.is_empty() {
       bail!("the project has no git repository for helpers");
@@ -556,7 +556,7 @@ impl Workspaces {
       if checked.iter().any(|r| r.name == repo.name) {
         bail!("two repositories are called `{}`", repo.name);
       }
-      let path = std::fs::canonicalize(&repo.path)
+      let path = crate::paths::canonical(&repo.path)
         .with_context(|| format!("cannot find {}", repo.path.display()))?;
       is_repo_top(&path)?;
       checked.push(RepoSpec {
@@ -853,8 +853,8 @@ pub fn git_version() -> Result<String> {
 pub fn is_repo_top(dir: &Path) -> Result<()> {
   let top = git(dir, Trust::Root, &["rev-parse", "--show-toplevel"])
     .map_err(|_| anyhow!("{} is not a git repository", dir.display()))?;
-  let top = std::fs::canonicalize(&top).unwrap_or_else(|_| top.into());
-  let dir = std::fs::canonicalize(dir)?;
+  let top = crate::paths::canonical(&top).unwrap_or_else(|_| top.into());
+  let dir = crate::paths::canonical(dir)?;
   if top != dir {
     bail!(
       "{} is inside the git repository {}, not its top folder; start chook \
@@ -1613,7 +1613,7 @@ impl Workspaces {
       .ok()?;
       let origin =
         PathBuf::from(origin.strip_prefix("file://").unwrap_or(&origin));
-      if std::fs::canonicalize(&origin).ok()? != spec.path {
+      if crate::paths::canonical(&origin).ok()? != spec.path {
         continue;
       }
       let base = git(
@@ -2221,7 +2221,7 @@ mod tests {
     assert_eq!(tgit(&repo, &["config", "user.email"]), "test@example.com");
     let origin = tgit(&repo, &["remote", "get-url", "origin"]);
     assert_eq!(
-      std::fs::canonicalize(origin).unwrap(),
+      crate::paths::canonical(origin).unwrap(),
       f.ws.root,
       "origin is the root"
     );
@@ -2472,7 +2472,7 @@ mod multi_tests {
     let root = tmp.path().join("shop");
     repo(&root.join("api"), "lib.rs", "pub fn price() -> u32 { 1 }\n");
     repo(&root.join("web"), "index.html", "<p>price</p>\n");
-    let root = std::fs::canonicalize(&root).unwrap();
+    let root = crate::paths::canonical(&root).unwrap();
     let order: Vec<String> = order.iter().map(|s| s.to_string()).collect();
     let repos = repo_set(&root, &[], &order).unwrap();
     let ws =
@@ -2492,7 +2492,7 @@ mod multi_tests {
   #[test]
   fn repo_sets_come_from_the_folder_the_config_and_the_order() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
     // A folder of repositories: each one directly in it, by name.
     let shop = base.join("shop");
     repo(&shop.join("web"), "a", "a\n");
@@ -2540,8 +2540,8 @@ mod multi_tests {
     assert!(err.contains("not the top of a git repository"), "{err}");
     // Two folders that would get the same name.
     repo(&shop.join("API"), "a", "a\n");
-    if std::fs::canonicalize(shop.join("API")).unwrap()
-      != std::fs::canonicalize(shop.join("api")).unwrap()
+    if crate::paths::canonical(shop.join("API")).unwrap()
+      != crate::paths::canonical(shop.join("api")).unwrap()
     {
       let err = repo_set(&shop, &[], &[]).unwrap_err().to_string();
       assert!(err.contains("both be called `api`"), "{err}");

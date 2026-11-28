@@ -270,6 +270,50 @@ pub fn confirm(question: &str) -> Option<bool> {
   ))
 }
 
+/// One visible line typed in the chat (the questions of `/login`, "start
+/// your editor?"); None at the end of input or on Ctrl+C. On Windows it is
+/// read key by key like the approval prompts, because the console's own
+/// line input writes over the chat's footer (see [`Terminal::read_line`]);
+/// elsewhere as the login reads it.
+pub fn chat_line(prompt: &str) -> anyhow::Result<Option<String>> {
+  #[cfg(windows)]
+  if let Some(mut tty) = Terminal::open() {
+    return Ok(chook_core::login::blocking(|| {
+      match tty.read_line(prompt) {
+        Line::Text(text) => Some(text),
+        Line::Interrupted | Line::Eof => None,
+      }
+    }));
+  }
+  use chook_core::login::Prompter;
+  chook_core::login::Terminal.line(prompt)
+}
+
+/// A yes/no question in the chat, read with [`chat_line`]; Enter means
+/// `default`.
+pub fn chat_confirm(question: &str, default: bool) -> anyhow::Result<bool> {
+  #[cfg(windows)]
+  {
+    let hint = if default { "[Y/n]" } else { "[y/N]" };
+    loop {
+      let Some(answer) = chat_line(&format!("{question} {hint} "))? else {
+        return Ok(false);
+      };
+      match answer.trim().to_lowercase().as_str() {
+        "" => return Ok(default),
+        "y" | "yes" => return Ok(true),
+        "n" | "no" => return Ok(false),
+        _ => say("Please answer y or n."),
+      }
+    }
+  }
+  #[cfg(not(windows))]
+  {
+    use chook_core::login::Prompter;
+    chook_core::login::Terminal.confirm(question, default)
+  }
+}
+
 impl Change<'_> {
   /// Writes the change, coloured when `colors`: laid out for a terminal
   /// `columns` wide, or as plain summary and diff lines.
@@ -350,10 +394,10 @@ fn render_change(summary: &str, diff: &str, colors: bool) -> String {
 }
 
 /// A line read from the terminal.
+#[derive(Debug, PartialEq, Eq)]
 enum Line {
   Text(String),
-  /// Ctrl+C. Only the Unix terminal reader produces it.
-  #[cfg_attr(not(unix), allow(dead_code))]
+  /// Ctrl+C.
   Interrupted,
   /// Ctrl+D on an empty line, or the terminal went away.
   Eof,
@@ -364,8 +408,10 @@ enum Line {
 struct Terminal {
   #[cfg(unix)]
   file: std::fs::File,
+  /// The console's input, held to know that there is one; the keys are
+  /// read with crossterm, which opens it again.
   #[cfg(windows)]
-  input: std::io::BufReader<std::fs::File>,
+  _console: std::fs::File,
 }
 
 impl Write for Terminal {
@@ -481,6 +527,58 @@ impl Terminal {
   }
 }
 
+/// An answer typed key by key, for consoles that deliver keys rather than
+/// bytes (Windows). Behaves like the Unix reader: Enter ends the line,
+/// Backspace and Ctrl+U edit it, Ctrl+C interrupts, Ctrl+D on an empty
+/// line is the end.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct LineKeys {
+  line: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl LineKeys {
+  /// What to echo for `key`, and the line once it is complete.
+  fn key(&mut self, key: crossterm::event::KeyEvent) -> (String, Option<Line>) {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if key.kind == KeyEventKind::Release {
+      return (String::new(), None);
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let erase = |n: usize| "\x08 \x08".repeat(n);
+    match key.code {
+      KeyCode::Enter => {
+        let line = std::mem::take(&mut self.line);
+        ("\r\n".into(), Some(Line::Text(line)))
+      }
+      KeyCode::Char('c') if ctrl => {
+        self.line.clear();
+        ("^C\r\n".into(), Some(Line::Interrupted))
+      }
+      KeyCode::Char('d') if ctrl && self.line.is_empty() => {
+        ("\r\n".into(), Some(Line::Eof))
+      }
+      KeyCode::Char('u') if ctrl => {
+        let n = self.line.chars().count();
+        self.line.clear();
+        (erase(n), None)
+      }
+      KeyCode::Backspace => match self.line.pop() {
+        Some(_) => (erase(1), None),
+        None => (String::new(), None),
+      },
+      // AltGr arrives as Ctrl+Alt with the character it makes.
+      KeyCode::Char(c) if !c.is_control() && (ctrl == alt) => {
+        self.line.push(c);
+        (c.to_string(), None)
+      }
+      _ => (String::new(), None),
+    }
+  }
+}
+
 /// Removes the last UTF-8 character; false when `line` was empty.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn pop_char(line: &mut Vec<u8>) -> bool {
@@ -514,20 +612,41 @@ impl Terminal {
       .write(true)
       .open("CONIN$")
       .ok()?;
-    Some(Terminal {
-      input: std::io::BufReader::new(file),
-    })
+    Some(Terminal { _console: file })
   }
 
+  /// Shows `prompt` and reads one line key by key, echoing it itself,
+  /// like the Unix reader. The console's own line input must not do it:
+  /// its echo of Enter ignores the scroll region of the chat's fixed
+  /// footer and writes the rest of the answer over the input box. Raw
+  /// mode also makes Ctrl+C a key here, so it stops the answer at once.
   fn read_line(&mut self, prompt: &str) -> Line {
-    use std::io::BufRead;
+    use crossterm::{event, terminal};
     let _ = write!(self, "{prompt}");
     let _ = self.flush();
-    let mut line = String::new();
-    match self.input.read_line(&mut line) {
-      Ok(0) | Err(_) => Line::Eof,
-      Ok(_) => Line::Text(line.trim_end_matches(['\r', '\n']).to_string()),
+    let was_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
+    if !was_raw && terminal::enable_raw_mode().is_err() {
+      return Line::Eof;
     }
+    let mut keys = LineKeys::default();
+    let line = loop {
+      match event::read() {
+        Ok(event::Event::Key(key)) => {
+          let (echo, done) = keys.key(key);
+          let _ = write!(self, "{echo}");
+          let _ = self.flush();
+          if let Some(line) = done {
+            break line;
+          }
+        }
+        Ok(_) => {}
+        Err(_) => break Line::Eof,
+      }
+    };
+    if !was_raw {
+      let _ = terminal::disable_raw_mode();
+    }
+    line
   }
 }
 
@@ -661,5 +780,87 @@ mod tests {
        @@ -1 +1 @@\n     -old\n     +new line that is a bit \n       too \
        long\n"
     );
+  }
+
+  fn type_keys(
+    keys: &mut LineKeys,
+    events: &[crossterm::event::KeyEvent],
+  ) -> (String, Option<Line>) {
+    let mut echoed = String::new();
+    for &event in events {
+      let (echo, done) = keys.key(event);
+      echoed.push_str(&echo);
+      if done.is_some() {
+        return (echoed, done);
+      }
+    }
+    (echoed, None)
+  }
+
+  #[test]
+  fn keys_make_a_line_and_echo_it() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let plain = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let shift = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let back = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    let mut keys = LineKeys::default();
+    let (echo, line) = type_keys(
+      &mut keys,
+      &[
+        plain('n'),
+        plain(':'),
+        plain(' '),
+        shift('W'),
+        plain('x'),
+        back,
+        plain('ü'),
+        enter,
+      ],
+    );
+    assert_eq!(echo, "n: Wx\x08 \x08ü\r\n");
+    assert_eq!(line, Some(Line::Text("n: Wü".into())));
+
+    // Ctrl+U clears what was typed, one erase per character.
+    let (echo, line) =
+      type_keys(&mut keys, &[plain('ä'), plain('b'), ctrl('u'), plain('y')]);
+    assert_eq!(echo, "äb\x08 \x08\x08 \x08y");
+    assert_eq!(line, None);
+    assert_eq!(
+      type_keys(&mut keys, &[enter]).1,
+      Some(Line::Text("y".into()))
+    );
+  }
+
+  #[test]
+  fn ctrl_c_interrupts_and_ctrl_d_ends_an_empty_line() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    let plain = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut keys = LineKeys::default();
+    assert_eq!(
+      type_keys(&mut keys, &[plain('y'), ctrl('c')]),
+      ("y^C\r\n".into(), Some(Line::Interrupted))
+    );
+    assert_eq!(
+      type_keys(&mut keys, &[ctrl('d')]),
+      ("\r\n".into(), Some(Line::Eof))
+    );
+    // Not on a line with text; nor do arrows, Alt+keys or releases type.
+    let alt = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+    let mut release = plain('z');
+    release.kind = KeyEventKind::Release;
+    let (echo, line) =
+      type_keys(&mut keys, &[plain('s'), ctrl('d'), alt, up, release]);
+    assert_eq!((echo.as_str(), line), ("s", None));
+    // AltGr (Ctrl+Alt) still types its character.
+    let altgr = KeyEvent::new(
+      KeyCode::Char('@'),
+      KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    assert_eq!(type_keys(&mut keys, &[altgr]).0, "@");
+    assert_eq!(keys.line, "s@");
   }
 }

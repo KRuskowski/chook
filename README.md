@@ -2,7 +2,7 @@
 
 # chook
 
-<p align="center"><img src="docs/assets/demo.gif" alt="chook in action: a streamed answer, switching models, fixing a failing test in the folder, and two helper agents whose changes are merged after approval" width="840"></p>
+<p align="center"><img src="docs/assets/demo.gif" alt="chook in action: a streamed answer with a code block, fixing a failing test after a look at the diff, a helper agent pecking away in the helper panel and answering a message, merging its work from /workspaces, the model remembering a preference, and a chicken fact" width="840"></p>
 
 chook is a small, fast terminal client for large language models. It talks to any service that offers an OpenAI-compatible chat API: OpenAI itself, Mistral, Google Gemini, Anthropic, OpenRouter, a local Ollama or llama.cpp server, a LiteLLM gateway, or your own deployment. One static binary, no runtime to install, and it works the same on Linux, macOS and Windows.
 
@@ -105,7 +105,7 @@ msiexec /i chook-0.1.0-x86_64.msi
    Or use *Settings → System → About → Advanced system settings → Environment Variables*. Avoid `setx PATH "%PATH%;..."`: it copies the system PATH into your user PATH and cuts it off at 1024 characters.
 3. Open a new terminal and run `chook --version`.
 
-Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering.
+Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering. What works there and what differs from Linux: [docs/windows.md](docs/windows.md).
 
 ### Linux without a package (tar.gz)
 
