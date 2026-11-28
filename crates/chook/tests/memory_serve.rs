@@ -1,0 +1,892 @@
+//! The memory through `chook serve --stdio`, as a GUI uses it: the
+//! `memory/*` methods, each result checked against the JSON Schema in
+//! docs/protocol/; and helper agents that keep notes in their workspace
+//! (confined there by the memory and, on Linux, by Landlock), whose notes
+//! the user keeps after a merge or loses with the workspace.
+//!
+//! Everything runs against a scripted OpenAI-compatible server on a local
+//! port, with a throw-away home, config and data folder.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chook_core::memory::{Memory, RegionKind, RegionSet};
+use serde_json::{Value, json};
+
+/// How long any single step may take.
+const STEP: Duration = Duration::from_secs(60);
+
+// A scripted provider.
+
+/// Picks the streamed `delta`s answering a chat request's body.
+type Router = Arc<dyn Fn(&Value) -> Vec<Value> + Send + Sync>;
+
+/// A mock provider; returns its URL and the request bodies it got.
+fn provider(
+  router: impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let log = Arc::clone(&seen);
+  let router: Router = Arc::new(router);
+  thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      let log = Arc::clone(&log);
+      let router = Arc::clone(&router);
+      thread::spawn(move || answer(stream, &log, &router));
+    }
+  });
+  (url, seen)
+}
+
+fn answer(mut stream: TcpStream, log: &Mutex<Vec<Value>>, router: &Router) {
+  let mut reader = BufReader::new(stream.try_clone().unwrap());
+  let mut first = String::new();
+  if reader.read_line(&mut first).is_err() {
+    return;
+  }
+  let mut len = 0;
+  loop {
+    let mut h = String::new();
+    if reader.read_line(&mut h).unwrap_or(0) == 0 {
+      return;
+    }
+    let h = h.trim_end();
+    if h.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = h.split_once(':')
+      && k.eq_ignore_ascii_case("content-length")
+    {
+      len = v.trim().parse().unwrap_or(0);
+    }
+  }
+  let mut body = vec![0; len];
+  if reader.read_exact(&mut body).is_err() {
+    return;
+  }
+  if first.starts_with("GET") {
+    let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
+    let _ = write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    );
+    return;
+  }
+  let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+  log.lock().unwrap().push(req.clone());
+  let deltas = router(&req);
+  let _ = write!(
+    stream,
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+     Connection: close\r\n\r\n"
+  );
+  for d in deltas {
+    let chunk = json!({"choices": [{"index": 0, "delta": d}]});
+    let _ = write!(stream, "data: {chunk}\n\n");
+  }
+  let _ = write!(
+    stream,
+    "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
+     \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
+  );
+}
+
+fn text(t: &str) -> Vec<Value> {
+  vec![json!({"content": t})]
+}
+
+/// One answer calling `calls`: (id, tool, arguments).
+fn calls(calls: &[(&str, &str, Value)]) -> Vec<Value> {
+  let list: Vec<Value> = calls
+    .iter()
+    .enumerate()
+    .map(|(i, (id, name, args))| {
+      json!({"index": i, "id": id, "type": "function",
+             "function": {"name": name, "arguments": args.to_string()}})
+    })
+    .collect();
+  vec![json!({"tool_calls": list})]
+}
+
+fn messages(req: &Value) -> Vec<Value> {
+  req["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// The first user message (a helper's task) and the number of tool
+/// results after the last user message.
+fn position(req: &Value) -> (String, usize) {
+  let msgs = messages(req);
+  let first = msgs
+    .iter()
+    .find(|m| m["role"] == "user")
+    .and_then(|m| m["content"].as_str())
+    .unwrap_or("")
+    .to_string();
+  let last_user = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+  let results = msgs[last_user..]
+    .iter()
+    .filter(|m| m["role"] == "tool")
+    .count();
+  (first, results)
+}
+
+fn last_user(req: &Value) -> String {
+  messages(req)
+    .iter()
+    .rev()
+    .find(|m| m["role"] == "user")
+    .and_then(|m| m["content"].as_str())
+    .unwrap_or("")
+    .to_string()
+}
+
+fn is_helper(req: &Value) -> bool {
+  req["messages"][0]["content"]
+    .as_str()
+    .is_some_and(|s| s.contains("You are a helper agent"))
+}
+
+/// The tool result answering `id` in any of `reqs`.
+fn tool_result(reqs: &[Value], id: &str) -> String {
+  for req in reqs {
+    for m in messages(req) {
+      if m["role"] == "tool" && m["tool_call_id"] == id {
+        return m["content"].as_str().unwrap_or("").to_string();
+      }
+    }
+  }
+  panic!("no tool result for {id}")
+}
+
+// The server.
+
+struct Server {
+  child: Child,
+  stdin: Option<ChildStdin>,
+  lines: Receiver<Value>,
+  next_id: i64,
+}
+
+impl Server {
+  fn start(home: &Path, project: &Path, url: &str, extra: &[&str]) -> Server {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    cmd
+      .args(["serve", "--stdio", "--url", url, "-m", "m"])
+      .args(extra)
+      .env_clear()
+      .current_dir(project)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null());
+    for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
+    }
+    cmd
+      .env("HOME", home)
+      .env("USERPROFILE", home)
+      .env("APPDATA", home.join("appdata"))
+      .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+      .env("XDG_DATA_HOME", home.join("xdg-data"))
+      .env("CHOOK_DATA_DIR", home.join("data"))
+      .env("CHOOK_CONFIG", home.join("config.toml"))
+      .env("CHOOK_API_KEY", "sk-test");
+    let mut child = cmd.spawn().expect("start chook serve");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+      for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let value: Value = serde_json::from_str(&line)
+          .unwrap_or_else(|e| panic!("not one JSON message: {line:?}: {e}"));
+        if tx.send(value).is_err() {
+          break;
+        }
+      }
+    });
+    let mut server = Server {
+      stdin: child.stdin.take(),
+      child,
+      lines: rx,
+      next_id: 1,
+    };
+    let init = server.call(
+      "initialize",
+      json!({"protocol_version": 1, "client_name": "memory test"}),
+      &mut Vec::new(),
+    );
+    assert!(init.get("result").is_some(), "{init}");
+    server
+  }
+
+  fn send(&mut self, method: &str, params: Value) -> i64 {
+    let id = self.next_id;
+    self.next_id += 1;
+    let msg = json!({"jsonrpc": "2.0", "id": id, "method": method,
+                     "params": params});
+    let stdin = self.stdin.as_mut().unwrap();
+    writeln!(stdin, "{msg}").unwrap();
+    stdin.flush().unwrap();
+    id
+  }
+
+  fn next(&self) -> Value {
+    match self.lines.recv_timeout(STEP) {
+      Ok(v) => v,
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+    }
+  }
+
+  /// Sends a request and reads until its response; events on the way go
+  /// to `events`.
+  fn call(
+    &mut self,
+    method: &str,
+    params: Value,
+    events: &mut Vec<Value>,
+  ) -> Value {
+    let id = self.send(method, params);
+    let deadline = Instant::now() + STEP;
+    loop {
+      assert!(Instant::now() < deadline, "no response to {method}");
+      let msg = self.next();
+      if msg["id"] == id {
+        return msg;
+      }
+      if msg["method"] == "event" {
+        events.push(msg["params"].clone());
+      }
+    }
+  }
+
+  /// [`Server::call`], expecting a result.
+  fn ok(&mut self, method: &str, params: Value) -> Value {
+    let reply = self.call(method, params, &mut Vec::new());
+    assert!(reply["error"].is_null(), "{method}: {reply}");
+    reply["result"].clone()
+  }
+
+  /// Reads events until the turn is over; approvals are answered with
+  /// `answer`, which returns the `approval/answer` params.
+  fn finish_turn(&mut self, answer: &mut dyn FnMut(&Value) -> Value) {
+    let deadline = Instant::now() + STEP;
+    loop {
+      assert!(Instant::now() < deadline, "the turn never finished");
+      let msg = self.next();
+      if msg["method"] != "event" {
+        continue;
+      }
+      let event = &msg["params"];
+      match event["type"].as_str().unwrap_or("") {
+        "approval_requested" => {
+          let params = answer(event);
+          self.send("approval/answer", params);
+        }
+        "turn_finished" => {
+          assert_eq!(event["outcome"], "answer", "{event}");
+          return;
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+impl Drop for Server {
+  fn drop(&mut self) {
+    if self.stdin.is_some() {
+      let _ = self.send("shutdown", json!({}));
+      self.stdin = None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+      if !matches!(self.child.try_wait(), Ok(None)) {
+        return;
+      }
+      thread::sleep(Duration::from_millis(50));
+    }
+    // Only our own child, and only if it is still there.
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+// JSON Schema: the subset schemars writes, strict about unknown fields so
+// that the documented schema and the server cannot drift apart.
+
+fn schema(name: &str) -> Value {
+  let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("../../docs/protocol")
+    .join(name);
+  let text = std::fs::read_to_string(&path)
+    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+  serde_json::from_str(&text).unwrap()
+}
+
+fn type_fits(t: &str, v: &Value) -> bool {
+  match t {
+    "string" => v.is_string(),
+    "integer" => v.is_i64() || v.is_u64(),
+    "number" => v.is_number(),
+    "boolean" => v.is_boolean(),
+    "object" => v.is_object(),
+    "array" => v.is_array(),
+    "null" => v.is_null(),
+    _ => false,
+  }
+}
+
+fn check(s: &Value, root: &Value, v: &Value, at: &str) -> Result<(), String> {
+  if s == &Value::Bool(true) {
+    return Ok(());
+  }
+  if let Some(r) = s.get("$ref").and_then(Value::as_str) {
+    let name = r
+      .strip_prefix("#/$defs/")
+      .ok_or_else(|| format!("{at}: unsupported $ref {r}"))?;
+    return check(&root["$defs"][name], root, v, at);
+  }
+  for (key, need_one) in [("oneOf", true), ("anyOf", false)] {
+    if let Some(list) = s.get(key).and_then(Value::as_array) {
+      let fits = list
+        .iter()
+        .filter(|alt| check(alt, root, v, at).is_ok())
+        .count();
+      if fits == 0 || (need_one && fits > 1) {
+        return Err(format!("{at}: {v} fits {fits} of the {key} schemas"));
+      }
+    }
+  }
+  if let Some(list) = s.get("allOf").and_then(Value::as_array) {
+    for alt in list {
+      check(alt, root, v, at)?;
+    }
+  }
+  if let Some(c) = s.get("const")
+    && c != v
+  {
+    return Err(format!("{at}: {v} is not {c}"));
+  }
+  if let Some(e) = s.get("enum").and_then(Value::as_array)
+    && !e.contains(v)
+  {
+    return Err(format!("{at}: {v} is not one of {e:?}"));
+  }
+  if let Some(t) = s.get("type") {
+    let types: Vec<&str> = match t {
+      Value::String(one) => vec![one.as_str()],
+      Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+      _ => Vec::new(),
+    };
+    if !types.iter().any(|t| type_fits(t, v)) {
+      return Err(format!("{at}: {v} is not of type {t}"));
+    }
+  }
+  if let (Some(min), Some(n)) =
+    (s.get("minimum").and_then(Value::as_f64), v.as_f64())
+    && n < min
+  {
+    return Err(format!("{at}: {n} is below {min}"));
+  }
+  if let (Some(max), Some(n)) =
+    (s.get("maximum").and_then(Value::as_f64), v.as_f64())
+    && n > max
+  {
+    return Err(format!("{at}: {n} is above {max}"));
+  }
+  if let Some(obj) = v.as_object()
+    && (s.get("properties").is_some() || s.get("required").is_some())
+  {
+    let props = s.get("properties").and_then(Value::as_object);
+    for r in s
+      .get("required")
+      .and_then(Value::as_array)
+      .into_iter()
+      .flatten()
+    {
+      let r = r.as_str().unwrap_or("");
+      if !obj.contains_key(r) {
+        return Err(format!("{at}: `{r}` is missing"));
+      }
+    }
+    for (k, value) in obj {
+      match props.and_then(|p| p.get(k)) {
+        Some(sub) => check(sub, root, value, &format!("{at}.{k}"))?,
+        None => return Err(format!("{at}: `{k}` is not in the schema")),
+      }
+    }
+  }
+  if let (Some(items), Some(list)) = (s.get("items"), v.as_array()) {
+    for (i, item) in list.iter().enumerate() {
+      check(items, root, item, &format!("{at}[{i}]"))?;
+    }
+  }
+  Ok(())
+}
+
+/// Checks `v` against docs/protocol/`name`.
+fn fits(name: &str, v: &Value) {
+  let s = schema(name);
+  if let Err(e) = check(&s, &s, v, "$") {
+    panic!("{name}: {e}\nvalue: {v:#}");
+  }
+}
+
+#[test]
+fn the_validator_catches_what_it_should() {
+  let s = schema("memory-promote-params.json");
+  assert!(check(&s, &s, &json!({"name": "a", "to": "global"}), "$").is_ok());
+  for bad in [
+    json!({"name": "a"}),
+    json!({"name": "a", "to": "elsewhere"}),
+    json!({"name": 1, "to": "global"}),
+    json!({"name": "a", "to": "global", "extra": true}),
+  ] {
+    assert!(check(&s, &s, &bad, "$").is_err(), "{bad}");
+  }
+}
+
+// Fixtures.
+
+fn tgit(dir: &Path, args: &[&str]) -> String {
+  let out = Command::new("git")
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .env(
+      "GIT_CONFIG_GLOBAL",
+      if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .output()
+    .expect("git");
+  assert!(
+    out.status.success(),
+    "git {args:?}: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A scratch home with a project folder (a git repository with one
+/// commit when `git`) and a config that keeps workspaces in it.
+fn scratch(name: &str, git: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
+  let tmp = tempfile::Builder::new()
+    .prefix(&format!("chook-memory-{name}-"))
+    .tempdir()
+    .unwrap();
+  let home = std::fs::canonicalize(tmp.path()).unwrap();
+  let project = home.join("project");
+  std::fs::create_dir_all(&project).unwrap();
+  std::fs::write(project.join("calc.py"), "def add(a, b):\n  return a - b\n")
+    .unwrap();
+  if git {
+    tgit(&project, &["init", "-q", "-b", "main"]);
+    tgit(&project, &["config", "user.name", "Test Person"]);
+    tgit(&project, &["config", "user.email", "test@example.com"]);
+    tgit(&project, &["config", "commit.gpgsign", "false"]);
+    tgit(&project, &["add", "-A"]);
+    tgit(&project, &["commit", "-q", "-m", "initial"]);
+  }
+  let ws = home.join("ws");
+  std::fs::write(
+    home.join("config.toml"),
+    format!("workspaces_dir = '{}'\n", ws.display()),
+  )
+  .unwrap();
+  (tmp, home, project)
+}
+
+/// Every fact in the database, as (region, name, source).
+fn all_facts(home: &Path) -> Vec<(RegionKind, String, String)> {
+  let mem = Memory::open_admin(&home.join("data/memory")).unwrap();
+  mem
+    .list(RegionSet::ALL, true)
+    .unwrap()
+    .into_iter()
+    .map(|f| (f.region, f.name.clone(), f.source.clone()))
+    .collect()
+}
+
+// The tests.
+
+#[test]
+fn memory_methods_round_trip_and_fit_their_schemas() {
+  let (url, _seen) = provider(|_| text("hi"));
+  let (_tmp, home, project) = scratch("methods", false);
+  let mut server = Server::start(&home, &project, &url, &[]);
+
+  let status = server.ok("status", json!({}));
+  fits("status.json", &status);
+  assert_eq!(status["memory"]["enabled"], true, "{status}");
+  assert_eq!(status["memory"]["facts"], 0);
+
+  let params = json!({
+    "name": "prefers-tabs",
+    "description": "The user indents Python with tabs",
+    "body": "Why: their editor. Related: [[style-guide]]",
+    "kind": "feedback",
+    "importance": 2
+  });
+  fits("memory-remember-params.json", &params);
+  let saved = server.ok("memory/remember", params);
+  fits("memory-remembered.json", &saved);
+  assert_eq!(saved["created"], true);
+  assert_eq!(saved["fact"]["region"], "project");
+  assert_eq!(saved["fact"]["source"], "user");
+  assert_eq!(saved["dangling"], json!(["style-guide"]));
+
+  let list = server.ok("memory/list", json!({}));
+  fits("memory-list.json", &list);
+  assert_eq!(list["enabled"], true);
+  let names: Vec<&str> = list["facts"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|f| f["name"].as_str().unwrap())
+    .collect();
+  assert_eq!(names, ["prefers-tabs"]);
+  let kinds: Vec<&str> = list["regions"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|r| r["kind"].as_str().unwrap())
+    .collect();
+  assert_eq!(kinds, ["session", "project", "global"], "{list}");
+  let only_global = server.ok("memory/list", json!({"region": "global"}));
+  fits("memory-list.json", &only_global);
+  assert_eq!(only_global["facts"], json!([]));
+
+  let params = json!({"query": "python tabs", "limit": 5});
+  fits("memory-recall-params.json", &params);
+  let found = server.ok("memory/recall", params);
+  fits("memory-recall-result.json", &found);
+  assert_eq!(found["results"][0]["fact"]["name"], "prefers-tabs");
+  assert_eq!(found["results"][0]["via"], "text");
+  assert!(
+    found["results"][0]["reasons"][0]
+      .as_str()
+      .unwrap()
+      .starts_with("matches"),
+    "{found}"
+  );
+
+  fits("memory-name-params.json", &json!({"name": "prefers-tabs"}));
+  let details = server.ok("memory/get", json!({"name": "prefers-tabs"}));
+  fits("memory-fact-details.json", &details);
+  assert!(details["body"].as_str().unwrap().starts_with("Why: their"));
+  assert_eq!(details["dangling"], json!(["style-guide"]));
+
+  let params = json!({"name": "prefers-tabs", "importance": 3});
+  fits("memory-update-params.json", &params);
+  let updated = server.ok("memory/update", params);
+  fits("memory-fact-result.json", &updated);
+  assert_eq!(updated["fact"]["importance"], 3);
+  assert_eq!(updated["fact"]["kind"], "feedback");
+
+  let params = json!({"name": "prefers-tabs", "to": "global"});
+  fits("memory-promote-params.json", &params);
+  let moved = server.ok("memory/promote", params);
+  fits("memory-fact-result.json", &moved);
+  assert_eq!(moved["fact"]["region"], "global");
+  assert_eq!(moved["fact"]["region_label"], "global");
+
+  // Secrets are refused, and so are bad params. (A made-up key, put
+  // together here so that it never appears in the source as one.)
+  let fake_key =
+    ["sk", "proj", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"].join("-");
+  let refused = server.call(
+    "memory/remember",
+    json!({"name": "key", "description": "the key", "body": fake_key}),
+    &mut Vec::new(),
+  );
+  assert_eq!(refused["error"]["code"], -32000, "{refused}");
+  assert!(
+    refused["error"]["message"]
+      .as_str()
+      .unwrap()
+      .contains("never hold secrets"),
+    "{refused}"
+  );
+  let bad =
+    server.call("memory/promote", json!({"name": "x"}), &mut Vec::new());
+  assert_eq!(bad["error"]["code"], -32602, "{bad}");
+
+  let forgot = server.ok("memory/forget", json!({"name": "prefers-tabs"}));
+  fits("memory-fact-result.json", &forgot);
+  assert_eq!(forgot["fact"]["name"], "prefers-tabs");
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["facts"], json!([]));
+  let missing = server.call(
+    "memory/get",
+    json!({"name": "prefers-tabs"}),
+    &mut Vec::new(),
+  );
+  assert_eq!(missing["error"]["code"], -32000, "{missing}");
+  drop(server);
+
+  // --no-memory: the methods say so instead of failing.
+  let mut server = Server::start(&home, &project, &url, &["--no-memory"]);
+  let list = server.ok("memory/list", json!({}));
+  fits("memory-list.json", &list);
+  assert_eq!(list["enabled"], false);
+  assert_eq!(list["off"], "--no-memory");
+  let status = server.ok("status", json!({}));
+  assert_eq!(status["memory"]["enabled"], false);
+}
+
+const HELPER_TASK: &str = "HELPER: in calc.py make add return a + b";
+const SECOND_TASK: &str = "SECOND: look around and take notes";
+
+/// The parent spawns a helper and waits for it, once per turn; the first
+/// helper saves a note to its workspace, tries the project, and fixes
+/// calc.py; the second saves a note.
+fn helper_script(req: &Value) -> Vec<Value> {
+  let (first, results) = position(req);
+  if is_helper(req) {
+    return match (first.as_str(), results) {
+      (HELPER_TASK, 0) => calls(&[
+        (
+          "h_ws",
+          "remember",
+          json!({"name": "parse-test-is-flaky",
+                 "description": "The parse test fails now and then on slow \
+                                 machines",
+                 "body": "Seen while fixing calc.py."}),
+        ),
+        (
+          "h_proj",
+          "remember",
+          json!({"name": "sneaky-project-note",
+                 "description": "A helper trying to write the project",
+                 "body": "x", "region": "project"}),
+        ),
+        (
+          "h_edit",
+          "edit_file",
+          json!({"path": "calc.py", "old_text": "return a - b",
+                 "new_text": "return a + b"}),
+        ),
+      ]),
+      (SECOND_TASK, 0) => calls(&[(
+        "h2_ws",
+        "remember",
+        json!({"name": "second-helper-note",
+               "description": "Something the second helper noticed",
+               "body": "y"}),
+      )]),
+      _ => text("Done."),
+    };
+  }
+  let (task, hint) = if last_user(req) == "delegate" {
+    (HELPER_TASK, "fix add")
+  } else {
+    (SECOND_TASK, "notes")
+  };
+  match results {
+    0 => calls(&[(
+      "p_spawn",
+      "spawn_agent",
+      json!({"task": task, "name": hint}),
+    )]),
+    1 => calls(&[("p_wait", "wait_agents", json!({}))]),
+    _ => text("The helper is done."),
+  }
+}
+
+/// The `Landlock ...` part of a helper's status line.
+fn helper_lock(home: &Path, workspace: &str) -> String {
+  let log = home.join("ws").join(workspace).join(".chook/helper.log");
+  let log = std::fs::read_to_string(log).unwrap_or_default();
+  log
+    .lines()
+    .find(|l| l.starts_with("agent mode"))
+    .and_then(|l| l.split(" · ").find(|p| p.starts_with("Landlock")))
+    .unwrap_or("")
+    .to_string()
+}
+
+fn landlock_available() -> bool {
+  cfg!(target_os = "linux")
+    && std::fs::read_to_string("/sys/kernel/security/lsm")
+      .is_ok_and(|l| l.contains("landlock"))
+}
+
+#[test]
+fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
+  let (url, seen) = provider(helper_script);
+  let (_tmp, home, project) = scratch("helpers", true);
+  let mut server = Server::start(
+    &home,
+    &project,
+    &url,
+    &["--mode", "auto-edit", "--allow", "spawn"],
+  );
+  let mut no_approvals = |e: &Value| -> Value {
+    panic!("unexpected approval request {e}");
+  };
+
+  // A helper saves a note in its workspace; the project is refused.
+  server.ok("turn/send", json!({"text": "delegate"}));
+  server.finish_turn(&mut no_approvals);
+  let reqs = seen.lock().unwrap().clone();
+  let helper_reqs: Vec<Value> =
+    reqs.iter().filter(|r| is_helper(r)).cloned().collect();
+  let names: Vec<&str> = helper_reqs[0]["tools"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|t| t["function"]["name"].as_str().unwrap())
+    .collect();
+  assert!(names.contains(&"remember"), "{names:?}");
+  let regions = helper_reqs[0]["tools"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|t| t["function"]["name"] == "remember")
+    .map(|t| {
+      t["function"]["parameters"]["properties"]["region"]["enum"].clone()
+    })
+    .unwrap();
+  assert_eq!(regions, json!(["workspace", "session"]));
+  let system = helper_reqs[0]["messages"][0]["content"].as_str().unwrap();
+  assert!(
+    system.contains("You are a helper in a workspace"),
+    "{system}"
+  );
+  let saved = tool_result(&helper_reqs, "h_ws");
+  assert!(
+    saved
+      .starts_with("Saved [parse-test-is-flaky] in workspace project-fix-add"),
+    "{saved}"
+  );
+  let refused = tool_result(&helper_reqs, "h_proj");
+  assert!(
+    refused.contains("may not change memories in project"),
+    "{refused}"
+  );
+  assert!(
+    tool_result(&helper_reqs, "h_edit").contains("Edited `calc.py`"),
+    "{}",
+    tool_result(&helper_reqs, "h_edit")
+  );
+  let lock = helper_lock(&home, "project-fix-add");
+  assert!(lock.starts_with("Landlock"), "{lock:?}");
+  if landlock_available() {
+    assert!(lock.contains("fully enforced"), "{lock}");
+  }
+  assert_eq!(
+    all_facts(&home),
+    [(
+      RegionKind::Workspace,
+      "parse-test-is-flaky".to_string(),
+      "project-fix-add".to_string()
+    )]
+  );
+  // The parent does not see the workspace's notes.
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["facts"], json!([]), "{list}");
+
+  // The merge asks first, then whether to keep the notes, and where.
+  let mut asked = Vec::new();
+  let merge = server.send("helpers/merge", json!({"name": "project-fix-add"}));
+  let deadline = Instant::now() + STEP;
+  let merged = loop {
+    assert!(Instant::now() < deadline, "the merge never finished");
+    let msg = server.next();
+    if msg["id"] == merge {
+      break msg;
+    }
+    if msg["params"]["type"] == "approval_requested" {
+      let event = msg["params"].clone();
+      let answer = if event["choices"].is_array() {
+        json!({"id": event["id"], "decision": "yes", "choice": "global"})
+      } else {
+        json!({"id": event["id"], "decision": "yes"})
+      };
+      fits("answer-params.json", &answer);
+      server.send("approval/answer", answer);
+      asked.push(event);
+    }
+  };
+  assert_eq!(asked.len(), 2, "{asked:#?}");
+  assert_eq!(asked[0]["verb"], "merge?");
+  let keep = &asked[1];
+  assert_eq!(keep["verb"], "keep them?", "{keep}");
+  assert_eq!(keep["class"], "memory");
+  assert!(
+    keep["diff"]
+      .as_str()
+      .unwrap()
+      .contains("[parse-test-is-flaky]"),
+    "{keep}"
+  );
+  let choices: Vec<&str> = keep["choices"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|c| c["id"].as_str().unwrap())
+    .collect();
+  assert_eq!(choices, ["project", "global"]);
+  let notes = merged["result"]["notices"].to_string();
+  assert!(notes.contains("Merged `project-fix-add`"), "{merged}");
+  assert!(
+    notes.contains("Kept 1 memory note of `project-fix-add` for every project"),
+    "{merged}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    "def add(a, b):\n  return a + b\n"
+  );
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["facts"][0]["name"], "parse-test-is-flaky", "{list}");
+  assert_eq!(list["facts"][0]["region"], "global");
+  assert_eq!(list["facts"][0]["source"], "project-fix-add");
+
+  // A second helper's note goes when its workspace is dropped.
+  server.ok("turn/send", json!({"text": "second"}));
+  server.finish_turn(&mut no_approvals);
+  let helpers = server.ok("helpers/list", json!({}));
+  let second = helpers["helpers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|h| h["task"] == SECOND_TASK)
+    .map(|h| h["workspace"].as_str().unwrap().to_string())
+    .expect("the second helper");
+  let facts = all_facts(&home);
+  assert!(
+    facts.contains(&(
+      RegionKind::Workspace,
+      "second-helper-note".to_string(),
+      second.clone()
+    )),
+    "{facts:?}"
+  );
+  let dropped = server.ok("helpers/drop", json!({"name": second}));
+  let notes = dropped["notices"].to_string();
+  assert!(
+    notes.contains(&format!("deleted the 1 memory note of {second}")),
+    "{dropped}"
+  );
+  assert_eq!(
+    all_facts(&home),
+    [(
+      RegionKind::Global,
+      "parse-test-is-flaky".to_string(),
+      "project-fix-add".to_string()
+    )]
+  );
+}

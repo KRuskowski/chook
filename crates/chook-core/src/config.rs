@@ -201,6 +201,24 @@ impl PermissionsConfig {
 }
 
 /// `[sandbox]`: the kernel lock and what it lets through.
+/// `[memory]`: what chook keeps across sessions (see docs/memory.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+  /// The remembered facts and the memory tools (default true).
+  pub enabled: Option<bool>,
+  /// The instruction files (`CHOOK.md`) at the start (default true).
+  pub instructions: Option<bool>,
+  /// Characters of the memory index in the system prompt (default
+  /// [`DEFAULT_MEMORY_BUDGET`]).
+  pub budget: Option<usize>,
+}
+
+/// Characters of the memory index at the start of a session.
+pub const DEFAULT_MEMORY_BUDGET: usize = 8_000;
+/// The largest index budget accepted.
+pub const MAX_MEMORY_BUDGET: usize = 64_000;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
@@ -256,6 +274,7 @@ pub struct FileConfig {
   pub models: BTreeMap<String, crate::models::ModelConfig>,
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
+  pub memory: Option<MemoryConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -607,6 +626,17 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
     }
   }
   validate_permissions(text, file.permissions.as_ref())?;
+  if let Some(budget) = file.memory.as_ref().and_then(|m| m.budget)
+    && !(1..=MAX_MEMORY_BUDGET).contains(&budget)
+  {
+    let at = key_line(text, "budget", Some("[memory]"))
+      .map(|l| format!("line {l}, "))
+      .unwrap_or_default();
+    bail!(
+      "{at}in [memory]: budget must be between 1 and {MAX_MEMORY_BUDGET} \
+       characters (got {budget})"
+    );
+  }
   if let Some(sandbox) = &file.sandbox {
     for program in sandbox.exec.iter().flatten() {
       if !EXEC_PROGRAMS.contains(&program.as_str()) {
@@ -1114,7 +1144,8 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # asks), "auto-edit" (the default: changes inside the folder apply without
 # asking, helper agents ask) or "yolo" (nothing asks). Shift+Tab in the
 # chat switches it. Rules win over the mode: "<class>" or "<class>:<glob>"
-# with the classes read, write, edit, spawn, merge, exec and net. Globs
+# with the classes read, write, edit, spawn, merge, exec, memory and net
+# ("memory:write" is saving, changing and forgetting memories). Globs
 # are relative to the folder, or absolute ("~/notes/**"). A deny always
 # wins, then ask, then allow. A project can add rules of its own in
 # .chook/config.toml, but only deny and ask: it can never loosen these.
@@ -1138,6 +1169,17 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # extra_write = ["~/scratch"]
 # exec = ["editor"]
 # network = "provider"
+
+# The memory (docs/memory.md): facts the model saves with `remember` and
+# finds again in later sessions, and the instruction files CHOOK.md (in
+# this folder, and in a project). budget is how many characters of the
+# memory's index go into every conversation. --no-memory switches both off
+# for one run; `/memory` in the chat shows what is kept.
+#
+# [memory]
+# enabled = true
+# instructions = true
+# budget = 8000
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -2073,7 +2115,12 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, spawn, merge, exec, net"
+       edit, spawn, merge, exec, memory, net"
+    );
+    let e = err("[memory]\nbudget = 0\n");
+    assert!(
+      e.starts_with("line 2, in [memory]: budget must be between"),
+      "{e}"
     );
     let e = err("[permissions]\ndeny = [\"edit:../up\"]\n");
     assert!(e.starts_with("line 2, in [permissions]: deny entry"), "{e}");

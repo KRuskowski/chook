@@ -82,12 +82,13 @@ pub fn show_on_stderr(change: &Change) {
   change.show(&mut std::io::stderr(), on_stderr, stderr_colors());
 }
 
+/// What the user answered: the decision, a reason for the model, and the
+/// choice picked (for a request with `choices`).
+pub type Answered = (Decision, Option<String>, Option<String>);
+
 /// Asks the user about `request` on the terminal device. `legend_shown`
 /// says whether the answer keys were explained already in this session.
-pub fn ask(
-  request: &ApprovalRequest,
-  legend_shown: &mut bool,
-) -> (Decision, Option<String>) {
+pub fn ask(request: &ApprovalRequest, legend_shown: &mut bool) -> Answered {
   let change = Change {
     title: &request.title,
     summary: &request.summary,
@@ -95,11 +96,109 @@ pub fn ask(
   };
   let Some(mut tty) = Terminal::open() else {
     show_on_stderr(&change);
-    return (Decision::Unavailable, None);
+    return (Decision::Unavailable, None, None);
   };
   let colors = colors_enabled();
   // The terminal device is a terminal, so it always gets the layout.
   change.show(&mut tty, Some(ui::columns()), colors);
+  if !request.choices.is_empty() {
+    return ask_choice(request, &mut tty, colors);
+  }
+  let (decision, reason) = ask_keys(request, legend_shown, &mut tty, colors);
+  (decision, reason, None)
+}
+
+/// The keys for a request's choices: each choice's first letter, or its
+/// number when letters repeat or clash with `n` and `q`.
+pub fn choice_keys(request: &ApprovalRequest) -> Vec<String> {
+  let letters: Vec<String> = request
+    .choices
+    .iter()
+    .map(|c| {
+      c.id
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_lowercase()
+        .to_string()
+    })
+    .collect();
+  let unique = letters
+    .iter()
+    .enumerate()
+    .all(|(i, l)| l != "n" && l != "q" && !letters[..i].contains(l));
+  if unique {
+    letters
+  } else {
+    (1..=letters.len()).map(|i| i.to_string()).collect()
+  }
+}
+
+/// Reads an answer to a request with choices: a choice's key (or `y` for
+/// the first), `n` or `q`. `None` for anything else.
+pub fn parse_choice(
+  line: &str,
+  keys: &[String],
+  request: &ApprovalRequest,
+) -> Option<Answered> {
+  let word = line.trim().to_lowercase();
+  if let Some(i) = keys.iter().position(|k| *k == word) {
+    return Some((Decision::Yes, None, Some(request.choices[i].id.clone())));
+  }
+  match word.as_str() {
+    "y" | "yes" => Some((
+      Decision::Yes,
+      None,
+      request.choices.first().map(|c| c.id.clone()),
+    )),
+    "n" | "no" => Some((Decision::No, None, None)),
+    "q" | "quit" => Some((Decision::Quit, None, None)),
+    _ => None,
+  }
+}
+
+/// A question with several ways to say yes, e.g. keeping a helper's
+/// memory notes for the project or for every project.
+fn ask_choice(
+  request: &ApprovalRequest,
+  tty: &mut Terminal,
+  colors: bool,
+) -> Answered {
+  let keys = choice_keys(request);
+  let mut legend: Vec<String> = request
+    .choices
+    .iter()
+    .zip(&keys)
+    .map(|(c, k)| format!("{k} {}", c.label))
+    .collect();
+  legend.push("n no".to_string());
+  let legend = ui::paint(theme::current().dim, &legend.join(" · "), colors);
+  let text = wrap::block(&legend, INDENT, INDENT, ui::columns(), colors);
+  let _ = write!(tty, "{text}");
+  let letters = format!("{}/n", keys.join("/"));
+  loop {
+    let prompt = if colors {
+      format!("{INDENT}{BOLD}{}{Reset} [{letters}] ", request.verb)
+    } else {
+      format!("{INDENT}{} [{letters}] ", request.verb)
+    };
+    match tty.read_line(&prompt) {
+      Line::Text(text) => match parse_choice(&text, &keys, request) {
+        Some(answer) => return answer,
+        None => tty.say(&format!("{INDENT}please answer {letters}")),
+      },
+      Line::Interrupted | Line::Eof => return (Decision::Quit, None, None),
+    }
+  }
+}
+
+/// The usual question: `[y/s/p/n/d/q]`.
+fn ask_keys(
+  request: &ApprovalRequest,
+  legend_shown: &mut bool,
+  tty: &mut Terminal,
+  colors: bool,
+) -> (Decision, Option<String>) {
   if !*legend_shown {
     *legend_shown = true;
     let legend = format!(
@@ -446,6 +545,53 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn with_choices(ids: &[&str]) -> ApprovalRequest {
+    ApprovalRequest {
+      id: 1,
+      title: "keep the notes of p-docs".into(),
+      summary: String::new(),
+      diff: String::new(),
+      verb: "keep them?".into(),
+      class: "memory".into(),
+      target: "notes of p-docs".into(),
+      answers: vec![Decision::Yes, Decision::No],
+      session_rule: None,
+      permanent_rule: None,
+      permanent_file: None,
+      choices: ids
+        .iter()
+        .map(|id| chook_protocol::Choice {
+          id: id.to_string(),
+          label: format!("keep them for {id}"),
+        })
+        .collect(),
+    }
+  }
+
+  #[test]
+  fn choices_get_keys_and_answers() {
+    let r = with_choices(&["project", "global"]);
+    let keys = choice_keys(&r);
+    assert_eq!(keys, ["p", "g"]);
+    let pick = |t: &str| parse_choice(t, &keys, &r);
+    assert_eq!(
+      pick("g"),
+      Some((Decision::Yes, None, Some("global".into())))
+    );
+    assert_eq!(
+      pick(" Y "),
+      Some((Decision::Yes, None, Some("project".into())))
+    );
+    assert_eq!(pick("n"), Some((Decision::No, None, None)));
+    assert_eq!(pick("q"), Some((Decision::Quit, None, None)));
+    assert_eq!(pick("x"), None);
+    // Letters that repeat, or clash with n and q, become numbers.
+    let r = with_choices(&["none", "all"]);
+    assert_eq!(choice_keys(&r), ["1", "2"]);
+    let r = with_choices(&["alpha", "another"]);
+    assert_eq!(choice_keys(&r), ["1", "2"]);
+  }
 
   #[test]
   fn answers_parse() {

@@ -1,6 +1,5 @@
 //! `chook --memory <export DIR | import DIR | stats>`: the memory from the
-//! shell, without starting a chat. Hidden from `--help` until the memory
-//! is part of the chat.
+//! shell, without starting a chat.
 
 use std::path::Path;
 

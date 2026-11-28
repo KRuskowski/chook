@@ -65,6 +65,10 @@ Workspaces follow the layout of the takt workspace tool: your project is the *ro
 - `workspaces_dir` defaults to the `workspaces` folder in chook's data folder (`~/.local/share/chook/workspaces` on Linux). It must not be inside your project.
 - Workspaces stay after chook ends, also after a merge, until you delete them with `/drop NAME`. `chook --workspaces` lists the workspaces of all projects without starting a chat.
 
+## Memory
+
+Helpers share your [memory](memory.md): a helper reads your global and project facts and your `CHOOK.md`, but saves its own notes only to its workspace. After a merge, chook asks whether to keep the helper's notes for the project, for every project, or not at all (`yolo` mode keeps them for the project); `/drop NAME` deletes the notes that were not kept, together with the workspace.
+
 ## Merging
 
 When a helper finishes, chook commits whatever it changed in its clone, with the message `<first line of the task> (chook subagent, <model>)`. These commits are never signed: the branch is internal, and several helpers asking for a GPG passphrase at once would be no fun.
@@ -85,7 +89,7 @@ chook refuses to merge when your project has uncommitted changes to files the me
 | `/cancel NAME` | Stop a helper; what it changed so far is committed in its workspace. |
 | `/nick NAME NEW` | Give a helper a new short name; the model can keep using the old one. |
 | `/merge NAME` | Review a helper's changes and merge them, as described above. |
-| `/drop NAME` | Delete a helper's workspace (the clone, its branch and its log). Asks first. |
+| `/drop NAME` | Delete a helper's workspace (the clone, its branch, its log and the memory notes it kept there). Asks first. |
 
 The helper panel under the status line has a row for each helper of the session: its state, what it does right now, its tokens, cost and time. Alt+1 to Alt+9 (or Alt+↓ and Enter in the panel) open a helper's view, where you watch it work and talk to it; Alt+0 or Esc go back to your conversation. [tui.md](tui.md) has all the keys. That a helper finished is still printed in the conversation, before your next prompt. On a terminal too small for the panel (under 10 rows), a helper's line moves in the conversation while chook is busy, as before.
 
@@ -113,7 +117,7 @@ The supervisor starts whenever the file tools and the Landlock lock are on, and 
 
 ### Helpers
 
-A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line.
+A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line. It opens your memory folder (`CHOOK_MEMORY_DIR`) in its workspace's region (`CHOOK_MEMORY_WORKSPACE`), with write access to that region only; when your session runs with `--no-memory`, the helper gets `--no-memory` too.
 
 The supervisor speaks JSON-RPC with it: it sends the task as the first message, relays its approval requests to your session (which asks you, or answers "nobody can be asked" when nobody can be; then a rule that asks makes the helper skip that call and say so), passes on messages sent to the helper while it works (each answered in a turn of its own), and asks it to end once its last turn is over. Its answers become the helper's summary. Every event of the helper (its answer as it is written, each tool call) is relayed to your session, tagged with the helper's name; the terminal shows the helper's line and its final line, and a program driving chook can show all of it.
 
@@ -125,7 +129,7 @@ A helper applies its changes without asking: it works on a copy, and you review 
 |---|---|---|---|
 | Your chook session | Landlock: project folder and data folder only, no programs | path checks | path checks |
 | Supervisor | not confined; fixed requests only (see above) | same | same |
-| Each helper | Landlock: its clone and its `.chook` folder only, no programs | path checks only | path checks only |
+| Each helper | Landlock: its clone, its `.chook` folder and the memory folder only, no programs | path checks only | path checks only |
 
 On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or its own `workspace.json`.
 

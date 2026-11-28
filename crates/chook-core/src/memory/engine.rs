@@ -117,6 +117,15 @@ pub struct FactDetails {
   pub superseded_by: Option<(String, Option<String>)>,
 }
 
+/// What [`Memory::edit`] changes; `None` keeps a field.
+#[derive(Debug, Clone, Default)]
+pub struct FactEdit {
+  pub description: Option<String>,
+  pub body: Option<String>,
+  pub kind: Option<Kind>,
+  pub importance: Option<u8>,
+}
+
 /// Where `promote` moves workspace facts.
 #[derive(Debug, Clone)]
 pub enum PromoteTo {
@@ -587,6 +596,19 @@ impl Memory {
       .map(|r| r.kind)
       .collect();
     RegionSet::of(&kinds)
+  }
+
+  /// The regions this handle sees, in priority order: kind, label, facts
+  /// (superseded ones included), and whether it may write there.
+  pub fn region_summary(
+    &self,
+  ) -> Result<Vec<(RegionKind, String, usize, bool)>> {
+    let mut out = Vec::new();
+    for r in self.readable(RegionSet::ALL) {
+      let n = self.store.facts_in(&[r.id], true)?.len();
+      out.push((r.kind, Memory::label(&r), n, self.can_write_region(&r)));
+    }
+    Ok(out)
   }
 
   /// Whether this handle runs in a workspace.
@@ -1226,6 +1248,53 @@ impl Memory {
       Ok(())
     })?;
     Ok((old_fact, new_fact))
+  }
+
+  /// Moves a fact to another region of this session (`/memory` and
+  /// `memory/promote`: a session note or a workspace fact kept for the
+  /// project, a project fact made global), keeping its id and links. Both
+  /// regions must be writable; a name already taken there is refused.
+  pub fn move_to(&mut self, name: &str, to: RegionKind) -> Result<Fact> {
+    let fact = self.find_writable(name)?;
+    let target = self.target_region(Some(to))?;
+    if target.id == fact.row.region {
+      bail!("[{}] is already in {}", fact.name, Memory::label(&target));
+    }
+    if self.store.find_fact(target.id, &fact.name)?.is_some() {
+      bail!(
+        "{} already has a memory named `{}`; forget or rename one first",
+        Memory::label(&target),
+        fact.name
+      );
+    }
+    let now = self.now();
+    let mut row = fact.row.clone();
+    row.region = target.id;
+    row.updated_at = now;
+    self.batch(|m| m.store.update_fact(&row))?;
+    self.to_fact(row)
+  }
+
+  /// Changes some fields of a fact in place (the user editing it in
+  /// `/memory` or through `memory/update`); `None` keeps a field. Checked
+  /// like [`Memory::remember`]; the fact keeps who wrote it.
+  pub fn edit(&mut self, name: &str, change: FactEdit) -> Result<Fact> {
+    let fact = self.find_writable(name)?;
+    let region = self
+      .view_regions()
+      .into_iter()
+      .find(|r| r.id == fact.row.region)
+      .ok_or_else(|| anyhow!("no region for {name}"))?;
+    let input = RememberInput {
+      name: fact.name.clone(),
+      description: change.description.unwrap_or(fact.description.clone()),
+      body: change.body.unwrap_or(fact.body.clone()),
+      kind: Some(change.kind.unwrap_or(fact.kind)),
+      importance: Some(change.importance.unwrap_or(fact.importance)),
+      source: Some(fact.source.clone()),
+      ..RememberInput::default()
+    };
+    Ok(self.remember_in(&region, input)?.fact)
   }
 
   // ----- Lifecycle -----

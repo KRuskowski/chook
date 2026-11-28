@@ -378,6 +378,7 @@ mod tests {
       session_rule: None,
       permanent_rule: None,
       permanent_file: None,
+      choices: Vec::new(),
     };
     let out = all(
       &mut t,

@@ -1,0 +1,127 @@
+{
+  "$defs": {
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryRegionKind": {
+      "description": "Where a fact lives, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "This run only; deleted when the session ends.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "about": {
+      "default": null,
+      "description": "What it is about: file paths, `tool:x`, `topic:x`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "body": {
+      "default": "",
+      "description": "Markdown, at most 8 KiB.",
+      "type": "string"
+    },
+    "description": {
+      "description": "One line, at most 200 characters.",
+      "type": "string"
+    },
+    "importance": {
+      "default": null,
+      "description": "0 to 3; default 1 for a new fact, unchanged for an update.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Default: `note` for a new fact, unchanged for an update."
+    },
+    "name": {
+      "description": "Kebab-case, e.g. `prefers-short-answers`.",
+      "type": "string"
+    },
+    "region": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Default: the workspace when in one, else the project, else global."
+    }
+  },
+  "required": [
+    "name",
+    "description"
+  ],
+  "title": "MemoryRememberParams",
+  "type": "object"
+}

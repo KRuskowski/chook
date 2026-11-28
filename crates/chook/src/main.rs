@@ -12,6 +12,7 @@ mod approval;
 mod chat;
 mod fun;
 mod memory_cli;
+mod memory_dialog;
 mod nvim_theme;
 mod render;
 mod repl;
@@ -37,6 +38,7 @@ use audit::AuditLog;
 use chat::{TurnOptions, stderr_colors, stdout_colors};
 use chook_core::chat::Session;
 use chook_core::engine::Start;
+use chook_core::memory::session::SessionMemory;
 use client::{Client, Options};
 use config::{FileConfig, Network, Overrides, Provider};
 use permissions::Mode;
@@ -237,8 +239,19 @@ pub struct Cli {
   #[arg(long, help_heading = "Files and permissions")]
   pub workspaces: bool,
 
-  /// The persistent memory: `export DIR`, `import DIR` or `stats`.
-  #[arg(long, value_name = "CMD", num_args = 1..=2, hide = true)]
+  /// Start without memory: no remembered facts, no memory tools, no
+  /// CHOOK.md instruction files.
+  #[arg(long, help_heading = "Memory")]
+  pub no_memory: bool,
+
+  /// The memory from the shell: `stats`, `export DIR` (a folder of
+  /// Markdown files) or `import DIR`.
+  #[arg(
+    long,
+    value_name = "CMD",
+    num_args = 1..=2,
+    help_heading = "Memory"
+  )]
   pub memory: Vec<String>,
 }
 
@@ -263,6 +276,7 @@ impl Cli {
       ask: self.ask_rules.clone(),
       deny: self.deny_rules.clone(),
       no_lockdown: self.no_lockdown,
+      no_memory: self.no_memory,
     }
   }
 
@@ -664,11 +678,17 @@ fn start_tools(
   if let Some(warning) = settings.ignored_warning() {
     dim_note(&warning);
   }
+  // The memory and the instruction files: read now, while the config
+  // folder can still be read.
+  let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+  let memory = SessionMemory::open(&settings.memory, &root, &cwd, &data);
   // chook's own files: the config (rules), stored keys, the data folder
-  // (audit log, conversations).
+  // (audit log, conversations), the memory (which a helper keeps outside
+  // its data folder).
   let mut protected = vec![data.clone()];
   protected.extend(user_path.clone());
   protected.extend(keystore::default_dir());
+  protected.extend(memory.dir.clone());
   let sandbox = sandbox
     .with_extra(&settings.extra_read, &settings.extra_write)
     .protect(&protected)
@@ -684,6 +704,7 @@ fn start_tools(
     provider: cli.url.is_none().then(|| provider.name.clone()),
     url: cli.url.as_ref().map(|_| provider.url.clone()),
     model: model.to_string(),
+    memory_dir: memory.dir.clone(),
   });
   let (supervisor, helpers_error) =
     if !helpers::is_helper() && (lock_planned || helper_setup.is_ok()) {
@@ -717,8 +738,13 @@ fn start_tools(
   let lock = if settings.landlock {
     let ports = (settings.network == Network::Provider)
       .then(|| lockdown::connect_ports(&provider.url, &settings::proxy_urls()));
+    // The memory folder stays writable: SQLite keeps its WAL files next to
+    // the database. For a helper it is the parent's, outside its own data
+    // folder.
+    let memory_rw: Vec<PathBuf> = memory.dir.iter().cloned().collect();
     let rules = lockdown::Rules::for_session(&root, &data)
       .with_extra(&settings.extra_read, &settings.extra_write)
+      .with_extra(&[], &memory_rw)
       .with_connect(ports);
     Lock::Applied(lockdown::restrict_with(&rules)?)
   } else {
@@ -729,13 +755,16 @@ fn start_tools(
         .unwrap_or_else(|| "switched off".into()),
     )
   };
-  Ok(Agent::new(
-    sandbox,
-    &settings,
-    lock,
-    helpers,
-    supervisor.map(|(client, _)| client),
-  ))
+  Ok(
+    Agent::new(
+      sandbox,
+      &settings,
+      lock,
+      helpers,
+      supervisor.map(|(client, _)| client),
+    )
+    .with_memory(memory),
+  )
 }
 
 /// `chook --login [PROVIDER]`.

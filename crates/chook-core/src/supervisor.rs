@@ -118,6 +118,11 @@ pub struct HelperSetup {
   pub url: Option<String>,
   /// Model when a request names none.
   pub default_model: String,
+  /// The parent's memory folder: helpers read the global and project
+  /// memory there and keep notes in their workspace's region. `None`:
+  /// helpers run without memory (`--no-memory`).
+  #[serde(default)]
+  pub memory_dir: Option<PathBuf>,
 }
 
 /// A request from the parent. Fields it does not know make a request
@@ -356,6 +361,9 @@ pub struct LaunchSpec {
   pub root: PathBuf,
   /// The helper's data folder.
   pub data_dir: PathBuf,
+  /// The parent's memory folder, which the helper must be able to read
+  /// and write (it holds the database and its WAL files), if any.
+  pub memory_dir: Option<PathBuf>,
   /// Where its stderr goes.
   pub log: PathBuf,
 }
@@ -391,8 +399,8 @@ fn base_command(spec: &LaunchSpec) -> std::io::Result<Command> {
 }
 
 /// Linux: the helper applies Landlock to itself before it starts any
-/// thread, exactly like chook itself does, confined to its clone and its
-/// data folder.
+/// thread, exactly like chook itself does, confined to its clone, its
+/// data folder and the memory folder.
 #[cfg(target_os = "linux")]
 struct SelfLandlock;
 
@@ -410,10 +418,10 @@ impl Launcher for SelfLandlock {
 /// Windows and macOS: no kernel confinement yet.
 ///
 /// TODO(windows): create the helper in an AppContainer whose only file
-/// grants are `spec.root` and `spec.data_dir`, inside a job object that
-/// kills it with the supervisor (CreateProcessW with
+/// grants are `spec.root`, `spec.data_dir` and `spec.memory_dir`, inside a
+/// job object that kills it with the supervisor (CreateProcessW with
 /// PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES). TODO(macos): run it under
-/// a Seatbelt profile allowing the same two folders.
+/// a Seatbelt profile allowing the same folders.
 #[cfg(not(target_os = "linux"))]
 struct Unconfined;
 
@@ -702,6 +710,11 @@ impl Supervisor {
           bail!("bad url");
         }
         workspace::validate_model(&h.default_model)?;
+        if let Some(dir) = &h.memory_dir
+          && !(dir.is_absolute() && dir.is_dir())
+        {
+          bail!("the memory folder {} is not a folder", dir.display());
+        }
         workspace::is_repo_top(&setup.root)?;
         Some(Workspaces::open(&setup.root, &h.workspaces_dir)?)
       }
@@ -930,6 +943,8 @@ impl Supervisor {
         id,
         decision,
         reason,
+        // Only merges offer choices, and helpers do not merge.
+        choice: None,
       })?,
     )?;
     Ok(Reply::Answered {
@@ -1253,11 +1268,23 @@ impl Supervisor {
     root_arg.push(&root);
     args.push(root_arg);
     args.push("--yes".into());
-    let env = vec![
+    let mut env: Vec<(OsString, OsString)> = vec![
       (HELPER_ENV.into(), "1".into()),
       ("CHOOK_ANIMATIONS".into(), "off".into()),
       ("NO_COLOR".into(), "1".into()),
     ];
+    let memory_dir = self.hs().memory_dir.clone();
+    match &memory_dir {
+      // The helper opens the parent's memory in its workspace's region.
+      Some(dir) => {
+        env.push((crate::memory::DIR_ENV.into(), dir.into()));
+        env.push((
+          crate::memory::session::WORKSPACE_ENV.into(),
+          meta.name.clone().into(),
+        ));
+      }
+      None => args.push("--no-memory".into()),
+    }
     Ok(LaunchSpec {
       exe: self.exe.clone(),
       args,
@@ -1265,6 +1292,7 @@ impl Supervisor {
       log: data_dir.join(workspace::LOG_FILE),
       root,
       data_dir,
+      memory_dir,
     })
   }
 

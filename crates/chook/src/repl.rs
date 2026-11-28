@@ -153,6 +153,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "stop a helper; its changes so far are kept",
   ),
   ("/nick", "NAME NEW", "give a helper a new short name"),
+  (
+    "/memory",
+    "[WORDS]",
+    "what chook remembers: browse, search, forget (see docs/memory.md)",
+  ),
   ("/cluck", "", "a chicken fact"),
   ("/exit", "", "leave (also /quit or Ctrl+D)"),
   ("/quit", "", ""),
@@ -277,6 +282,8 @@ enum Command {
   Cancel(String),
   /// `/nick NAME NEW`.
   Nick(String, String),
+  /// `/memory [WORDS]`: the memory dialog, or a search in it.
+  Memory(Option<String>),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -429,6 +436,7 @@ fn parse_command(text: &str) -> Input {
     }
     "/mode" => Input::Command(Command::Mode(arg)),
     "/permissions" => plain(Command::Permissions),
+    "/memory" => Input::Command(Command::Memory(arg)),
     "/merge" | "/drop" => match arg {
       Some(a) if !a.contains(char::is_whitespace) => {
         Input::Command(if name == "/merge" {
@@ -951,11 +959,13 @@ impl Repl {
       Event::ApprovalRequested(request) => {
         crate::anim::background_hide();
         let legend = &mut self.legend_shown;
-        let (decision, reason) = tokio::task::block_in_place(|| {
+        let (decision, reason, choice) = tokio::task::block_in_place(|| {
           crate::approval::ask(&request, legend)
         });
         crate::anim::background_show();
-        self.engine.answer_approval(request.id, decision, reason)
+        self
+          .engine
+          .answer_approval(request.id, decision, reason, choice)
       }
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
@@ -1545,6 +1555,7 @@ impl Repl {
       Command::Helpers => self.list_session_helpers(),
       Command::Cancel(name) => self.cancel_helper(&name),
       Command::Nick(name, new) => self.nick(&name, &new),
+      Command::Memory(words) => self.memory(words),
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -1811,6 +1822,20 @@ impl Repl {
       }
       current = Some(chosen);
     }
+  }
+
+  /// `/memory [WORDS]` (see [`crate::memory_dialog`]).
+  fn memory(&mut self, words: Option<String>) {
+    let engine = self.engine.clone();
+    if self.tui.is_none() {
+      return crate::memory_dialog::run(&engine, words, None);
+    }
+    let mut pick = |picker: Picker| {
+      self
+        .with_tui(|tui, hooks| tui.pick(picker, &mut || None, hooks))
+        .map(|r| r.map_err(anyhow::Error::from))
+    };
+    crate::memory_dialog::run(&engine, words, Some(&mut pick));
   }
 
   /// `/agents`.
@@ -2185,7 +2210,7 @@ impl Repl {
       ..request.clone()
     };
     let legend = &mut self.legend_shown;
-    let (mut decision, reason) =
+    let (mut decision, reason, _choice) =
       tokio::task::block_in_place(|| crate::approval::ask(&shown, legend));
     if decision == Decision::Permanent {
       decision = Decision::Session;
@@ -2646,6 +2671,11 @@ mod tests {
     );
     assert_eq!(parse_input("/copy"), cmd(Command::Copy));
     assert_eq!(parse_input("/agents"), cmd(Command::Agents));
+    assert_eq!(parse_input("/memory"), cmd(Command::Memory(None)));
+    assert_eq!(
+      parse_input("/memory landlock rules"),
+      cmd(Command::Memory(Some("landlock rules".into())))
+    );
     assert_eq!(
       parse_input("/merge proj-fix"),
       cmd(Command::Merge("proj-fix".into()))

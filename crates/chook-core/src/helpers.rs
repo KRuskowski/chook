@@ -53,6 +53,9 @@ pub struct Plan {
   pub url: Option<String>,
   /// The session's model, used when `subagent_model` is not set.
   pub model: String,
+  /// The session's memory folder, for the helpers; `None` without
+  /// memory.
+  pub memory_dir: Option<PathBuf>,
 }
 
 /// Why helpers are not available, for the model and the user.
@@ -92,6 +95,7 @@ pub fn setup(plan: &Plan) -> Result<HelperSetup, Unavailable> {
     provider: plan.provider.clone(),
     url: plan.url.clone(),
     default_model,
+    memory_dir: plan.memory_dir.clone(),
   })
 }
 

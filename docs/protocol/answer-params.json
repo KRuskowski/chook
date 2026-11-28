@@ -43,6 +43,14 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "choice": {
+      "default": null,
+      "description": "For a request with `choices`, with `yes`: the `id` of the one picked.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "decision": {
       "$ref": "#/$defs/Decision"
     },

@@ -37,6 +37,8 @@ use crate::config::{self, Provider};
 use crate::effort::Effort;
 use crate::events::{Interrupt, SharedSink, Sink};
 use crate::helpers::{self, Helpers};
+use crate::memory::session::SessionMemory;
+use crate::memory::{FactEdit, RegionKind, RegionSet, RememberInput};
 use crate::permissions::{Class, Mode, Policy, Rule, Subject};
 use crate::store::{Conversation, Entry, Store};
 
@@ -90,7 +92,7 @@ pub struct PermissionsView {
 }
 
 type Job = Box<dyn for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, ()> + Send>;
-type Answer = (Decision, Option<String>);
+type Answer = agent::Answer;
 
 struct Shared {
   sink: SharedSink,
@@ -107,6 +109,8 @@ struct Shared {
   helper_approvals: AtomicBool,
   /// Helpers' approval requests waiting for the client: workspace, id.
   helper_asks: Mutex<std::collections::HashSet<(String, u64)>>,
+  /// The persistent memory and instruction files, with the file tools.
+  memory: Option<Arc<SessionMemory>>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -155,6 +159,7 @@ impl Engine {
       helper_log: Mutex::new(HashMap::new()),
       helper_approvals: AtomicBool::new(false),
       helper_asks: Mutex::new(std::collections::HashSet::new()),
+      memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -282,16 +287,18 @@ impl Engine {
       .drain()
       .collect();
     for (_, tx) in pending {
-      let _ = tx.send((Decision::Quit, None));
+      let _ = tx.send(Answer::new(Decision::Quit));
     }
   }
 
-  /// Answers the approval request `id`.
+  /// Answers the approval request `id`; `choice` picks one of its
+  /// `choices`, if it has any.
   pub fn answer_approval(
     &self,
     id: u64,
     decision: Decision,
     reason: Option<String>,
+    choice: Option<String>,
   ) -> Result<()> {
     let tx = self
       .shared
@@ -300,8 +307,12 @@ impl Engine {
       .expect("approvals")
       .remove(&id)
       .ok_or_else(|| anyhow!("no approval request {id} is waiting"))?;
-    tx.send((decision, reason))
-      .map_err(|_| anyhow!("approval request {id} is gone"))
+    tx.send(Answer {
+      decision,
+      reason,
+      choice,
+    })
+    .map_err(|_| anyhow!("approval request {id} is gone"))
   }
 
   /// Starts a new conversation; the current one stays saved.
@@ -653,10 +664,42 @@ impl Engine {
     self.helpers()?.cancel(name)
   }
 
-  /// Deletes a finished helper's workspace. The client asks first.
+  /// Deletes a finished helper's workspace, with the notes it kept in
+  /// the memory. The client asks first.
   pub fn drop_helper(&self, name: &str) -> Result<Changed> {
-    let workspace = self.helpers()?.drop_workspace(name)?;
-    Ok(Changed::note(format!("deleted workspace {workspace}")))
+    let h = self.helpers()?;
+    // Named before the folder goes, so that it matches the helper's.
+    let ws = self
+      .shared
+      .memory
+      .as_ref()
+      .filter(|m| m.is_on())
+      .map(|m| m.helper_workspace(&h.resolve(name), &h.workspaces_dir));
+    let workspace = h.drop_workspace(name)?;
+    let mut changed = Changed::note(format!("deleted workspace {workspace}"));
+    if let (Some(m), Some(ws)) = (&self.shared.memory, ws)
+      && let Some(mut mem) = m.lock()
+    {
+      match mem.drop_workspace(&ws) {
+        Ok(0) => {}
+        Ok(n) => {
+          changed = changed.and(
+            NoticeKind::Note,
+            format!(
+              "deleted the {n} memory note{} of {workspace}",
+              if n == 1 { "" } else { "s" }
+            ),
+          )
+        }
+        Err(e) => {
+          changed = changed.and(
+            NoticeKind::Warning,
+            format!("could not delete the memory notes of {workspace}: {e:#}"),
+          )
+        }
+      }
+    }
+    Ok(changed)
   }
 
   /// Shows a finished helper's changes (an approval request) and merges
@@ -683,6 +726,141 @@ impl Engine {
     };
     let skip = events.len().saturating_sub(limit);
     Ok(events.iter().skip(skip).cloned().collect())
+  }
+
+  /// The session's memory; an error in a chat without file tools.
+  fn memory(&self) -> Result<&Arc<SessionMemory>> {
+    self.shared.memory.as_ref().ok_or_else(|| {
+      anyhow!("this chat has no memory (it was started without file tools)")
+    })
+  }
+
+  /// The facts the session sees, with its regions (`memory/list`,
+  /// `/memory`). Never waits for a turn. With the memory off, empty lists
+  /// and why.
+  pub fn memory_list(
+    &self,
+    params: p::MemoryListParams,
+  ) -> Result<p::MemoryList> {
+    let m = self.memory()?;
+    let Some(mem) = m.lock() else {
+      return Ok(p::MemoryList {
+        enabled: false,
+        off: m.off.clone(),
+        ..p::MemoryList::default()
+      });
+    };
+    let filter = match params.region {
+      Some(kind) => RegionSet::of(&[kind.into()]),
+      None => RegionSet::ALL,
+    };
+    let facts = mem.list(filter, params.superseded)?;
+    let regions = mem
+      .region_summary()?
+      .into_iter()
+      .map(|(kind, label, n, writable)| p::MemoryRegion {
+        kind: kind.into(),
+        label,
+        facts: n as u64,
+        writable,
+      })
+      .collect();
+    Ok(p::MemoryList {
+      facts: facts.iter().map(crate::proto::memory_fact).collect(),
+      regions,
+      enabled: true,
+      off: None,
+      path: mem.path().map(|p| p.display().to_string()),
+    })
+  }
+
+  /// The facts that matter for a query, ranked, with why
+  /// (`memory/recall`). The user looking does not count as a use.
+  pub fn memory_recall(
+    &self,
+    params: p::MemoryRecallParams,
+  ) -> Result<p::MemoryRecallResult> {
+    let mem = self.memory()?.get()?;
+    let filter = match params.region {
+      Some(kind) => RegionSet::of(&[kind.into()]),
+      None => RegionSet::ALL,
+    };
+    let limit = params.limit.unwrap_or(10).clamp(1, 50) as usize;
+    let found = mem.recall(&params.query, filter, limit)?;
+    Ok(p::MemoryRecallResult {
+      results: found.iter().map(crate::proto::memory_recalled).collect(),
+    })
+  }
+
+  /// One fact with its links (`memory/get`).
+  pub fn memory_get(&self, name: &str) -> Result<p::MemoryFactDetails> {
+    let mem = self.memory()?.get()?;
+    Ok(crate::proto::memory_details(&mem.details(name)?))
+  }
+
+  /// Saves a fact as the user (`memory/remember`).
+  pub fn memory_remember(
+    &self,
+    params: p::MemoryRememberParams,
+  ) -> Result<p::MemoryRemembered> {
+    let mut mem = self.memory()?.get()?;
+    let done = mem.remember(RememberInput {
+      name: params.name,
+      description: params.description,
+      body: params.body,
+      kind: params.kind.map(Into::into),
+      importance: params.importance,
+      region: params.region.map(Into::into),
+      about: params.about,
+      source: Some("user".to_string()),
+      ..RememberInput::default()
+    })?;
+    Ok(crate::proto::memory_remembered(&done))
+  }
+
+  /// Deletes a fact (`memory/forget`, `/memory`).
+  pub fn memory_forget(&self, name: &str) -> Result<p::MemoryFactResult> {
+    let mut mem = self.memory()?.get()?;
+    let fact = mem.forget(name)?;
+    Ok(p::MemoryFactResult {
+      fact: crate::proto::memory_fact(&fact),
+    })
+  }
+
+  /// Moves a fact to another region (`memory/promote`, `/memory`).
+  pub fn memory_promote(
+    &self,
+    name: &str,
+    to: p::MemoryRegionKind,
+  ) -> Result<p::MemoryFactResult> {
+    let mut mem = self.memory()?.get()?;
+    let fact = mem.move_to(name, RegionKind::from(to))?;
+    Ok(p::MemoryFactResult {
+      fact: crate::proto::memory_fact(&fact),
+    })
+  }
+
+  /// Changes some fields of a fact (`memory/update`, `/memory`).
+  pub fn memory_update(
+    &self,
+    params: p::MemoryUpdateParams,
+  ) -> Result<p::MemoryFactResult> {
+    let mut mem = self.memory()?.get()?;
+    if params.importance.is_some_and(|i| i > 3) {
+      bail!("importance goes from 0 to 3");
+    }
+    let fact = mem.edit(
+      &params.name,
+      FactEdit {
+        description: params.description,
+        body: params.body,
+        kind: params.kind.map(Into::into),
+        importance: params.importance,
+      },
+    )?;
+    Ok(p::MemoryFactResult {
+      fact: crate::proto::memory_fact(&fact),
+    })
   }
 
   /// Ends the session: helpers that still run are stopped (their
@@ -748,18 +926,18 @@ fn helper_approval(shared: &Shared, workspace: &str, event: &Event) {
 fn approver(shared: std::sync::Weak<Shared>) -> agent::Approver {
   Arc::new(move |mut request: ApprovalRequest| {
     let Some(shared) = shared.upgrade() else {
-      return (Decision::Unavailable, None);
+      return Answer::new(Decision::Unavailable);
     };
     let id = shared.next_approval.fetch_add(1, Ordering::SeqCst);
     request.id = id;
     let (tx, rx) = std::sync::mpsc::channel();
     shared.approvals.lock().expect("approvals").insert(id, tx);
     shared.sink.emit(Event::ApprovalRequested(request));
-    let answer = rx.recv().unwrap_or((Decision::Quit, None));
+    let answer = rx.recv().unwrap_or(Answer::new(Decision::Quit));
     shared.approvals.lock().expect("approvals").remove(&id);
     shared.sink.emit(Event::ApprovalResolved {
       id,
-      decision: answer.0,
+      decision: answer.decision,
     });
     answer
   })
@@ -809,6 +987,7 @@ fn placeholder_status(session: &Session) -> Status {
     last: None,
     conversation: None,
     title: None,
+    memory: None,
   }
 }
 
@@ -861,11 +1040,19 @@ impl State {
       // A one-shot answer gets a word only when something is unusual,
       // and none with -q; the chat shows the whole line, and so does a
       // helper, whose log keeps it.
+      let memory = agent.memory.as_ref();
       if !one_shot || helpers::is_helper() {
         intro.push(agent.status());
         intro.extend(agent.broad_root_note());
+        intro.extend(memory.and_then(|m| m.note()));
       } else if !opening.quiet {
         intro.extend(agent.notable_status());
+        intro.extend(
+          memory
+            .and_then(|m| m.off.as_ref())
+            .filter(|why| why.starts_with("cannot open"))
+            .map(|why| format!("memory off: {why}")),
+        );
       }
     }
     let loaded = match &opening.start {
@@ -940,6 +1127,12 @@ impl State {
       last: self.last.clone(),
       conversation: self.conv.id.clone(),
       title: self.conv.title.clone(),
+      memory: self.shared.memory.as_ref().map(|m| p::MemoryStatus {
+        enabled: m.is_on(),
+        facts: m.facts_loaded() as u64,
+        instructions: m.instruction_files.clone(),
+        off: m.off.clone(),
+      }),
     }
   }
 
@@ -992,7 +1185,22 @@ impl State {
   /// as plain text.
   fn request(&self, with_tools: bool) -> Vec<Message> {
     if !with_tools {
-      return self.conv.request_without_tools();
+      let mut request = self.conv.request_without_tools();
+      // The instruction files apply in chat mode too.
+      if let Some(text) = self
+        .session
+        .agent
+        .as_ref()
+        .and_then(|a| a.instructions_prompt())
+      {
+        match request.first_mut() {
+          Some(first) if first.role == "system" => {
+            first.content = format!("{text}\n\n{}", first.content);
+          }
+          _ => request.insert(0, Message::new("system", text)),
+        }
+      }
+      return request;
     }
     let mut request = self.conv.request();
     let prompt = match &self.session.agent {
@@ -1255,6 +1463,9 @@ impl State {
   }
 
   fn new_conversation(&mut self) -> SessionInfo {
+    if let Some(m) = &self.shared.memory {
+      m.refresh();
+    }
     let system = self.conv.system.clone();
     self.conv = fresh_conversation(&self.session);
     self.conv.system = system;
@@ -1309,6 +1520,9 @@ impl State {
     let mut lines = adopt(&mut self.session, &mut conv);
     self.session.fit_effort();
     lines.extend(recap(&conv, &self.session.model));
+    if let Some(m) = &self.shared.memory {
+      m.refresh();
+    }
     self.conv = conv;
     self.started(true, lines.clone());
     Ok(self.info(lines))
@@ -1519,10 +1733,14 @@ impl State {
     Ok(changed)
   }
 
-  /// Stops the helpers and the supervisor (idempotent).
+  /// Stops the helpers and the supervisor, and deletes this run's
+  /// session notes from the memory (idempotent).
   fn stop(&mut self) {
     if let Some(h) = &self.shared.helpers {
       h.stop();
+    }
+    if let Some(m) = &self.shared.memory {
+      m.end_session();
     }
   }
 }

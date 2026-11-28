@@ -1,0 +1,80 @@
+{
+  "$defs": {
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "body": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "description": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "importance": {
+      "default": null,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "name": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "MemoryUpdateParams",
+  "type": "object"
+}

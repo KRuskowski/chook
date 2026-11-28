@@ -1,0 +1,45 @@
+{
+  "$defs": {
+    "MemoryRegionKind": {
+      "description": "Where a fact lives, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "This run only; deleted when the session ends.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "to": {
+      "$ref": "#/$defs/MemoryRegionKind",
+      "description": "The region to move it to: usually `project` or `global`."
+    }
+  },
+  "required": [
+    "name",
+    "to"
+  ],
+  "title": "MemoryPromoteParams",
+  "type": "object"
+}

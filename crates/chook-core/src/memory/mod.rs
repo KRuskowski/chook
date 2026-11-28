@@ -35,67 +35,36 @@
 //! with `SQLITE_OPEN_READ_ONLY`, a confined handle installs
 //! connection-local triggers that abort writes outside its regions.
 //!
-//! # Integration (not wired yet)
+//! # Integration
 //!
-//! ```ignore
-//! use crate::memory::{self, Context, Memory, MemoryAccess, ProjectRef};
+//! [`session::SessionMemory`] holds a session's memory: `start_tools` in
+//! the chook binary opens it before the Landlock lock (instruction files
+//! from the config folder, the context from the project folder, the
+//! database in `<data dir>/memory/`, which the lock keeps writable), and
+//! hands it to the [`crate::agent::Agent`] and from there to the engine.
 //!
-//! // 1. Session start, BEFORE the Landlock restriction (the config folder
-//! //    with the user's CHOOK.md is unreadable afterwards):
-//! let files = memory::instructions::collect(&root, &cwd);
-//! let instructions = memory::instructions::render(&files, &root);
-//! let ctx = Context::project(ProjectRef::detect(&root))
-//!   .with_session(&session_id);
-//! let mem = Memory::open(&memory::dir(&data_dir), &ctx,
-//!   MemoryAccess::main(), "main")?;          // Mutex<Memory> in the session
-//!
-//! // 2. System prompt: user instructions, repository instructions (marked
-//! //    untrusted by render), then the memory guidance and index. The
-//! //    budget is in characters; ~8000 is a good default.
-//! system.push_str(&instructions);
-//! system.push_str(&memory::tools::startup_context(&mem, 8_000));
-//!
-//! // 3. Every request offers the tools (read-only handles get no write
-//! //    tools, helpers get `remember` limited to their workspace):
-//! tools.extend(mem.tool_definitions());
-//!
-//! // 4. Dispatch: memory tools never touch project files, so they need
-//! //    no file approval; `is_write_tool` tells the permission layer which
-//! //    calls change the memory (e.g. a `memory` class in plan mode).
-//! if let Some(result) = memory::tools::call(&mut mem, &call.name,
-//!   &call.arguments) {
-//!   messages.push(tool_message(call.id, result));
-//! }
-//!
-//! // 5. Session end: drop session notes.
-//! mem.end_session()?;
-//! ```
-//!
-//! **Helpers.** The supervisor passes the main memory folder to the
-//! helper (env [`DIR_ENV`]) and adds that folder to the helper's Landlock
-//! read-write paths (`Rules::with_extra(&[], &[memory::dir(&data_dir)])`;
-//! WAL needs to create `memory.db-wal` and `-shm` there, so the folder,
-//! not just the file). The helper opens:
-//!
-//! ```ignore
-//! let ws = WorkspaceRef::new(&meta.name, &workspace_dir,
-//!   vec![ProjectRef::detect(&main_root)]);
-//! let mem = Memory::open(&memory::dir(&data_dir), &Context::workspace(ws),
-//!   MemoryAccess::helper(), &meta.name)?;
-//! ```
-//!
-//! After a merge the main session offers to keep the workspace's notes:
-//! `mem.workspace_facts(&ws)` lists them, `mem.promote(&ws, &names,
-//! PromoteTo::Project(None))` moves the chosen ones (ids and links kept;
-//! name clashes are reported). `/drop NAME` calls
-//! `mem.drop_workspace(&ws)`, which returns how many facts went.
-//!
-//! **`/memory` in the chat** can be built from [`Memory::list`],
-//! [`Memory::details`], [`Memory::stats`], [`Memory::forget`],
-//! [`Memory::recall`] and [`export::export`]. **`--memory`** on the
-//! command line is `memory_cli::run` in the chook binary (hidden for
-//! now: `export DIR`, `import DIR`, `stats`), which uses
-//! [`Memory::open_admin`], a handle that sees every region.
+//! - **System prompt**: the agent's instructions, then the instruction
+//!   files ([`instructions::render`], repository files marked untrusted),
+//!   then [`tools::guidance`] and the index ([`tools::index_section`],
+//!   `[memory] budget` characters), taken once at the start and again for
+//!   a new conversation.
+//! - **Tools**: [`Memory::tool_definitions`] next to the file tools, unless
+//!   the mode is `chat`; read-only definitions when `memory:write` is
+//!   denied (plan mode, a rule). The agent dispatches the calls with
+//!   [`tools::call`] under the permission class `memory`, so the terminal
+//!   and `chook serve` behave the same.
+//! - **Helpers**: the supervisor passes the main memory folder
+//!   ([`DIR_ENV`]) and the workspace name ([`session::WORKSPACE_ENV`]); the
+//!   helper adds the folder to its own Landlock rules and opens it with
+//!   [`MemoryAccess::helper`] in its workspace's context. After a merge
+//!   the main session asks whether to keep the workspace's facts
+//!   ([`Memory::promote`]); dropping the workspace deletes them
+//!   ([`Memory::drop_workspace`]).
+//! - **The end**: [`Memory::end_session`] when the engine stops.
+//! - **The user**: `/memory` in the chat and the `memory/*` protocol
+//!   methods use [`Memory::list`], [`Memory::recall`], [`Memory::details`],
+//!   [`Memory::forget`], [`Memory::move_to`] and [`Memory::edit`];
+//!   `chook --memory export|import|stats` uses [`Memory::open_admin`].
 //!
 //! # Storage
 //!
@@ -127,15 +96,13 @@
 //! builds with the bundled SQLite, so the static and cross builds stay as
 //! they are. Not implemented.
 
-// Not wired into the chat yet.
-#![allow(dead_code, unused_imports)]
-
 pub mod engine;
 pub mod export;
 pub mod instructions;
 pub mod project;
 pub mod recall;
 pub mod secrets;
+pub mod session;
 pub mod sqlite;
 pub mod store;
 pub mod tools;
@@ -145,8 +112,8 @@ pub mod types;
 mod tests;
 
 pub use engine::{
-  DB_FILE, DIR_ENV, DIR_NAME, Fact, FactDetails, Memory, PromoteReport,
-  PromoteTo, RememberInput, Remembered, Stats, dir,
+  DB_FILE, DIR_ENV, DIR_NAME, Fact, FactDetails, FactEdit, Memory,
+  PromoteReport, PromoteTo, RememberInput, Remembered, Stats, dir,
 };
 pub use recall::{Recalled, Via};
 pub use store::MemoryStore;
