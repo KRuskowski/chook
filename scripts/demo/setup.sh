@@ -8,9 +8,13 @@
 #
 #   bin/chook              a copy of the binary to record
 #   home/                  HOME of the demo shell, with chook's config
-#   henhouse/              a tiny git repository with one failing test
+#   home/projects/calc/    a tiny git repository with one failing test
 #   bashrc                 the demo shell's start file (neutral prompt)
 #   shell                  starts that shell with a clean environment
+#
+# The project sits inside the demo HOME, so chook shows it as
+# ~/projects/calc and the helper workspaces as ~/workspaces/...: no path
+# of the recording machine ends up in the GIF.
 #
 # The config points the provider `gateway` at the mock server on PORT
 # (see mock_server.py). The key is a fake one, "demo".
@@ -29,10 +33,14 @@ rm -rf "$demo"
 mkdir -p "$demo/bin" "$demo/home/.config/chook"
 cp "$binary" "$demo/bin/chook"
 
+# `ask` mode, so the fix shows its diff and waits for a yes.
 cat > "$demo/home/.config/chook/config.toml" <<EOF
 default = "gateway"
 workspaces_dir = "~/workspaces"
 subagent_model = "mistral-small"
+
+[permissions]
+mode = "ask"
 
 [providers.gateway]
 url = "http://127.0.0.1:$port/v1"
@@ -40,54 +48,33 @@ key_env = "GATEWAY_KEY"
 model = "gemini-flash"
 EOF
 
-# The demo project: egg bookkeeping with an off-by-one bug.
-proj=$demo/henhouse
-mkdir -p "$proj/henhouse" "$proj/tests"
+# The demo project: a calculator whose division rounds down.
+proj=$demo/home/projects/calc
+mkdir -p "$proj/calc" "$proj/tests"
 cat > "$proj/README.md" <<'EOF'
-# henhouse
+# calc
 
-Egg bookkeeping for a small backyard flock.
+A tiny calculator for the terminal.
 EOF
-: > "$proj/henhouse/__init__.py"
-cat > "$proj/henhouse/coop.py" <<'EOF'
-"""Egg bookkeeping for a small backyard flock."""
-from datetime import date
+: > "$proj/calc/__init__.py"
+cat > "$proj/calc/ops.py" <<'EOF'
+"""The four basic operations."""
 
-def laying_days(start: date, end: date) -> int:
-  """Days from start to end, both days included."""
-  return (end - start).days
+def add(a, b):
+  return a + b
 
-def eggs_per_day(eggs: int, start: date, end: date) -> float:
-  """Average eggs laid per day over the period."""
-  return eggs / laying_days(start, end)
+def divide(a, b):
+  """a divided by b."""
+  return a // b
 EOF
-cat > "$proj/henhouse/cli.py" <<'EOF'
-"""Egg report: python -m henhouse.cli EGGS START END"""
-import sys
-from datetime import date
+cat > "$proj/tests/test_ops.py" <<'EOF'
+from calc.ops import add, divide
 
-from henhouse.coop import eggs_per_day, laying_days
+def test_add():
+  assert add(2, 3) == 5
 
-def main(argv):
-  eggs = int(argv[0])
-  start = date.fromisoformat(argv[1])
-  end = date.fromisoformat(argv[2])
-  days = laying_days(start, end)
-  print(f"{days} laying days, {eggs_per_day(eggs, start, end):.1f} eggs/day")
-
-if __name__ == "__main__":
-  main(sys.argv[1:])
-EOF
-cat > "$proj/tests/test_coop.py" <<'EOF'
-from datetime import date
-
-from henhouse.coop import eggs_per_day, laying_days
-
-def test_a_week_has_seven_laying_days():
-  assert laying_days(date(2026, 11, 1), date(2026, 11, 7)) == 7
-
-def test_eggs_per_day():
-  assert eggs_per_day(42, date(2026, 11, 1), date(2026, 11, 7)) == 6.0
+def test_divide():
+  assert divide(7, 2) == 3.5
 EOF
 
 # Fixed names and dates: the same commit hashes in every recording.
@@ -95,11 +82,11 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_DATE="2026-11-27T09:00:00+00:00"
 export GIT_COMMITTER_DATE=$GIT_AUTHOR_DATE
 git -C "$proj" init -q -b main
-git -C "$proj" config user.name "Henrietta Demo"
+git -C "$proj" config user.name "Demo Hen"
 git -C "$proj" config user.email "hen@example.com"
 git -C "$proj" config commit.gpgsign false
 git -C "$proj" add -A
-git -C "$proj" commit -q -m "Egg bookkeeping"
+git -C "$proj" commit -q -m "A tiny calculator"
 
 cat > "$demo/bashrc" <<EOF
 PS1='\$ '

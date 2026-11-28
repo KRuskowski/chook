@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The animation at the top of the README is new: it shows the helper panel, watching and talking to a helper, `/workspaces`, the memory and the coloured status line.
+- The line under the banner, and a workspace's details in `/workspaces`, now show your home folder as `~` (`root ~/projects/app`), which is shorter and keeps your user name off screenshots.
+
 - New: `/workspaces`, a manager for your helper agents' workspaces. It lists every workspace of the project, also those from earlier sessions: whether its helper is still at work, finished, merged or deleted, which repositories it has a copy of, how many changes it made and how far your project has moved on since, how much disk space it takes, and how old it is. Pick one to see every changed file, and to merge it, give its helper another task in the same workspace, rename it, open a shell in its folder, or delete it. `prune` deletes all merged workspaces in one go, after asking once.
 - chook now keeps a record of every helper workspace, so workspaces from earlier sessions are no longer half-forgotten: they show up with everything known about them and can be merged, continued and deleted like new ones. Workspaces made by older versions of chook are picked up automatically the first time.
 - Projects made of several git repositories: start chook in a folder that holds them, or list the other repositories in the project's `.chook/config.toml`. A helper then gets a copy of each one, all on the same branch, and can change them together. You review all of its changes at once, grouped by repository, and on your yes they are merged into each repository in the order you set (for example the library before the app that uses it). Before anything is merged, chook checks every repository; if one of them is not ready, none is touched.
