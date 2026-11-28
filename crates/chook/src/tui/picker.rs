@@ -4,6 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::panel::Dot;
 use crate::effort::Effort;
 use crate::models::Tier;
 
@@ -22,6 +23,9 @@ pub struct Item {
   pub levels: Vec<Effort>,
   /// Index into `levels` of the level shown.
   pub level: Option<usize>,
+  /// A dot in the colour of a state, where the `●` of the item in use
+  /// goes (`/workspaces`).
+  pub dot: Option<Dot>,
 }
 
 impl Item {
@@ -34,7 +38,14 @@ impl Item {
       tier: None,
       levels: Vec::new(),
       level: None,
+      dot: None,
     }
+  }
+
+  /// The row starts with a dot in the colour of `dot`.
+  pub fn with_dot(mut self, dot: Dot) -> Item {
+    self.dot = Some(dot);
+    self
   }
 
   /// The item returns `id` when chosen.

@@ -347,7 +347,9 @@ pub fn picker_row(
   } else {
     row.push(Style::new(), "  ");
   }
-  if current {
+  if let Some(dot) = item.dot {
+    row.push(super::panel::dot_style(dot, t), "● ");
+  } else if current {
     row.push(ui.current, "● ");
   } else {
     row.push(Style::new(), "  ");

@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use crate::config::Subagents;
 use crate::events::{Interrupt, SharedSink};
 use crate::supervisor::{
-  Client, Confinement, DiffInfo, HELPER_ENV, HelperSetup, Info, Reply, Request,
+  Client, Confinement, Details, DiffInfo, HELPER_ENV, HelperSetup, Info, Reply,
+  Request,
 };
 use crate::workspace::{self, State};
 
@@ -56,6 +57,8 @@ pub struct Plan {
   /// The session's memory folder, for the helpers; `None` without
   /// memory.
   pub memory_dir: Option<PathBuf>,
+  /// `[workspace]` of the project config: its repositories.
+  pub workspace: crate::settings::WorkspaceSettings,
 }
 
 /// Why helpers are not available, for the model and the user.
@@ -74,12 +77,22 @@ pub fn setup(plan: &Plan) -> Result<HelperSetup, Unavailable> {
   if is_helper() {
     return no("you are a helper agent yourself; helpers cannot start helpers");
   }
-  if !plan.root.join(".git").exists() {
-    return no(
-      "the project folder is not the top of a git repository (helpers work \
-       in git clones of it)",
-    );
-  }
+  let repos = match workspace::repo_set(
+    &plan.root,
+    &plan.workspace.repos,
+    &plan.workspace.order,
+  ) {
+    Ok(repos) => repos,
+    Err(e) => {
+      let from = plan
+        .workspace
+        .file
+        .as_ref()
+        .map(|f| format!(" ({})", f.display()))
+        .unwrap_or_default();
+      return no(&format!("{e:#}{from}"));
+    }
+  };
   let Some(dir) = plan.settings.workspaces_dir.clone() else {
     return no("this system has no data folder for helper workspaces");
   };
@@ -96,6 +109,7 @@ pub fn setup(plan: &Plan) -> Result<HelperSetup, Unavailable> {
     url: plan.url.clone(),
     default_model,
     memory_dir: plan.memory_dir.clone(),
+    repos,
   })
 }
 
@@ -106,13 +120,15 @@ pub fn connect(
   setup: &HelperSetup,
   confinement: Confinement,
 ) -> Helpers {
-  Helpers::new(
+  let mut h = Helpers::new(
     client,
     setup.default_model.clone(),
     setup.max_agents,
     confinement,
     setup.workspaces_dir.clone(),
-  )
+  );
+  h.repos = setup.repos.iter().map(|r| r.name.clone()).collect();
+  h
 }
 
 /// True when `name` is one of the helper tools.
@@ -196,9 +212,30 @@ pub struct Helpers {
   pub max_agents: usize,
   pub confinement: Confinement,
   pub workspaces_dir: PathBuf,
+  /// The project's repositories, in merge order.
+  pub repos: Vec<String>,
+  /// The conversation helpers are started from (recorded in their
+  /// workspace).
+  session: Mutex<Option<String>>,
   /// Started with the first helper: threads may only start after the
   /// Landlock lock, which `start` comes before.
   poller: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// What a merge did.
+#[derive(Debug, Clone)]
+pub struct MergeOutcome {
+  /// The last merge commit.
+  pub commit: String,
+  pub branch: Option<String>,
+  pub files: usize,
+  /// Each repository merged, in order.
+  pub repos: Vec<workspace::RepoMerged>,
+  /// Why a repository could not be merged (the ones after it were not
+  /// tried).
+  pub failed: Option<String>,
+  /// Every repository with changes is merged now.
+  pub complete: bool,
 }
 
 impl Helpers {
@@ -226,7 +263,38 @@ impl Helpers {
       max_agents,
       confinement,
       workspaces_dir,
+      repos: Vec::new(),
+      session: Mutex::new(None),
       poller: Mutex::new(None),
+    }
+  }
+
+  /// The conversation new helpers come from.
+  pub fn set_session(&self, id: Option<String>) {
+    *self.session.lock().expect("session") = id;
+  }
+
+  /// The workspace a name of the user's stands for, for workspaces of any
+  /// session: a short name of this session, a short name one workspace
+  /// of the project has (from an earlier session), else the name itself.
+  pub fn resolve_any(&self, name: &str) -> String {
+    let resolved = self.resolve(name);
+    if resolved != name.trim() {
+      return resolved;
+    }
+    let Ok(all) = self.list(None) else {
+      return resolved;
+    };
+    if all.iter().any(|i| i.meta.name == resolved) {
+      return resolved;
+    }
+    let matching: Vec<&Info> = all
+      .iter()
+      .filter(|i| i.meta.short_name.as_deref() == Some(resolved.as_str()))
+      .collect();
+    match matching.as_slice() {
+      [one] => one.meta.name.clone(),
+      _ => resolved,
     }
   }
 
@@ -329,6 +397,20 @@ impl Helpers {
     if !self.session_names().contains(&workspace) {
       bail!("`{name}` is not a helper of this session");
     }
+    self.rename_workspace(&workspace, new)
+  }
+
+  /// Gives any workspace of the project the short name `new` (unique in
+  /// this session); the old name keeps working in this session.
+  pub fn rename_workspace(
+    &self,
+    workspace: &str,
+    new: &str,
+  ) -> Result<(String, Option<String>)> {
+    let new = new.trim();
+    workspace::validate_short_name(new)?;
+    workspace::validate_name(workspace)?;
+    let workspace = workspace.to_string();
     {
       let names = self.shared.short_names.lock().expect("short names");
       if names.get(new).is_some_and(|w| *w != workspace) {
@@ -436,15 +518,20 @@ impl Helpers {
       Confinement::Landlock => "each locked in with Landlock",
       Confinement::None => "not kernel-sandboxed on this system",
     };
+    let repos = if self.repos.len() > 1 {
+      format!(" · repositories {}", self.repos.join(", "))
+    } else {
+      String::new()
+    };
     format!(
-      "helpers: up to {} at once · {} · {lock}",
+      "helpers: up to {} at once{repos} · {} · {lock}",
       self.max_agents, self.default_model
     )
   }
 
   /// Tool definitions for the request.
   pub fn definitions(&self) -> Vec<Value> {
-    definitions(self.max_agents)
+    definitions(self.max_agents, &self.repos)
   }
 
   /// Runs a helper tool other than `request_merge`; `None` when `name` is
@@ -470,7 +557,18 @@ impl Helpers {
     let result = match name {
       "spawn_agent" => match text("task") {
         Some(task) => {
-          self.spawn(&task, text("name"), text("model"), text("short_name"))
+          let repos = args["repos"].as_array().map(|a| {
+            a.iter()
+              .filter_map(|v| v.as_str().map(|r| r.trim().to_string()))
+              .collect::<Vec<_>>()
+          });
+          self.spawn_in(
+            &task,
+            text("name"),
+            text("model"),
+            text("short_name"),
+            repos,
+          )
         }
         None => Err(anyhow!("spawn_agent needs a task")),
       },
@@ -508,6 +606,31 @@ impl Helpers {
     model: Option<String>,
     short_name: Option<String>,
   ) -> Result<String> {
+    self.spawn_in(task, hint, model, short_name, None)
+  }
+
+  /// [`Helpers::spawn`] with the repositories to clone (default: all of
+  /// the project's).
+  pub fn spawn_in(
+    &self,
+    task: &str,
+    hint: Option<String>,
+    model: Option<String>,
+    short_name: Option<String>,
+    repos: Option<Vec<String>>,
+  ) -> Result<String> {
+    let repos = repos.filter(|r| !r.is_empty());
+    if let Some(list) = &repos {
+      for r in list {
+        if !self.repos.contains(r) {
+          bail!(
+            "`{}` is not a repository of this project; it has {}",
+            clip(r, 64),
+            self.repos.join(", ")
+          );
+        }
+      }
+    }
     if let Some(s) = &short_name {
       workspace::validate_short_name(s)?;
     }
@@ -521,10 +644,13 @@ impl Helpers {
     {
       bail!("there is a helper named `{s}` in this session already");
     }
+    let session = self.session.lock().expect("session").clone();
     let created = self.call(&Request::CreateWorkspace {
       task: task.to_string(),
       name_hint: hint,
       short_name: short_name.clone(),
+      repos: repos.clone(),
+      session,
     })?;
     let Reply::Created {
       workspace,
@@ -587,13 +713,22 @@ impl Helpers {
       Some(s) => format!(" (short name `{s}`, which the tools accept too)"),
       None => String::new(),
     };
+    let copy = if self.repos.len() > 1 {
+      let list = repos.unwrap_or_else(|| self.repos.clone());
+      format!(
+        "its own copies of the repositories {} (one folder each)",
+        list.join(", ")
+      )
+    } else {
+      "its own copy of the project".to_string()
+    };
     Ok(format!(
-      "Helper `{workspace}`{called} {} with model {model}, in its own copy \
-       of the project made from {base} (uncommitted changes in the project \
-       are not in it), on branch `{workspace}`. It runs in the background: \
-       call wait_agents to wait for it or agent_status to check on it, \
-       then agent_diff to review its changes and request_merge to bring \
-       them into the project.",
+      "Helper `{workspace}`{called} {} with model {model}, in {copy} made \
+       from {base} (uncommitted changes in the project are not in it), on \
+       branch `{workspace}`. It runs in the background: call wait_agents to \
+       wait for it or agent_status to check on it, then agent_diff to \
+       review its changes and request_merge to bring them into the \
+       project.",
       if queued {
         format!("is queued ({} helpers already run)", self.max_agents)
       } else {
@@ -781,7 +916,7 @@ impl Helpers {
   }
 
   /// Merges a finished helper's branch into the project (after approval).
-  pub fn merge(&self, name: &str) -> Result<(String, Option<String>, usize)> {
+  pub fn merge(&self, name: &str) -> Result<MergeOutcome> {
     match self.call(&Request::Merge {
       workspace: self.resolve(name),
     })? {
@@ -789,8 +924,128 @@ impl Helpers {
         commit,
         branch,
         files,
+        repos,
+        failed,
+        complete,
         ..
-      } => Ok((commit, branch, files)),
+      } => Ok(MergeOutcome {
+        commit,
+        branch,
+        files,
+        repos,
+        failed,
+        complete,
+      }),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// A new turn of a finished helper in its workspace (any session's): it
+  /// continues its conversation with `text`, and is a helper of this
+  /// session from now on. Returns the workspace.
+  pub fn resume(
+    &self,
+    name: &str,
+    text: &str,
+    model: Option<String>,
+  ) -> Result<String> {
+    let workspace = self.resolve_any(name);
+    workspace::validate_name(&workspace)?;
+    let info = self
+      .list(Some(&workspace))?
+      .into_iter()
+      .next()
+      .ok_or_else(|| anyhow!("there is no workspace named `{workspace}`"))?;
+    // Its short name comes along when this session has no other helper by
+    // that name.
+    let short_name = info.meta.short_name.clone().filter(|s| {
+      self
+        .shared
+        .short_names
+        .lock()
+        .expect("short names")
+        .get(s)
+        .is_none_or(|w| *w == workspace)
+    });
+    let Reply::Started { model, queued, .. } = self.call(&Request::Resume {
+      workspace: workspace.clone(),
+      text: text.to_string(),
+      model,
+      short_name: short_name.clone(),
+    })?
+    else {
+      bail!("unexpected answer from the supervisor");
+    };
+    if let Some(s) = &short_name {
+      self
+        .shared
+        .short_names
+        .lock()
+        .expect("short names")
+        .insert(s.clone(), workspace.clone());
+    }
+    let state = if queued {
+      State::Queued
+    } else {
+      State::Running
+    };
+    self.shared.watched.lock().expect("watched").insert(
+      workspace.clone(),
+      Watched {
+        model: model.clone(),
+        state,
+        short_name,
+      },
+    );
+    {
+      let mut started = self.shared.started.lock().expect("started");
+      if !started.contains(&workspace) {
+        started.push(workspace.clone());
+      }
+    }
+    self.shared.update(&workspace, &model, state, None);
+    self.start_poller();
+    Ok(workspace)
+  }
+
+  /// The manager's view of the workspaces of this project (dropped ones
+  /// included), or of one; `files` adds the changed files.
+  pub fn inspect(
+    &self,
+    name: Option<&str>,
+    files: bool,
+  ) -> Result<Vec<Details>> {
+    match self.call(&Request::Inspect {
+      workspace: name.map(str::to_string),
+      files,
+    })? {
+      Reply::Inspected { workspaces } => Ok(workspaces),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Drops every merged workspace and forgets the dropped ones: the
+  /// workspaces whose folders went, and the records removed.
+  pub fn prune(&self) -> Result<(Vec<String>, Vec<String>)> {
+    match self.call(&Request::Prune)? {
+      Reply::Pruned { dropped, removed } => {
+        let mut watched = self.shared.watched.lock().expect("watched");
+        for name in &dropped {
+          watched.remove(name);
+        }
+        Ok((dropped, removed))
+      }
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// The user's shell in a workspace folder, on the terminal (the
+  /// supervisor starts it); its folder.
+  pub fn shell(&self, name: &str) -> Result<PathBuf> {
+    let workspace = self.resolve_any(name);
+    workspace::validate_name(&workspace)?;
+    match self.call(&Request::Shell { workspace })? {
+      Reply::ShellDone { path } => Ok(path),
       _ => bail!("unexpected answer from the supervisor"),
     }
   }
@@ -993,6 +1248,10 @@ fn describe_info(info: &Info) -> String {
   if let Some(secs) = info.elapsed_secs {
     lines.push(format!("elapsed: {}", duration(secs)));
   }
+  if m.multi() {
+    let names: Vec<&str> = m.repos.iter().map(|r| r.name.as_str()).collect();
+    lines.push(format!("repositories: {}", names.join(", ")));
+  }
   if let Some(n) = m.files_changed {
     lines.push(format!("files changed: {n}"));
   }
@@ -1061,8 +1320,9 @@ pub fn print_workspaces(dir: &Path) {
   println!("({})", dir.display());
 }
 
-/// The tool definitions.
-pub fn definitions(max_agents: usize) -> Vec<Value> {
+/// The tool definitions; with several repositories `spawn_agent` takes
+/// the ones to copy.
+pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
   let function =
     |name: &str, description: String, properties: Value, required: &[&str]| {
       json!({
@@ -1078,7 +1338,7 @@ pub fn definitions(max_agents: usize) -> Vec<Value> {
         }
       })
     };
-  vec![
+  let mut defs = vec![
     function(
       "spawn_agent",
       format!(
@@ -1114,6 +1374,15 @@ pub fn definitions(max_agents: usize) -> Vec<Value> {
           "type": "string",
           "description": "Model for the helper. Optional; default: \
                           the configured helper model."
+        },
+        "repos": {
+          "type": "array",
+          "items": {"type": "string", "enum": repos},
+          "description": format!(
+            "The repositories the helper gets a copy of, from: {}. \
+             Optional; default: all of them.",
+            repos.join(", ")
+          )
         }
       }),
       &["task"],
@@ -1168,7 +1437,14 @@ pub fn definitions(max_agents: usize) -> Vec<Value> {
       }),
       &["name"],
     ),
-  ]
+  ];
+  if repos.len() < 2
+    && let Some(props) =
+      defs[0]["function"]["parameters"]["properties"].as_object_mut()
+  {
+    props.remove("repos");
+  }
+  defs
 }
 
 /// What the model is told about helpers in the agent instructions.
@@ -1187,8 +1463,19 @@ pub fn system_prompt(available: Result<&Helpers, &Unavailable>) -> String {
        their copy. After starting helpers, call wait_agents (or \
        agent_status), review each result with agent_diff, and only then \
        call request_merge, which shows the changes to the user and merges \
-       them into the project if they approve.",
-      h.max_agents
+       them into the project if they approve.{}",
+      h.max_agents,
+      if h.repos.len() > 1 {
+        format!(
+          " The project has several git repositories ({}); a helper gets a \
+           copy of each (or of those you name in `repos`), one folder per \
+           repository, and its changes are merged per repository in that \
+           order.",
+          h.repos.join(", ")
+        )
+      } else {
+        String::new()
+      }
     ),
     Err(Unavailable(why)) => {
       format!(" Helper agents (spawn_agent) are not available here: {why}.")
@@ -1211,7 +1498,7 @@ mod tests {
 
   #[test]
   fn tool_definitions_are_well_formed() {
-    let defs = definitions(3);
+    let defs = definitions(3, &[]);
     let names: Vec<&str> = defs
       .iter()
       .map(|d| d["function"]["name"].as_str().unwrap())

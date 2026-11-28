@@ -642,11 +642,67 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
           .and_then(value),
       )
     }),
+    method::WORKSPACES_LIST => {
+      off_thread(engine, |e| e.list_workspaces().map_err(failed))
+    }
+    method::WORKSPACES_GET => with_params!(p::WorkspaceParams, |p| {
+      off_thread(engine, move |e| e.workspace(&p.name).map_err(failed))
+    }),
+    method::WORKSPACES_MERGE => with_params!(p::WorkspaceParams, |p| {
+      let fut = engine.merge_workspace(p.name);
+      Box::pin(
+        async move { value(p::Changed::note(fut.await.map_err(failed)?)) },
+      )
+    }),
+    method::WORKSPACES_DROP => with_params!(p::WorkspaceParams, |p| {
+      off_thread(engine, move |e| e.drop_workspace(&p.name).map_err(failed))
+    }),
+    method::WORKSPACES_RENAME => with_params!(p::WorkspaceRenameParams, |p| {
+      ready(
+        engine
+          .rename_workspace(&p.name, &p.new_name)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::WORKSPACES_PRUNE => {
+      off_thread(engine, |e| e.prune_workspaces().map_err(failed))
+    }
+    method::WORKSPACES_RESUME => with_params!(p::WorkspaceResumeParams, |p| {
+      if p.text.trim().is_empty() {
+        ready(Err(rpc_error(
+          error_code::INVALID_PARAMS,
+          "the text is empty",
+        )))
+      } else {
+        ready(
+          engine
+            .resume_workspace(&p.name, &p.text, p.model)
+            .map_err(failed)
+            .and_then(value),
+        )
+      }
+    }),
     other => ready(Err(rpc_error(
       error_code::METHOD_NOT_FOUND,
       format!("no method `{other}`"),
     ))),
   }
+}
+
+/// Runs `f` on a blocking thread: the workspace methods run git and walk
+/// folders, which must not hold up the other requests and the events.
+fn off_thread<T: Serialize + Send + 'static>(
+  engine: &Engine,
+  f: impl FnOnce(&Engine) -> Result<T, RpcError> + Send + 'static,
+) -> Reply {
+  let engine = engine.clone();
+  Box::pin(async move {
+    let result = tokio::task::spawn_blocking(move || f(&engine))
+      .await
+      .map_err(|e| rpc_error(error_code::INTERNAL_ERROR, format!("{e}")))?;
+    value(result?)
+  })
 }
 
 /// True when the command line asks for the server: `chook serve` followed

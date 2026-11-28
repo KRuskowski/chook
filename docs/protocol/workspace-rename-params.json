@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "new_name": {
+      "description": "Lower-case letters, digits and dashes, starting with a letter, at\nmost 24 characters; not used by another helper of the session.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "new_name"
+  ],
+  "title": "WorkspaceRenameParams",
+  "type": "object"
+}

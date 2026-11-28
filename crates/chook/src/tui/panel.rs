@@ -115,7 +115,7 @@ fn dot_of(h: &Helper) -> Dot {
     HelperState::Done => Dot::Done,
     HelperState::Failed | HelperState::Timeout => Dot::Failed,
     HelperState::Merged => Dot::Merged,
-    HelperState::Interrupted => Dot::Stopped,
+    HelperState::Interrupted | HelperState::Dropped => Dot::Stopped,
   }
 }
 
@@ -135,6 +135,7 @@ fn activity_of(h: &Helper) -> String {
     HelperState::Timeout => "timed out".into(),
     HelperState::Interrupted => "stopped".into(),
     HelperState::Merged => "merged".into(),
+    HelperState::Dropped => "dropped".into(),
   }
 }
 
@@ -210,7 +211,7 @@ pub fn window(
   (start..start + shown, n - shown)
 }
 
-fn dot_style(dot: Dot, t: &theme::Theme) -> Style {
+pub(crate) fn dot_style(dot: Dot, t: &theme::Theme) -> Style {
   match dot {
     Dot::Queued | Dot::Stopped => t.dim,
     Dot::Running | Dot::MainBusy => t.diff_added,

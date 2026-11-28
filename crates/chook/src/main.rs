@@ -21,6 +21,7 @@ mod theme;
 mod tui;
 mod ui;
 mod verbs;
+mod workspaces_dialog;
 mod wrap;
 
 use std::io::{IsTerminal, Read};
@@ -705,6 +706,7 @@ fn start_tools(
     url: cli.url.as_ref().map(|_| provider.url.clone()),
     model: model.to_string(),
     memory_dir: memory.dir.clone(),
+    workspace: settings.workspace.clone(),
   });
   let (supervisor, helpers_error) =
     if !helpers::is_helper() && (lock_planned || helper_setup.is_ok()) {

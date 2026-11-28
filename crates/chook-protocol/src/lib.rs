@@ -238,11 +238,33 @@ pub mod method {
   /// [`crate::MemoryUpdateParams`] → [`crate::MemoryFactResult`]: changes
   /// some fields of a fact (its importance, say).
   pub const MEMORY_UPDATE: &str = "memory/update";
+  /// Every helper workspace of the project, also from earlier sessions
+  /// and dropped ones; result: [`crate::WorkspaceList`].
+  pub const WORKSPACES_LIST: &str = "workspaces/list";
+  /// One workspace with its changed files; params:
+  /// [`crate::WorkspaceParams`], result: [`crate::WorkspaceInfo`].
+  pub const WORKSPACES_GET: &str = "workspaces/get";
+  /// Shows a workspace's changes (all repositories, one approval) and
+  /// merges them on a yes; params: [`crate::WorkspaceParams`], result:
+  /// [`crate::Changed`].
+  pub const WORKSPACES_MERGE: &str = "workspaces/merge";
+  /// Deletes a workspace's folder and memory notes; params:
+  /// [`crate::WorkspaceParams`], result: [`crate::Changed`].
+  pub const WORKSPACES_DROP: &str = "workspaces/drop";
+  /// A new short name for a workspace; params:
+  /// [`crate::WorkspaceRenameParams`], result: [`crate::Changed`].
+  pub const WORKSPACES_RENAME: &str = "workspaces/rename";
+  /// Drops every merged workspace and forgets the dropped ones; result:
+  /// [`crate::WorkspacePruned`].
+  pub const WORKSPACES_PRUNE: &str = "workspaces/prune";
+  /// A new turn of a finished helper in its workspace; params:
+  /// [`crate::WorkspaceResumeParams`], result: [`crate::Changed`].
+  pub const WORKSPACES_RESUME: &str = "workspaces/resume";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 30] = [
+  pub const ALL: [&str; 37] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -273,6 +295,13 @@ pub mod method {
     MEMORY_FORGET,
     MEMORY_PROMOTE,
     MEMORY_UPDATE,
+    WORKSPACES_LIST,
+    WORKSPACES_GET,
+    WORKSPACES_MERGE,
+    WORKSPACES_DROP,
+    WORKSPACES_RENAME,
+    WORKSPACES_PRUNE,
+    WORKSPACES_RESUME,
   ];
 }
 
@@ -558,6 +587,9 @@ pub enum HelperState {
   Timeout,
   Interrupted,
   Merged,
+  /// Its folder was deleted; only `workspaces/*` show it, until it is
+  /// pruned.
+  Dropped,
 }
 
 /// A helper agent's workspace.
@@ -1067,6 +1099,190 @@ pub struct HelperRenameParams {
   pub new_name: String,
 }
 
+// Workspaces.
+
+/// Lines added and removed in one file of a workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceFile {
+  /// Relative to the repository.
+  pub path: String,
+  /// `None` for a binary file.
+  #[serde(default)]
+  pub added: Option<u64>,
+  #[serde(default)]
+  pub removed: Option<u64>,
+}
+
+/// One repository of a workspace: its clone and how it stands against
+/// the repository it came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceRepo {
+  /// Its folder name in the workspace (`api`).
+  pub name: String,
+  /// The repository it was cloned from.
+  pub source: String,
+  /// The clone.
+  pub path: String,
+  /// The commit of the source it started from.
+  pub base_commit: String,
+  /// The source's branch at that time.
+  #[serde(default)]
+  pub base_branch: Option<String>,
+  /// The source's branch now, which a merge goes into.
+  #[serde(default)]
+  pub into: Option<String>,
+  /// Commits in the workspace since it started.
+  #[serde(default)]
+  pub ahead: Option<u64>,
+  /// Commits in the source since the workspace started.
+  #[serde(default)]
+  pub behind: Option<u64>,
+  #[serde(default)]
+  pub files_changed: Option<u64>,
+  #[serde(default)]
+  pub added: Option<u64>,
+  #[serde(default)]
+  pub removed: Option<u64>,
+  /// The merge commit in the source, once this repository is merged.
+  #[serde(default)]
+  pub merged_commit: Option<String>,
+  /// The changed files; only from `workspaces/get`.
+  #[serde(default)]
+  pub files: Vec<WorkspaceFile>,
+}
+
+/// A helper workspace, as the workspace manager shows it. Counts and
+/// sizes are absent when they cannot be had (a dropped workspace has no
+/// folder).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceInfo {
+  /// The workspace name, `<project>-<slug>`; also its branch.
+  pub name: String,
+  #[serde(default)]
+  pub short_name: Option<String>,
+  pub state: HelperState,
+  /// The task it was started with.
+  pub task: String,
+  /// The last message it was resumed with.
+  #[serde(default)]
+  pub last_task: Option<String>,
+  #[serde(default)]
+  pub model: Option<String>,
+  /// The branch of every clone.
+  pub branch: String,
+  /// The conversation that started it.
+  #[serde(default)]
+  pub session: Option<String>,
+  /// It was started (or resumed) in this session.
+  #[serde(default)]
+  pub this_session: bool,
+  /// A helper works or waits in it now.
+  #[serde(default)]
+  pub live: bool,
+  /// RFC 3339.
+  pub created: String,
+  #[serde(default)]
+  pub updated: Option<String>,
+  #[serde(default)]
+  pub started: Option<String>,
+  #[serde(default)]
+  pub finished: Option<String>,
+  #[serde(default)]
+  pub elapsed_secs: Option<i64>,
+  /// What its folder takes on disk.
+  #[serde(default)]
+  pub disk_bytes: Option<u64>,
+  /// Its folder: the clone, or with several repositories the folder of
+  /// the clones.
+  #[serde(default)]
+  pub path: Option<String>,
+  /// It holds clones of several repositories.
+  #[serde(default)]
+  pub multi: bool,
+  /// Its repositories, in merge order.
+  pub repos: Vec<WorkspaceRepo>,
+  /// All repositories together.
+  #[serde(default)]
+  pub files_changed: Option<u64>,
+  #[serde(default)]
+  pub added: Option<u64>,
+  #[serde(default)]
+  pub removed: Option<u64>,
+  #[serde(default)]
+  pub error: Option<String>,
+  /// Its final answer; only from `workspaces/get`.
+  #[serde(default)]
+  pub summary: Option<String>,
+  /// Found on disk without a record (made by an older chook) and taken
+  /// in.
+  #[serde(default)]
+  pub adopted: bool,
+}
+
+impl WorkspaceInfo {
+  /// The short name, else the workspace name.
+  pub fn display_name(&self) -> &str {
+    self.short_name.as_deref().unwrap_or(&self.name)
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceList {
+  /// Oldest first.
+  pub workspaces: Vec<WorkspaceInfo>,
+  /// Why there are no workspaces in this session, if there are none.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+  #[serde(default)]
+  pub workspaces_dir: Option<String>,
+  /// The project's repositories, in merge order.
+  #[serde(default)]
+  pub repos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceParams {
+  /// Workspace name, or a short name.
+  pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceRenameParams {
+  pub name: String,
+  /// Lower-case letters, digits and dashes, starting with a letter, at
+  /// most 24 characters; not used by another helper of the session.
+  pub new_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceResumeParams {
+  pub name: String,
+  /// The helper's next message.
+  pub text: String,
+  /// Default: the model it had.
+  #[serde(default)]
+  pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspacePruned {
+  /// Merged workspaces whose folder (and memory notes) were deleted.
+  pub dropped: Vec<String>,
+  /// Records removed (the dropped ones, and those just dropped).
+  pub removed: Vec<String>,
+  /// What to tell the user.
+  #[serde(default)]
+  pub notices: Vec<NoticeLine>,
+}
+
 // The memory.
 
 /// Where a fact lives, which decides who sees it.
@@ -1380,6 +1596,18 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("memory-promote-params.json", one::<MemoryPromoteParams>()),
     ("memory-update-params.json", one::<MemoryUpdateParams>()),
     ("memory-fact-result.json", one::<MemoryFactResult>()),
+    ("workspace-list.json", one::<WorkspaceList>()),
+    ("workspace-info.json", one::<WorkspaceInfo>()),
+    ("workspace-params.json", one::<WorkspaceParams>()),
+    (
+      "workspace-rename-params.json",
+      one::<WorkspaceRenameParams>(),
+    ),
+    (
+      "workspace-resume-params.json",
+      one::<WorkspaceResumeParams>(),
+    ),
+    ("workspace-pruned.json", one::<WorkspacePruned>()),
   ]
 }
 

@@ -1,0 +1,75 @@
+{
+  "$defs": {
+    "NoticeKind": {
+      "description": "The kind of a [`Event::Notice`].",
+      "oneOf": [
+        {
+          "const": "note",
+          "description": "Information, shown dim in the terminal UI.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something worth attention (yellow).",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed (red).",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "A short line from an approval prompt (rule added, ...).",
+          "type": "string"
+        }
+      ]
+    },
+    "NoticeLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "dropped": {
+      "description": "Merged workspaces whose folder (and memory notes) were deleted.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "notices": {
+      "default": [],
+      "description": "What to tell the user.",
+      "items": {
+        "$ref": "#/$defs/NoticeLine"
+      },
+      "type": "array"
+    },
+    "removed": {
+      "description": "Records removed (the dropped ones, and those just dropped).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "dropped",
+    "removed"
+  ],
+  "title": "WorkspacePruned",
+  "type": "object"
+}

@@ -1,0 +1,384 @@
+{
+  "$defs": {
+    "HelperState": {
+      "description": "The state of a helper agent.",
+      "oneOf": [
+        {
+          "enum": [
+            "created",
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "timeout",
+            "interrupted",
+            "merged"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "dropped",
+          "description": "Its folder was deleted; only `workspaces/*` show it, until it is\npruned.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkspaceFile": {
+      "description": "Lines added and removed in one file of a workspace.",
+      "properties": {
+        "added": {
+          "default": null,
+          "description": "`None` for a binary file.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Relative to the repository.",
+          "type": "string"
+        },
+        "removed": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "WorkspaceInfo": {
+      "description": "A helper workspace, as the workspace manager shows it. Counts and\nsizes are absent when they cannot be had (a dropped workspace has no\nfolder).",
+      "properties": {
+        "added": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "adopted": {
+          "default": false,
+          "description": "Found on disk without a record (made by an older chook) and taken\nin.",
+          "type": "boolean"
+        },
+        "branch": {
+          "description": "The branch of every clone.",
+          "type": "string"
+        },
+        "created": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "disk_bytes": {
+          "default": null,
+          "description": "What its folder takes on disk.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elapsed_secs": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files_changed": {
+          "default": null,
+          "description": "All repositories together.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "finished": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_task": {
+          "default": null,
+          "description": "The last message it was resumed with.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "live": {
+          "default": false,
+          "description": "A helper works or waits in it now.",
+          "type": "boolean"
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "multi": {
+          "default": false,
+          "description": "It holds clones of several repositories.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "The workspace name, `<project>-<slug>`; also its branch.",
+          "type": "string"
+        },
+        "path": {
+          "default": null,
+          "description": "Its folder: the clone, or with several repositories the folder of\nthe clones.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "removed": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repos": {
+          "description": "Its repositories, in merge order.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceRepo"
+          },
+          "type": "array"
+        },
+        "session": {
+          "default": null,
+          "description": "The conversation that started it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "short_name": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/HelperState"
+        },
+        "summary": {
+          "default": null,
+          "description": "Its final answer; only from `workspaces/get`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "description": "The task it was started with.",
+          "type": "string"
+        },
+        "this_session": {
+          "default": false,
+          "description": "It was started (or resumed) in this session.",
+          "type": "boolean"
+        },
+        "updated": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "state",
+        "task",
+        "branch",
+        "created",
+        "repos"
+      ],
+      "type": "object"
+    },
+    "WorkspaceRepo": {
+      "description": "One repository of a workspace: its clone and how it stands against\nthe repository it came from.",
+      "properties": {
+        "added": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ahead": {
+          "default": null,
+          "description": "Commits in the workspace since it started.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "base_branch": {
+          "default": null,
+          "description": "The source's branch at that time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base_commit": {
+          "description": "The commit of the source it started from.",
+          "type": "string"
+        },
+        "behind": {
+          "default": null,
+          "description": "Commits in the source since the workspace started.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "files": {
+          "default": [],
+          "description": "The changed files; only from `workspaces/get`.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceFile"
+          },
+          "type": "array"
+        },
+        "files_changed": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "into": {
+          "default": null,
+          "description": "The source's branch now, which a merge goes into.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merged_commit": {
+          "default": null,
+          "description": "The merge commit in the source, once this repository is merged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Its folder name in the workspace (`api`).",
+          "type": "string"
+        },
+        "path": {
+          "description": "The clone.",
+          "type": "string"
+        },
+        "removed": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "The repository it was cloned from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "source",
+        "path",
+        "base_commit"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "repos": {
+      "default": [],
+      "description": "The project's repositories, in merge order.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "unavailable": {
+      "default": null,
+      "description": "Why there are no workspaces in this session, if there are none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "workspaces": {
+      "description": "Oldest first.",
+      "items": {
+        "$ref": "#/$defs/WorkspaceInfo"
+      },
+      "type": "array"
+    },
+    "workspaces_dir": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "workspaces"
+  ],
+  "title": "WorkspaceList",
+  "type": "object"
+}

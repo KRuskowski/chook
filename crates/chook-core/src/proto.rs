@@ -95,6 +95,7 @@ impl From<State> for p::HelperState {
       State::Timeout => p::HelperState::Timeout,
       State::Interrupted => p::HelperState::Interrupted,
       State::Merged => p::HelperState::Merged,
+      State::Dropped => p::HelperState::Dropped,
     }
   }
 }
@@ -270,6 +271,80 @@ pub fn memory_remembered(r: &crate::memory::Remembered) -> p::MemoryRemembered {
     dangling: r.dangling.clone(),
     also_in: r.also_in.clone(),
     similar: r.similar.iter().map(|(n, _)| n.clone()).collect(),
+  }
+}
+
+/// A workspace for `workspaces/list` and `workspaces/get` (`get` adds the
+/// files and the final answer).
+pub fn workspace_info(
+  d: &crate::supervisor::Details,
+  this_session: bool,
+  get: bool,
+) -> p::WorkspaceInfo {
+  let m = &d.info.meta;
+  let time = |t: &chrono::DateTime<chrono::Local>| {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+  };
+  let repos: Vec<p::WorkspaceRepo> = d
+    .repo_status
+    .iter()
+    .map(|r| p::WorkspaceRepo {
+      name: r.name.clone(),
+      source: r.source.display().to_string(),
+      path: r.path.display().to_string(),
+      base_commit: r.base_commit.clone(),
+      base_branch: r.base_branch.clone(),
+      into: r.into.clone(),
+      ahead: r.ahead,
+      behind: r.behind,
+      files_changed: r.files_changed.map(|n| n as u64),
+      added: r.added.map(|n| n as u64),
+      removed: r.removed.map(|n| n as u64),
+      merged_commit: r.merged.clone(),
+      files: r
+        .files
+        .iter()
+        .map(|f| p::WorkspaceFile {
+          path: f.path.clone(),
+          added: f.added.map(|n| n as u64),
+          removed: f.removed.map(|n| n as u64),
+        })
+        .collect(),
+    })
+    .collect();
+  let sum = |f: fn(&p::WorkspaceRepo) -> Option<u64>| -> Option<u64> {
+    repos.iter().map(f).sum::<Option<u64>>()
+  };
+  let files_changed =
+    sum(|r| r.files_changed).or(m.files_changed.map(|n| n as u64));
+  let added = sum(|r| r.added);
+  let removed = sum(|r| r.removed);
+  p::WorkspaceInfo {
+    name: m.name.clone(),
+    short_name: m.short_name.clone(),
+    state: m.state.into(),
+    task: m.task.clone(),
+    last_task: m.last_task.clone(),
+    model: m.model.clone(),
+    branch: m.branch.clone(),
+    session: m.session.clone(),
+    this_session,
+    live: d.live,
+    created: time(&m.created),
+    updated: m.updated.as_ref().map(time),
+    started: m.started.as_ref().map(time),
+    finished: m.finished.as_ref().map(time),
+    elapsed_secs: d.info.elapsed_secs,
+    disk_bytes: d.disk_bytes,
+    path: Some(d.info.path.display().to_string()),
+    multi: m.multi(),
+    repos,
+    files_changed,
+    added,
+    removed,
+    error: m.error.clone(),
+    summary: if get { m.summary.clone() } else { None },
+    adopted: m.adopted,
   }
 }
 
