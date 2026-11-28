@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+The first release of chook: an AI assistant for the terminal that works with any service that speaks the OpenAI API (a company gateway, OpenAI, Mistral, a local server) and with Claude through Anthropic's own API.
+
+- **Works on your files, safely.** chook reads, searches and changes files in the folder you start it in, and shows every change before it is made. On Linux the kernel locks it into that folder (Landlock), so it cannot touch anything else, even by mistake. How much it may do without asking is up to you: five modes from `chat` to `yolo`, and rules for files, commands and repositories.
+- **Helper agents.** The assistant can hand work to helpers, each in its own copy of the project. You watch them live in the panel under the input box, talk to them, and merge or throw away what they did. Projects made of several git repositories are handled together.
+- **A proper terminal app.** Fixed input box and coloured status line, `/model` with effort levels and prices, saved conversations to pick up later, Ctrl+G for your editor, a memory that lasts between conversations, and a chicken fact at every start.
+- **A desktop app (early version).** chook-gui shows the same conversations in a window, with formatted answers, a diff for every change, helpers in tabs, the memory and the workspaces. It talks to chook in the background, which stays locked into the project folder.
+- **Downloads.** Linux: the `.deb` packages (amd64 and arm64) or the archives with a single file that runs on any distribution. Windows: the `.msi` installer, which needs no administrator rights and adds chook and the desktop app to the Start menu. Check downloads against `SHA256SUMS`.
+
+### Everything in this release, in detail
 
 - The desktop app has an animation of its own in the README: opening a project, a question and its answer, a change approved in the app's dialog, a helper agent at work in its tab and merged, the memory, the helper workspaces and the model picker.
 - The desktop app's status line says "1 helper" instead of "1 helpers".
