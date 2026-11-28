@@ -502,8 +502,12 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
     ));
   }
   if !s.helpers.is_empty() {
+    let text = match s.helpers.len() {
+      1 => "1 helper".to_string(),
+      n => format!("{n} helpers"),
+    };
     out.push(piece(
-      Rich::new().add(&format!("{} helpers", s.helpers.len()), p.lavender),
+      Rich::new().add(&text, p.lavender),
       "status:helpers",
       format!("At work: {}", s.helpers.join(", ")),
     ));

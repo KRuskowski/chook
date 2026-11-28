@@ -421,6 +421,24 @@ fn tooltips_explain_buttons_and_status_line_pieces() {
 }
 
 #[test]
+fn the_status_line_counts_helpers() {
+  let mut app = ready();
+  let status = |helpers: &[&str]| {
+    event(
+      json!({"type": "status_changed", "model": "a", "provider": "p",
+                 "mode": "ask", "tools": true, "busy": false,
+                 "helpers": helpers}),
+    )
+  };
+  app.pump([status(&["docs"])]);
+  let line = view::status_line(&app.model, &app.theme);
+  assert!(line.text().contains("1 helper  ·"), "{}", line.text());
+  app.pump([status(&["docs", "tests"])]);
+  let line = view::status_line(&app.model, &app.theme);
+  assert!(line.text().contains("2 helpers"), "{}", line.text());
+}
+
+#[test]
 fn the_note_form_works_with_the_keyboard() {
   let mut app = ready();
   let mut clip = MemoryClipboard::new();
