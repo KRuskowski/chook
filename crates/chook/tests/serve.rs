@@ -37,17 +37,19 @@ fn mock_provider() -> (String, Seen) {
   (url, seen)
 }
 
-fn serve(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
+/// Reads one HTTP request: its first line and its body. Model lists are
+/// answered right here (None then).
+fn read_request(stream: &mut TcpStream) -> Option<Value> {
   let mut reader = BufReader::new(stream.try_clone().unwrap());
   let mut first = String::new();
   if reader.read_line(&mut first).is_err() {
-    return;
+    return None;
   }
   let mut len = 0;
   loop {
     let mut h = String::new();
     if reader.read_line(&mut h).is_err() {
-      return;
+      return None;
     }
     let h = h.trim_end();
     if h.is_empty() {
@@ -61,7 +63,7 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
   }
   let mut body = vec![0; len];
   if reader.read_exact(&mut body).is_err() {
-    return;
+    return None;
   }
   if first.starts_with("GET /v1/models") {
     let body = r#"{"object":"list","data":[{"id":"mock-a"},{"id":"mock-b"}]}"#;
@@ -71,27 +73,13 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
        Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
       body.len()
     );
-    return;
+    return None;
   }
-  let req: Value = serde_json::from_slice(&body).unwrap_or_default();
-  log.lock().unwrap().push(req.clone());
-  let last_role = req["messages"]
-    .as_array()
-    .and_then(|m| m.last())
-    .map(|m| m["role"].as_str().unwrap_or("").to_string())
-    .unwrap_or_default();
-  let deltas: Vec<Value> = if last_role == "tool" {
-    ["Wrote ", "the ", "file."]
-      .map(|t| json!({"content": t}))
-      .to_vec()
-  } else {
-    vec![json!({"tool_calls": [{
-      "index": 0, "id": "call_w", "type": "function",
-      "function": {"name": "write_file", "arguments": json!({
-        "path": "notes.txt", "content": "from the engine\n"
-      }).to_string()}
-    }]})]
-  };
+  Some(serde_json::from_slice(&body).unwrap_or_default())
+}
+
+/// Streams `deltas` as the answer, with a usage chunk at the end.
+fn stream_deltas(stream: &mut TcpStream, deltas: Vec<Value>) {
   let _ = write!(
     stream,
     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -108,6 +96,87 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
     "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
      \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
   );
+}
+
+fn last_role(req: &Value) -> String {
+  req["messages"]
+    .as_array()
+    .and_then(|m| m.last())
+    .map(|m| m["role"].as_str().unwrap_or("").to_string())
+    .unwrap_or_default()
+}
+
+fn tool_call(name: &str, args: Value) -> Vec<Value> {
+  vec![json!({"tool_calls": [{
+    "index": 0, "id": format!("call_{name}"), "type": "function",
+    "function": {"name": name, "arguments": args.to_string()}
+  }]})]
+}
+
+fn serve(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
+  let Some(req) = read_request(&mut stream) else {
+    return;
+  };
+  log.lock().unwrap().push(req.clone());
+  let deltas: Vec<Value> = if last_role(&req) == "tool" {
+    ["Wrote ", "the ", "file."]
+      .map(|t| json!({"content": t}))
+      .to_vec()
+  } else {
+    tool_call(
+      "write_file",
+      json!({"path": "notes.txt", "content": "from the engine\n"}),
+    )
+  };
+  stream_deltas(&mut stream, deltas);
+}
+
+/// A mock for a session with a helper: the main agent (it has the
+/// `spawn_agent` tool) starts a helper named `reader`; the helper reads
+/// `a.txt`, then says it is done.
+fn helper_provider() -> String {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  thread::spawn(move || {
+    for mut stream in listener.incoming().flatten() {
+      thread::spawn(move || {
+        let Some(req) = read_request(&mut stream) else {
+          return;
+        };
+        let main = req["tools"].as_array().is_some_and(|t| {
+          t.iter().any(|t| t["function"]["name"] == "spawn_agent")
+        });
+        let deltas = match (main, last_role(&req) == "tool") {
+          (true, false) => tool_call(
+            "spawn_agent",
+            json!({"task": "read a.txt", "name": "reader",
+                   "short_name": "reader"}),
+          ),
+          (true, true) => vec![json!({"content": "hatched"})],
+          (false, false) => tool_call("read_file", json!({"path": "a.txt"})),
+          (false, true) => vec![json!({"content": "read it"})],
+        };
+        stream_deltas(&mut stream, deltas);
+      });
+    }
+  });
+  url
+}
+
+/// Test setup git that ignores the developer's own configuration.
+fn tgit(dir: &Path, args: &[&str]) {
+  let out = Command::new("git")
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .env(
+      "GIT_CONFIG_GLOBAL",
+      if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .output()
+    .expect("git");
+  assert!(out.status.success(), "git {args:?}");
 }
 
 /// The server process and the messages it sent, read on a thread.
@@ -433,6 +502,191 @@ fn a_declined_write_is_not_applied_and_the_reason_reaches_the_model() {
     server.send("approval/answer", json!({"id": 99, "decision": "y"}));
   let stale = server.response(stale, &mut events);
   assert_eq!(stale["error"]["code"], -32000, "{stale}");
+  let bye = server.send("shutdown", json!({}));
+  server.response(bye, &mut events);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reads messages until `pred` holds for an event; returns that event.
+fn wait_event(
+  server: &Server,
+  events: &mut Vec<Value>,
+  what: &str,
+  pred: impl Fn(&Value) -> bool,
+) -> Value {
+  let deadline = Instant::now() + STEP;
+  loop {
+    assert!(Instant::now() < deadline, "no {what} in {events:#?}");
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    events.push(event.clone());
+    if pred(&event) {
+      return event;
+    }
+  }
+}
+
+#[test]
+fn helper_approvals_reach_the_client_that_asks_for_them() {
+  let url = helper_provider();
+  let dir = scratch("helper-approvals");
+  let project = dir.join("project");
+  std::fs::write(project.join("a.txt"), "a\n").unwrap();
+  tgit(&project, &["init", "-q", "-b", "main"]);
+  tgit(&project, &["config", "user.name", "Test Person"]);
+  tgit(&project, &["config", "user.email", "test@example.com"]);
+  tgit(&project, &["config", "commit.gpgsign", "false"]);
+  tgit(&project, &["add", "-A"]);
+  tgit(&project, &["commit", "-q", "-m", "initial"]);
+  // The helper runs with --yes, but an `ask` rule still asks.
+  std::fs::write(
+    dir.join("config.toml"),
+    "[permissions]\nask = [\"read:a.txt\"]\n",
+  )
+  .unwrap();
+  let mut server = Server::start(&dir, &project, &url);
+  let mut events = Vec::new();
+  let init = server.send(
+    "initialize",
+    json!({"protocol_version": 1, "helper_approvals": true,
+           "list_models": false}),
+  );
+  let init = server.response(init, &mut events);
+  assert_eq!(init["result"]["capabilities"]["helpers"], true, "{init}");
+  assert_eq!(init["result"]["capabilities"]["helper_approvals"], true);
+
+  server.send("turn/send", json!({"text": "hatch a reader"}));
+  // Starting the helper asks (mode ask).
+  let spawn = wait_event(&server, &mut events, "spawn approval", |e| {
+    e["type"] == "approval_requested"
+  });
+  assert_eq!(spawn["class"], "spawn", "{spawn}");
+  server.send(
+    "approval/answer",
+    json!({"id": spawn["id"], "decision": "yes"}),
+  );
+  // The helper's request comes as a helper event.
+  let asked = wait_event(&server, &mut events, "helper approval", |e| {
+    e["type"] == "helper" && e["event"]["type"] == "approval_requested"
+  });
+  assert_eq!(asked["name"], "reader", "{asked}");
+  assert_eq!(asked["event"]["class"], "read", "{asked}");
+  let id = asked["event"]["id"].as_u64().unwrap();
+  // `permanent` and unknown ids are refused, and the helper keeps waiting.
+  let p = server.send(
+    "helpers/approve",
+    json!({"name": "reader", "id": id, "decision": "permanent"}),
+  );
+  let p = server.response(p, &mut events);
+  assert_eq!(p["error"]["code"], -32000, "{p}");
+  let stale = server.send(
+    "helpers/approve",
+    json!({"name": "reader", "id": id + 100, "decision": "yes"}),
+  );
+  let stale = server.response(stale, &mut events);
+  assert!(
+    stale["error"]["message"]
+      .as_str()
+      .unwrap()
+      .contains("not waiting"),
+    "{stale}"
+  );
+  let yes = server.send(
+    "helpers/approve",
+    json!({"name": "reader", "id": id, "decision": "yes"}),
+  );
+  assert_eq!(server.response(yes, &mut events)["result"], json!({}));
+  // It read the file and finished.
+  wait_event(&server, &mut events, "the helper's read", |e| {
+    e["type"] == "helper"
+      && e["event"]["type"] == "tool_finished"
+      && e["event"]["outcome"] == "done"
+  });
+  wait_event(&server, &mut events, "the helper's end", |e| {
+    e["type"] == "helper_update" && e["state"] == "done"
+  });
+  assert!(
+    events.iter().any(|e| e["type"] == "helper"
+      && e["event"]["type"] == "approval_resolved"
+      && e["event"]["decision"] == "yes"),
+    "{events:#?}"
+  );
+
+  // A new short name; the old one still finds the helper.
+  let r = server.send(
+    "helpers/rename",
+    json!({"name": "reader", "new_name": "scout"}),
+  );
+  let r = server.response(r, &mut events);
+  assert_eq!(
+    r["result"]["notices"][0]["text"], "helper reader is now called scout",
+    "{r}"
+  );
+  let list = server.send("helpers/list", json!({}));
+  let list = server.response(list, &mut events);
+  assert_eq!(
+    list["result"]["helpers"][0]["short_name"], "scout",
+    "{list}"
+  );
+  let bad = server.send(
+    "helpers/rename",
+    json!({"name": "reader", "new_name": "Not OK"}),
+  );
+  assert_eq!(server.response(bad, &mut events)["error"]["code"], -32000);
+  assert!(
+    events
+      .iter()
+      .any(|e| e["type"] == "helper_update" && e["name"] == "scout"),
+    "{events:#?}"
+  );
+  let bye = server.send("shutdown", json!({}));
+  server.response(bye, &mut events);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_helper_approvals_the_engine_answers_unavailable() {
+  let url = helper_provider();
+  let dir = scratch("helper-unavailable");
+  let project = dir.join("project");
+  std::fs::write(project.join("a.txt"), "a\n").unwrap();
+  tgit(&project, &["init", "-q", "-b", "main"]);
+  tgit(&project, &["config", "user.name", "Test Person"]);
+  tgit(&project, &["config", "user.email", "test@example.com"]);
+  tgit(&project, &["config", "commit.gpgsign", "false"]);
+  tgit(&project, &["add", "-A"]);
+  tgit(&project, &["commit", "-q", "-m", "initial"]);
+  std::fs::write(
+    dir.join("config.toml"),
+    "[permissions]\nask = [\"read:a.txt\"]\n",
+  )
+  .unwrap();
+  let mut server = Server::start(&dir, &project, &url);
+  let mut events = Vec::new();
+  let init = server.send(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  let init = server.response(init, &mut events);
+  assert_eq!(init["result"]["capabilities"]["helper_approvals"], false);
+  server.send("turn/send", json!({"text": "hatch a reader"}));
+  let spawn = wait_event(&server, &mut events, "spawn approval", |e| {
+    e["type"] == "approval_requested"
+  });
+  server.send(
+    "approval/answer",
+    json!({"id": spawn["id"], "decision": "yes"}),
+  );
+  let resolved = wait_event(&server, &mut events, "the helper's answer", |e| {
+    e["type"] == "helper" && e["event"]["type"] == "approval_resolved"
+  });
+  assert_eq!(resolved["event"]["decision"], "unavailable", "{resolved}");
+  wait_event(&server, &mut events, "the helper's end", |e| {
+    e["type"] == "helper_update" && e["state"] == "done"
+  });
   let bye = server.send("shutdown", json!({}));
   server.response(bye, &mut events);
   let _ = std::fs::remove_dir_all(&dir);

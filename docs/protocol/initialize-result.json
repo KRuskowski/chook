@@ -28,6 +28,11 @@
           "description": "Approval requests are sent as events and answered with\n`approval/answer`.",
           "type": "boolean"
         },
+        "helper_approvals": {
+          "default": false,
+          "description": "Helpers' approval requests go to this client (it asked for them\nwith `helper_approvals` in `initialize`) and are answered with\n`helpers/approve`.",
+          "type": "boolean"
+        },
         "helpers": {
           "description": "Helper agents can be listed, watched and messaged.",
           "type": "boolean"

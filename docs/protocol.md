@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status` and the other `helpers/*` methods are answered at once, also during a turn.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status` and the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`) are answered at once, also during a turn.
 
 ## Methods
 
@@ -39,7 +39,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport}` |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport}` |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
@@ -60,8 +60,10 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `helpers/merge` | `{name}` | Changed; shows the helper's changes as an `approval_requested` and merges on a yes |
 | `helpers/drop` | `{name}` | Changed; deletes a finished helper's workspace (ask the user first) |
 | `helpers/events` | `{name, limit?}` | `{events: [Event]}`: the newest events of a helper of this session (default 50) |
+| `helpers/approve` | `{name, id, decision, reason?}` | `{}`: answers a helper's approval request (see [Helpers' approvals](#helpers-approvals)) |
+| `helpers/rename` | `{name, new_name}` | Changed; a new short name for a helper of this session (the old one keeps working) |
 
-`name` of a helper is its short name (`login`) or its workspace name (`myproject-login`).
+`name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
 Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too).
 
@@ -80,6 +82,15 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 ### Approvals
 
 When a call needs the user's yes, the engine sends `approval_requested` and waits. The request carries what the terminal shows: `title` (`edit_file calc.py`), `summary` (`Edit calc.py (+1 -1)`), `diff`, the question `verb` (`apply?`, `read?`, `start it?`, `merge?`), the permission `class`, the `target` an `s` answer covers (`edit of calc.py`), the `answers` that make sense, the `session_rule` an `s` adds and the `permanent_rule` a `p` writes to `permanent_file`. Ask for confirmation before sending `permanent`. The engine reports the rule it added as a notice of kind `approval`. A client that cannot ask anybody answers `unavailable`; the model is then told that the user has to allow such changes beforehand.
+
+### Helpers' approvals
+
+A helper agent runs with `--yes`, so it asks only where an `ask` rule says so. Its `approval_requested` arrives like all of its events, inside a `helper` event: `{"type": "helper", "name": "login", "workspace": "myproject-login", "event": {"type": "approval_requested", "id": 3, ...}}`. The `id` is the helper's own; it has nothing to do with the ids of the session's approvals.
+
+- A client that sends `helper_approvals: true` in `initialize` (and gets `capabilities.helper_approvals: true` back, which needs helpers in the session) answers such a request with `helpers/approve {name, id, decision, reason?}`. The helper waits for the answer, up to its time limit. `decision` is as for `approval/answer`, except that `permanent` is refused: the rule would go into the user's config without the user seeing it written; use `session` instead. An `id` the helper does not wait for (answered already, or never asked) is an error, so a late answer cannot disturb the helper.
+- Without it, the engine answers every helper request `unavailable` at once, as chook always did; the helper then skips that call and says so.
+
+Either way the helper's `approval_resolved` follows, also inside a `helper` event. The terminal chat asks for them; its helper panel shows who waits.
 
 ## Events
 
@@ -104,7 +115,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `approval_resolved` | `id, decision` | answered (by the client, or by a cancel) |
 | `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
-| `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started or finished (`text`: `myproject-login finished · 2 files changed`) |
+| `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `error` | `message` | something failed outside a turn |
