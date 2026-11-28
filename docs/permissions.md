@@ -39,9 +39,11 @@ Choose the mode:
 | `spawn` | deny | deny | ask | ask | allow |
 | `merge` | deny | deny | ask | ask | allow |
 | `exec` | allow | allow | allow | allow | allow |
+| `memory:read` | deny | allow | allow | allow | allow |
+| `memory:write` | deny | deny | allow | allow | allow |
 | `net` | deny | deny | ask | ask | allow |
 
-For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes.
+For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
 
 ## Classes
 
@@ -53,6 +55,7 @@ For files in an extra folder of `[sandbox]` (outside the project), `ask` mode al
 | `spawn` | `spawn_agent`, starting a [helper agent](subagents.md) | the helper's name |
 | `merge` | `request_merge`, merging a helper's work | the helper's name |
 | `exec` | programs chook starts for you (today: your editor for Ctrl+G) | the program, `editor` |
+| `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
 | `net` | reserved for a future web tool; accepted in rules, used by nothing yet | (the host, later) |
 
 ## Rules
@@ -67,7 +70,7 @@ ask = ["write", "edit:Cargo.toml"]
 deny = ["read:secrets", "edit:Cargo.lock", "read:~/notes/private/**"]
 ```
 
-A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it.
+A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether.
 
 Path globs:
 
@@ -84,7 +87,7 @@ A `deny` rule for reading also keeps the files out of `list_files` and `search`.
 Mistakes in a rule are reported with the file and line, with a suggestion for typos:
 
 ```
-error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, exec, net
+error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, exec, memory, net
 ```
 
 ## Where rules come from, and which one wins
@@ -111,7 +114,8 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 
 - `deny` and `ask` rules;
 - a `mode` stricter than the one you set (for example `plan`);
-- `[sandbox] exec` with fewer programs, and `network = "provider"`.
+- `[sandbox] exec` with fewer programs, and `network = "provider"`;
+- `[memory] enabled = false`.
 
 Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `network = "any"`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
@@ -164,7 +168,7 @@ network = "provider"       # or "any"
 
 ### Path checks (every system)
 
-Every path the model sends is resolved first: relative paths are joined to the project folder, `..` is resolved, symbolic links are followed, and the result must lie inside the project folder or one of the extra folders. Files that look like secrets (`.env`, private keys, credential files) are refused unless you start chook with `--allow-secrets`, and nothing inside `.git` is changed. chook's own files are always out of reach, even when they lie inside the folder (for example when you start chook in your home folder): the config file, the stored keys and chook's data folder with the audit log.
+Every path the model sends is resolved first: relative paths are joined to the project folder, `..` is resolved, symbolic links are followed, and the result must lie inside the project folder or one of the extra folders. Files that look like secrets (`.env`, private keys, credential files) are refused unless you start chook with `--allow-secrets`, and nothing inside `.git` is changed. chook's own files are always out of reach, even when they lie inside the folder (for example when you start chook in your home folder): the config file, the stored keys and chook's data folder with the audit log and the memory.
 
 ### Extra folders
 

@@ -10,7 +10,7 @@
 chook serve --stdio [options]
 ```
 
-The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
+The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
 
 Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs, and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
 
@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status` and the other `helpers/*` methods are answered at once, also during a turn.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods and the `memory/*` methods are answered at once, also during a turn.
 
 ## Methods
 
@@ -60,14 +60,21 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `helpers/merge` | `{name}` | Changed; shows the helper's changes as an `approval_requested` and merges on a yes |
 | `helpers/drop` | `{name}` | Changed; deletes a finished helper's workspace (ask the user first) |
 | `helpers/events` | `{name, limit?}` | `{events: [Event]}`: the newest events of a helper of this session (default 50) |
+| `memory/list` | `{region?, superseded?}` | `MemoryList`: the facts the session sees, with its regions (see [Memory](#memory)) |
+| `memory/recall` | `{query?, region?, limit?}` | `{results: [MemoryRecalled]}`: the facts that matter for a query, best first, each with why |
+| `memory/get` | `{name}` | `MemoryFactDetails`: one fact with its body and links |
+| `memory/remember` | `{name, description, body?, kind?, importance?, region?, about?}` | `MemoryRemembered`: saves a fact, or updates the one of that name in the target region |
+| `memory/forget` | `{name}` | `{fact: MemoryFact}`: deletes a fact with its links; `fact` is how it was |
+| `memory/promote` | `{name, to}` | `{fact: MemoryFact}`: moves a fact to another region (`project`, `global`), keeping its links |
+| `memory/update` | `{name, description?, body?, kind?, importance?}` | `{fact: MemoryFact}`: changes some fields of a fact |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`).
 
-Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too).
+Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too). `approval/answer` also takes `choice`, for a request with `choices` (below).
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens.
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?}`.
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the `CHOOK.md` files it got (as shown to the user), `off` why the memory is off.
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?}`.
 
@@ -80,6 +87,44 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 ### Approvals
 
 When a call needs the user's yes, the engine sends `approval_requested` and waits. The request carries what the terminal shows: `title` (`edit_file calc.py`), `summary` (`Edit calc.py (+1 -1)`), `diff`, the question `verb` (`apply?`, `read?`, `start it?`, `merge?`), the permission `class`, the `target` an `s` answer covers (`edit of calc.py`), the `answers` that make sense, the `session_rule` an `s` adds and the `permanent_rule` a `p` writes to `permanent_file`. Ask for confirmation before sending `permanent`. The engine reports the rule it added as a notice of kind `approval`. A client that cannot ask anybody answers `unavailable`; the model is then told that the user has to allow such changes beforehand.
+
+Some requests offer several ways to say yes: they carry `choices`, a list of `{id, label}`, and `answers` is then `["yes", "no"]`. Show the labels; answer `{"id": ..., "decision": "yes", "choice": "<id>"}`, or `no`. A `yes` without a `choice` takes the first. Today the only such request comes after a successful `helpers/merge` (or `request_merge`) when the helper saved notes in its workspace's memory: `verb` is `keep them?`, `class` is `memory`, `diff` lists the notes one per line (`- [name] (kind) — description`), and the choices are `project` (keep them for the project) and `global` (for every project). `no` leaves them in the workspace, where `helpers/drop` deletes them. In `yolo` mode no question comes; they are kept for the project. What happened is reported as a notice and in the merge's result.
+
+## Memory
+
+The `memory/*` methods are for a client's memory view (a desktop app's equivalent of `/memory`, see [memory.md](memory.md)). They act as the user: the session's permission rules for the model (`memory:write`) do not limit them, but the session's access does (a helper's session writes only its workspace). They never wait for a turn. In a chat without file tools they fail with `-32000`; with the memory switched off (`--no-memory`, `[memory] enabled = false`), `memory/list` answers `{"enabled": false, "off": "<why>", "facts": [], "regions": []}` and the others fail with `-32000`.
+
+A fact is named by `name`, or `region/name` (`project/prefers-tabs`) when the same name is in several regions; without the region, the first match in the order workspace, session, project, global wins.
+
+Values: `region` and `to` are `global`, `project`, `workspace` or `session`; `kind` is `user`, `feedback`, `project`, `reference` or `note`; `importance` is 0 (trivia) to 3 (must never be forgotten); `via` is `text` (matched the words), `entity` (about a file or thing the query names), `link` (linked to a fact that matched) or `top` (empty query: the most important and recent). Times are RFC 3339 strings.
+
+| Type | Fields |
+| --- | --- |
+| `MemoryFact` | `name, kind, region, region_label, description, importance, source, created, updated, last_used?, use_count, superseded` |
+| `MemoryFactDetails` | `fact: MemoryFact, body, links_out: [{rel, name}], links_in: [{rel, name}], about: [string], dangling: [name], superseded_by?, superseded_reason?` |
+| `MemoryRegion` | `kind, label, facts, writable` |
+| `MemoryList` | `facts: [MemoryFact], regions: [MemoryRegion], enabled, off?, path?` |
+| `MemoryRecalled` | `fact: MemoryFact, score, via, reasons: [string]` |
+| `MemoryRemembered` | `fact: MemoryFact, created, links: [name], dangling: [name], also_in: [label], similar: [name]` |
+
+- `region_label` is what to show: `global`, `project chook`, `workspace chook-fix-readme`, `session`. `source` is who wrote the fact: `main` (the model in a main session), a helper's workspace name, or `user` (`memory/remember`).
+- `memory/list` lists facts ordered by region (workspace, session, project, global), then name; superseded facts only with `superseded: true`. `regions` are the regions the session sees, in that order, with their fact counts (superseded included) and whether the session may write there; it is the same for every `region` filter.
+- `memory/recall`: `limit` 1 to 50, default 10. `score` only compares results of one answer. A look through `memory/recall` or `memory/get` does not count as the fact being used.
+- `memory/remember`: `name` is kebab-case (at most 64 characters), `description` one line (at most 200), `body` Markdown (at most 8 KiB) with `[[name]]` links. Without `region`: the workspace when the session is in one, else the project. Saving under an existing name in the target region updates that fact (`created: false`). Anything that looks like a secret (a key, a token, a password, a private key) is refused with `-32000`, and nothing is stored.
+- `memory/promote` refuses a name that is already taken in the target region, and a region the session may not write.
+- `memory/update` checks the new values like `memory/remember`.
+- Errors (a fact that does not exist, a region the session cannot write, a refused secret) are `-32000` with a message for the user; malformed params are `-32602`.
+
+The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-params`, `memory-list`, `memory-recall-params`, `memory-recall-result`, `memory-name-params` (`memory/get`, `memory/forget`), `memory-fact-details`, `memory-remember-params`, `memory-remembered`, `memory-promote-params`, `memory-update-params` and `memory-fact-result`.
+
+```text
+> {"jsonrpc":"2.0","id":7,"method":"memory/remember","params":{"name":"prefers-tabs","description":"The user indents Python with tabs","kind":"feedback","importance":2}}
+< {"jsonrpc":"2.0","id":7,"result":{"fact":{"name":"prefers-tabs","kind":"feedback","region":"project","region_label":"project app","description":"The user indents Python with tabs","importance":2,"source":"user","created":"2026-11-28T09:12:03Z","updated":"2026-11-28T09:12:03Z","last_used":null,"use_count":0,"superseded":false},"created":true,"links":[],"dangling":[],"also_in":[],"similar":[]}}
+> {"jsonrpc":"2.0","id":8,"method":"memory/recall","params":{"query":"python tabs"}}
+< {"jsonrpc":"2.0","id":8,"result":{"results":[{"fact":{"name":"prefers-tabs",...},"score":1.4,"via":"text","reasons":["matches \"python\" in description; \"tabs\" in name, description","importance 2, updated this week"]}]}}
+> {"jsonrpc":"2.0","id":9,"method":"memory/promote","params":{"name":"prefers-tabs","to":"global"}}
+< {"jsonrpc":"2.0","id":9,"result":{"fact":{"name":"prefers-tabs","region":"global","region_label":"global",...}}}
+```
 
 ## Events
 

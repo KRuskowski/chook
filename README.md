@@ -25,6 +25,7 @@ $ chook --chat               # a plain chat, no file tools
 - **Interactive chat** with commands for switching models, retrying and saving conversations, `-c` to pick up where you left off, and `--resume` to choose any earlier conversation from a list. Ctrl+G opens your message in `$EDITOR`.
 - **Effort and model tiers**: for models that can think harder (Claude, Gemini, GPT-5, gpt-oss and others), `--effort`, the config file or the arrow keys in `/model` choose how hard; the status line shows it as a small meter. The model list marks each model as light, standard or frontier and shows its price where known. See [docs/effort.md](docs/effort.md).
 - **Works with your files**, on by default: the model can list, read, search, write and edit the files of the folder chook starts in. Five modes, switched with Shift+Tab, decide how much it may do without asking, from read-only `plan` to `yolo`; by default (`auto-edit`) changes inside the folder apply right away and you see every diff. Rules in your config allow, ask about or deny reads and changes per path, a project can add stricter rules of its own, and on Linux the kernel (Landlock) locks chook into the folder and to your provider's network port. `--chat` gives a plain chat. See [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
+- **Memory between conversations**: `CHOOK.md` files hold standing instructions (yours, and a project's), and the model can remember facts (your preferences and corrections, decisions about a project) and find them again in later sessions. `/memory` shows, searches and forgets them; secrets are refused. See [docs/memory.md](docs/memory.md).
 - **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
 - **Ctrl+C** stops an answer without killing your terminal session.
 - **Shell completions** for bash, zsh, fish and PowerShell, and a man page.
@@ -249,6 +250,20 @@ On Linux chook additionally asks the kernel to block all file access outside the
 
 Details: [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
 
+## Memory
+
+```sh
+echo "Answer briefly. Use metric units." > ~/.config/chook/CHOOK.md
+chook "remember that this project only builds with a nightly toolchain"
+chook "why does the build fail on stable?"     # a later session knows
+```
+
+chook keeps two kinds of memory. **Instruction files** are yours to write: `CHOOK.md` next to the config file applies to every session, `CHOOK.md` at the top of a project to that project (marked as coming from the repository, so it cannot override you). **Remembered facts** are saved by the model with a `remember` tool when you state a preference, correct it, or a decision is made, and found again with `recall`; every session starts with a short index of them. Facts are kept per project, globally (only what applies everywhere), per helper workspace and for the current session.
+
+`/memory` in the chat lists the facts by region, searches them, shows one with its links, and forgets it, moves it to the project or to global, or changes its importance. `chook --memory stats|export DIR|import DIR` works from the shell; an export is a folder of Markdown files. `plan` mode and a `deny = ["memory:write"]` rule keep the model from changing the memory, `--no-memory` starts without any of it, and anything that looks like a password, key or token is refused. Everything stays in `memory/` in chook's data folder, on your computer; facts reach your provider only as part of a conversation.
+
+Details: [docs/memory.md](docs/memory.md).
+
 ## Resuming conversations
 
 Every conversation is saved after each answer. `chook -c` continues the most recent one, and `chook -c "and in German?"` asks a follow-up in it without opening the chat.
@@ -284,6 +299,8 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 |---|---|---|---|
 | Config file | `~/.config/chook/config.toml` (or `$XDG_CONFIG_HOME/chook/`) | `~/Library/Application Support/chook/config.toml` | `%APPDATA%\chook\config.toml` |
 | Saved conversations | `~/.local/share/chook/` (or `$XDG_DATA_HOME/chook/`) | `~/Library/Application Support/chook/` | `%APPDATA%\chook\` |
+| Memory | `memory/` in the folder of the saved conversations | same | same |
+| Your instruction file | `CHOOK.md` next to the config file | same | same |
 
 `chook --providers` prints the config path on your system. A few settings in the config file that change how chook looks:
 
@@ -303,7 +320,8 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `NO_COLOR` | set to anything to turn off colours and Markdown styling |
 | `CHOOK_THEME` | colour theme (see [docs/themes.md](docs/themes.md)) |
 | `CHOOK_ANIMATIONS` | `off` for a still spinner without animation |
-| `CHOOK_CONFIG` | use this config file instead of the default location |
+| `CHOOK_CONFIG` | use this config file instead of the default location (its folder also holds your `CHOOK.md`) |
+| `CHOOK_DATA_DIR` | use this folder for saved conversations, the audit log and the memory |
 | `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
 | `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
