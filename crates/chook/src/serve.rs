@@ -137,6 +137,10 @@ pub struct ServeArgs {
   /// Do not apply the Linux kernel lock (Landlock); for debugging.
   #[arg(long)]
   pub no_lockdown: bool,
+
+  /// No memory: neither remembered facts nor instruction files.
+  #[arg(long)]
+  pub no_memory: bool,
 }
 
 impl ServeArgs {
@@ -162,6 +166,7 @@ impl ServeArgs {
     cli.deny_rules = self.deny_rules;
     cli.allow_secrets = self.allow_secrets;
     cli.no_lockdown = self.no_lockdown;
+    cli.no_memory = self.no_memory;
     cli.quiet = true;
     cli
   }
@@ -531,7 +536,7 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::APPROVAL_ANSWER => with_params!(p::AnswerParams, |p| {
       ready(
         engine
-          .answer_approval(p.id, p.decision, p.reason)
+          .answer_approval(p.id, p.decision, p.reason, p.choice)
           .map(|()| json!({}))
           .map_err(failed),
       )
@@ -579,6 +584,37 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     }),
     method::HELPERS_DROP => with_params!(p::HelperParams, |p| {
       ready(engine.drop_helper(&p.name).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_LIST => with_params!(p::MemoryListParams, |p| {
+      ready(engine.memory_list(p).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_RECALL => with_params!(p::MemoryRecallParams, |p| {
+      ready(engine.memory_recall(p).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_GET => with_params!(p::MemoryNameParams, |p| {
+      ready(engine.memory_get(&p.name).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_REMEMBER => with_params!(p::MemoryRememberParams, |p| {
+      ready(engine.memory_remember(p).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_FORGET => with_params!(p::MemoryNameParams, |p| {
+      ready(
+        engine
+          .memory_forget(&p.name)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::MEMORY_PROMOTE => with_params!(p::MemoryPromoteParams, |p| {
+      ready(
+        engine
+          .memory_promote(&p.name, p.to)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::MEMORY_UPDATE => with_params!(p::MemoryUpdateParams, |p| {
+      ready(engine.memory_update(p).map_err(failed).and_then(value))
     }),
     method::HELPERS_EVENTS => with_params!(p::HelperEventsParams, |p| {
       let limit = p.limit.unwrap_or(50) as usize;

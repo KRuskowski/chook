@@ -28,9 +28,11 @@ use crate::client::ToolCall;
 use crate::events::{Interrupt, SharedSink, Task};
 use crate::helpers::{self, Helpers, Unavailable};
 use crate::lockdown::{Level, Report};
+use crate::memory::session::SessionMemory;
+use crate::memory::{self, PromoteTo};
 use crate::permissions::{
-  self, Class, Mode, Origin, Permissions, Policy, Rule, Source, Subject,
-  Verdict,
+  self, Class, MEMORY_READ, MEMORY_WRITE, Mode, Origin, Permissions, Policy,
+  Rule, Source, Subject, Verdict,
 };
 use crate::sandbox::{Located, Sandbox, Visibility, VisibilityFn};
 use crate::settings::Settings;
@@ -46,15 +48,35 @@ pub const MAX_ROUNDS: usize = 30;
 pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes \
                                (or --mode auto-edit for changes)";
 
+/// The user's answer to an approval request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+  pub decision: Decision,
+  /// For `no` and `decline`: why, for the model.
+  pub reason: Option<String>,
+  /// For a request with `choices`: the id of the one picked (`None`: the
+  /// first).
+  pub choice: Option<String>,
+}
+
+impl Answer {
+  pub fn new(decision: Decision) -> Answer {
+    Answer {
+      decision,
+      reason: None,
+      choice: None,
+    }
+  }
+}
+
 /// Asks the user about a call: given the request, blocks until the
 /// answer is there. Called from the blocking section in which the engine
 /// runs the tools.
-pub type Approver =
-  Arc<dyn Fn(ApprovalRequest) -> (Decision, Option<String>) + Send + Sync>;
+pub type Approver = Arc<dyn Fn(ApprovalRequest) -> Answer + Send + Sync>;
 
 /// The approver before a client is connected: nobody can be asked.
 fn nobody() -> Approver {
-  Arc::new(|_| (Decision::Unavailable, None))
+  Arc::new(|_| Answer::new(Decision::Unavailable))
 }
 
 /// How the kernel lock was set up at startup.
@@ -126,6 +148,9 @@ struct Pending<'a> {
   class: Class,
   /// The path, for `s` and `p` rules.
   located: Option<&'a Located>,
+  /// The glob of `s` and `p` rules for a class of names (`write` for
+  /// `memory`); `None` covers the whole class.
+  glob: Option<&'a str>,
 }
 
 /// The mode and rules of a session; shared with the sandbox, which asks
@@ -166,6 +191,9 @@ pub struct Agent {
   /// The user config file.
   pub user_file: Option<PathBuf>,
   home: Option<PathBuf>,
+  /// The persistent memory and the instruction files, when the session
+  /// has them.
+  pub memory: Option<Arc<SessionMemory>>,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -216,9 +244,54 @@ impl Agent {
       exec: settings.exec.clone(),
       user_file: settings.user_file.clone(),
       home: dirs::home_dir(),
+      memory: None,
       events: SharedSink::default(),
       approver: nobody(),
     }
+  }
+
+  /// The session's memory and instruction files.
+  pub fn with_memory(mut self, memory: SessionMemory) -> Agent {
+    self.memory = Some(Arc::new(memory));
+    self
+  }
+
+  /// The memory, when its facts can be used in this session.
+  fn memory_on(&self) -> Option<&Arc<SessionMemory>> {
+    self.memory.as_ref().filter(|m| m.is_on())
+  }
+
+  /// Whether the model may read the memory now: the mode is not `chat`
+  /// and no rule denies `memory:read`.
+  pub fn memory_readable(&self) -> bool {
+    self.memory_on().is_some()
+      && self.mode() != Mode::Chat
+      && self
+        .decide(Class::Memory, &Subject::Name(MEMORY_READ))
+        .policy
+        != Policy::Deny
+  }
+
+  /// Whether the model may change the memory now: it may read it, the
+  /// handle can write somewhere, and neither the mode (plan) nor a rule
+  /// denies `memory:write`.
+  pub fn memory_writable(&self) -> bool {
+    self.memory_readable()
+      && self
+        .memory_on()
+        .and_then(|m| m.access())
+        .is_some_and(|a| !a.write.is_empty())
+      && self
+        .decide(Class::Memory, &Subject::Name(MEMORY_WRITE))
+        .policy
+        != Policy::Deny
+  }
+
+  /// The instruction files for the system prompt, if any (also sent in
+  /// `chat` mode).
+  pub fn instructions_prompt(&self) -> Option<String> {
+    let text = self.memory.as_ref()?.instructions();
+    (!text.is_empty()).then(|| text.to_string())
   }
 
   /// Connects the agent to its engine: where events go, who answers
@@ -350,6 +423,11 @@ impl Agent {
           list.push(def);
         }
       }
+    }
+    if let Some(m) = self.memory_on()
+      && self.memory_readable()
+    {
+      list.extend(m.definitions(self.memory_writable()));
     }
     Some(Value::Array(list))
   }
@@ -493,6 +571,16 @@ impl Agent {
         self.helpers.as_ref().map(|h| h.as_ref()),
       ));
     }
+    if let Some(instructions) = self.instructions_prompt() {
+      text.push_str("\n\n");
+      text.push_str(&instructions);
+    }
+    if let Some(m) = self.memory_on()
+      && self.memory_readable()
+    {
+      text.push_str("\n\n");
+      text.push_str(m.prompt(self.memory_writable()).trim_end());
+    }
     text
   }
 
@@ -580,6 +668,9 @@ impl Agent {
     if helpers::is_tool(&call.name) {
       return self.run_helper_call(call, stopped);
     }
+    if memory::tools::is_memory_tool(&call.name) {
+      return self.run_memory_call(call, stopped);
+    }
     let tc = tools::ToolCall {
       id: call.id.clone(),
       name: call.name.clone(),
@@ -639,6 +730,7 @@ impl Agent {
         verb: "read?",
         class: Class::Read,
         located: located.as_ref(),
+        glob: None,
       };
       let answer = match self.approve(&pending) {
         Approval::Yes(key) => {
@@ -727,6 +819,7 @@ impl Agent {
       verb: "apply?",
       class: class.unwrap_or(Class::Write),
       located: located.as_ref(),
+      glob: None,
     };
     match self.approve(&pending) {
       Approval::Yes(key) => {
@@ -879,8 +972,11 @@ impl Agent {
   /// adds a session rule, a `p` a rule in the user config (asked again
   /// when that fails).
   fn approve(&mut self, p: &Pending) -> Approval {
-    let target = match p.located {
-      Some(l) if p.class.has_paths() => format!("{} of {}", p.class, l.shown),
+    let target = match (p.located, p.glob) {
+      (Some(l), _) if p.class.has_paths() => {
+        format!("{} of {}", p.class, l.shown)
+      }
+      (_, Some(glob)) => format!("{} {glob}", p.class),
       _ => format!("{} call", p.class),
     };
     let file = self
@@ -916,8 +1012,11 @@ impl Agent {
         session_rule: Some(session.describe()),
         permanent_rule: Some(permanent.as_toml()),
         permanent_file: Some(file.display().to_string()),
+        choices: Vec::new(),
       };
-      let (decision, reason) = (self.approver)(request);
+      let Answer {
+        decision, reason, ..
+      } = (self.approver)(request);
       let reason = reason.filter(|r| !r.trim().is_empty());
       match decision {
         Decision::Yes => return Approval::Yes("y"),
@@ -965,7 +1064,7 @@ impl Agent {
       } else {
         permissions::exact_glob(l.rel.as_deref(), &l.abs, self.home.as_deref())
       }),
-      _ => None,
+      _ => p.glob.map(str::to_string),
     };
     let text = match &glob {
       Some(g) => format!("{}:{g}", p.class),
@@ -1094,6 +1193,7 @@ impl Agent {
             verb: "start it?",
             class: Class::Spawn,
             located: None,
+            glob: None,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -1153,6 +1253,193 @@ impl Agent {
       Err(text) => task.fail(&text),
     }
     result
+  }
+
+  /// `remember`, `recall`, `memory_get`, `link_memories`, `forget_memory`
+  /// and `supersede_memory`: decided as `memory:read` or `memory:write`,
+  /// then run on the session's memory. They never touch the project's
+  /// files.
+  fn run_memory_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    let write = memory::tools::is_write_tool(&call.name);
+    let title = memory_title(call);
+    let paths = memory_names(call);
+    let Some(mem) = self.memory_on().cloned() else {
+      self.skipped(&call.name, &format!("{title}: the memory is off"));
+      return "Not run: the memory is switched off in this session."
+        .to_string();
+    };
+    let what = if write { MEMORY_WRITE } else { MEMORY_READ };
+    let v = self.decide(Class::Memory, &Subject::Name(what));
+    self.sandbox.set_decision(Some(audit_decision(&v, None)));
+    // Chat mode sends no tools; a call that still comes is refused.
+    let v = if self.mode() == Mode::Chat {
+      Verdict {
+        policy: Policy::Deny,
+        ..v
+      }
+    } else {
+      v
+    };
+    match v.policy {
+      Policy::Deny => {
+        let text = self.refusal(&call.name, Class::Memory, &v);
+        self.skipped(&call.name, &format!("{title}: {}", first_line(&text)));
+        self.sandbox.record(
+          &call.name,
+          paths,
+          audit::Outcome::Denied,
+          Some(&text),
+        );
+        return text;
+      }
+      Policy::Ask => {
+        let (summary, body) = memory_preview(call);
+        let verb = match call.name.as_str() {
+          "remember" => "remember?",
+          "forget_memory" => "forget?",
+          _ if write => "change memory?",
+          _ => "read memory?",
+        };
+        let pending = Pending {
+          title: &title,
+          summary: &summary,
+          body: &body,
+          verb,
+          class: Class::Memory,
+          located: None,
+          glob: Some(what),
+        };
+        match self.approve(&pending) {
+          Approval::Yes(key) => {
+            self
+              .sandbox
+              .set_decision(Some(audit_decision(&v, Some(key))));
+          }
+          other => return self.not_done(&call.name, None, &v, other, stopped),
+        }
+      }
+      Policy::Allow => {}
+    }
+    let task = Task::start(&self.events, &call.name, &memory_label(call));
+    let result = mem.call(&call.name, &call.arguments);
+    let failed = result.starts_with("Error:");
+    self.sandbox.record(
+      &call.name,
+      paths,
+      if failed {
+        audit::Outcome::Error
+      } else {
+        audit::Outcome::Approved
+      },
+      failed.then_some(result.as_str()),
+    );
+    let summary = first_line(result.trim_start_matches("Error: "));
+    task.finish(
+      if failed {
+        Outcome::Failed
+      } else {
+        Outcome::Done
+      },
+      Some(&title),
+      Some(&summary),
+    );
+    result
+  }
+
+  /// After a merge: when the helper saved notes in its workspace's
+  /// memory, asks the user whether to keep them for the project, for
+  /// every project, or not at all (they go when the workspace is
+  /// dropped). In `yolo` mode they are kept for the project without
+  /// asking. Returns what happened, for the model.
+  fn offer_workspace_notes(&self, workspace: &str) -> Option<String> {
+    let mem = self.memory_on()?;
+    let h = self.helpers.as_ref().ok()?;
+    let ws = mem.helper_workspace(workspace, &h.workspaces_dir);
+    let facts = mem.lock()?.workspace_facts(&ws).ok()?;
+    if facts.is_empty() {
+      return None;
+    }
+    let n = facts.len();
+    let notes = if n == 1 { "note" } else { "notes" };
+    let project = mem
+      .project
+      .as_ref()
+      .map(memory::project::project_name)
+      .unwrap_or_else(|| "this project".to_string());
+    let choice = if self.mode() == Mode::Yolo {
+      "project".to_string()
+    } else {
+      let list: String = facts
+        .iter()
+        .map(|f| format!("- [{}] ({}) — {}\n", f.name, f.kind, f.description))
+        .collect();
+      let request = ApprovalRequest {
+        id: 0,
+        title: format!("keep the notes of {workspace}"),
+        summary: format!(
+          "{workspace} saved {n} {notes} in its workspace's memory; keep \
+           them after the merge?"
+        ),
+        diff: list,
+        verb: "keep them?".to_string(),
+        class: Class::Memory.name().to_string(),
+        target: format!("notes of {workspace}"),
+        answers: vec![Decision::Yes, Decision::No],
+        session_rule: None,
+        permanent_rule: None,
+        permanent_file: None,
+        choices: vec![
+          chook_protocol::Choice {
+            id: "project".to_string(),
+            label: format!("keep them for the project {project}"),
+          },
+          chook_protocol::Choice {
+            id: "global".to_string(),
+            label: "keep them for every project (global)".to_string(),
+          },
+        ],
+      };
+      let answer = (self.approver)(request);
+      match answer.decision {
+        Decision::Yes | Decision::Session | Decision::Permanent => {
+          answer.choice.unwrap_or_else(|| "project".to_string())
+        }
+        _ => {
+          let text = format!(
+            "The {n} memory {notes} of `{workspace}` stay in its workspace \
+             and are deleted with it."
+          );
+          self.events.notice(NoticeKind::Note, &text);
+          return Some(text);
+        }
+      }
+    };
+    let (to, label) = match choice.as_str() {
+      "global" => (PromoteTo::Global, "every project".to_string()),
+      _ => (PromoteTo::Project(None), format!("the project {project}")),
+    };
+    let names: Vec<&str> = facts.iter().map(|f| f.name.as_str()).collect();
+    let report = mem.lock()?.promote(&ws, &names, to);
+    let text = match report {
+      Ok(r) => {
+        let mut text = format!(
+          "Kept {} memory {} of `{workspace}` for {label}",
+          r.moved.len(),
+          if r.moved.len() == 1 { "note" } else { "notes" }
+        );
+        if !r.conflicts.is_empty() {
+          text.push_str(&format!(
+            "; not moved, because a memory of that name exists there: {}",
+            r.conflicts.join(", ")
+          ));
+        }
+        text.push('.');
+        text
+      }
+      Err(e) => format!("Could not keep the notes of `{workspace}`: {e:#}"),
+    };
+    self.events.notice(NoticeKind::Note, &text);
+    Some(text)
   }
 
   /// Shows a finished helper's changes and merges them into the project
@@ -1256,6 +1543,7 @@ impl Agent {
         verb: "merge?",
         class: Class::Merge,
         located: None,
+        glob: None,
       };
       self.approve(&pending)
     };
@@ -1286,15 +1574,17 @@ impl Agent {
               }
             );
             task.finish(Outcome::Done, None, Some(&line));
-            (
-              format!(
-                "Merged `{name}` into `{into}` as merge commit {short} \
-                 ({files} file{}). Its workspace stays until the user drops \
-                 it (/drop {name}).",
-                if files == 1 { "" } else { "s" }
-              ),
-              false,
-            )
+            let mut text = format!(
+              "Merged `{name}` into `{into}` as merge commit {short} \
+               ({files} file{}). Its workspace stays until the user drops \
+               it (/drop {name}).",
+              if files == 1 { "" } else { "s" }
+            );
+            if let Some(kept) = self.offer_workspace_notes(&d.workspace) {
+              text.push(' ');
+              text.push_str(&kept);
+            }
+            (text, false)
           }
           Err(e) => {
             let text = format!("Not merged: {e:#}");
@@ -1395,6 +1685,84 @@ impl Agent {
       None,
       Some(text),
     );
+  }
+}
+
+/// The arguments of a memory call, as an object (empty when they are
+/// not one).
+fn memory_args(call: &ToolCall) -> Value {
+  match serde_json::from_str::<Value>(&call.arguments) {
+    Ok(v @ Value::Object(_)) => v,
+    _ => Value::Object(Default::default()),
+  }
+}
+
+/// The memories a memory call names, for the audit log.
+fn memory_names(call: &ToolCall) -> Vec<String> {
+  let args = memory_args(call);
+  ["name", "from", "to", "old", "new"]
+    .iter()
+    .filter_map(|k| args[*k].as_str())
+    .map(|s| clip(s.trim(), 100))
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+/// A memory call's line, e.g. `remember prefers-short-answers` or
+/// `recall “landlock rules”`.
+fn memory_title(call: &ToolCall) -> String {
+  let args = memory_args(call);
+  let text = |k: &str| clip(args[k].as_str().unwrap_or("").trim(), 60);
+  match call.name.as_str() {
+    "recall" if text("query").is_empty() => "recall".to_string(),
+    "recall" => format!("recall “{}”", text("query")),
+    "link_memories" => {
+      format!("link_memories {} → {}", text("from"), text("to"))
+    }
+    "supersede_memory" => {
+      format!("supersede_memory {} → {}", text("old"), text("new"))
+    }
+    name => format!("{name} {}", text("name")),
+  }
+}
+
+/// What a memory call's line says while it runs.
+fn memory_label(call: &ToolCall) -> String {
+  match call.name.as_str() {
+    "remember" => "saving to the memory".to_string(),
+    "recall" => "searching the memory".to_string(),
+    "memory_get" => "reading the memory".to_string(),
+    _ => "changing the memory".to_string(),
+  }
+}
+
+/// The summary and the text shown when a memory call asks first.
+fn memory_preview(call: &ToolCall) -> (String, String) {
+  let args = memory_args(call);
+  let text = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
+  match call.name.as_str() {
+    "remember" => {
+      let region = match text("region") {
+        r if r.is_empty() => String::new(),
+        r => format!(" ({r})"),
+      };
+      (
+        format!("Save to the memory{region}: {}", text("description")),
+        text("body"),
+      )
+    }
+    "forget_memory" => {
+      (format!("Forget the memory {}", text("name")), String::new())
+    }
+    "supersede_memory" => (
+      format!(
+        "Mark the memory {} as replaced by {}",
+        text("old"),
+        text("new")
+      ),
+      text("reason"),
+    ),
+    _ => (memory_title(call), String::new()),
   }
 }
 

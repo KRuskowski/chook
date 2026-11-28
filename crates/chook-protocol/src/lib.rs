@@ -211,11 +211,32 @@ pub mod method {
   /// [`crate::HelperEventsParams`] → [`crate::HelperEvents`]: the last
   /// events of a helper.
   pub const HELPERS_EVENTS: &str = "helpers/events";
+  /// [`crate::MemoryListParams`] → [`crate::MemoryList`]: the facts the
+  /// session sees, with its regions.
+  pub const MEMORY_LIST: &str = "memory/list";
+  /// [`crate::MemoryRecallParams`] → [`crate::MemoryRecallResult`]: the
+  /// facts that matter for a query, ranked, each with why.
+  pub const MEMORY_RECALL: &str = "memory/recall";
+  /// [`crate::MemoryNameParams`] → [`crate::MemoryFactDetails`].
+  pub const MEMORY_GET: &str = "memory/get";
+  /// [`crate::MemoryRememberParams`] → [`crate::MemoryRemembered`]: saves a
+  /// fact, or updates the one of that name in the target region.
+  pub const MEMORY_REMEMBER: &str = "memory/remember";
+  /// [`crate::MemoryNameParams`] → [`crate::MemoryFactResult`]: deletes a
+  /// fact with its links.
+  pub const MEMORY_FORGET: &str = "memory/forget";
+  /// [`crate::MemoryPromoteParams`] → [`crate::MemoryFactResult`]: moves a
+  /// fact to another region (a session or workspace note kept for the
+  /// project, a project fact made global).
+  pub const MEMORY_PROMOTE: &str = "memory/promote";
+  /// [`crate::MemoryUpdateParams`] → [`crate::MemoryFactResult`]: changes
+  /// some fields of a fact (its importance, say).
+  pub const MEMORY_UPDATE: &str = "memory/update";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 21] = [
+  pub const ALL: [&str; 28] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -237,6 +258,13 @@ pub mod method {
     HELPERS_MERGE,
     HELPERS_DROP,
     HELPERS_EVENTS,
+    MEMORY_LIST,
+    MEMORY_RECALL,
+    MEMORY_GET,
+    MEMORY_REMEMBER,
+    MEMORY_FORGET,
+    MEMORY_PROMOTE,
+    MEMORY_UPDATE,
   ];
 }
 
@@ -456,6 +484,26 @@ pub struct Status {
   pub conversation: Option<String>,
   #[serde(default)]
   pub title: Option<String>,
+  /// The persistent memory; none in a chat without file tools.
+  #[serde(default)]
+  pub memory: Option<MemoryStatus>,
+}
+
+/// The memory of a session, for the status line.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryStatus {
+  /// The remembered facts can be used (read, and saved when the mode
+  /// allows).
+  pub enabled: bool,
+  /// How many facts the index in the system prompt lists.
+  pub facts: u64,
+  /// The instruction files in the system prompt, as shown to the user.
+  #[serde(default)]
+  pub instructions: Vec<String>,
+  /// Why the memory is off, when it is.
+  #[serde(default)]
+  pub off: Option<String>,
 }
 
 /// A saved conversation.
@@ -571,6 +619,21 @@ pub struct ApprovalRequest {
   pub permanent_rule: Option<String>,
   #[serde(default)]
   pub permanent_file: Option<String>,
+  /// For a question with several ways to say yes (keeping a helper's
+  /// memory notes for the project or for every project): the options. A
+  /// `yes` answer names one in `choice`; without one, the first applies.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub choices: Vec<Choice>,
+}
+
+/// One way to say yes to an approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Choice {
+  /// What `approval/answer` sends as `choice`, e.g. `project`.
+  pub id: String,
+  /// For the user, e.g. `keep them for the project chook`.
+  pub label: String,
 }
 
 /// How a turn ended.
@@ -845,6 +908,9 @@ pub struct AnswerParams {
   /// For `no` and `decline`: why, for the model.
   #[serde(default)]
   pub reason: Option<String>,
+  /// For a request with `choices`, with `yes`: the `id` of the one picked.
+  #[serde(default)]
+  pub choice: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -960,6 +1026,276 @@ pub struct HelperEvents {
   pub events: Vec<Event>,
 }
 
+// The memory.
+
+/// Where a fact lives, which decides who sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryRegionKind {
+  /// Everywhere: the user's own preferences.
+  Global,
+  /// One repository.
+  Project,
+  /// One workspace (a helper's copy of the project).
+  Workspace,
+  /// This run only; deleted when the session ends.
+  Session,
+}
+
+/// What a fact is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryKind {
+  /// Who the user is: role, preferences, habits.
+  User,
+  /// A correction or guidance from the user.
+  Feedback,
+  /// A decision or constraint not visible in the code.
+  Project,
+  /// Where something lives.
+  Reference,
+  /// Anything else.
+  Note,
+}
+
+/// A fact, without its body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryFact {
+  /// Kebab-case, unique within its region; what the other methods take
+  /// (`region/name` when the same name is in several regions).
+  pub name: String,
+  pub kind: MemoryKind,
+  pub region: MemoryRegionKind,
+  /// `global`, `project chook`, `workspace chook-fix-readme`, `session`.
+  pub region_label: String,
+  /// One line that says what the fact is and when it matters.
+  pub description: String,
+  /// 0 trivia, 1 normal, 2 important, 3 never to be forgotten.
+  pub importance: u8,
+  /// Who wrote it: `main`, a helper's workspace, `user`.
+  pub source: String,
+  /// RFC 3339.
+  pub created: String,
+  /// RFC 3339.
+  pub updated: String,
+  /// RFC 3339; when it was last recalled or read in full.
+  #[serde(default)]
+  pub last_used: Option<String>,
+  #[serde(default)]
+  pub use_count: u64,
+  /// Replaced by a newer fact (see `memory/get`).
+  #[serde(default)]
+  pub superseded: bool,
+}
+
+/// A link between two facts, or from a fact to what it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryLink {
+  /// `relates`, `supersedes`, `contradicts` or `part_of`.
+  pub rel: String,
+  /// The other fact: `name`, or `region/name` in another region.
+  pub name: String,
+}
+
+/// Everything about one fact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryFactDetails {
+  pub fact: MemoryFact,
+  /// Markdown; `[[name]]` links to another fact.
+  pub body: String,
+  /// Links from this fact.
+  #[serde(default)]
+  pub links_out: Vec<MemoryLink>,
+  /// Links to this fact.
+  #[serde(default)]
+  pub links_in: Vec<MemoryLink>,
+  /// What it is about: `file:src/agent.rs`, `tool:cargo`, `topic:x`.
+  #[serde(default)]
+  pub about: Vec<String>,
+  /// `[[links]]` in the body to facts that do not exist (yet).
+  #[serde(default)]
+  pub dangling: Vec<String>,
+  /// The fact that replaced this one.
+  #[serde(default)]
+  pub superseded_by: Option<String>,
+  /// Why it was replaced.
+  #[serde(default)]
+  pub superseded_reason: Option<String>,
+}
+
+/// A region the session sees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryRegion {
+  pub kind: MemoryRegionKind,
+  /// As in [`MemoryFact::region_label`].
+  pub label: String,
+  /// Facts in it, superseded ones included.
+  pub facts: u64,
+  /// The session may save to it.
+  pub writable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryListParams {
+  /// Only this region.
+  #[serde(default)]
+  pub region: Option<MemoryRegionKind>,
+  /// Include superseded facts.
+  #[serde(default)]
+  pub superseded: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryList {
+  /// Ordered by region (workspace, session, projects, global), then name.
+  pub facts: Vec<MemoryFact>,
+  pub regions: Vec<MemoryRegion>,
+  /// The memory is on; when false the lists are empty and `off` says
+  /// why.
+  pub enabled: bool,
+  #[serde(default)]
+  pub off: Option<String>,
+  /// The database file.
+  #[serde(default)]
+  pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryRecallParams {
+  /// Words, a question or a file path; empty: the most important and
+  /// recent facts.
+  #[serde(default)]
+  pub query: String,
+  #[serde(default)]
+  pub region: Option<MemoryRegionKind>,
+  /// At most this many (1 to 50, default 10).
+  #[serde(default)]
+  pub limit: Option<u32>,
+}
+
+/// How a recalled fact was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryVia {
+  /// Matched the query's words.
+  Text,
+  /// About a file or thing the query names.
+  Entity,
+  /// Linked to a fact that matched.
+  Link,
+  /// No query: among the most important and recent.
+  Top,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryRecalled {
+  pub fact: MemoryFact,
+  /// Higher is more relevant; only comparable within one answer.
+  pub score: f64,
+  pub via: MemoryVia,
+  /// Why it was included, e.g. `matched: landlock`.
+  pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryRecallResult {
+  /// Best first.
+  pub results: Vec<MemoryRecalled>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryNameParams {
+  /// `name`, or `region/name`.
+  pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryRememberParams {
+  /// Kebab-case, e.g. `prefers-short-answers`.
+  pub name: String,
+  /// One line, at most 200 characters.
+  pub description: String,
+  /// Markdown, at most 8 KiB.
+  #[serde(default)]
+  pub body: String,
+  /// Default: `note` for a new fact, unchanged for an update.
+  #[serde(default)]
+  pub kind: Option<MemoryKind>,
+  /// 0 to 3; default 1 for a new fact, unchanged for an update.
+  #[serde(default)]
+  pub importance: Option<u8>,
+  /// Default: the workspace when in one, else the project, else global.
+  #[serde(default)]
+  pub region: Option<MemoryRegionKind>,
+  /// What it is about: file paths, `tool:x`, `topic:x`.
+  #[serde(default)]
+  pub about: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryRemembered {
+  pub fact: MemoryFact,
+  /// False when the fact of that name was updated.
+  pub created: bool,
+  /// Names the body links to that exist.
+  #[serde(default)]
+  pub links: Vec<String>,
+  /// Names the body links to that do not exist (yet).
+  #[serde(default)]
+  pub dangling: Vec<String>,
+  /// Other regions with a fact of the same name.
+  #[serde(default)]
+  pub also_in: Vec<String>,
+  /// Names of existing facts that look much like this new one.
+  #[serde(default)]
+  pub similar: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryPromoteParams {
+  pub name: String,
+  /// The region to move it to: usually `project` or `global`.
+  pub to: MemoryRegionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryUpdateParams {
+  pub name: String,
+  #[serde(default)]
+  pub description: Option<String>,
+  #[serde(default)]
+  pub body: Option<String>,
+  #[serde(default)]
+  pub kind: Option<MemoryKind>,
+  #[serde(default)]
+  pub importance: Option<u8>,
+}
+
+/// The fact as it is after `memory/promote` or `memory/update`, or as it
+/// was before `memory/forget`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryFactResult {
+  pub fact: MemoryFact,
+}
+
 /// JSON Schemas of the protocol types, by file name, for `docs/protocol/`.
 #[cfg(feature = "schema")]
 pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
@@ -990,6 +1326,17 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("helper-message-params.json", one::<HelperMessageParams>()),
     ("helper-events-params.json", one::<HelperEventsParams>()),
     ("helper-events.json", one::<HelperEvents>()),
+    ("memory-list-params.json", one::<MemoryListParams>()),
+    ("memory-list.json", one::<MemoryList>()),
+    ("memory-recall-params.json", one::<MemoryRecallParams>()),
+    ("memory-recall-result.json", one::<MemoryRecallResult>()),
+    ("memory-name-params.json", one::<MemoryNameParams>()),
+    ("memory-fact-details.json", one::<MemoryFactDetails>()),
+    ("memory-remember-params.json", one::<MemoryRememberParams>()),
+    ("memory-remembered.json", one::<MemoryRemembered>()),
+    ("memory-promote-params.json", one::<MemoryPromoteParams>()),
+    ("memory-update-params.json", one::<MemoryUpdateParams>()),
+    ("memory-fact-result.json", one::<MemoryFactResult>()),
   ]
 }
 

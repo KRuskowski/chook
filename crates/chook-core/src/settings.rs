@@ -5,7 +5,8 @@
 //! Precedence, lowest first: built-in defaults, the user config, the
 //! project config, decisions made in the session, flags. The project
 //! config may only tighten: its `deny` and `ask` rules count, and so do a
-//! stricter mode, a shorter `exec` list and `network = "provider"`.
+//! stricter mode, a shorter `exec` list, `network = "provider"` and
+//! `[memory] enabled = false`.
 //! Anything else in it (`allow` rules, a looser mode, extra folders,
 //! `landlock = false`, providers, ...) is ignored with one warning that
 //! names the file and the keys.
@@ -33,6 +34,21 @@ pub struct Flags {
   pub deny: Vec<String>,
   /// `--no-lockdown`.
   pub no_lockdown: bool,
+  /// `--no-memory`: neither the memory nor the instruction files.
+  pub no_memory: bool,
+}
+
+/// What a session keeps across sessions (see `docs/memory.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemorySettings {
+  /// The remembered facts and the memory tools.
+  pub enabled: bool,
+  /// The instruction files (`CHOOK.md`).
+  pub instructions: bool,
+  /// Characters of the memory index in the system prompt.
+  pub budget: usize,
+  /// Why the memory is off, when it is.
+  pub off: Option<String>,
 }
 
 /// The effective settings of a session.
@@ -56,6 +72,7 @@ pub struct Settings {
   pub project_file: Option<PathBuf>,
   /// What the project config said that was ignored.
   pub ignored: Vec<String>,
+  pub memory: MemorySettings,
 }
 
 impl Settings {
@@ -81,6 +98,13 @@ struct ProjectFile {
   permissions: ProjectPermissions,
   #[serde(default)]
   sandbox: ProjectSandbox,
+  #[serde(default)]
+  memory: ProjectMemory,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectMemory {
+  enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -103,6 +127,7 @@ struct ProjectSandbox {
 const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("permissions", &["mode", "ask", "deny"]),
   ("sandbox", &["landlock", "exec", "network"]),
+  ("memory", &["enabled"]),
 ];
 
 fn line_of(text: &str, pos: usize) -> usize {
@@ -117,6 +142,7 @@ struct Project {
   landlock: Option<bool>,
   exec: Option<Vec<String>>,
   network: Option<Network>,
+  memory: Option<bool>,
   ignored: Vec<String>,
 }
 
@@ -207,6 +233,7 @@ fn parse_project(
     landlock: typed.sandbox.landlock,
     exec: typed.sandbox.exec,
     network: typed.sandbox.network,
+    memory: typed.memory.enabled,
     ignored,
   })
 }
@@ -260,6 +287,18 @@ pub fn resolve(
   };
   let extra_read = extra(&sandbox.extra_read, false)?;
   let extra_write = extra(&sandbox.extra_write, true)?;
+  let memory_config = user.memory.clone().unwrap_or_default();
+  let mut memory = MemorySettings {
+    enabled: memory_config.enabled.unwrap_or(true),
+    instructions: memory_config.instructions.unwrap_or(true),
+    budget: memory_config
+      .budget
+      .unwrap_or(config::DEFAULT_MEMORY_BUDGET),
+    off: None,
+  };
+  if !memory.enabled {
+    memory.off = Some("[memory] enabled = false".to_string());
+  }
 
   // The project config: only what tightens.
   let mut ignored = Vec::new();
@@ -297,6 +336,19 @@ pub fn resolve(
       }
       _ => {}
     }
+    match project.memory {
+      Some(false) if memory.enabled => {
+        memory.enabled = false;
+        memory.off = Some(format!(
+          "[memory] enabled = false in {}",
+          project.file.display()
+        ));
+      }
+      Some(true) if !memory.enabled => {
+        ignored.push("memory.enabled = true".to_string())
+      }
+      _ => {}
+    }
   }
 
   // Flags: the user's own choice, so they may loosen.
@@ -318,6 +370,11 @@ pub fn resolve(
     landlock = false;
     landlock_off = Some("--no-lockdown".to_string());
   }
+  if flags.no_memory {
+    memory.enabled = false;
+    memory.instructions = false;
+    memory.off = Some("--no-memory".to_string());
+  }
   Ok(Settings {
     mode,
     origin,
@@ -331,6 +388,7 @@ pub fn resolve(
     user_file: user_path.map(Path::to_path_buf),
     project_file,
     ignored,
+    memory,
   })
 }
 
@@ -535,6 +593,20 @@ pub fn report(
     (Network::Provider, None) => "provider".to_string(),
   };
   line(format!("  network: {net}"));
+  line(String::new());
+  let m = &s.memory;
+  line(match (&m.off, m.enabled) {
+    (_, true) => format!(
+      "memory: on (index up to {} characters in the system prompt)",
+      m.budget
+    ),
+    (Some(why), false) => format!("memory: off ({why})"),
+    (None, false) => "memory: off".to_string(),
+  });
+  line(format!(
+    "instructions (CHOOK.md): {}",
+    if m.instructions { "on" } else { "off" }
+  ));
   out
 }
 
@@ -614,6 +686,34 @@ mod tests {
       &Flags::default(),
     )
     .unwrap()
+  }
+
+  #[test]
+  fn memory_is_on_by_default_and_a_project_can_only_switch_it_off() {
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert!(s.memory.enabled && s.memory.instructions);
+    assert_eq!(s.memory.budget, config::DEFAULT_MEMORY_BUDGET);
+    let s = resolve_in(&d, "[memory]\nbudget = 500\n", None);
+    assert_eq!(s.memory.budget, 500);
+    let s = resolve_in(&d, "", Some("[memory]\nenabled = false\n"));
+    assert!(!s.memory.enabled);
+    assert!(s.memory.off.as_deref().unwrap().contains("config.toml"));
+    assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+    let s = resolve_in(
+      &d,
+      "[memory]\nenabled = false\n",
+      Some("[memory]\nenabled = true\n"),
+    );
+    assert!(!s.memory.enabled);
+    assert_eq!(s.ignored, ["memory.enabled = true"]);
+    let flags = Flags {
+      no_memory: true,
+      ..Flags::default()
+    };
+    let s = resolve(&user(""), Some(&d.config), &d.root, &flags).unwrap();
+    assert!(!s.memory.enabled && !s.memory.instructions);
+    assert_eq!(s.memory.off.as_deref(), Some("--no-memory"));
   }
 
   #[test]

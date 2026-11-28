@@ -10,6 +10,13 @@
           },
           "type": "array"
         },
+        "choices": {
+          "description": "For a question with several ways to say yes (keeping a helper's\nmemory notes for the project or for every project): the options. A\n`yes` answer names one in `choice`; without one, the first applies.",
+          "items": {
+            "$ref": "#/$defs/Choice"
+          },
+          "type": "array"
+        },
         "class": {
           "description": "The permission class: read, write, edit, spawn, merge, ...",
           "type": "string"
@@ -98,6 +105,24 @@
       },
       "type": "object"
     },
+    "Choice": {
+      "description": "One way to say yes to an approval request.",
+      "properties": {
+        "id": {
+          "description": "What `approval/answer` sends as `choice`, e.g. `project`.",
+          "type": "string"
+        },
+        "label": {
+          "description": "For the user, e.g. `keep them for the project chook`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
     "Decision": {
       "description": "The answer to an approval request. The short forms are what the\nterminal UI's prompt takes and are accepted as well.",
       "oneOf": [
@@ -162,6 +187,42 @@
         "merged"
       ],
       "type": "string"
+    },
+    "MemoryStatus": {
+      "description": "The memory of a session, for the status line.",
+      "properties": {
+        "enabled": {
+          "description": "The remembered facts can be used (read, and saved when the mode\nallows).",
+          "type": "boolean"
+        },
+        "facts": {
+          "description": "How many facts the index in the system prompt lists.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "instructions": {
+          "default": [],
+          "description": "The instruction files in the system prompt, as shown to the user.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "off": {
+          "default": null,
+          "description": "Why the memory is off, when it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "facts"
+      ],
+      "type": "object"
     },
     "Mode": {
       "description": "What the model may do without asking.",
@@ -300,6 +361,18 @@
           ],
           "default": null,
           "description": "Tokens and time of the last complete answer."
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The persistent memory; none in a chat without file tools."
         },
         "mode": {
           "$ref": "#/$defs/Mode"

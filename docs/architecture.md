@@ -7,7 +7,7 @@ chook is a Cargo workspace of three crates and, at run time, up to four kinds of
 | Crate | What it holds | Depends on |
 | --- | --- | --- |
 | `crates/chook-protocol` | The protocol types: JSON-RPC 2.0 envelope, method names, params, results, events. serde only; JSON Schema generation behind the `schema` feature. | serde, serde_json |
-| `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the memory store (facts kept across sessions, not yet wired into the chat), the supervisor and helper workspaces, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
+| `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the memory (instruction files and facts kept across sessions), the supervisor and helper workspaces, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
 | `crates/chook` | The `chook` program: command line, terminal UI (input box, pickers, renderer, spinner, themes, mascot), the approval prompt, `chook serve`, and the hidden `chook __supervisor` entry. | chook-core, chook-protocol |
 
 A desktop app depends on `chook-protocol` only and talks to `chook serve --stdio`; it never links the engine. chook's own, `chook-gui`, lives in `gui/` as a Cargo workspace of its own (the root workspace excludes it), so the command line program's builds and lock file never pull in the GPU stack; see [gui/README.md](../gui/README.md).
@@ -17,7 +17,7 @@ A desktop app depends on `chook-protocol` only and talks to `chook serve --stdio
 `chook_core::engine::Engine` runs one session: the conversation, model, effort, mode, file tools and helpers. `Engine::start` spawns a tokio task that owns the session; the handle is cheap to clone.
 
 - **Commands** that change the session (send a message, retry, new/resume/rename conversation, set model, effort or mode, merge a helper) are queued and run one after the other on that task. A command sent during a turn waits for it.
-- **Out of band**: cancelling a turn, answering an approval, the status and the helper commands (list, send a message, cancel, drop, events) never wait for a turn.
+- **Out of band**: cancelling a turn, answering an approval, the status, the helper commands (list, send a message, cancel, drop, events) and the memory commands (list, recall, get, remember, forget, promote, update) never wait for a turn.
 - **Events**: everything the session does is reported as `chook_protocol::Event`s to the sink given at the start: deltas of the answer and the reasoning, tool lines with the summaries the terminal shows, approval requests, the end of a turn with tokens and cost, status changes, helper updates and the helpers' own events, notices.
 
 Tool calls run on the session's task in a blocking section. When a call needs the user's yes, the agent hands an `ApprovalRequest` to the engine's approver, which sends `approval_requested` and blocks until `answer_approval` (or a cancel) arrives. So the engine never reads a terminal itself: the terminal UI asks on `/dev/tty`, a GUI shows a dialog, the supervisor answers for helpers.
@@ -60,13 +60,23 @@ The terminal UI (`crates/chook/src/repl.rs`) is one client of the engine: it par
 - **Helpers** are `chook serve --stdio` children of the supervisor, each locked into its own git clone. The supervisor sends the task, answers their approval requests, passes on messages sent to them, and relays their events (with `events` in its setup) as `helper_event` lines between its replies; the engine reports them as `helper` events tagged with the helper's short name.
 - **A GUI** runs as its own, unconfined process (GPU drivers, display sockets) and talks to `chook serve --stdio`. It holds no file tools: everything that touches the project goes through the locked engine.
 
+## Memory
+
+`chook_core::memory::session::SessionMemory` is a session's memory ([memory.md](memory.md)). `start_tools` (in the `chook` binary, also for `chook serve`) opens it before the Landlock lock: the instruction files (the user's `CHOOK.md` in the config folder is unreadable afterwards), the context (the project from the root; the workspace when chook runs in one or as a helper; an id for the run) and the SQLite database in `<data dir>/memory/`, which stays in the lock's read-write set because SQLite keeps its WAL files next to it. It goes to the agent, and from there into the engine's shared state.
+
+- The agent puts the instruction files and the memory index into the system prompt and offers the memory tools; calls are decided under the permission class `memory` (`read`, `write`) like any other tool call, so the terminal and `chook serve` behave the same.
+- The engine serves `/memory` and the `memory/*` protocol methods out of band, ends the run's session notes when it stops, deletes a workspace's notes on `helpers/drop`, and after a merge asks (an approval request with `choices`) whether to keep the helper's notes.
+- The supervisor passes the memory folder and the workspace name to each helper (`CHOOK_MEMORY_DIR`, `CHOOK_MEMORY_WORKSPACE`); the helper adds the folder to its own Landlock rules and opens it with access to its workspace's region only.
+
 ## Where state lives
 
 | What | Where | Who writes it |
 | --- | --- | --- |
 | Settings, rules | `~/.config/chook/config.toml`, `.chook/config.toml` in a project | the user; the supervisor (`p` answers, `/login`) |
 | Keys | system keyring or chook's key file | the supervisor while the engine is locked |
-| Conversations, audit log, input history, memory database | chook's data folder | the engine |
+| Conversations, audit log, input history | chook's data folder | the engine |
+| Memory database (`memory/memory.db`) | chook's data folder | the engine; helpers write their workspace's region through `CHOOK_MEMORY_DIR` |
+| Instruction files (`CHOOK.md`) | config folder, project | the user (read at the start, before the lock) |
 | Helper workspaces | `workspaces_dir` | the supervisor (git), each helper (its clone) |
 
 The engine owns its state; clients see it only through commands, results and events. That is what lets a GUI, the terminal UI and later the helper panel and workspace manager share one engine without touching its files.

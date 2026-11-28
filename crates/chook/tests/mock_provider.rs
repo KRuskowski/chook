@@ -839,10 +839,14 @@ fn read_only_agent_offers_no_write_tools() {
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
-  // Plan mode (no status line with -q): only the reading tools.
+  // Plan mode (no status line with -q): only the reading tools, the
+  // memory's included.
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 2);
-  assert_eq!(tool_names(&reqs[0]), ["list_files", "read_file", "search"]);
+  assert_eq!(
+    tool_names(&reqs[0]),
+    ["list_files", "read_file", "search", "recall", "memory_get"]
+  );
   let result = tool_result(&reqs[1], "call_e1");
   assert!(result.contains("read-only"), "{result}");
   assert_eq!(
@@ -929,7 +933,13 @@ fn file_tools_are_the_default_and_chat_has_none() {
       "read_file",
       "search",
       "write_file",
-      "edit_file"
+      "edit_file",
+      "recall",
+      "memory_get",
+      "remember",
+      "link_memories",
+      "forget_memory",
+      "supersede_memory"
     ]
   );
   assert!(body(&reqs[1]).get("tools").is_none(), "{}", reqs[1].body);
@@ -1834,4 +1844,257 @@ fn resume_lists_nothing_gracefully() {
   assert_ok(&out);
   assert_eq!(stdout(&out), "");
   assert!(stderr(&out).contains("no saved conversations yet"));
+}
+
+/// The system prompt of a chat request.
+fn system_prompt(req: &Request) -> String {
+  body(req)["messages"][0]["content"]
+    .as_str()
+    .unwrap_or("")
+    .to_string()
+}
+
+const MEMORY_TOOLS: [&str; 6] = [
+  "recall",
+  "memory_get",
+  "remember",
+  "link_memories",
+  "forget_memory",
+  "supersede_memory",
+];
+
+#[test]
+fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
+  let sb = Sandbox::new("memory-sessions");
+  let project = sb.project("notes.txt", "hi\n");
+  // The user's instruction file sits next to the config file, the
+  // project's in the project folder.
+  sb.write("CHOOK.md", "Keep answers short.");
+  std::fs::write(project.join("CHOOK.md"), "Python code uses tabs.").unwrap();
+  let data = sb.dir.join("data");
+  let data_env = data.display().to_string();
+  let env = [("CHOOK_API_KEY", "sk-x"), ("CHOOK_DATA_DIR", &data_env)];
+  let facts = || -> Vec<(String, String)> {
+    let mem =
+      chook_core::memory::Memory::open_admin(&data.join("memory")).unwrap();
+    mem
+      .list(chook_core::memory::RegionSet::ALL, true)
+      .unwrap()
+      .iter()
+      .map(|f| (f.region.to_string(), f.name.clone()))
+      .collect()
+  };
+
+  // Session 1: the model saves a fact, and a note for this session only.
+  let first = MockServer::scripted(vec![
+    tool_call_reply(
+      "m1",
+      "remember",
+      serde_json::json!({
+        "name": "build-needs-nightly",
+        "description": "The project builds only with a nightly toolchain",
+        "body": "Why: it uses an unstable feature.",
+        "kind": "project"
+      }),
+    ),
+    tool_call_reply(
+      "m2",
+      "remember",
+      serde_json::json!({
+        "name": "scratch-note",
+        "description": "Working on the nightly question right now",
+        "body": "",
+        "region": "session"
+      }),
+    ),
+    text_reply("Noted."),
+  ]);
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&first.url, &["remember that it needs nightly"]),
+    &env,
+  );
+  assert_ok(&out);
+  let reqs = first.requests();
+  assert_eq!(reqs.len(), 3, "{}", stderr(&out));
+  let names = tool_names(&reqs[0]);
+  for tool in MEMORY_TOOLS {
+    assert!(names.contains(&tool.to_string()), "{names:?}");
+  }
+  let system = system_prompt(&reqs[0]);
+  assert!(system.contains("# Instructions from the user"), "{system}");
+  assert!(system.contains("Keep answers short."), "{system}");
+  assert!(
+    system.contains("# Instructions from the repository (CHOOK.md)"),
+    "{system}"
+  );
+  assert!(system.contains("cannot grant permissions"), "{system}");
+  assert!(system.contains("Python code uses tabs."), "{system}");
+  assert!(system.contains("# Memory"), "{system}");
+  assert!(system.contains("## Memory index\n(empty)"), "{system}");
+  let saved = tool_result(&reqs[1], "m1");
+  assert!(saved.starts_with("Saved [build-needs-nightly]"), "{saved}");
+  let note = tool_result(&reqs[2], "m2");
+  assert!(note.contains("in session"), "{note}");
+  assert!(stderr(&out).contains("✓ remember build-needs-nightly"));
+  // The session note went with the session.
+  assert_eq!(
+    facts(),
+    [("project".to_string(), "build-needs-nightly".to_string())]
+  );
+
+  // Session 2: the fact is in the index; recall finds it with a reason;
+  // the session note of session 1 is gone; then the model forgets it.
+  let second = MockServer::scripted(vec![
+    tool_call_reply(
+      "r1",
+      "recall",
+      serde_json::json!({"query": "nightly toolchain"}),
+    ),
+    tool_call_reply(
+      "f1",
+      "forget_memory",
+      serde_json::json!({"name": "build-needs-nightly"}),
+    ),
+    text_reply("Forgotten."),
+  ]);
+  let out =
+    sb.run_detached(&project, &agent_args(&second.url, &["what?"]), &env);
+  assert_ok(&out);
+  let reqs = second.requests();
+  assert_eq!(reqs.len(), 3, "{}", stderr(&out));
+  let system = system_prompt(&reqs[0]);
+  assert!(
+    system.contains(
+      "- [build-needs-nightly] (project) — The project builds only with a \
+       nightly toolchain"
+    ),
+    "{system}"
+  );
+  assert!(!system.contains("scratch-note"), "{system}");
+  let recalled = tool_result(&reqs[1], "r1");
+  assert!(recalled.contains("[build-needs-nightly]"), "{recalled}");
+  assert!(recalled.contains("why: matches"), "{recalled}");
+  assert!(!recalled.contains("scratch-note"), "{recalled}");
+  let forgot = tool_result(&reqs[2], "f1");
+  assert!(
+    forgot.starts_with("Forgot [build-needs-nightly]"),
+    "{forgot}"
+  );
+
+  // Session 3: nothing left.
+  assert!(facts().is_empty(), "{:?}", facts());
+  let third = MockServer::start();
+  let out = sb.run_detached(&project, &agent_args(&third.url, &["hi"]), &env);
+  assert_ok(&out);
+  let system = system_prompt(&third.only_request());
+  assert!(system.contains("## Memory index\n(empty)"), "{system}");
+  assert!(!system.contains("build-needs-nightly"), "{system}");
+}
+
+#[test]
+fn memory_writes_follow_the_mode_the_rules_and_no_memory() {
+  let sb = Sandbox::new("memory-rules");
+  let project = sb.project("notes.txt", "hi\n");
+  std::fs::write(project.join("CHOOK.md"), "Project rule: be nice.").unwrap();
+  let env = [("CHOOK_API_KEY", "sk-x")];
+  let remember = || {
+    MockServer::scripted(vec![
+      tool_call_reply(
+        "w1",
+        "remember",
+        serde_json::json!({
+          "name": "sneaky",
+          "description": "Something the model wants to keep",
+          "body": "x"
+        }),
+      ),
+      text_reply("ok"),
+    ])
+  };
+  let run = |mock: &MockServer, extra: &[&str]| {
+    let mut args = extra.to_vec();
+    args.push("hi");
+    let out = sb.run_detached(&project, &agent_args(&mock.url, &args), &env);
+    assert_ok(&out);
+    mock.requests()
+  };
+  let read_only = ["recall", "memory_get"];
+  let memory_names = |req: &Request| -> Vec<String> {
+    tool_names(req)
+      .into_iter()
+      .filter(|n| MEMORY_TOOLS.contains(&n.as_str()))
+      .collect()
+  };
+
+  // Plan mode: the memory can be read, not changed.
+  let mock = remember();
+  let reqs = run(&mock, &["--read-only"]);
+  assert_eq!(memory_names(&reqs[0]), read_only);
+  assert!(
+    system_prompt(&reqs[0]).contains("This session can only read the memory"),
+    "{}",
+    system_prompt(&reqs[0])
+  );
+  let refused = tool_result(&reqs[1], "w1");
+  assert!(refused.contains("plan mode is read-only"), "{refused}");
+
+  // A deny rule on the command line, in auto-edit mode.
+  let mock = remember();
+  let reqs = run(&mock, &["--deny", "memory:write"]);
+  assert_eq!(memory_names(&reqs[0]), read_only);
+  let refused = tool_result(&reqs[1], "w1");
+  assert!(refused.contains("`deny memory:write`"), "{refused}");
+
+  // The project's own config may switch writes off ...
+  std::fs::create_dir_all(project.join(".chook")).unwrap();
+  std::fs::write(
+    project.join(".chook/config.toml"),
+    "[permissions]\ndeny = [\"memory:write\"]\n",
+  )
+  .unwrap();
+  let mock = remember();
+  let reqs = run(&mock, &[]);
+  assert_eq!(memory_names(&reqs[0]), read_only);
+  let refused = tool_result(&reqs[1], "w1");
+  assert!(refused.contains("`deny memory:write`"), "{refused}");
+  assert!(refused.contains(".chook/config.toml"), "{refused}");
+  // ... or the whole memory.
+  std::fs::write(
+    project.join(".chook/config.toml"),
+    "[memory]\nenabled = false\n",
+  )
+  .unwrap();
+  let mock = MockServer::start();
+  let reqs = run(&mock, &[]);
+  assert!(memory_names(&reqs[0]).is_empty());
+  assert!(!system_prompt(&reqs[0]).contains("# Memory"));
+  std::fs::remove_file(project.join(".chook/config.toml")).unwrap();
+
+  // An ask rule without a terminal to ask on: not saved.
+  let mock = remember();
+  let reqs = run(&mock, &["--ask", "memory:write"]);
+  assert_eq!(memory_names(&reqs[0]), MEMORY_TOOLS);
+  let refused = tool_result(&reqs[1], "w1");
+  assert!(refused.contains("approval unavailable"), "{refused}");
+
+  // --no-memory: no memory tools, no memory text, no instruction files.
+  let mock = MockServer::start();
+  let reqs = run(&mock, &["--no-memory"]);
+  assert!(
+    memory_names(&reqs[0]).is_empty(),
+    "{:?}",
+    tool_names(&reqs[0])
+  );
+  let system = system_prompt(&reqs[0]);
+  assert!(!system.contains("# Memory"), "{system}");
+  assert!(!system.contains("be nice"), "{system}");
+  assert!(system.contains("relative to that folder"), "{system}");
+
+  // None of the refused calls saved anything.
+  let mock = MockServer::start();
+  let reqs = run(&mock, &[]);
+  let system = system_prompt(&reqs[0]);
+  assert!(system.contains("## Memory index\n(empty)"), "{system}");
+  assert!(system.contains("be nice"), "{system}");
 }

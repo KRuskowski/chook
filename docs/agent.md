@@ -42,6 +42,8 @@ The model gets five tools, all working inside the folder (the *root*):
 
 In `plan` mode only the first three are offered. In a git repository the model can also start [helper agents](subagents.md) that work in parallel, each in its own copy of the project; their changes reach your project only through a merge.
 
+The model also gets the [memory](memory.md) tools (`remember`, `recall` and others) for facts that last between conversations, and the system prompt carries your `CHOOK.md` instruction files and an index of what is remembered. In `plan` mode the memory can be read but not changed.
+
 There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, changes files and explains; you run what needs running.
 
 Each call shows up as a line that is animated while it runs and then says how it ended: the bullet turns green when the call worked, red when it was refused or failed, and grey when it was not carried out, with a short result underneath:
@@ -108,6 +110,7 @@ Landlock exists only on Linux. On Windows and macOS the modes, rules, path check
 - `/retry` drops the last answer *and the tool calls that led to it* and asks again. Files that were already changed stay changed.
 - A conversation can be continued without the tools (`chook --chat -c`); the tool calls are passed along as text.
 - `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md).
+- `/memory` shows what chook remembers: browse by region, search, look at a fact, forget it, move it or change its importance ([memory.md](memory.md)).
 - Ctrl+G opens what you are typing in your text editor (`$VISUAL`, else `$EDITOR`, else `vi`; `notepad` on Windows). Save and close it, check the text, then press Enter to send. `[sandbox] exec = []` switches this off.
 
 ## Options
@@ -124,6 +127,7 @@ Landlock exists only on Linux. On Windows and macOS the modes, rules, path check
 | `--allow-secrets` | Let the model read files that look like secrets. |
 | `--no-lockdown` | Skip the Landlock lock (path checks, modes and rules still apply). |
 | `--workspaces` | List the workspaces of helper agents and exit (see [subagents.md](subagents.md)). |
+| `--no-memory` | No memory and no instruction files for this run (see [memory.md](memory.md)). |
 | `-a`, `--agent` | Accepted for compatibility; the tools are on by default. |
 
 With `--chat`, the options that need the tools are refused.
