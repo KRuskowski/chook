@@ -10,14 +10,20 @@
 //! object per line:
 //!
 //! ```text
-//! {"op":"create_workspace","task":"...","name_hint":"...","short_name":"..."}
+//! {"op":"create_workspace","task":"...","name_hint":"...","short_name":"...",
+//!  "repos":["api","web"],"session":"..."}
 //! {"op":"start_agent","workspace":"...","task":"...","model":"..."}
+//! {"op":"resume","workspace":"...","text":"...","model":null,
+//!  "short_name":null}
 //! {"op":"helper_message","workspace":"...","text":"..."}
 //! {"op":"cancel_helper","workspace":"..."}
 //! {"op":"status","workspace":null}
+//! {"op":"inspect","workspace":null,"files":false}
 //! {"op":"diff","workspace":"..."}
 //! {"op":"merge","workspace":"..."}
 //! {"op":"delete","workspace":"..."}
+//! {"op":"prune"}
+//! {"op":"shell","workspace":"..."}
 //! {"op":"run_editor","text":"..."}
 //! {"op":"save_login","provider":"...","url":null,"model":null,
 //!  "key":"...","make_default":false}
@@ -42,8 +48,12 @@
 //! locations the supervisor finds itself. It exits when the parent's end
 //! of the pipe closes, stopping the helpers that still run.
 //!
-//! The helper requests need a project at the top of a git repository; the
-//! others work in any folder.
+//! The helper requests need a project with git repositories (the top of
+//! one, or several, see [`workspace::repo_set`]); the others work in any
+//! folder. Workspaces are kept in the registry (see [`crate::registry`]),
+//! so they outlive the session: at the start the supervisor takes in
+//! workspaces left without a record and marks those whose helper was
+//! still running as interrupted.
 //!
 //! Helpers run as `chook serve --stdio` (see docs/protocol.md): the
 //! supervisor initializes each, sends the task as its first message,
@@ -123,6 +133,11 @@ pub struct HelperSetup {
   /// helpers run without memory (`--no-memory`).
   #[serde(default)]
   pub memory_dir: Option<PathBuf>,
+  /// The project's repositories, in merge order (see
+  /// [`workspace::repo_set`]); empty: the root, which must be the top of
+  /// a git repository.
+  #[serde(default)]
+  pub repos: Vec<workspace::RepoSpec>,
 }
 
 /// A request from the parent. Fields it does not know make a request
@@ -137,6 +152,12 @@ pub enum Request {
     /// What the model calls the helper (`login`); unique per session.
     #[serde(default)]
     short_name: Option<String>,
+    /// The repositories to clone (default: all of the project's).
+    #[serde(default)]
+    repos: Option<Vec<String>>,
+    /// The conversation that asks for it.
+    #[serde(default)]
+    session: Option<String>,
   },
   StartAgent {
     workspace: String,
@@ -144,9 +165,35 @@ pub enum Request {
     #[serde(default)]
     model: Option<String>,
   },
+  /// A new turn of a finished helper, in its workspace, continuing its
+  /// conversation.
+  Resume {
+    workspace: String,
+    text: String,
+    #[serde(default)]
+    model: Option<String>,
+    /// Its short name in this session.
+    #[serde(default)]
+    short_name: Option<String>,
+  },
   Status {
     #[serde(default)]
     workspace: Option<String>,
+  },
+  /// The workspaces with what the manager shows: per repository the
+  /// commits ahead and behind, the diffstat (with `files`, per file), and
+  /// the room each takes. Dropped ones included.
+  Inspect {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    files: bool,
+  },
+  /// Drops every merged workspace and forgets the dropped ones.
+  Prune,
+  /// The user's shell in a workspace folder, on the user's terminal.
+  Shell {
+    workspace: String,
   },
   Diff {
     workspace: String,
@@ -221,6 +268,10 @@ impl Request {
         | Request::CancelHelper { .. }
         | Request::HelperApproval { .. }
         | Request::RenameHelper { .. }
+        | Request::Resume { .. }
+        | Request::Inspect { .. }
+        | Request::Prune
+        | Request::Shell { .. }
     )
   }
 }
@@ -248,18 +299,71 @@ pub struct Info {
   pub log: PathBuf,
 }
 
+/// A repository of a workspace, as the manager shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RepoStatus {
+  pub name: String,
+  /// The repository it was cloned from.
+  pub source: PathBuf,
+  /// The clone.
+  pub path: PathBuf,
+  pub base_commit: String,
+  #[serde(default)]
+  pub base_branch: Option<String>,
+  /// The source's branch now, which a merge goes into.
+  #[serde(default)]
+  pub into: Option<String>,
+  #[serde(default)]
+  pub ahead: Option<u64>,
+  #[serde(default)]
+  pub behind: Option<u64>,
+  #[serde(default)]
+  pub files_changed: Option<usize>,
+  #[serde(default)]
+  pub added: Option<usize>,
+  #[serde(default)]
+  pub removed: Option<usize>,
+  /// The merge commit, once merged.
+  #[serde(default)]
+  pub merged: Option<String>,
+  /// Per file, when asked for.
+  #[serde(default)]
+  pub files: Vec<workspace::FileStat>,
+}
+
+/// A workspace as the manager shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Details {
+  #[serde(flatten)]
+  pub info: Info,
+  /// Per repository, in merge order.
+  pub repo_status: Vec<RepoStatus>,
+  /// What its folder takes; `None` without a folder.
+  #[serde(default)]
+  pub disk_bytes: Option<u64>,
+  /// A helper of this supervisor works (or waits) in it.
+  #[serde(default)]
+  pub live: bool,
+}
+
 /// A workspace's changes, plus what would stop a merge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffInfo {
   pub workspace: String,
   #[serde(flatten)]
   pub diff: Diff,
-  /// The root's current branch, which a merge would go into.
+  /// The root's current branch, which a merge would go into (with
+  /// several repositories, the first one's).
   pub into: Option<String>,
-  /// Uncommitted files in the root that the merge would touch.
+  /// Uncommitted files in the project that the merge would touch.
   pub blocking: Vec<String>,
   pub task: String,
   pub model: Option<String>,
+  /// With several repositories: the branch each would be merged into.
+  #[serde(default)]
+  pub into_repos: Vec<(String, Option<String>)>,
+  #[serde(default)]
+  pub multi: bool,
 }
 
 /// The answer to a request.
@@ -289,12 +393,35 @@ pub enum Reply {
   Status {
     workspaces: Vec<Info>,
   },
+  Inspected {
+    workspaces: Vec<Details>,
+  },
   Diff(DiffInfo),
   Merged {
     workspace: String,
     commit: String,
     branch: Option<String>,
     files: usize,
+    /// Each repository merged, in order.
+    #[serde(default)]
+    repos: Vec<workspace::RepoMerged>,
+    /// Why a repository could not be merged; those after it were not
+    /// tried.
+    #[serde(default)]
+    failed: Option<String>,
+    /// Every repository with changes is merged now.
+    #[serde(default)]
+    complete: bool,
+  },
+  /// `prune`: the workspaces whose folders were deleted, and the records
+  /// that were removed.
+  Pruned {
+    dropped: Vec<String>,
+    removed: Vec<String>,
+  },
+  /// The shell ended.
+  ShellDone {
+    path: PathBuf,
   },
   Deleted {
     workspace: String,
@@ -451,6 +578,8 @@ struct Run {
   stop: bool,
   /// Stopped by `cancel_helper` rather than by the end of the session.
   cancelled: bool,
+  /// A resumed helper: it continues its conversation.
+  resume: bool,
   /// The way to the running helper's engine.
   link: Option<Arc<Mutex<Link>>>,
 }
@@ -715,8 +844,16 @@ impl Supervisor {
         {
           bail!("the memory folder {} is not a folder", dir.display());
         }
-        workspace::is_repo_top(&setup.root)?;
-        Some(Workspaces::open(&setup.root, &h.workspaces_dir)?)
+        if h.repos.is_empty() {
+          workspace::is_repo_top(&setup.root)?;
+          Some(Workspaces::open(&setup.root, &h.workspaces_dir)?)
+        } else {
+          Some(Workspaces::open_with(
+            &setup.root,
+            &h.workspaces_dir,
+            h.repos.clone(),
+          )?)
+        }
       }
     };
     let exe = std::env::current_exe().context("cannot find chook itself")?;
@@ -748,10 +885,12 @@ impl Supervisor {
     self.setup.helpers.as_ref().expect("helpers are set up")
   }
 
-  /// Workspaces left queued or running by an earlier session that ended
-  /// abruptly are interrupted: no helper works in them any more.
+  /// Workspaces of earlier sessions: those without a record are taken in,
+  /// and those left queued or running by a session that ended abruptly
+  /// are interrupted: no helper works in them any more.
   fn mark_leftovers(&self) {
     let _guard = self.meta_lock.lock().unwrap();
+    self.ws().adopt();
     for mut meta in self.ws().list() {
       if meta.state.active() {
         meta.state = State::Interrupted;
@@ -773,7 +912,20 @@ impl Supervisor {
         task,
         name_hint,
         short_name,
-      } => self.create(&task, name_hint.as_deref(), short_name),
+        repos,
+        session,
+      } => self.create(&task, name_hint.as_deref(), short_name, repos, session),
+      Request::Resume {
+        workspace,
+        text,
+        model,
+        short_name,
+      } => self.resume(&workspace, &text, model, short_name),
+      Request::Inspect { workspace, files } => {
+        self.inspect(workspace.as_deref(), files)
+      }
+      Request::Prune => self.prune(),
+      Request::Shell { workspace } => self.shell(&workspace),
       Request::StartAgent {
         workspace,
         task,
@@ -847,6 +999,8 @@ impl Supervisor {
     task: &str,
     hint: Option<&str>,
     short_name: Option<String>,
+    repos: Option<Vec<String>>,
+    session: Option<String>,
   ) -> Result<Reply> {
     if task.trim().is_empty() {
       bail!("the task is empty");
@@ -857,7 +1011,12 @@ impl Supervisor {
         bail!("there is a helper named `{s}` in this session already");
       }
     }
-    let created = self.ws().create(task, hint);
+    if let Some(id) = &session
+      && (id.len() > 128 || id.chars().any(char::is_control))
+    {
+      bail!("bad session id");
+    }
+    let created = self.ws().create_in(task, hint, repos.as_deref());
     let mut meta = match created {
       Ok(meta) => meta,
       Err(e) => {
@@ -867,9 +1026,10 @@ impl Supervisor {
         return Err(e);
       }
     };
-    if short_name.is_some() {
+    if short_name.is_some() || session.is_some() {
       let _guard = self.meta_lock.lock().unwrap();
       meta.short_name = short_name.clone();
+      meta.session = session;
       self.ws().save(&meta)?;
     }
     Ok(Reply::Created {
@@ -1003,6 +1163,220 @@ impl Supervisor {
     })
   }
 
+  /// A new turn of a finished helper in its workspace: its process is
+  /// started again with `--continue`, so it goes on with its own
+  /// conversation, and `text` is its next message.
+  fn resume(
+    self: &Arc<Self>,
+    name: &str,
+    text: &str,
+    model: Option<String>,
+    short_name: Option<String>,
+  ) -> Result<Reply> {
+    workspace::validate_name(name)?;
+    if text.trim().is_empty() {
+      bail!("the message is empty");
+    }
+    if text.len() > EDIT_LIMIT {
+      bail!("the message is too long");
+    }
+    if let Some(s) = &short_name {
+      workspace::validate_short_name(s)?;
+    }
+    let _guard = self.meta_lock.lock().unwrap();
+    let mut meta = self.ws().load(name)?;
+    if !meta.state.finished() {
+      bail!(
+        "`{name}` is {}; only a helper that has finished (done, failed, \
+         timeout, interrupted) can be resumed",
+        meta.state.name()
+      );
+    }
+    if !self.ws().helper_root(&meta)?.is_dir() {
+      bail!("the folder of `{name}` is gone");
+    }
+    let model = model
+      .filter(|m| !m.trim().is_empty())
+      .or_else(|| meta.model.clone())
+      .unwrap_or_else(|| self.hs().default_model.clone());
+    workspace::validate_model(&model)?;
+    let mut sched = self.sched.lock().unwrap();
+    if sched.shutting_down {
+      bail!("chook is shutting down");
+    }
+    if sched.runs.contains_key(name) {
+      bail!("the helper in `{name}` is already running");
+    }
+    if let Some(s) = &short_name
+      && meta.short_name.as_deref() != Some(s)
+      && !self.short_names.lock().unwrap().insert(s.clone())
+    {
+      bail!("there is a helper named `{s}` in this session already");
+    }
+    let queued =
+      sched.running >= self.hs().max_agents || !sched.queue.is_empty();
+    sched.queue.push_back(name.to_string());
+    sched.runs.insert(
+      name.to_string(),
+      Run {
+        stop: false,
+        cancelled: false,
+        resume: true,
+        link: None,
+      },
+    );
+    drop(sched);
+    meta.state = State::Queued;
+    meta.model = Some(model.clone());
+    meta.last_task = Some(text.to_string());
+    meta.error = None;
+    meta.started = None;
+    meta.finished = None;
+    if short_name.is_some() {
+      meta.short_name = short_name;
+    }
+    self.ws().save(&meta)?;
+    let sup = Arc::clone(self);
+    let name_owned = name.to_string();
+    let handle = std::thread::spawn(move || sup.run_helper(&name_owned));
+    self.threads.lock().unwrap().push(handle);
+    Ok(Reply::Started {
+      workspace: name.to_string(),
+      model,
+      queued,
+    })
+  }
+
+  /// The manager's view of one workspace or all of them.
+  fn inspect(&self, name: Option<&str>, files: bool) -> Result<Reply> {
+    let metas = {
+      let _guard = self.meta_lock.lock().unwrap();
+      match name {
+        Some(name) => vec![self.ws().load(name)?],
+        None => self.ws().list_all(),
+      }
+    };
+    let live: Vec<String> =
+      self.sched.lock().unwrap().runs.keys().cloned().collect();
+    let workspaces = metas
+      .into_iter()
+      .map(|m| self.details(m, files, &live))
+      .collect();
+    Ok(Reply::Inspected { workspaces })
+  }
+
+  fn details(&self, meta: Meta, files: bool, live: &[String]) -> Details {
+    let ws = self.ws();
+    let folder = ws.path(&meta.name).ok().filter(|p| p.is_dir());
+    let gone = folder.is_none() || meta.state == State::Dropped;
+    let mut repos = Vec::new();
+    for r in meta.repo_list() {
+      let path = ws.clone_path(&meta, &r.name).unwrap_or_default();
+      let mut status = RepoStatus {
+        name: r.name.clone(),
+        source: r.source.clone(),
+        path,
+        base_commit: r.base_commit.clone(),
+        base_branch: r.base_branch.clone(),
+        merged: r.merged.clone(),
+        ..RepoStatus::default()
+      };
+      if !gone && let Ok(d) = ws.diff_one(&meta, &r) {
+        status.files_changed = Some(d.files.len());
+        status.added = Some(d.added);
+        status.removed = Some(d.removed);
+        status.ahead = d.ahead;
+        status.behind = d.behind;
+        if files {
+          // Relative to the repository.
+          let prefix = format!("{}/", r.name);
+          status.files = d
+            .file_stats
+            .into_iter()
+            .map(|mut f| {
+              if meta.multi()
+                && let Some(rest) = f.path.strip_prefix(&prefix)
+              {
+                f.path = rest.to_string();
+              }
+              f
+            })
+            .collect();
+        }
+      } else if !gone {
+        (status.ahead, status.behind) = ws.ahead_behind(&meta, &r);
+      }
+      status.into = ws
+        .into_branches(&meta)
+        .into_iter()
+        .find(|(n, _)| n == &r.name)
+        .and_then(|(_, b)| b);
+      repos.push(status);
+    }
+    let disk_bytes = (!gone)
+      .then(|| folder.as_deref().map(workspace::disk_usage))
+      .flatten();
+    let is_live = live.contains(&meta.name);
+    Details {
+      info: self.info(meta),
+      repo_status: repos,
+      disk_bytes,
+      live: is_live,
+    }
+  }
+
+  /// Drops every merged workspace (not one a helper works in) and forgets
+  /// the dropped ones.
+  fn prune(&self) -> Result<Reply> {
+    let live: Vec<String> =
+      self.sched.lock().unwrap().runs.keys().cloned().collect();
+    let _guard = self.meta_lock.lock().unwrap();
+    let (mut dropped, mut removed) = (Vec::new(), Vec::new());
+    for meta in self.ws().list_all() {
+      if live.contains(&meta.name) {
+        continue;
+      }
+      match meta.state {
+        State::Merged => {
+          let folder = self.ws().path(&meta.name)?;
+          if folder.is_dir() {
+            self.ws().delete(&meta.name)?;
+          }
+          dropped.push(meta.name.clone());
+          self.ws().registry().remove(&meta.name)?;
+          removed.push(meta.name.clone());
+        }
+        State::Dropped => {
+          self.ws().registry().remove(&meta.name)?;
+          removed.push(meta.name.clone());
+        }
+        _ => continue,
+      }
+      if let Some(s) = &meta.short_name {
+        self.short_names.lock().unwrap().remove(s);
+      }
+    }
+    Ok(Reply::Pruned { dropped, removed })
+  }
+
+  /// The user's shell in a workspace folder, on the user's terminal;
+  /// returns when it ends.
+  fn shell(&self, name: &str) -> Result<Reply> {
+    if !self.setup.exec.iter().any(|p| p == "shell") {
+      bail!("starting a shell is switched off ([sandbox] exec)");
+    }
+    let meta = {
+      let _guard = self.meta_lock.lock().unwrap();
+      self.ws().load(name)?
+    };
+    let path = self.ws().path(&meta.name)?;
+    if !path.is_dir() {
+      bail!("the folder of `{name}` is gone");
+    }
+    shell_on_terminal(&path)?;
+    Ok(Reply::ShellDone { path })
+  }
+
   fn start(
     self: &Arc<Self>,
     name: &str,
@@ -1037,6 +1411,7 @@ impl Supervisor {
         Run {
           stop: false,
           cancelled: false,
+          resume: false,
           link: None,
         },
       );
@@ -1059,9 +1434,14 @@ impl Supervisor {
 
   fn info(&self, meta: Meta) -> Info {
     let base = self.ws().dir.join(&meta.name);
+    let path = if meta.multi() {
+      base.clone()
+    } else {
+      base.join(&meta.repo)
+    };
     Info {
       elapsed_secs: meta.elapsed_secs(),
-      path: base.join(&meta.repo),
+      path,
       log: base.join(workspace::DATA_DIR).join(workspace::LOG_FILE),
       meta,
     }
@@ -1089,20 +1469,31 @@ impl Supervisor {
         meta.state.name()
       );
     }
+    if meta.state == State::Dropped {
+      bail!("`{name}` was dropped; its folder is gone");
+    }
     Ok(meta)
   }
 
   fn diff(&self, name: &str) -> Result<Reply> {
     let meta = self.finished_meta(name, "looking at its changes")?;
     let diff = self.ws().diff(&meta)?;
-    let blocking = self.ws().blocking_files(&diff.files)?;
+    let blocking = self.ws().blocking(&meta)?;
+    let into_repos = self.ws().into_branches(&meta);
+    let into = if meta.multi() {
+      into_repos.first().and_then(|(_, b)| b.clone())
+    } else {
+      self.ws().root_branch()
+    };
     Ok(Reply::Diff(DiffInfo {
       workspace: meta.name.clone(),
       diff,
-      into: self.ws().root_branch(),
+      into,
       blocking,
-      task: meta.task,
-      model: meta.model,
+      task: meta.task.clone(),
+      model: meta.model.clone(),
+      into_repos,
+      multi: meta.multi(),
     }))
   }
 
@@ -1112,18 +1503,29 @@ impl Supervisor {
       bail!("`{name}` was merged already");
     }
     let merged = self.ws().merge(&meta)?;
-    {
+    let complete = {
       let _guard = self.meta_lock.lock().unwrap();
-      if let Ok(mut meta) = self.ws().load(name) {
-        meta.state = State::Merged;
-        let _ = self.ws().save(&meta);
+      let mut meta = self.ws().load(name)?;
+      for done in &merged.repos {
+        if let Some(r) = meta.repos.iter_mut().find(|r| r.name == done.repo) {
+          r.merged = Some(done.commit.clone());
+        }
       }
-    }
+      let complete = merged.failed.is_none();
+      if complete {
+        meta.state = State::Merged;
+      }
+      self.ws().save(&meta)?;
+      complete
+    };
     Ok(Reply::Merged {
       workspace: meta.name,
       commit: merged.commit,
       branch: merged.branch,
       files: merged.files,
+      repos: merged.repos,
+      failed: merged.failed,
+      complete,
     })
   }
 
@@ -1138,7 +1540,21 @@ impl Supervisor {
         meta.state.name()
       );
     }
+    if meta.state == State::Dropped {
+      bail!("`{name}` was dropped already");
+    }
     self.ws().delete(name)?;
+    let _guard = self.meta_lock.lock().unwrap();
+    if meta.state == State::Created {
+      // Never started (a failed spawn): nothing worth remembering.
+      self.ws().registry().remove(name)?;
+    } else if let Ok(mut meta) = self.ws().load(name) {
+      meta.state = State::Dropped;
+      self.ws().save(&meta)?;
+    }
+    if let Some(s) = &meta.short_name {
+      self.short_names.lock().unwrap().remove(s);
+    }
     Ok(Reply::Deleted {
       workspace: name.to_string(),
     })
@@ -1251,8 +1667,8 @@ impl Supervisor {
     self.finish(name, outcome);
   }
 
-  fn spec(&self, meta: &Meta) -> Result<LaunchSpec> {
-    let root = self.ws().repo_path(meta)?;
+  fn spec(&self, meta: &Meta, resume: bool) -> Result<LaunchSpec> {
+    let root = self.ws().helper_root(meta)?;
     let data_dir = self.ws().data_path(&meta.name)?;
     std::fs::create_dir_all(&data_dir)?;
     let model = meta.model.clone().unwrap_or_default();
@@ -1268,6 +1684,9 @@ impl Supervisor {
     root_arg.push(&root);
     args.push(root_arg);
     args.push("--yes".into());
+    if resume {
+      args.push("--continue".into());
+    }
     let mut env: Vec<(OsString, OsString)> = vec![
       (HELPER_ENV.into(), "1".into()),
       ("CHOOK_ANIMATIONS".into(), "off".into()),
@@ -1281,6 +1700,12 @@ impl Supervisor {
         env.push((
           crate::memory::session::WORKSPACE_ENV.into(),
           meta.name.clone().into(),
+        ));
+        // The project whose memory it shares: with several repositories
+        // the helper's folder is no clone that could tell.
+        env.push((
+          crate::memory::session::PROJECT_ENV.into(),
+          self.ws().root.clone().into(),
         ));
       }
       None => args.push("--no-memory".into()),
@@ -1305,7 +1730,14 @@ impl Supervisor {
         Err(e) => return Outcome::failed(format!("{e:#}")),
       }
     };
-    let spec = match self.spec(&meta) {
+    let resume = self
+      .sched
+      .lock()
+      .unwrap()
+      .runs
+      .get(name)
+      .is_some_and(|r| r.resume);
+    let spec = match self.spec(&meta, resume) {
       Ok(spec) => spec,
       Err(e) => return Outcome::failed(format!("{e:#}")),
     };
@@ -1333,7 +1765,8 @@ impl Supervisor {
           "list_models": false,
         }),
       );
-      if init.and_then(|()| l.send(&meta.task)).is_err() {
+      let first = meta.last_task.as_deref().unwrap_or(&meta.task);
+      if init.and_then(|()| l.send(first)).is_err() {
         l.stdin = None;
       }
     }
@@ -1418,9 +1851,10 @@ impl Supervisor {
     };
     let Some(meta) = meta else { return };
     let model = meta.model.clone().unwrap_or_default();
+    let task = meta.last_task.as_deref().unwrap_or(&meta.task);
     let mut message = format!(
       "{} (chook subagent, {model})",
-      workspace::task_summary(&meta.task)
+      workspace::task_summary(task)
     );
     if outcome.state != State::Done {
       message
@@ -1518,6 +1952,60 @@ fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
 #[cfg(not(unix))]
 fn edit_on_terminal(editor: &str, text: &str) -> Result<crate::editor::Edited> {
   crate::editor::edit(editor, text)
+}
+
+/// The user's own shell (`$SHELL`, else `/bin/sh`) in `dir`, on the
+/// terminal, in the foreground process group like the editor (see
+/// [`edit_on_terminal`]). Never a terminal emulator.
+#[cfg(unix)]
+fn shell_on_terminal(dir: &Path) -> Result<()> {
+  use std::os::unix::process::CommandExt;
+  let tty = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open("/dev/tty")
+    .context("there is no terminal for a shell")?;
+  let shell = std::env::var_os("SHELL")
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "/bin/sh".into());
+  // SAFETY: getppid and getpgid only read process information.
+  let group = unsafe { libc::getpgid(libc::getppid()) };
+  let mut cmd = Command::new(&shell);
+  cmd
+    .current_dir(dir)
+    .stdin(Stdio::from(tty.try_clone()?))
+    .stdout(Stdio::from(tty.try_clone()?))
+    .stderr(Stdio::from(tty));
+  if group > 0 {
+    cmd.process_group(group);
+  }
+  cmd
+    .status()
+    .with_context(|| format!("cannot start {}", Path::new(&shell).display()))?;
+  Ok(())
+}
+
+/// Windows: `%COMSPEC%` (else `cmd.exe`) in `dir`, on the console.
+#[cfg(not(unix))]
+fn shell_on_terminal(dir: &Path) -> Result<()> {
+  let open = |name: &str, write: bool| {
+    std::fs::OpenOptions::new()
+      .read(!write)
+      .write(write)
+      .open(name)
+      .context("there is no console for a shell")
+  };
+  let shell = std::env::var_os("COMSPEC")
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "cmd.exe".into());
+  Command::new(&shell)
+    .current_dir(dir)
+    .stdin(Stdio::from(open("CONIN$", false)?))
+    .stdout(Stdio::from(open("CONOUT$", true)?))
+    .stderr(Stdio::from(open("CONOUT$", true)?))
+    .status()
+    .with_context(|| format!("cannot start {}", Path::new(&shell).display()))?;
+  Ok(())
 }
 
 /// Keeps a login: the key in the key store, the settings in the user
@@ -1808,6 +2296,22 @@ mod tests {
         task: "fix it".into(),
         name_hint: Some("fix".into()),
         short_name: Some("fix".into()),
+        repos: Some(vec!["api".into(), "web".into()]),
+        session: Some("20261128-1".into()),
+      },
+      Request::Resume {
+        workspace: "p-fix".into(),
+        text: "and the tests".into(),
+        model: None,
+        short_name: Some("fix".into()),
+      },
+      Request::Inspect {
+        workspace: None,
+        files: true,
+      },
+      Request::Prune,
+      Request::Shell {
+        workspace: "p-fix".into(),
       },
       Request::HelperMessage {
         workspace: "p-fix".into(),

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "model": {
+      "default": null,
+      "description": "Default: the model it had.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "type": "string"
+    },
+    "text": {
+      "description": "The helper's next message.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "text"
+  ],
+  "title": "WorkspaceResumeParams",
+  "type": "object"
+}

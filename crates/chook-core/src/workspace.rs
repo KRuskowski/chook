@@ -2,18 +2,28 @@
 //! runs chook in is the *root*, and every helper works in its own folder
 //! made with `git clone --local`, on its own branch. No git worktrees.
 //!
+//! A project is one git repository, or several (a folder holding several
+//! repositories, or a repository with sibling repositories named in its
+//! `.chook/config.toml`, see [`repo_set`]). A workspace of a project with
+//! several repositories holds one clone of each, all on the same branch:
+//!
 //! ```text
 //! <workspaces_dir>/
+//!   .registry/<name>.json   the record of each workspace (crate::registry)
 //!   <name>/                 one per helper, name = <project>-<task slug>
-//!     workspace.json        task, model, state, timestamps, base commit
+//!     workspace.json        a copy of the record, for other tools
 //!     .chook/               the helper's own chook data folder and log
-//!     <repo>/               the clone; the helper is locked in here
+//!     <repo>/               a clone; one per repository of the project
+//!     CHOOK.md              with several repositories: what is where
 //! ```
+//!
+//! A helper of a one-repository project is locked into its clone; with
+//! several repositories it is locked into the workspace folder.
 //!
 //! Only the supervisor (see [`crate::supervisor`]) calls the functions that
 //! run git. Every git call is an argument vector, never a shell line, and
 //! every path is derived from a name checked by [`validate_name`] below the
-//! workspaces folder, or from the root.
+//! workspaces folder, or from the root's repositories.
 //!
 //! Git in a workspace runs with hooks and the file system monitor switched
 //! off, so a file planted in a clone cannot make the supervisor run it.
@@ -59,6 +69,8 @@ pub enum State {
   Interrupted,
   /// Its changes were merged into the root.
   Merged,
+  /// Its folder was deleted; the record stays until it is pruned.
+  Dropped,
 }
 
 impl State {
@@ -72,6 +84,7 @@ impl State {
       State::Timeout => "timeout",
       State::Interrupted => "interrupted",
       State::Merged => "merged",
+      State::Dropped => "dropped",
     }
   }
 
@@ -79,6 +92,60 @@ impl State {
   pub fn active(self) -> bool {
     matches!(self, State::Queued | State::Running)
   }
+
+  /// A helper ran in it and ended; it can be looked at, merged, resumed.
+  pub fn finished(self) -> bool {
+    matches!(
+      self,
+      State::Done | State::Failed | State::Timeout | State::Interrupted
+    )
+  }
+
+  /// Whether a workspace in this state may go to `next`. The life of a
+  /// workspace: created, queued, running, then done, failed, timeout or
+  /// interrupted; from there merged, resumed (queued again) or dropped;
+  /// a merged one can only be dropped. A dropped one stays dropped until
+  /// its record is pruned.
+  pub fn can_become(self, next: State) -> bool {
+    use State::*;
+    matches!(
+      (self, next),
+      (Created, Queued | Running | Interrupted | Failed | Dropped)
+        | (Queued, Running | Interrupted | Failed)
+        | (Running, Done | Failed | Timeout | Interrupted)
+        | (
+          Done | Failed | Timeout | Interrupted,
+          Queued | Merged | Dropped
+        )
+        | (Merged, Dropped)
+    )
+  }
+}
+
+/// One repository of a project, as helpers see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSpec {
+  /// Its folder name in a workspace (a checked name).
+  pub name: String,
+  /// The repository itself (canonical).
+  pub path: PathBuf,
+}
+
+/// A repository of a workspace with several (see [`Meta::repos`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepoMeta {
+  /// Folder name of the clone in the workspace folder.
+  pub name: String,
+  /// The repository it was cloned from.
+  pub source: PathBuf,
+  /// The commit of the source the clone started from.
+  pub base_commit: String,
+  /// The source's branch at that time; `None` when detached.
+  #[serde(default)]
+  pub base_branch: Option<String>,
+  /// The merge commit in the source, once merged.
+  #[serde(default)]
+  pub merged: Option<String>,
 }
 
 /// `workspace.json`.
@@ -120,9 +187,50 @@ pub struct Meta {
   /// session that started it.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub short_name: Option<String>,
+  /// With several repositories: each clone, in merge order. Empty for a
+  /// workspace of a one-repository project, whose clone is `repo`.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub repos: Vec<RepoMeta>,
+  /// The conversation that started it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session: Option<String>,
+  /// Last change of the record.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub updated: Option<DateTime<Local>>,
+  /// The last task or message it got, when it was resumed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_task: Option<String>,
+  /// Found on disk without a record (from an older chook) and taken in.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub adopted: bool,
 }
 
 impl Meta {
+  /// True for a workspace with several repositories.
+  pub fn multi(&self) -> bool {
+    !self.repos.is_empty()
+  }
+
+  /// Every repository of the workspace: [`Meta::repos`], or the one clone
+  /// of a one-repository workspace.
+  pub fn repo_list(&self) -> Vec<RepoMeta> {
+    if self.multi() {
+      return self.repos.clone();
+    }
+    vec![RepoMeta {
+      name: self.repo.clone(),
+      source: self.root.clone(),
+      base_commit: self.base_commit.clone(),
+      base_branch: self.base_branch.clone(),
+      merged: None,
+    }]
+  }
+
+  /// The name the user knows it by: the short name, else the workspace.
+  pub fn display_name(&self) -> &str {
+    self.short_name.as_deref().unwrap_or(&self.name)
+  }
+
   /// Seconds between start and end (or now, while running).
   pub fn elapsed_secs(&self) -> Option<i64> {
     let start = self.started?;
@@ -262,41 +370,232 @@ pub fn validate_model(model: &str) -> Result<()> {
   Ok(())
 }
 
+// The repositories of a project.
+
+/// The repositories helpers work on, in merge order, for a project in
+/// `root` (canonical):
+///
+/// - `root` itself when it is a git repository (named like the project);
+/// - the folders `listed` in the project's `[workspace] repos`: `.` (the
+///   root), a folder below the root (`api`, `libs/core`) or a sibling of
+///   the root (`../web`), each the top of a git repository;
+/// - when the root is no repository and nothing is listed, every folder
+///   directly in it that is one (a folder holding several repositories).
+///
+/// `order` names repositories that must be merged first, in that order
+/// (dependencies first); the others follow in the order above. Checks
+/// only the folders (`.git`); the supervisor runs git on each.
+pub fn repo_set(
+  root: &Path,
+  listed: &[String],
+  order: &[String],
+) -> Result<Vec<RepoSpec>> {
+  let mut found: Vec<PathBuf> = Vec::new();
+  let is_repo = |p: &Path| p.join(".git").exists();
+  if is_repo(root) {
+    found.push(root.to_path_buf());
+  }
+  for entry in listed {
+    let path = repo_entry(root, entry)?;
+    let path = std::fs::canonicalize(&path).with_context(|| {
+      format!(
+        "[workspace] repos: `{entry}` ({}) does not exist",
+        path.display()
+      )
+    })?;
+    if !is_repo(&path) {
+      bail!(
+        "[workspace] repos: `{entry}` ({}) is not a git repository",
+        path.display()
+      );
+    }
+    if !found.contains(&path) {
+      found.push(path);
+    }
+  }
+  if listed.is_empty() && found.is_empty() {
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(root)
+      .map(|d| {
+        d.flatten()
+          .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+          .map(|e| e.path())
+          .filter(|p| is_repo(p))
+          .filter_map(|p| std::fs::canonicalize(p).ok())
+          .collect()
+      })
+      .unwrap_or_default();
+    subs.sort();
+    found = subs;
+  }
+  if found.is_empty() {
+    bail!(
+      "the project folder is not the top of a git repository and holds \
+       none (helpers work in git clones of it)"
+    );
+  }
+  let mut repos: Vec<RepoSpec> = Vec::new();
+  for path in found {
+    let name = if path == root {
+      project_name(root)
+    } else {
+      path
+        .file_name()
+        .map(|n| slug(&n.to_string_lossy(), MAX_NAME / 2))
+        .unwrap_or_default()
+    };
+    validate_name(&name).with_context(|| {
+      format!(
+        "no usable folder name for the repository {}",
+        path.display()
+      )
+    })?;
+    if let Some(other) = repos.iter().find(|r| r.name == name) {
+      bail!(
+        "the repositories {} and {} would both be called `{name}` in a \
+         workspace; rename one of the folders",
+        other.path.display(),
+        path.display()
+      );
+    }
+    repos.push(RepoSpec { name, path });
+  }
+  let mut ordered = Vec::new();
+  for name in order {
+    let Some(i) = repos.iter().position(|r| &r.name == name) else {
+      let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+      bail!(
+        "[workspace] order names `{name}`, which is not one of the \
+         repositories ({})",
+        names.join(", ")
+      );
+    };
+    ordered.push(repos.remove(i));
+  }
+  ordered.extend(repos);
+  Ok(ordered)
+}
+
+/// Where an entry of `[workspace] repos` points: `.`, a relative folder
+/// below the root without `..`, or `../<name>` next to the root.
+fn repo_entry(root: &Path, entry: &str) -> Result<PathBuf> {
+  use std::path::Component;
+  let text = entry.trim();
+  let path = Path::new(text);
+  let bad = || {
+    anyhow!(
+      "[workspace] repos: `{entry}` must be `.`, a folder in the project \
+       (`api`) or next to it (`../web`)"
+    )
+  };
+  if text.is_empty() || path.is_absolute() || text.starts_with('~') {
+    return Err(bad());
+  }
+  let parts: Vec<Component> = path.components().collect();
+  if parts.iter().all(|c| matches!(c, Component::CurDir)) {
+    return Ok(root.to_path_buf());
+  }
+  match parts.as_slice() {
+    [Component::ParentDir, Component::Normal(name)] => {
+      root.parent().map(|p| p.join(name)).ok_or_else(bad)
+    }
+    _ if parts
+      .iter()
+      .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) =>
+    {
+      Ok(root.join(path))
+    }
+    _ => Err(bad()),
+  }
+}
+
 // Paths and metadata.
 
 /// The workspaces folder and the project it serves.
 #[derive(Debug, Clone)]
 pub struct Workspaces {
-  /// Canonical root (the user's project, top of a git repository).
+  /// Canonical root (the user's project).
   pub root: PathBuf,
   /// Canonical workspaces folder.
   pub dir: PathBuf,
+  /// The project's repositories, in merge order (see [`repo_set`]).
+  pub repos: Vec<RepoSpec>,
 }
 
 impl Workspaces {
-  /// Checks both folders; creates the workspaces folder.
+  /// A project that is one git repository; see [`Workspaces::open_with`].
   pub fn open(root: &Path, dir: &Path) -> Result<Workspaces> {
+    let canonical = std::fs::canonicalize(root)
+      .with_context(|| format!("cannot find {}", root.display()))?;
+    let repos = vec![RepoSpec {
+      name: project_name(&canonical),
+      path: canonical,
+    }];
+    Workspaces::open_with(root, dir, repos)
+  }
+
+  /// Checks the folders and each repository (the top of a git
+  /// repository, not overlapping the workspaces folder); creates the
+  /// workspaces folder.
+  pub fn open_with(
+    root: &Path,
+    dir: &Path,
+    repos: Vec<RepoSpec>,
+  ) -> Result<Workspaces> {
     let root = std::fs::canonicalize(root)
       .with_context(|| format!("cannot find {}", root.display()))?;
     std::fs::create_dir_all(dir)
       .with_context(|| format!("cannot create {}", dir.display()))?;
     let dir = std::fs::canonicalize(dir)
       .with_context(|| format!("cannot find {}", dir.display()))?;
-    if dir.starts_with(&root) {
-      bail!(
-        "the workspaces folder {} is inside the project; set workspaces_dir \
-         to a folder outside it",
-        dir.display()
-      );
+    if repos.is_empty() {
+      bail!("the project has no git repository for helpers");
     }
-    if root.starts_with(&dir) {
-      bail!(
-        "the project {} is inside the workspaces folder {}",
-        root.display(),
-        dir.display()
-      );
+    let mut checked: Vec<RepoSpec> = Vec::new();
+    for repo in repos {
+      validate_name(&repo.name)?;
+      if checked.iter().any(|r| r.name == repo.name) {
+        bail!("two repositories are called `{}`", repo.name);
+      }
+      let path = std::fs::canonicalize(&repo.path)
+        .with_context(|| format!("cannot find {}", repo.path.display()))?;
+      is_repo_top(&path)?;
+      checked.push(RepoSpec {
+        name: repo.name,
+        path,
+      });
     }
-    Ok(Workspaces { root, dir })
+    for place in std::iter::once(&root).chain(checked.iter().map(|r| &r.path)) {
+      if dir.starts_with(place) {
+        bail!(
+          "the workspaces folder {} is inside the project; set \
+           workspaces_dir to a folder outside it",
+          dir.display()
+        );
+      }
+      if place.starts_with(&dir) {
+        bail!(
+          "the project {} is inside the workspaces folder {}",
+          place.display(),
+          dir.display()
+        );
+      }
+    }
+    Ok(Workspaces {
+      root,
+      dir,
+      repos: checked,
+    })
+  }
+
+  /// True when new workspaces get several clones (the project is not
+  /// exactly one repository at its root).
+  pub fn multi(&self) -> bool {
+    !(self.repos.len() == 1 && self.repos[0].path == self.root)
+  }
+
+  /// The configured repository named `name`.
+  pub fn repo(&self, name: &str) -> Option<&RepoSpec> {
+    self.repos.iter().find(|r| r.name == name)
   }
 
   pub fn project(&self) -> String {
@@ -309,14 +608,27 @@ impl Workspaces {
     Ok(self.dir.join(name))
   }
 
-  fn meta_path(&self, name: &str) -> Result<PathBuf> {
-    Ok(self.path(name)?.join(META_FILE))
+  /// The clone of a one-repository workspace, or the first clone of one
+  /// with several.
+  pub fn repo_path(&self, meta: &Meta) -> Result<PathBuf> {
+    let first = meta.repo_list().remove(0);
+    self.clone_path(meta, &first.name)
   }
 
-  /// The clone of a workspace.
-  pub fn repo_path(&self, meta: &Meta) -> Result<PathBuf> {
-    validate_name(&meta.repo).context("bad repo folder in workspace.json")?;
-    Ok(self.path(&meta.name)?.join(&meta.repo))
+  /// The clone of repository `repo` in a workspace.
+  pub fn clone_path(&self, meta: &Meta, repo: &str) -> Result<PathBuf> {
+    validate_name(repo).context("bad repository folder in the record")?;
+    Ok(self.path(&meta.name)?.join(repo))
+  }
+
+  /// Where the helper is locked in: its clone, or with several
+  /// repositories the workspace folder.
+  pub fn helper_root(&self, meta: &Meta) -> Result<PathBuf> {
+    if meta.multi() {
+      self.path(&meta.name)
+    } else {
+      self.repo_path(meta)
+    }
   }
 
   /// The helper's data folder in a workspace.
@@ -324,32 +636,71 @@ impl Workspaces {
     Ok(self.path(name)?.join(DATA_DIR))
   }
 
-  /// Loads a workspace of this root. A workspace of another project is
-  /// treated as missing.
+  /// The record of a workspace of this root (see [`crate::registry`]). A
+  /// workspace of another project is treated as missing.
   pub fn load(&self, name: &str) -> Result<Meta> {
-    let path = self.meta_path(name)?;
-    let meta = read_meta(&path)
-      .map_err(|_| anyhow!("there is no workspace named `{name}`"))?;
+    validate_name(name)?;
+    let meta = self
+      .registry()
+      .get(name)
+      .ok_or_else(|| anyhow!("there is no workspace named `{name}`"))?;
     if meta.name != name || meta.root != self.root {
       bail!("there is no workspace named `{name}` for this project");
     }
     Ok(meta)
   }
 
+  /// Keeps the record (with the time of the change), and a copy in the
+  /// workspace folder while there is one. A change of state must follow
+  /// [`State::can_become`].
   pub fn save(&self, meta: &Meta) -> Result<()> {
-    write_meta(&self.meta_path(&meta.name)?, meta)
+    if let Some(old) = self.registry().get(&meta.name)
+      && old.state != meta.state
+      && !old.state.can_become(meta.state)
+    {
+      bail!(
+        "`{}` cannot go from {} to {}",
+        meta.name,
+        old.state.name(),
+        meta.state.name()
+      );
+    }
+    let mut meta = meta.clone();
+    meta.updated = Some(Local::now());
+    self.registry().put(&meta)?;
+    let folder = self.path(&meta.name)?;
+    if folder.is_dir() {
+      write_meta(&folder.join(META_FILE), &meta)?;
+    }
+    Ok(())
   }
 
-  /// All workspaces of this root, oldest first.
-  pub fn list(&self) -> Vec<Meta> {
-    list_dir(&self.dir)
+  /// All workspaces of this root, oldest first, dropped ones included.
+  pub fn list_all(&self) -> Vec<Meta> {
+    self
+      .registry()
+      .list()
       .into_iter()
       .filter(|m| m.root == self.root)
       .collect()
   }
+
+  /// The workspaces of this root that still have their folder, oldest
+  /// first.
+  pub fn list(&self) -> Vec<Meta> {
+    self
+      .list_all()
+      .into_iter()
+      .filter(|m| m.state != State::Dropped)
+      .collect()
+  }
+
+  pub fn registry(&self) -> crate::registry::Registry {
+    crate::registry::Registry::new(&self.dir)
+  }
 }
 
-fn read_meta(path: &Path) -> Result<Meta> {
+pub(crate) fn read_meta(path: &Path) -> Result<Meta> {
   let text = std::fs::read_to_string(path)
     .with_context(|| format!("cannot read {}", path.display()))?;
   serde_json::from_str(&text)
@@ -358,7 +709,7 @@ fn read_meta(path: &Path) -> Result<Meta> {
 
 /// Written to a temporary file and renamed, so readers never see half a
 /// file.
-fn write_meta(path: &Path, meta: &Meta) -> Result<()> {
+pub(crate) fn write_meta(path: &Path, meta: &Meta) -> Result<()> {
   let tmp = path.with_extension("json.tmp");
   let text = serde_json::to_string_pretty(meta)?;
   std::fs::write(&tmp, text + "\n")
@@ -367,18 +718,32 @@ fn write_meta(path: &Path, meta: &Meta) -> Result<()> {
     .with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Every workspace in `dir`, of any project, oldest first. Folders without
-/// readable metadata are skipped.
+/// Every workspace in `dir`, of any project, oldest first: the records,
+/// and folders with a `workspace.json` but no record (from an older
+/// chook). Dropped workspaces are left out.
 pub fn list_dir(dir: &Path) -> Vec<Meta> {
-  let Ok(entries) = std::fs::read_dir(dir) else {
-    return Vec::new();
-  };
-  let mut found: Vec<Meta> = entries
-    .flatten()
-    .filter(|e| validate_name(&e.file_name().to_string_lossy()).is_ok())
-    .filter_map(|e| read_meta(&e.path().join(META_FILE)).ok())
-    .filter(|m| validate_name(&m.name).is_ok())
+  let reg = crate::registry::Registry::new(dir);
+  let mut found: Vec<Meta> = reg
+    .list()
+    .into_iter()
+    .filter(|m| m.state != State::Dropped)
     .collect();
+  if let Ok(entries) = std::fs::read_dir(dir) {
+    for e in entries.flatten() {
+      let name = e.file_name().to_string_lossy().into_owned();
+      if validate_name(&name).is_err() || found.iter().any(|m| m.name == name) {
+        continue;
+      }
+      if reg.get(&name).is_some() {
+        continue;
+      }
+      if let Ok(meta) = read_meta(&e.path().join(META_FILE))
+        && meta.name == name
+      {
+        found.push(meta);
+      }
+    }
+  }
   found.sort_by_key(|m| m.created);
   found
 }
@@ -522,46 +887,78 @@ pub fn task_summary(task: &str) -> String {
 }
 
 impl Workspaces {
-  /// Creates a workspace for `task`: a fresh name from `hint` or the task
-  /// (with `-2`, `-3`, ... when taken), a `git clone --local` of the root
-  /// checked out at the root's current commit, a branch named like the
-  /// workspace, and the root's git identity.
+  /// Creates a workspace for `task` with every repository of the project;
+  /// see [`Workspaces::create_in`].
   pub fn create(&self, task: &str, hint: Option<&str>) -> Result<Meta> {
-    let base_commit = git(&self.root, Trust::Root, &["rev-parse", "HEAD"])
-      .map_err(|_| {
-        anyhow!(
-          "the project has no commits yet; helpers start from the last \
-           commit, so commit something first"
-        )
-      })?;
-    let base_branch = git(
-      &self.root,
-      Trust::Root,
-      &["symbolic-ref", "--short", "-q", "HEAD"],
-    )
-    .ok()
-    .filter(|b| !b.is_empty());
+    self.create_in(task, hint, None)
+  }
+
+  /// Creates a workspace for `task`: a fresh name from `hint` or the task
+  /// (with `-2`, `-3`, ... when taken) and, for each repository (those
+  /// named in `pick`, else all), a `git clone --local` checked out at the
+  /// repository's current commit, a branch named like the workspace, and
+  /// the repository's git identity.
+  pub fn create_in(
+    &self,
+    task: &str,
+    hint: Option<&str>,
+    pick: Option<&[String]>,
+  ) -> Result<Meta> {
+    let chosen = self.chosen(pick)?;
+    let mut bases = Vec::new();
+    for repo in &chosen {
+      let commit = git(&repo.path, Trust::Root, &["rev-parse", "HEAD"])
+        .map_err(|_| {
+          let which = if self.multi() {
+            format!("the repository {}", repo.name)
+          } else {
+            "the project".to_string()
+          };
+          anyhow!(
+            "{which} has no commits yet; helpers start from the last \
+             commit, so commit something first"
+          )
+        })?;
+      bases.push((commit, branch_of(&repo.path)));
+    }
     let project = self.project();
     let proposed = propose_name(&project, task, hint);
     let (name, folder) = self.reserve(&proposed)?;
-    let result = self.fill(&folder, &name, &project, &base_commit);
-    match result {
-      Ok(()) => {}
-      Err(e) => {
-        let _ = std::fs::remove_dir_all(&folder);
-        return Err(e);
-      }
+    let filled = self.fill(&folder, &name, &chosen, &bases);
+    if let Err(e) = filled {
+      let _ = std::fs::remove_dir_all(&folder);
+      return Err(e);
     }
+    let multi = self.multi();
+    let repos: Vec<RepoMeta> = if multi {
+      chosen
+        .iter()
+        .zip(&bases)
+        .map(|(r, (commit, branch))| RepoMeta {
+          name: r.name.clone(),
+          source: r.path.clone(),
+          base_commit: commit.clone(),
+          base_branch: branch.clone(),
+          merged: None,
+        })
+        .collect()
+    } else {
+      Vec::new()
+    };
     let meta = Meta {
       name: name.clone(),
       task: task.to_string(),
       model: None,
       state: State::Created,
       root: self.root.clone(),
-      repo: project,
+      repo: if multi {
+        String::new()
+      } else {
+        chosen[0].name.clone()
+      },
       branch: name,
-      base_commit,
-      base_branch,
+      base_commit: bases[0].0.clone(),
+      base_branch: bases[0].1.clone(),
       created: Local::now(),
       started: None,
       finished: None,
@@ -570,18 +967,52 @@ impl Workspaces {
       files_changed: None,
       lock: None,
       short_name: None,
+      repos,
+      session: None,
+      updated: None,
+      last_task: None,
+      adopted: false,
     };
     if let Err(e) = self.save(&meta) {
       let _ = std::fs::remove_dir_all(&folder);
+      let _ = self.registry().remove(&meta.name);
       return Err(e);
     }
-    Ok(meta)
+    // As kept, with the time of the record.
+    self.load(&meta.name)
+  }
+
+  /// The repositories named in `pick` (in the project's order), else all.
+  fn chosen(&self, pick: Option<&[String]>) -> Result<Vec<RepoSpec>> {
+    let Some(names) = pick.filter(|p| !p.is_empty()) else {
+      return Ok(self.repos.clone());
+    };
+    let known: Vec<&str> = self.repos.iter().map(|r| r.name.as_str()).collect();
+    for n in names {
+      if !known.contains(&n.as_str()) {
+        bail!(
+          "`{}` is not a repository of this project (it has {})",
+          n.chars().take(64).collect::<String>(),
+          known.join(", ")
+        );
+      }
+    }
+    Ok(
+      self
+        .repos
+        .iter()
+        .filter(|r| names.contains(&r.name))
+        .cloned()
+        .collect(),
+    )
   }
 
   /// Creates the folder for the first free name `proposed`, `-2`, `-3`, ...
   /// `create_dir` fails when the folder exists, so two helpers never get
-  /// the same one.
+  /// the same one. A name that a record still holds (a dropped workspace
+  /// not pruned yet) is skipped as well.
   fn reserve(&self, proposed: &str) -> Result<(String, PathBuf)> {
+    let reg = self.registry();
     for n in 1..1000 {
       let name = if n == 1 {
         proposed.to_string()
@@ -589,6 +1020,9 @@ impl Workspaces {
         format!("{proposed}-{n}")
       };
       let path = self.path(&name)?;
+      if reg.get(&name).is_some() {
+        continue;
+      }
       match std::fs::create_dir(&path) {
         Ok(()) => return Ok((name, path)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -605,15 +1039,32 @@ impl Workspaces {
     &self,
     folder: &Path,
     name: &str,
-    repo: &str,
-    base: &str,
+    repos: &[RepoSpec],
+    bases: &[(String, Option<String>)],
   ) -> Result<()> {
     std::fs::create_dir(folder.join(DATA_DIR))?;
-    let clone = folder.join(repo);
+    for (repo, (base, _)) in repos.iter().zip(bases) {
+      self.clone_into(folder, name, repo, base)?;
+    }
+    if self.multi() {
+      let text = instructions(name, &self.project(), repos, bases);
+      std::fs::write(folder.join(INSTRUCTIONS_FILE), text)?;
+    }
+    Ok(())
+  }
+
+  fn clone_into(
+    &self,
+    folder: &Path,
+    name: &str,
+    repo: &RepoSpec,
+    base: &str,
+  ) -> Result<()> {
+    let clone = folder.join(&repo.name);
     let mut cmd = git_command(&self.dir, Trust::Workspace);
     cmd
       .args(["clone", "--local", "--quiet", "--no-checkout"])
-      .arg(&self.root)
+      .arg(&repo.path)
       .arg(&clone);
     let out = run(cmd)?;
     if !out.status.success() {
@@ -624,9 +1075,9 @@ impl Workspaces {
       Trust::Workspace,
       &["checkout", "--quiet", "-b", name, base],
     )?;
-    let name_value = config_value(&self.root, "user.name")
+    let name_value = config_value(&repo.path, "user.name")
       .unwrap_or_else(|| "chook helper".to_string());
-    let email_value = config_value(&self.root, "user.email")
+    let email_value = config_value(&repo.path, "user.email")
       .unwrap_or_else(|| "chook@localhost".to_string());
     git(
       &clone,
@@ -641,79 +1092,188 @@ impl Workspaces {
     Ok(())
   }
 
-  /// Commits whatever the helper changed in its workspace, unsigned (the
-  /// branch is internal; the merge into the root follows the user's own
-  /// signing settings). Returns false when nothing changed.
-  pub fn commit_changes(&self, meta: &Meta, message: &str) -> Result<bool> {
-    let repo = self.repo_path(meta)?;
-    git(&repo, Trust::Workspace, &["add", "-A"])?;
-    let staged =
-      git_status(&repo, Trust::Workspace, &["diff", "--cached", "--quiet"])?;
-    if staged.status.success() {
-      return Ok(false);
+  /// The source of a repository of a workspace: it must still be one of
+  /// the project's repositories (a record never points git anywhere
+  /// else).
+  fn source(&self, meta: &Meta, repo: &RepoMeta) -> Result<PathBuf> {
+    if !meta.multi() {
+      return Ok(self.root.clone());
     }
-    git(
-      &repo,
-      Trust::Workspace,
-      &["commit", "--quiet", "--no-verify", "-m", message],
-    )?;
-    Ok(true)
+    match self.repo(&repo.name) {
+      Some(spec) if spec.path == repo.source => Ok(spec.path.clone()),
+      _ => bail!(
+        "the repository `{}` of `{}` ({}) is no longer part of this project",
+        repo.name,
+        meta.name,
+        repo.source.display()
+      ),
+    }
   }
 
-  /// Files the workspace changed since it was created.
+  /// Commits whatever the helper changed in its workspace, in every
+  /// clone, unsigned (the branch is internal; the merge into the root
+  /// follows the user's own signing settings). Returns false when nothing
+  /// changed.
+  pub fn commit_changes(&self, meta: &Meta, message: &str) -> Result<bool> {
+    let mut any = false;
+    for repo in meta.repo_list() {
+      let clone = self.clone_path(meta, &repo.name)?;
+      git(&clone, Trust::Workspace, &["add", "-A"])?;
+      let staged =
+        git_status(&clone, Trust::Workspace, &["diff", "--cached", "--quiet"])?;
+      if staged.status.success() {
+        continue;
+      }
+      git(
+        &clone,
+        Trust::Workspace,
+        &["commit", "--quiet", "--no-verify", "-m", message],
+      )?;
+      any = true;
+    }
+    Ok(any)
+  }
+
+  /// Files the workspace changed since it was created; with several
+  /// repositories as `<repo>/<path>`.
   pub fn changed_files(&self, meta: &Meta) -> Result<Vec<String>> {
-    let repo = self.repo_path(meta)?;
-    let range = format!("{}..HEAD", meta.base_commit);
-    let out = git(
-      &repo,
-      Trust::Workspace,
-      &["diff", "--name-only", "-z", &range],
-    )?;
-    Ok(
-      out
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect(),
-    )
+    let mut files = Vec::new();
+    for repo in meta.repo_list() {
+      let clone = self.clone_path(meta, &repo.name)?;
+      for f in names_changed(&clone, &repo.base_commit)? {
+        files.push(prefixed(meta, &repo.name, &f));
+      }
+    }
+    Ok(files)
   }
 
-  /// The committed changes of a workspace since it was created.
+  /// The committed changes of a workspace since it was created: each
+  /// repository's, and all of them together (with several repositories,
+  /// paths start with the repository's folder and each repository's
+  /// patch with a `# repository <name>` line; repositories merged already
+  /// are left out of the whole).
   pub fn diff(&self, meta: &Meta) -> Result<Diff> {
-    let repo = self.repo_path(meta)?;
-    let range = format!("{}..HEAD", meta.base_commit);
-    let stat = git(&repo, Trust::Workspace, &["diff", "--stat", &range])?;
+    let mut all = Diff::default();
+    for repo in meta.repo_list() {
+      let d = self.diff_one(meta, &repo)?;
+      if repo.merged.is_some() {
+        all.repos.push(d);
+        continue;
+      }
+      all.files.extend(d.files.iter().cloned());
+      all.added += d.added;
+      all.removed += d.removed;
+      if meta.multi() {
+        if !d.files.is_empty() {
+          all.stat.push_str(&format!("{}:\n{}\n", repo.name, d.stat));
+          all.patch.push_str(&format!(
+            "# repository {} ({} file{}, +{} -{})\n{}\n",
+            repo.name,
+            d.files.len(),
+            if d.files.len() == 1 { "" } else { "s" },
+            d.added,
+            d.removed,
+            d.patch
+          ));
+        }
+      } else {
+        all.stat = d.stat.clone();
+        all.patch = d.patch.clone();
+      }
+      all.repos.push(d);
+    }
+    if meta.multi() {
+      all.stat = all.stat.trim_end().to_string();
+      all.patch = all.patch.trim_end().to_string();
+    }
+    Ok(all)
+  }
+
+  /// The committed changes of one repository of a workspace.
+  pub fn diff_one(&self, meta: &Meta, repo: &RepoMeta) -> Result<RepoDiff> {
+    let clone = self.clone_path(meta, &repo.name)?;
+    check_commit(&repo.base_commit)?;
+    let range = format!("{}..HEAD", repo.base_commit);
+    let stat = git(&clone, Trust::Workspace, &["diff", "--stat", &range])?;
     let numstat = git(
-      &repo,
+      &clone,
       Trust::Workspace,
       &["diff", "--numstat", "-z", &range],
     )?;
-    let patch = git(
-      &repo,
-      Trust::Workspace,
-      &["diff", "--no-color", "--no-ext-diff", &range],
-    )?;
-    let (mut added, mut removed) = (0, 0);
-    for record in numstat.split('\0') {
-      let mut parts = record.split('\t');
-      if let (Some(a), Some(r)) = (parts.next(), parts.next()) {
-        added += a.parse::<usize>().unwrap_or(0);
-        removed += r.parse::<usize>().unwrap_or(0);
-      }
+    let mut args: Vec<String> =
+      vec!["diff".into(), "--no-color".into(), "--no-ext-diff".into()];
+    if meta.multi() {
+      args.push(format!("--src-prefix=a/{}/", repo.name));
+      args.push(format!("--dst-prefix=b/{}/", repo.name));
     }
-    Ok(Diff {
-      files: self.changed_files(meta)?,
+    args.push(range.clone());
+    let patch = git(&clone, Trust::Workspace, &args)?;
+    let stats = parse_numstat(&numstat);
+    let (mut added, mut removed) = (0, 0);
+    for f in &stats {
+      added += f.added.unwrap_or(0);
+      removed += f.removed.unwrap_or(0);
+    }
+    let files = names_changed(&clone, &repo.base_commit)?
+      .into_iter()
+      .map(|f| prefixed(meta, &repo.name, &f))
+      .collect();
+    let files_stat = stats
+      .into_iter()
+      .map(|mut f| {
+        f.path = prefixed(meta, &repo.name, &f.path);
+        f
+      })
+      .collect();
+    let (ahead, behind) = self.ahead_behind(meta, repo);
+    Ok(RepoDiff {
+      repo: repo.name.clone(),
+      files,
+      file_stats: files_stat,
       stat,
       patch,
       added,
       removed,
+      ahead,
+      behind,
+      merged: repo.merged.clone(),
     })
   }
 
-  /// Paths with uncommitted changes in the root, untracked files included.
-  pub fn root_dirty(&self) -> Result<Vec<String>> {
+  /// Commits the workspace has that it started without (ahead), and
+  /// commits the source repository got since (behind); `None` when git
+  /// cannot tell (no folder any more, a rewritten history).
+  pub fn ahead_behind(
+    &self,
+    meta: &Meta,
+    repo: &RepoMeta,
+  ) -> (Option<u64>, Option<u64>) {
+    if check_commit(&repo.base_commit).is_err() {
+      return (None, None);
+    }
+    let range = format!("{}..HEAD", repo.base_commit);
+    let count = |dir: &Path, trust: Trust| {
+      git(dir, trust, &["rev-list", "--count", range.as_str()])
+        .ok()
+        .and_then(|n| n.trim().parse::<u64>().ok())
+    };
+    let ahead = self
+      .clone_path(meta, &repo.name)
+      .ok()
+      .filter(|p| p.is_dir())
+      .and_then(|p| count(&p, Trust::Workspace));
+    let behind = self
+      .source(meta, repo)
+      .ok()
+      .and_then(|p| count(&p, Trust::Root));
+    (ahead, behind)
+  }
+
+  /// Paths with uncommitted changes in a repository, untracked files
+  /// included.
+  pub fn dirty(&self, repo: &Path) -> Result<Vec<String>> {
     let out = git(
-      &self.root,
+      repo,
       Trust::Root,
       &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
@@ -734,7 +1294,17 @@ impl Workspaces {
 
   /// Uncommitted files in the root that a merge of `files` would touch.
   pub fn blocking_files(&self, files: &[String]) -> Result<Vec<String>> {
-    let dirty = self.root_dirty()?;
+    self.blocking_in(&self.root, files)
+  }
+
+  /// Uncommitted files in repository `repo` that a merge of `files` would
+  /// touch.
+  pub fn blocking_in(
+    &self,
+    repo: &Path,
+    files: &[String],
+  ) -> Result<Vec<String>> {
+    let dirty = self.dirty(repo)?;
     Ok(
       files
         .iter()
@@ -744,136 +1314,373 @@ impl Workspaces {
     )
   }
 
+  /// What would stop a merge of the workspace right now: for each
+  /// repository, uncommitted files the merge would touch (paths as in
+  /// [`Workspaces::changed_files`]).
+  pub fn blocking(&self, meta: &Meta) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for repo in meta.repo_list() {
+      if repo.merged.is_some() {
+        continue;
+      }
+      let clone = self.clone_path(meta, &repo.name)?;
+      let files = names_changed(&clone, &repo.base_commit)?;
+      let source = self.source(meta, &repo)?;
+      for f in self.blocking_in(&source, &files)? {
+        out.push(prefixed(meta, &repo.name, &f));
+      }
+    }
+    Ok(out)
+  }
+
   /// The root's current branch, or `None` when its HEAD is detached.
   pub fn root_branch(&self) -> Option<String> {
-    git(
-      &self.root,
-      Trust::Root,
-      &["symbolic-ref", "--short", "-q", "HEAD"],
-    )
-    .ok()
-    .filter(|b| !b.is_empty())
+    branch_of(&self.root)
   }
 
-  /// Merges the workspace branch into the root's current branch with
-  /// `git merge --no-ff`, using the user's own git configuration (so a
-  /// merge commit is signed when they sign their commits). Exactly one
-  /// attempt: on failure the merge is aborted and the error explains why.
-  /// Refuses when the root has uncommitted changes to files the merge
-  /// touches, or is in the middle of another merge.
+  /// The branch of each repository of a workspace's sources, which a
+  /// merge would go into: `(repo, branch)`.
+  pub fn into_branches(&self, meta: &Meta) -> Vec<(String, Option<String>)> {
+    meta
+      .repo_list()
+      .iter()
+      .map(|r| {
+        let branch = self.source(meta, r).ok().and_then(|p| branch_of(&p));
+        (r.name.clone(), branch)
+      })
+      .collect()
+  }
+
+  /// Merges the workspace into the project: for each repository with
+  /// changes, in the project's merge order, its branch into the
+  /// repository's current branch with `git merge --no-ff`, using the
+  /// user's own git configuration (so a merge commit is signed when they
+  /// sign their commits). Exactly one attempt per repository.
+  ///
+  /// Before anything is merged, every repository is checked: no merge in
+  /// progress, no uncommitted changes to files the merge touches, and
+  /// (where git can tell, `merge-tree`) no conflict. If a merge still
+  /// fails, it is aborted, the repositories after it are left alone, and
+  /// the result says which were merged (`failed`); with nothing merged it
+  /// is an error. Repositories merged before are skipped.
   pub fn merge(&self, meta: &Meta) -> Result<Merged> {
-    let repo = self.repo_path(meta)?;
-    let head = git(&repo, Trust::Workspace, &["rev-parse", "HEAD"])?;
-    if head == meta.base_commit {
+    let mut todo: Vec<(RepoMeta, PathBuf, PathBuf, String)> = Vec::new();
+    let mut merged_before = 0;
+    for repo in meta.repo_list() {
+      if repo.merged.is_some() {
+        merged_before += 1;
+        continue;
+      }
+      let clone = self.clone_path(meta, &repo.name)?;
+      let head = git(&clone, Trust::Workspace, &["rev-parse", "HEAD"])?;
+      if head == repo.base_commit {
+        continue;
+      }
+      let source = self.source(meta, &repo)?;
+      todo.push((repo, clone, source, head));
+    }
+    if todo.is_empty() {
+      if merged_before > 0 {
+        bail!("`{}` was merged already", meta.name);
+      }
       bail!("`{}` has no changes to merge", meta.name);
     }
-    if self.merge_in_progress() {
-      bail!(
-        "the project is in the middle of a merge; finish or abort it first"
-      );
+    let multi = meta.multi();
+    let at = |repo: &str| {
+      if multi {
+        format!("in {repo}: ")
+      } else {
+        String::new()
+      }
+    };
+    // Check everything first; nothing is merged when one is not ready.
+    let mut ready: Vec<(RepoMeta, PathBuf, Vec<String>)> = Vec::new();
+    let mut fetched: Vec<PathBuf> = Vec::new();
+    let checked: Result<()> = (|| {
+      for (repo, clone, source, head) in &todo {
+        if merge_in_progress(source) {
+          bail!(
+            "{}the project is in the middle of a merge; finish or abort it \
+             first",
+            at(&repo.name)
+          );
+        }
+        let clone_text = clone.to_string_lossy().into_owned();
+        let refspec = format!("+refs/heads/{}:{INCOMING}", meta.branch);
+        git(
+          source,
+          Trust::Root,
+          &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            clone_text.as_str(),
+            refspec.as_str(),
+          ],
+        )
+        .map_err(|e| anyhow!("{}{e:#}", at(&repo.name)))?;
+        fetched.push(source.clone());
+        let got = git(source, Trust::Root, &["rev-parse", INCOMING])?;
+        if &got != head {
+          bail!(
+            "{}fetched {got} instead of {head}; nothing was merged",
+            at(&repo.name)
+          );
+        }
+        let touched = git(
+          source,
+          Trust::Root,
+          &["diff", "--name-only", "-z", &format!("HEAD...{INCOMING}")],
+        )?;
+        let touched: Vec<String> = touched
+          .split('\0')
+          .filter(|s| !s.is_empty())
+          .map(str::to_string)
+          .collect();
+        if touched.is_empty() {
+          if !multi {
+            bail!(
+              "`{}` changes nothing that is not already in the project",
+              meta.name
+            );
+          }
+          continue;
+        }
+        let blocking = self.blocking_in(source, &touched)?;
+        if !blocking.is_empty() {
+          bail!(
+            "{}not merged: the project has uncommitted changes to {} that \
+             the merge would touch; commit or stash them first",
+            at(&repo.name),
+            list_files(&blocking)
+          );
+        }
+        // With several repositories a conflict found late would leave
+        // the first ones merged; one repository just tries (and aborts).
+        if let Some(conflicts) =
+          (todo.len() > 1).then(|| merge_conflicts(source)).flatten()
+        {
+          bail!(
+            "{}not merged: the changes conflict with the project in {}; \
+             nothing was changed",
+            at(&repo.name),
+            list_files(&conflicts)
+          );
+        }
+        ready.push((repo.clone(), source.clone(), touched));
+      }
+      if ready.is_empty() {
+        bail!(
+          "`{}` changes nothing that is not already in the project",
+          meta.name
+        );
+      }
+      Ok(())
+    })();
+    if let Err(e) = checked {
+      for source in &fetched {
+        let _ = git(source, Trust::Root, &["update-ref", "-d", INCOMING]);
+      }
+      return Err(e);
     }
-    // Into a temporary ref, removed again below: no branch is created in
-    // the user's project.
-    let repo_text = repo.to_string_lossy().into_owned();
-    let refspec = format!("+refs/heads/{}:{INCOMING}", meta.branch);
-    git(
-      &self.root,
-      Trust::Root,
-      &[
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        repo_text.as_str(),
-        refspec.as_str(),
-      ],
-    )?;
-    let result = self.merge_fetched(meta, &head);
-    let _ = git(&self.root, Trust::Root, &["update-ref", "-d", INCOMING]);
-    result
-  }
-
-  fn merge_fetched(&self, meta: &Meta, head: &str) -> Result<Merged> {
-    let fetched = git(&self.root, Trust::Root, &["rev-parse", INCOMING])?;
-    if fetched != head {
-      bail!("fetched {fetched} instead of {head}; nothing was merged");
-    }
-    let touched = git(
-      &self.root,
-      Trust::Root,
-      &["diff", "--name-only", "-z", &format!("HEAD...{INCOMING}")],
-    )?;
-    let touched: Vec<String> = touched
-      .split('\0')
-      .filter(|s| !s.is_empty())
-      .map(str::to_string)
-      .collect();
-    if touched.is_empty() {
-      bail!(
-        "`{}` changes nothing that is not already in the project",
-        meta.name
-      );
-    }
-    let blocking = self.blocking_files(&touched)?;
-    if !blocking.is_empty() {
-      bail!(
-        "not merged: the project has uncommitted changes to {} that the \
-         merge would touch; commit or stash them first",
-        list_files(&blocking)
-      );
-    }
-    let branch = self.root_branch();
     let message = format!(
       "Merge chook helper {}\n\n{} ({})",
       meta.name,
       task_summary(&meta.task),
       meta.model.as_deref().unwrap_or("unknown model")
     );
-    let out = git_status(
-      &self.root,
-      Trust::Root,
-      &[
-        "merge",
-        "--no-ff",
-        "--no-edit",
-        "-m",
-        message.as_str(),
-        INCOMING,
-      ],
-    )?;
-    if !out.status.success() {
-      let why = failure_text("merge", &out);
-      let aborted = if self.merge_in_progress() {
-        match git(&self.root, Trust::Root, &["merge", "--abort"]) {
-          Ok(_) => "the merge was aborted and the project is as before",
-          Err(_) => {
-            "aborting the merge failed too; run `git merge --abort` in the \
-             project"
-          }
-        }
-      } else {
-        "nothing was changed in the project"
-      };
-      bail!("{}; {aborted}", clip_lines(&why, 12));
+    let mut done: Vec<RepoMerged> = Vec::new();
+    let mut failed = None;
+    for (repo, source, touched) in &ready {
+      if failed.is_some() {
+        break;
+      }
+      match merge_one(source, &message) {
+        Ok(commit) => done.push(RepoMerged {
+          repo: repo.name.clone(),
+          commit,
+          branch: branch_of(source),
+          files: touched.len(),
+        }),
+        Err(e) => failed = Some(format!("{}{e:#}", at(&repo.name))),
+      }
     }
-    let commit = git(&self.root, Trust::Root, &["rev-parse", "HEAD"])?;
+    for source in &fetched {
+      let _ = git(source, Trust::Root, &["update-ref", "-d", INCOMING]);
+    }
+    if done.is_empty() {
+      bail!("{}", failed.unwrap_or_else(|| "nothing was merged".into()));
+    }
+    let last = done.last().expect("not empty");
     Ok(Merged {
-      commit,
-      branch,
-      files: touched.len(),
+      commit: last.commit.clone(),
+      branch: done[0].branch.clone(),
+      files: done.iter().map(|d| d.files).sum(),
+      repos: done.clone(),
+      failed,
     })
   }
 
-  fn merge_in_progress(&self) -> bool {
-    git(
-      &self.root,
-      Trust::Root,
-      &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-    )
-    .is_ok()
+  /// Takes in workspaces of this project that have a folder but no
+  /// record, left by an older chook (which kept only `workspace.json`) or
+  /// by a record that was lost. Their `workspace.json` is checked field by
+  /// field (names, commit ids, the project; repositories must be the
+  /// project's); a folder without one is taken in when it holds clones of
+  /// the project's repositories. Queued or running ones become
+  /// interrupted: no helper works in them any more. The names taken in.
+  pub fn adopt(&self) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(&self.dir) else {
+      return Vec::new();
+    };
+    let reg = self.registry();
+    let mut adopted = Vec::new();
+    let mut names: Vec<String> = entries
+      .flatten()
+      .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+      .map(|e| e.file_name().to_string_lossy().into_owned())
+      .filter(|n| validate_name(n).is_ok())
+      .collect();
+    names.sort();
+    for name in names {
+      if reg.get(&name).is_some() {
+        continue;
+      }
+      let folder = self.dir.join(&name);
+      let found = read_meta(&folder.join(META_FILE))
+        .ok()
+        .and_then(|meta| self.checked_copy(&name, meta))
+        .or_else(|| self.record_from_clones(&name, &folder));
+      let Some(mut meta) = found else { continue };
+      if meta.state.active() {
+        meta.state = State::Interrupted;
+        meta.error = Some("chook stopped before the helper finished".into());
+      }
+      meta.adopted = true;
+      if self.save(&meta).is_ok() {
+        adopted.push(name);
+      }
+    }
+    adopted
   }
 
-  /// Deletes a workspace folder (clone, metadata, the helper's data).
+  /// A `workspace.json` found in folder `name`, if it is a sound record of
+  /// this project. Paths of repositories come from the project, never from
+  /// the file.
+  fn checked_copy(&self, name: &str, mut meta: Meta) -> Option<Meta> {
+    if meta.name != name || meta.root != self.root {
+      return None;
+    }
+    if validate_name(&meta.branch).is_err() {
+      return None;
+    }
+    if meta.multi() {
+      for r in &mut meta.repos {
+        validate_name(&r.name).ok()?;
+        check_commit(&r.base_commit).ok()?;
+        r.source = self.repo(&r.name)?.path.clone();
+        if let Some(m) = &r.merged {
+          check_commit(m).ok()?;
+        }
+      }
+      meta.base_commit = meta.repos[0].base_commit.clone();
+    } else {
+      validate_name(&meta.repo).ok()?;
+      check_commit(&meta.base_commit).ok()?;
+    }
+    if meta.state == State::Dropped {
+      return None;
+    }
+    Some(meta)
+  }
+
+  /// A record for folder `name` without a `workspace.json`, when it holds
+  /// clones of the project's repositories (their `origin`). It starts
+  /// where the clone's `origin/HEAD` was when it was made.
+  fn record_from_clones(&self, name: &str, folder: &Path) -> Option<Meta> {
+    let mut repos = Vec::new();
+    let mut branch = None;
+    for spec in &self.repos {
+      let clone = folder.join(&spec.name);
+      if !clone.join(".git").is_dir() {
+        continue;
+      }
+      let origin = git(
+        &clone,
+        Trust::Workspace,
+        &["config", "--get", "remote.origin.url"],
+      )
+      .ok()?;
+      let origin =
+        PathBuf::from(origin.strip_prefix("file://").unwrap_or(&origin));
+      if std::fs::canonicalize(&origin).ok()? != spec.path {
+        continue;
+      }
+      let base = git(
+        &clone,
+        Trust::Workspace,
+        &["merge-base", "HEAD", "refs/remotes/origin/HEAD"],
+      )
+      .or_else(|_| git(&clone, Trust::Workspace, &["rev-parse", "HEAD"]))
+      .ok()?;
+      check_commit(&base).ok()?;
+      if branch.is_none() {
+        branch = branch_of(&clone);
+      }
+      repos.push(RepoMeta {
+        name: spec.name.clone(),
+        source: spec.path.clone(),
+        base_commit: base,
+        base_branch: None,
+        merged: None,
+      });
+    }
+    if repos.is_empty() {
+      return None;
+    }
+    let created = std::fs::metadata(folder)
+      .and_then(|m| m.modified())
+      .map(DateTime::<Local>::from)
+      .unwrap_or_else(|_| Local::now());
+    let branch = branch.filter(|b| validate_name(b).is_ok())?;
+    let multi = self.multi();
+    let first = repos[0].clone();
+    Some(Meta {
+      name: name.to_string(),
+      task: "(found in the workspaces folder without a record)".into(),
+      model: None,
+      state: State::Interrupted,
+      root: self.root.clone(),
+      repo: if multi {
+        String::new()
+      } else {
+        first.name.clone()
+      },
+      branch,
+      base_commit: first.base_commit.clone(),
+      base_branch: None,
+      created,
+      started: None,
+      finished: None,
+      summary: None,
+      error: Some(
+        "found in the workspaces folder without a record; its changes are \
+         counted from where its clone started"
+          .into(),
+      ),
+      files_changed: None,
+      lock: None,
+      short_name: None,
+      repos: if multi { repos } else { Vec::new() },
+      session: None,
+      updated: None,
+      last_task: None,
+      adopted: true,
+    })
+  }
+
+  /// Deletes a workspace folder (clones, the copy of the record, the
+  /// helper's data). The record stays (see [`crate::registry`]).
   pub fn delete(&self, name: &str) -> Result<()> {
     let meta = self.load(name)?;
     let path = self.path(&meta.name)?;
@@ -887,6 +1694,285 @@ impl Workspaces {
   }
 }
 
+/// The instruction file in a workspace with several repositories.
+pub const INSTRUCTIONS_FILE: &str = "CHOOK.md";
+
+/// What a helper with several repositories is told about its workspace
+/// (as an instruction file of the project, see docs/memory.md).
+fn instructions(
+  name: &str,
+  project: &str,
+  repos: &[RepoSpec],
+  bases: &[(String, Option<String>)],
+) -> String {
+  let mut text = format!(
+    "# Workspace {name}\n\nThis folder holds {} git repositories of the \
+     project {project}, each a clone on the branch `{name}`:\n\n",
+    repos.len()
+  );
+  for (r, (commit, branch)) in repos.iter().zip(bases) {
+    let from = match branch {
+      Some(b) => format!("{b} at {}", commit.get(..10).unwrap_or(commit)),
+      None => format!("commit {}", commit.get(..10).unwrap_or(commit)),
+    };
+    text.push_str(&format!("- `{}/` (from {from})\n", r.name));
+  }
+  let order: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+  text.push_str(&format!(
+    "\nChange files only inside these folders; give paths with the \
+     folder, e.g. `{}/README.md`. A repository may have its own CHOOK.md \
+     or README with instructions; read it before you change it. Your \
+     changes are reviewed together and merged per repository, in this \
+     order: {}.\n",
+    order[0],
+    order.join(", ")
+  ));
+  text
+}
+
+/// The branch of a repository, or `None` when its HEAD is detached.
+fn branch_of(repo: &Path) -> Option<String> {
+  git(
+    repo,
+    Trust::Root,
+    &["symbolic-ref", "--short", "-q", "HEAD"],
+  )
+  .ok()
+  .filter(|b| !b.is_empty())
+}
+
+/// A commit id from a record: hex only, so that it can never become an
+/// option of git.
+fn check_commit(commit: &str) -> Result<()> {
+  if commit.len() < 4
+    || commit.len() > 64
+    || !commit.chars().all(|c| c.is_ascii_hexdigit())
+  {
+    bail!(
+      "`{}` is not a commit id",
+      commit.chars().take(80).collect::<String>()
+    );
+  }
+  Ok(())
+}
+
+/// Files changed in a clone since `base`.
+fn names_changed(clone: &Path, base: &str) -> Result<Vec<String>> {
+  check_commit(base)?;
+  let range = format!("{base}..HEAD");
+  let out = git(
+    clone,
+    Trust::Workspace,
+    &["diff", "--name-only", "-z", &range],
+  )?;
+  Ok(
+    out
+      .split('\0')
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+      .collect(),
+  )
+}
+
+/// `<repo>/<path>` in a workspace with several repositories, else `path`.
+fn prefixed(meta: &Meta, repo: &str, path: &str) -> String {
+  if meta.multi() {
+    format!("{repo}/{path}")
+  } else {
+    path.to_string()
+  }
+}
+
+/// `git diff --numstat -z`: one record per file; binary files have `-`.
+fn parse_numstat(text: &str) -> Vec<FileStat> {
+  let mut out = Vec::new();
+  let mut records = text.split('\0').filter(|r| !r.is_empty());
+  while let Some(record) = records.next() {
+    let mut parts = record.splitn(3, '\t');
+    let (Some(a), Some(r), Some(path)) =
+      (parts.next(), parts.next(), parts.next())
+    else {
+      continue;
+    };
+    // A rename: an empty path, then the old and the new path.
+    let path = if path.is_empty() {
+      let _old = records.next();
+      records.next().unwrap_or_default().to_string()
+    } else {
+      path.to_string()
+    };
+    out.push(FileStat {
+      path,
+      added: a.parse().ok(),
+      removed: r.parse().ok(),
+    });
+  }
+  out
+}
+
+fn merge_in_progress(repo: &Path) -> bool {
+  git(
+    repo,
+    Trust::Root,
+    &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+  )
+  .is_ok()
+}
+
+/// Files that would conflict when merging the fetched branch into the
+/// repository's HEAD, from `git merge-tree --write-tree` (git 2.38 and
+/// later); `None` when there are none, or when git cannot tell.
+fn merge_conflicts(repo: &Path) -> Option<Vec<String>> {
+  let out = git_status(
+    repo,
+    Trust::Root,
+    &[
+      "merge-tree",
+      "--write-tree",
+      "--name-only",
+      "--no-messages",
+      "-z",
+      "HEAD",
+      INCOMING,
+    ],
+  )
+  .ok()?;
+  // 1: conflicts; anything else but 0 means git could not tell.
+  if out.status.code() != Some(1) {
+    return None;
+  }
+  let text = String::from_utf8_lossy(&out.stdout);
+  let mut files: Vec<String> = text
+    .split('\0')
+    .skip(1)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
+    .collect();
+  files.dedup();
+  Some(files).filter(|f| !f.is_empty())
+}
+
+/// `git merge --no-ff` of the fetched branch, with the user's settings;
+/// aborted again when it fails. The merge commit.
+fn merge_one(repo: &Path, message: &str) -> Result<String> {
+  let out = git_status(
+    repo,
+    Trust::Root,
+    &["merge", "--no-ff", "--no-edit", "-m", message, INCOMING],
+  )?;
+  if !out.status.success() {
+    let why = failure_text("merge", &out);
+    let aborted = if merge_in_progress(repo) {
+      match git(repo, Trust::Root, &["merge", "--abort"]) {
+        Ok(_) => "the merge was aborted and the project is as before",
+        Err(_) => {
+          "aborting the merge failed too; run `git merge --abort` in the \
+           project"
+        }
+      }
+    } else {
+      "nothing was changed in the project"
+    };
+    bail!("{}; {aborted}", clip_lines(&why, 12));
+  }
+  git(repo, Trust::Root, &["rev-parse", "HEAD"])
+}
+
+/// How much room a folder takes: the sizes of its files, each file once
+/// (hard links inside the folder are counted once; links to files outside,
+/// such as the objects `git clone --local` shares with the project, count
+/// fully), symbolic links not followed. Unreadable parts are skipped.
+pub fn disk_usage(path: &Path) -> u64 {
+  let mut seen = std::collections::HashSet::new();
+  let mut total = 0u64;
+  let mut stack = vec![path.to_path_buf()];
+  while let Some(dir) = stack.pop() {
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+      continue;
+    };
+    for e in entries.flatten() {
+      let Ok(meta) = e.path().symlink_metadata() else {
+        continue;
+      };
+      if meta.is_dir() {
+        stack.push(e.path());
+      } else if meta.is_file() {
+        if !first_link(&meta, &mut seen) {
+          continue;
+        }
+        total += meta.len();
+      }
+    }
+  }
+  total
+}
+
+#[cfg(unix)]
+fn first_link(
+  meta: &std::fs::Metadata,
+  seen: &mut std::collections::HashSet<(u64, u64)>,
+) -> bool {
+  use std::os::unix::fs::MetadataExt;
+  meta.nlink() < 2 || seen.insert((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn first_link(
+  _meta: &std::fs::Metadata,
+  _seen: &mut std::collections::HashSet<(u64, u64)>,
+) -> bool {
+  true
+}
+
+/// `812 B`, `4.1 KB`, `12 MB`, `1.2 GB`.
+pub fn human_size(bytes: u64) -> String {
+  const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+  if bytes < 1000 {
+    return format!("{bytes} B");
+  }
+  let mut value = bytes as f64 / 1000.0;
+  let mut unit = 0;
+  while value >= 1000.0 && unit < UNITS.len() - 1 {
+    value /= 1000.0;
+    unit += 1;
+  }
+  if value < 10.0 {
+    format!("{value:.1} {}", UNITS[unit])
+  } else {
+    format!("{value:.0} {}", UNITS[unit])
+  }
+}
+
+/// Lines added and removed in one file; `None` for a binary file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileStat {
+  pub path: String,
+  #[serde(default)]
+  pub added: Option<usize>,
+  #[serde(default)]
+  pub removed: Option<usize>,
+}
+
+/// The changes of one repository of a workspace.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RepoDiff {
+  pub repo: String,
+  pub files: Vec<String>,
+  #[serde(default)]
+  pub file_stats: Vec<FileStat>,
+  pub stat: String,
+  pub patch: String,
+  pub added: usize,
+  pub removed: usize,
+  #[serde(default)]
+  pub ahead: Option<u64>,
+  #[serde(default)]
+  pub behind: Option<u64>,
+  /// The merge commit, when this repository was merged already.
+  #[serde(default)]
+  pub merged: Option<String>,
+}
+
 /// Changes of a workspace.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Diff {
@@ -895,14 +1981,35 @@ pub struct Diff {
   pub patch: String,
   pub added: usize,
   pub removed: usize,
+  /// Per repository, in merge order.
+  #[serde(default)]
+  pub repos: Vec<RepoDiff>,
+}
+
+/// One repository merged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepoMerged {
+  pub repo: String,
+  pub commit: String,
+  pub branch: Option<String>,
+  pub files: usize,
 }
 
 /// A successful merge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Merged {
+  /// The last merge commit.
   pub commit: String,
+  /// The branch of the first repository merged.
   pub branch: Option<String>,
   pub files: usize,
+  /// Each repository merged, in order.
+  #[serde(default)]
+  pub repos: Vec<RepoMerged>,
+  /// Why the next repository could not be merged; the ones after it
+  /// were not tried.
+  #[serde(default)]
+  pub failed: Option<String>,
 }
 
 /// `a`, `a and b`, `a, b and 3 more`.
@@ -1249,7 +2356,7 @@ mod tests {
     assert!(err.contains("the merge was aborted"), "{err}");
     assert_eq!(tgit(&f.ws.root, &["rev-parse", "HEAD"]), before);
     assert_eq!(tgit(&f.ws.root, &["status", "--porcelain"]), "");
-    assert!(!f.ws.merge_in_progress());
+    assert!(!merge_in_progress(&f.ws.root));
   }
 
   #[test]
@@ -1314,5 +2421,471 @@ mod tests {
     assert_eq!(list_files(&files(2)), "`f0` and `f1`");
     assert_eq!(list_files(&files(3)), "`f0`, `f1` and `f2`");
     assert_eq!(list_files(&files(5)), "`f0`, `f1`, `f2` and 2 more");
+  }
+}
+
+#[cfg(test)]
+mod multi_tests {
+  use super::*;
+
+  fn tgit(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+      .arg("-C")
+      .arg(dir)
+      .args(args)
+      .env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+      )
+      .env("GIT_CONFIG_NOSYSTEM", "1")
+      .output()
+      .expect("git");
+    assert!(
+      out.status.success(),
+      "git {args:?}: {}",
+      String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+  }
+
+  fn repo(dir: &Path, file: &str, text: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    tgit(dir, &["init", "-q", "-b", "main"]);
+    tgit(dir, &["config", "user.name", "Test Person"]);
+    tgit(dir, &["config", "user.email", "test@example.com"]);
+    tgit(dir, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join(file), text).unwrap();
+    tgit(dir, &["add", "-A"]);
+    tgit(dir, &["commit", "-q", "-m", "initial"]);
+  }
+
+  struct Multi {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    ws: Workspaces,
+  }
+
+  /// A folder `shop` holding the repositories `api` and `web`, merged in
+  /// the order `order` (default: by name).
+  fn multi(order: &[&str]) -> Multi {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("shop");
+    repo(&root.join("api"), "lib.rs", "pub fn price() -> u32 { 1 }\n");
+    repo(&root.join("web"), "index.html", "<p>price</p>\n");
+    let root = std::fs::canonicalize(&root).unwrap();
+    let order: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+    let repos = repo_set(&root, &[], &order).unwrap();
+    let ws =
+      Workspaces::open_with(&root, &tmp.path().join("ws"), repos).unwrap();
+    Multi {
+      _tmp: tmp,
+      root,
+      ws,
+    }
+  }
+
+  fn edit(m: &Multi, meta: &Meta, repo: &str, file: &str, text: &str) {
+    let clone = m.ws.clone_path(meta, repo).unwrap();
+    std::fs::write(clone.join(file), text).unwrap();
+  }
+
+  #[test]
+  fn repo_sets_come_from_the_folder_the_config_and_the_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    // A folder of repositories: each one directly in it, by name.
+    let shop = base.join("shop");
+    repo(&shop.join("web"), "a", "a\n");
+    repo(&shop.join("api"), "a", "a\n");
+    std::fs::create_dir_all(shop.join("notes")).unwrap();
+    let names = |r: &[RepoSpec]| -> Vec<String> {
+      r.iter().map(|r| r.name.clone()).collect()
+    };
+    assert_eq!(names(&repo_set(&shop, &[], &[]).unwrap()), ["api", "web"]);
+    assert_eq!(
+      names(&repo_set(&shop, &[], &["web".into()]).unwrap()),
+      ["web", "api"]
+    );
+    // A repository with a sibling named in its config comes first.
+    let app = base.join("app");
+    repo(&app, "a", "a\n");
+    repo(&base.join("Lib Core"), "a", "a\n");
+    let set = repo_set(&app, &["../Lib Core".into()], &[]).unwrap();
+    assert_eq!(names(&set), ["app", "lib-core"]);
+    assert_eq!(set[1].path, base.join("Lib Core"));
+    let set =
+      repo_set(&app, &["../Lib Core".into()], &["lib-core".into()]).unwrap();
+    assert_eq!(names(&set), ["lib-core", "app"]);
+    // A plain repository: just itself.
+    assert_eq!(names(&repo_set(&app, &[], &[]).unwrap()), ["app"]);
+    // What a project file may not name.
+    for bad in ["/etc", "~/x", "../../x", "a/../../x", "..", "../a/b", ""] {
+      let err = repo_set(&app, &[bad.into()], &[]).unwrap_err().to_string();
+      assert!(
+        err.contains("must be") || err.contains("does not exist"),
+        "{bad}: {err}"
+      );
+    }
+    let err = repo_set(&app, &["../shop".into()], &[])
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("not a git repository"), "{err}");
+    let err = repo_set(&app, &[], &["nope".into()])
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("`nope`"), "{err}");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let err = repo_set(&empty, &[], &[]).unwrap_err().to_string();
+    assert!(err.contains("not the top of a git repository"), "{err}");
+    // Two folders that would get the same name.
+    repo(&shop.join("API"), "a", "a\n");
+    if std::fs::canonicalize(shop.join("API")).unwrap()
+      != std::fs::canonicalize(shop.join("api")).unwrap()
+    {
+      let err = repo_set(&shop, &[], &[]).unwrap_err().to_string();
+      assert!(err.contains("both be called `api`"), "{err}");
+    }
+  }
+
+  #[test]
+  fn a_workspace_holds_one_clone_per_repository_on_one_branch() {
+    let m = multi(&[]);
+    assert!(m.ws.multi());
+    let meta = m.ws.create("Show the price", Some("price")).unwrap();
+    assert_eq!(meta.name, "shop-price");
+    assert!(meta.multi());
+    let names: Vec<&str> = meta.repos.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["api", "web"]);
+    let folder = m.ws.path(&meta.name).unwrap();
+    assert_eq!(m.ws.helper_root(&meta).unwrap(), folder);
+    for r in &meta.repos {
+      let clone = folder.join(&r.name);
+      assert!(clone.join(".git").is_dir(), "{}", r.name);
+      assert_eq!(
+        tgit(&clone, &["symbolic-ref", "--short", "HEAD"]),
+        "shop-price"
+      );
+      assert_eq!(r.base_commit, tgit(&r.source, &["rev-parse", "HEAD"]));
+      assert_eq!(r.base_branch.as_deref(), Some("main"));
+    }
+    let guide =
+      std::fs::read_to_string(folder.join(INSTRUCTIONS_FILE)).unwrap();
+    assert!(
+      guide.contains("`api/`") && guide.contains("`web/`"),
+      "{guide}"
+    );
+    assert!(guide.contains("in this order: api, web"), "{guide}");
+    // Only the repositories asked for.
+    let one = m
+      .ws
+      .create_in("web only", Some("web"), Some(&["web".to_string()]))
+      .unwrap();
+    assert_eq!(one.repos.len(), 1);
+    assert!(!m.ws.path(&one.name).unwrap().join("api").exists());
+    let err = m
+      .ws
+      .create_in("x", None, Some(&["db".to_string()]))
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("not a repository of this project"), "{err}");
+  }
+
+  #[test]
+  fn changes_are_committed_and_diffed_per_repository() {
+    let m = multi(&[]);
+    let meta = m.ws.create("price", None).unwrap();
+    edit(&m, &meta, "api", "lib.rs", "pub fn price() -> u32 { 2 }\n");
+    edit(&m, &meta, "web", "index.html", "<p>price: 2</p>\n");
+    edit(&m, &meta, "web", "new.css", "p {}\n");
+    assert!(m.ws.commit_changes(&meta, "price").unwrap());
+    let d = m.ws.diff(&meta).unwrap();
+    assert_eq!(d.files, ["api/lib.rs", "web/index.html", "web/new.css"]);
+    assert_eq!((d.added, d.removed), (3, 2));
+    assert_eq!(d.repos.len(), 2);
+    assert_eq!(d.repos[1].files, ["web/index.html", "web/new.css"]);
+    assert_eq!(d.repos[0].ahead, Some(1));
+    assert_eq!(d.repos[0].behind, Some(0));
+    assert!(
+      d.patch.starts_with("# repository api (1 file, +1 -1)"),
+      "{}",
+      d.patch
+    );
+    assert!(
+      d.patch
+        .contains("diff --git a/web/index.html b/web/index.html")
+    );
+    assert!(d.patch.contains("+++ b/api/lib.rs"), "{}", d.patch);
+    let stats = &d.repos[1].file_stats;
+    assert_eq!(stats[1].path, "web/new.css");
+    assert_eq!((stats[1].added, stats[1].removed), (Some(1), Some(0)));
+    // The project moves on: one commit behind in web.
+    std::fs::write(m.root.join("web/other.txt"), "x\n").unwrap();
+    tgit(&m.root.join("web"), &["add", "-A"]);
+    tgit(&m.root.join("web"), &["commit", "-q", "-m", "user"]);
+    let web = meta.repos[1].clone();
+    assert_eq!(m.ws.ahead_behind(&meta, &web), (Some(1), Some(1)));
+  }
+
+  #[test]
+  fn merges_go_in_the_configured_order_into_every_repository() {
+    let m = multi(&["web", "api"]);
+    let mut meta = m.ws.create("price", None).unwrap();
+    meta.model = Some("m".into());
+    edit(&m, &meta, "api", "lib.rs", "pub fn price() -> u32 { 2 }\n");
+    edit(&m, &meta, "web", "index.html", "<p>price: 2</p>\n");
+    m.ws.commit_changes(&meta, "price").unwrap();
+    let merged = m.ws.merge(&meta).unwrap();
+    assert!(merged.failed.is_none());
+    let order: Vec<&str> =
+      merged.repos.iter().map(|r| r.repo.as_str()).collect();
+    assert_eq!(order, ["web", "api"]);
+    for (repo, file, text) in [
+      ("api", "lib.rs", "pub fn price() -> u32 { 2 }\n"),
+      ("web", "index.html", "<p>price: 2</p>\n"),
+    ] {
+      let dir = m.root.join(repo);
+      assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), text);
+      assert_eq!(
+        tgit(&dir, &["log", "-1", "--format=%s"]),
+        "Merge chook helper shop-price"
+      );
+      assert_eq!(
+        tgit(&dir, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main"
+      );
+    }
+  }
+
+  #[test]
+  fn nothing_is_merged_when_one_repository_is_not_ready() {
+    let m = multi(&[]);
+    let mut meta = m.ws.create("price", None).unwrap();
+    meta.model = Some("m".into());
+    edit(&m, &meta, "api", "lib.rs", "pub fn price() -> u32 { 2 }\n");
+    edit(&m, &meta, "web", "index.html", "<p>price: 2</p>\n");
+    m.ws.commit_changes(&meta, "price").unwrap();
+    let api_before = tgit(&m.root.join("api"), &["rev-parse", "HEAD"]);
+    // web, merged second, has the file open in the user's editor.
+    std::fs::write(m.root.join("web/index.html"), "unsaved\n").unwrap();
+    let err = format!("{:#}", m.ws.merge(&meta).unwrap_err());
+    assert!(err.starts_with("in web: not merged"), "{err}");
+    assert_eq!(
+      tgit(&m.root.join("api"), &["rev-parse", "HEAD"]),
+      api_before
+    );
+    tgit(&m.root.join("web"), &["checkout", "--", "index.html"]);
+    // A conflict in web is found before api is merged too.
+    std::fs::write(m.root.join("web/index.html"), "<p>cost</p>\n").unwrap();
+    tgit(&m.root.join("web"), &["commit", "-q", "-am", "user"]);
+    let err = format!("{:#}", m.ws.merge(&meta).unwrap_err());
+    assert!(
+      err.contains("in web: not merged: the changes conflict"),
+      "{err}"
+    );
+    assert!(err.contains("`index.html`"), "{err}");
+    assert_eq!(
+      tgit(&m.root.join("api"), &["rev-parse", "HEAD"]),
+      api_before
+    );
+    for repo in ["api", "web"] {
+      let dir = m.root.join(repo);
+      assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+      assert!(!merge_in_progress(&dir));
+      assert_eq!(
+        tgit(&dir, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main"
+      );
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn a_merge_that_fails_late_stops_there_and_can_be_finished() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = multi(&[]);
+    let mut meta = m.ws.create("price", None).unwrap();
+    meta.model = Some("m".into());
+    edit(&m, &meta, "api", "lib.rs", "pub fn price() -> u32 { 2 }\n");
+    edit(&m, &meta, "web", "index.html", "<p>price: 2</p>\n");
+    m.ws.commit_changes(&meta, "price").unwrap();
+    // The user's own hook in web refuses the merge commit.
+    let hook = m.root.join("web/.git/hooks/pre-merge-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho no merges today >&2\nexit 1\n")
+      .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+      .unwrap();
+    let merged = m.ws.merge(&meta).unwrap();
+    assert_eq!(merged.repos.len(), 1);
+    assert_eq!(merged.repos[0].repo, "api");
+    let failed = merged.failed.clone().unwrap();
+    assert!(failed.starts_with("in web: "), "{failed}");
+    assert!(failed.contains("the merge was aborted"), "{failed}");
+    let web = m.root.join("web");
+    assert_eq!(tgit(&web, &["status", "--porcelain"]), "");
+    assert_eq!(tgit(&web, &["log", "-1", "--format=%s"]), "initial");
+    // Recorded as the supervisor does; the rest is merged later.
+    meta.repos[0].merged = Some(merged.repos[0].commit.clone());
+    let left = m.ws.diff(&meta).unwrap();
+    assert_eq!(left.files, ["web/index.html"]);
+    std::fs::remove_file(&hook).unwrap();
+    let rest = m.ws.merge(&meta).unwrap();
+    assert!(rest.failed.is_none());
+    let order: Vec<&str> = rest.repos.iter().map(|r| r.repo.as_str()).collect();
+    assert_eq!(order, ["web"]);
+    assert_eq!(
+      tgit(&web, &["log", "-1", "--format=%s"]),
+      "Merge chook helper shop-price"
+    );
+    meta.repos[1].merged = Some(rest.repos[0].commit.clone());
+    let err = m.ws.merge(&meta).unwrap_err().to_string();
+    assert!(err.contains("merged already"), "{err}");
+  }
+
+  #[test]
+  fn records_outlive_the_session_and_record_drops() {
+    let m = multi(&[]);
+    let mut meta = m.ws.create("price", None).unwrap();
+    meta.session = Some("conv-1".into());
+    // Created cannot become done without running.
+    meta.state = State::Done;
+    let err = m.ws.save(&meta).unwrap_err().to_string();
+    assert!(err.contains("cannot go from created to done"), "{err}");
+    for state in [State::Queued, State::Running, State::Done] {
+      meta.state = state;
+      m.ws.save(&meta).unwrap();
+    }
+    // A new chook session opens the same folder.
+    let again =
+      Workspaces::open_with(&m.root, &m.ws.dir, m.ws.repos.clone()).unwrap();
+    let loaded = again.load(&meta.name).unwrap();
+    assert_eq!(loaded.state, State::Done);
+    assert_eq!(loaded.session.as_deref(), Some("conv-1"));
+    assert!(loaded.updated.is_some());
+    assert_eq!(loaded.repos, meta.repos);
+    // The copy in the folder says the same.
+    let copy =
+      read_meta(&m.ws.path(&meta.name).unwrap().join(META_FILE)).unwrap();
+    assert_eq!(copy.state, State::Done);
+    // Dropping deletes the folder; the record stays, as dropped.
+    again.delete(&meta.name).unwrap();
+    let mut gone = again.load(&meta.name).unwrap();
+    gone.state = State::Dropped;
+    again.save(&gone).unwrap();
+    assert!(!again.path(&meta.name).unwrap().exists());
+    assert!(again.list().is_empty());
+    assert_eq!(again.list_all().len(), 1);
+    // Its name is not given out again while the record is there.
+    let next = again.create("price", None).unwrap();
+    assert_eq!(next.name, "shop-price-2");
+  }
+
+  #[test]
+  fn leftovers_without_a_record_are_adopted_after_checks() {
+    let m = multi(&[]);
+    let meta = m.ws.create("price", None).unwrap();
+    let folder = m.ws.path(&meta.name).unwrap();
+    // As an older chook left it: the copy, no record, still "running".
+    let mut old = meta.clone();
+    old.state = State::Running;
+    old.repos[0].source = PathBuf::from("/somewhere/else");
+    write_meta(&folder.join(META_FILE), &old).unwrap();
+    m.ws.registry().remove(&meta.name).unwrap();
+    assert!(m.ws.list().is_empty());
+    assert_eq!(m.ws.adopt(), std::slice::from_ref(&meta.name));
+    let adopted = m.ws.load(&meta.name).unwrap();
+    assert!(adopted.adopted);
+    assert_eq!(adopted.state, State::Interrupted);
+    // Where a repository is comes from the project, not from the file.
+    assert_eq!(adopted.repos[0].source, m.root.join("api"));
+    assert!(m.ws.adopt().is_empty(), "only once");
+
+    // A copy that would smuggle an option into git is refused.
+    let bad = m.ws.create("bad", None).unwrap();
+    let bad_folder = m.ws.path(&bad.name).unwrap();
+    let mut evil = bad.clone();
+    evil.repos[1].base_commit = "--output=/tmp/x".into();
+    write_meta(&bad_folder.join(META_FILE), &evil).unwrap();
+    m.ws.registry().remove(&bad.name).unwrap();
+    // Without a sound copy it is recognised by its clones instead.
+    let found = m.ws.adopt();
+    assert_eq!(found, std::slice::from_ref(&bad.name));
+    let rec = m.ws.load(&bad.name).unwrap();
+    assert_eq!(rec.repos[1].base_commit, bad.repos[1].base_commit);
+    assert!(rec.task.contains("without a record"), "{}", rec.task);
+    assert_eq!(rec.branch, bad.name);
+
+    // A folder with clones of something else is left alone.
+    let stray = m.ws.dir.join("stray-thing");
+    repo(&stray.join("api"), "x", "x\n");
+    assert!(m.ws.adopt().is_empty());
+    assert!(m.ws.registry().get("stray-thing").is_none());
+  }
+
+  #[test]
+  fn states_change_only_along_the_life_of_a_workspace() {
+    use State::*;
+    for (from, to) in [
+      (Created, Queued),
+      (Queued, Running),
+      (Running, Done),
+      (Running, Timeout),
+      (Done, Merged),
+      (Done, Queued),
+      (Interrupted, Queued),
+      (Failed, Dropped),
+      (Merged, Dropped),
+    ] {
+      assert!(from.can_become(to), "{from:?} -> {to:?}");
+    }
+    for (from, to) in [
+      (Running, Merged),
+      (Running, Dropped),
+      (Queued, Dropped),
+      (Merged, Queued),
+      (Merged, Done),
+      (Dropped, Queued),
+      (Dropped, Created),
+      (Done, Running),
+    ] {
+      assert!(!from.can_become(to), "{from:?} -> {to:?}");
+    }
+    assert!(Done.finished() && Interrupted.finished());
+    assert!(!Merged.finished() && !Running.finished() && !Dropped.finished());
+  }
+
+  #[test]
+  fn disk_usage_counts_each_file_once_and_follows_no_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("w");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a"), vec![0u8; 1000]).unwrap();
+    std::fs::write(dir.join("sub/b"), vec![0u8; 250]).unwrap();
+    assert_eq!(disk_usage(&dir), 1250);
+    let outside = tmp.path().join("big");
+    std::fs::write(&outside, vec![0u8; 100_000]).unwrap();
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+      std::os::unix::fs::symlink(tmp.path(), dir.join("up")).unwrap();
+      std::fs::hard_link(dir.join("a"), dir.join("a2")).unwrap();
+      assert_eq!(disk_usage(&dir), 1250, "links not followed, a once");
+    }
+    assert_eq!(disk_usage(&tmp.path().join("missing")), 0);
+    assert_eq!(human_size(812), "812 B");
+    assert_eq!(human_size(4_100), "4.1 KB");
+    assert_eq!(human_size(12_400_000), "12 MB");
+    assert_eq!(human_size(1_250_000_000), "1.2 GB");
+  }
+
+  #[test]
+  fn numstat_records_parse_with_renames_and_binaries() {
+    let text = "3\t1\tsrc/a.rs\0-\t-\timg.png\0\
+                0\t0\t\0old.txt\0new.txt\0";
+    let stats = parse_numstat(text);
+    assert_eq!(stats.len(), 3);
+    assert_eq!(stats[0].added, Some(3));
+    assert_eq!(stats[1].added, None);
+    assert_eq!(stats[2].path, "new.txt");
   }
 }

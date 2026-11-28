@@ -191,6 +191,7 @@ impl Engine {
       notes: intro,
     });
     st.publish_status();
+    st.note_session();
     let task = tokio::spawn(async move {
       while let Some(job) = rx.recv().await {
         job(&mut st).await;
@@ -519,9 +520,18 @@ impl Engine {
   pub fn editor_access(
     &self,
   ) -> impl Future<Output = Result<EditorAccess>> + Send + 'static {
-    self.call_sync(|st| match &st.session.agent {
+    self.program_access("editor")
+  }
+
+  /// What a client needs to start `program` (`editor`, `shell`): whether
+  /// `[sandbox] exec` lists it, and what the `exec` rules say.
+  pub fn program_access(
+    &self,
+    program: &'static str,
+  ) -> impl Future<Output = Result<EditorAccess>> + Send + 'static {
+    self.call_sync(move |st| match &st.session.agent {
       Some(a) => {
-        let v = a.decide(Class::Exec, &Subject::Name("editor"));
+        let v = a.decide(Class::Exec, &Subject::Name(program));
         EditorAccess {
           exec: a.exec.clone(),
           policy: Some((v.policy, v.why())),
@@ -532,7 +542,7 @@ impl Engine {
         exec: config::current_or_first_file_config()
           .ok()
           .and_then(|f| f.sandbox.and_then(|s| s.exec))
-          .unwrap_or_else(|| config::EXEC_PROGRAMS.map(String::from).to_vec()),
+          .unwrap_or_else(|| config::DEFAULT_EXEC.map(String::from).to_vec()),
         policy: None,
         locked: false,
       },
@@ -736,6 +746,157 @@ impl Engine {
     Ok(events.iter().skip(skip).cloned().collect())
   }
 
+  /// Every helper workspace of the project, also from earlier sessions
+  /// and dropped ones, with what the workspace manager shows
+  /// (`workspaces/list`, `/workspaces`).
+  pub fn list_workspaces(&self) -> Result<p::WorkspaceList> {
+    let Some(h) = &self.shared.helpers else {
+      return Ok(p::WorkspaceList {
+        unavailable: self.shared.helpers_error.clone(),
+        ..p::WorkspaceList::default()
+      });
+    };
+    h.report_finished();
+    let mine = h.session_names();
+    let workspaces = h
+      .inspect(None, false)?
+      .iter()
+      .map(|d| {
+        let this = mine.contains(&d.info.meta.name);
+        crate::proto::workspace_info(d, this, false)
+      })
+      .collect();
+    Ok(p::WorkspaceList {
+      workspaces,
+      unavailable: None,
+      workspaces_dir: Some(h.workspaces_dir.display().to_string()),
+      repos: h.repos.clone(),
+    })
+  }
+
+  /// One workspace (workspace or short name) with its changed files and
+  /// its helper's final answer (`workspaces/get`).
+  pub fn workspace(&self, name: &str) -> Result<p::WorkspaceInfo> {
+    let h = self.helpers()?;
+    let workspace = h.resolve_any(name);
+    crate::workspace::validate_name(&workspace)?;
+    let d = h
+      .inspect(Some(&workspace), true)?
+      .into_iter()
+      .next()
+      .ok_or_else(|| anyhow!("there is no workspace named `{name}`"))?;
+    let this = h.session_names().contains(&workspace);
+    Ok(crate::proto::workspace_info(&d, this, true))
+  }
+
+  /// [`Engine::merge_helper`] for any workspace of the project, also one
+  /// of an earlier session (`workspaces/merge`).
+  pub fn merge_workspace(
+    &self,
+    name: String,
+  ) -> impl Future<Output = Result<String>> + Send + 'static {
+    let resolved = match self.helpers() {
+      Ok(h) => h.resolve_any(&name),
+      Err(_) => name,
+    };
+    self.merge_helper(resolved)
+  }
+
+  /// [`Engine::drop_helper`] for any workspace of the project
+  /// (`workspaces/drop`): its folder and the memory notes it kept. The
+  /// client asks first.
+  pub fn drop_workspace(&self, name: &str) -> Result<Changed> {
+    let resolved = self.helpers()?.resolve_any(name);
+    self.drop_helper(&resolved)
+  }
+
+  /// A new short name for any workspace of the project
+  /// (`workspaces/rename`).
+  pub fn rename_workspace(
+    &self,
+    name: &str,
+    new_name: &str,
+  ) -> Result<Changed> {
+    let h = self.helpers()?;
+    let workspace = h.resolve_any(name);
+    let (workspace, old) = h.rename_workspace(&workspace, new_name)?;
+    let was = old.unwrap_or(workspace);
+    Ok(Changed::note(format!(
+      "workspace {was} is now called {}",
+      new_name.trim()
+    )))
+  }
+
+  /// Drops every merged workspace (folder and memory notes) and forgets
+  /// the dropped ones (`workspaces/prune`). The client asks first.
+  pub fn prune_workspaces(&self) -> Result<p::WorkspacePruned> {
+    let h = self.helpers()?;
+    let (dropped, removed) = h.prune()?;
+    let mut changed = Changed::default();
+    let mut notes = 0;
+    for name in &dropped {
+      if let Some(m) = self.shared.memory.as_ref().filter(|m| m.is_on()) {
+        let ws = m.helper_workspace(name, &h.workspaces_dir);
+        if let Some(mut mem) = m.lock() {
+          match mem.drop_workspace(&ws) {
+            Ok(n) => notes += n,
+            Err(e) => {
+              changed = changed.and(
+                NoticeKind::Warning,
+                format!("could not delete the memory notes of {name}: {e:#}"),
+              )
+            }
+          }
+        }
+      }
+    }
+    let forgotten = removed.iter().filter(|n| !dropped.contains(n)).count();
+    let mut text = match (dropped.len(), forgotten) {
+      (0, 0) => "nothing to prune".to_string(),
+      (d, 0) => format!("deleted {d} merged workspace{}", plural(d)),
+      (0, f) => format!("forgot {f} dropped workspace{}", plural(f)),
+      (d, f) => format!(
+        "deleted {d} merged workspace{} and forgot {f} dropped one{}",
+        plural(d),
+        plural(f)
+      ),
+    };
+    if notes > 0 {
+      text.push_str(&format!(" ({notes} memory note{})", plural(notes)));
+    }
+    let mut notices = Changed::note(text).notices;
+    notices.extend(changed.notices);
+    Ok(p::WorkspacePruned {
+      dropped,
+      removed,
+      notices,
+    })
+  }
+
+  /// A new turn of a finished helper in its workspace, continuing its
+  /// conversation (`workspaces/resume`); it is a helper of this session
+  /// from now on.
+  pub fn resume_workspace(
+    &self,
+    name: &str,
+    text: &str,
+    model: Option<String>,
+  ) -> Result<Changed> {
+    let h = self.helpers()?;
+    let workspace = h.resume(name, text, model)?;
+    Ok(Changed::note(format!(
+      "{} is working again in {workspace}",
+      h.display_name(&workspace)
+    )))
+  }
+
+  /// The user's shell in a workspace's folder, on the terminal (the
+  /// supervisor starts it; the client gives it the terminal and checks
+  /// [`Engine::program_access`] first). Its folder.
+  pub fn workspace_shell(&self, name: &str) -> Result<PathBuf> {
+    self.helpers()?.shell(name)
+  }
+
   /// The session's memory; an error in a chat without file tools.
   fn memory(&self) -> Result<&Arc<SessionMemory>> {
     self.shared.memory.as_ref().ok_or_else(|| {
@@ -877,6 +1038,10 @@ impl Engine {
   pub fn shutdown(&self) -> impl Future<Output = Result<()>> + Send + 'static {
     self.call_sync(|st| st.stop())
   }
+}
+
+fn plural(n: usize) -> &'static str {
+  if n == 1 { "" } else { "s" }
 }
 
 /// Stores helper events for [`Engine::helper_events`] and passes
@@ -1174,6 +1339,13 @@ impl State {
     }
   }
 
+  /// Tells the helpers which conversation they come from.
+  fn note_session(&self) {
+    if let Some(h) = &self.shared.helpers {
+      h.set_session(self.conv.id.clone());
+    }
+  }
+
   fn save(&mut self) {
     let Some(store) = &self.store else { return };
     self.conv.model = self.session.model.clone();
@@ -1321,6 +1493,13 @@ impl State {
         Entry::tool_calls(turn.content, &model, calls.clone())
           .with_blocks(turn.blocks),
       );
+      // A helper's workspace records the conversation it came from, which
+      // gets its id when it is first saved.
+      if self.conv.id.is_none() && calls.iter().any(|c| c.name == "spawn_agent")
+      {
+        self.save();
+      }
+      self.note_session();
       let ran = match self
         .session
         .agent
@@ -1488,6 +1667,7 @@ impl State {
 
   /// Reports the (new or resumed) conversation.
   fn started(&self, resumed: bool, notes: Vec<String>) {
+    self.note_session();
     self.shared.sink.emit(Event::SessionStarted {
       id: self.conv.id.clone(),
       title: self.conv.title.clone(),

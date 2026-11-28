@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "name": {
+      "description": "Workspace name, or a short name.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "WorkspaceParams",
+  "type": "object"
+}

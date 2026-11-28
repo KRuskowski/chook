@@ -345,6 +345,26 @@ impl Agent {
     s.perms.decide(s.mode, s.origin, class, subject)
   }
 
+  /// Decides a helper call by its name and, for a helper with several
+  /// repositories, `<name>@<repo>` for each (see
+  /// [`crate::permissions::Permissions::decide_any`]).
+  pub fn decide_helper(
+    &self,
+    class: Class,
+    name: &str,
+    repos: &[String],
+  ) -> Verdict {
+    let parts: Vec<String> =
+      repos.iter().map(|r| format!("{name}@{r}")).collect();
+    let mut subjects = Vec::new();
+    if !name.is_empty() {
+      subjects.push(Subject::Name(name));
+    }
+    subjects.extend(parts.iter().map(|p| Subject::Name(p.as_str())));
+    let s = self.state();
+    s.perms.decide_any(s.mode, s.origin, class, &subjects)
+  }
+
   /// The rows of the `/permissions` dialog.
   pub fn class_rows(&self) -> Vec<ClassRow> {
     let s = self.state();
@@ -1160,12 +1180,25 @@ impl Agent {
       return result;
     }
     if call.name == "spawn_agent" {
-      let subject = if name.is_empty() {
-        Subject::None
-      } else {
-        Subject::Name(&name)
+      let h = self.helpers.as_ref().expect("checked above");
+      let repos: Vec<String> = match args["repos"].as_array() {
+        Some(list) if !list.is_empty() && h.repos.len() > 1 => list
+          .iter()
+          .filter_map(|v| v.as_str().map(str::to_string))
+          .collect(),
+        _ if h.repos.len() > 1 => h.repos.clone(),
+        _ => Vec::new(),
       };
-      let v = self.decide(Class::Spawn, &subject);
+      let v = if repos.is_empty() {
+        let subject = if name.is_empty() {
+          Subject::None
+        } else {
+          Subject::Name(&name)
+        };
+        self.decide(Class::Spawn, &subject)
+      } else {
+        self.decide_helper(Class::Spawn, &name, &repos)
+      };
       self.sandbox.set_decision(Some(audit_decision(&v, None)));
       let paths = vec![name.clone()];
       match v.policy {
@@ -1185,7 +1218,14 @@ impl Agent {
         }
         Policy::Ask => {
           let task = args["task"].as_str().unwrap_or("").trim().to_string();
-          let summary = "Start a helper agent with this task:".to_string();
+          let summary = if repos.is_empty() {
+            "Start a helper agent with this task:".to_string()
+          } else {
+            format!(
+              "Start a helper agent with copies of {} and this task:",
+              repos.join(", ")
+            )
+          };
           let pending = Pending {
             title: "spawn_agent",
             summary: &summary,
@@ -1514,12 +1554,49 @@ impl Agent {
       task.fail(&first_line(&text));
       return (text, false);
     }
+    // With several repositories, rules for each repository count too
+    // (`merge:*@api`).
+    let changed: Vec<String> = d
+      .diff
+      .repos
+      .iter()
+      .filter(|r| !r.files.is_empty() && r.merged.is_none())
+      .map(|r| r.repo.clone())
+      .collect();
+    let v = if d.multi && !by_user {
+      let v = self.decide_helper(Class::Merge, name, &changed);
+      self.sandbox.set_decision(Some(audit_decision(&v, None)));
+      if v.policy == Policy::Deny {
+        let text = self.refusal("request_merge", Class::Merge, &v);
+        task.fail(&format!("{name}: not merged, {}", first_line(&text)));
+        self.sandbox.record(
+          "request_merge",
+          vec![name.to_string()],
+          audit::Outcome::Denied,
+          Some(&text),
+        );
+        return (text, false);
+      }
+      v
+    } else {
+      v
+    };
     drop(task);
     let files = d.diff.files.len();
-    let into = d
-      .into
-      .clone()
-      .unwrap_or_else(|| "the current commit".to_string());
+    let into = if d.multi {
+      d.into_repos
+        .iter()
+        .filter(|(r, _)| changed.contains(r))
+        .map(|(r, b)| {
+          format!("{r} ({})", b.as_deref().unwrap_or("the current commit"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+    } else {
+      d.into
+        .clone()
+        .unwrap_or_else(|| "the current commit".to_string())
+    };
     let summary = format!(
       "Merge helper {name} into {into} ({files} file{}, +{} -{})",
       if files == 1 { "" } else { "s" },
@@ -1561,7 +1638,55 @@ impl Agent {
           Task::step(&self.events, "request_merge", &format!("merging {name}"));
         let h = self.helpers.as_ref().expect("checked above");
         match h.merge(name) {
-          Ok((commit, branch, files)) => {
+          Ok(m) if d.multi => {
+            record(&self.sandbox, audit::Outcome::Approved, None);
+            let parts: Vec<String> = m
+              .repos
+              .iter()
+              .map(|r| {
+                format!(
+                  "{} into {} ({})",
+                  r.repo,
+                  r.branch.as_deref().unwrap_or("the current commit"),
+                  r.commit.get(..10).unwrap_or(&r.commit)
+                )
+              })
+              .collect();
+            let line = format!("merged {name}: {}", parts.join(", "));
+            let mut text = format!(
+              "Merged `{name}`: {} ({} file{}).",
+              parts.join(", "),
+              m.files,
+              if m.files == 1 { "" } else { "s" }
+            );
+            match &m.failed {
+              None => {
+                task.finish(Outcome::Done, None, Some(&line));
+                text.push_str(&format!(
+                  " Its workspace stays until the user drops it (/drop \
+                   {name})."
+                ));
+                if let Some(kept) = self.offer_workspace_notes(&d.workspace) {
+                  text.push(' ');
+                  text.push_str(&kept);
+                }
+              }
+              Some(why) => {
+                task.finish(Outcome::Failed, None, Some(&line));
+                let rest = format!(
+                  "Not merged: {why}. The repositories after it were not \
+                   merged either; merge `{name}` again once that is fixed \
+                   to merge the rest."
+                );
+                self.events.notice(NoticeKind::Warning, &rest);
+                text.push(' ');
+                text.push_str(&rest);
+              }
+            }
+            (text, false)
+          }
+          Ok(m) => {
+            let (commit, branch, files) = (m.commit, m.branch, m.files);
             record(&self.sandbox, audit::Outcome::Approved, None);
             let into = branch.unwrap_or_else(|| "the current commit".into());
             let short = commit.get(..10).unwrap_or(&commit);

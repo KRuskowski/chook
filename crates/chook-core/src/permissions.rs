@@ -443,7 +443,13 @@ impl Rule {
       (Pattern::Absolute(m), Subject::Path { abs, .. }) => {
         matches_or_ancestor(m, &slashed(abs))
       }
-      (Pattern::Name(m), Subject::Name(name)) => m.is_match(name),
+      // `merge:*@api` matches the repository part of a helper with
+      // several repositories (`fix-x@api`); a glob without `@` matches the
+      // helper's name only.
+      (Pattern::Name(m), Subject::Name(name)) => {
+        let glob_has = self.glob.as_deref().is_some_and(|g| g.contains('@'));
+        glob_has == name.contains('@') && m.is_match(name)
+      }
       _ => false,
     }
   }
@@ -586,6 +592,16 @@ pub fn parse_rule(
     if glob.contains('/') || glob.contains('\\') {
       return err(format!(
         "`{class_name}` rules match names, not paths (got `{glob}`)"
+      ));
+    }
+    // `<helper>@<repository>`, for helpers with several repositories.
+    let repo_part = matches!(class, Class::Spawn | Class::Merge)
+      && glob.matches('@').count() == 1
+      && glob.split('@').all(|p| !p.is_empty());
+    if glob.contains('@') && !repo_part {
+      return err(format!(
+        "`{class_name}:{glob}`: only spawn and merge rules take \
+         `<helper>@<repository>`, with one `@`"
       ));
     }
     if class == Class::Memory && ![MEMORY_READ, MEMORY_WRITE].contains(&glob) {
@@ -840,6 +856,44 @@ impl Permissions {
       rule: None,
       source: format!("mode {mode} ({})", origin.describe()),
     }
+  }
+
+  /// Decides a call that touches several things at once (a helper with
+  /// several repositories: its name and `<name>@<repo>` for each): the
+  /// rules matching any of them are weighed together as in
+  /// [`Permissions::decide`], so a deny for one repository refuses the
+  /// whole call and an ask for one makes it ask.
+  pub fn decide_any(
+    &self,
+    mode: Mode,
+    origin: Origin,
+    class: Class,
+    subjects: &[Subject],
+  ) -> Verdict {
+    let matching: Vec<&Rule> = self
+      .rules()
+      .into_iter()
+      .filter(|r| subjects.iter().any(|s| r.matches(class, s)))
+      .collect();
+    let verdict = |r: &Rule| Verdict {
+      policy: r.policy,
+      rule: Some(r.describe()),
+      source: r.source.to_string(),
+    };
+    if let Some(r) = matching.iter().find(|r| r.policy == Policy::Deny) {
+      return verdict(r);
+    }
+    for layer in 0..3 {
+      let in_layer = || matching.iter().filter(|r| r.source.layer() == layer);
+      if let Some(r) = in_layer().find(|r| r.policy == Policy::Ask) {
+        return verdict(r);
+      }
+      if let Some(r) = in_layer().find(|r| r.policy == Policy::Allow) {
+        return verdict(r);
+      }
+    }
+    let first = subjects.first().copied().unwrap_or(Subject::None);
+    self.decide(mode, origin, class, &first)
   }
 
   /// The policy for a call of `class` that no path or name rule matches.
@@ -1281,5 +1335,76 @@ mod tests {
     assert_eq!(v.why(), "rule `deny read:secret` (user /c/config.toml:7)");
     let v = p.decide(Mode::Plan, Origin::Flag, Class::Write, &Subject::None);
     assert_eq!(v.why(), "mode plan (command line)");
+  }
+
+  #[test]
+  fn repository_rules_weigh_with_the_helper_rules() {
+    let o = Origin::Default;
+    let name = |n: &'static str| Subject::Name(n);
+    // Merging is allowed, but anything for `api` asks and `prod` never.
+    let p = Permissions::new(vec![
+      rule("merge", Policy::Allow, user(1)),
+      rule("merge:*@api", Policy::Ask, user(2)),
+      rule("merge:*@prod", Policy::Deny, user(3)),
+    ]);
+    let v = p.decide_any(
+      Mode::Ask,
+      o,
+      Class::Merge,
+      &[name("p-fix"), name("p-fix@web")],
+    );
+    assert_eq!(v.policy, Policy::Allow);
+    let v = p.decide_any(
+      Mode::Ask,
+      o,
+      Class::Merge,
+      &[name("p-fix"), name("p-fix@web"), name("p-fix@api")],
+    );
+    assert_eq!(v.policy, Policy::Ask);
+    assert_eq!(v.rule.as_deref(), Some("ask merge:*@api"));
+    let v = p.decide_any(
+      Mode::Yolo,
+      o,
+      Class::Merge,
+      &[name("p-fix"), name("p-fix@prod")],
+    );
+    assert_eq!(v.policy, Policy::Deny);
+    // A plain name glob does not match a repository part, and a
+    // repository glob does not match a plain name.
+    let p = Permissions::new(vec![
+      rule("spawn:*web", Policy::Deny, user(1)),
+      rule("spawn:*@secrets", Policy::Deny, user(2)),
+    ]);
+    let v = p.decide_any(
+      Mode::Yolo,
+      o,
+      Class::Spawn,
+      &[name("tidy"), name("tidy@web")],
+    );
+    assert_eq!(v.policy, Policy::Allow, "{v:?}");
+    let v = p.decide(Mode::Yolo, o, Class::Spawn, &name("fix-web"));
+    assert_eq!(v.policy, Policy::Deny);
+    let v = p.decide(Mode::Yolo, o, Class::Spawn, &name("secrets"));
+    assert_eq!(v.policy, Policy::Allow);
+    let v = p.decide_any(
+      Mode::Yolo,
+      o,
+      Class::Spawn,
+      &[name("tidy"), name("tidy@secrets")],
+    );
+    assert_eq!(v.policy, Policy::Deny);
+    // Nothing matches: the mode decides.
+    let v = p.decide_any(Mode::AutoEdit, o, Class::Spawn, &[name("x@web")]);
+    assert_eq!(v.policy, Policy::Ask);
+    // Only spawn and merge take a repository part, with one `@`.
+    let e = |t: &str| {
+      parse_rule(t, Policy::Deny, user(1), None)
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(e("exec:a@b").contains("only spawn and merge"));
+    assert!(e("merge:a@b@c").contains("one `@`"));
+    assert!(e("merge:@api").contains("one `@`"));
+    assert!(e("merge:*/api").contains("not paths"));
   }
 }

@@ -33,7 +33,7 @@ When helpers are available, the model gets five more tools:
 
 | Tool | What it does |
 |------|--------------|
-| `spawn_agent` | Start a helper on a task, optionally with a few words for the workspace name, a *short name* and a model. Returns at once; the helper works in the background. In `ask` and `auto-edit` mode it asks you first (the class `spawn`, see [permissions.md](permissions.md)). |
+| `spawn_agent` | Start a helper on a task, optionally with a few words for the workspace name, a *short name*, a model and, in a project of several repositories, the repositories it gets a copy of. Returns at once; the helper works in the background. In `ask` and `auto-edit` mode it asks you first (the class `spawn`, see [permissions.md](permissions.md)). |
 | `agent_status` | State of one helper or all of them: queued, running, done, failed, timeout, interrupted or merged; how long it ran, how many files it changed, and its final answer. |
 | `wait_agents` | Wait until helpers have finished (all running ones, or the ones named; optionally with a time limit). Ctrl+C stops the wait; the helpers keep working. |
 | `agent_diff` | The changes of a finished helper: a summary per file and the patch (long patches are cut for the model; you always see all of it). |
@@ -47,12 +47,13 @@ Helpers cannot start helpers of their own.
 
 ## Workspaces
 
-Workspaces follow the layout of the takt workspace tool: your project is the *root*, and each helper gets a separate folder with its own `git clone --local` of it. Git worktrees are deliberately not used.
+Workspaces follow the layout of the takt workspace tool: your project is the *root*, and each helper gets a separate folder with its own `git clone --local` of it (of each of its repositories, in a project of several, see [workspaces.md](workspaces.md#projects-with-several-repositories)). Git worktrees are deliberately not used.
 
 ```
 <workspaces_dir>/
+  .registry/                    one record per workspace: task, model, state, times, the commit it started from
   my-project-fix-readme/        one folder per helper
-    workspace.json              task, model, state, times, the commit it started from
+    workspace.json              a copy of its record, for other tools
     .chook/                     the helper's own chook data: conversation, audit log, helper.log
     my-project/                 the clone; the helper works only in here
   my-project-fix-help/
@@ -63,7 +64,7 @@ Workspaces follow the layout of the takt workspace tool: your project is the *ro
 - The clone starts at your current commit and gets a branch named like the workspace. **Uncommitted changes in your project are not in it**: commit first if the helper needs them.
 - The clone uses your git name and e-mail (copied from your project's git settings), and its `origin` is your project.
 - `workspaces_dir` defaults to the `workspaces` folder in chook's data folder (`~/.local/share/chook/workspaces` on Linux). It must not be inside your project.
-- Workspaces stay after chook ends, also after a merge, until you delete them with `/drop NAME`. `chook --workspaces` lists the workspaces of all projects without starting a chat.
+- Workspaces stay after chook ends, also after a merge, until you delete them with `/drop NAME` (or in `/workspaces`). A later session sees them with everything known about them and can merge, resume and drop them; [workspaces.md](workspaces.md) describes the workspace manager. `chook --workspaces` lists the workspaces of all projects without starting a chat.
 
 ## Memory
 
@@ -84,6 +85,7 @@ chook refuses to merge when your project has uncommitted changes to files the me
 | Command | What it does |
 |---------|--------------|
 | `/agents` | The helper workspaces of this project, with state, model, time and changed files. |
+| `/workspaces` | The workspace manager: every workspace of the project with its changes and size; watch, merge, resume, rename, open, drop, prune ([workspaces.md](workspaces.md)). |
 | `/helpers` | This session's helpers: number, name, state, what they do, tokens, cost, time. |
 | `/watch NAME` | Watch a helper: its output so far and then live; what you type goes to it. `/main` goes back. |
 | `/cancel NAME` | Stop a helper; what it changed so far is committed in its workspace. |
@@ -105,19 +107,19 @@ When chook ends while helpers still work (for example after a one-shot question 
 
 On Linux, chook locks itself in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [permissions.md](permissions.md#landlock-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. The supervisor is not locked, which is why it is kept small and strict:
 
-- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?}`, `start_agent{workspace, task, model}`, `status{workspace?}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}` and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
-- It never runs a shell or a command made from the model's text. Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`); every path it touches is a checked name below the workspaces folder, or your project.
+- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?, repos?, session?}`, `start_agent{workspace, task, model}`, `resume{workspace, text, model?, short_name?}`, `status{workspace?}`, `inspect{workspace?, files}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `prune`, `shell{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}` and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
+- It never runs a shell or a command made from the model's text (`shell` starts your own shell for you, on your terminal, only when `[sandbox] exec` lists it and only from the chat). Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`), and commit ids from records are checked to be hex; every path it touches is a checked name below the workspaces folder, or one of your project's repositories.
 - A helper gets its task as a message over its JSON-RPC connection, never on the command line.
 - It only works on workspaces that belong to the project it was started for.
 - In workspaces, git runs with hooks and the file system monitor switched off, so a file planted in a clone cannot make the supervisor start a program. (The file tools refuse to write inside `.git` in the first place.)
 - It runs in its own process group, so Ctrl+C in the terminal stops the answer but not the helpers.
 - It exits when chook does (when the pipe closes), stopping the helpers that still run.
 
-The supervisor starts whenever the file tools and the Landlock lock are on, and also without the lock when the folder is the top of a git repository. The helper requests work only in the latter case; otherwise there are no helper tools, and the model is told why.
+The supervisor starts whenever the file tools and the Landlock lock are on, and also without the lock when the folder is the top of a git repository or holds some. The helper requests work only then; otherwise there are no helper tools, and the model is told why.
 
 ### Helpers
 
-A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line. It opens your memory folder (`CHOOK_MEMORY_DIR`) in its workspace's region (`CHOOK_MEMORY_WORKSPACE`), with write access to that region only; when your session runs with `--no-memory`, the helper gets `--no-memory` too.
+A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (with several repositories, `--root <its workspace folder>`; a resumed helper also gets `--continue`) (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line. It opens your memory folder (`CHOOK_MEMORY_DIR`) in its workspace's region (`CHOOK_MEMORY_WORKSPACE`), with write access to that region only; when your session runs with `--no-memory`, the helper gets `--no-memory` too.
 
 The supervisor speaks JSON-RPC with it: it sends the task as the first message, relays its approval requests to your session (which asks you, or answers "nobody can be asked" when nobody can be; then a rule that asks makes the helper skip that call and say so), passes on messages sent to the helper while it works (each answered in a turn of its own), and asks it to end once its last turn is over. Its answers become the helper's summary. Every event of the helper (its answer as it is written, each tool call) is relayed to your session, tagged with the helper's name; the terminal shows the helper's line and its final line, and a program driving chook can show all of it.
 
@@ -131,7 +133,7 @@ A helper applies its changes without asking: it works on a copy, and you review 
 | Supervisor | not confined; fixed requests only (see above) | same | same |
 | Each helper | Landlock: its clone, its `.chook` folder and the memory folder only, no programs | path checks only | path checks only |
 
-On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or its own `workspace.json`.
+On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or the record of its workspace (a helper with several repositories can reach the copy `workspace.json` in its folder, which chook does not trust).
 
 Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there.
 

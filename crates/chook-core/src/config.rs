@@ -169,8 +169,13 @@ pub enum Network {
   Any,
 }
 
-/// Programs the supervisor may start for the user (`[sandbox] exec`).
-pub const EXEC_PROGRAMS: [&str; 1] = ["editor"];
+/// Programs the supervisor may start for the user (`[sandbox] exec`):
+/// the editor (Ctrl+G) and the user's shell in a helper's workspace
+/// (`/workspaces`).
+pub const EXEC_PROGRAMS: [&str; 2] = ["editor", "shell"];
+/// What `[sandbox] exec` is without a setting: the shell only when asked
+/// for.
+pub const DEFAULT_EXEC: [&str; 1] = ["editor"];
 
 /// `[permissions]`: the mode and the rules.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1159,8 +1164,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # The sandbox. On Linux the Landlock kernel lock keeps chook inside the
 # folder; false leaves only chook's own path checks. Extra folders are
 # absolute or start with ~/; the tools see them under their full path.
-# exec lists what chook may start for you while locked ([] switches off
-# Ctrl+G). network = "provider" lets a locked chook connect only to the
+# exec lists what chook may start for you: "editor" (Ctrl+G) and "shell"
+# (a shell in a helper's workspace, from /workspaces); [] switches both
+# off. network = "provider" lets a locked chook connect only to the
 # provider's port (Linux 6.7 and later); "any" does not restrict it.
 #
 # [sandbox]

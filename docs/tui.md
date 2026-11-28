@@ -101,6 +101,7 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 | `/merge NAME` | review a helper's changes and merge them |
 | `/drop NAME` | delete a helper's workspace (asks first) |
 | `/agents` | all helper workspaces of the project, also from earlier sessions |
+| `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 

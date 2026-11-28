@@ -25,6 +25,7 @@ $ chook --chat               # a plain chat, no file tools
 - **Interactive chat** with commands for switching models, retrying and saving conversations, `-c` to pick up where you left off, and `--resume` to choose any earlier conversation from a list. Ctrl+G opens your message in `$EDITOR`.
 - **Effort and model tiers**: for models that can think harder (Claude, Gemini, GPT-5, gpt-oss and others), `--effort`, the config file or the arrow keys in `/model` choose how hard; the status line shows it as a small meter. The model list marks each model as light, standard or frontier and shows its price where known. See [docs/effort.md](docs/effort.md).
 - **Works with your files**, on by default: the model can list, read, search, write and edit the files of the folder chook starts in. Five modes, switched with Shift+Tab, decide how much it may do without asking, from read-only `plan` to `yolo`; by default (`auto-edit`) changes inside the folder apply right away and you see every diff. Rules in your config allow, ask about or deny reads and changes per path, a project can add stricter rules of its own, and on Linux the kernel (Landlock) locks chook into the folder and to your provider's network port. `--chat` gives a plain chat. See [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
+- **Helper agents and their workspaces**: the model can hand independent pieces of work to helpers that run in the background, each in its own copy of the project, also across several git repositories at once. Nothing reaches your project before you have seen the changes and said yes. `/workspaces` lists every helper workspace, also from earlier sessions, with its changes and size, and merges, resumes, opens or cleans them up. See [docs/subagents.md](docs/subagents.md) and [docs/workspaces.md](docs/workspaces.md).
 - **Memory between conversations**: `CHOOK.md` files hold standing instructions (yours, and a project's), and the model can remember facts (your preferences and corrections, decisions about a project) and find them again in later sessions. `/memory` shows, searches and forgets them; secrets are refused. See [docs/memory.md](docs/memory.md).
 - **Colour themes**: four built in, with the high-contrast psychotropic as the default, a light theme for light terminals, and `--import-theme nvim:NAME` to bring your Neovim colour scheme along. See [docs/themes.md](docs/themes.md).
 - **Ctrl+C** stops an answer without killing your terminal session.
@@ -261,6 +262,28 @@ Rules win over the mode, for example `deny = ["edit:Cargo.lock"]` or `ask = ["wr
 On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock) and, on Linux 6.7 and later, every network connection except to your provider, so even a bug in chook could not escape; on Windows and macOS chook's own checks apply. Every tool call is recorded, with the rule that decided it, in `audit.log` next to the saved conversations. chook has no tool for running commands, on purpose.
 
 Details: [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
+
+## Helper agents and workspaces
+
+```sh
+chook --allow spawn "have one helper fix the README and one the help text"
+```
+
+In a git repository the model can start *helper agents*: other chook sessions that work in the background, each in a git clone of the project on a branch of its own, locked into it. When a helper is done, its changes are shown to you as one diff and merged with a real merge commit only after your yes (`merge? [y/s/p/n/d/q]`). The panel under the status line shows every helper at work; Alt+1 opens its view, where you watch it and talk to it.
+
+A project can consist of several repositories: start chook in a folder that holds them, or name sibling repositories in a project's `.chook/config.toml`:
+
+```toml
+[workspace]
+repos = ["../web"]
+order = ["api"]      # merged first
+```
+
+A helper then gets a clone of each repository on the same branch; its changes are reviewed in one diff, grouped by repository, and merged into each repository in that order, after checking that none of them conflicts.
+
+Workspaces are kept until you delete them, also after chook ends. `/workspaces` is the workspace manager: every helper workspace of the project with its state, repositories, branch, commits ahead and behind, changed lines, size and age; Enter on one shows it in full and offers watch, merge, resume (another task for the same helper, in the same workspace), rename, open (a shell in its folder, when `[sandbox] exec` lists `"shell"`), path and drop, and `prune` cleans up merged and dropped ones in one go.
+
+Details: [docs/subagents.md](docs/subagents.md) and [docs/workspaces.md](docs/workspaces.md).
 
 ## Memory
 

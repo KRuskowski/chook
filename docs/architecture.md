@@ -77,6 +77,6 @@ The terminal UI (`crates/chook/src/repl.rs`) is one client of the engine: it par
 | Conversations, audit log, input history | chook's data folder | the engine |
 | Memory database (`memory/memory.db`) | chook's data folder | the engine; helpers write their workspace's region through `CHOOK_MEMORY_DIR` |
 | Instruction files (`CHOOK.md`) | config folder, project | the user (read at the start, before the lock) |
-| Helper workspaces | `workspaces_dir` | the supervisor (git), each helper (its clone) |
+| Helper workspaces | `workspaces_dir` | the supervisor (git, and the records in `.registry/`), each helper (its clone, or its folder of clones) |
 
-The engine owns its state; clients see it only through commands, results and events. That is what lets a GUI, the terminal UI (with its helper panel, see [tui.md](tui.md)) and later a workspace manager share one engine without touching its files.
+The engine owns its state; clients see it only through commands, results and events. That is what lets a GUI, the terminal UI (with its helper panel, see [tui.md](tui.md)) and the workspace manager (`/workspaces` and `workspaces/*`, see [workspaces.md](workspaces.md)) share one engine without touching its files.

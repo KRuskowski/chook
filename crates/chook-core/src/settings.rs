@@ -6,7 +6,9 @@
 //! project config, decisions made in the session, flags. The project
 //! config may only tighten: its `deny` and `ask` rules count, and so do a
 //! stricter mode, a shorter `exec` list, `network = "provider"` and
-//! `[memory] enabled = false`.
+//! `[memory] enabled = false`. Its `[workspace]` section, which names
+//! the repositories helpers get a copy of (see docs/workspaces.md),
+//! describes the project rather than loosening anything, and is read too.
 //! Anything else in it (`allow` rules, a looser mode, extra folders,
 //! `landlock = false`, providers, ...) is ignored with one warning that
 //! names the file and the keys.
@@ -73,6 +75,20 @@ pub struct Settings {
   /// What the project config said that was ignored.
   pub ignored: Vec<String>,
   pub memory: MemorySettings,
+  /// `[workspace]` of the project config: the repositories of the
+  /// project, as written, and the order they are merged in.
+  pub workspace: WorkspaceSettings,
+}
+
+/// `[workspace]` of a project config (see [`crate::workspace::repo_set`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceSettings {
+  /// `repos`: `.`, folders in the project, or `../<name>` next to it.
+  pub repos: Vec<String>,
+  /// `order`: repository names to merge first, in that order.
+  pub order: Vec<String>,
+  /// The file they come from.
+  pub file: Option<PathBuf>,
 }
 
 impl Settings {
@@ -100,6 +116,16 @@ struct ProjectFile {
   sandbox: ProjectSandbox,
   #[serde(default)]
   memory: ProjectMemory,
+  #[serde(default)]
+  workspace: ProjectWorkspace,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectWorkspace {
+  #[serde(default)]
+  repos: Vec<String>,
+  #[serde(default)]
+  order: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -128,6 +154,7 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("permissions", &["mode", "ask", "deny"]),
   ("sandbox", &["landlock", "exec", "network"]),
   ("memory", &["enabled"]),
+  ("workspace", &["repos", "order"]),
 ];
 
 fn line_of(text: &str, pos: usize) -> usize {
@@ -143,6 +170,7 @@ struct Project {
   exec: Option<Vec<String>>,
   network: Option<Network>,
   memory: Option<bool>,
+  workspace: ProjectWorkspace,
   ignored: Vec<String>,
 }
 
@@ -234,6 +262,7 @@ fn parse_project(
     exec: typed.sandbox.exec,
     network: typed.sandbox.network,
     memory: typed.memory.enabled,
+    workspace: typed.workspace,
     ignored,
   })
 }
@@ -280,7 +309,7 @@ pub fn resolve(
   let mut exec: Vec<String> = sandbox
     .exec
     .clone()
-    .unwrap_or_else(|| EXEC_PROGRAMS.map(String::from).to_vec());
+    .unwrap_or_else(|| config::DEFAULT_EXEC.map(String::from).to_vec());
   let mut network = sandbox.network.unwrap_or_default();
   let extra = |list: &[toml::Spanned<String>], write: bool| {
     extra_paths(list, write, user, user_path, root)
@@ -303,8 +332,18 @@ pub fn resolve(
   // The project config: only what tightens.
   let mut ignored = Vec::new();
   let mut project_file = None;
+  let mut workspace = WorkspaceSettings::default();
   if let Some(project) = load_project(root, home)? {
     project_file = Some(project.file.clone());
+    if !project.workspace.repos.is_empty()
+      || !project.workspace.order.is_empty()
+    {
+      workspace = WorkspaceSettings {
+        repos: project.workspace.repos.clone(),
+        order: project.workspace.order.clone(),
+        file: Some(project.file.clone()),
+      };
+    }
     ignored.extend(project.ignored);
     rules.extend(project.rules);
     if let Some(m) = project.mode {
@@ -389,6 +428,7 @@ pub fn resolve(
     project_file,
     ignored,
     memory,
+    workspace,
   })
 }
 
@@ -745,6 +785,29 @@ mod tests {
       rules[0].source.to_string(),
       format!("user {}:5", d.config.display())
     );
+  }
+
+  #[test]
+  fn the_project_file_names_the_repositories_of_the_project() {
+    let d = dirs();
+    let project = "\
+[workspace]
+repos = [\"../api\", \"web\"]
+order = [\"api\"]
+color = \"red\"
+";
+    let s = resolve_in(&d, "", Some(project));
+    assert_eq!(s.workspace.repos, ["../api", "web"]);
+    assert_eq!(s.workspace.order, ["api"]);
+    assert_eq!(
+      s.workspace.file.as_deref(),
+      Some(d.root.join(PROJECT_FILE).as_path())
+    );
+    let warning = s.ignored_warning().unwrap();
+    assert!(warning.contains("workspace.color"), "{warning}");
+    assert!(!warning.contains("workspace.repos"), "{warning}");
+    let none = resolve_in(&dirs(), "", None);
+    assert_eq!(none.workspace, WorkspaceSettings::default());
   }
 
   #[test]

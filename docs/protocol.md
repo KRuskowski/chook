@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`) and the `memory/*` methods are answered at once, also during a turn.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods and the `memory/*` methods are answered at once, also during a turn.
 
 ## Methods
 
@@ -70,6 +70,13 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `memory/forget` | `{name}` | `{fact: MemoryFact}`: deletes a fact with its links; `fact` is how it was |
 | `memory/promote` | `{name, to}` | `{fact: MemoryFact}`: moves a fact to another region (`project`, `global`), keeping its links |
 | `memory/update` | `{name, description?, body?, kind?, importance?}` | `{fact: MemoryFact}`: changes some fields of a fact |
+| `workspaces/list` | none | `WorkspaceList`: every helper workspace of the project, also from earlier sessions and dropped ones (see [Workspaces](#workspaces)) |
+| `workspaces/get` | `{name}` | `WorkspaceInfo` with the changed files of each repository and the helper's final answer |
+| `workspaces/merge` | `{name}` | Changed; shows the changes of all its repositories as one `approval_requested` and merges them on a yes |
+| `workspaces/drop` | `{name}` | Changed; deletes the workspace's folder and its memory notes; its record stays as `dropped` (ask the user first) |
+| `workspaces/rename` | `{name, new_name}` | Changed; a new short name for any workspace of the project |
+| `workspaces/resume` | `{name, text, model?}` | Changed; a new turn of a finished helper in its workspace, continuing its conversation |
+| `workspaces/prune` | none | `WorkspacePruned`: drops every merged workspace and forgets the dropped ones (ask the user first) |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -81,7 +88,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?}`.
 
-`HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`.
+`HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
 
 `HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error}`; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
 
@@ -138,6 +145,42 @@ The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-par
 < {"jsonrpc":"2.0","id":8,"result":{"results":[{"fact":{"name":"prefers-tabs",...},"score":1.4,"via":"text","reasons":["matches \"python\" in description; \"tabs\" in name, description","importance 2, updated this week"]}]}}
 > {"jsonrpc":"2.0","id":9,"method":"memory/promote","params":{"name":"prefers-tabs","to":"global"}}
 < {"jsonrpc":"2.0","id":9,"result":{"fact":{"name":"prefers-tabs","region":"global","region_label":"global",...}}}
+```
+
+## Workspaces
+
+The `workspaces/*` methods are for a workspace manager (a desktop app's equivalent of `/workspaces`, see [workspaces.md](workspaces.md)). Where `helpers/*` work on the helpers of the session, they work on every workspace of the project: those of earlier sessions, those whose helper has finished, and dropped ones until they are pruned. `name` is the workspace name (`shop-price`) or a short name (a helper's of this session first, else one that only one workspace of the project has). Without helpers (`--chat`, no git repository) `workspaces/list` answers `{"workspaces": [], "unavailable": "<why>", "repos": []}` and the others fail with `-32000`.
+
+`workspaces/list`, `workspaces/get`, `workspaces/drop` and `workspaces/prune` run git and measure folders on a thread of their own, so they take a moment but never hold up events or other requests. `workspaces/merge` asks like `helpers/merge` (it always asks, as `/merge` does): one `approval_requested` with `verb` `merge?`, `class` `merge` and a `diff` of all repositories, each repository's part starting with a line `# repository <name> (<n> files, +<a> -<r>)` and its paths starting with the repository's folder (`a/web/index.html`); then, when the helper kept notes, the `keep them?` request described under [Approvals](#approvals).
+
+| Type | Fields |
+| --- | --- |
+| `WorkspaceList` | `workspaces: [WorkspaceInfo]` (oldest first), `unavailable?`, `workspaces_dir?`, `repos: [name]` (the project's repositories, in merge order) |
+| `WorkspaceInfo` | `name, short_name?, state, task, last_task?, model?, branch, session?, this_session, live, created, updated?, started?, finished?, elapsed_secs?, disk_bytes?, path?, multi, repos: [WorkspaceRepo], files_changed?, added?, removed?, error?, summary?, adopted` |
+| `WorkspaceRepo` | `name, source, path, base_commit, base_branch?, into?, ahead?, behind?, files_changed?, added?, removed?, merged_commit?, files: [WorkspaceFile]` |
+| `WorkspaceFile` | `path, added?, removed?` |
+| `WorkspacePruned` | `dropped: [name], removed: [name], notices: [{kind, text}]` |
+
+- `state` is one of the helper states above, `dropped` included. `live`: a helper works or waits in it right now. `this_session`: it was started or resumed in this session (so `helpers/*` and `helper` events know it). `session` is the id of the conversation that started it (`session/list`). `adopted`: it was made by an older chook and taken in from its folder.
+- `multi`: it holds clones of several repositories; `repos` lists them in merge order (a one-repository workspace has one entry, named like the project). `path` is the helper's folder: its clone, or the folder of its clones.
+- Per repository: `source` is your repository, `path` the clone, `base_commit` and `base_branch` where the clone started, `into` the branch of your repository now (what a merge goes into), `ahead` the commits the workspace made, `behind` the commits your repository got since `base_commit`, `files_changed`, `added` and `removed` the diffstat of the workspace's changes, `merged_commit` the merge commit once that repository is merged. `files` (only from `workspaces/get`) lists each changed file relative to the repository, with `added` and `removed` lines (`null` for a binary file).
+- The totals `files_changed`, `added` and `removed` add up the repositories; `disk_bytes` is what the workspace's folder takes (files counted once; objects shared with your repositories through hard links count fully). Values that cannot be had are `null`: a dropped workspace has no folder, so no counts and no size.
+- Times are RFC 3339 strings.
+- `workspaces/merge` with several repositories merges them in order and stops at the first that fails (after checking all of them first: nothing is merged when one has uncommitted changes in the way, a conflict or a merge in progress). The notices then say which were merged; `state` stays `done` until all are, and merging again merges the rest. `merged_commit` tells them apart.
+- `workspaces/drop` refuses a workspace a helper works in (cancel it first with `helpers/cancel`). `workspaces/resume` takes a workspace whose helper has finished (`done`, `failed`, `timeout`, `interrupted`); merged and dropped ones cannot be resumed. `workspaces/rename` checks `new_name` like `helpers/rename`.
+- `workspaces/prune` leaves workspaces alone that are not merged or dropped. `dropped` names the merged workspaces whose folders (and memory notes) it deleted; `removed` the records it removed (the dropped workspaces and the ones just pruned).
+
+The JSON Schemas are `workspace-list.json`, `workspace-info.json`, `workspace-params.json` (`workspaces/get`, `merge`, `drop`), `workspace-rename-params.json`, `workspace-resume-params.json` and `workspace-pruned.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":5,"method":"workspaces/list"}
+< {"jsonrpc":"2.0","id":5,"result":{"workspaces":[{"name":"shop-price","short_name":"price","state":"done","task":"Show the new price in api and web","last_task":null,"model":"gemini","branch":"shop-price","session":"2026-11-28_10-02-11","this_session":true,"live":false,"created":"2026-11-28T10:03:40+01:00","updated":"2026-11-28T10:04:02+01:00","started":"2026-11-28T10:03:40+01:00","finished":"2026-11-28T10:04:02+01:00","elapsed_secs":22,"disk_bytes":64678,"path":"/home/me/.local/share/chook/workspaces/shop-price","multi":true,"repos":[{"name":"web","source":"/home/me/src/shop/web","path":"/home/me/.local/share/chook/workspaces/shop-price/web","base_commit":"b154f73b95e4...","base_branch":"main","into":"main","ahead":1,"behind":0,"files_changed":1,"added":1,"removed":1,"merged_commit":null,"files":[]},{"name":"api",...}],"files_changed":2,"added":2,"removed":2,"error":null,"summary":null,"adopted":false}],"unavailable":null,"workspaces_dir":"/home/me/.local/share/chook/workspaces","repos":["web","api"]}}
+> {"jsonrpc":"2.0","id":6,"method":"workspaces/merge","params":{"name":"price"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"approval_requested","id":4,"title":"merge helper shop-price","summary":"Merge helper shop-price into web (main), api (main) (2 files, +2 -2)","diff":"# repository web (1 file, +1 -1)\ndiff --git a/web/index.html b/web/index.html\n...","verb":"merge?","class":"merge",...}}
+> {"jsonrpc":"2.0","id":7,"method":"approval/answer","params":{"id":4,"decision":"yes"}}
+< {"jsonrpc":"2.0","id":6,"result":{"notices":[{"kind":"note","text":"Merged `shop-price`: web into main (af7ffce44d), api into main (3fb0cffe71) (2 files). Its workspace stays until the user drops it (/drop shop-price)."}]}}
+> {"jsonrpc":"2.0","id":8,"method":"workspaces/prune"}
+< {"jsonrpc":"2.0","id":8,"result":{"dropped":["shop-price"],"removed":["shop-price"],"notices":[{"kind":"note","text":"deleted 1 merged workspace"}]}}
 ```
 
 ## Events

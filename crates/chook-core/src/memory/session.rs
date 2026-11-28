@@ -37,6 +37,10 @@ use crate::settings::MemorySettings;
 /// Names the workspace a session runs in (the supervisor sets it for
 /// helpers).
 pub const WORKSPACE_ENV: &str = "CHOOK_MEMORY_WORKSPACE";
+/// The project folder whose memory a helper shares (the supervisor sets
+/// it): a helper of a project with several repositories works in a
+/// folder of clones, which cannot tell.
+pub const PROJECT_ENV: &str = "CHOOK_MEMORY_PROJECT";
 
 /// The memory of a session; see the module docs.
 pub struct SessionMemory {
@@ -311,12 +315,26 @@ fn context(root: &Path, session: &str) -> (Context, String) {
     .and_then(|p| p.file_name())
     .map(|n| n.to_string_lossy().into_owned());
   let workspace = match (named.or(detected), parent) {
+    // A helper with several repositories is locked into the workspace
+    // folder itself.
+    (Some(name), _)
+      if root
+        .file_name()
+        .is_some_and(|f| f.to_string_lossy() == name) =>
+    {
+      Some((name, root.to_path_buf()))
+    }
     (Some(name), Some(dir)) => Some((name, dir.to_path_buf())),
     _ => None,
   };
   let ctx = match workspace {
     Some((name, dir)) => {
-      let project = upstream_project(root);
+      let project = std::env::var_os(PROJECT_ENV)
+        .filter(|_| helper)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .map(|p| ProjectRef::detect(&canonical(&p)))
+        .unwrap_or_else(|| upstream_project(root));
       Context::workspace(WorkspaceRef::new(&name, &dir, vec![project]))
     }
     None => Context::project(ProjectRef::detect(root)),

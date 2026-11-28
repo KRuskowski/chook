@@ -83,17 +83,26 @@
     },
     "HelperState": {
       "description": "The state of a helper agent.",
-      "enum": [
-        "created",
-        "queued",
-        "running",
-        "done",
-        "failed",
-        "timeout",
-        "interrupted",
-        "merged"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "created",
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "timeout",
+            "interrupted",
+            "merged"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "dropped",
+          "description": "Its folder was deleted; only `workspaces/*` show it, until it is\npruned.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

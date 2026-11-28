@@ -109,7 +109,7 @@ Landlock exists only on Linux. On Windows and macOS the modes, rules, path check
 - `/agent` shows the status line again; `/agent off` is `/mode chat`, `/agent on` goes back to the mode before. Earlier tool calls are then sent to the model as plain text, so the conversation stays readable for it.
 - `/retry` drops the last answer *and the tool calls that led to it* and asks again. Files that were already changed stay changed.
 - A conversation can be continued without the tools (`chook --chat -c`); the tool calls are passed along as text.
-- `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md).
+- `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md); `/workspaces` manages all their workspaces ([workspaces.md](workspaces.md)).
 - `/memory` shows what chook remembers: browse by region, search, look at a fact, forget it, move it or change its importance ([memory.md](memory.md)).
 - Ctrl+G opens what you are typing in your text editor (`$VISUAL`, else `$EDITOR`, else `vi`; `notepad` on Windows). Save and close it, check the text, then press Enter to send. `[sandbox] exec = []` switches this off.
 

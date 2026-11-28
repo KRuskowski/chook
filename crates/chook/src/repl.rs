@@ -131,6 +131,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "helper agents of this project and their state",
   ),
   (
+    "/workspaces",
+    "",
+    "manage helper workspaces: state, changes, size; merge, resume, \
+     rename, open, drop, prune",
+  ),
+  (
     "/merge",
     "NAME",
     "review a helper's changes and merge them into the project",
@@ -269,6 +275,8 @@ enum Command {
   Mode(Option<String>),
   Permissions,
   Agents,
+  /// `/workspaces`: the workspace manager.
+  Workspaces,
   Merge(String),
   Drop(String),
   /// `/watch NAME`: a helper's view (without the input box: its last
@@ -412,6 +420,7 @@ fn parse_command(text: &str) -> Input {
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
     },
     "/agents" => plain(Command::Agents),
+    "/workspaces" => plain(Command::Workspaces),
     "/helpers" => plain(Command::Helpers),
     "/main" => plain(Command::Main),
     "/cancel" => match arg {
@@ -1545,6 +1554,7 @@ impl Repl {
       Command::Mode(name) => self.mode(name).await,
       Command::Permissions => self.permissions().await,
       Command::Agents => self.agents(),
+      Command::Workspaces => self.workspaces().await,
       Command::Merge(name) => self.merge(name).await,
       Command::Drop(name) => self.drop_helper(name),
       Command::Watch(name) => match self.book_name(&name) {
@@ -1865,11 +1875,140 @@ impl Repl {
     }
   }
 
+  /// `/workspaces` (see [`crate::workspaces_dialog`]), and what was chosen
+  /// in it.
+  async fn workspaces(&mut self) {
+    if !self.engine.status().tools {
+      note("helpers need the file tools (this chat was started with --chat)");
+      return;
+    }
+    let shell = match self.engine.program_access("shell").await {
+      Ok(a) => {
+        a.exec.iter().any(|p| p == "shell")
+          && !matches!(a.policy, Some((Policy::Deny, _)))
+      }
+      Err(_) => false,
+    };
+    let engine = self.engine.clone();
+    let action = if self.tui.is_none() {
+      crate::workspaces_dialog::run(&engine, None, shell)
+    } else {
+      let mut pick = |picker: Picker| {
+        self
+          .with_tui(|tui, hooks| tui.pick(picker, &mut || None, hooks))
+          .map(|r| r.map_err(anyhow::Error::from))
+      };
+      crate::workspaces_dialog::run(&engine, Some(&mut pick), shell)
+    };
+    use crate::workspaces_dialog::Action;
+    match action {
+      None => {}
+      Some(Action::Watch(ws)) => match self.book_name(&ws) {
+        Some(ws) if self.tui.is_some() => self.watch_helper(ws, false).await,
+        _ => self.watch(&ws),
+      },
+      Some(Action::Merge(ws)) => self.merge(ws).await,
+      Some(Action::Drop(ws)) => self.drop_helper(ws),
+      Some(Action::Rename(ws, new)) => {
+        let result = self.engine.rename_workspace(&ws, &new);
+        match result {
+          Ok(changed) => {
+            if self.book.lock().expect("book").get(&ws).is_some() {
+              self.book.lock().expect("book").rename(&ws, new.trim());
+            }
+            print_changed(&changed)
+          }
+          Err(e) => warn(format!("{e:#}")),
+        }
+      }
+      Some(Action::Resume(ws, text)) => {
+        match self.engine.resume_workspace(&ws, &text, None) {
+          Ok(changed) => print_changed(&changed),
+          Err(e) => warn(format!("{e:#}")),
+        }
+      }
+      Some(Action::Shell(ws)) => self.workspace_shell(&ws).await,
+      Some(Action::Path(ws)) => match self.engine.workspace(&ws) {
+        Ok(w) => match w.path {
+          Some(p) => ui::print_text(&p, "  "),
+          None => warn(format!("{ws} has no folder")),
+        },
+        Err(e) => warn(format!("{e:#}")),
+      },
+      Some(Action::Prune) => self.prune_workspaces(),
+    }
+  }
+
+  /// `open` in `/workspaces`: the user's shell in the workspace's folder,
+  /// started by the supervisor on this terminal; chook waits for it.
+  async fn workspace_shell(&mut self, ws: &str) {
+    let access = match self.engine.program_access("shell").await {
+      Ok(a) => a,
+      Err(e) => return print_error(&e),
+    };
+    if let Some((policy, why)) = &access.policy {
+      match policy {
+        Policy::Deny => {
+          return warn(format!("starting a shell is not allowed: {why}"));
+        }
+        Policy::Ask => {
+          let question = format!("{}start a shell in {ws}?", margin());
+          use crate::login::Prompter;
+          let yes = tokio::task::block_in_place(|| {
+            crate::login::Terminal.confirm(&question, true)
+          });
+          if !yes.unwrap_or(false) {
+            return;
+          }
+        }
+        Policy::Allow => {}
+      }
+    }
+    let _ = self.with_tui(|tui, _| tui.suspend());
+    tui::set_echo(true);
+    note(format!("a shell in {ws}; leave it with exit to come back"));
+    let engine = self.engine.clone();
+    let name = ws.to_string();
+    match tokio::task::block_in_place(|| engine.workspace_shell(&name)) {
+      Ok(path) => note(format!("back from {}", path.display())),
+      Err(e) => warn(format!("{e:#}")),
+    }
+  }
+
+  /// `prune` in `/workspaces`: asks once, then drops the merged
+  /// workspaces and forgets the dropped ones.
+  fn prune_workspaces(&mut self) {
+    let list = match self.engine.list_workspaces() {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
+    };
+    let Some(about) = crate::workspaces_dialog::prune_about(&list.workspaces)
+    else {
+      return note("nothing to prune");
+    };
+    let prompt = format!("{about} (their folders and memory notes)? [y/N]: ");
+    match tokio::task::block_in_place(|| crate::approval::confirm(&prompt)) {
+      None => warn("there is no terminal to confirm on"),
+      Some(false) => note("nothing was pruned"),
+      Some(true) => match self.engine.prune_workspaces() {
+        Ok(pruned) => {
+          for ws in &pruned.dropped {
+            self.book.lock().expect("book").remove(ws);
+          }
+          print_changed(&chook_protocol::Changed {
+            notices: pruned.notices,
+          });
+        }
+        Err(e) => warn(format!("{e:#}")),
+      },
+    }
+  }
+
   /// `/merge NAME`: the same approval as the model's request_merge.
   async fn merge(&mut self, name: String) {
     let name_shown = name.clone();
     // The approval comes as an event while the merge waits for it.
-    let mut result = Box::pin(self.engine.merge_helper(name));
+    let mut result = Box::pin(self.engine.merge_workspace(name));
     let text = loop {
       tokio::select! {
         r = &mut result => break r,
@@ -2451,6 +2590,7 @@ fn helper_state_name(state: HelperState) -> &'static str {
     HelperState::Timeout => "timeout",
     HelperState::Interrupted => "interrupted",
     HelperState::Merged => "merged",
+    HelperState::Dropped => "dropped",
   }
 }
 
