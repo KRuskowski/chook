@@ -68,7 +68,7 @@ Every fact lives in one *region*, which decides who sees it:
 
 A project is recognised by the address of its `origin` remote, so a second clone or a moved checkout finds the same memory; a folder without a remote is recognised by its path.
 
-A session started inside a workspace (a helper's copy of a project, or a folder whose parent holds a chook `workspace.json`, or any session with `CHOOK_MEMORY_WORKSPACE` set by a tool that manages workspaces) sees global, the workspace and the project the copy was made from.
+A session started inside a workspace (a helper's copy of a project, or a folder whose parent holds a chook `workspace.json`, or any session with `CHOOK_MEMORY_WORKSPACE` set by a tool that manages workspaces) sees global, the workspace and the project the copy was made from. A helper with several repositories works in the workspace folder itself; the supervisor tells it the project (`CHOOK_MEMORY_PROJECT`), so it shares the project memory like any other helper.
 
 ### Helper agents
 

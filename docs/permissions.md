@@ -52,9 +52,9 @@ For files in an extra folder of `[sandbox]` (outside the project), `ask` mode al
 | `read` | `read_file`, `list_files`, `search` | the path |
 | `write` | `write_file` | the path |
 | `edit` | `edit_file` | the path |
-| `spawn` | `spawn_agent`, starting a [helper agent](subagents.md) | the helper's name |
-| `merge` | `request_merge`, merging a helper's work | the helper's name |
-| `exec` | programs chook starts for you (today: your editor for Ctrl+G) | the program, `editor` |
+| `spawn` | `spawn_agent`, starting a [helper agent](subagents.md) | the helper's name, or `<helper>@<repository>` |
+| `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
+| `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |
 | `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
 | `net` | reserved for a future web tool; accepted in rules, used by nothing yet | (the host, later) |
 
@@ -70,7 +70,7 @@ ask = ["write", "edit:Cargo.toml"]
 deny = ["read:secrets", "edit:Cargo.lock", "read:~/notes/private/**"]
 ```
 
-A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether.
+A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether.
 
 Path globs:
 
@@ -162,7 +162,7 @@ The question is asked on the terminal itself (`/dev/tty`, `CONIN$` on Windows), 
 landlock = true            # false: chook's own path checks only (like --no-lockdown)
 extra_read = ["~/notes"]   # more folders the model may read
 extra_write = ["~/scratch"] # more folders it may read and change
-exec = ["editor"]          # what chook may start for you; [] switches off Ctrl+G
+exec = ["editor"]          # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces); [] neither
 network = "provider"       # or "any"
 ```
 
