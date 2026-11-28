@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The animation at the top of the README is new: it shows the helper panel, watching and talking to a helper, `/workspaces`, the memory and the coloured status line.
+- The line under the banner, and a workspace's details in `/workspaces`, now show your home folder as `~` (`root ~/projects/app`), which is shorter and keeps your user name off screenshots.
 - Windows: helper agents work now. Before, they could not start at all (git said "could not create work tree dir ... Invalid argument"), because chook handed git folder names in a special Windows form (`\\?\D:\...`) that git cannot use. Folder names also show up in their normal form everywhere now, for example in the line under the banner.
 - Windows: answering a question in the chat (allowing a change, merging or deleting a helper's work, the questions of `/login`) no longer writes over the input box and the status line. Ctrl+C at such a question now stops the answer right away, as on Linux.
 - Windows: Ctrl+G now opens an editor that lives in a folder with spaces, written as Windows users usually do, for example `set EDITOR="C:\Program Files\Notepad++\notepad++.exe"`. Before, Windows reported that `C:\Program` is not a command.

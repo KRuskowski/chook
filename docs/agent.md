@@ -89,7 +89,7 @@ A conversation is limited to 30 rounds of tool calls per question. After that ch
 3. **Landlock on Linux** locks the whole process into the folder, chook's data folder and the extra folders, forbids starting programs, and with `network = "provider"` limits TCP connections to the provider's port. The startup line says how much of it holds:
 
    ```
-   agent mode · root /home/me/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
+   agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
    ```
 
 4. **The audit log** records every call with its outcome and the rule (or mode) that decided it.

@@ -430,6 +430,24 @@ pub fn expand_tilde(path: &str) -> PathBuf {
   }
 }
 
+/// `path` for display, with the home folder as `~`: the reverse of
+/// [`expand_tilde`]. Keeps user names out of what is shown on screen.
+pub fn tilde(path: &Path) -> String {
+  tilde_in(path, dirs::home_dir().as_deref())
+}
+
+fn tilde_in(path: &Path, home: Option<&Path>) -> String {
+  // A home folder of `/` would turn every path into `~/...`.
+  let home = home.filter(|h| h.parent().is_some());
+  match home.and_then(|h| path.strip_prefix(h).ok()) {
+    Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+    Some(rest) => {
+      format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
+    }
+    None => path.display().to_string(),
+  }
+}
+
 /// The config file as first read by this process.
 static FIRST_LOAD: std::sync::OnceLock<FileConfig> = std::sync::OnceLock::new();
 
@@ -1675,6 +1693,27 @@ mod tests {
     let home = dirs::home_dir().unwrap();
     assert_eq!(expand_tilde("~/a/b"), home.join("a/b"));
     assert_eq!(expand_tilde("/abs"), PathBuf::from("/abs"));
+  }
+
+  #[test]
+  fn tilde_shows_the_home_folder_as_a_tilde() {
+    let home = Path::new("/home/hen");
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(
+      tilde_in(&home.join("projects").join("calc"), Some(home)),
+      format!("~{sep}projects{sep}calc")
+    );
+    assert_eq!(tilde_in(home, Some(home)), "~");
+    assert_eq!(
+      tilde_in(Path::new("/home/henry"), Some(home)),
+      "/home/henry"
+    );
+    assert_eq!(tilde_in(Path::new("/srv/x"), Some(home)), "/srv/x");
+    assert_eq!(
+      tilde_in(Path::new("/srv/x"), Some(Path::new("/"))),
+      "/srv/x"
+    );
+    assert_eq!(tilde_in(Path::new("/srv/x"), None), "/srv/x");
   }
 
   fn err(text: &str) -> String {

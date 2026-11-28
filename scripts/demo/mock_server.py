@@ -18,7 +18,6 @@ Standard library only.
 import argparse
 import json
 import random
-import re
 import threading
 import time
 import zlib
@@ -44,70 +43,71 @@ BUDGET = 20.00
 SPEND_START = 0.42
 
 # The first answer of the demo: short, with a highlighted code block.
-RUST_ANSWER = """\
-Wrap the file in a **`BufReader`** and walk over its `lines()`:
+EVAL_ANSWER = """\
+Let **`ast`** parse it into a tree and walk only the parts you allow:
 
-```rust
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+```python
+import ast, operator as op
 
-fn main() -> std::io::Result<()> {
-    let file = File::open("eggs.txt")?;
-    for line in BufReader::new(file).lines() {
-        println!("{}", line?);
-    }
-    Ok(())
-}
+OPS = {ast.Add: op.add, ast.Sub: op.sub,
+       ast.Mult: op.mul, ast.Div: op.truediv}
+
+def calc(expr: str) -> float:
+    def ev(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.BinOp):
+            return OPS[type(node.op)](ev(node.left), ev(node.right))
+        raise ValueError("that is not maths, that is poultry")
+    return ev(ast.parse(expr, mode="eval").body)
 ```
 
-- `lines()` strips the newline, and reads lazily: big files are fine
-- each line is a `Result`, so invalid UTF-8 is an error, not a panic
+- `ast.parse` only builds the tree, it never runs anything
+- precedence comes for free: `calc("2 + 3 * 4")` is `14`
 """
 
 FIX_ANSWER = """\
-Found it: `laying_days` counted the **nights** between the two dates, so \
-1 to 7 November came out as `6`. Counting the start day as well fixes it, so \
-the test should pass again.
+Fixed: `//` is *floor* division, so `divide(7, 2)` came out as **3**. \
+Plain `/` gives `3.5`, and the test passes.
 """
 
 HATCHED_ANSWER = """\
-Two chicks are on it, each in its own copy of the project: \
-`henhouse-readme` and `henhouse-date-check`. Say the word and I will \
-review their work and ask you before anything is merged.
+**docs** is on it, in its own copy of the project. Press Alt+1 to watch \
+it, or just keep chatting.
 """
 
-MERGED_ANSWER = """\
-Both chicks are home and merged:
-
-- **README.md** now has a Usage section with an example run
-- **cli.py** refuses an end date before the start date, with a clear message
+REMEMBERED_ANSWER = """\
+Noted, for this and every later chat. I will keep the puns \
+*eggs*-tremely short.
 """
 
-README_OLD = "Egg bookkeeping for a small backyard flock.\n"
+# The helper's first change, and the one it is asked for while it works.
+README_OLD = "A tiny calculator for the terminal.\n"
 README_NEW = """\
-Egg bookkeeping for a small backyard flock.
+A tiny calculator for the terminal.
 
 ## Usage
 
 ```sh
-python -m henhouse.cli 42 2026-11-01 2026-11-07
+python -m calc "2 + 3 * 4"    # 14
+```
+"""
+JOKE_OLD = "python -m calc \"2 + 3 * 4\"    # 14\n```\n"
+JOKE_NEW = """\
+python -m calc "2 + 3 * 4"    # 14
 ```
 
-Prints the laying days and the average number of eggs per day.
-"""
-
-CLI_OLD = "  end = date.fromisoformat(argv[2])\n"
-CLI_NEW = """\
-  end = date.fromisoformat(argv[2])
-  if end < start:
-    sys.exit("henhouse: the end date is before the start date")
+Why did the chicken learn maths? To count its eggs *before* they hatch.
 """
 
 # Seconds before the first chunk of an answer: long enough for the
 # spinner to show on the first answer, short on tool rounds.
-THINK_FIRST = 2.2
-THINK_TOOLS = 0.7
-THINK_ANSWER = 0.9
+THINK_FIRST = 1.6
+THINK_TOOLS = 0.6
+THINK_ANSWER = 0.8
+# The helper takes its time, so it is still busy when the tape opens its
+# view and sends it a message, and its silly verb is on screen meanwhile.
+THINK_HELPER = 1.8
 
 _spend_lock = threading.Lock()
 _spend = [SPEND_START]
@@ -120,6 +120,13 @@ def text_of(message):
   if isinstance(content, list):
     return " ".join(p.get("text", "") for p in content)
   return content
+
+def first_user(messages):
+  """The first user message: a helper's task."""
+  for m in messages:
+    if m.get("role") == "user":
+      return text_of(m)
+  return ""
 
 def tail_after_last_user(messages):
   """The messages after the last user message, and that message."""
@@ -135,85 +142,65 @@ def last_calls(tail):
       return [c["function"]["name"] for c in m["tool_calls"]]
   return []
 
-def helper_names(messages):
-  """Workspace names from the results of spawn_agent."""
-  names = []
-  for m in messages:
-    if m.get("role") == "tool":
-      found = re.search(r"Helper `([a-z0-9_-]+)`", text_of(m))
-      if found and found.group(1) not in names:
-        names.append(found.group(1))
-  return names
-
-def main_session(messages, user, tail):
+def main_session(user, tail):
   """The next step of the main chat: (think seconds, text, tool calls)."""
   calls = last_calls(tail)
-  names = helper_names(messages)
+  low = user.lower()
   if not calls:
-    low = user.lower()
-    if "merge" in low:
-      return THINK_TOOLS, "", [call("wait_agents", {}, 3)]
-    if "test" in low and "fail" in low:
+    if "remember" in low:
+      return THINK_TOOLS, "", [call("remember", {
+        "name": "likes-chicken-puns",
+        "description": "Wants a chicken pun in every answer",
+        "body": "The user asked for a chicken pun in every answer. Keep "
+                "them short.",
+        "kind": "user",
+        "importance": 2,
+        "region": "global",
+      }, 1)]
+    if "fail" in low:
       return THINK_TOOLS, "", [
-        call("read_file", {"path": "tests/test_coop.py"}, 1),
-        call("read_file", {"path": "henhouse/coop.py"}, 2),
+        call("read_file", {"path": "tests/test_ops.py"}, 1),
+        call("read_file", {"path": "calc/ops.py"}, 2),
       ]
-    if "chick" in low or "helper" in low:
-      return THINK_TOOLS, "", [
-        call("spawn_agent", {
-          "name": "readme",
-          "task": "Add a short Usage section to README.md, right below "
-                  "the first paragraph, with one example run of "
-                  "`python -m henhouse.cli EGGS START END`. Change no "
-                  "other file.",
-        }, 1),
-        call("spawn_agent", {
-          "name": "date-check",
-          "task": "In henhouse/cli.py, exit with a clear message when "
-                  "the end date is before the start date. Change no "
-                  "other file.",
-        }, 2),
-      ]
-    return THINK_FIRST, RUST_ANSWER, []
+    if "helper" in low or "hatch" in low:
+      return THINK_TOOLS, "", [call("spawn_agent", {
+        "name": "docs",
+        "short_name": "docs",
+        "task": "Add a Usage section with one example to README.md. "
+                "Change no other file.",
+      }, 1)]
+    return THINK_FIRST, EVAL_ANSWER, []
   if calls == ["read_file", "read_file"]:
     return THINK_TOOLS, "", [call("edit_file", {
-      "path": "henhouse/coop.py",
-      "old_text": "  return (end - start).days\n",
-      "new_text": "  return (end - start).days + 1\n",
+      "path": "calc/ops.py",
+      "old_text": "  return a // b\n",
+      "new_text": "  return a / b\n",
     }, 3)]
   if calls == ["edit_file"]:
     return THINK_ANSWER, FIX_ANSWER, []
-  if calls == ["spawn_agent", "spawn_agent"]:
+  if calls == ["spawn_agent"]:
     return THINK_ANSWER, HATCHED_ANSWER, []
-  if calls == ["wait_agents"]:
-    return THINK_TOOLS, "", [
-      call("agent_diff", {"name": n}, 4 + i) for i, n in enumerate(names)
-    ]
-  if calls[0] == "agent_diff":
-    return THINK_TOOLS, "", [
-      call("request_merge", {"name": n}, 6 + i) for i, n in enumerate(names)
-    ]
-  if calls[0] == "request_merge":
-    return THINK_ANSWER, MERGED_ANSWER, []
+  if calls == ["remember"]:
+    return THINK_ANSWER, REMEMBERED_ANSWER, []
   return THINK_ANSWER, "Done.", []
 
-def helper_session(task, tail):
-  """The next step of a helper agent."""
-  readme = "README" in task
-  path = "README.md" if readme else "henhouse/cli.py"
-  # The two helpers take a different time, so they finish one by one.
-  think = 0.9 if readme else 1.4
+def helper_session(messages, user, tail):
+  """The next step of a helper agent: its task first, then the message the
+  tape sends it while it works."""
   calls = last_calls(tail)
+  if user == first_user(messages):
+    if not calls:
+      return THINK_HELPER, "", [call("read_file", {"path": "README.md"}, 1)]
+    if calls == ["read_file"]:
+      return THINK_HELPER, "", [call("edit_file", {
+        "path": "README.md", "old_text": README_OLD, "new_text": README_NEW,
+      }, 2)]
+    return THINK_HELPER, "Added a Usage section to README.md.", []
   if not calls:
-    return think, "", [call("read_file", {"path": path}, 1)]
-  if calls == ["read_file"]:
-    old, new = (README_OLD, README_NEW) if readme else (CLI_OLD, CLI_NEW)
-    return think, "", [call("edit_file", {
-      "path": path, "old_text": old, "new_text": new,
-    }, 2)]
-  if readme:
-    return think, "Added a Usage section with an example to README.md.", []
-  return think, "cli.py now exits with a message if END is before START.", []
+    return THINK_TOOLS, "", [call("edit_file", {
+      "path": "README.md", "old_text": JOKE_OLD, "new_text": JOKE_NEW,
+    }, 3)]
+  return THINK_ANSWER, "Done: the README now ends with a joke. *Bawk.*", []
 
 def chunks(text, seed):
   """`text` in pieces of 2 to 7 characters, the same pieces every time."""
@@ -221,7 +208,7 @@ def chunks(text, seed):
   i = 0
   while i < len(text):
     n = rng.randint(2, 7)
-    yield text[i:i + n], rng.uniform(0.018, 0.038)
+    yield text[i:i + n], rng.uniform(0.012, 0.026)
     i += n
 
 class Handler(BaseHTTPRequestHandler):
@@ -260,9 +247,9 @@ class Handler(BaseHTTPRequestHandler):
     tools = [t["function"]["name"] for t in req.get("tools") or []]
     user, tail = tail_after_last_user(messages)
     if tools and "spawn_agent" not in tools and "read_file" in tools:
-      think, text, calls = helper_session(user, tail)
+      think, text, calls = helper_session(messages, user, tail)
     else:
-      think, text, calls = main_session(messages, user, tail)
+      think, text, calls = main_session(user, tail)
     prompt_tokens = sum(len(text_of(m)) for m in messages) // 4 + 180
     completion_tokens = max(8, len(text) // 4 + 24 * len(calls))
     price_in, price_out = PRICES.get(model, DEFAULT_PRICE)

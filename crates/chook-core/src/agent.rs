@@ -478,13 +478,13 @@ impl Agent {
     (!notes.is_empty()).then(|| format!("agent mode · {}", notes.join(" · ")))
   }
 
-  /// One line such as `agent mode · root /src/app · auto-edit · Landlock
+  /// One line such as `agent mode · root ~/src/app · auto-edit · Landlock
   /// fully enforced (ABI 7) · network: TCP only to ports 443, 53`.
   pub fn status(&self) -> String {
     let mode = self.mode();
     let mut parts = vec![
       "agent mode".to_string(),
-      format!("root {}", self.sandbox.root().display()),
+      format!("root {}", crate::config::tilde(self.sandbox.root())),
       if mode == Mode::Chat {
         "chat (no tools offered; Shift+Tab or /mode switches)".to_string()
       } else {
