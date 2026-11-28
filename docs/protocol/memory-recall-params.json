@@ -1,0 +1,60 @@
+{
+  "$defs": {
+    "MemoryRegionKind": {
+      "description": "Where a fact lives, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "This run only; deleted when the session ends.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "limit": {
+      "default": null,
+      "description": "At most this many (1 to 50, default 10).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "query": {
+      "default": "",
+      "description": "Words, a question or a file path; empty: the most important and\nrecent facts.",
+      "type": "string"
+    },
+    "region": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "title": "MemoryRecallParams",
+  "type": "object"
+}

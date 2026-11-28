@@ -1,0 +1,201 @@
+{
+  "$defs": {
+    "MemoryFact": {
+      "description": "A fact, without its body.",
+      "properties": {
+        "created": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "description": {
+          "description": "One line that says what the fact is and when it matters.",
+          "type": "string"
+        },
+        "importance": {
+          "description": "0 trivia, 1 normal, 2 important, 3 never to be forgotten.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "last_used": {
+          "default": null,
+          "description": "RFC 3339; when it was last recalled or read in full.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
+          "type": "string"
+        },
+        "region": {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        "region_label": {
+          "description": "`global`, `project chook`, `workspace chook-fix-readme`, `session`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Who wrote it: `main`, a helper's workspace, `user`.",
+          "type": "string"
+        },
+        "superseded": {
+          "default": false,
+          "description": "Replaced by a newer fact (see `memory/get`).",
+          "type": "boolean"
+        },
+        "updated": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "use_count": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "region",
+        "region_label",
+        "description",
+        "importance",
+        "source",
+        "created",
+        "updated"
+      ],
+      "type": "object"
+    },
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryRecalled": {
+      "properties": {
+        "fact": {
+          "$ref": "#/$defs/MemoryFact"
+        },
+        "reasons": {
+          "description": "Why it was included, e.g. `matched: landlock`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "score": {
+          "description": "Higher is more relevant; only comparable within one answer.",
+          "format": "double",
+          "type": "number"
+        },
+        "via": {
+          "$ref": "#/$defs/MemoryVia"
+        }
+      },
+      "required": [
+        "fact",
+        "score",
+        "via",
+        "reasons"
+      ],
+      "type": "object"
+    },
+    "MemoryRegionKind": {
+      "description": "Where a fact lives, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "This run only; deleted when the session ends.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryVia": {
+      "description": "How a recalled fact was found.",
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "Matched the query's words.",
+          "type": "string"
+        },
+        {
+          "const": "entity",
+          "description": "About a file or thing the query names.",
+          "type": "string"
+        },
+        {
+          "const": "link",
+          "description": "Linked to a fact that matched.",
+          "type": "string"
+        },
+        {
+          "const": "top",
+          "description": "No query: among the most important and recent.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "results": {
+      "description": "Best first.",
+      "items": {
+        "$ref": "#/$defs/MemoryRecalled"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "results"
+  ],
+  "title": "MemoryRecallResult",
+  "type": "object"
+}

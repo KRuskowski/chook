@@ -143,6 +143,136 @@ pub fn summary_of(s: &p::SessionSummary) -> crate::store::Summary {
   }
 }
 
+// The memory.
+
+impl From<crate::memory::RegionKind> for p::MemoryRegionKind {
+  fn from(k: crate::memory::RegionKind) -> p::MemoryRegionKind {
+    use crate::memory::RegionKind as R;
+    match k {
+      R::Global => p::MemoryRegionKind::Global,
+      R::Project => p::MemoryRegionKind::Project,
+      R::Workspace => p::MemoryRegionKind::Workspace,
+      R::Session => p::MemoryRegionKind::Session,
+    }
+  }
+}
+
+impl From<p::MemoryRegionKind> for crate::memory::RegionKind {
+  fn from(k: p::MemoryRegionKind) -> crate::memory::RegionKind {
+    use crate::memory::RegionKind as R;
+    match k {
+      p::MemoryRegionKind::Global => R::Global,
+      p::MemoryRegionKind::Project => R::Project,
+      p::MemoryRegionKind::Workspace => R::Workspace,
+      p::MemoryRegionKind::Session => R::Session,
+    }
+  }
+}
+
+impl From<crate::memory::Kind> for p::MemoryKind {
+  fn from(k: crate::memory::Kind) -> p::MemoryKind {
+    use crate::memory::Kind as K;
+    match k {
+      K::User => p::MemoryKind::User,
+      K::Feedback => p::MemoryKind::Feedback,
+      K::Project => p::MemoryKind::Project,
+      K::Reference => p::MemoryKind::Reference,
+      K::Note => p::MemoryKind::Note,
+    }
+  }
+}
+
+impl From<p::MemoryKind> for crate::memory::Kind {
+  fn from(k: p::MemoryKind) -> crate::memory::Kind {
+    use crate::memory::Kind as K;
+    match k {
+      p::MemoryKind::User => K::User,
+      p::MemoryKind::Feedback => K::Feedback,
+      p::MemoryKind::Project => K::Project,
+      p::MemoryKind::Reference => K::Reference,
+      p::MemoryKind::Note => K::Note,
+    }
+  }
+}
+
+impl From<crate::memory::Via> for p::MemoryVia {
+  fn from(v: crate::memory::Via) -> p::MemoryVia {
+    use crate::memory::Via as V;
+    match v {
+      V::Text => p::MemoryVia::Text,
+      V::Entity => p::MemoryVia::Entity,
+      V::Link => p::MemoryVia::Link,
+      V::Top => p::MemoryVia::Top,
+    }
+  }
+}
+
+/// Seconds since the epoch as RFC 3339.
+fn rfc3339(ts: i64) -> String {
+  chrono::DateTime::from_timestamp(ts, 0)
+    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    .unwrap_or_default()
+}
+
+pub fn memory_fact(f: &crate::memory::Fact) -> p::MemoryFact {
+  p::MemoryFact {
+    name: f.name.clone(),
+    kind: f.kind.into(),
+    region: f.region.into(),
+    region_label: f.region_label.clone(),
+    description: f.description.clone(),
+    importance: f.importance,
+    source: f.source.clone(),
+    created: rfc3339(f.created_at),
+    updated: rfc3339(f.updated_at),
+    last_used: f.last_used_at.map(rfc3339),
+    use_count: u64::try_from(f.use_count).unwrap_or(0),
+    superseded: f.superseded_by.is_some(),
+  }
+}
+
+pub fn memory_details(d: &crate::memory::FactDetails) -> p::MemoryFactDetails {
+  let links = |list: &[(crate::memory::Rel, String)]| -> Vec<p::MemoryLink> {
+    list
+      .iter()
+      .map(|(rel, name)| p::MemoryLink {
+        rel: rel.as_str().to_string(),
+        name: name.clone(),
+      })
+      .collect()
+  };
+  p::MemoryFactDetails {
+    fact: memory_fact(&d.fact),
+    body: d.fact.body.clone(),
+    links_out: links(&d.links_out),
+    links_in: links(&d.links_in),
+    about: d.about.iter().map(|e| e.to_string()).collect(),
+    dangling: d.dangling.clone(),
+    superseded_by: d.superseded_by.as_ref().map(|(n, _)| n.clone()),
+    superseded_reason: d.superseded_by.as_ref().and_then(|(_, r)| r.clone()),
+  }
+}
+
+pub fn memory_recalled(r: &crate::memory::Recalled) -> p::MemoryRecalled {
+  p::MemoryRecalled {
+    fact: memory_fact(&r.fact),
+    score: r.score,
+    via: r.via.into(),
+    reasons: r.reasons.clone(),
+  }
+}
+
+pub fn memory_remembered(r: &crate::memory::Remembered) -> p::MemoryRemembered {
+  p::MemoryRemembered {
+    fact: memory_fact(&r.fact),
+    created: r.created,
+    links: r.links.clone(),
+    dangling: r.dangling.clone(),
+    also_in: r.also_in.clone(),
+    similar: r.similar.iter().map(|(n, _)| n.clone()).collect(),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

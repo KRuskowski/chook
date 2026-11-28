@@ -3,7 +3,8 @@
 //!
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
 //! `edit`, `spawn`, `merge`, `exec` (programs started on the user's
-//! behalf, such as the editor) and `net` (reserved for a future web tool).
+//! behalf, such as the editor), `memory` (the persistent memory's tools)
+//! and `net` (reserved for a future web tool).
 //! The session's *mode* ([`Mode`]) gives every class a default policy
 //! (allow, ask or deny); *rules* override it for a whole class or for
 //! paths matching a glob.
@@ -16,7 +17,8 @@
 //! everything below a folder it matches. Globs are always matched against
 //! the canonical path the sandbox resolved (links followed), never against
 //! what the model wrote. For `spawn` and `merge` the glob is matched
-//! against the helper's name, for `exec` against the program (`editor`).
+//! against the helper's name, for `exec` against the program (`editor`),
+//! for `memory` against `read` or `write` (what the memory tool does).
 //!
 //! How a call is decided ([`Permissions::decide`]):
 //!
@@ -55,18 +57,26 @@ pub enum Class {
   Merge,
   /// Programs the supervisor starts on the user's behalf (the editor).
   Exec,
+  /// The memory tools: `recall` and `memory_get` read, `remember`,
+  /// `link_memories`, `forget_memory` and `supersede_memory` write.
+  Memory,
   /// Reserved for a future web tool.
   Net,
 }
 
+/// What a `memory` rule's glob is matched against.
+pub const MEMORY_READ: &str = "read";
+pub const MEMORY_WRITE: &str = "write";
+
 impl Class {
-  pub const ALL: [Class; 7] = [
+  pub const ALL: [Class; 8] = [
     Class::Read,
     Class::Write,
     Class::Edit,
     Class::Spawn,
     Class::Merge,
     Class::Exec,
+    Class::Memory,
     Class::Net,
   ];
 
@@ -78,6 +88,7 @@ impl Class {
       Class::Spawn => "spawn",
       Class::Merge => "merge",
       Class::Exec => "exec",
+      Class::Memory => "memory",
       Class::Net => "net",
     }
   }
@@ -95,6 +106,7 @@ impl Class {
       "edit_file" => Some(Class::Edit),
       "spawn_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
+      name if crate::memory::tools::is_memory_tool(name) => Some(Class::Memory),
       _ => None,
     }
   }
@@ -113,6 +125,7 @@ impl Class {
       Class::Spawn => "spawn_agent (helper agents)",
       Class::Merge => "request_merge (merging a helper's work)",
       Class::Exec => "programs chook starts for you (the editor)",
+      Class::Memory => "the memory tools (memory:read, memory:write)",
       Class::Net => "reserved for a future web tool",
     }
   }
@@ -247,13 +260,17 @@ impl Mode {
   }
 
   /// The policy for `class` when no rule matches. `outside` is true for
-  /// paths in an extra folder of `[sandbox]` rather than the project.
+  /// paths in an extra folder of `[sandbox]` rather than the project. For
+  /// `memory` this is the policy for reading; see
+  /// [`Mode::memory_write_policy`] for changes.
   pub fn default_policy(self, class: Class, outside: bool) -> Policy {
     use Policy::{Allow, Ask, Deny};
     match (self, class) {
       // The user's own actions (Ctrl+G) are never the model's.
       (_, Class::Exec) => Allow,
       (Mode::Chat, _) => Deny,
+      // The memory never touches the project's files.
+      (_, Class::Memory) => Allow,
       (Mode::Yolo, _) => Allow,
       (Mode::Plan, Class::Read) => Allow,
       (Mode::Plan, _) => Deny,
@@ -264,6 +281,17 @@ impl Mode {
       (Mode::AutoEdit, Class::Write | Class::Edit) if outside => Ask,
       (Mode::AutoEdit, Class::Write | Class::Edit) => Allow,
       (Mode::AutoEdit, _) => Ask,
+    }
+  }
+
+  /// The policy for changing the memory when no rule matches: refused in
+  /// `chat` and in the read-only `plan`, allowed otherwise. Saving a
+  /// memory never changes a file, so `ask` mode does not ask for it; an
+  /// `ask = ["memory:write"]` rule does.
+  pub fn memory_write_policy(self) -> Policy {
+    match self {
+      Mode::Chat | Mode::Plan => Policy::Deny,
+      _ => Policy::Allow,
     }
   }
 }
@@ -560,6 +588,12 @@ pub fn parse_rule(
         "`{class_name}` rules match names, not paths (got `{glob}`)"
       ));
     }
+    if class == Class::Memory && ![MEMORY_READ, MEMORY_WRITE].contains(&glob) {
+      return err(format!(
+        "`memory` rules are `memory`, `memory:read` or `memory:write` (got \
+         `memory:{glob}`)"
+      ));
+    }
     Pattern::Name(compile(glob, false)?)
   };
   Ok(Rule {
@@ -795,8 +829,14 @@ impl Permissions {
         return verdict(r);
       }
     }
+    let policy = match (class, subject) {
+      (Class::Memory, Subject::Name(MEMORY_WRITE)) => {
+        mode.memory_write_policy()
+      }
+      _ => mode.default_policy(class, subject.outside()),
+    };
     Verdict {
-      policy: mode.default_policy(class, subject.outside()),
+      policy,
       rule: None,
       source: format!("mode {mode} ({})", origin.describe()),
     }
@@ -1090,13 +1130,14 @@ mod tests {
   #[test]
   fn mode_defaults_per_class() {
     use Policy::{Allow as A, Ask as K, Deny as D};
-    // read, write, edit, spawn, merge, exec, net (inside the project).
-    let table: [(Mode, [Policy; 7]); 5] = [
-      (Mode::Chat, [D, D, D, D, D, A, D]),
-      (Mode::Plan, [A, D, D, D, D, A, D]),
-      (Mode::Ask, [A, K, K, K, K, A, K]),
-      (Mode::AutoEdit, [A, A, A, K, K, A, K]),
-      (Mode::Yolo, [A, A, A, A, A, A, A]),
+    // read, write, edit, spawn, merge, exec, memory (reading), net
+    // (inside the project).
+    let table: [(Mode, [Policy; 8]); 5] = [
+      (Mode::Chat, [D, D, D, D, D, A, D, D]),
+      (Mode::Plan, [A, D, D, D, D, A, A, D]),
+      (Mode::Ask, [A, K, K, K, K, A, A, K]),
+      (Mode::AutoEdit, [A, A, A, K, K, A, A, K]),
+      (Mode::Yolo, [A, A, A, A, A, A, A, A]),
     ];
     for (mode, expected) in table {
       for (class, want) in Class::ALL.into_iter().zip(expected) {
@@ -1110,6 +1151,37 @@ mod tests {
     assert_eq!(Mode::AutoEdit.default_policy(Class::Write, true), K);
     assert_eq!(Mode::Yolo.default_policy(Class::Write, true), A);
     assert_eq!(Mode::Plan.default_policy(Class::Read, true), A);
+  }
+
+  #[test]
+  fn memory_reads_and_writes_are_decided_apart() {
+    let write = Subject::Name(MEMORY_WRITE);
+    let read = Subject::Name(MEMORY_READ);
+    let o = Origin::Default;
+    let p = Permissions::default();
+    let policy = |p: &Permissions, m: Mode, s: &Subject| {
+      p.decide(m, o, Class::Memory, s).policy
+    };
+    assert_eq!(policy(&p, Mode::Plan, &read), Policy::Allow);
+    assert_eq!(policy(&p, Mode::Plan, &write), Policy::Deny);
+    assert_eq!(policy(&p, Mode::Chat, &read), Policy::Deny);
+    assert_eq!(policy(&p, Mode::Ask, &write), Policy::Allow);
+    assert_eq!(policy(&p, Mode::AutoEdit, &write), Policy::Allow);
+    // A rule for writes leaves reading alone; one for the class covers
+    // both.
+    let p =
+      Permissions::new(vec![rule("memory:write", Policy::Deny, project())]);
+    assert_eq!(policy(&p, Mode::Yolo, &write), Policy::Deny);
+    assert_eq!(policy(&p, Mode::Yolo, &read), Policy::Allow);
+    let p = Permissions::new(vec![rule("memory", Policy::Deny, user(1))]);
+    assert_eq!(policy(&p, Mode::Yolo, &read), Policy::Deny);
+    assert!(!p.offered(Mode::Yolo, o, Class::Memory));
+    let p = Permissions::new(vec![rule("memory:write", Policy::Ask, user(1))]);
+    assert_eq!(policy(&p, Mode::AutoEdit, &write), Policy::Ask);
+    let e = parse_rule("memory:secrets", Policy::Deny, Source::Flag, None)
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains("`memory:read` or `memory:write`"), "{e}");
   }
 
   #[test]

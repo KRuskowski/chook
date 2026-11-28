@@ -313,8 +313,15 @@ pub fn startup_context(memory: &Memory, budget_chars: usize) -> String {
   let access = memory.access();
   let available = memory.readable_regions();
   let mut text = guidance(&access, available);
+  text.push_str(&index_section(memory, budget_chars));
+  text
+}
+
+/// The `## Memory index` part of [`startup_context`], which goes after
+/// the guidance.
+pub fn index_section(memory: &Memory, budget_chars: usize) -> String {
   let index = memory.index(budget_chars).unwrap_or_default();
-  text.push_str("\n## Memory index\n");
+  let mut text = String::from("\n## Memory index\n");
   if index.trim().is_empty() {
     text.push_str("(empty)\n");
   } else {

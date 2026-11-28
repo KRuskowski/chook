@@ -1,0 +1,180 @@
+{
+  "$defs": {
+    "MemoryFact": {
+      "description": "A fact, without its body.",
+      "properties": {
+        "created": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "description": {
+          "description": "One line that says what the fact is and when it matters.",
+          "type": "string"
+        },
+        "importance": {
+          "description": "0 trivia, 1 normal, 2 important, 3 never to be forgotten.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "last_used": {
+          "default": null,
+          "description": "RFC 3339; when it was last recalled or read in full.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
+          "type": "string"
+        },
+        "region": {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        "region_label": {
+          "description": "`global`, `project chook`, `workspace chook-fix-readme`, `session`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Who wrote it: `main`, a helper's workspace, `user`.",
+          "type": "string"
+        },
+        "superseded": {
+          "default": false,
+          "description": "Replaced by a newer fact (see `memory/get`).",
+          "type": "boolean"
+        },
+        "updated": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "use_count": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "region",
+        "region_label",
+        "description",
+        "importance",
+        "source",
+        "created",
+        "updated"
+      ],
+      "type": "object"
+    },
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryRegionKind": {
+      "description": "Where a fact lives, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "This run only; deleted when the session ends.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "also_in": {
+      "default": [],
+      "description": "Other regions with a fact of the same name.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "created": {
+      "description": "False when the fact of that name was updated.",
+      "type": "boolean"
+    },
+    "dangling": {
+      "default": [],
+      "description": "Names the body links to that do not exist (yet).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "fact": {
+      "$ref": "#/$defs/MemoryFact"
+    },
+    "links": {
+      "default": [],
+      "description": "Names the body links to that exist.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "similar": {
+      "default": [],
+      "description": "Names of existing facts that look much like this new one.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "fact",
+    "created"
+  ],
+  "title": "MemoryRemembered",
+  "type": "object"
+}

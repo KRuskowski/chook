@@ -1,0 +1,203 @@
+{
+  "$defs": {
+    "MemoryFact": {
+      "description": "A fact, without its body.",
+      "properties": {
+        "created": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "description": {
+          "description": "One line that says what the fact is and when it matters.",
+          "type": "string"
+        },
+        "importance": {
+          "description": "0 trivia, 1 normal, 2 important, 3 never to be forgotten.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "last_used": {
+          "default": null,
+          "description": "RFC 3339; when it was last recalled or read in full.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
+          "type": "string"
+        },
+        "region": {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        "region_label": {
+          "description": "`global`, `project chook`, `workspace chook-fix-readme`, `session`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Who wrote it: `main`, a helper's workspace, `user`.",
+          "type": "string"
+        },
+        "superseded": {
+          "default": false,
+          "description": "Replaced by a newer fact (see `memory/get`).",
+          "type": "boolean"
+        },
+        "updated": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "use_count": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "region",
+        "region_label",
+        "description",
+        "importance",
+        "source",
+        "created",
+        "updated"
+      ],
+      "type": "object"
+    },
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryRegion": {
+      "description": "A region the session sees.",
+      "properties": {
+        "facts": {
+          "description": "Facts in it, superseded ones included.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        "label": {
+          "description": "As in [`MemoryFact::region_label`].",
+          "type": "string"
+        },
+        "writable": {
+          "description": "The session may save to it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "facts",
+        "writable"
+      ],
+      "type": "object"
+    },
+    "MemoryRegionKind": {
+      "description": "Where a fact lives, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "This run only; deleted when the session ends.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "enabled": {
+      "description": "The memory is on; when false the lists are empty and `off` says\nwhy.",
+      "type": "boolean"
+    },
+    "facts": {
+      "description": "Ordered by region (workspace, session, projects, global), then name.",
+      "items": {
+        "$ref": "#/$defs/MemoryFact"
+      },
+      "type": "array"
+    },
+    "off": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "The database file.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "regions": {
+      "items": {
+        "$ref": "#/$defs/MemoryRegion"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "facts",
+    "regions",
+    "enabled"
+  ],
+  "title": "MemoryList",
+  "type": "object"
+}
