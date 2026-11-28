@@ -10,7 +10,7 @@ chook is a Cargo workspace of three crates and, at run time, up to four kinds of
 | `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the memory store (facts kept across sessions, not yet wired into the chat), the supervisor and helper workspaces, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
 | `crates/chook` | The `chook` program: command line, terminal UI (input box, pickers, renderer, spinner, themes, mascot), the approval prompt, `chook serve`, and the hidden `chook __supervisor` entry. | chook-core, chook-protocol |
 
-A desktop app depends on `chook-protocol` only and talks to `chook serve --stdio`; it never links the engine.
+A desktop app depends on `chook-protocol` only and talks to `chook serve --stdio`; it never links the engine. chook's own, `chook-gui`, lives in `gui/` as a Cargo workspace of its own (the root workspace excludes it), so the command line program's builds and lock file never pull in the GPU stack; see [gui/README.md](../gui/README.md).
 
 ## The engine
 

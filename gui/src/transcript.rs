@@ -1,0 +1,576 @@
+//! A conversation as the window shows it: a list of entries built from
+//! the engine's events. The main session and every helper tab have one.
+//!
+//! Entries keep a stable id and a revision, so the view rebuilds only the
+//! cards that changed and patches a streaming answer in place.
+
+use chook_protocol::{
+  ApprovalRequest, Decision, Event, NoticeKind, Outcome, TurnOutcome,
+  TurnSummary, Usage,
+};
+
+/// Where a line of work stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+  /// The model is still writing the call.
+  Preparing,
+  Running,
+  Done,
+  Failed,
+  Skipped,
+}
+
+impl From<Outcome> for ToolState {
+  fn from(o: Outcome) -> ToolState {
+    match o {
+      Outcome::Done => ToolState::Done,
+      Outcome::Failed => ToolState::Failed,
+      Outcome::Skipped => ToolState::Skipped,
+    }
+  }
+}
+
+/// One card or line of the transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+  /// A conversation began or was resumed; `notes` are the lines the
+  /// terminal shows under its banner.
+  Session {
+    title: Option<String>,
+    resumed: bool,
+    messages: u64,
+    notes: Vec<String>,
+  },
+  User {
+    text: String,
+  },
+  /// One request's answer. `reasoning` is shown folded unless
+  /// `show_reasoning`.
+  Assistant {
+    text: String,
+    reasoning: String,
+    streaming: bool,
+    show_reasoning: bool,
+  },
+  /// A line of work: a tool call, or a step under one.
+  Tool {
+    id: Option<String>,
+    tool: String,
+    label: String,
+    step: bool,
+    state: ToolState,
+    title: Option<String>,
+    detail: Option<String>,
+  },
+  /// A change applied without asking.
+  Change {
+    title: String,
+    summary: String,
+    diff: String,
+  },
+  /// An approval request and, once answered, the answer.
+  Approval {
+    id: u64,
+    title: String,
+    summary: String,
+    decision: Option<Decision>,
+  },
+  /// The end of a turn that did not simply answer (stopped, failed, ...).
+  Turn {
+    outcome: TurnOutcome,
+    model: String,
+    usage: Usage,
+    error: Option<String>,
+  },
+  Error {
+    text: String,
+  },
+  /// A notice or helper line kept in the transcript.
+  Note {
+    kind: NoticeKind,
+    text: String,
+  },
+}
+
+/// An entry with its stable id and revision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+  pub id: u64,
+  pub rev: u64,
+  pub entry: Entry,
+}
+
+/// The entries of one conversation.
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+  items: Vec<Item>,
+  clock: u64,
+  /// The assistant entry of the request that is running.
+  current: Option<u64>,
+  /// A turn is running: from the user's message (or the first request)
+  /// to `turn_finished`.
+  pub busy: bool,
+  /// The question of a turn that brought nothing back, for the composer.
+  pub returned: Option<String>,
+}
+
+impl Transcript {
+  pub fn new() -> Transcript {
+    Transcript::default()
+  }
+
+  pub fn items(&self) -> &[Item] {
+    &self.items
+  }
+
+  pub fn len(&self) -> usize {
+    self.items.len()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.items.is_empty()
+  }
+
+  /// True when the user has asked something in this conversation.
+  pub fn has_messages(&self) -> bool {
+    self
+      .items
+      .iter()
+      .any(|i| matches!(i.entry, Entry::User { .. } | Entry::Assistant { .. }))
+  }
+
+  fn tick(&mut self) -> u64 {
+    self.clock += 1;
+    self.clock
+  }
+
+  /// Appends an entry and returns its id.
+  pub fn push(&mut self, entry: Entry) -> u64 {
+    let id = self.tick();
+    self.items.push(Item { id, rev: id, entry });
+    id
+  }
+
+  fn index(&self, id: u64) -> Option<usize> {
+    self.items.iter().position(|i| i.id == id)
+  }
+
+  /// Changes the entry `id` and gives it a new revision.
+  fn update(&mut self, id: u64, f: impl FnOnce(&mut Entry)) {
+    let rev = self.tick();
+    if let Some(i) = self.index(id) {
+      f(&mut self.items[i].entry);
+      self.items[i].rev = rev;
+    }
+  }
+
+  fn remove_where(&mut self, f: impl Fn(&Entry) -> bool) {
+    self.items.retain(|i| !f(&i.entry));
+  }
+
+  /// Folds or unfolds the reasoning of the assistant entry `id`.
+  pub fn toggle_reasoning(&mut self, id: u64) {
+    self.update(id, |e| {
+      if let Entry::Assistant { show_reasoning, .. } = e {
+        *show_reasoning = !*show_reasoning;
+      }
+    });
+  }
+
+  /// The assistant entry of the running request, made on first use.
+  fn assistant(&mut self) -> u64 {
+    if let Some(id) = self.current
+      && self.index(id).is_some()
+    {
+      return id;
+    }
+    let id = self.push(Entry::Assistant {
+      text: String::new(),
+      reasoning: String::new(),
+      streaming: true,
+      show_reasoning: false,
+    });
+    self.current = Some(id);
+    id
+  }
+
+  fn finish_request(&mut self) {
+    if let Some(id) = self.current.take() {
+      self.update(id, |e| {
+        if let Entry::Assistant { streaming, .. } = e {
+          *streaming = false;
+        }
+      });
+    }
+  }
+
+  fn tool_by_id(&self, want: &str) -> Option<u64> {
+    self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Tool { id: Some(id), .. } if id == want => Some(i.id),
+      _ => None,
+    })
+  }
+
+  fn first_preparing(&self) -> Option<u64> {
+    self.items.iter().find_map(|i| match &i.entry {
+      Entry::Tool {
+        state: ToolState::Preparing,
+        ..
+      } => Some(i.id),
+      _ => None,
+    })
+  }
+
+  /// Adds an approval request to the transcript.
+  pub fn approval(&mut self, req: &ApprovalRequest) {
+    self.push(Entry::Approval {
+      id: req.id,
+      title: req.title.clone(),
+      summary: req.summary.clone(),
+      decision: None,
+    });
+  }
+
+  /// Applies an event of this conversation. Returns false for events
+  /// that are not about the transcript (status, notices, helpers), which
+  /// the caller handles.
+  pub fn apply(&mut self, event: &Event) -> bool {
+    match event {
+      Event::SessionStarted {
+        title,
+        resumed,
+        messages,
+        notes,
+        ..
+      } => {
+        self.items.clear();
+        self.current = None;
+        self.busy = false;
+        self.push(Entry::Session {
+          title: title.clone(),
+          resumed: *resumed,
+          messages: *messages,
+          notes: notes.clone(),
+        });
+      }
+      Event::UserMessage { text } => {
+        self.finish_request();
+        self.busy = true;
+        self.returned = None;
+        self.push(Entry::User { text: text.clone() });
+      }
+      Event::RequestStarted { .. } => {
+        self.finish_request();
+        self.busy = true;
+      }
+      Event::ReasoningDelta { text } => {
+        let id = self.assistant();
+        self.update(id, |e| {
+          if let Entry::Assistant { reasoning, .. } = e {
+            reasoning.push_str(text);
+          }
+        });
+      }
+      Event::AssistantDelta { text: delta } => {
+        let id = self.assistant();
+        self.update(id, |e| {
+          if let Entry::Assistant { text, .. } = e {
+            text.push_str(delta);
+          }
+        });
+      }
+      Event::RequestFinished { .. } => self.finish_request(),
+      Event::ToolPreparing { name } => {
+        self.push(Entry::Tool {
+          id: None,
+          tool: name.clone(),
+          label: name.clone(),
+          step: false,
+          state: ToolState::Preparing,
+          title: None,
+          detail: None,
+        });
+      }
+      Event::ToolsStarted { .. } => {}
+      Event::ToolsFinished => {
+        self.remove_where(|e| {
+          matches!(
+            e,
+            Entry::Tool {
+              state: ToolState::Preparing,
+              ..
+            }
+          )
+        });
+      }
+      Event::ToolStarted {
+        id,
+        tool,
+        label,
+        step,
+      } => {
+        let entry = Entry::Tool {
+          id: Some(id.clone()),
+          tool: tool.clone(),
+          label: label.clone(),
+          step: *step,
+          state: ToolState::Running,
+          title: None,
+          detail: None,
+        };
+        match self.first_preparing().filter(|_| !*step) {
+          Some(prep) => self.update(prep, |e| *e = entry),
+          None => {
+            self.push(entry);
+          }
+        }
+      }
+      Event::ToolFinished {
+        id,
+        outcome,
+        title: t,
+        detail: d,
+        tool: name,
+      } => match self.tool_by_id(id) {
+        Some(item) => self.update(item, |e| {
+          if let Entry::Tool {
+            state,
+            title,
+            detail,
+            ..
+          } = e
+          {
+            *state = (*outcome).into();
+            *title = t.clone();
+            *detail = d.clone();
+          }
+        }),
+        None => {
+          self.push(Entry::Tool {
+            id: Some(id.clone()),
+            tool: name.clone().unwrap_or_default(),
+            label: t.clone().unwrap_or_default(),
+            step: false,
+            state: (*outcome).into(),
+            title: t.clone(),
+            detail: d.clone(),
+          });
+        }
+      },
+      Event::ToolCleared { id } => {
+        let want = id.clone();
+        self.remove_where(
+          |e| matches!(e, Entry::Tool { id: Some(i), .. } if *i == want),
+        );
+      }
+      Event::ChangeShown {
+        title,
+        summary,
+        diff,
+      } => {
+        self.push(Entry::Change {
+          title: title.clone(),
+          summary: summary.clone(),
+          diff: diff.clone(),
+        });
+      }
+      Event::ApprovalRequested(req) => self.approval(req),
+      Event::ApprovalResolved { id, decision: d } => {
+        let found = self.items.iter().rev().find_map(|i| match &i.entry {
+          Entry::Approval { id: a, .. } if a == id => Some(i.id),
+          _ => None,
+        });
+        if let Some(item) = found {
+          self.update(item, |e| {
+            if let Entry::Approval { decision, .. } = e {
+              *decision = Some(*d);
+            }
+          });
+        }
+      }
+      Event::TurnFinished(summary) => self.turn_finished(summary),
+      Event::Error { message } => {
+        self.push(Entry::Error {
+          text: message.clone(),
+        });
+      }
+      Event::StatusChanged(_)
+      | Event::HelperUpdate { .. }
+      | Event::Helper { .. }
+      | Event::Notice { .. } => return false,
+    }
+    true
+  }
+
+  fn turn_finished(&mut self, s: &TurnSummary) {
+    self.finish_request();
+    self.busy = false;
+    // Lines of work that never got a final form.
+    self.remove_where(|e| {
+      matches!(
+        e,
+        Entry::Tool {
+          state: ToolState::Preparing,
+          ..
+        }
+      )
+    });
+    if s.nothing
+      && let Some(text) = &s.returned
+    {
+      // The question went back out of the conversation, into the
+      // composer.
+      let last_user = self.items.iter().rposition(
+        |i| matches!(&i.entry, Entry::User { text: t } if t == text),
+      );
+      if let Some(i) = last_user {
+        self.items.remove(i);
+      }
+      self.returned = Some(text.clone());
+    }
+    if s.outcome != TurnOutcome::Answer || s.error.is_some() {
+      self.push(Entry::Turn {
+        outcome: s.outcome,
+        model: s.model.clone(),
+        usage: s.usage.clone(),
+        error: s.error.clone(),
+      });
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  fn ev(v: serde_json::Value) -> Event {
+    serde_json::from_value(v).unwrap()
+  }
+
+  fn kinds(t: &Transcript) -> Vec<&'static str> {
+    t.items()
+      .iter()
+      .map(|i| match &i.entry {
+        Entry::Session { .. } => "session",
+        Entry::User { .. } => "user",
+        Entry::Assistant { .. } => "assistant",
+        Entry::Tool { .. } => "tool",
+        Entry::Change { .. } => "change",
+        Entry::Approval { .. } => "approval",
+        Entry::Turn { .. } => "turn",
+        Entry::Error { .. } => "error",
+        Entry::Note { .. } => "note",
+      })
+      .collect()
+  }
+
+  #[test]
+  fn deltas_stream_into_one_answer_per_request() {
+    let mut t = Transcript::new();
+    t.apply(&ev(json!({"type": "session_started", "resumed": false,
+                       "messages": 0, "notes": ["agent mode"]})));
+    t.apply(&ev(json!({"type": "user_message", "text": "hi"})));
+    assert!(t.busy);
+    t.apply(&ev(json!({"type": "request_started", "model": "m"})));
+    t.apply(&ev(json!({"type": "reasoning_delta", "text": "hm"})));
+    t.apply(&ev(json!({"type": "assistant_delta", "text": "Hel"})));
+    let rev = t.items()[2].rev;
+    t.apply(&ev(json!({"type": "assistant_delta", "text": "lo"})));
+    assert!(t.items()[2].rev > rev, "a new revision per delta");
+    t.apply(&ev(
+      json!({"type": "request_finished", "interrupted": false}),
+    ));
+    assert_eq!(kinds(&t), ["session", "user", "assistant"]);
+    match &t.items()[2].entry {
+      Entry::Assistant {
+        text,
+        reasoning,
+        streaming,
+        ..
+      } => {
+        assert_eq!(text, "Hello");
+        assert_eq!(reasoning, "hm");
+        assert!(!streaming);
+      }
+      e => panic!("{e:?}"),
+    }
+    // The next request gets its own entry.
+    t.apply(&ev(json!({"type": "request_started", "model": "m"})));
+    t.apply(&ev(json!({"type": "assistant_delta", "text": "More"})));
+    assert_eq!(kinds(&t), ["session", "user", "assistant", "assistant"]);
+  }
+
+  #[test]
+  fn tool_lines_go_from_preparing_to_their_final_form() {
+    let mut t = Transcript::new();
+    t.apply(&ev(json!({"type": "tool_preparing", "name": "read_file"})));
+    t.apply(&ev(json!({"type": "tool_preparing", "name": "list"})));
+    t.apply(&ev(json!({"type": "tools_started", "count": 2})));
+    t.apply(&ev(json!({"type": "tool_started", "id": "t1",
+                       "tool": "read", "label": "reading a.rs"})));
+    assert_eq!(kinds(&t), ["tool", "tool"]);
+    t.apply(&ev(json!({"type": "tool_finished", "id": "t1",
+                       "outcome": "done", "title": "read a.rs",
+                       "detail": "12 lines"})));
+    t.apply(&ev(json!({"type": "tool_started", "id": "t2", "tool": "w",
+                       "label": "writing", "step": true})));
+    t.apply(&ev(json!({"type": "tool_cleared", "id": "t2"})));
+    t.apply(&ev(json!({"type": "tools_finished"})));
+    // The second preparing line never started: it goes.
+    assert_eq!(kinds(&t), ["tool"]);
+    match &t.items()[0].entry {
+      Entry::Tool {
+        state,
+        title,
+        detail,
+        ..
+      } => {
+        assert_eq!(*state, ToolState::Done);
+        assert_eq!(title.as_deref(), Some("read a.rs"));
+        assert_eq!(detail.as_deref(), Some("12 lines"));
+      }
+      e => panic!("{e:?}"),
+    }
+  }
+
+  #[test]
+  fn a_turn_that_brought_nothing_returns_the_question() {
+    let mut t = Transcript::new();
+    t.apply(&ev(json!({"type": "user_message", "text": "q"})));
+    t.apply(&ev(json!({"type": "turn_finished", "outcome": "error",
+      "model": "m", "usage": {"elapsed_ms": 5}, "interrupted": false,
+      "added": false, "nothing": true, "returned": "q", "retry": false,
+      "max_rounds": 30, "error": "HTTP 500"})));
+    assert!(!t.busy);
+    assert_eq!(t.returned.as_deref(), Some("q"));
+    assert_eq!(kinds(&t), ["turn"]);
+  }
+
+  #[test]
+  fn approvals_record_their_answer() {
+    let mut t = Transcript::new();
+    t.apply(&ev(json!({"type": "approval_requested", "id": 4,
+      "title": "edit_file a", "summary": "Edit a (+1 -1)", "diff": "",
+      "verb": "apply?", "class": "edit", "target": "edit of a",
+      "answers": ["yes", "no"]})));
+    t.apply(&ev(json!({"type": "approval_resolved", "id": 4,
+                       "decision": "session"})));
+    assert!(matches!(
+      t.items()[0].entry,
+      Entry::Approval {
+        decision: Some(Decision::Session),
+        ..
+      }
+    ));
+  }
+
+  #[test]
+  fn other_events_are_left_to_the_caller() {
+    let mut t = Transcript::new();
+    let used =
+      t.apply(&ev(json!({"type": "notice", "kind": "note", "text": "x"})));
+    assert!(!used);
+    assert!(t.is_empty());
+  }
+}

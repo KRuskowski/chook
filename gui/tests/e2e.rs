@@ -1,0 +1,284 @@
+//! End to end: the real `chook serve --stdio` of this repository, built
+//! if needed, against a mock OpenAI-compatible provider on a local port.
+//! The app (model and views, no window) sends a message from its
+//! composer, answers the approval of a file write with the `y` key, and
+//! sees the streamed answer; the file is written in the project.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chook_gui::app::App;
+use chook_gui::model::Phase;
+use chook_gui::rpc::{self, Connection};
+use chook_gui::transcript::{Entry, ToolState};
+use chook_protocol::Decision;
+use gloomy_core::Vec2;
+use gloomy_core::clipboard::MemoryClipboard;
+use gloomy_core::input::InputEvent;
+use serde_json::{Value, json};
+
+const STEP: Duration = Duration::from_secs(60);
+
+/// The chook binary of this repository: `CHOOK_BIN`, else built with
+/// cargo into the repository's target folder.
+fn chook_bin() -> PathBuf {
+  if let Some(p) = std::env::var_os("CHOOK_BIN") {
+    return PathBuf::from(p);
+  }
+  let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+  let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+  let status = Command::new(cargo)
+    .args(["build", "--locked", "-p", "chook"])
+    .current_dir(&repo)
+    .status()
+    .expect("run cargo build for chook");
+  assert!(status.success(), "building chook failed");
+  let target = std::env::var_os("CARGO_TARGET_DIR")
+    .map(PathBuf::from)
+    .unwrap_or_else(|| repo.join("target"));
+  target
+    .join("debug")
+    .join(chook_gui::start::chook_file_name())
+}
+
+/// A mock provider: the first answer writes `notes.txt` with a tool
+/// call, the one after the tool result is streamed text.
+fn mock_provider() -> String {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      thread::spawn(move || serve(stream));
+    }
+  });
+  url
+}
+
+fn serve(mut stream: TcpStream) {
+  let mut reader = BufReader::new(stream.try_clone().unwrap());
+  let mut first = String::new();
+  if reader.read_line(&mut first).is_err() {
+    return;
+  }
+  let mut len = 0;
+  loop {
+    let mut h = String::new();
+    if reader.read_line(&mut h).is_err() {
+      return;
+    }
+    let h = h.trim_end();
+    if h.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = h.split_once(':')
+      && k.eq_ignore_ascii_case("content-length")
+    {
+      len = v.trim().parse().unwrap_or(0);
+    }
+  }
+  let mut body = vec![0; len];
+  if reader.read_exact(&mut body).is_err() {
+    return;
+  }
+  if first.starts_with("GET /v1/models") {
+    let body = r#"{"object":"list","data":[{"id":"mock-a"},{"id":"mock-b"}]}"#;
+    let _ = write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    );
+    return;
+  }
+  let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+  let last_role = req["messages"]
+    .as_array()
+    .and_then(|m| m.last())
+    .map(|m| m["role"].as_str().unwrap_or("").to_string())
+    .unwrap_or_default();
+  let deltas: Vec<Value> = if last_role == "tool" {
+    ["Wrote ", "the ", "file."]
+      .map(|t| json!({"content": t}))
+      .to_vec()
+  } else {
+    vec![json!({"tool_calls": [{
+      "index": 0, "id": "call_w", "type": "function",
+      "function": {"name": "write_file", "arguments": json!({
+        "path": "notes.txt", "content": "from the gui\n"
+      }).to_string()}
+    }]})]
+  };
+  let _ = write!(
+    stream,
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+     Connection: close\r\n\r\n"
+  );
+  for d in deltas {
+    let chunk = json!({"choices": [{"index": 0, "delta": d}]});
+    let _ = write!(stream, "data: {chunk}\n\n");
+    let _ = stream.flush();
+    thread::sleep(Duration::from_millis(5));
+  }
+  let _ = write!(
+    stream,
+    "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
+     \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
+  );
+}
+
+fn scratch() -> PathBuf {
+  let dir =
+    std::env::temp_dir().join(format!("chook-gui-e2e-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(dir.join("project")).unwrap();
+  dir
+}
+
+/// Sends what the app wants sent and takes in what arrived, until
+/// `done` says so.
+fn run_until(
+  app: &mut App,
+  conn: &mut Connection,
+  what: &str,
+  mut done: impl FnMut(&mut App) -> bool,
+) {
+  let deadline = Instant::now() + STEP;
+  loop {
+    for r in app.outbox() {
+      conn.send(&r).expect("write to chook serve");
+    }
+    if done(app) {
+      return;
+    }
+    assert!(Instant::now() < deadline, "timed out waiting for {what}");
+    if let Some(first) = conn.recv_timeout(Duration::from_millis(200)) {
+      let mut all = vec![first];
+      all.extend(conn.drain());
+      app.pump(all);
+      // The views are rebuilt from real data on the way.
+      app.frame(Vec2::new(1000.0, 700.0), 0.016);
+    }
+  }
+}
+
+#[test]
+fn a_turn_with_an_approval_through_the_app() {
+  let chook = chook_bin();
+  assert!(chook.is_file(), "no chook at {}", chook.display());
+  let url = mock_provider();
+  let dir = scratch();
+  let project = dir.join("project");
+
+  let mut cmd = Command::new(&chook);
+  cmd
+    .args(["serve", "--stdio", "--url", &url, "-m", "mock-a"])
+    .args(["--mode", "ask"])
+    .env_clear()
+    .current_dir(&project)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+    if let Some(v) = std::env::var_os(var) {
+      cmd.env(var, v);
+    }
+  }
+  cmd
+    .env("HOME", &dir)
+    .env("USERPROFILE", &dir)
+    .env("APPDATA", dir.join("appdata"))
+    .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+    .env("XDG_DATA_HOME", dir.join("xdg-data"))
+    .env("CHOOK_CONFIG", dir.join("config.toml"))
+    .env("CHOOK_API_KEY", "sk-test");
+  let mut conn = Connection::spawn_command(cmd, rpc::no_wake()).unwrap();
+  let mut app = App::session(Vec2::new(1000.0, 700.0), &project);
+
+  run_until(&mut app, &mut conn, "initialize", |a| {
+    assert!(
+      !matches!(a.model.phase, Phase::Failed(_)),
+      "{:?} {:?}",
+      a.model.phase,
+      a.model.log
+    );
+    a.model.ready() && !a.model.main.is_empty()
+  });
+  let server = app.model.server.clone().unwrap();
+  assert!(server.fact.as_deref().is_some_and(|f| f.len() > 10));
+  assert!(
+    server.sandbox.root.as_deref().unwrap().ends_with("project"),
+    "{server:?}"
+  );
+  assert_eq!(app.model.current_model(), Some("mock-a"));
+  let ids: Vec<&str> = app.model.models.iter().map(|m| m.id.as_str()).collect();
+  assert_eq!(ids, ["mock-a", "mock-b"]);
+
+  // Type into the composer and press Enter.
+  let mut clip = MemoryClipboard::new();
+  for c in "write the notes".chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  app.input(
+    &InputEvent::key(gloomy_core::Key::Enter, gloomy_core::Modifiers::NONE),
+    &mut clip,
+  );
+  assert!(app.composer.is_empty(), "sent: {:?}", app.composer);
+
+  run_until(&mut app, &mut conn, "the approval", |a| {
+    a.model.approval().is_some()
+  });
+  let req = app.model.approval().unwrap().clone();
+  assert_eq!(req.verb, "apply?");
+  assert!(req.diff.contains("+from the gui"), "{req:?}");
+  assert!(req.answers.contains(&Decision::Permanent));
+  assert!(app.overlay.is_some(), "the dialog is up");
+  assert!(!project.join("notes.txt").exists(), "not before the yes");
+  app.input(&InputEvent::typed('y'), &mut clip);
+  assert!(app.model.approval().is_none());
+
+  run_until(&mut app, &mut conn, "the answer", |a| {
+    !a.model.busy()
+      && a.model.main.items().iter().any(|i| {
+        matches!(&i.entry, Entry::Assistant { text, .. }
+                 if text == "Wrote the file.")
+      })
+  });
+  assert_eq!(
+    std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+    "from the gui\n"
+  );
+  let entries: Vec<&Entry> =
+    app.model.main.items().iter().map(|i| &i.entry).collect();
+  assert!(entries.iter().any(|e| matches!(
+    e,
+    Entry::Approval {
+      decision: Some(Decision::Yes),
+      ..
+    }
+  )));
+  assert!(entries.iter().any(|e| matches!(
+    e,
+    Entry::Tool {
+      state: ToolState::Done,
+      ..
+    }
+  )));
+  let status = app.model.status.clone().unwrap();
+  assert_eq!(status.last.unwrap().prompt_tokens, Some(6));
+
+  // Closing the window: shutdown, and the process ends.
+  app.model.shutdown();
+  for r in app.outbox() {
+    conn.send(&r).unwrap();
+  }
+  let deadline = Instant::now() + STEP;
+  while conn.exit_status().is_none() {
+    assert!(Instant::now() < deadline, "chook serve did not exit");
+    thread::sleep(Duration::from_millis(50));
+  }
+  let _ = std::fs::remove_dir_all(&dir);
+}

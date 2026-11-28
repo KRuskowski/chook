@@ -2,6 +2,9 @@
 resolver = "3"
 members = ["crates/chook", "crates/chook-core", "crates/chook-protocol"]
 default-members = ["crates/chook"]
+# The desktop app is a Cargo workspace of its own (wgpu, winit), so the
+# command line program's builds, lock file and CI stay without it.
+exclude = ["gui"]
 
 [workspace.package]
 version = "0.1.0"

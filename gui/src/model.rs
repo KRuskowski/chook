@@ -1,0 +1,1456 @@
+//! The app's state machine: the lines `chook serve` writes go in, the
+//! state the window draws comes out, and what the user does becomes
+//! JSON-RPC requests in an outbox. Nothing here touches a window, a
+//! process or a file, so it is tested with scripted lines.
+
+use std::collections::{HashMap, VecDeque};
+
+use chook_protocol::{
+  self as p, ApprovalRequest, Decision, Effort, Event, HelperInfo, HelperState,
+  Id, InitializeResult, Message, Mode, ModelInfo, NoticeKind, Request,
+  Response, SandboxReport, SessionSummary, Status, method,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::transcript::{Entry, Transcript};
+
+/// What the reader threads deliver.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+  /// A line of the server's stdout: one JSON-RPC message.
+  Line(String),
+  /// A line of its stderr (the log).
+  Log(String),
+  /// The server's stdout closed; why, as far as known.
+  Closed(String),
+}
+
+/// Where the connection stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Phase {
+  /// `initialize` is on its way.
+  Starting,
+  Ready,
+  /// `initialize` failed, or the server could not be started.
+  Failed(String),
+  /// The server went away after it was ready.
+  Exited(String),
+}
+
+/// What the server told about itself in its `initialize` answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerInfo {
+  pub version: String,
+  pub capabilities: p::Capabilities,
+  pub sandbox: SandboxReport,
+  pub fact: Option<String>,
+  pub models_error: Option<String>,
+}
+
+/// A helper agent and its tab.
+#[derive(Debug, Clone)]
+pub struct Helper {
+  /// Short name, else the workspace name.
+  pub name: String,
+  pub workspace: String,
+  pub state: HelperState,
+  pub model: Option<String>,
+  pub task: Option<String>,
+  /// The final line once it finished.
+  pub line: Option<String>,
+  pub files_changed: Option<u64>,
+  pub transcript: Transcript,
+  /// Entries added while the tab was not shown.
+  pub unread: usize,
+}
+
+impl Helper {
+  fn new(name: &str, workspace: &str, state: HelperState) -> Helper {
+    Helper {
+      name: name.to_string(),
+      workspace: workspace.to_string(),
+      state,
+      model: None,
+      task: None,
+      line: None,
+      files_changed: None,
+      transcript: Transcript::new(),
+      unread: 0,
+    }
+  }
+
+  /// Queued or running.
+  pub fn active(&self) -> bool {
+    matches!(
+      self.state,
+      HelperState::Created | HelperState::Queued | HelperState::Running
+    )
+  }
+}
+
+/// Which tab is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Tab {
+  Main,
+  Helper(String),
+}
+
+/// Where the approval dialog stands.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ApprovalStage {
+  /// Waiting for y, s, p, n or d.
+  #[default]
+  Choose,
+  /// `p` was chosen: the rule and file are shown for a confirmation.
+  ConfirmPermanent,
+  /// `d` was chosen: a reason is typed.
+  Reason,
+}
+
+/// The model picker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picker {
+  /// Row of the highlighted model.
+  pub selected: usize,
+  /// The effort chosen for it.
+  pub effort: Option<Effort>,
+  /// `model/list` is on its way.
+  pub loading: bool,
+}
+
+/// A dialog other than an approval.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dialog {
+  Models(Picker),
+  /// Saved conversations; `None` while `session/list` is on its way.
+  Sessions {
+    list: Option<Vec<SessionSummary>>,
+    selected: usize,
+  },
+  /// Ask before `helpers/drop`.
+  ConfirmDrop(String),
+}
+
+/// What a request was for, to route its response.
+#[derive(Debug, Clone, PartialEq)]
+enum Pending {
+  Initialize,
+  Send(String),
+  HelperSend(String),
+  Answer,
+  Models,
+  /// A request whose result is `Changed` (notices).
+  Changed,
+  SessionInfo,
+  Sessions,
+  Helpers,
+  HelperEvents(String),
+  Plain,
+}
+
+/// The modes in the order Shift+Tab goes through them.
+pub const MODES: [Mode; 5] = [
+  Mode::Chat,
+  Mode::Plan,
+  Mode::Ask,
+  Mode::AutoEdit,
+  Mode::Yolo,
+];
+
+/// The name of a mode on the wire and in the window.
+pub fn mode_name(m: Mode) -> &'static str {
+  match m {
+    Mode::Chat => "chat",
+    Mode::Plan => "plan",
+    Mode::Ask => "ask",
+    Mode::AutoEdit => "auto-edit",
+    Mode::Yolo => "yolo",
+  }
+}
+
+pub fn effort_name(e: Effort) -> &'static str {
+  match e {
+    Effort::Low => "low",
+    Effort::Medium => "medium",
+    Effort::High => "high",
+    Effort::Xhigh => "xhigh",
+    Effort::Max => "max",
+  }
+}
+
+/// How many log lines are kept for the error screen.
+const LOG_LINES: usize = 200;
+
+/// The whole state of the app.
+#[derive(Debug)]
+pub struct Model {
+  next_id: i64,
+  pending: HashMap<i64, Pending>,
+  outbox: Vec<Request>,
+  pub phase: Phase,
+  pub server: Option<ServerInfo>,
+  pub models: Vec<ModelInfo>,
+  pub status: Option<Status>,
+  pub main: Transcript,
+  pub helpers: Vec<Helper>,
+  pub tab: Tab,
+  /// Approval requests of the main session, oldest first; the first is
+  /// shown.
+  pub approvals: VecDeque<ApprovalRequest>,
+  pub approval_stage: ApprovalStage,
+  pub dialog: Option<Dialog>,
+  /// Messages sent while a turn ran, not yet in the conversation.
+  pub queued: Vec<String>,
+  /// Text for the composer: a question the engine handed back, or a
+  /// message that could not be sent.
+  pub composer_refill: Option<String>,
+  /// Notices for toasts, oldest first; the view takes them.
+  notices: Vec<(NoticeKind, String)>,
+  /// The server's stderr, newest last.
+  pub log: VecDeque<String>,
+}
+
+impl Default for Model {
+  fn default() -> Self {
+    Model::new()
+  }
+}
+
+impl Model {
+  /// A model whose first request, `initialize`, is in the outbox.
+  pub fn new() -> Model {
+    let mut m = Model {
+      next_id: 1,
+      pending: HashMap::new(),
+      outbox: Vec::new(),
+      phase: Phase::Starting,
+      server: None,
+      models: Vec::new(),
+      status: None,
+      main: Transcript::new(),
+      helpers: Vec::new(),
+      tab: Tab::Main,
+      approvals: VecDeque::new(),
+      approval_stage: ApprovalStage::Choose,
+      dialog: None,
+      queued: Vec::new(),
+      composer_refill: None,
+      notices: Vec::new(),
+      log: VecDeque::new(),
+    };
+    m.request(
+      method::INITIALIZE,
+      json!({
+        "protocol_version": p::PROTOCOL_VERSION,
+        "client_name": "chook-gui",
+        "client_version": env!("CARGO_PKG_VERSION"),
+      }),
+      Pending::Initialize,
+    );
+    m
+  }
+
+  /// The requests to send, in order.
+  pub fn take_outbox(&mut self) -> Vec<Request> {
+    std::mem::take(&mut self.outbox)
+  }
+
+  /// The notices to show as toasts, in order.
+  pub fn take_notices(&mut self) -> Vec<(NoticeKind, String)> {
+    std::mem::take(&mut self.notices)
+  }
+
+  fn request(&mut self, name: &str, params: Value, pending: Pending) {
+    let id = self.next_id;
+    self.next_id += 1;
+    self.pending.insert(id, pending);
+    self.outbox.push(Request::new(Id::Number(id), name, params));
+  }
+
+  fn notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+    self.notices.push((kind, text.into()));
+  }
+
+  pub fn ready(&self) -> bool {
+    self.phase == Phase::Ready
+  }
+
+  /// A turn of the main session is running.
+  pub fn busy(&self) -> bool {
+    self.main.busy || self.status.as_ref().is_some_and(|s| s.busy)
+  }
+
+  /// The model in use.
+  pub fn current_model(&self) -> Option<&str> {
+    self.status.as_ref().map(|s| s.model.as_str())
+  }
+
+  pub fn helper(&self, name: &str) -> Option<&Helper> {
+    self
+      .helpers
+      .iter()
+      .find(|h| h.name == name || h.workspace == name)
+  }
+
+  fn helper_mut(&mut self, name: &str) -> Option<&mut Helper> {
+    self
+      .helpers
+      .iter_mut()
+      .find(|h| h.name == name || h.workspace == name)
+  }
+
+  /// The transcript of the tab that is shown.
+  pub fn shown(&self) -> &Transcript {
+    match &self.tab {
+      Tab::Main => &self.main,
+      Tab::Helper(name) => self
+        .helper(name)
+        .map(|h| &h.transcript)
+        .unwrap_or(&self.main),
+    }
+  }
+
+  pub fn shown_mut(&mut self) -> &mut Transcript {
+    let name = match &self.tab {
+      Tab::Main => None,
+      Tab::Helper(n) => Some(n.clone()),
+    };
+    match name {
+      Some(n) if self.helper(&n).is_some() => {
+        &mut self.helper_mut(&n).expect("checked").transcript
+      }
+      _ => &mut self.main,
+    }
+  }
+
+  // Input from the server.
+
+  /// Handles one thing the reader threads delivered.
+  pub fn handle(&mut self, incoming: Incoming) {
+    match incoming {
+      Incoming::Line(line) => self.line(&line),
+      Incoming::Log(line) => {
+        if self.log.len() == LOG_LINES {
+          self.log.pop_front();
+        }
+        self.log.push_back(line);
+      }
+      Incoming::Closed(why) => {
+        self.approvals.clear();
+        self.main.busy = false;
+        self.phase = match &self.phase {
+          Phase::Starting => Phase::Failed(why),
+          Phase::Failed(e) => Phase::Failed(e.clone()),
+          _ => Phase::Exited(why),
+        };
+      }
+    }
+  }
+
+  /// Handles one line of the server's stdout.
+  pub fn line(&mut self, line: &str) {
+    if line.trim().is_empty() {
+      return;
+    }
+    match serde_json::from_str::<Message>(line) {
+      Ok(Message::Response(r)) => self.response(r),
+      Ok(Message::Notification(n)) if n.method == method::EVENT => {
+        // Unknown event types are skipped, as the protocol asks.
+        if let Ok(event) = serde_json::from_value::<Event>(n.params) {
+          self.event(event);
+        }
+      }
+      Ok(_) => {}
+      Err(e) => {
+        self.notice(NoticeKind::Warning, format!("unreadable line: {e}"))
+      }
+    }
+  }
+
+  fn response(&mut self, r: Response) {
+    let Some(Id::Number(id)) = r.id else {
+      if let Some(e) = r.error {
+        self.notice(NoticeKind::Error, e.message);
+      }
+      return;
+    };
+    let Some(pending) = self.pending.remove(&id) else {
+      return;
+    };
+    if let Some(e) = r.error {
+      self.failed(pending, e.message);
+      return;
+    }
+    let result = r.result.unwrap_or(Value::Null);
+    match pending {
+      Pending::Initialize => match parse::<InitializeResult>(result) {
+        Ok(init) => self.initialized(init),
+        Err(e) => self.phase = Phase::Failed(format!("initialize: {e}")),
+      },
+      Pending::Send(text) => {
+        if let Ok(a) = parse::<p::Accepted>(result)
+          && !a.queued
+        {
+          self.queued.retain(|q| *q != text);
+        }
+      }
+      Pending::Models => {
+        if let Ok(list) = parse::<p::ModelList>(result) {
+          self.models = list.models;
+        }
+        if let Some(Dialog::Models(picker)) = &mut self.dialog {
+          picker.loading = false;
+          let current = self.models.iter().position(|m| m.current);
+          picker.selected = current.unwrap_or(0);
+          picker.effort = self.status.as_ref().and_then(|s| s.effort);
+        }
+      }
+      Pending::Changed => {
+        if let Ok(c) = parse::<p::Changed>(result) {
+          for n in c.notices {
+            self.notice(n.kind, n.text);
+          }
+        }
+      }
+      Pending::SessionInfo => {
+        if let Ok(info) = parse::<p::SessionInfo>(result) {
+          for note in info.notes {
+            self.notice(NoticeKind::Note, note);
+          }
+        }
+      }
+      Pending::Sessions => {
+        if let (Ok(list), Some(Dialog::Sessions { list: l, .. })) =
+          (parse::<p::SessionList>(result), &mut self.dialog)
+        {
+          *l = Some(list.sessions);
+        }
+      }
+      Pending::Helpers => {
+        if let Ok(list) = parse::<p::HelperList>(result) {
+          for info in list.helpers {
+            self.helper_listed(&info);
+          }
+        }
+      }
+      Pending::HelperEvents(name) => {
+        if let Ok(list) = parse::<p::HelperEvents>(result)
+          && let Some(h) = self.helper_mut(&name)
+          && h.transcript.is_empty()
+        {
+          for e in &list.events {
+            h.transcript.apply(e);
+          }
+        }
+      }
+      Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
+    }
+  }
+
+  fn failed(&mut self, pending: Pending, message: String) {
+    match pending {
+      Pending::Initialize => self.phase = Phase::Failed(message),
+      Pending::Send(text) | Pending::HelperSend(text) => {
+        self.queued.retain(|q| *q != text);
+        self.composer_refill = Some(text);
+        self.notice(NoticeKind::Error, message);
+      }
+      Pending::Models => {
+        if let Some(Dialog::Models(picker)) = &mut self.dialog {
+          picker.loading = false;
+        }
+        self.notice(NoticeKind::Error, message);
+      }
+      _ => self.notice(NoticeKind::Error, message),
+    }
+  }
+
+  fn initialized(&mut self, init: InitializeResult) {
+    self.phase = Phase::Ready;
+    self.models = init.models;
+    self.status = Some(init.status);
+    let helpers = init.capabilities.helpers;
+    self.server = Some(ServerInfo {
+      version: init.server_version,
+      capabilities: init.capabilities,
+      sandbox: init.sandbox,
+      fact: init.fact,
+      models_error: init.models_error,
+    });
+    if helpers {
+      self.request(method::HELPERS_LIST, Value::Null, Pending::Helpers);
+    }
+  }
+
+  /// A helper from `helpers/list`: a tab for those of this session.
+  fn helper_listed(&mut self, info: &HelperInfo) {
+    if !info.this_session {
+      return;
+    }
+    let name = info.name().to_string();
+    let fresh = self.helper(&name).is_none();
+    if fresh {
+      self
+        .helpers
+        .push(Helper::new(&name, &info.workspace, info.state));
+    }
+    if let Some(h) = self.helper_mut(&name) {
+      h.state = info.state;
+      h.model = info.model.clone();
+      h.task = Some(info.task.clone());
+      h.files_changed = info.files_changed;
+    }
+    if fresh {
+      // What it did before the window saw it.
+      self.request(
+        method::HELPERS_EVENTS,
+        json!({"name": name, "limit": 200}),
+        Pending::HelperEvents(name.clone()),
+      );
+    }
+  }
+
+  fn event(&mut self, event: Event) {
+    match event {
+      Event::StatusChanged(s) => self.status = Some(s),
+      Event::Notice { kind, text } => self.notice(kind, text),
+      Event::ApprovalRequested(req) => {
+        self.main.approval(&req);
+        if self.approvals.is_empty() {
+          self.approval_stage = ApprovalStage::Choose;
+        }
+        self.approvals.push_back(req);
+      }
+      Event::ApprovalResolved { id, .. } => {
+        let front = self.approvals.front().map(|a| a.id);
+        self.approvals.retain(|a| a.id != id);
+        if front == Some(id) {
+          self.approval_stage = ApprovalStage::Choose;
+        }
+        self.main.apply(&event);
+      }
+      Event::UserMessage { ref text } => {
+        if let Some(i) = self.queued.iter().position(|q| q == text) {
+          self.queued.remove(i);
+        }
+        self.main.apply(&event);
+      }
+      Event::TurnFinished(ref summary) => {
+        // The turn is over even if no status_changed follows; its tokens
+        // and the key's budget are the newest there are.
+        if let Some(s) = &mut self.status {
+          s.busy = false;
+          if summary.usage.prompt_tokens.is_some() {
+            s.last = Some(summary.usage.clone());
+          }
+          if summary.budget.spend.is_some() {
+            s.budget = summary.budget.clone();
+          }
+        }
+        self.main.apply(&event);
+        if let Some(text) = self.main.returned.take() {
+          self.composer_refill = Some(text);
+        }
+        // A cancel answers the approvals it stopped.
+        if !self.busy() {
+          self.approvals.clear();
+        }
+      }
+      Event::SessionStarted { .. } => {
+        self.queued.clear();
+        self.approvals.clear();
+        self.main.apply(&event);
+      }
+      Event::HelperUpdate {
+        name,
+        workspace,
+        state,
+        model,
+        text,
+        outcome: _,
+      } => self.helper_update(&name, &workspace, state, model, text),
+      Event::Helper {
+        name,
+        workspace,
+        event,
+      } => self.helper_event(&name, &workspace, *event),
+      other => {
+        self.main.apply(&other);
+      }
+    }
+  }
+
+  fn helper_update(
+    &mut self,
+    name: &str,
+    workspace: &str,
+    state: HelperState,
+    model: Option<String>,
+    text: Option<String>,
+  ) {
+    if self.helper(name).is_none() {
+      self.helpers.push(Helper::new(name, workspace, state));
+    }
+    let h = self.helper_mut(name).expect("added above");
+    h.state = state;
+    if model.is_some() {
+      h.model = model;
+    }
+    if let Some(t) = &text {
+      h.line = Some(t.clone());
+    }
+    if let Some(t) = text {
+      let kind = match state {
+        HelperState::Failed | HelperState::Timeout => NoticeKind::Warning,
+        _ => NoticeKind::Note,
+      };
+      self.main.push(Entry::Note {
+        kind,
+        text: t.clone(),
+      });
+      self.notice(kind, t);
+    }
+  }
+
+  fn helper_event(&mut self, name: &str, workspace: &str, event: Event) {
+    if self.helper(name).is_none() {
+      self
+        .helpers
+        .push(Helper::new(name, workspace, HelperState::Running));
+    }
+    let shown = self.tab == Tab::Helper(name.to_string());
+    let h = self.helper_mut(name).expect("added above");
+    let before = h.transcript.len();
+    match &event {
+      Event::Notice { kind, text } => {
+        h.transcript.push(Entry::Note {
+          kind: *kind,
+          text: text.clone(),
+        });
+      }
+      Event::StatusChanged(s) => h.model = Some(s.model.clone()),
+      e => {
+        h.transcript.apply(e);
+      }
+    }
+    if !shown && h.transcript.len() > before {
+      h.unread += h.transcript.len() - before;
+    }
+  }
+
+  // What the user does.
+
+  /// Sends the composer's text: a turn in the main tab, a message to the
+  /// helper in a helper tab. Returns false when nothing was sent.
+  pub fn submit(&mut self, text: &str) -> bool {
+    let text = text.trim_end().to_string();
+    if text.trim().is_empty() || !self.ready() {
+      return false;
+    }
+    match self.tab.clone() {
+      Tab::Main => {
+        if self.busy() {
+          self.queued.push(text.clone());
+        }
+        self.request(
+          method::TURN_SEND,
+          json!({"text": text}),
+          Pending::Send(text),
+        );
+      }
+      Tab::Helper(name) => {
+        self.request(
+          method::HELPERS_SEND,
+          json!({"name": name, "text": text}),
+          Pending::HelperSend(text),
+        );
+      }
+    }
+    true
+  }
+
+  /// Stops what the running turn waits for. Returns false when no turn
+  /// runs.
+  pub fn cancel_turn(&mut self) -> bool {
+    if !self.ready() || !self.busy() {
+      return false;
+    }
+    self.request(method::TURN_CANCEL, Value::Null, Pending::Plain);
+    true
+  }
+
+  /// The approval request on show.
+  pub fn approval(&self) -> Option<&ApprovalRequest> {
+    self.approvals.front()
+  }
+
+  /// A key or button of the approval dialog: `y`, `s`, `p`, `n`, `d`.
+  /// `p` and `d` first ask for a confirmation or a reason. Returns
+  /// whether the choice was taken.
+  pub fn approval_choice(&mut self, decision: Decision) -> bool {
+    let Some(req) = self.approvals.front() else {
+      return false;
+    };
+    if !req.answers.contains(&decision) {
+      return false;
+    }
+    match decision {
+      Decision::Permanent => {
+        self.approval_stage = ApprovalStage::ConfirmPermanent
+      }
+      Decision::Decline => self.approval_stage = ApprovalStage::Reason,
+      d => self.answer(d, None),
+    }
+    true
+  }
+
+  /// Confirms `p` or the reason of `d`.
+  pub fn approval_confirm(&mut self, reason: &str) {
+    match self.approval_stage {
+      ApprovalStage::ConfirmPermanent => self.answer(Decision::Permanent, None),
+      ApprovalStage::Reason => {
+        let reason = reason.trim();
+        let reason = (!reason.is_empty()).then(|| reason.to_string());
+        self.answer(Decision::Decline, reason)
+      }
+      ApprovalStage::Choose => {}
+    }
+  }
+
+  /// Back from the confirmation or the reason to the choice.
+  pub fn approval_back(&mut self) {
+    self.approval_stage = ApprovalStage::Choose;
+  }
+
+  /// Answers the approval on show; it leaves the queue at once (the
+  /// `approval_resolved` event follows).
+  pub fn answer(&mut self, decision: Decision, reason: Option<String>) {
+    let Some(req) = self.approvals.pop_front() else {
+      return;
+    };
+    self.approval_stage = ApprovalStage::Choose;
+    let mut params = json!({"id": req.id, "decision": decision});
+    if let Some(r) = reason {
+      params["reason"] = json!(r);
+    }
+    self.request(method::APPROVAL_ANSWER, params, Pending::Answer);
+  }
+
+  /// Opens the model picker and asks for the list.
+  pub fn open_models(&mut self) {
+    if !self.ready() {
+      return;
+    }
+    let selected = self.models.iter().position(|m| m.current).unwrap_or(0);
+    self.dialog = Some(Dialog::Models(Picker {
+      selected,
+      effort: self.status.as_ref().and_then(|s| s.effort),
+      loading: true,
+    }));
+    self.request(
+      method::MODEL_LIST,
+      json!({"wait_secs": 30}),
+      Pending::Models,
+    );
+  }
+
+  /// Moves the picker's highlight by `delta` rows.
+  pub fn picker_move(&mut self, delta: i32) {
+    let n = self.models.len();
+    let status_effort = self.status.as_ref().and_then(|s| s.effort);
+    let current = self.current_model().map(str::to_string);
+    if let Some(Dialog::Models(picker)) = &mut self.dialog
+      && n > 0
+    {
+      let i = (picker.selected as i64 + delta as i64).rem_euclid(n as i64);
+      picker.selected = i as usize;
+      let m = &self.models[picker.selected];
+      picker.effort = if current.as_deref() == Some(m.id.as_str()) {
+        status_effort
+      } else {
+        m.start_level.or(m.default_level)
+      };
+      // Keep the level within what the model takes.
+      if let Some(e) = picker.effort
+        && !m.levels.is_empty()
+        && !m.levels.contains(&e)
+      {
+        picker.effort = m.levels.last().copied();
+      }
+    }
+  }
+
+  /// Highlights row `i`.
+  pub fn picker_select(&mut self, i: usize) {
+    let at = match &self.dialog {
+      Some(Dialog::Models(p)) => p.selected as i32,
+      _ => return,
+    };
+    self.picker_move(i as i32 - at);
+  }
+
+  /// Moves the picker's effort by `delta` levels of the highlighted model.
+  pub fn picker_effort(&mut self, delta: i32) {
+    let Some(Dialog::Models(picker)) = &mut self.dialog else {
+      return;
+    };
+    let Some(m) = self.models.get(picker.selected) else {
+      return;
+    };
+    if m.levels.is_empty() {
+      return;
+    }
+    let at = picker
+      .effort
+      .and_then(|e| m.levels.iter().position(|l| *l == e))
+      .unwrap_or(0) as i32;
+    let i = (at + delta).clamp(0, m.levels.len() as i32 - 1);
+    picker.effort = Some(m.levels[i as usize]);
+  }
+
+  /// Sets the picker's effort.
+  pub fn picker_set_effort(&mut self, effort: Effort) {
+    if let Some(Dialog::Models(picker)) = &mut self.dialog {
+      picker.effort = Some(effort);
+    }
+  }
+
+  /// Applies the picker: `model/set`, or `effort/set` when only the
+  /// level changed. Closes the dialog.
+  pub fn picker_apply(&mut self) {
+    let Some(Dialog::Models(picker)) = self.dialog.take() else {
+      return;
+    };
+    let Some(m) = self.models.get(picker.selected) else {
+      return;
+    };
+    let same = self.current_model() == Some(m.id.as_str());
+    if same {
+      let now = self.status.as_ref().and_then(|s| s.effort);
+      if let Some(e) = picker.effort
+        && Some(e) != now
+      {
+        self.set_effort(e);
+      }
+      return;
+    }
+    let mut params = json!({"model": m.id});
+    if let Some(e) = picker.effort {
+      params["effort"] = json!(e);
+    }
+    self.request(method::MODEL_SET, params, Pending::Changed);
+  }
+
+  pub fn set_effort(&mut self, effort: Effort) {
+    if self.ready() {
+      self.request(
+        method::EFFORT_SET,
+        json!({"effort": effort}),
+        Pending::Changed,
+      );
+    }
+  }
+
+  pub fn set_mode(&mut self, mode: Mode) {
+    if self.ready() {
+      self.request(method::MODE_SET, json!({"mode": mode}), Pending::Changed);
+    }
+  }
+
+  /// The next mode, as Shift+Tab in the terminal.
+  pub fn cycle_mode(&mut self) {
+    let Some(now) = self.status.as_ref().map(|s| s.mode) else {
+      return;
+    };
+    let i = MODES.iter().position(|m| *m == now).unwrap_or(0);
+    self.set_mode(MODES[(i + 1) % MODES.len()]);
+  }
+
+  pub fn new_session(&mut self) {
+    if self.ready() {
+      self.dialog = None;
+      self.tab = Tab::Main;
+      self.request(method::SESSION_NEW, Value::Null, Pending::SessionInfo);
+    }
+  }
+
+  /// Opens the list of saved conversations.
+  pub fn open_sessions(&mut self) {
+    if self.ready() {
+      self.dialog = Some(Dialog::Sessions {
+        list: None,
+        selected: 0,
+      });
+      self.request(method::SESSION_LIST, Value::Null, Pending::Sessions);
+    }
+  }
+
+  /// Moves the highlight in the session list.
+  pub fn sessions_move(&mut self, delta: i32) {
+    if let Some(Dialog::Sessions {
+      list: Some(list),
+      selected,
+    }) = &mut self.dialog
+      && !list.is_empty()
+    {
+      let n = list.len() as i64;
+      *selected = (*selected as i64 + delta as i64).rem_euclid(n) as usize;
+    }
+  }
+
+  /// Resumes the highlighted conversation, or `id`.
+  pub fn resume(&mut self, id: Option<String>) {
+    let id = id.or_else(|| match &self.dialog {
+      Some(Dialog::Sessions {
+        list: Some(list),
+        selected,
+      }) => list.get(*selected).map(|s| s.id.clone()),
+      _ => None,
+    });
+    let Some(id) = id else {
+      return;
+    };
+    self.dialog = None;
+    self.tab = Tab::Main;
+    self.request(
+      method::SESSION_RESUME,
+      json!({"id": id}),
+      Pending::SessionInfo,
+    );
+  }
+
+  /// Gives the current conversation a name.
+  pub fn rename(&mut self, name: &str) {
+    let name = name.trim();
+    if self.ready() && !name.is_empty() {
+      self.request(
+        method::SESSION_RENAME,
+        json!({"name": name}),
+        Pending::SessionInfo,
+      );
+    }
+  }
+
+  pub fn close_dialog(&mut self) {
+    self.dialog = None;
+  }
+
+  /// Shows tab `i`: 0 is the main session, then the helpers.
+  pub fn select_tab(&mut self, i: usize) {
+    self.tab = match i {
+      0 => Tab::Main,
+      i => match self.helpers.get(i - 1) {
+        Some(h) => Tab::Helper(h.name.clone()),
+        None => return,
+      },
+    };
+    if let Tab::Helper(name) = self.tab.clone()
+      && let Some(h) = self.helper_mut(&name)
+    {
+      h.unread = 0;
+    }
+  }
+
+  /// The index of the shown tab.
+  pub fn tab_index(&self) -> usize {
+    match &self.tab {
+      Tab::Main => 0,
+      Tab::Helper(name) => self
+        .helpers
+        .iter()
+        .position(|h| &h.name == name)
+        .map_or(0, |i| i + 1),
+    }
+  }
+
+  /// The next (or previous) tab.
+  pub fn cycle_tab(&mut self, forward: bool) {
+    let n = self.helpers.len() + 1;
+    let i = self.tab_index();
+    self.select_tab(if forward {
+      (i + 1) % n
+    } else {
+      (i + n - 1) % n
+    });
+  }
+
+  pub fn helper_cancel(&mut self, name: &str) {
+    self.request(
+      method::HELPERS_CANCEL,
+      json!({"name": name}),
+      Pending::Plain,
+    );
+  }
+
+  /// Merges a helper's work; the engine asks through an approval first.
+  pub fn helper_merge(&mut self, name: &str) {
+    self.request(
+      method::HELPERS_MERGE,
+      json!({"name": name}),
+      Pending::Changed,
+    );
+  }
+
+  /// Asks before dropping a helper's workspace.
+  pub fn helper_drop(&mut self, name: &str) {
+    self.dialog = Some(Dialog::ConfirmDrop(name.to_string()));
+  }
+
+  /// Drops the workspace the confirmation was about, and its tab.
+  pub fn helper_drop_confirmed(&mut self) {
+    let Some(Dialog::ConfirmDrop(name)) = self.dialog.take() else {
+      return;
+    };
+    self.request(
+      method::HELPERS_DROP,
+      json!({"name": name}),
+      Pending::Changed,
+    );
+    if self.tab == Tab::Helper(name.clone()) {
+      self.tab = Tab::Main;
+    }
+    self.helpers.retain(|h| h.name != name);
+  }
+
+  /// Asks the server to stop (the window is closing).
+  pub fn shutdown(&mut self) {
+    if self.ready() {
+      self.request(method::SHUTDOWN, Value::Null, Pending::Plain);
+    }
+  }
+}
+
+fn parse<T: DeserializeOwned>(v: Value) -> Result<T, serde_json::Error> {
+  serde_json::from_value(v)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The `initialize` answer of a server with two models.
+  fn init_line(helpers: bool) -> String {
+    json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": helpers,
+                       "reasoning": false},
+      "models": [
+        {"id": "small", "tier": "light", "levels": [], "current": false,
+         "price": {"input": 0.1, "output": 0.4}},
+        {"id": "big", "tier": "frontier", "levels": ["low", "high", "max"],
+         "start_level": "high", "current": true}
+      ],
+      "status": {"model": "big", "effort": "high", "provider": "work",
+                 "mode": "ask", "tools": true, "busy": false, "helpers": []},
+      "sandbox": {"root": "/p", "locked": true,
+                  "lock": "Landlock fully enforced (ABI 7)",
+                  "helpers": helpers},
+      "fact": "Chickens dream."
+    }})
+    .to_string()
+  }
+
+  fn event(v: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": "event", "params": v}).to_string()
+  }
+
+  fn ready(helpers: bool) -> Model {
+    let mut m = Model::new();
+    m.take_outbox();
+    m.line(&init_line(helpers));
+    m.take_outbox();
+    m
+  }
+
+  fn methods(out: &[Request]) -> Vec<&str> {
+    out.iter().map(|r| r.method.as_str()).collect()
+  }
+
+  #[test]
+  fn initialize_comes_first_and_fills_the_state() {
+    let mut m = Model::new();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["initialize"]);
+    assert_eq!(out[0].params["protocol_version"], 1);
+    assert_eq!(out[0].params["client_name"], "chook-gui");
+    assert!(!m.submit("too early"), "nothing before the answer");
+    m.line(&init_line(true));
+    assert!(m.ready());
+    let server = m.server.as_ref().unwrap();
+    assert_eq!(server.fact.as_deref(), Some("Chickens dream."));
+    assert!(server.sandbox.locked);
+    assert_eq!(m.current_model(), Some("big"));
+    assert_eq!(m.models.len(), 2);
+    // Helpers already running get their tabs.
+    assert_eq!(methods(&m.take_outbox()), ["helpers/list"]);
+  }
+
+  #[test]
+  fn a_refused_initialize_is_a_failure_with_the_reason() {
+    let mut m = Model::new();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 1, "error":
+        {"code": -32600, "message": "speaks protocol version 2"}})
+      .to_string(),
+    );
+    assert_eq!(m.phase, Phase::Failed("speaks protocol version 2".into()));
+    m.handle(Incoming::Closed("exit status 1".into()));
+    assert!(matches!(m.phase, Phase::Failed(_)));
+  }
+
+  #[test]
+  fn a_server_that_dies_while_starting_fails_and_keeps_its_log() {
+    let mut m = Model::new();
+    m.handle(Incoming::Log("error: no key for provider".into()));
+    m.handle(Incoming::Closed("exit status 1".into()));
+    assert_eq!(m.phase, Phase::Failed("exit status 1".into()));
+    assert_eq!(m.log.back().unwrap(), "error: no key for provider");
+  }
+
+  #[test]
+  fn a_turn_streams_and_ends() {
+    let mut m = ready(false);
+    assert!(m.submit("fix it\n"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["turn/send"]);
+    assert_eq!(out[0].params["text"], "fix it");
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2,
+                   "result": {"queued": false}})
+      .to_string(),
+    );
+    m.line(&event(json!({"type": "user_message", "text": "fix it"})));
+    assert!(m.busy());
+    m.line(&event(json!({"type": "request_started", "model": "big"})));
+    m.line(&event(json!({"type": "assistant_delta", "text": "Do"})));
+    m.line(&event(json!({"type": "assistant_delta", "text": "ne."})));
+    m.line(&event(json!({"type": "request_finished",
+                         "interrupted": false})));
+    m.line(&event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "big", "usage": {"prompt_tokens": 10,
+      "completion_tokens": 2, "elapsed_ms": 900}, "interrupted": false,
+      "added": true, "nothing": false, "retry": false, "max_rounds": 30})));
+    assert!(!m.busy());
+    let last = m.status.as_ref().unwrap().last.clone().unwrap();
+    assert_eq!(last.prompt_tokens, Some(10));
+    let texts: Vec<_> = m
+      .main
+      .items()
+      .iter()
+      .filter_map(|i| match &i.entry {
+        Entry::Assistant { text, .. } => Some(text.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(texts, ["Done."]);
+  }
+
+  #[test]
+  fn the_end_of_a_turn_ends_busy_even_without_a_status() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "status_changed", "model": "big",
+      "provider": "work", "mode": "ask", "tools": true, "busy": true,
+      "helpers": []})));
+    assert!(m.busy());
+    m.line(&event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "big", "usage": {"elapsed_ms": 1}, "interrupted": false,
+      "added": true, "nothing": false, "retry": false, "max_rounds": 30,
+      "budget": {"spend": 2.5, "max": 10.0}})));
+    assert!(!m.busy());
+    let s = m.status.as_ref().unwrap();
+    assert_eq!(s.budget.spend, Some(2.5));
+  }
+
+  #[test]
+  fn messages_sent_during_a_turn_are_queued_until_they_start() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "user_message", "text": "first"})));
+    assert!(m.submit("second"));
+    assert_eq!(m.queued, ["second"]);
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2,
+                   "result": {"queued": true}})
+      .to_string(),
+    );
+    assert_eq!(m.queued, ["second"], "still waiting");
+    m.line(&event(json!({"type": "user_message", "text": "second"})));
+    assert!(m.queued.is_empty());
+  }
+
+  #[test]
+  fn escape_cancels_only_a_running_turn() {
+    let mut m = ready(false);
+    assert!(!m.cancel_turn());
+    m.line(&event(json!({"type": "user_message", "text": "q"})));
+    assert!(m.cancel_turn());
+    assert_eq!(methods(&m.take_outbox()), ["turn/cancel"]);
+  }
+
+  #[test]
+  fn a_question_that_came_back_goes_into_the_composer() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "user_message", "text": "lost"})));
+    m.line(&event(
+      json!({"type": "turn_finished", "outcome": "stopped",
+      "model": "big", "usage": {"elapsed_ms": 3}, "interrupted": true,
+      "added": false, "nothing": true, "returned": "lost", "retry": false,
+      "max_rounds": 30}),
+    ));
+    assert_eq!(m.composer_refill.as_deref(), Some("lost"));
+  }
+
+  fn approval(id: u64) -> String {
+    event(json!({"type": "approval_requested", "id": id,
+      "title": "edit_file calc.py", "summary": "Edit calc.py (+1 -1)",
+      "diff": "--- a/calc.py\n+++ b/calc.py\n-a - b\n+a + b\n",
+      "verb": "apply?", "class": "edit", "target": "edit of calc.py",
+      "answers": ["yes", "session", "permanent", "no", "decline", "quit"],
+      "session_rule": "allow edit:calc.py",
+      "permanent_rule": "allow = [\"edit:~/p/calc.py\"]",
+      "permanent_file": "/home/me/.config/chook/config.toml"}))
+  }
+
+  #[test]
+  fn approvals_queue_and_answer_with_the_letters() {
+    let mut m = ready(false);
+    m.line(&approval(1));
+    m.line(&approval(2));
+    assert_eq!(m.approval().unwrap().id, 1);
+    assert!(m.approval_choice(Decision::Yes));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["approval/answer"]);
+    assert_eq!(out[0].params, json!({"id": 1, "decision": "yes"}));
+    assert_eq!(m.approval().unwrap().id, 2);
+    // s goes straight out too.
+    m.approval_choice(Decision::Session);
+    assert_eq!(m.take_outbox()[0].params["decision"], "session");
+    assert!(m.approval().is_none());
+  }
+
+  #[test]
+  fn permanent_asks_for_confirmation_first() {
+    let mut m = ready(false);
+    m.line(&approval(7));
+    m.approval_choice(Decision::Permanent);
+    assert_eq!(m.approval_stage, ApprovalStage::ConfirmPermanent);
+    assert!(m.take_outbox().is_empty(), "not before the confirmation");
+    m.approval_back();
+    assert_eq!(m.approval_stage, ApprovalStage::Choose);
+    m.approval_choice(Decision::Permanent);
+    m.approval_confirm("");
+    let out = m.take_outbox();
+    assert_eq!(out[0].params, json!({"id": 7, "decision": "permanent"}));
+  }
+
+  #[test]
+  fn deny_takes_a_reason() {
+    let mut m = ready(false);
+    m.line(&approval(3));
+    m.approval_choice(Decision::Decline);
+    assert_eq!(m.approval_stage, ApprovalStage::Reason);
+    m.approval_confirm("  use the helper instead ");
+    let out = m.take_outbox();
+    assert_eq!(
+      out[0].params,
+      json!({"id": 3, "decision": "decline",
+             "reason": "use the helper instead"})
+    );
+  }
+
+  #[test]
+  fn answers_the_request_does_not_offer_are_refused() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "approval_requested", "id": 5,
+      "title": "spawn", "verb": "start it?", "class": "spawn",
+      "target": "spawn", "answers": ["yes", "no"]})));
+    assert!(!m.approval_choice(Decision::Session));
+    assert!(m.take_outbox().is_empty());
+  }
+
+  #[test]
+  fn an_approval_resolved_elsewhere_leaves_the_queue() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "user_message", "text": "q"})));
+    m.line(&approval(9));
+    m.line(&event(json!({"type": "approval_resolved", "id": 9,
+                         "decision": "quit"})));
+    assert!(m.approval().is_none());
+  }
+
+  #[test]
+  fn the_model_picker_lists_moves_and_applies() {
+    let mut m = ready(false);
+    m.open_models();
+    assert_eq!(methods(&m.take_outbox()), ["model/list"]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {"models": [
+        {"id": "small", "tier": "light", "levels": [], "current": false},
+        {"id": "big", "tier": "frontier", "levels": ["low", "high", "max"],
+         "current": true}]}})
+      .to_string(),
+    );
+    let Some(Dialog::Models(p)) = &m.dialog else {
+      panic!("no picker")
+    };
+    assert_eq!(
+      (p.selected, p.effort, p.loading),
+      (1, Some(Effort::High), false)
+    );
+    // Only the effort changed: effort/set.
+    m.picker_effort(1);
+    m.picker_apply();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["effort/set"]);
+    assert_eq!(out[0].params["effort"], "max");
+    // Another model: model/set without a level for a model without any.
+    m.open_models();
+    m.take_outbox();
+    m.picker_move(-1);
+    m.picker_apply();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["model/set"]);
+    assert_eq!(out[0].params, json!({"model": "small"}));
+    assert!(m.dialog.is_none());
+  }
+
+  #[test]
+  fn changed_results_become_toasts() {
+    let mut m = ready(false);
+    m.cycle_mode();
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["mode"], "auto-edit");
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {"notices": [
+        {"kind": "note", "text": "mode: auto-edit"}]}})
+      .to_string(),
+    );
+    assert_eq!(
+      m.take_notices(),
+      [(NoticeKind::Note, "mode: auto-edit".to_string())]
+    );
+  }
+
+  #[test]
+  fn sessions_list_resume_and_rename() {
+    let mut m = ready(false);
+    m.open_sessions();
+    assert_eq!(methods(&m.take_outbox()), ["session/list"]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessions": [
+        {"id": "a", "title": "first", "updated": "2026-11-01T10:00:00Z",
+         "model": "big", "provider": "work", "messages": 4},
+        {"id": "b", "title": "second", "updated": "2026-11-02T10:00:00Z",
+         "model": "big", "provider": "work", "messages": 2}]}})
+      .to_string(),
+    );
+    m.sessions_move(1);
+    m.resume(None);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["session/resume"]);
+    assert_eq!(out[0].params["id"], "b");
+    m.rename("  release notes ");
+    assert_eq!(m.take_outbox()[0].params["name"], "release notes");
+    m.new_session();
+    assert_eq!(methods(&m.take_outbox()), ["session/new"]);
+  }
+
+  #[test]
+  fn helpers_get_tabs_with_their_events_and_unread_counts() {
+    let mut m = ready(true);
+    m.line(&event(json!({"type": "helper_update", "name": "login",
+      "workspace": "p-login", "state": "running", "model": "small"})));
+    m.line(&event(json!({"type": "helper", "name": "login",
+      "workspace": "p-login", "event":
+        {"type": "assistant_delta", "text": "Looking"}})));
+    assert_eq!(m.helpers.len(), 1);
+    assert_eq!(m.helpers[0].unread, 1);
+    m.select_tab(1);
+    assert_eq!(m.tab, Tab::Helper("login".into()));
+    assert_eq!(m.helpers[0].unread, 0);
+    // The composer talks to the helper now.
+    assert!(m.submit("also the tests"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["helpers/send"]);
+    assert_eq!(
+      out[0].params,
+      json!({"name": "login",
+                                     "text": "also the tests"})
+    );
+    m.line(&event(json!({"type": "helper_update", "name": "login",
+      "workspace": "p-login", "state": "done",
+      "text": "p-login finished · 2 files changed", "outcome": "done"})));
+    assert_eq!(m.helpers[0].state, HelperState::Done);
+    assert_eq!(m.take_notices().len(), 1);
+    m.helper_merge("login");
+    assert_eq!(methods(&m.take_outbox()), ["helpers/merge"]);
+    m.helper_drop("login");
+    assert!(m.take_outbox().is_empty(), "asks first");
+    m.helper_drop_confirmed();
+    assert_eq!(methods(&m.take_outbox()), ["helpers/drop"]);
+    assert!(m.helpers.is_empty());
+    assert_eq!(m.tab, Tab::Main);
+  }
+
+  #[test]
+  fn listed_helpers_are_filled_in_from_their_events() {
+    let mut m = Model::new();
+    m.take_outbox();
+    m.line(&init_line(true));
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {"helpers": [
+        {"workspace": "p-docs", "short_name": "docs", "state": "running",
+         "task": "write the docs", "this_session": true},
+        {"workspace": "p-old", "state": "done", "task": "old",
+         "this_session": false}]}})
+      .to_string(),
+    );
+    assert_eq!(m.helpers.len(), 1, "only this session's");
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["helpers/events"]);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 3, "result": {"events": [
+        {"type": "user_message", "text": "write the docs"},
+        {"type": "assistant_delta", "text": "On it."}]}})
+      .to_string(),
+    );
+    assert_eq!(m.helpers[0].transcript.len(), 2);
+  }
+
+  #[test]
+  fn a_failed_send_puts_the_text_back() {
+    let mut m = ready(false);
+    m.submit("hello");
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "error":
+      {"code": -32000, "message": "engine stopped"}})
+      .to_string(),
+    );
+    assert_eq!(m.composer_refill.as_deref(), Some("hello"));
+    assert_eq!(m.take_notices()[0].1, "engine stopped");
+  }
+
+  #[test]
+  fn unknown_events_and_fields_are_ignored() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "brand_new", "x": 1})));
+    m.line(&event(json!({"type": "user_message", "text": "q",
+                         "new_field": true})));
+    assert_eq!(m.main.len(), 1);
+    m.line("not json");
+    assert_eq!(m.take_notices()[0].0, NoticeKind::Warning);
+  }
+
+  #[test]
+  fn the_server_going_away_ends_the_session() {
+    let mut m = ready(false);
+    m.line(&approval(1));
+    m.handle(Incoming::Closed("exit status 101".into()));
+    assert_eq!(m.phase, Phase::Exited("exit status 101".into()));
+    assert!(m.approval().is_none());
+    assert!(!m.submit("hello?"));
+  }
+}

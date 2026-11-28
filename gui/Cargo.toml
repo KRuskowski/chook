@@ -1,0 +1,42 @@
+# chook-gui: the desktop app. Its own Cargo workspace, so the command
+# line program's lock file, build times and CI do not pull in the GPU
+# stack. See README.md.
+[workspace]
+
+[package]
+name = "chook-gui"
+description = "Desktop app for chook, talking to `chook serve --stdio`"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+repository = "https://github.com/KRuskowski/chook"
+homepage = "https://github.com/KRuskowski/chook"
+publish = false
+
+[[bin]]
+name = "chook-gui"
+path = "src/main.rs"
+
+[dependencies]
+chook-protocol = { path = "../crates/chook-protocol" }
+# gloomy by path while its branch is unpublished; this becomes a git
+# dependency on github.com/KRuskowski/gloomy when it is (see README.md).
+gloomy-core = { path = "../../gloomy/crates/gloomy-core", features = ["clipboard"] }
+gloomy-app = { path = "../../gloomy/crates/gloomy-app" }
+# The versions gloomy builds on.
+winit = "0.29"
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+anyhow = "1.0.105"
+dirs = "7.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+
+[dev-dependencies]
+gloomy-driver = { path = "../../gloomy/crates/gloomy-driver" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

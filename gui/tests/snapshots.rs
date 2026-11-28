@@ -1,0 +1,313 @@
+//! Snapshots of the main screens, rendered headlessly on a software
+//! adapter (lavapipe/llvmpipe through `force_fallback_adapter`, or the
+//! adapter `WGPU_ADAPTER_NAME` names) from scripted protocol lines. No
+//! window is opened.
+//!
+//! The golden images are the screenshots in `docs/` (shown in the
+//! README); a missing one is written on the first run, and
+//! `CHOOK_GUI_BLESS=1` rewrites them all. When no
+//! adapter exists the tests print a note and pass: the model tests cover
+//! the logic.
+
+use std::path::{Path, PathBuf};
+
+use chook_gui::app::App;
+use chook_gui::model::{Dialog, Incoming};
+use gloomy_core::{HeadlessConfig, HeadlessRenderer, Vec2};
+use gloomy_driver::diff::{DiffConfig, compare_images};
+use serde_json::{Value, json};
+
+const W: u32 = 1100;
+const H: u32 = 760;
+
+/// Per-channel difference below which pixels count as equal.
+const THRESHOLD: u8 = 24;
+/// Share of pixels allowed to differ (glyph edges vary a little between
+/// runs; a layout change moves far more).
+const MAX_DIFF_RATIO: f64 = 0.004;
+
+fn snapshots() -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("docs")
+}
+
+fn line(v: Value) -> Incoming {
+  Incoming::Line(v.to_string())
+}
+
+fn event(v: Value) -> Incoming {
+  line(json!({"jsonrpc": "2.0", "method": "event", "params": v}))
+}
+
+fn init(helpers: bool) -> Incoming {
+  line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+    "protocol_version": 1, "server_version": "0.1.0",
+    "capabilities": {"approvals": true, "helpers": helpers,
+                     "reasoning": true},
+    "models": [
+      {"id": "gemini-flash", "tier": "light", "levels": ["low", "high"],
+       "price": {"input": 0.3, "output": 2.5}, "current": false},
+      {"id": "gpt-oss-120b", "tier": "standard",
+       "levels": ["low", "medium", "high"],
+       "price": {"input": 0.15, "output": 0.6}, "current": false},
+      {"id": "claude-opus", "tier": "frontier",
+       "levels": ["low", "medium", "high", "xhigh", "max"],
+       "start_level": "high", "price": {"input": 5.0, "output": 25.0},
+       "current": true},
+      {"id": "local-model", "levels": [], "current": false}
+    ],
+    "status": {"model": "claude-opus", "effort": "high", "provider": "work",
+               "mode": "ask", "tools": true, "busy": false, "helpers": [],
+               "budget": {"spend": 12.5, "max": 50.0}, "session_cost": 0.042,
+               "last": {"prompt_tokens": 1630, "completion_tokens": 212,
+                        "cache_read": 1200, "elapsed_ms": 2310}},
+    "sandbox": {"root": "/home/me/projects/calc", "locked": true,
+                "lock": "Landlock fully enforced (ABI 7)",
+                "network": "network: TCP only to the provider",
+                "helpers": helpers},
+    "fact": "A hen turns her egg about fifty times a day. Code review is \
+             similar."
+  }}))
+}
+
+fn started() -> Incoming {
+  event(
+    json!({"type": "session_started", "resumed": false, "messages": 0,
+    "notes": ["agent mode · root /home/me/projects/calc · ask · Landlock \
+               fully enforced (ABI 7)"]}),
+  )
+}
+
+/// A session in a project folder, initialized.
+fn session(helpers: bool) -> App {
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/calc"));
+  app.outbox();
+  app.pump([init(helpers), started()]);
+  app.outbox();
+  app
+}
+
+const ANSWER: &str = concat!(
+  "The bug is in `add`: it subtracts. Here is the fix:\n\n",
+  "```rust\n",
+  "/// Adds two numbers.\n",
+  "pub fn add(a: i64, b: i64) -> i64 {\n",
+  "    // Was `a - b`.\n",
+  "    a + b\n",
+  "}\n",
+  "```\n\n",
+  "I also checked the callers:\n\n",
+  "- `main.rs` uses it **twice**\n",
+  "- the tests in `calc_test.rs` expect `add(2, 3) == 5`\n\n",
+  "Next I will run",
+);
+
+fn transcript_lines() -> Vec<Incoming> {
+  let mut out = vec![
+    event(json!({"type": "user_message",
+                 "text": "Why does `add(2, 3)` give -1? Fix it."})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "reasoning_delta",
+                 "text": "The user says add returns -1 for 2 and 3, so \
+                          it probably subtracts. Read calc.rs first."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 2})),
+    event(json!({"type": "tool_started", "id": "t1", "tool": "read",
+                 "label": "reading src/calc.rs"})),
+    event(
+      json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+                 "title": "read src/calc.rs", "detail": "42 lines"}),
+    ),
+    event(json!({"type": "tool_started", "id": "t2", "tool": "search",
+                 "label": "searching for add("})),
+    event(
+      json!({"type": "tool_finished", "id": "t2", "outcome": "done",
+                 "title": "search `add(`", "detail": "3 matches in 2 files"}),
+    ),
+    event(json!({"type": "tools_finished"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+  ];
+  // The answer streams in pieces.
+  let chars: Vec<char> = ANSWER.chars().collect();
+  for chunk in chars.chunks(17) {
+    let text: String = chunk.iter().collect();
+    out.push(event(json!({"type": "assistant_delta", "text": text})));
+  }
+  out
+}
+
+fn approval() -> Incoming {
+  event(json!({"type": "approval_requested", "id": 1,
+    "title": "edit_file src/calc.rs", "summary": "Edit src/calc.rs (+2 -2)",
+    "diff": "--- a/src/calc.rs\n+++ b/src/calc.rs\n@@ -1,6 +1,6 @@\n \
+             /// Adds two numbers.\n pub fn add(a: i64, b: i64) -> i64 {\n\
+             -  a - b\n+  // Was `a - b`.\n+  a + b\n }\n \n\
+             -pub fn sub(a: i64, b: i64) -> i64 { a + b }\n\
+             +pub fn sub(a: i64, b: i64) -> i64 { a - b }\n",
+    "verb": "apply?", "class": "edit", "target": "edit of src/calc.rs",
+    "answers": ["yes", "session", "permanent", "no", "decline", "quit"],
+    "session_rule": "allow edit:src/calc.rs",
+    "permanent_rule": "allow = [\"edit:~/calc/src/calc.rs\"]",
+    "permanent_file": "/home/me/.config/chook/config.toml"}))
+}
+
+/// Renders the app's trees, or returns None without an adapter.
+fn render(app: &mut App) -> Option<image::RgbaImage> {
+  let mut r = match HeadlessRenderer::new(HeadlessConfig {
+    width: W,
+    height: H,
+    force_fallback_adapter: true,
+    ..Default::default()
+  }) {
+    Ok(r) => r,
+    Err(e) => {
+      eprintln!("no adapter, snapshot skipped: {e}");
+      return None;
+    }
+  };
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let image = r
+    .render_with_overlay(
+      &mut app.ui,
+      app.overlay.as_mut(),
+      Some(&app.interaction),
+      None,
+    )
+    .expect("render");
+  Some(image)
+}
+
+/// Compares with the golden `name`, writing it when missing.
+fn check(name: &str, app: &mut App) {
+  let Some(actual) = render(app) else {
+    return;
+  };
+  let dir = snapshots();
+  let golden = dir.join(format!("{name}.png"));
+  let bless = std::env::var_os("CHOOK_GUI_BLESS").is_some();
+  if bless || !golden.exists() {
+    std::fs::create_dir_all(&dir).unwrap();
+    actual.save(&golden).unwrap();
+    eprintln!("wrote {}", golden.display());
+    return;
+  }
+  let want = image::open(&golden).unwrap().to_rgba8();
+  let report = compare_images(
+    &want,
+    &actual,
+    &DiffConfig {
+      threshold: THRESHOLD,
+      ..Default::default()
+    },
+    None,
+  );
+  let size_ok = want.dimensions() == actual.dimensions();
+  if !size_ok || report.diff_ratio > MAX_DIFF_RATIO {
+    let path = dir.join(format!("{name}_actual.png"));
+    actual.save(&path).unwrap();
+    panic!(
+      "snapshot {name}: {:.3}% of pixels differ (size ok: {size_ok}); see {}",
+      report.diff_ratio * 100.0,
+      path.display()
+    );
+  }
+}
+
+#[test]
+fn splash() {
+  let mut app = session(true);
+  check("splash", &mut app);
+}
+
+#[test]
+fn start_screen() {
+  let mut app = App::choose(
+    Vec2::new(W as f32, H as f32),
+    vec![
+      PathBuf::from("/home/me/projects/calc"),
+      PathBuf::from("/home/me/projects/website"),
+      PathBuf::from("/home/me/notes"),
+    ],
+  );
+  check("start", &mut app);
+}
+
+#[test]
+fn streaming_transcript_with_code() {
+  let mut app = session(true);
+  app.pump(transcript_lines());
+  // The reasoning unfolded.
+  let id = app
+    .shown()
+    .items()
+    .iter()
+    .find(|i| matches!(i.entry, chook_gui::transcript::Entry::Assistant { .. }))
+    .map(|i| i.id)
+    .unwrap();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click(&format!("reasoning:{id}")));
+  app.composer = "Also add a test for negative numbers".into();
+  app.toasts.push(
+    "mode: ask (every change asks first)",
+    gloomy_core::overlay::ToastKind::Info,
+    10.0,
+  );
+  check("transcript", &mut app);
+}
+
+#[test]
+fn approval_dialog_with_diff() {
+  let mut app = session(true);
+  app.pump(transcript_lines().into_iter().take(10));
+  app.pump([approval()]);
+  check("approval", &mut app);
+}
+
+#[test]
+fn model_picker() {
+  let mut app = session(true);
+  app.model.open_models();
+  app.outbox();
+  if let Some(Dialog::Models(p)) = &mut app.model.dialog {
+    p.loading = false;
+  }
+  app.model.picker_move(-1);
+  check("models", &mut app);
+}
+
+#[test]
+fn helper_tab() {
+  let mut app = session(true);
+  app.pump([
+    event(json!({"type": "user_message",
+                 "text": "Write the docs for calc in a helper."})),
+    event(json!({"type": "helper_update", "name": "docs",
+      "workspace": "calc-docs", "state": "running", "model": "gpt-oss-120b"})),
+    event(json!({"type": "helper_update", "name": "tests",
+      "workspace": "calc-tests", "state": "done",
+      "text": "calc-tests finished · 1 file changed", "outcome": "done"})),
+  ]);
+  for e in [
+    json!({"type": "session_started", "resumed": false, "messages": 0}),
+    json!({"type": "user_message",
+           "text": "Document every public function in src/calc.rs."}),
+    json!({"type": "request_started", "model": "gpt-oss-120b"}),
+    json!({"type": "tool_started", "id": "h1", "tool": "read",
+           "label": "reading src/calc.rs"}),
+    json!({"type": "tool_finished", "id": "h1", "outcome": "done",
+           "title": "read src/calc.rs", "detail": "42 lines"}),
+    json!({"type": "tool_started", "id": "h2", "tool": "edit",
+           "label": "editing src/calc.rs"}),
+    json!({"type": "tool_finished", "id": "h2", "outcome": "done",
+           "title": "edit src/calc.rs",
+           "detail": "Edited `src/calc.rs` (+6 -0 lines)."}),
+    json!({"type": "assistant_delta",
+           "text": "I added doc comments to `add`, `sub` and `mul`. Next: \
+                    the module overview."}),
+  ] {
+    app.pump([event(json!({"type": "helper", "name": "docs",
+                           "workspace": "calc-docs", "event": e}))]);
+  }
+  app.model.select_tab(1);
+  check("helper", &mut app);
+}
