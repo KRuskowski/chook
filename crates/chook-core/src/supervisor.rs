@@ -47,10 +47,12 @@
 //!
 //! Helpers run as `chook serve --stdio` (see docs/protocol.md): the
 //! supervisor initializes each, sends the task as its first message,
-//! answers approval requests with `unavailable` (a helper runs with
-//! `--yes`, nobody watches its prompts), forwards `helper_message`
-//! requests as further messages, and asks it to shut down once its last
-//! turn is over. The helper's answers make up its summary. With `events`
+//! forwards `helper_message` requests as further messages, and asks it to
+//! shut down once its last turn is over. A helper runs with `--yes`, so
+//! it only asks where an `ask` rule says so. Without `events` in the
+//! setup nobody watches its prompts and the supervisor answers them
+//! `unavailable`; with `events` the request is relayed like every other
+//! event and the parent answers it with `helper_approval`. The helper's answers make up its summary. With `events`
 //! in the setup, every event of every helper is relayed to the parent as
 //! a `{"type":"helper_event","workspace":...,"event":{...}}` line between
 //! the replies, which the parent's [`Client`] sorts out.
@@ -164,6 +166,21 @@ pub enum Request {
   CancelHelper {
     workspace: String,
   },
+  /// The answer to a helper's approval request, which the supervisor
+  /// relayed (with `events` in the setup) instead of answering it.
+  HelperApproval {
+    workspace: String,
+    id: u64,
+    /// `yes`, `session`, `no`, `decline`, `quit` or `unavailable`.
+    decision: p::Decision,
+    #[serde(default)]
+    reason: Option<String>,
+  },
+  /// A new short name for a helper of this session.
+  RenameHelper {
+    workspace: String,
+    short_name: String,
+  },
   /// Ctrl+G: edit `text` in the user's editor, on the user's terminal.
   RunEditor {
     text: String,
@@ -202,6 +219,8 @@ impl Request {
         | Request::Delete { .. }
         | Request::HelperMessage { .. }
         | Request::CancelHelper { .. }
+        | Request::HelperApproval { .. }
+        | Request::RenameHelper { .. }
     )
   }
 }
@@ -287,6 +306,18 @@ pub enum Reply {
   /// The helper is being stopped.
   Cancelled {
     workspace: String,
+  },
+  /// The approval answer went to the helper.
+  Answered {
+    workspace: String,
+  },
+  /// The helper has a new short name.
+  Renamed {
+    workspace: String,
+    short_name: String,
+    /// The name it had before, if any.
+    #[serde(default)]
+    old: Option<String>,
   },
   /// Not a reply: an event of a running helper, relayed between the
   /// replies when the setup asked for `events`.
@@ -478,8 +509,9 @@ struct Followed {
 }
 
 /// Reads a helper's messages until it closes stdout: answers approval
-/// requests, closes the connection after the last turn, collects the
-/// answer and relays every event.
+/// requests (or, with a relay, leaves them to the parent), closes the
+/// connection after the last turn, collects the answer and relays every
+/// event.
 fn follow(
   stdout: ChildStdout,
   link: &Mutex<Link>,
@@ -519,7 +551,10 @@ fn follow(
         }
         wrote = false;
       }
-      p::Event::ApprovalRequested(r) => {
+      // With a relay, the parent sees the request and answers it with
+      // `helper_approval` (its engine answers `unavailable` when its
+      // client cannot ask anybody); without one, nobody could.
+      p::Event::ApprovalRequested(r) if relay.is_none() => {
         let _ = link.lock().unwrap().request(
           p::method::APPROVAL_ANSWER,
           serde_json::json!({"id": r.id, "decision": "unavailable"}),
@@ -752,6 +787,16 @@ impl Supervisor {
         self.message(&workspace, &text)
       }
       Request::CancelHelper { workspace } => self.cancel(&workspace),
+      Request::HelperApproval {
+        workspace,
+        id,
+        decision,
+        reason,
+      } => self.answer(&workspace, id, decision, reason),
+      Request::RenameHelper {
+        workspace,
+        short_name,
+      } => self.rename(&workspace, &short_name),
       Request::RunEditor { text } => self.run_editor(&text),
       Request::SaveLogin {
         provider,
@@ -861,6 +906,81 @@ impl Supervisor {
     link.send(text)?;
     Ok(Reply::Sent {
       workspace: name.to_string(),
+    })
+  }
+
+  /// The link to the running helper in workspace `name`.
+  fn link(&self, name: &str) -> Result<Arc<Mutex<Link>>> {
+    let sched = self.sched.lock().unwrap();
+    match sched.runs.get(name) {
+      None => bail!("the helper in `{name}` is not running"),
+      Some(run) => run.link.clone().with_context(|| {
+        format!("the helper in `{name}` is queued and has not started yet")
+      }),
+    }
+  }
+
+  /// Passes the parent's answer to a helper's approval request on.
+  fn answer(
+    &self,
+    name: &str,
+    id: u64,
+    decision: p::Decision,
+    reason: Option<String>,
+  ) -> Result<Reply> {
+    workspace::validate_name(name)?;
+    if decision == p::Decision::Permanent {
+      bail!("a helper cannot add permanent rules; answer yes or session");
+    }
+    if reason.as_ref().is_some_and(|r| r.len() > EDIT_LIMIT) {
+      bail!("the reason is too long");
+    }
+    let link = self.link(name)?;
+    let mut link = link.lock().unwrap();
+    link.request(
+      p::method::APPROVAL_ANSWER,
+      serde_json::to_value(p::AnswerParams {
+        id,
+        decision,
+        reason,
+        // Only merges offer choices, and helpers do not merge.
+        choice: None,
+      })?,
+    )?;
+    Ok(Reply::Answered {
+      workspace: name.to_string(),
+    })
+  }
+
+  /// Gives a helper of this session a new short name.
+  fn rename(&self, name: &str, short_name: &str) -> Result<Reply> {
+    workspace::validate_name(name)?;
+    workspace::validate_short_name(short_name)?;
+    let _guard = self.meta_lock.lock().unwrap();
+    let mut meta = self.ws().load(name)?;
+    let old = meta.short_name.clone();
+    if old.as_deref() == Some(short_name) {
+      return Ok(Reply::Renamed {
+        workspace: name.to_string(),
+        short_name: short_name.to_string(),
+        old,
+      });
+    }
+    {
+      let mut names = self.short_names.lock().unwrap();
+      if !names.insert(short_name.to_string()) {
+        bail!("there is a helper named `{short_name}` in this session already");
+      }
+      if let Some(o) = &old {
+        names.remove(o);
+      }
+    }
+    meta.short_name = Some(short_name.to_string());
+    self.ws().save(&meta)?;
+    Ok(Reply::Renamed {
+      workspace: name.to_string(),
+      short_name: short_name.to_string(),
+      old,
     })
   }
 

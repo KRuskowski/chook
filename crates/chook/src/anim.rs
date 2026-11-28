@@ -75,6 +75,33 @@ pub fn suspend<R>(f: impl FnOnce() -> R) -> R {
   multi().suspend(f)
 }
 
+/// Set while a helper's view covers the screen: nothing here draws.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Stops all drawing (a helper's view takes the screen): the animated
+/// lines are wiped and keep ticking without being drawn, and final lines
+/// wait for [`resume`].
+pub fn pause() {
+  if PAUSED.swap(true, Ordering::SeqCst) {
+    return;
+  }
+  let _ = multi().clear();
+  multi().set_draw_target(indicatif::ProgressDrawTarget::hidden());
+}
+
+/// Draws again after [`pause`], at the cursor.
+pub fn resume() {
+  if !PAUSED.swap(false, Ordering::SeqCst) {
+    return;
+  }
+  multi().set_draw_target(indicatif::ProgressDrawTarget::stderr());
+}
+
+/// True between [`pause`] and [`resume`].
+pub fn paused() -> bool {
+  PAUSED.load(Ordering::SeqCst)
+}
+
 struct Background {
   visible: bool,
   /// Key, bar; in the order they were added.
@@ -148,7 +175,7 @@ pub fn background_finish(key: &str, outcome: Outcome, text: &str) {
     pb.finish_and_clear();
     multi().remove(&pb);
   }
-  if bg.visible {
+  if bg.visible && !paused() {
     drop(bg);
     eprint_line(&line);
   } else {

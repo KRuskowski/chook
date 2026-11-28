@@ -135,6 +135,9 @@ struct Shared {
   watched: Mutex<HashMap<String, Watched>>,
   /// Short names given in this session, and their workspaces.
   short_names: Mutex<HashMap<String, String>>,
+  /// Names a helper had before it was renamed: still understood, so the
+  /// model can go on using the name it gave.
+  aliases: Mutex<HashMap<String, String>>,
   /// Workspaces started in this session.
   started: Mutex<Vec<String>>,
   stop: AtomicBool,
@@ -210,6 +213,7 @@ impl Helpers {
       client,
       watched: Mutex::new(HashMap::new()),
       short_names: Mutex::new(HashMap::new()),
+      aliases: Mutex::new(HashMap::new()),
       started: Mutex::new(Vec::new()),
       stop: AtomicBool::new(false),
       stopped: AtomicBool::new(false),
@@ -268,14 +272,110 @@ impl Helpers {
   /// short name of this session, else the name itself.
   pub fn resolve(&self, name: &str) -> String {
     let name = name.trim();
-    self
+    let found = self
       .shared
       .short_names
       .lock()
       .expect("short names")
       .get(name)
-      .cloned()
+      .cloned();
+    found
+      .or_else(|| {
+        let aliases = self.shared.aliases.lock().expect("aliases");
+        aliases.get(name).cloned()
+      })
       .unwrap_or_else(|| name.to_string())
+  }
+
+  /// The name a workspace of this session is shown with: its short name,
+  /// else the workspace name.
+  pub fn display_name(&self, workspace: &str) -> String {
+    self.shared.display_name(workspace)
+  }
+
+  /// Answers an approval request of a running helper (relayed by the
+  /// supervisor).
+  pub fn answer_approval(
+    &self,
+    name: &str,
+    id: u64,
+    decision: chook_protocol::Decision,
+    reason: Option<String>,
+  ) -> Result<()> {
+    let workspace = self.resolve(name);
+    workspace::validate_name(&workspace)?;
+    match self.call(&Request::HelperApproval {
+      workspace,
+      id,
+      decision,
+      reason,
+    })? {
+      Reply::Answered { .. } => Ok(()),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Gives a helper of this session the short name `new`; the old name
+  /// keeps working. Returns the workspace and the old name.
+  pub fn rename(
+    &self,
+    name: &str,
+    new: &str,
+  ) -> Result<(String, Option<String>)> {
+    let new = new.trim();
+    workspace::validate_short_name(new)?;
+    let workspace = self.resolve(name);
+    workspace::validate_name(&workspace)?;
+    if !self.session_names().contains(&workspace) {
+      bail!("`{name}` is not a helper of this session");
+    }
+    {
+      let names = self.shared.short_names.lock().expect("short names");
+      if names.get(new).is_some_and(|w| *w != workspace) {
+        bail!("there is a helper named `{new}` in this session already");
+      }
+    }
+    let Reply::Renamed { old, .. } = self.call(&Request::RenameHelper {
+      workspace: workspace.clone(),
+      short_name: new.to_string(),
+    })?
+    else {
+      bail!("unexpected answer from the supervisor");
+    };
+    {
+      let mut names = self.shared.short_names.lock().expect("short names");
+      names.retain(|_, w| *w != workspace);
+      names.insert(new.to_string(), workspace.clone());
+    }
+    {
+      let mut aliases = self.shared.aliases.lock().expect("aliases");
+      aliases.remove(new);
+      if let Some(o) = &old
+        && o != new
+      {
+        aliases.insert(o.clone(), workspace.clone());
+      }
+    }
+    let watched = {
+      let mut watched = self.shared.watched.lock().expect("watched");
+      watched.get_mut(&workspace).map(|w| {
+        w.short_name = Some(new.to_string());
+        w.clone()
+      })
+    };
+    match watched {
+      Some(w) => self.shared.update(&workspace, &w.model, w.state, None),
+      None => {
+        // Finished: the update carries its final state, without a line.
+        if let Some(info) = self.list(Some(&workspace))?.into_iter().next() {
+          let model = info.meta.model.clone().unwrap_or_default();
+          self
+            .shared
+            .update(&workspace, &model, info.meta.state, None);
+        }
+      }
+    }
+    Ok((workspace, old))
   }
 
   /// Workspaces started in this session.

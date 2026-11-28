@@ -15,6 +15,11 @@
         "null"
       ]
     },
+    "helper_approvals": {
+      "default": false,
+      "description": "The client shows the approval requests of helper agents (the\n`approval_requested` events inside `helper` events) and answers them\nwith `helpers/approve`. Without it the engine answers them\n`unavailable` itself.",
+      "type": "boolean"
+    },
     "list_models": {
       "default": true,
       "description": "Ask the provider for its models for the result (the default). A\nclient that does not need them (the supervisor starting a helper)\nsays false and gets its answer without that request.",

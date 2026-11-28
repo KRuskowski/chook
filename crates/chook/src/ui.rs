@@ -73,6 +73,16 @@ pub fn wrote() {
   GAP.store(false, Ordering::Relaxed);
 }
 
+/// Whether the last line is blank, to put back with [`set_gap_state`]
+/// after writing somewhere else (a helper's view).
+pub fn gap_state() -> bool {
+  GAP.load(Ordering::Relaxed)
+}
+
+pub fn set_gap_state(blank: bool) {
+  GAP.store(blank, Ordering::Relaxed);
+}
+
 /// `text` in `style`, or plain without colours.
 pub fn paint(style: Style, text: &str, colors: bool) -> String {
   if colors {

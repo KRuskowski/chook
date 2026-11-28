@@ -370,6 +370,8 @@ async fn serve(
     }
   };
   let sandbox = engine.sandbox();
+  let helper_approvals = params.helper_approvals && sandbox.helpers;
+  engine.set_helper_approvals(helper_approvals);
   let result = p::InitializeResult {
     protocol_version: PROTOCOL_VERSION,
     server_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -377,6 +379,7 @@ async fn serve(
       approvals: true,
       helpers: sandbox.helpers,
       reasoning,
+      helper_approvals,
     },
     models,
     models_error,
@@ -622,6 +625,22 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         engine
           .helper_events(&p.name, limit)
           .map(|events| p::HelperEvents { events })
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::HELPERS_APPROVE => with_params!(p::HelperApprovalParams, |p| {
+      ready(
+        engine
+          .answer_helper_approval(&p.name, p.id, p.decision, p.reason)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
+    method::HELPERS_RENAME => with_params!(p::HelperRenameParams, |p| {
+      ready(
+        engine
+          .rename_helper(&p.name, &p.new_name)
           .map_err(failed)
           .and_then(value),
       )

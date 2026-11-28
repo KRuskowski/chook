@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::Result;
@@ -17,7 +17,8 @@ use chook_core::chat::Session;
 use chook_core::engine::{Engine, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
-  Changed, Event, HelperState, NoticeKind, Outcome, TurnOutcome, TurnSummary,
+  Changed, Decision, Event, HelperState, NoticeKind, Outcome, TurnOutcome,
+  TurnSummary,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -29,7 +30,10 @@ use crate::effort::Effort;
 use crate::fun;
 use crate::permissions::{Class, Mode, Policy, Source};
 use crate::theme;
-use crate::tui::{self, Hooks, Item, Picker, Read, Status, Tui};
+use crate::tui::book::Book;
+use crate::tui::focus::Act;
+use crate::tui::panel::Target;
+use crate::tui::{self, Hooks, Item, Picker, Read, Status, Tui, TurnKey};
 use crate::ui;
 
 const DIM: Style = Style::new().effects(Effects::DIMMED);
@@ -133,6 +137,23 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ),
   ("/drop", "NAME", "delete a helper's workspace (asks first)"),
   (
+    "/helpers",
+    "",
+    "this session's helpers: state, what they do, tokens, cost, time",
+  ),
+  (
+    "/watch",
+    "NAME",
+    "watch a helper: its output, live, and the box talks to it",
+  ),
+  ("/main", "", "back to the main agent from a helper's view"),
+  (
+    "/cancel",
+    "NAME",
+    "stop a helper; its changes so far are kept",
+  ),
+  ("/nick", "NAME NEW", "give a helper a new short name"),
+  (
     "/memory",
     "[WORDS]",
     "what chook remembers: browse, search, forget (see docs/memory.md)",
@@ -165,6 +186,17 @@ const KEYS: &[(&str, &str)] = &[
     "edit the input in your text editor ($VISUAL or $EDITOR)",
   ),
   ("Up, Ctrl+R", "earlier input; Ctrl+R searches it"),
+  (
+    "Alt+Down, Alt+Up",
+    "select a helper in the panel under the status line (also Ctrl+Down \
+     and Ctrl+Up); then Enter watches it, c cancels, m merges, d drops, r \
+     renames, Esc goes back to the box",
+  ),
+  (
+    "Alt+1 … Alt+9",
+    "watch helper 1 to 9; Alt+0, Esc on an empty box or /main go back to \
+     the main agent",
+  ),
   ("Ctrl+C", "clear the box, or stop an answer"),
   ("Ctrl+L", "clear the screen"),
   ("Ctrl+D", "leave"),
@@ -239,8 +271,17 @@ enum Command {
   Agents,
   Merge(String),
   Drop(String),
-  /// `/watch NAME`: a helper's last events (not in the list).
+  /// `/watch NAME`: a helper's view (without the input box: its last
+  /// events).
   Watch(String),
+  /// `/main`: back from a helper's view.
+  Main,
+  /// `/helpers`.
+  Helpers,
+  /// `/cancel NAME`.
+  Cancel(String),
+  /// `/nick NAME NEW`.
+  Nick(String, String),
   /// `/memory [WORDS]`: the memory dialog, or a search in it.
   Memory(Option<String>),
   Login(Option<String>),
@@ -371,6 +412,28 @@ fn parse_command(text: &str) -> Input {
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
     },
     "/agents" => plain(Command::Agents),
+    "/helpers" => plain(Command::Helpers),
+    "/main" => plain(Command::Main),
+    "/cancel" => match arg {
+      Some(a) if !a.contains(char::is_whitespace) => {
+        Input::Command(Command::Cancel(a))
+      }
+      _ => Input::Invalid(
+        "use /cancel NAME with the name of a helper (see /helpers)".into(),
+      ),
+    },
+    "/nick" => {
+      let words: Vec<&str> =
+        arg.as_deref().unwrap_or("").split_whitespace().collect();
+      match words.as_slice() {
+        [name, new] => {
+          Input::Command(Command::Nick(name.to_string(), new.to_string()))
+        }
+        _ => Input::Invalid(
+          "use /nick NAME NEW, e.g. /nick login auth (see /helpers)".into(),
+        ),
+      }
+    }
     "/mode" => Input::Command(Command::Mode(arg)),
     "/permissions" => plain(Command::Permissions),
     "/memory" => Input::Command(Command::Memory(arg)),
@@ -394,7 +457,6 @@ fn parse_command(text: &str) -> Input {
       arg => Input::Command(Command::Login(arg)),
     },
     "/theme" => Input::Command(Command::Theme(arg)),
-    // Not in the list: a look at a helper's events, for debugging.
     "/watch" => match arg {
       Some(a) if !a.contains(char::is_whitespace) => {
         Input::Command(Command::Watch(a))
@@ -544,10 +606,11 @@ enum Resumed {
   Empty,
 }
 
-/// The engine's events for the chat: helper lines are drawn as they come
-/// (they show up even while the input box waits), everything else goes to
-/// the chat's own loop.
-fn chat_sink(tx: mpsc::UnboundedSender<Event>) -> Sink {
+/// The engine's events for the chat: helper updates and the helpers' own
+/// events go to the book (the panel and the helper views read it) and
+/// helper lines are drawn as they come (they show up even while the input
+/// box waits); everything else goes to the chat's own loop.
+fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
   Arc::new(move |event| match event {
     Event::HelperUpdate {
       name,
@@ -556,16 +619,39 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>) -> Sink {
       model,
       text,
       outcome,
-    } => helper_line(&name, &workspace, state, model.as_deref(), text, outcome),
-    // Only `/watch` looks at those; the engine keeps them.
-    Event::Helper { .. } => {}
+    } => {
+      book.lock().expect("book").update(
+        &name,
+        &workspace,
+        state,
+        model.as_deref(),
+        Instant::now(),
+      );
+      helper_line(&name, &workspace, state, model.as_deref(), text, outcome)
+    }
+    Event::Helper {
+      name,
+      workspace,
+      event,
+    } => book.lock().expect("book").event(&name, &workspace, *event),
     other => {
+      match &other {
+        Event::ApprovalRequested(_) => {
+          book.lock().expect("book").main_asking = true
+        }
+        Event::ApprovalResolved { .. } => {
+          book.lock().expect("book").main_asking = false
+        }
+        _ => {}
+      }
       let _ = tx.send(other);
     }
   })
 }
 
-/// The line of a helper agent beside the conversation.
+/// The line of a helper agent beside the conversation. While the helper
+/// panel is on screen it shows the running helpers, so only the final
+/// lines are printed.
 fn helper_line(
   name: &str,
   workspace: &str,
@@ -574,10 +660,17 @@ fn helper_line(
   text: Option<String>,
   outcome: Option<Outcome>,
 ) {
+  let active = matches!(
+    state,
+    HelperState::Created | HelperState::Queued | HelperState::Running
+  );
   match (text, outcome) {
     (Some(text), Some(outcome)) => {
       crate::anim::background_finish(workspace, anim_outcome(outcome), &text)
     }
+    // A finished helper renamed: nothing to draw.
+    _ if !active => {}
+    _ if tui::panel_active() => {}
     _ => {
       let shown = if name == workspace {
         workspace.to_string()
@@ -606,6 +699,8 @@ fn anim_outcome(o: Outcome) -> crate::anim::Outcome {
 struct Repl {
   engine: Engine,
   events: mpsc::UnboundedReceiver<Event>,
+  /// The session's helpers, for the panel and the helper views.
+  book: Arc<Mutex<Book>>,
   opts: TurnOptions,
   /// Created on first /copy and kept: on Wayland the copied text lives
   /// only as long as this object.
@@ -627,6 +722,8 @@ struct Repl {
   request: Option<chat::Request>,
   /// Lines of tool calls that are still running, by id.
   tasks: HashMap<String, crate::anim::Task>,
+  /// A panel action asked for during a turn, done after it.
+  after_turn: Option<(Act, String)>,
 }
 
 impl Repl {
@@ -636,11 +733,13 @@ impl Repl {
     opts: TurnOptions,
   ) -> Result<(Repl, JoinHandle<()>)> {
     let (tx, rx) = mpsc::unbounded_channel();
+    let book = Arc::new(Mutex::new(Book::default()));
     let (engine, task) =
-      Engine::start(session, opening.clone(), chat_sink(tx))?;
+      Engine::start(session, opening.clone(), chat_sink(tx, book.clone()))?;
     let mut repl = Repl {
       engine,
       events: rx,
+      book,
       opts,
       clipboard: None,
       one_shot: opening.one_shot,
@@ -651,6 +750,7 @@ impl Repl {
       legend_shown: false,
       request: None,
       tasks: HashMap::new(),
+      after_turn: None,
     };
     repl.drain();
     Ok((repl, task))
@@ -673,7 +773,15 @@ impl Repl {
 
   /// Draws the events of a turn until it ends; Ctrl+C cancels it.
   async fn follow_turn(&mut self) -> TurnSummary {
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let summary = self.follow_turn_inner().await;
+    if let Some(tui) = &mut self.tui {
+      tui.turn_keys_off();
+    }
+    summary
+  }
+
+  async fn follow_turn_inner(&mut self) -> TurnSummary {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
       let event = tokio::select! {
         e = self.events.recv() => e,
@@ -685,6 +793,7 @@ impl Repl {
           if let Some(r) = &mut self.request {
             r.tick();
           }
+          self.turn_tick().await;
           continue;
         }
       };
@@ -708,6 +817,25 @@ impl Repl {
         return summary;
       }
       self.on_event(event);
+    }
+  }
+
+  /// Now and then while the main agent works: the panel keys, and the
+  /// footer redrawn where the panel or the status changed.
+  async fn turn_tick(&mut self) {
+    let key = self.tui.as_mut().and_then(Tui::turn_key);
+    match key {
+      Some(TurnKey::Switch(Target::Helper(ws))) => {
+        self.watch_helper(ws, true).await
+      }
+      Some(TurnKey::Act(Act::Cancel, ws)) => self.cancel_helper(&ws),
+      // The others change the session: after the turn.
+      Some(TurnKey::Act(act, ws)) => self.after_turn = Some((act, ws)),
+      Some(TurnKey::Switch(Target::Main)) | None => {}
+    }
+    let status = self.status();
+    if let Some(tui) = &mut self.tui {
+      let _ = tokio::task::block_in_place(|| tui.refresh_idle(status));
     }
   }
 
@@ -782,6 +910,19 @@ impl Repl {
         detail,
         tool,
       } => {
+        // A merge says so only in its line: the panel shows it too.
+        if tool.as_deref() == Some("request_merge")
+          && outcome == Outcome::Done
+          && let Some(name) = detail
+            .as_deref()
+            .and_then(|d| d.strip_prefix("merged "))
+            .and_then(|d| d.split_whitespace().next())
+        {
+          let mut book = self.book.lock().expect("book");
+          if let Some(ws) = book.resolve(name) {
+            book.merged(&ws);
+          }
+        }
         let title = match (title, tool.as_deref()) {
           (Some(t), Some("spawn_agent"))
             if fun::enabled()
@@ -978,7 +1119,9 @@ impl Repl {
     }
     let history =
       chook_core::store::Store::open().map(|s| s.root().join("history.txt"));
-    let mut tui = Tui::new(history);
+    let mut tui = Tui::new(history, self.book.clone());
+    // Helpers' approval requests come to this terminal.
+    self.engine.set_helper_approvals(true);
     if pick {
       self.tui = Some(tui);
       match self.pick_conversation(true).await {
@@ -1023,6 +1166,10 @@ impl Repl {
       // while the last answer streamed in.
       self.drain();
       crate::anim::background_flush();
+      if let Some((act, ws)) = self.after_turn.take() {
+        self.helper_act(act, ws).await;
+        continue;
+      }
       let prefill = std::mem::take(&mut self.prefill);
       let read = self
         .with_tui(|tui, hooks| tui.read(&prefill, hooks))
@@ -1033,6 +1180,19 @@ impl Repl {
         Read::Editor(text) => {
           tui::set_echo(true);
           self.prefill = self.open_editor(text).await;
+          continue;
+        }
+        Read::Switch(Target::Helper(ws)) => {
+          self.watch_helper(ws, false).await;
+          continue;
+        }
+        Read::Switch(Target::Main) => continue,
+        Read::Act(act, ws) => {
+          self.helper_act(act, ws).await;
+          continue;
+        }
+        Read::Ask(ws) => {
+          self.answer_helper(&ws);
           continue;
         }
       };
@@ -1387,7 +1547,14 @@ impl Repl {
       Command::Agents => self.agents(),
       Command::Merge(name) => self.merge(name).await,
       Command::Drop(name) => self.drop_helper(name),
-      Command::Watch(name) => self.watch(&name),
+      Command::Watch(name) => match self.book_name(&name) {
+        Some(ws) if self.tui.is_some() => self.watch_helper(ws, false).await,
+        _ => self.watch(&name),
+      },
+      Command::Main => note("this is the main agent"),
+      Command::Helpers => self.list_session_helpers(),
+      Command::Cancel(name) => self.cancel_helper(&name),
+      Command::Nick(name, new) => self.nick(&name, &new),
       Command::Memory(words) => self.memory(words),
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
@@ -1700,6 +1867,7 @@ impl Repl {
 
   /// `/merge NAME`: the same approval as the model's request_merge.
   async fn merge(&mut self, name: String) {
+    let name_shown = name.clone();
     // The approval comes as an event while the merge waits for it.
     let mut result = Box::pin(self.engine.merge_helper(name));
     let text = loop {
@@ -1711,8 +1879,16 @@ impl Repl {
         },
       }
     };
+    // The merge's own lines first, so its spinner is gone before the
+    // note is printed.
+    self.drain();
     match text {
-      Ok(text) if text.starts_with("Merged") => self.mascot(true),
+      Ok(text) if text.starts_with("Merged") => {
+        if let Some(ws) = self.book_name(&name_shown) {
+          self.book.lock().expect("book").merged(&ws);
+        }
+        self.mascot(true)
+      }
       Ok(text) => note(text),
       Err(e) => print_error(&e),
     }
@@ -1755,7 +1931,10 @@ impl Repl {
       None => warn("there is no terminal to confirm on"),
       Some(false) => note(format!("kept {}", info.workspace)),
       Some(true) => match self.engine.drop_helper(&info.workspace) {
-        Ok(changed) => print_changed(&changed),
+        Ok(changed) => {
+          self.book.lock().expect("book").remove(&info.workspace);
+          print_changed(&changed)
+        }
         Err(e) => warn(format!("{e:#}")),
       },
     }
@@ -1774,6 +1953,340 @@ impl Repl {
       }
       Err(e) => warn(format!("{e:#}")),
     }
+  }
+
+  /// The workspace of a helper of this session, by short or workspace
+  /// name.
+  fn book_name(&self, name: &str) -> Option<String> {
+    self.book.lock().expect("book").resolve(name)
+  }
+
+  /// The name a helper of this session goes by.
+  fn helper_name(&self, workspace: &str) -> String {
+    let book = self.book.lock().expect("book");
+    book
+      .get(workspace)
+      .map_or(workspace.to_string(), |h| h.name.clone())
+  }
+
+  /// A helper's view: its output on the alternate screen, and the box
+  /// sends it messages, until the user goes back to the main agent. With
+  /// `in_turn`, the main agent works meanwhile: its events wait in the
+  /// queue and are drawn when the view closes.
+  async fn watch_helper(&mut self, workspace: String, in_turn: bool) {
+    let opened = match &mut self.tui {
+      Some(tui) => tokio::task::block_in_place(|| tui.watch(&workspace)),
+      None => return,
+    };
+    match opened {
+      Ok(true) => {}
+      Ok(false) => {
+        warn("the terminal is too small to watch a helper (10 rows at least)");
+        return;
+      }
+      Err(e) => return print_error(&e.into()),
+    }
+    let gap = ui::gap_state();
+    let mut later = None;
+    loop {
+      let prefill = std::mem::take(&mut self.prefill);
+      let read = match self.with_tui(|tui, hooks| tui.read(&prefill, hooks)) {
+        Some(Ok(read)) => read,
+        Some(Err(e)) => {
+          print_error(&e.into());
+          break;
+        }
+        None => break,
+      };
+      let Some(ws) = self.tui.as_ref().and_then(|t| t.viewing()) else {
+        break;
+      };
+      let ws = ws.to_string();
+      match read {
+        Read::Line(line) => {
+          if !self.view_input(&ws, &line, in_turn, &mut later) {
+            break;
+          }
+        }
+        Read::Eof | Read::Switch(Target::Main) => break,
+        Read::Switch(Target::Helper(other)) => {
+          if let Some(tui) = &mut self.tui
+            && let Err(e) = tokio::task::block_in_place(|| tui.watch(&other))
+          {
+            print_error(&e.into());
+            break;
+          }
+        }
+        // The editor is the session's (its settings, the supervisor's
+        // terminal), which the main agent's turn holds.
+        Read::Editor(text) if in_turn && self.engine.status().busy => {
+          self.prefill = text;
+          if let Some(tui) = &mut self.tui {
+            tui
+              .hint("Ctrl+G works once the main agent's answer is done".into());
+          }
+        }
+        Read::Editor(text) => {
+          tui::set_echo(true);
+          self.prefill = self.open_editor(text).await;
+          if let Some(tui) = &mut self.tui {
+            let _ = tokio::task::block_in_place(|| tui.redraw_view());
+          }
+        }
+        Read::Act(Act::Cancel, w) => self.cancel_helper(&w),
+        Read::Act(act, w) if in_turn => self.after_turn = Some((act, w)),
+        Read::Act(act, w) => {
+          // Merging and dropping show their questions in the main
+          // conversation, where their outcome stays.
+          later = Some((act, w));
+          break;
+        }
+        Read::Ask(w) => self.answer_helper(&w),
+      }
+    }
+    if let Some(tui) = &mut self.tui {
+      let _ = tokio::task::block_in_place(|| tui.unwatch());
+    }
+    ui::set_gap_state(gap);
+    if let Some((act, w)) = later {
+      self.helper_act(act, w).await;
+    }
+  }
+
+  /// A line typed in a helper's view: a message for the helper, or one of
+  /// the commands that make sense there. False to leave the view.
+  fn view_input(
+    &mut self,
+    workspace: &str,
+    line: &str,
+    in_turn: bool,
+    later: &mut Option<(Act, String)>,
+  ) -> bool {
+    let say = |tui: &mut Option<Tui>, text: &str| {
+      if let Some(t) = tui {
+        let _ = t.view_note(text);
+      }
+    };
+    match parse_input(line) {
+      Input::Empty => {}
+      Input::Text(text) => match self.engine.send_to_helper(workspace, &text) {
+        Ok(()) => {
+          let name = self.helper_name(workspace);
+          if let Some(t) = &mut self.tui {
+            t.hint(format!("sent to {name} · it answers in a turn of its own"));
+          }
+        }
+        Err(e) => say(&mut self.tui, &format!("not sent: {e:#}")),
+      },
+      Input::Command(Command::Main | Command::Exit) => return false,
+      Input::Command(Command::Watch(name)) => match self.book_name(&name) {
+        Some(ws) => {
+          if let Some(t) = &mut self.tui {
+            let _ = tokio::task::block_in_place(|| t.watch(&ws));
+          }
+        }
+        None => say(
+          &mut self.tui,
+          &format!("there is no helper named {name} in this session"),
+        ),
+      },
+      Input::Command(Command::Cancel(name)) => self.cancel_helper(&name),
+      Input::Command(Command::Nick(name, new)) => self.nick(&name, &new),
+      Input::Command(Command::Helpers) => {
+        for line in self.session_helper_lines() {
+          say(&mut self.tui, &line);
+        }
+      }
+      Input::Command(Command::Merge(name))
+      | Input::Command(Command::Drop(name))
+        if in_turn =>
+      {
+        let _ = name;
+        say(
+          &mut self.tui,
+          "the main agent is working; that has to wait until its answer is \
+           done",
+        );
+      }
+      Input::Command(Command::Merge(name)) => {
+        *later = self.book_name(&name).map(|ws| (Act::Merge, ws));
+        return later.is_none();
+      }
+      Input::Command(Command::Drop(name)) => {
+        *later = self.book_name(&name).map(|ws| (Act::Drop, ws));
+        return later.is_none();
+      }
+      Input::Command(Command::Help) => say(
+        &mut self.tui,
+        "in a helper's view: type to message it · /main, Esc or Alt+0 go \
+         back · /watch NAME, Alt+1 … Alt+9 switch · /helpers · /cancel NAME \
+         · /nick NAME NEW · /merge NAME · /drop NAME · Alt+Down selects in \
+         the panel",
+      ),
+      Input::Command(_) => say(
+        &mut self.tui,
+        "that command works in the main conversation; /main goes back there",
+      ),
+      Input::Invalid(msg) => say(&mut self.tui, &msg),
+    }
+    true
+  }
+
+  /// A panel action on the helper in `workspace`.
+  async fn helper_act(&mut self, act: Act, workspace: String) {
+    match act {
+      Act::Cancel => self.cancel_helper(&workspace),
+      Act::Merge => self.merge(workspace).await,
+      Act::Drop => self.drop_helper(workspace),
+      Act::Rename => {
+        let name = self.helper_name(&workspace);
+        self.prefill = format!("/nick {name} ");
+      }
+    }
+  }
+
+  /// `/cancel NAME` and `c` in the panel.
+  fn cancel_helper(&mut self, name: &str) {
+    let shown = self
+      .book_name(name)
+      .map_or(name.to_string(), |ws| self.helper_name(&ws));
+    let result = self.engine.cancel_helper(name);
+    let text = match &result {
+      Ok(()) => format!(
+        "stopping {shown}; what it changed so far stays in its workspace"
+      ),
+      Err(e) => format!("{e:#}"),
+    };
+    match &mut self.tui {
+      Some(t) if t.viewing().is_some() => {
+        let _ = t.view_note(&text);
+      }
+      _ if result.is_ok() => note(text),
+      _ => warn(text),
+    }
+  }
+
+  /// `/nick NAME NEW` (and `r` in the panel, which prefills it).
+  fn nick(&mut self, name: &str, new: &str) {
+    let ws = self.book_name(name);
+    let result = self.engine.rename_helper(name, new);
+    if result.is_ok()
+      && let Some(ws) = &ws
+    {
+      self.book.lock().expect("book").rename(ws, new);
+    }
+    let lines: Vec<String> = match &result {
+      Ok(changed) => changed.notices.iter().map(|n| n.text.clone()).collect(),
+      Err(e) => vec![format!("{e:#}")],
+    };
+    match &mut self.tui {
+      Some(t) if t.viewing().is_some() => {
+        for l in &lines {
+          let _ = t.view_note(l);
+        }
+      }
+      _ => match result {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => warn(format!("{e:#}")),
+      },
+    }
+  }
+
+  /// A helper's approval request, put to the user on the terminal; the
+  /// answer goes back to the helper.
+  fn answer_helper(&mut self, workspace: &str) {
+    let request = {
+      let mut book = self.book.lock().expect("book");
+      book.mark_asked(workspace);
+      book.get(workspace).and_then(|h| h.asking.clone())
+    };
+    let Some(request) = request else {
+      return;
+    };
+    // The prompt says whose request it is: `● login · edit_file a.rs`.
+    let name = self.helper_name(workspace);
+    let shown = chook_protocol::ApprovalRequest {
+      title: format!("{name} · {}", request.title),
+      ..request.clone()
+    };
+    let legend = &mut self.legend_shown;
+    let (mut decision, reason, _choice) =
+      tokio::task::block_in_place(|| crate::approval::ask(&shown, legend));
+    if decision == Decision::Permanent {
+      decision = Decision::Session;
+      crate::approval::say(
+        "a helper cannot add rules to your config; allowed for the rest of \
+         its session instead",
+      );
+    }
+    if let Err(e) = self
+      .engine
+      .answer_helper_approval(workspace, request.id, decision, reason)
+    {
+      warn(format!("{e:#}"));
+    }
+  }
+
+  /// The rows of `/helpers`.
+  fn session_helper_lines(&self) -> Vec<String> {
+    let book = self.book.lock().expect("book");
+    if book.is_empty() {
+      return vec!["no helpers in this session yet".into()];
+    }
+    let entries = tui::panel::entries(
+      &book,
+      None,
+      tui::panel::Main::default(),
+      Instant::now(),
+    );
+    entries
+      .iter()
+      .zip(book.helpers())
+      .map(|(e, h)| {
+        let mut parts = vec![
+          format!("{}", e.index.map_or(" ".into(), |i| i.to_string())),
+          format!("{:<12}", e.name),
+          format!("{:<10}", helper_state_name(h.state)),
+          e.activity.clone(),
+        ];
+        if !e.usage.is_empty() {
+          parts.push(e.usage.clone());
+        }
+        parts.push(e.elapsed.clone());
+        if e.name != h.workspace {
+          parts.push(format!("({})", h.workspace));
+        }
+        parts.join("  ")
+      })
+      .collect()
+  }
+
+  /// `/helpers`: this session's helpers; without the input box, from the
+  /// engine.
+  fn list_session_helpers(&mut self) {
+    if self.tui.is_none() {
+      match self.engine.list_helpers() {
+        Ok(list) => {
+          let mine: Vec<_> =
+            list.helpers.iter().filter(|h| h.this_session).collect();
+          if mine.is_empty() {
+            note("no helpers in this session yet");
+          }
+          for h in mine {
+            ui::print_text(&helper_row(h), "");
+          }
+        }
+        Err(e) => print_error(&e),
+      }
+      return;
+    }
+    let lines = self.session_helper_lines();
+    for line in lines {
+      ui::print_text(&line, "");
+    }
+    note(
+      "Alt+Down selects one in the panel, Alt+1 … Alt+9 or /watch NAME watch it",
+    );
   }
 
   /// Ctrl+G: edits `text` in the external editor and returns the text to
@@ -1922,6 +2435,9 @@ fn status_line(s: &chook_protocol::Status) -> Status {
     session_cost: s.session_cost,
     fun: fun::enabled(),
     last: s.last.as_ref().map(chat::last_text),
+    busy: s.busy,
+    viewing: None,
+    badge: None,
   }
 }
 
@@ -2248,7 +2764,7 @@ mod tests {
     assert_eq!(start, 0);
     assert_eq!(found, vec!["/model", "/models", "/mode"]);
     let (_, found) = complete_input("/he", 3, Vec::new);
-    assert_eq!(found, vec!["/help"]);
+    assert_eq!(found, vec!["/help", "/helpers"]);
     let (_, found) = complete_input("hello", 5, || panic!("not needed"));
     assert!(found.is_empty());
   }

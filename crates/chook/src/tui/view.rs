@@ -42,7 +42,7 @@ impl Look {
   }
 
   /// Width of the box from border to border.
-  fn box_width(&self) -> usize {
+  pub fn box_width(&self) -> usize {
     self.columns.max(wrap::MIN_COLUMNS) - 2 * wrap::MARGIN
   }
 
@@ -93,7 +93,7 @@ impl Look {
 
   /// `segments` as one row of `width` columns: cut to fit and padded,
   /// each in its style, all on the row's background when it has one.
-  fn segments(&self, row: &Row, width: usize) -> String {
+  pub fn segments(&self, row: &Row, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
     let bg = row.background.filter(|_| self.colors);
@@ -171,12 +171,14 @@ pub fn status_line(
   out
 }
 
-/// The input box with the status line under it.
+/// The input box with the status line under it. `to` is the helper the
+/// text goes to (its view is open): its name is in the top border.
 pub fn input(
   look: &Look,
   input: &mut Input,
   history: &History,
   status_line: Option<String>,
+  to: Option<&str>,
 ) -> View {
   let t = theme::current();
   let text_w = look.inner() - PROMPT_W;
@@ -191,6 +193,7 @@ pub fn input(
     };
     format!("search history: {}{found}", s.query)
   });
+  let title = title.or_else(|| to.map(|name| format!("→ {name}")));
   lines.push(look.top(title.as_deref()));
 
   let shown = crate::tui::textbox::TextBox::new(input.shown(history));
@@ -220,7 +223,11 @@ pub fn input(
     };
     let row_text = &text.text()[r.clone()];
     let (row_text, w) = if text.is_empty() && searching.is_none() {
-      let p = truncate(PLACEHOLDER, text_w);
+      let placeholder = match to {
+        Some(name) => format!("Message {name} · Esc back to main"),
+        None => PLACEHOLDER.to_string(),
+      };
+      let p = truncate(&placeholder, text_w);
       let w = wrap::width(&p);
       (look.paint(t.dim, &p), w)
     } else {
@@ -266,9 +273,14 @@ pub fn input(
 }
 
 /// The box while chook prints: inactive, with a dim `…`.
-pub fn idle(look: &Look, status_line: Option<String>) -> View {
+pub fn idle(
+  look: &Look,
+  status_line: Option<String>,
+  to: Option<&str>,
+) -> View {
   let t = theme::current();
-  let mut lines = vec![look.top(None)];
+  let title = to.map(|name| format!("→ {name}"));
+  let mut lines = vec![look.top(title.as_deref())];
   lines.push(look.row(&format!("  {}", look.paint(t.dim, "…")), 3));
   lines.push(look.bottom(None));
   lines.extend(status_line);
@@ -302,7 +314,7 @@ pub struct Row {
 }
 
 impl Row {
-  fn push(&mut self, style: Style, text: impl Into<String>) {
+  pub fn push(&mut self, style: Style, text: impl Into<String>) {
     self.segments.push((style, text.into()));
   }
 }
@@ -478,8 +490,13 @@ mod tests {
       ..Status::default()
     };
     let status = status_line(&look(50), None, &chat, None);
-    let v =
-      super::input(&look(50), &mut input, &History::default(), Some(status));
+    let v = super::input(
+      &look(50),
+      &mut input,
+      &History::default(),
+      Some(status),
+      None,
+    );
     assert_eq!(
       v.lines,
       [
@@ -501,6 +518,7 @@ mod tests {
       &mut input,
       &History::default(),
       Some("  ".into()),
+      None,
     );
     assert_eq!(
       v.lines[1..4],
@@ -512,6 +530,43 @@ mod tests {
     );
     assert_eq!(v.cursor, Some((3, 8)));
     assert_layout(&v, 30);
+  }
+
+  #[test]
+  fn talking_to_a_helper_shows_its_name() {
+    let mut input = Input::new("");
+    let v = super::input(
+      &look(50),
+      &mut input,
+      &History::default(),
+      None,
+      Some("login"),
+    );
+    assert_eq!(
+      v.lines,
+      [
+        " ╭─ → login ────────────────────────────────────╮",
+        " │ > Message login · Esc back to main           │",
+        " ╰──────────────────────────────────────────────╯",
+      ]
+    );
+    assert_layout(&v, 50);
+    let idle = super::idle(&look(50), None, Some("login"));
+    assert_eq!(idle.lines[0], v.lines[0]);
+    // Searching the history wins the border.
+    input.search = Some(crate::tui::input::Search {
+      query: "x".into(),
+      found: None,
+      saved: Default::default(),
+    });
+    let v = super::input(
+      &look(50),
+      &mut input,
+      &History::default(),
+      None,
+      Some("login"),
+    );
+    assert!(v.lines[0].contains("search history"), "{:?}", v.lines[0]);
   }
 
   #[test]

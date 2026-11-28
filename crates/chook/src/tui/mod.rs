@@ -17,17 +17,31 @@
 //!
 //! On a very small terminal the box is drawn the old way instead, in a
 //! region right below the output that is cleared before chook prints.
+//!
+//! Under the status line, the helper panel lists the session's helper
+//! agents (see [`panel`]); it takes no rows while there are none. Its
+//! keys ([`focus`]) select a helper and open its *view*: the terminal's
+//! alternate screen, with the same footer, showing the helper's output
+//! (replayed from [`book`], then live) and sending what is typed to the
+//! helper. Leaving the view returns to the normal screen, where the main
+//! conversation is exactly as it was, scrollback included.
 
+pub mod book;
 mod cells;
+pub mod focus;
 mod history;
 pub mod input;
+pub mod panel;
 pub mod picker;
 pub mod status;
 pub mod textbox;
+mod transcript;
 pub mod view;
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,15 +54,24 @@ use crate::chat::stdout_colors;
 use crate::fun::{self, Mascot};
 use crate::trace;
 use crate::ui;
+use book::Book;
 use cells::{Cell, cells, diff_row, put_cursor};
+use focus::{Act, Focus, Routed};
 use history::History;
 use input::{Action, Input};
+use panel::{Entry, Target};
 pub use picker::{Item, Picked, Picker};
 pub use status::Status;
+use transcript::Transcript;
 use view::{Look, View};
 
 /// How often the status line is checked for changes while waiting.
 const REFRESH: Duration = Duration::from_millis(250);
+/// While a running helper is on screen (its output, its panel row), the
+/// box looks for news this often; keys are still handled at once.
+const LIVE: Duration = Duration::from_millis(50);
+/// A frame of the panel's animations.
+const PANEL_FRAME: Duration = Duration::from_millis(100);
 /// Animation speed of the mascot and the picker's spinner.
 const TICK: Duration = Duration::from_millis(80);
 /// Rows the conversation keeps above the footer, at least.
@@ -66,7 +89,8 @@ const INDEX: &str = "\x1bD";
 const SYNC_ON: &str = "\x1b[?2026h";
 const SYNC_OFF: &str = "\x1b[?2026l";
 
-/// What came out of the input box.
+/// What came out of the input box. After `Switch`, `Act` and `Ask` the
+/// text typed so far stays in the box for the next [`Tui::read`].
 #[derive(Debug, PartialEq)]
 pub enum Read {
   /// Text to send (may be empty or a command).
@@ -75,6 +99,31 @@ pub enum Read {
   Eof,
   /// Ctrl+G: edit this text in the external editor.
   Editor(String),
+  /// Show this agent (Alt+digit, Enter in the panel, Esc in a view).
+  Switch(Target),
+  /// Act on the helper in this workspace (a key in the panel).
+  Act(Act, String),
+  /// The helper in this workspace waits for an approval.
+  Ask(String),
+}
+
+/// A key pressed while the main agent works, for the chat to act on.
+#[derive(Debug, PartialEq)]
+pub enum TurnKey {
+  Switch(Target),
+  Act(Act, String),
+}
+
+/// True while the fixed footer is up: the helper panel shows the helpers,
+/// so the animated helper lines in the conversation are left out.
+static PANEL: AtomicBool = AtomicBool::new(false);
+
+/// True while a helper's view (the alternate screen) is open.
+static VIEW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the helper panel is on screen.
+pub fn panel_active() -> bool {
+  PANEL.load(Ordering::Relaxed)
 }
 
 /// What the input box asks of the chat.
@@ -128,8 +177,63 @@ struct Footer {
   /// The box has the keyboard (resizes are handled by the input loop).
   input: bool,
   /// What the footer shows while chook prints, for redrawing it after a
-  /// resize then: the status and the mascot's face.
-  idle: Option<(Status, Option<String>)>,
+  /// resize then.
+  idle: Option<Idle>,
+}
+
+/// The footer while chook prints: the status, the mascot's face, the
+/// helper the box talks to, and the panel's rows.
+#[derive(Debug, Clone)]
+struct Idle {
+  status: Status,
+  face: Option<String>,
+  to: Option<String>,
+  entries: Vec<Entry>,
+  selected: Option<usize>,
+  viewing: Target,
+}
+
+impl Idle {
+  /// The footer's lines on a terminal `columns` by `rows`.
+  fn view(&self, columns: usize, rows: usize, colors: bool) -> View {
+    let full = Look {
+      columns,
+      rows,
+      colors,
+    };
+    let panel = panel::lines(
+      &full,
+      &self.entries,
+      panel::cap(rows),
+      self.selected,
+      &self.viewing,
+      panel_anim(),
+    );
+    let look = Look {
+      columns,
+      rows: rows.saturating_sub(MIN_OUTPUT_ROWS + panel.len()),
+      colors,
+    };
+    let line = (rows >= MIN_STATUS_ROWS).then(|| {
+      view::status_line(&look, self.face.as_deref(), &self.status, None)
+    });
+    let mut v = view::idle(&look, line, self.to.as_deref());
+    v.lines.extend(panel);
+    v
+  }
+}
+
+/// The panel's animation frame, from the clock: the same between two
+/// keys typed quickly, so typing never redraws it.
+fn panel_anim() -> panel::Anim {
+  static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+  let start = *EPOCH.get_or_init(Instant::now);
+  let frame = (start.elapsed().as_millis() / PANEL_FRAME.as_millis()) as usize;
+  panel::Anim {
+    frame,
+    fun: fun::enabled(),
+    animate: crate::anim::animations_wanted(),
+  }
 }
 
 impl Footer {
@@ -152,6 +256,7 @@ impl Footer {
       make_room(k, buf);
       buf.push_str(&format!("{SAVE}\x1b[1;{}r{RESTORE}\x1b[J", rows - k));
       self.on = true;
+      PANEL.store(true, Ordering::Relaxed);
       self.cols = cols;
       self.rows = rows;
       self.height = k;
@@ -238,6 +343,7 @@ impl Footer {
       self.on = false;
       self.last.clear();
     }
+    PANEL.store(false, Ordering::Relaxed);
     buf.push_str("\x1b[?25h");
   }
 }
@@ -402,6 +508,33 @@ pub fn set_echo(on: bool) {
 #[cfg(not(unix))]
 pub fn set_echo(_on: bool) {}
 
+/// Switches the terminal's line buffering on or off. Off while the main
+/// agent works and there are helpers, so that the panel's keys arrive
+/// at once; echo stays off and Ctrl+C still stops the answer.
+#[cfg(unix)]
+fn set_canonical(on: bool) {
+  use std::os::fd::AsRawFd;
+  let fd = io::stdin().as_raw_fd();
+  // SAFETY: termios is plain data, filled in by tcgetattr on an open fd.
+  unsafe {
+    let mut t: libc::termios = std::mem::zeroed();
+    if libc::isatty(fd) != 1 || libc::tcgetattr(fd, &mut t) != 0 {
+      return;
+    }
+    if on {
+      t.c_lflag |= libc::ICANON;
+    } else {
+      t.c_lflag &= !(libc::ICANON | libc::ECHO);
+      t.c_cc[libc::VMIN] = 1;
+      t.c_cc[libc::VTIME] = 0;
+    }
+    libc::tcsetattr(fd, libc::TCSANOW, &t);
+  }
+}
+
+#[cfg(not(unix))]
+fn set_canonical(_on: bool) {}
+
 /// The next key or paste within `timeout`; None when nothing came.
 fn next_event(timeout: Duration) -> io::Result<Option<Event>> {
   if !event::poll(timeout)? {
@@ -427,6 +560,10 @@ fn install_panic_hook() {
       let _ = terminal::disable_raw_mode();
       set_echo(true);
       let mut out = io::stdout();
+      if VIEW.load(Ordering::Relaxed) {
+        // Out of a helper's view first, so the message stays readable.
+        let _ = out.write_all(b"\x1b[r\x1b[?1049l");
+      }
       let _ = out.write_all(b"\x1b7\x1b[r\x1b8\x1b[J\x1b[?25h\n");
       let _ = out.flush();
       previous(info);
@@ -454,6 +591,32 @@ pub struct Tui {
   facts: Option<fun::IdleFacts>,
   /// Redraws the footer when the terminal is resized while chook prints.
   watcher: Option<tokio::task::JoinHandle<()>>,
+  /// The session's helpers, filled in by the engine's events.
+  book: Arc<Mutex<Book>>,
+  /// The panel's selection.
+  focus: Focus,
+  /// The helper on screen, if any.
+  view: Option<HelperView>,
+  /// The main screen's footer and cursor, while a view is open.
+  main_footer: Option<(Footer, Option<(u16, u16)>)>,
+  /// Text typed before a switch, back in the box afterwards.
+  draft: Option<String>,
+  /// Keys pressed while the main agent worked, for the next box.
+  typeahead: VecDeque<Event>,
+  /// Line buffering is off for the panel keys during a turn.
+  turn_keys: bool,
+  /// A note for the status line of the next box.
+  next_hint: Option<String>,
+}
+
+/// An open helper view.
+struct HelperView {
+  workspace: String,
+  transcript: Transcript,
+  /// The last of the helper's events on screen.
+  seen: u64,
+  /// The line at the top of the view, until it is drawn.
+  intro: Option<String>,
 }
 
 /// The chat ends: the terminal gets its whole screen and its echo back.
@@ -462,6 +625,8 @@ impl Drop for Tui {
     if let Some(w) = self.watcher.take() {
       w.abort();
     }
+    let _ = self.unwatch();
+    self.turn_keys_off();
     let mut buf = String::new();
     if let Ok(mut f) = self.footer.lock() {
       f.teardown(&mut buf);
@@ -474,7 +639,7 @@ impl Drop for Tui {
 impl Tui {
   /// The input box, with history from (and saved to) `history`. Must be
   /// called inside the tokio runtime.
-  pub fn new(history: Option<PathBuf>) -> Tui {
+  pub fn new(history: Option<PathBuf>, book: Arc<Mutex<Book>>) -> Tui {
     install_panic_hook();
     let footer = Arc::new(Mutex::new(Footer::default()));
     Tui {
@@ -485,7 +650,84 @@ impl Tui {
       history_warned: false,
       mascot: fun::enabled().then(|| Mascot::new(Instant::now())),
       facts: fun::enabled().then(|| fun::IdleFacts::new(Instant::now())),
+      book,
+      focus: Focus::default(),
+      view: None,
+      main_footer: None,
+      draft: None,
+      typeahead: VecDeque::new(),
+      turn_keys: false,
+      next_hint: None,
     }
+  }
+
+  /// Says `text` in place of the status line of the next box, until a
+  /// key is pressed.
+  pub fn hint(&mut self, text: String) {
+    self.next_hint = Some(text);
+  }
+
+  /// The workspace of the helper on screen, if any.
+  pub fn viewing(&self) -> Option<&str> {
+    self.view.as_ref().map(|v| v.workspace.as_str())
+  }
+
+  fn target(&self) -> Target {
+    match &self.view {
+      Some(v) => Target::Helper(v.workspace.clone()),
+      None => Target::Main,
+    }
+  }
+
+  /// The name the helper on screen goes by.
+  fn view_name(&self) -> Option<String> {
+    let v = self.view.as_ref()?;
+    let book = self.book.lock().expect("book");
+    Some(
+      book
+        .get(&v.workspace)
+        .map_or(v.workspace.clone(), |h| h.name.clone()),
+    )
+  }
+
+  /// The status with what only the box knows: the helper on screen and
+  /// who waits for an approval.
+  fn decorate(&self, mut status: Status) -> Status {
+    let book = self.book.lock().expect("book");
+    status.viewing = self.view.as_ref().map(|v| {
+      book
+        .get(&v.workspace)
+        .map_or(v.workspace.clone(), |h| h.name.clone())
+    });
+    status.badge = if book.main_asking && self.view.is_some() {
+      Some("main asks · Alt+0".into())
+    } else {
+      book.asking().map(|(i, h)| {
+        if i < 9 {
+          format!("{} asks · Alt+{}", h.name, i + 1)
+        } else {
+          format!("{} asks", h.name)
+        }
+      })
+    };
+    status
+  }
+
+  /// The panel's rows now.
+  fn entries(&self, status: &Status) -> Vec<Entry> {
+    let book = self.book.lock().expect("book");
+    let main = panel::Main {
+      busy: status.busy,
+      asking: book.main_asking,
+    };
+    panel::entries(&book, self.viewing(), main, Instant::now())
+  }
+
+  /// Something is moving in the panel or the view, so it is redrawn more
+  /// often than the status line.
+  fn lively(&self) -> bool {
+    let book = self.book.lock().expect("book");
+    book.running() > 0 || self.view.is_some()
   }
 
   fn look(&self, rows: usize) -> Look {
@@ -559,12 +801,32 @@ impl Tui {
   /// Shows the inactive box while chook prints, and remembers it for
   /// redrawing after a resize.
   fn show_idle(&mut self, status: Status) -> io::Result<()> {
-    let rows = ui::rows();
-    let look = self.look(rows.saturating_sub(MIN_OUTPUT_ROWS));
-    let face = self.face(look.colors, &status);
-    let line = self.status_line(&look, &status, None);
-    self.footer.lock().expect("footer").idle = Some((status, face));
-    self.show(&view::idle(&look, line))
+    let status = self.decorate(status);
+    let colors = stdout_colors();
+    let idle = Idle {
+      face: self.face(colors, &status),
+      to: self.view_name(),
+      entries: self.entries(&status),
+      selected: self.focus.selected,
+      viewing: self.target(),
+      status,
+    };
+    let v = idle.view(ui::columns(), ui::rows(), colors);
+    self.footer.lock().expect("footer").idle = Some(idle);
+    self.show(&v)
+  }
+
+  /// Redraws the inactive footer (the panel moves, the status changes)
+  /// while the main agent works; only what changed is written.
+  pub fn refresh_idle(&mut self, status: Status) -> io::Result<()> {
+    let on = {
+      let f = self.footer.lock().expect("footer");
+      f.on && !f.input && f.idle.is_some()
+    };
+    if !on || !fixed_possible(ui::rows()) {
+      return Ok(());
+    }
+    self.show_idle(status)
   }
 
   /// The splash at the start: a chick hatching, under a second, skipped
@@ -609,8 +871,11 @@ impl Tui {
     Ok(kept)
   }
 
-  /// Shows the box with `prefill` in it and returns what the user did.
+  /// Shows the box with `prefill` (or the text left from a switch) in it
+  /// and returns what the user did.
   pub fn read(&mut self, prefill: &str, hooks: &Hooks) -> io::Result<Read> {
+    let draft = self.draft.take().unwrap_or_default();
+    let prefill = if prefill.is_empty() { &draft } else { prefill };
     if !fixed_possible(ui::rows()) {
       return self.read_inline(prefill, hooks);
     }
@@ -621,8 +886,14 @@ impl Tui {
       f.poke(Instant::now());
     }
     let mut input = Input::new(prefill);
+    input.hint = self.next_hint.take();
+    // The panel as last drawn, and whether the last event was typing: the
+    // frame that shows a typed key keeps the panel as it was, so that it
+    // costs exactly the key's cells; the panel catches up a moment later.
+    let mut last_panel: Option<(usize, usize, Vec<String>)> = None;
+    let mut typed = false;
     let read = loop {
-      if (hooks.pending)() {
+      if self.view.is_none() && (hooks.pending)() {
         // Finished helpers: printed above the footer, at the cursor.
         drop(raw.take());
         (hooks.print_pending)();
@@ -630,16 +901,39 @@ impl Tui {
       }
       let rows = ui::rows();
       if !fixed_possible(rows) {
-        // Too small now: inline from here on.
+        // Too small now: inline from here on (a view cannot stay).
+        if self.view.is_some() {
+          break Read::Switch(Target::Main);
+        }
         self.suspend()?;
         drop(raw.take());
         return self.read_inline(input.text.text(), hooks);
       }
-      let look = self.look(rows.saturating_sub(MIN_OUTPUT_ROWS));
-      let status = (hooks.status)();
+      let status = self.decorate((hooks.status)());
+      let entries = self.entries(&status);
+      self.focus.clamp(entries.len());
+      let full = self.look(rows);
+      let viewing = self.target();
+      let size = (full.columns, rows);
+      let panel = match last_panel.take() {
+        Some((c, r, lines)) if typed && (c, r) == size => lines,
+        _ => panel::lines(
+          &full,
+          &entries,
+          panel::cap(rows),
+          self.focus.selected,
+          &viewing,
+          panel_anim(),
+        ),
+      };
+      last_panel = Some((size.0, size.1, panel.clone()));
+      typed = false;
+      let look = self.look(rows.saturating_sub(MIN_OUTPUT_ROWS + panel.len()));
       let now = Instant::now();
-      let quiet =
-        !input.text.is_empty() || input.search.is_some() || status.helpers > 0;
+      let quiet = !input.text.is_empty()
+        || input.search.is_some()
+        || status.helpers > 0
+        || self.view.is_some();
       let fact = self.facts.as_mut().and_then(|f| f.tick(now, quiet));
       let hint = match (input.hint.as_deref(), fact) {
         (Some(note), _) => Some(view::Hint::Note(note)),
@@ -647,13 +941,31 @@ impl Tui {
         (None, None) => None,
       };
       let line = self.status_line(&look, &status, hint);
-      let view = view::input(&look, &mut input, &self.history, line);
+      let to = self.view_name();
+      let mut view =
+        view::input(&look, &mut input, &self.history, line, to.as_deref());
+      view.lines.extend(panel);
       self.show(&view)?;
+      self.follow_view()?;
+      // A helper's approval request: asked above the box, after the
+      // view (if one is open) shows what led to it.
+      let asking = {
+        let book = self.book.lock().expect("book");
+        book.unasked().map(|h| h.workspace.clone())
+      };
+      if let Some(ws) = asking {
+        break Read::Ask(ws);
+      }
       let wait = match &self.mascot {
         Some(m) if m.animating(Instant::now()) => TICK,
+        _ if self.lively() => LIVE,
         _ => REFRESH,
       };
-      let Some(event) = next_event(wait)? else {
+      let event = match self.typeahead.pop_front() {
+        Some(e) => Some(e),
+        None => next_event(wait)?,
+      };
+      let Some(event) = event else {
         continue;
       };
       if let Some(m) = &mut self.mascot {
@@ -664,9 +976,44 @@ impl Tui {
       }
       let action = match event {
         Event::Key(key) => {
-          input.key(key, &mut self.history, hooks.complete, hooks.sendable)
+          let box_idle = input.text.is_empty()
+            && input.completion.is_none()
+            && input.search.is_none();
+          let viewing = self.view.is_some();
+          match focus::route(key, &mut self.focus, &entries, viewing, box_idle)
+          {
+            Routed::Input => {
+              typed = true;
+              input.key(key, &mut self.history, hooks.complete, hooks.sendable)
+            }
+            Routed::Done => Action::None,
+            Routed::Hint(text) => {
+              input.hint = Some(text);
+              Action::None
+            }
+            Routed::Switch(target) if target == self.target() => {
+              input.hint = Some("on screen already".into());
+              Action::None
+            }
+            Routed::Switch(target) => {
+              self.draft = Some(input.text.text().to_string());
+              break Read::Switch(target);
+            }
+            Routed::Act(Act::Rename, ws) => {
+              let book = self.book.lock().expect("book");
+              let name = book.get(&ws).map_or(ws.clone(), |h| h.name.clone());
+              input.text.set(&format!("/nick {name} "));
+              input.hint = Some(format!("type the new name for {name}"));
+              Action::None
+            }
+            Routed::Act(act, ws) => {
+              self.draft = Some(input.text.text().to_string());
+              break Read::Act(act, ws);
+            }
+          }
         }
         Event::Paste(text) => {
+          self.focus.selected = None;
           input.paste(&text, &mut self.history);
           Action::None
         }
@@ -677,6 +1024,8 @@ impl Tui {
         Action::None => {}
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Submit(text) => break Read::Line(text),
+        // In a view, Ctrl+D goes back to the main agent.
+        Action::Eof if self.view.is_some() => break Read::Switch(Target::Main),
         Action::Eof => break Read::Eof,
         Action::Editor(text) => break Read::Editor(text),
         Action::ClearScreen => {
@@ -693,12 +1042,202 @@ impl Tui {
     match &read {
       Read::Line(_) => self.show_idle((hooks.status)())?,
       Read::Eof | Read::Editor(_) => self.suspend()?,
+      Read::Switch(_) | Read::Act(..) | Read::Ask(_) => {
+        if self.draft.is_none() {
+          self.draft = Some(input.text.text().to_string());
+        }
+        self.show_idle((hooks.status)())?;
+      }
     }
     self.footer.lock().expect("footer").input = false;
     emit("\x1b[?25h")?;
     drop(raw.take());
     self.remember(&read);
     Ok(read)
+  }
+
+  /// Draws what the helper on screen did since the last look, at the end
+  /// of its output.
+  fn follow_view(&mut self) -> io::Result<()> {
+    let Some(v) = &mut self.view else {
+      return Ok(());
+    };
+    let (events, seq, lost) = {
+      let book = self.book.lock().expect("book");
+      match book.get(&v.workspace) {
+        Some(h) => h.events_after(v.seen),
+        None => (Vec::new(), v.seen, false),
+      }
+    };
+    let mut text = String::new();
+    if let Some(intro) = v.intro.take() {
+      text.push_str(&v.transcript.note(&intro));
+    }
+    if lost {
+      text.push_str(&v.transcript.note("… earlier output was not kept"));
+    }
+    for e in &events {
+      text.push_str(&v.transcript.event(e));
+    }
+    v.seen = seq;
+    if text.is_empty() {
+      return Ok(());
+    }
+    emit(&transcript::crlf(&text))
+  }
+
+  /// Opens the view of the helper in `workspace` (or switches to it from
+  /// another one): the alternate screen with its output so far, then
+  /// live. False when the terminal is too small for it.
+  pub fn watch(&mut self, workspace: &str) -> io::Result<bool> {
+    if !fixed_possible(ui::rows()) {
+      return Ok(false);
+    }
+    let mut buf = String::new();
+    if self.view.is_none() {
+      crate::anim::pause();
+      // Where the main output ends, for the way back (see `unwatch`).
+      let cursor = crossterm::cursor::position().ok();
+      let main = std::mem::take(&mut *self.footer.lock().expect("footer"));
+      self.main_footer = Some((main, cursor));
+      buf.push_str("\x1b[?1049h");
+      VIEW.store(true, Ordering::Relaxed);
+    } else {
+      *self.footer.lock().expect("footer") = Footer::default();
+      buf.push_str("\x1b[r");
+    }
+    buf.push_str("\x1b[H\x1b[2J");
+    emit(&buf)?;
+    self.start_view(workspace);
+    Ok(true)
+  }
+
+  fn start_view(&mut self, workspace: &str) {
+    let (name, model) = {
+      let book = self.book.lock().expect("book");
+      match book.get(workspace) {
+        Some(h) => (h.name.clone(), h.model.clone()),
+        None => (workspace.to_string(), None),
+      }
+    };
+    let mut intro = format!("watching {name}");
+    if name != workspace {
+      intro.push_str(&format!(" ({workspace})"));
+    }
+    if let Some(m) = model {
+      intro.push_str(&format!(" · {m}"));
+    }
+    intro.push_str(" · type to message it · Esc or Alt+0 back to main");
+    self.view = Some(HelperView {
+      workspace: workspace.to_string(),
+      transcript: Transcript::new(ui::columns(), stdout_colors()),
+      seen: 0,
+      intro: Some(intro),
+    });
+    self.focus = Focus::default();
+  }
+
+  /// Draws the open view again from the start, e.g. after the editor
+  /// (which may have left the alternate screen).
+  pub fn redraw_view(&mut self) -> io::Result<()> {
+    let Some(ws) = self.view.as_ref().map(|v| v.workspace.clone()) else {
+      return Ok(());
+    };
+    *self.footer.lock().expect("footer") = Footer::default();
+    emit("\x1b[?1049h\x1b[r\x1b[H\x1b[2J")?;
+    self.start_view(&ws);
+    Ok(())
+  }
+
+  /// Closes the helper's view: back to the main screen, where the
+  /// conversation is as it was, and its footer is drawn again.
+  pub fn unwatch(&mut self) -> io::Result<()> {
+    if self.view.take().is_none() {
+      return Ok(());
+    }
+    let (main, cursor) = self.main_footer.take().unwrap_or_default();
+    let mut buf = String::from("\x1b[r\x1b[?1049l");
+    {
+      let mut f = self.footer.lock().expect("footer");
+      *f = main;
+      let same_size = f.cols == ui::columns() && f.rows == ui::rows();
+      if f.on && same_size {
+        // Terminals differ in whether leaving the alternate screen puts
+        // the cursor back; this does, and sets the region again.
+        if let Some((col, row)) = cursor {
+          buf.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+        }
+        buf.push_str(&format!("{SAVE}\x1b[1;{}r{RESTORE}", f.rows - f.height));
+        f.last.clear();
+      }
+    }
+    emit(&buf)?;
+    VIEW.store(false, Ordering::Relaxed);
+    crate::anim::resume();
+    self.focus = Focus::default();
+    Ok(())
+  }
+
+  /// Prints `text` into the open view (a note of the chat about the
+  /// helper), or does nothing without one.
+  pub fn view_note(&mut self, text: &str) -> io::Result<()> {
+    let Some(v) = &mut self.view else {
+      return Ok(());
+    };
+    let out = v.transcript.note(text);
+    emit(&transcript::crlf(&out))
+  }
+
+  /// While the main agent works: the panel keys (the others are kept for
+  /// the box). Only with helpers and the fixed footer; the first call
+  /// switches the terminal's line buffering off, [`Tui::turn_keys_off`]
+  /// back on.
+  pub fn turn_key(&mut self) -> Option<TurnKey> {
+    if self.book.lock().expect("book").is_empty() {
+      return None;
+    }
+    let on = self.footer.lock().expect("footer").on;
+    if !on || !std::io::IsTerminal::is_terminal(&io::stdin()) {
+      return None;
+    }
+    if !self.turn_keys {
+      set_canonical(false);
+      self.turn_keys = true;
+    }
+    let status = Status::default();
+    while let Ok(Some(event)) = next_event(Duration::ZERO) {
+      let Event::Key(key) = event else {
+        if let Event::Paste(_) = event {
+          self.typeahead.push_back(event);
+        }
+        continue;
+      };
+      let entries = self.entries(&status);
+      let idle = self.typeahead.is_empty();
+      match focus::route(key, &mut self.focus, &entries, false, idle) {
+        Routed::Switch(Target::Helper(ws)) => {
+          return Some(TurnKey::Switch(Target::Helper(ws)));
+        }
+        Routed::Act(act, ws) => return Some(TurnKey::Act(act, ws)),
+        Routed::Input => {
+          let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
+          let stop =
+            ctrl && matches!(key.code, event::KeyCode::Char('c' | 'd'));
+          if !stop {
+            self.typeahead.push_back(Event::Key(key));
+          }
+        }
+        Routed::Switch(Target::Main) | Routed::Done | Routed::Hint(_) => {}
+      }
+    }
+    None
+  }
+
+  /// The end of a turn: line buffering as before.
+  pub fn turn_keys_off(&mut self) {
+    if std::mem::take(&mut self.turn_keys) {
+      set_canonical(true);
+    }
   }
 
   fn remember(&mut self, read: &Read) {
@@ -797,6 +1336,14 @@ impl Tui {
     let mut input = Input::new(prefill);
     let mut last = String::new();
     let read = loop {
+      let asking = {
+        let book = self.book.lock().expect("book");
+        book.unasked().map(|h| h.workspace.clone())
+      };
+      if let Some(ws) = asking {
+        self.draft = Some(input.text.text().to_string());
+        break Read::Ask(ws);
+      }
       if (hooks.pending)() {
         self.region.clear(&mut out)?;
         drop(raw.take());
@@ -807,7 +1354,7 @@ impl Tui {
       let look = self.look(ui::rows());
       let hint = input.hint.as_deref().map(view::Hint::Note);
       let line = self.status_line(&look, &(hooks.status)(), hint);
-      let mut view = view::input(&look, &mut input, &self.history, line);
+      let mut view = view::input(&look, &mut input, &self.history, line, None);
       if view.lines.len() >= ui::rows() {
         view.lines.truncate(ui::rows().saturating_sub(1).max(1));
       }
@@ -916,22 +1463,15 @@ fn watch_resizes(
         if !f.on || f.input {
           continue;
         }
-        let Some((status, face)) = f.idle.clone() else {
+        let Some(idle) = f.idle.clone() else {
           continue;
         };
-        let rows = ui::rows();
-        let look = Look {
-          columns: ui::columns(),
-          rows: rows.saturating_sub(MIN_OUTPUT_ROWS),
-          colors: stdout_colors(),
-        };
-        let line = (rows >= MIN_STATUS_ROWS)
-          .then(|| view::status_line(&look, face.as_deref(), &status, None));
-        let v = view::idle(&look, line);
+        let (columns, rows) = (ui::columns(), ui::rows());
+        let v = idle.view(columns, rows, stdout_colors());
         if !fixed_possible(rows) {
           f.teardown(&mut buf);
         } else {
-          f.layout(v.lines.len(), look.columns, rows, &mut buf);
+          f.layout(v.lines.len(), columns, rows, &mut buf);
           f.paint(&v.lines, None, &mut buf);
         }
       }
@@ -1018,6 +1558,97 @@ mod tests {
     f.layout(4, 60, 30, &mut buf);
     assert!(buf.starts_with("\x1b7\x1b[r\x1b8\x1b[J\x1bD"), "{buf:?}");
     assert!(buf.contains("\x1b[1;26r"), "{buf:?}");
+  }
+
+  fn idle_with(helpers: &[&str]) -> Idle {
+    let mut b = Book::default();
+    let now = Instant::now();
+    for h in helpers {
+      let ws = format!("app-{h}");
+      b.update(h, &ws, chook_protocol::HelperState::Running, None, now);
+    }
+    Idle {
+      status: Status {
+        model: "m".into(),
+        mode: "ask".into(),
+        ..Status::default()
+      },
+      face: None,
+      to: None,
+      entries: panel::entries(&b, None, panel::Main::default(), now),
+      selected: None,
+      viewing: Target::Main,
+    }
+  }
+
+  #[test]
+  fn the_panel_sits_under_the_status_line_and_collapses() {
+    let none = idle_with(&[]).view(60, 24, false);
+    assert_eq!(none.lines.len(), 4, "box and status only: {:?}", none.lines);
+    let two = idle_with(&["login", "docs"]).view(60, 24, false);
+    assert_eq!(two.lines.len(), 6);
+    assert!(two.lines[2].starts_with(" ╰"), "{:?}", two.lines);
+    assert!(two.lines[3].contains("m · ask"), "{:?}", two.lines);
+    assert!(two.lines[4].contains("1 ● login"), "{:?}", two.lines);
+    assert!(two.lines[5].contains("2 ● docs"), "{:?}", two.lines);
+  }
+
+  #[test]
+  fn short_terminals_cap_the_panel_and_keep_the_box() {
+    let names: Vec<String> = (0..9).map(|i| format!("h{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let idle = idle_with(&refs);
+    for (rows, panel_rows, status) in [
+      (40, 6, true),
+      (24, 6, true),
+      (14, 5, true),
+      (12, 3, false),
+      (10, 1, false),
+    ] {
+      let v = idle.view(60, rows, false);
+      let want = 3 + usize::from(status) + panel_rows;
+      assert_eq!(v.lines.len(), want, "{rows} rows: {:?}", v.lines);
+      assert!(v.lines.len() + MIN_OUTPUT_ROWS <= rows, "{rows} rows");
+      let last = v.lines.last().unwrap();
+      assert!(last.contains("more"), "{rows} rows: {last:?}");
+    }
+  }
+
+  #[test]
+  fn a_resize_lays_the_panel_out_again() {
+    let idle = idle_with(&["日本語の助っ人", "docs"]);
+    for cols in [120, 80, 50, 30, 20] {
+      let v = idle.view(cols, 24, false);
+      for line in &v.lines {
+        assert!(crate::wrap::width(line) < cols, "{cols}: {line:?}");
+      }
+    }
+    // The footer itself starts over at the new size.
+    let mut f = Footer::default();
+    let mut buf = String::new();
+    let v = idle.view(80, 24, false);
+    f.layout(v.lines.len(), 80, 24, &mut buf);
+    f.paint(&v.lines, None, &mut buf);
+    buf.clear();
+    let v = idle.view(50, 30, false);
+    f.layout(v.lines.len(), 50, 30, &mut buf);
+    assert!(buf.starts_with("\x1b7\x1b[r\x1b8\x1b[J"), "{buf:?}");
+    assert!(buf.contains(&format!("\x1b[1;{}r", 30 - v.lines.len())));
+  }
+
+  #[test]
+  fn the_panel_adds_nothing_to_a_key() {
+    let idle = idle_with(&["login", "docs", "tests"]);
+    let mut lines = idle.view(80, 24, false).lines;
+    let mut f = Footer::default();
+    let mut buf = String::new();
+    f.layout(lines.len(), 80, 24, &mut buf);
+    f.paint(&lines, Some((1, 6)), &mut buf);
+    buf.clear();
+    lines[1] = lines[1].replacen("…", "h", 1);
+    f.paint(&lines, Some((1, 7)), &mut buf);
+    assert!(!buf.contains("2026"), "one row: {buf:?}");
+    assert!(buf.len() < 60, "{} bytes: {buf:?}", buf.len());
   }
 
   #[test]

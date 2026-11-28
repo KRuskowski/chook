@@ -211,6 +211,12 @@ pub mod method {
   /// [`crate::HelperEventsParams`] → [`crate::HelperEvents`]: the last
   /// events of a helper.
   pub const HELPERS_EVENTS: &str = "helpers/events";
+  /// [`crate::HelperApprovalParams`] → `{}`: answers a helper's approval
+  /// request (needs `helper_approvals` in `initialize`).
+  pub const HELPERS_APPROVE: &str = "helpers/approve";
+  /// [`crate::HelperRenameParams`] → [`crate::Changed`]: gives a helper
+  /// of this session a new short name.
+  pub const HELPERS_RENAME: &str = "helpers/rename";
   /// [`crate::MemoryListParams`] → [`crate::MemoryList`]: the facts the
   /// session sees, with its regions.
   pub const MEMORY_LIST: &str = "memory/list";
@@ -236,7 +242,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 28] = [
+  pub const ALL: [&str; 30] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -258,6 +264,8 @@ pub mod method {
     HELPERS_MERGE,
     HELPERS_DROP,
     HELPERS_EVENTS,
+    HELPERS_APPROVE,
+    HELPERS_RENAME,
     MEMORY_LIST,
     MEMORY_RECALL,
     MEMORY_GET,
@@ -803,6 +811,12 @@ pub struct InitializeParams {
   /// says false and gets its answer without that request.
   #[serde(default = "yes")]
   pub list_models: bool,
+  /// The client shows the approval requests of helper agents (the
+  /// `approval_requested` events inside `helper` events) and answers them
+  /// with `helpers/approve`. Without it the engine answers them
+  /// `unavailable` itself.
+  #[serde(default)]
+  pub helper_approvals: bool,
 }
 
 fn yes() -> bool {
@@ -842,6 +856,11 @@ pub struct Capabilities {
   pub helpers: bool,
   /// Reasoning deltas are sent (the session asks for reasoning).
   pub reasoning: bool,
+  /// Helpers' approval requests go to this client (it asked for them
+  /// with `helper_approvals` in `initialize`) and are answered with
+  /// `helpers/approve`.
+  #[serde(default)]
+  pub helper_approvals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1024,6 +1043,33 @@ pub struct HelperEventsParams {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct HelperEvents {
   pub events: Vec<Event>,
+}
+
+/// The answer to a helper's approval request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HelperApprovalParams {
+  /// Short name or workspace name of the helper that asks.
+  pub name: String,
+  /// The `id` of the helper's `approval_requested`.
+  pub id: u64,
+  /// `permanent` is not taken: a helper's rule would go to the user's
+  /// config without the user seeing it written.
+  pub decision: Decision,
+  /// For `no` and `decline`: why, for the helper's model.
+  #[serde(default)]
+  pub reason: Option<String>,
+}
+
+/// A new short name for a helper of this session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HelperRenameParams {
+  /// Short name or workspace name.
+  pub name: String,
+  /// Lower-case letters, digits and dashes, starting with a letter, at
+  /// most 24 characters; not used by another helper of the session.
+  pub new_name: String,
 }
 
 // The memory.
@@ -1326,6 +1372,8 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("helper-message-params.json", one::<HelperMessageParams>()),
     ("helper-events-params.json", one::<HelperEventsParams>()),
     ("helper-events.json", one::<HelperEvents>()),
+    ("helper-approval-params.json", one::<HelperApprovalParams>()),
+    ("helper-rename-params.json", one::<HelperRenameParams>()),
     ("memory-list-params.json", one::<MemoryListParams>()),
     ("memory-list.json", one::<MemoryList>()),
     ("memory-recall-params.json", one::<MemoryRecallParams>()),

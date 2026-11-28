@@ -105,6 +105,10 @@ struct Shared {
   helpers_error: Option<String>,
   /// Recent events of each helper, by workspace name.
   helper_log: Mutex<HashMap<String, VecDeque<Event>>>,
+  /// The client answers the helpers' approval requests.
+  helper_approvals: AtomicBool,
+  /// Helpers' approval requests waiting for the client: workspace, id.
+  helper_asks: Mutex<std::collections::HashSet<(String, u64)>>,
   /// The persistent memory and instruction files, with the file tools.
   memory: Option<Arc<SessionMemory>>,
   busy: AtomicBool,
@@ -153,6 +157,8 @@ impl Engine {
       helpers,
       helpers_error,
       helper_log: Mutex::new(HashMap::new()),
+      helper_approvals: AtomicBool::new(false),
+      helper_asks: Mutex::new(std::collections::HashSet::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
@@ -607,6 +613,51 @@ impl Engine {
     self.helpers()?.message(name, text)
   }
 
+  /// Whether the client shows the helpers' approval requests (inside
+  /// `helper` events) and answers them with
+  /// [`Engine::answer_helper_approval`]. Off by default: the engine then
+  /// answers them `unavailable` itself.
+  pub fn set_helper_approvals(&self, on: bool) {
+    self.shared.helper_approvals.store(on, Ordering::SeqCst);
+  }
+
+  /// Answers the approval request `id` of the helper `name`. `permanent`
+  /// is refused: the rule would be written without the user seeing it.
+  pub fn answer_helper_approval(
+    &self,
+    name: &str,
+    id: u64,
+    decision: Decision,
+    reason: Option<String>,
+  ) -> Result<()> {
+    let helpers = self.helpers()?;
+    if decision == Decision::Permanent {
+      bail!("a helper cannot add permanent rules; answer yes or session");
+    }
+    let workspace = helpers.resolve(name);
+    let key = (workspace.clone(), id);
+    if !self
+      .shared
+      .helper_asks
+      .lock()
+      .expect("helper asks")
+      .remove(&key)
+    {
+      bail!("helper `{name}` is not waiting for approval request {id}");
+    }
+    helpers.answer_approval(&workspace, id, decision, reason)
+  }
+
+  /// Gives a helper of this session a new short name; the old one keeps
+  /// working for the model.
+  pub fn rename_helper(&self, name: &str, new_name: &str) -> Result<Changed> {
+    let (workspace, old) = self.helpers()?.rename(name, new_name)?;
+    let was = old.unwrap_or(workspace);
+    Ok(Changed::note(format!(
+      "helper {was} is now called {new_name}"
+    )))
+  }
+
   /// Stops a queued or running helper; its changes so far are committed
   /// in its workspace.
   pub fn cancel_helper(&self, name: &str) -> Result<()> {
@@ -829,15 +880,44 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
     } = &event
       && let Some(shared) = shared.upgrade()
     {
-      let mut log = shared.helper_log.lock().expect("helper log");
-      let list = log.entry(workspace.clone()).or_default();
-      if list.len() >= HELPER_LOG {
-        list.pop_front();
+      {
+        let mut log = shared.helper_log.lock().expect("helper log");
+        let list = log.entry(workspace.clone()).or_default();
+        if list.len() >= HELPER_LOG {
+          list.pop_front();
+        }
+        list.push_back((**event).clone());
       }
-      list.push_back((**event).clone());
+      helper_approval(&shared, workspace, event);
     }
     sink(event);
   })
+}
+
+/// Keeps track of a helper's approval request, or answers it
+/// `unavailable` when the client does not ask the user for helpers.
+fn helper_approval(shared: &Shared, workspace: &str, event: &Event) {
+  match event {
+    Event::ApprovalRequested(r) => {
+      if shared.helper_approvals.load(Ordering::SeqCst) {
+        let key = (workspace.to_string(), r.id);
+        shared.helper_asks.lock().expect("helper asks").insert(key);
+      } else if let Some(helpers) = shared.helpers.clone() {
+        // This runs on the thread that reads the supervisor's output,
+        // which the supervisor's reply has to come through.
+        let (workspace, id) = (workspace.to_string(), r.id);
+        std::thread::spawn(move || {
+          let unavailable = Decision::Unavailable;
+          let _ = helpers.answer_approval(&workspace, id, unavailable, None);
+        });
+      }
+    }
+    Event::ApprovalResolved { id, .. } => {
+      let key = (workspace.to_string(), *id);
+      shared.helper_asks.lock().expect("helper asks").remove(&key);
+    }
+    _ => {}
+  }
 }
 
 /// The file tools' way of asking: an `approval_requested` event, then

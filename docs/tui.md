@@ -1,0 +1,116 @@
+# The chat's screen
+
+How chook's interactive chat lays out the terminal, which keys it understands, and how you watch and talk to [helper agents](subagents.md) from it. For the commands, `/help` in the chat lists them all.
+
+## Layout
+
+Everything below the conversation is pinned to the bottom of the window, in this order:
+
+```
+ › hatch a helper that reviews the login                      the conversation:
+                                                              scrolls up, into the
+ ● hatched proj-login                                         terminal's scrollback
+
+ ● login is on it, in its own copy of the project.
+
+ ╭──────────────────────────────────────────────────────────╮  the input box
+ │ > Ask anything · /help for commands                      │
+ ╰──────────────────────────────────────────────────────────╯
+  (•> gemini · ▂▄▆ high · work · auto-edit · chicks: 1 · session $0.0021   status and usage
+   1 ● login  (•> Pecking · reading src/auth.rs     4.1k tok $0.0031  41s  helper panel
+```
+
+- **The conversation** uses the rest of the window. Lines that leave its top go into the terminal's own scrollback, so nothing printed ever disappears, and you scroll back with your terminal as usual.
+- **The input box** grows with long text (up to ten rows) and scrolls inside after that. While chook works it shows a dim `…`.
+- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent, and the tokens and time of the last answer. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
+- **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a dot in the colour of its state, its short name, what it does right now (a silly verb while it waits for its model, the file it reads, `asks: apply? edit_file a.rs` when it needs your yes, or `done`, `failed`, `merged`), its tokens and cost so far, and how long it has run. With the poultry on, a little chick pecks in front of every running helper. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
+
+On a window shorter than 10 rows the box is drawn right under the conversation instead, without the panel; from 14 rows on there is a status line.
+
+The colours come from the active theme (`/theme`): psychotropic by default, or ocean, solarized and github. With `NO_COLOR` set everything is plain text. When the output is not a terminal there is no box, no status line and no panel; chook prints exactly what it did before.
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| Enter | send |
+| Alt+Enter, Shift+Enter, Ctrl+J | new line (Shift+Enter where the terminal tells it from Enter) |
+| Tab, Shift+Tab | complete commands and model names; without completions, Shift+Tab switches the mode |
+| Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
+| Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
+| Ctrl+C | empty the box, or stop an answer |
+| Ctrl+L | clear the screen |
+| Ctrl+D | leave (in a helper's view: back to the main agent) |
+| **Alt+Down**, Ctrl+Down | into the helper panel, then down a row |
+| **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
+| **Alt+1** … **Alt+9** | watch helper 1 to 9 |
+| **Alt+0** | back to the main agent |
+| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent |
+
+While a row of the panel is highlighted:
+
+| Key | What it does |
+|---|---|
+| Up, Down | move |
+| Enter | watch that helper (on the `main` row: back to the main agent) |
+| 1 … 9, 0 | watch that helper, or the main agent |
+| c | cancel the helper: it stops, and what it changed so far stays in its workspace |
+| m | merge: shows its changes and asks, like `/merge` |
+| d | drop: deletes its workspace, after asking, like `/drop` |
+| r | rename: puts `/nick NAME ` into the box for the new name |
+| any other key | back to the box, where the key is typed |
+
+These keys work in xterm, kitty, GNOME Terminal, Konsole, WezTerm, Alacritty, tmux and Windows Terminal, which send Alt+arrow and Ctrl+arrow as their own key codes and Alt+digit as Escape followed by the digit. On macOS, Terminal and iTerm2 need "Use Option as Meta key" (Terminal) or "Esc+" for the Option key (iTerm2) for the Alt keys; Ctrl+Up and Ctrl+Down work there only when Mission Control does not take them. Up and Down without a modifier always stay with the box's history.
+
+The panel keys also work while the main agent is busy, for example while it waits for its helpers: you can watch a helper, talk to it, and come back without stopping the main agent. `c` works at once then; `m`, `d` and `r` are done as soon as the answer is complete.
+
+## Watching a helper
+
+Alt+1 (or Enter on its row, or `/watch login`) opens a helper's *view*. It takes over the window like a full-screen program does (the terminal's alternate screen) and shows:
+
+- a first line with the helper's name, workspace and model,
+- everything the helper did so far: its task, its answers, the files it read and changed, each of its turns with tokens, cost and time,
+- and then, live, what it does next.
+
+The input box keeps its place at the bottom, with `→ login` in its frame: what you type goes to that helper (as `helpers/send` does for programs), and it answers in a turn of its own after what it is doing now. The status line starts with `watching login`, the panel marks the helper you watch with `▸` and gets a `main` row at the top, so you always see whether the main agent is working, waiting for you, or asking for an approval (then the status line says `main asks · Alt+0`).
+
+Esc on an empty box, Alt+0, Ctrl+D or `/main` go back. The window then shows the main conversation exactly as you left it, scrollback included; whatever the main agent did meanwhile follows below it. Alt+1 to Alt+9 switch straight from one helper to another.
+
+What a helper's view shows is kept in the chat for its last 3000 events (answers are joined into whole texts when it gets full, so long answers stay complete). It is gone when chook ends; the helper's own conversation and log stay in its workspace (see [subagents.md](subagents.md#workspaces)).
+
+In a helper's view these commands work: `/main`, `/watch NAME`, `/helpers`, `/cancel NAME`, `/nick NAME NEW`, `/merge NAME` and `/drop NAME` (these two go back to the main conversation first, so their question and outcome stay in it; while the main agent is busy they have to wait for its answer), `/help`. Other commands answer that they belong to the main conversation. Ctrl+G works as usual, except while the main agent is busy: the editor belongs to the session the main agent is using, so the status line says to try again once its answer is done, and your text stays in the box.
+
+## Helpers that ask
+
+A helper works with `--yes`, so it asks only where an `ask` rule in your settings says so (for example `ask = ["edit:Cargo.toml"]`, see [permissions.md](permissions.md)). Such a question now comes to you: its row in the panel shows `◆ asks: apply? edit_file Cargo.toml`, and the status line `login asks · Alt+1`.
+
+- While you are at the box (in the main conversation or in any helper's view), chook asks right away, in the usual way, with the helper's name in front of the change: `● login · edit_file Cargo.toml`, the diff, and `apply? [y/s/p/n/d/q]`.
+- While the main agent works, the question waits until you open the helper's view (Alt+1), or until the answer is complete.
+
+`y`, `s`, `n`, `d` and `q` mean what they always mean, for that helper's session. `p` would write a rule into your settings file on behalf of a helper; chook does not do that, and allows the change for the rest of the helper's session instead. A helper waits for your answer until its time limit (`subagent_timeout`).
+
+## Commands for helpers
+
+| Command | What it does |
+|---|---|
+| `/helpers` | this session's helpers: number, name, state, what they do, tokens, cost, time |
+| `/watch NAME` | open a helper's view |
+| `/main` | back to the main agent |
+| `/cancel NAME` | stop a helper; what it changed so far stays in its workspace |
+| `/nick NAME NEW` | give a helper a new short name (the model may keep using the old one) |
+| `/merge NAME` | review a helper's changes and merge them |
+| `/drop NAME` | delete a helper's workspace (asks first) |
+| `/agents` | all helper workspaces of the project, also from earlier sessions |
+
+Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
+
+## How it is drawn
+
+For people working on chook: `crates/chook/src/tui/`.
+
+- The conversation is the terminal's scroll region (DECSTBM); the footer (box, status line, panel) is drawn below it with absolute positions, inside save and restore of the cursor, so it can be redrawn at any time, even while an answer streams in, without moving the output. The terminal's cursor stays at the end of the output; the box's cursor is a reversed cell.
+- The footer is a grid of cells, and only cells that changed are written (`cells.rs`). Typing a letter costs a few dozen bytes; the panel adds nothing to that, because its animation frame comes from the clock (a new frame every 100 ms) and not from the key.
+- `book.rs` keeps the helpers' state and a bounded buffer of each helper's events, filled by the engine's event sink from any thread; `panel.rs` lays out the rows (height, the `+N more` row, the window that follows the selection, widths by `unicode-width`); `focus.rs` decides what a key does; `transcript.rs` turns a helper's events into the text of its view, the way the main chat prints them.
+- A helper's view is the alternate screen (`ESC [?1049h`) with a footer of its own. Leaving it (`ESC [?1049l`) brings back the main screen as the terminal kept it; chook then puts the cursor back where the main output ended and sets the scroll region again, because terminals differ in whether they restore the cursor themselves. While the view is open, the main conversation's spinners are paused (they keep ticking without drawing) and its events wait in their queue.
+- While the main agent works and there are helpers, the terminal's line buffering is off (echo stays off and Ctrl+C still stops the answer), so the panel keys arrive at once; other keys typed meanwhile are kept and land in the box afterwards, as before.
+- A terminal resize redraws the footer at once, also while chook prints and in a helper's view.

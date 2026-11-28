@@ -1,0 +1,77 @@
+{
+  "$defs": {
+    "Decision": {
+      "description": "The answer to an approval request. The short forms are what the\nterminal UI's prompt takes and are accepted as well.",
+      "oneOf": [
+        {
+          "const": "yes",
+          "description": "`y`: yes, this once.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "`s`: yes, and to this kind of call on this file for the session.",
+          "type": "string"
+        },
+        {
+          "const": "permanent",
+          "description": "`p`: yes, and add a permanent rule to the user's config file.",
+          "type": "string"
+        },
+        {
+          "const": "no",
+          "description": "`n`: no (a reason may come along).",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "`d`: no, and tell the model why (the reason).",
+          "type": "string"
+        },
+        {
+          "const": "quit",
+          "description": "`q`: no, and stop the whole turn.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "Nobody can be asked (no terminal, no user at the client). The model\nis told that the user has to allow such changes beforehand.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to a helper's approval request.",
+  "properties": {
+    "decision": {
+      "$ref": "#/$defs/Decision",
+      "description": "`permanent` is not taken: a helper's rule would go to the user's\nconfig without the user seeing it written."
+    },
+    "id": {
+      "description": "The `id` of the helper's `approval_requested`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "name": {
+      "description": "Short name or workspace name of the helper that asks.",
+      "type": "string"
+    },
+    "reason": {
+      "default": null,
+      "description": "For `no` and `decline`: why, for the helper's model.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "name",
+    "id",
+    "decision"
+  ],
+  "title": "HelperApprovalParams",
+  "type": "object"
+}
