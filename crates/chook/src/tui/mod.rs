@@ -899,13 +899,6 @@ impl Tui {
         (hooks.print_pending)();
         raw = Some(Raw::enter()?);
       }
-      let asking = {
-        let book = self.book.lock().expect("book");
-        book.unasked().map(|h| h.workspace.clone())
-      };
-      if let Some(ws) = asking {
-        break Read::Ask(ws);
-      }
       let rows = ui::rows();
       if !fixed_possible(rows) {
         // Too small now: inline from here on (a view cannot stay).
@@ -954,6 +947,15 @@ impl Tui {
       view.lines.extend(panel);
       self.show(&view)?;
       self.follow_view()?;
+      // A helper's approval request: asked above the box, after the
+      // view (if one is open) shows what led to it.
+      let asking = {
+        let book = self.book.lock().expect("book");
+        book.unasked().map(|h| h.workspace.clone())
+      };
+      if let Some(ws) = asking {
+        break Read::Ask(ws);
+      }
       let wait = match &self.mascot {
         Some(m) if m.animating(Instant::now()) => TICK,
         _ if self.lively() => LIVE,

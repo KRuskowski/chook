@@ -180,21 +180,18 @@ impl Transcript {
         let text = crate::approval::change_text(&change, columns, colors);
         self.line(&mut out, &text);
       }
+      // The question itself is put to the user above the box, with the
+      // change; the transcript keeps one line for it, and the answer.
       Event::ApprovalRequested(r) => {
         self.block(&mut out);
-        let change = crate::approval::Change {
-          title: &r.title,
-          summary: &r.summary,
-          diff: &r.diff,
-        };
-        let text = crate::approval::change_text(&change, columns, colors);
-        self.line(&mut out, &text);
-        let ask = format!("   asks: {}", r.verb);
-        self.line(&mut out, &paint(t.inline_code.bold(), &ask, colors));
+        let text = format!(" ◆ asks: {} {}", r.verb, r.title);
+        let text = wrap::truncate(&text, columns.saturating_sub(1));
+        self.line(&mut out, &paint(t.inline_code.bold(), &text, colors));
       }
       Event::ApprovalResolved { decision, .. } => {
-        let text = format!("   answered: {}", decision_word(*decision));
-        self.line(&mut out, &paint(t.dim, &text, colors));
+        let marker = paint(t.dim, ui::RESULT, colors);
+        let word = paint(t.dim, decision_word(*decision), colors);
+        self.line(&mut out, &format!("   {marker} answered: {word}"));
       }
       Event::TurnFinished(s) => {
         self.end_answer(&mut out);
@@ -364,6 +361,39 @@ mod tests {
     for line in a.lines() {
       assert!(wrap::width(line) < 30, "{line:?}");
     }
+  }
+
+  #[test]
+  fn approvals_take_a_line_and_their_answer() {
+    let mut t = Transcript::new(60, false);
+    let request = chook_protocol::ApprovalRequest {
+      id: 3,
+      title: "edit_file README.md".into(),
+      summary: "Edit README.md (+1 -1)".into(),
+      diff: "-a\n+b\n".into(),
+      verb: "apply?".into(),
+      class: "edit".into(),
+      target: "edit of README.md".into(),
+      answers: vec![],
+      session_rule: None,
+      permanent_rule: None,
+      permanent_file: None,
+    };
+    let out = all(
+      &mut t,
+      &[
+        Event::ApprovalRequested(request),
+        Event::ApprovalResolved {
+          id: 3,
+          decision: chook_protocol::Decision::Session,
+        },
+      ],
+    );
+    assert_eq!(
+      out,
+      " ◆ asks: apply? edit_file README.md\n   ⎿ answered: yes, for the \
+       session\n"
+    );
   }
 
   #[test]

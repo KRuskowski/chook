@@ -1854,6 +1854,9 @@ impl Repl {
         },
       }
     };
+    // The merge's own lines first, so its spinner is gone before the
+    // note is printed.
+    self.drain();
     match text {
       Ok(text) if text.starts_with("Merged") => {
         if let Some(ws) = self.book_name(&name_shown) {
