@@ -691,7 +691,10 @@ fn print_list(flag: Option<&str>) -> Result<()> {
   }
   println!();
   match &dir {
-    Some(d) => println!("Your own themes: {}/NAME.{EXTENSION}", d.display()),
+    Some(d) => {
+      let file = d.join(format!("NAME.{EXTENSION}"));
+      println!("Your own themes: {}", file.display());
+    }
     None => println!("No config directory for your own themes."),
   }
   println!(
