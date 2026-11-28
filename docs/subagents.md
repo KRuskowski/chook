@@ -135,7 +135,7 @@ A helper applies its changes without asking: it works on a copy, and you review 
 
 On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or the record of its workspace (a helper with several repositories can reach the copy `workspace.json` in its folder, which chook does not trust).
 
-Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there.
+Windows and macOS can only confine a process from the outside, when it is started (an AppContainer with a job object on Windows, a Seatbelt profile on macOS). The supervisor starts every helper through one function meant for exactly that, but it does not confine them yet: on those systems chook says "helpers are not kernel-sandboxed on this system" at startup, and the helpers rely on the path checks of the file tools, like your own session does there (see [windows.md](windows.md) for Windows).
 
 Not confined anywhere: the supervisor itself. With `network = "provider"`, helpers, like your session, can open TCP connections only to the provider's port.
 

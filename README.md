@@ -105,7 +105,7 @@ msiexec /i chook-0.1.0-x86_64.msi
    Or use *Settings → System → About → Advanced system settings → Environment Variables*. Avoid `setx PATH "%PATH%;..."`: it copies the system PATH into your user PATH and cuts it off at 1024 characters.
 3. Open a new terminal and run `chook --version`.
 
-Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering.
+Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering. What works there and what differs from Linux: [docs/windows.md](docs/windows.md).
 
 ### Linux without a package (tar.gz)
 

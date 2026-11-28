@@ -100,7 +100,7 @@ Because of the lock, a few things go through the *supervisor*, a second chook pr
 
 ## Windows and macOS
 
-Landlock exists only on Linux. On Windows and macOS the modes, rules, path checks, approvals and the audit log work the same; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted.
+Landlock exists only on Linux. On Windows and macOS the modes, rules, path checks, approvals and the audit log work the same; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted. [windows.md](windows.md) has the details for Windows.
 
 ## In the interactive chat
 
