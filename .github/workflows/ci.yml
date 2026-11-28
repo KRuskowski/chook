@@ -1,4 +1,5 @@
-# Formatting, lints and tests on Linux, plus a Windows build check.
+# Formatting, lints and tests on Linux, for chook and the desktop app
+# (gui/), plus a Windows build check of both.
 name: CI
 
 on:
@@ -40,6 +41,41 @@ jobs:
       # The JSON Schemas in docs/protocol/ match the protocol types.
       - run: cargo test -p chook-protocol --features schema --locked
 
+  # The desktop app is a Cargo workspace of its own in gui/. Its snapshot
+  # tests render headlessly on Mesa's software Vulkan driver (lavapipe);
+  # CHOOK_GUI_REQUIRE_ADAPTER makes them fail instead of skipping when no
+  # adapter is found. GLOOMY_SYSTEM_FONTS=0: only the embedded fonts, as
+  # in the golden images.
+  gui:
+    name: fmt, clippy, tests (desktop app)
+    runs-on: ubuntu-24.04
+    env:
+      CHOOK_GUI_REQUIRE_ADAPTER: "1"
+      GLOOMY_SYSTEM_FONTS: "0"
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the software Vulkan driver
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal \
+            --component rustfmt,clippy
+          rustup default "${RUST_TOOLCHAIN}"
+      # -p: only the app; `--all` would also check the path dependency
+      # chook-protocol, which the linux job covers.
+      - run: cargo fmt --check -p chook-gui
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # The end-to-end test builds this repository's chook as well.
+      - run: cargo test --locked
+
   windows:
     name: build (Windows)
     runs-on: windows-latest
@@ -52,3 +88,6 @@ jobs:
           rustup toolchain install "$env:RUST_TOOLCHAIN" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN"
       - run: cargo build --locked --workspace --all-targets
+      # The desktop app with MSVC; d3dcompiler and rc.exe (for the icon)
+      # come with the Windows SDK on the runner.
+      - run: cargo build --locked --manifest-path gui/Cargo.toml

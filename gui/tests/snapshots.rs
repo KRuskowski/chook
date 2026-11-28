@@ -7,8 +7,10 @@
 //! README); a missing one is written on the first run, and
 //! `CHOOK_GUI_BLESS=1` rewrites them all. When no
 //! adapter exists the tests print a note and pass: the model tests cover
-//! the logic.
+//! the logic. With `CHOOK_GUI_REQUIRE_ADAPTER=1` (as in CI) a missing
+//! adapter fails them instead, so they cannot be skipped unnoticed.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -152,8 +154,26 @@ fn approval() -> Incoming {
     "permanent_file": "/home/me/.config/chook/config.toml"}))
 }
 
+/// The variable that turns a missing adapter into a failure.
+const REQUIRE_ADAPTER: &str = "CHOOK_GUI_REQUIRE_ADAPTER";
+
+/// Whether the value of `REQUIRE_ADAPTER` asks for an adapter: set to
+/// anything but empty or "0".
+fn adapter_required(value: Option<&OsStr>) -> bool {
+  value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Reports a missing adapter: a skipped snapshot, or a panic when an
+/// adapter is `required`.
+fn no_adapter(name: &str, e: &anyhow::Error, required: bool) {
+  if required {
+    panic!("snapshot {name}: no adapter ({e}), and {REQUIRE_ADAPTER} is set");
+  }
+  eprintln!("no adapter, snapshot {name} skipped: {e}");
+}
+
 /// Renders the app's trees, or returns None without an adapter.
-fn render(app: &mut App) -> Option<image::RgbaImage> {
+fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
   // The embedded fonts only, whatever the machine has installed.
   gloomy_core::fonts::set_system_fallback(false);
   let mut r = match HeadlessRenderer::new(HeadlessConfig {
@@ -164,7 +184,9 @@ fn render(app: &mut App) -> Option<image::RgbaImage> {
   }) {
     Ok(r) => r,
     Err(e) => {
-      eprintln!("no adapter, snapshot skipped: {e}");
+      let required =
+        adapter_required(std::env::var_os(REQUIRE_ADAPTER).as_deref());
+      no_adapter(name, &e, required);
       return None;
     }
   };
@@ -182,7 +204,7 @@ fn render(app: &mut App) -> Option<image::RgbaImage> {
 
 /// Compares with the golden `name`, writing it when missing.
 fn check(name: &str, app: &mut App) {
-  let Some(actual) = render(app) else {
+  let Some(actual) = render(name, app) else {
     return;
   };
   let dir = snapshots();
@@ -214,6 +236,26 @@ fn check(name: &str, app: &mut App) {
       path.display()
     );
   }
+}
+
+#[test]
+fn the_adapter_is_required_only_when_asked() {
+  assert!(!adapter_required(None));
+  assert!(!adapter_required(Some(OsStr::new(""))));
+  assert!(!adapter_required(Some(OsStr::new("0"))));
+  assert!(adapter_required(Some(OsStr::new("1"))));
+  assert!(adapter_required(Some(OsStr::new("yes"))));
+}
+
+#[test]
+fn a_missing_adapter_is_skipped_unless_required() {
+  no_adapter("test", &anyhow::anyhow!("none here"), false);
+}
+
+#[test]
+#[should_panic(expected = "CHOOK_GUI_REQUIRE_ADAPTER is set")]
+fn a_missing_adapter_fails_when_required() {
+  no_adapter("test", &anyhow::anyhow!("none here"), true);
 }
 
 #[test]
