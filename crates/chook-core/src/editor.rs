@@ -39,11 +39,19 @@ pub fn command(editor: &str, path: &Path) -> Command {
 pub fn command(editor: &str, path: &Path) -> Command {
   use std::os::windows::process::CommandExt;
   let mut cmd = Command::new("cmd");
-  // Temporary file names never contain quotes, so plain quoting is safe.
+  cmd.raw_arg(cmd_arguments(editor, path));
   cmd
-    .arg("/C")
-    .raw_arg(format!("{editor} \"{}\"", path.display()));
-  cmd
+}
+
+/// The arguments of `cmd.exe` that open `path` in `editor`. The whole
+/// command line is wrapped in one more pair of quotes for `/S`, which
+/// makes cmd remove exactly those: without it, cmd strips the first and
+/// the last quote of `"C:\Program Files\Git\usr\bin\nano.exe" "file"`
+/// and finds no program. Temporary file names never contain quotes, so
+/// plain quoting is safe.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_arguments(editor: &str, path: &Path) -> String {
+  format!("/S /C \"{editor} \"{}\"\"", path.display())
 }
 
 /// What came back from the editor.
@@ -160,5 +168,54 @@ mod tests {
     assert!(matches!(got, Edited::Kept(m) if m.contains("left empty")));
     let got = edit("false", "keep me").unwrap();
     assert!(matches!(got, Edited::Kept(m) if m.contains("exited with")));
+  }
+}
+
+#[cfg(test)]
+mod cmd_tests {
+  use std::path::Path;
+
+  use super::cmd_arguments;
+
+  #[test]
+  fn a_quoted_editor_path_keeps_its_quotes_for_cmd() {
+    let path = Path::new(r"D:\t\p.md");
+    assert_eq!(
+      cmd_arguments(r#""C:\Program Files\Git\usr\bin\nano.exe""#, path),
+      concat!(
+        r#"/S /C ""C:\Program Files\Git\usr\bin\nano.exe" "#,
+        r#""D:\t\p.md"""#
+      )
+    );
+    assert_eq!(
+      cmd_arguments("code --wait", path),
+      r#"/S /C "code --wait "D:\t\p.md"""#
+    );
+  }
+
+  /// cmd with `/S` removes the first and the last quote of what follows
+  /// `/C`, and nothing else: what is left is the command line as typed.
+  #[test]
+  fn cmd_gets_back_the_command_line_as_typed() {
+    let editor = r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst"#;
+    let path = Path::new(r"C:\Users\me\AppData\Local\Temp\p.md");
+    let args = cmd_arguments(editor, path);
+    let line = args.strip_prefix("/S /C ").unwrap();
+    let inner = &line[1..line.len() - 1];
+    assert_eq!(inner, format!("{editor} \"{}\"", path.display()));
+  }
+
+  /// An editor in a folder with spaces, quoted as Windows users write it.
+  #[cfg(windows)]
+  #[test]
+  fn a_quoted_editor_in_a_folder_with_spaces_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("my editors");
+    std::fs::create_dir(&folder).unwrap();
+    let script = folder.join("add line.cmd");
+    std::fs::write(&script, "@echo added line>> %1\r\n").unwrap();
+    let editor = format!("\"{}\"", script.display());
+    let got = super::edit(&editor, "first").unwrap();
+    assert_eq!(got, super::Edited::Text("first\nadded line".into()));
   }
 }
