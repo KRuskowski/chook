@@ -39,7 +39,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`) |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
@@ -247,6 +247,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
+| `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).

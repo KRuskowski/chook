@@ -52,7 +52,7 @@ For files in an extra folder of `[sandbox]` (outside the project), `ask` mode al
 | `read` | `read_file`, `list_files`, `search` | the path |
 | `write` | `write_file` | the path |
 | `edit` | `edit_file` | the path |
-| `spawn` | `spawn_agent`, starting a [helper agent](subagents.md) | the helper's name, or `<helper>@<repository>` |
+| `spawn` | `spawn_agent`, starting a [helper agent](subagents.md), and `message_agent`, giving one more work | the helper's name, or `<helper>@<repository>` |
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
 | `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |
 | `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
@@ -116,7 +116,8 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - a `mode` stricter than the one you set (for example `plan`);
 - `[sandbox] exec` with fewer programs, and `network = "provider"`;
 - `[memory] enabled = false`;
-- `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings)).
+- `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings));
+- `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator)).
 
 Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, names in `instruction_files` that your list does not have, `user_instruction_files`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 

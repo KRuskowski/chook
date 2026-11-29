@@ -6,10 +6,11 @@
 //! project config, decisions made in the session, flags. The project
 //! config may only tighten: its `deny` and `ask` rules count, and so do a
 //! stricter mode, a shorter `exec` list, `network = "provider"`,
-//! `[memory] enabled = false` and a shorter `[memory] instruction_files`
-//! list. Its `[workspace]` section, which names
-//! the repositories helpers get a copy of (see docs/workspaces.md),
-//! describes the project rather than loosening anything, and is read too.
+//! `[memory] enabled = false`, a shorter `[memory] instruction_files`
+//! list and `[helpers] orchestrate = false`. Its `[workspace]` section,
+//! which names the repositories helpers get a copy of (see
+//! docs/workspaces.md), describes the project rather than loosening
+//! anything, and is read too.
 //! Anything else in it (`allow` rules, a looser mode, extra folders,
 //! `landlock = false`, providers, ...) is ignored with one warning that
 //! names the file and the keys.
@@ -56,6 +57,15 @@ pub struct MemorySettings {
   pub sources: crate::instruction_sources::Sources,
 }
 
+/// How the main agent works with helper agents (see `docs/subagents.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperSettings {
+  /// The main agent plans and delegates the work to helpers.
+  pub orchestrate: bool,
+  /// Why it does not, when it does not.
+  pub off: Option<String>,
+}
+
 /// The effective settings of a session.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -82,6 +92,7 @@ pub struct Settings {
   /// What the project config said that was ignored.
   pub ignored: Vec<String>,
   pub memory: MemorySettings,
+  pub helpers: HelperSettings,
   /// `[workspace]` of the project config: the repositories of the
   /// project, as written, and the order they are merged in.
   pub workspace: WorkspaceSettings,
@@ -143,7 +154,14 @@ struct ProjectFile {
   #[serde(default)]
   memory: ProjectMemory,
   #[serde(default)]
+  helpers: ProjectHelpers,
+  #[serde(default)]
   workspace: ProjectWorkspace,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectHelpers {
+  orchestrate: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -182,6 +200,7 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("permissions", &["mode", "ask", "deny"]),
   ("sandbox", &["landlock", "appcontainer", "exec", "network"]),
   ("memory", &["enabled", "instruction_files"]),
+  ("helpers", &["orchestrate"]),
   ("workspace", &["repos", "order"]),
 ];
 
@@ -200,6 +219,7 @@ struct Project {
   network: Option<Network>,
   memory: Option<bool>,
   instruction_files: Option<Vec<String>>,
+  orchestrate: Option<bool>,
   workspace: ProjectWorkspace,
   ignored: Vec<String>,
 }
@@ -294,6 +314,7 @@ fn parse_project(
     network: typed.sandbox.network,
     memory: typed.memory.enabled,
     instruction_files: typed.memory.instruction_files,
+    orchestrate: typed.helpers.orchestrate,
     workspace: typed.workspace,
     ignored,
   })
@@ -364,6 +385,15 @@ pub fn resolve(
   if !memory.enabled {
     memory.off = Some("[memory] enabled = false".to_string());
   }
+  let orchestrate = user
+    .helpers
+    .as_ref()
+    .and_then(|h| h.orchestrate)
+    .unwrap_or(true);
+  let mut helpers = HelperSettings {
+    orchestrate,
+    off: (!orchestrate).then(|| "[helpers] orchestrate = false".to_string()),
+  };
 
   // The project config: only what tightens.
   let mut ignored = Vec::new();
@@ -451,6 +481,19 @@ pub fn resolve(
       }
       memory.sources.names.retain(|n| names.contains(n));
     }
+    match project.orchestrate {
+      Some(false) if helpers.orchestrate => {
+        helpers.orchestrate = false;
+        helpers.off = Some(format!(
+          "[helpers] orchestrate = false in {}",
+          project.file.display()
+        ));
+      }
+      Some(true) if !helpers.orchestrate => {
+        ignored.push("helpers.orchestrate = true".to_string())
+      }
+      _ => {}
+    }
   }
 
   // Flags: the user's own choice, so they may loosen.
@@ -495,6 +538,7 @@ pub fn resolve(
     project_file,
     ignored,
     memory,
+    helpers,
     workspace,
   })
 }
@@ -769,6 +813,14 @@ pub fn report(
       }
     ));
   }
+  line(match &s.helpers.off {
+    None => "helpers: orchestrator (the main agent plans and hands the work \
+             to helpers)"
+      .to_string(),
+    Some(why) => format!(
+      "helpers: the main agent delegates only independent parts ({why})"
+    ),
+  });
   out
 }
 
@@ -941,6 +993,47 @@ mod tests {
     .unwrap();
     let e = resolve(&user(""), Some(&d.config), &d.root, &Flags::default());
     assert!(format!("{:#}", e.unwrap_err()).contains("instruction_files"));
+  }
+
+  #[test]
+  fn orchestrating_is_on_by_default_and_a_project_can_only_switch_it_off() {
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert!(s.helpers.orchestrate && s.helpers.off.is_none());
+    let text = report(&s, &d.root, None, false);
+    assert!(text.contains("helpers: orchestrator"), "{text}");
+    let s = resolve_in(&d, "[helpers]\norchestrate = false\n", None);
+    assert!(!s.helpers.orchestrate);
+    assert_eq!(
+      s.helpers.off.as_deref(),
+      Some("[helpers] orchestrate = false")
+    );
+    let text = report(&s, &d.root, None, false);
+    assert!(
+      text.contains(
+        "helpers: the main agent delegates only independent parts \
+         ([helpers] orchestrate = false)"
+      ),
+      "{text}"
+    );
+    // The project switches it off ...
+    let s = resolve_in(&d, "", Some("[helpers]\norchestrate = false\n"));
+    assert!(!s.helpers.orchestrate);
+    assert!(s.helpers.off.as_deref().unwrap().contains("config.toml"));
+    assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+    // ... but cannot switch it on.
+    let s = resolve_in(
+      &d,
+      "[helpers]\norchestrate = false\n",
+      Some("[helpers]\norchestrate = true\n"),
+    );
+    assert!(!s.helpers.orchestrate);
+    assert_eq!(s.ignored, ["helpers.orchestrate = true"]);
+    let s = resolve_in(&d, "", Some("[helpers]\norchestrate = true\n"));
+    assert!(s.helpers.orchestrate && s.ignored.is_empty());
+    // Other keys there are ignored, as everywhere in a project file.
+    let s = resolve_in(&d, "", Some("[helpers]\nmax_agents = 9\n"));
+    assert_eq!(s.ignored, ["helpers.max_agents"]);
   }
 
   #[test]

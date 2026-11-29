@@ -401,6 +401,16 @@ impl Engine {
     self.call_sync(move |st| st.switch_tools(on))
   }
 
+  /// `/orchestrate`, `/orchestrate on`, `/orchestrate off`: whether the
+  /// main agent is the orchestrator of its helpers, for the rest of the
+  /// session.
+  pub fn set_orchestrate(
+    &self,
+    on: Option<bool>,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| st.set_orchestrate(on))
+  }
+
   /// The provider's models with what chook knows about them.
   pub async fn list_models(
     &self,
@@ -1930,6 +1940,42 @@ impl State {
       Some(false) => agent.set_mode(Mode::Chat),
     }
     changed = changed.and(NoticeKind::Note, agent.status());
+    self.publish_status();
+    changed
+  }
+
+  fn set_orchestrate(&mut self, on: Option<bool>) -> Changed {
+    let Some(agent) = self.session.agent.as_ref() else {
+      return Changed::note(NO_TOOLS);
+    };
+    if let Err(helpers::Unavailable(why)) = &agent.helpers {
+      return Changed::note(format!(
+        "helper agents are not available here: {why}"
+      ));
+    }
+    if let Some(on) = on {
+      agent.set_orchestrate(on);
+    }
+    let mut changed = Changed::note(if agent.orchestrate() {
+      "orchestrator: the model plans the work, hands it to helpers and \
+       reviews their changes (/orchestrate off: it does most of the work \
+       itself)"
+    } else {
+      "no orchestrator: the model does most of the work itself and \
+       delegates only independent parts (/orchestrate on switches back)"
+    });
+    if agent.orchestrate() && !agent.orchestrating() {
+      let why = match agent.mode() {
+        mode @ (Mode::Plan | Mode::Chat) => format!("in {mode} mode"),
+        _ => "with the rules in force".to_string(),
+      };
+      changed = changed.and(
+        NoticeKind::Note,
+        format!(
+          "{why} the model cannot start helpers; it orchestrates once it can"
+        ),
+      );
+    }
     self.publish_status();
     changed
   }
