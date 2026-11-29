@@ -63,13 +63,17 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `helpers/events` | `{name, limit?}` | `{events: [Event]}`: the newest events of a helper of this session (default 50) |
 | `helpers/approve` | `{name, id, decision, reason?}` | `{}`: answers a helper's approval request (see [Helpers' approvals](#helpers-approvals)) |
 | `helpers/rename` | `{name, new_name}` | Changed; a new short name for a helper of this session (the old one keeps working) |
-| `memory/list` | `{region?, superseded?}` | `MemoryList`: the facts the session sees, with its knowledge layers and its open reminders (see [Memory](#memory)) |
-| `memory/recall` | `{query?, region?, limit?}` | `{results: [MemoryRecalled]}`: the facts that matter for a query, best first, each with why |
+| `memory/list` | `{region?, layer?, superseded?}` | `MemoryList`: the facts the session sees, with its knowledge layers and its open reminders (see [Memory](#memory)) |
+| `memory/recall` | `{query?, region?, limit?, kind?}` | `{results: [MemoryRecalled]}`: the facts that matter for a query, best first, each with why and the words that matched |
 | `memory/get` | `{name}` | `MemoryFactDetails`: one fact with its body and links |
 | `memory/remember` | `{name, description, body?, kind?, importance?, region?, about?, trigger?}` | `MemoryRemembered`: saves a fact (a reminder with `trigger`), or updates the one of that name in the target layer |
 | `memory/forget` | `{name}` | `{fact: MemoryFact}`: deletes a fact with its links; `fact` is how it was |
 | `memory/promote` | `{name, to}` | `{fact: MemoryFact}`: moves a fact to another layer (`project`, `global`), keeping its links |
 | `memory/update` | `{name, description?, body?, kind?, importance?, done?}` | `{fact: MemoryFact}`: changes some fields of a fact; `done` marks a reminder done (`true`) or open again (`false`) |
+| `memory/layers` | none | `MemoryLayers`: every layer the session sees with its numbers (facts, size, age, vectors), and whether meaning search works |
+| `memory/move` | `{names, layer?, to?}` | `MemoryBulkResult`: moves one or several facts to a layer (by its id, or the session's layer of kind `to`), each on its own |
+| `memory/forget_many` | `{names}` | `MemoryBulkResult`: deletes several facts, each on its own |
+| `memory/graph` | `{region?, limit?}` | `MemoryGraph`: how the facts link to each other and to the files, tools and topics they are about |
 | `workspaces/list` | none | `WorkspaceList`: every helper workspace of the project, also from earlier sessions and dropped ones (see [Workspaces](#workspaces)) |
 | `workspaces/get` | `{name}` | `WorkspaceInfo` with the changed files of each repository and the helper's final answer |
 | `workspaces/merge` | `{name}` | Changed; shows the changes of all its repositories as one `approval_requested` and merges them on a yes |
@@ -118,29 +122,37 @@ Either way the helper's `approval_resolved` follows, also inside a `helper` even
 
 The `memory/*` methods are for a client's memory view (a desktop app's equivalent of `/memory`, see [memory.md](memory.md)). The memory is kept in knowledge layers: `global`, `project`, `workspace` and `agent` (the field is still called `region`). They act as the user: the session's permission rules for the model (`memory:write`) do not limit them, but the session's access does (a helper's session writes only its workspace and its agent layer). They never wait for a turn. In a chat without file tools they fail with `-32000`; with the memory switched off (`--no-memory`, `[memory] enabled = false`), `memory/list` answers `{"enabled": false, "off": "<why>", "facts": [], "regions": []}` and the others fail with `-32000`.
 
-A fact is named by `name`, or `region/name` (`project/prefers-tabs`) when the same name is in several regions; without the region, the first match in the order workspace, session, project, global wins.
+A fact is named by `name`, `region/name` (`project/prefers-tabs`) when the same name is in several regions, or `@<layer>/name` (`@3f2a9c/prefers-tabs`), which names it in exactly one layer, also when several layers of a kind are visible (the projects of a workspace, the helpers' agent layers); `layer` is the id that `MemoryFact.layer` and `MemoryRegion.id` give. Without a region or layer, the first match in the order agent, workspace, project, global wins.
 
-Values: `region` and `to` are `global`, `project`, `workspace` or `session`; `kind` is `user`, `feedback`, `project`, `reference` or `note`; `importance` is 0 (trivia) to 3 (must never be forgotten); `via` is `text` (matched the words), `entity` (about a file or thing the query names), `link` (linked to a fact that matched) or `top` (empty query: the most important and recent). Times are RFC 3339 strings.
+Values: `region` and `to` are `global`, `project`, `workspace` or `agent`; `kind` is `user`, `feedback`, `project`, `reference`, `note` or `reminder`; `importance` is 0 (trivia) to 3 (must never be forgotten); `via` is `text` (matched the words), `entity` (about a file or thing the query names), `link` (linked to a fact that matched) or `top` (empty query: the most important and recent). Times are RFC 3339 strings.
 
 | Type | Fields |
 | --- | --- |
-| `MemoryFact` | `name, kind, region, region_label, description, importance, source, created, updated, last_used?, use_count, superseded, reminder?: {trigger?, when?, done?}` |
+| `MemoryFact` | `name, kind, region, layer, region_label, description, importance, source, created, updated, last_used?, use_count, superseded, reminder?: {trigger?, when?, done?}` |
 | `MemoryFactDetails` | `fact: MemoryFact, body, links_out: [{rel, name}], links_in: [{rel, name}], about: [string], dangling: [name], superseded_by?, superseded_reason?` |
-| `MemoryRegion` | `kind, label, facts, writable` |
+| `MemoryRegion` | `kind, label, facts, writable, id, helper` |
 | `MemoryList` | `facts: [MemoryFact], reminders: [MemoryFact], regions: [MemoryRegion], enabled, off?, path?` |
-| `MemoryRecalled` | `fact: MemoryFact, score, via, reasons: [string]` |
+| `MemoryRecalled` | `fact: MemoryFact, score, via, reasons: [string], matched: [word]` |
 | `MemoryRemembered` | `fact: MemoryFact, created, links: [name], dangling: [name], also_in: [label], similar: [name]` |
+| `MemoryLayer` | `id, kind, label, path?, facts, superseded, open_reminders, bytes, oldest?, newest?, vectors, missing_vectors, writable, helper` |
+| `MemoryLayers` | `layers: [MemoryLayer], meaning: {mode, ready, note?}` |
+| `MemoryBulkResult` | `done: [MemoryFact], failed: [{name, error}]` |
+| `MemoryGraph` | `nodes: [{key, label, fact?: MemoryFact}], edges: [{from, to, rel}], left_out` |
 
 - `region` is the knowledge layer: `global`, `project`, `workspace` or `agent` (the agent's own notes, kept across its runs; `session`, its old name, is still accepted in requests). `region_label` is what to show: `global`, `project chook`, `workspace chook-fix-readme`, `agent main`. `source` is who wrote the fact: `main` (the model in a main session), a helper's workspace name, or `user` (`memory/remember`).
 - `kind` is `user`, `feedback`, `project`, `reference`, `note` or `reminder`. A reminder has `reminder`: `trigger` is when it comes up by itself (`session`, `path:<file, folder or glob>`, `merge`, `date:YYYY-MM-DD`; absent: only listed), `when` the same for people (`next session`, `when docs/ is touched`), `done` (RFC 3339) once it is done. Show open reminders first: `memory/list` gives them in `reminders` (of every layer the session sees, whatever `region` asks for).
-- `memory/list` lists facts ordered by layer (agent, workspace, project, global; for a main session then its helpers' agent layers), then name; superseded facts only with `superseded: true`. `regions` are the layers the session sees, in that order, with their fact counts (superseded included) and whether the session may write there; it is the same for every `region` filter. `path` is the memory folder.
-- `memory/recall`: `limit` 1 to 50, default 10. `score` only compares results of one answer. `via` is `text` (matched the words), `meaning` (close in meaning without sharing the words, when meaning search is on), `entity`, `link` or `top`. A look through `memory/recall` or `memory/get` does not count as the fact being used.
+- `memory/list` lists facts ordered by layer (agent, workspace, project, global; for a main session then its helpers' agent layers), then name; superseded facts only with `superseded: true`; `layer` lists one layer only. `regions` are the layers the session sees, in that order, with their fact counts (superseded included), their `id`, whether the session may write there, and `helper` for a helper's agent layer (which a main session may look at and move notes out of, but not into: it is never `writable`); it is the same for every filter. `path` is the memory folder.
+- `memory/recall`: `limit` 1 to 50, default 10; `kind` keeps facts of one kind. `score` only compares results of one answer. `via` is `text` (matched the words), `meaning` (close in meaning without sharing the words, when meaning search is on), `entity`, `link` or `top`. `matched` are the words of the fact (lower case, as they appear in it) that matched the query's words, also by their stem (`rotation` for "rotated") or as the end of a compound (`neustart` for "starten"), for highlighting; it is empty for a fact found otherwise. A look through `memory/recall` or `memory/get` does not count as the fact being used.
+- `memory/layers`: the layers in the order of `regions`, each with its current facts, superseded ones, open reminders, `bytes` on disk, when its oldest fact was saved and its newest last changed (RFC 3339), and how many current facts have a vector for meaning search (`vectors`) and still lack one (`missing_vectors`). `meaning.mode` is `local`, `provider` or `off`; `ready` says the model answers now; `note` says why not, for people (`the local model is not downloaded yet`).
+- `memory/move` moves every fact of `names` to the layer `layer` (an id from `regions`), or else to the session's layer of kind `to` (its own project, its own agent layer). Each fact moves on its own: those that cannot (already there, the name taken there, a layer the session may not write, a helper's agent layer as the target) are listed in `failed` with why, the others in `done` as they are now. Links stay. `memory/promote` is the same for one fact by kind.
+- `memory/forget_many` deletes every fact of `names`, each on its own; `done` lists them as they were.
+- `memory/graph`: the nodes are the current facts (with `fact`) and what they are about (`key` is the entity: `file:src/agent.rs`, `tool:cargo`); `edges` connect nodes by their place in `nodes`, `rel` being `relates` (a `[[link]]` or an explicit link), `contradicts`, `part_of`, `supersedes` or `about` (a fact to what it is about). With more than `limit` facts (default 200, at most 1000) the most connected and important stay and `left_out` says how many did not; what only one remaining fact is about is then left out too.
 - `memory/remember`: `name` is kebab-case (at most 64 characters), `description` one line (at most 200), `body` Markdown (at most 8 KiB) with `[[name]]` links. Without `region`: the workspace when the session is in one, else the project. `trigger` makes the fact a reminder. Saving under an existing name in the target region updates that fact (`created: false`). Anything that looks like a secret (a key, a token, a password, a private key) is refused with `-32000`, and nothing is stored.
 - `memory/promote` refuses a name that is already taken in the target layer, and a layer the session may not write.
 - `memory/update` checks the new values like `memory/remember`; `done` on a fact that is not a reminder is refused.
 - Errors (a fact that does not exist, a region the session cannot write, a refused secret) are `-32000` with a message for the user; malformed params are `-32602`.
 
-The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-params`, `memory-list`, `memory-recall-params`, `memory-recall-result`, `memory-name-params` (`memory/get`, `memory/forget`), `memory-fact-details`, `memory-remember-params`, `memory-remembered`, `memory-promote-params`, `memory-update-params` and `memory-fact-result`.
+The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-params`, `memory-list`, `memory-recall-params`, `memory-recall-result`, `memory-name-params` (`memory/get`, `memory/forget`), `memory-fact-details`, `memory-remember-params`, `memory-remembered`, `memory-promote-params`, `memory-update-params`, `memory-fact-result`, `memory-layers`, `memory-move-params`, `memory-names-params` (`memory/forget_many`), `memory-bulk-result`, `memory-graph-params` and `memory-graph`.
 
 ```text
 > {"jsonrpc":"2.0","id":7,"method":"memory/remember","params":{"name":"prefers-tabs","description":"The user indents Python with tabs","kind":"feedback","importance":2}}
@@ -149,6 +161,8 @@ The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-par
 < {"jsonrpc":"2.0","id":8,"result":{"results":[{"fact":{"name":"prefers-tabs",...},"score":1.4,"via":"text","reasons":["matches \"python\" in description; \"tabs\" in name, description","importance 2, updated this week"]}]}}
 > {"jsonrpc":"2.0","id":9,"method":"memory/promote","params":{"name":"prefers-tabs","to":"global"}}
 < {"jsonrpc":"2.0","id":9,"result":{"fact":{"name":"prefers-tabs","region":"global","region_label":"global",...}}}
+> {"jsonrpc":"2.0","id":10,"method":"memory/move","params":{"names":["@3f2a9c/uses-tokio","@3f2a9c/old"],"layer":"1"}}
+< {"jsonrpc":"2.0","id":10,"result":{"done":[{"name":"uses-tokio","region":"global","layer":"1",...}],"failed":[{"name":"@3f2a9c/old","error":"global already has a memory named `old`; forget or rename one first"}]}}
 ```
 
 ## Workspaces
