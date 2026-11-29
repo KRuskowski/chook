@@ -30,6 +30,7 @@
 //! {"op":"add_rule","class":"edit","glob":"src/main.rs","policy":"allow"}
 //! {"op":"read_instructions"}
 //! {"op":"write_instructions","text":"...","revision":"..."}
+//! {"op":"check_update","stage":true}
 //! {"op":"shutdown"}
 //! ```
 //!
@@ -271,9 +272,14 @@ pub enum Request {
     revision: String,
   },
   /// The daily look for a newer chook release (see [`crate::updates`]),
-  /// which a locked session may not be able to make itself. It carries
-  /// nothing: the supervisor knows its version, the address is fixed.
-  CheckUpdate {},
+  /// which a locked session may not be able to make itself. The
+  /// supervisor knows its version and the address; `stage` asks it to
+  /// download a newer release in the background, checked, to be put in
+  /// place at the next start.
+  CheckUpdate {
+    #[serde(default)]
+    stage: bool,
+  },
   Shutdown,
 }
 
@@ -1040,7 +1046,7 @@ impl Supervisor {
       Request::WriteInstructions { text, revision } => {
         write_instructions(&text, &revision)
       }
-      Request::CheckUpdate {} => check_update(),
+      Request::CheckUpdate { stage } => check_update(stage),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
@@ -2176,15 +2182,24 @@ fn read_instructions() -> Result<Reply> {
   })
 }
 
-/// The daily look for a newer release, for a locked session.
-fn check_update() -> Result<Reply> {
+/// The daily look for a newer release, for a locked session, and with
+/// `stage` its download in the background.
+fn check_update(stage: bool) -> Result<Reply> {
+  use crate::updates;
   let data =
     crate::config::data_dir().context("this system has no data folder")?;
-  let latest = crate::updates::refresh_blocking(
+  let latest = updates::refresh_blocking(
     &data,
-    crate::updates::current_version(),
-    crate::updates::LATEST_URL,
+    updates::current_version(),
+    &updates::Source::from_env().latest_url(),
   )?;
+  let install = updates::Install::detect();
+  if stage
+    && install.automatic()
+    && let Some(release) = &latest
+  {
+    updates::stage_in_background(data, install, release.version.clone());
+  }
   Ok(Reply::Update { latest })
 }
 
@@ -2425,9 +2440,13 @@ impl Client {
   }
 
   /// The daily look for a newer release (see [`crate::updates`]): the
-  /// newer release, if there is one.
-  pub fn check_update(&mut self) -> Result<Option<crate::updates::Release>> {
-    match self.call(&Request::CheckUpdate {})? {
+  /// newer release, if there is one; with `stage` also downloaded in the
+  /// background.
+  pub fn check_update(
+    &mut self,
+    stage: bool,
+  ) -> Result<Option<crate::updates::Release>> {
+    match self.call(&Request::CheckUpdate { stage })? {
       Reply::Update { latest } => Ok(latest),
       _ => bail!("unexpected answer from the supervisor"),
     }
@@ -2558,7 +2577,7 @@ mod tests {
         text: "Answer in German.\n".into(),
         revision: "0-cbf29ce484222325".into(),
       },
-      Request::CheckUpdate {},
+      Request::CheckUpdate { stage: true },
       Request::Shutdown,
     ];
     for r in requests {

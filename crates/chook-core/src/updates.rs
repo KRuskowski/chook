@@ -39,6 +39,15 @@ use serde::{Deserialize, Serialize};
 use crate::events::SharedSink;
 use crate::supervisor;
 
+pub mod apply;
+pub mod install;
+pub mod lock;
+pub mod stage;
+pub mod verify;
+
+pub use install::Install;
+pub use stage::Source;
+
 /// GitHub's answer for the newest published release.
 pub const LATEST_URL: &str =
   "https://api.github.com/repos/KRuskowski/chook/releases/latest";
@@ -82,6 +91,10 @@ pub struct Cache {
   /// The newest release GitHub named.
   #[serde(default)]
   pub latest: Option<Release>,
+  /// Where it was asked (the address of `latest`); a cache from another
+  /// source counts as empty.
+  #[serde(default)]
+  pub source: Option<String>,
 }
 
 impl Cache {
@@ -328,11 +341,15 @@ pub async fn refresh(
   now: DateTime<Utc>,
 ) -> Result<Option<Release>> {
   let mut cache = Cache::load(data_dir);
+  if cache.source.as_deref().is_some_and(|s| s != url) {
+    cache = Cache::default();
+  }
   if !cache.due(now) {
     return Ok(cache.newer_than(current).cloned());
   }
   let fetched = fetch(url, cache.etag.as_deref()).await;
   cache.checked_at = Some(now);
+  cache.source = Some(url.to_string());
   let result = match fetched {
     Ok(Fetched::NotModified) => Ok(()),
     Ok(Fetched::Latest { release, etag }) => {
@@ -376,15 +393,23 @@ pub struct Check {
   /// the lock).
   pub data_dir: PathBuf,
   pub current: String,
+  /// Download a newer release in the background, to be put in place at
+  /// the next start (`[updates] apply`, on by default), when this
+  /// installation can be updated by chook.
+  pub stage: bool,
+  pub install: Install,
+  pub source: Source,
 }
 
 impl Check {
   /// The look for a session with `agent` (none in a plain chat), when
   /// `setting` (`[updates] check`) and the environment allow it; none
   /// when they do not, when there is no data folder, or when the session
-  /// is locked and no supervisor can ask for it.
+  /// is locked and no supervisor can ask for it. `apply` is `[updates]
+  /// apply`.
   pub fn for_session(
     setting: Option<bool>,
+    apply: Option<bool>,
     agent: Option<&crate::agent::Agent>,
   ) -> Option<Check> {
     if switched_off(setting, |name| std::env::var(name).ok()).is_some() {
@@ -399,49 +424,130 @@ impl Check {
         data_dir: data_dir.clone(),
       },
     };
+    let install = Install::detect();
     Some(Check {
       route,
       data_dir,
       current: current_version().to_string(),
+      stage: apply != Some(false) && install.automatic(),
+      install,
+      source: Source::from_env(),
     })
   }
 }
 
+/// What to do about `release`, for the note: downloaded and waiting for
+/// the next start, or what the user does for this installation.
+pub fn note(install: &Install, data_dir: &Path, release: &Release) -> String {
+  let ready = stage::updates_dir(data_dir)
+    .join(&release.version)
+    .join("staged.json")
+    .is_file();
+  if ready && install.automatic() {
+    "It is downloaded and will be installed the next time you start chook \
+     (or now with `chook update`)."
+      .into()
+  } else {
+    install.how()
+  }
+}
+
 /// The event for `release`.
-pub fn event(release: &Release, current: &str) -> Event {
+pub fn event(release: &Release, current: &str, note: String) -> Event {
   Event::UpdateAvailable {
     version: release.version.clone(),
     current: current.to_string(),
     url: release.url.clone(),
+    note: Some(note),
   }
+}
+
+/// Downloads and checks `release` for `install` in the background of a
+/// caller without a runtime (the supervisor); errors go to the trace.
+pub fn stage_in_background(
+  data_dir: PathBuf,
+  install: Install,
+  version: String,
+) {
+  std::thread::spawn(move || {
+    let result = (|| -> Result<()> {
+      let trusted = verify::Trusted::release()?;
+      tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(stage::stage(
+          &Source::from_env(),
+          &data_dir,
+          &version,
+          &install,
+          &trusted,
+          &|_, _, _| {},
+        ))?;
+      Ok(())
+    })();
+    if let Err(e) = result {
+      crate::trace::event(|| format!("update download: {e:#}"));
+    }
+  });
 }
 
 /// Reports a newer release that the cache already knows at once, then,
 /// in the background, asks when the day is over and reports a newer
-/// release that only the answer names. Never fails: a check that does not
-/// work stays silent (and is written to the trace).
+/// release that only the answer names, and downloads it when `stage`.
+/// Never fails: a check that does not work stays silent (and is written
+/// to the trace).
 pub fn spawn(check: Check, sink: SharedSink) -> tokio::task::JoinHandle<()> {
-  let known = Cache::load(&check.data_dir)
+  let url = check.source.latest_url();
+  let cache = Cache::load(&check.data_dir);
+  let known = cache
     .newer_than(&check.current)
+    .filter(|_| cache.source.as_deref().is_none_or(|s| s == url))
     .cloned();
   if let Some(release) = &known {
-    sink.emit(event(release, &check.current));
+    let n = note(&check.install, &check.data_dir, release);
+    sink.emit(event(release, &check.current, n));
   }
   tokio::spawn(async move {
     let result = match check.route {
-      Route::Direct { data_dir } => {
-        refresh(&data_dir, &check.current, LATEST_URL, Utc::now()).await
+      Route::Direct { ref data_dir } => {
+        let found = refresh(data_dir, &check.current, &url, Utc::now()).await;
+        if let Ok(Some(release)) = &found
+          && check.stage
+        {
+          let staged = async {
+            let trusted = verify::Trusted::release()?;
+            stage::stage(
+              &check.source,
+              data_dir,
+              &release.version,
+              &check.install,
+              &trusted,
+              &|_, _, _| {},
+            )
+            .await
+          }
+          .await;
+          if let Err(e) = staged {
+            crate::trace::event(|| format!("update download: {e:#}"));
+          }
+        }
+        found
       }
-      Route::Supervisor(client) => tokio::task::spawn_blocking(move || {
-        client.lock().expect("supervisor").check_update()
-      })
-      .await
-      .map_err(anyhow::Error::from)
-      .and_then(|r| r),
+      Route::Supervisor(ref client) => {
+        let client = Arc::clone(client);
+        let stage = check.stage;
+        tokio::task::spawn_blocking(move || {
+          client.lock().expect("supervisor").check_update(stage)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+      }
     };
     match result {
       Ok(Some(release)) if known.as_ref() != Some(&release) => {
-        sink.emit(event(&release, &check.current));
+        let n = note(&check.install, &check.data_dir, &release);
+        sink.emit(event(&release, &check.current, n));
       }
       Ok(_) => {}
       Err(e) => crate::trace::event(|| format!("update check: {e:#}")),
@@ -503,6 +609,7 @@ mod tests {
         version: "0.2.0".into(),
         url: "https://github.com/KRuskowski/chook/releases/tag/v0.2.0".into(),
       }),
+      source: None,
     };
     cache.save(dir.path()).unwrap();
     assert_eq!(Cache::load(dir.path()), cache);

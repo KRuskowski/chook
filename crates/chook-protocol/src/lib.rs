@@ -847,6 +847,10 @@ pub enum Event {
     version: String,
     current: String,
     url: String,
+    /// What happens next or what the user does: downloaded and installed
+    /// at the next start, `chook update`, apt, or the administrator.
+    #[serde(default)]
+    note: Option<String>,
   },
   /// Something went wrong outside a turn.
   Error { message: String },

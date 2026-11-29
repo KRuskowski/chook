@@ -8,6 +8,7 @@ use chook_core::{
 };
 
 mod anim;
+mod appimage_setup;
 mod approval;
 mod chat;
 mod fun;
@@ -21,6 +22,7 @@ mod serve;
 mod theme;
 mod tui;
 mod ui;
+mod update_cmd;
 mod verbs;
 mod workspaces_dialog;
 mod wrap;
@@ -306,6 +308,15 @@ fn error_style() -> Style {
 /// [`lockdown`]). Everything that needs files outside the project folder,
 /// such as the config and the key, is done first.
 fn main() -> ExitCode {
+  // An update starts the new program once with this, to see that it runs
+  // (see chook_core::updates::apply).
+  if std::env::args_os()
+    .nth(1)
+    .is_some_and(|a| a == updates::apply::SELFTEST_ARG)
+  {
+    println!("{}", updates::apply::selftest_reply());
+    return ExitCode::SUCCESS;
+  }
   // Windows: in the sandboxed copy of a session, take what the unconfined
   // chook that started it hands over (see chook_core::appcontainer).
   #[cfg(windows)]
@@ -316,12 +327,18 @@ fn main() -> ExitCode {
     .nth(1)
     .is_some_and(|a| a == supervisor::ARG)
   {
+    mark_running();
     return supervisor::main();
   }
   // `chook serve --stdio`: the engine for other programs (see `serve`).
   let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
   if serve::wanted(&args) {
+    mark_running();
     return serve::main(args[2..].to_vec());
+  }
+  // `chook update` (see `update_cmd`).
+  if update_cmd::wanted(&args) {
+    return update_cmd::main(args[2..].to_vec());
   }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain
@@ -332,6 +349,17 @@ fn main() -> ExitCode {
   }
   let cli = Cli::parse();
   trace::init();
+  if !in_sandbox() {
+    // A downloaded update is put in place before anything else runs (and
+    // before the lock), and the new chook runs instead of this one.
+    if let Ok(file) = config::load_file_config()
+      && let Some(code) = update_cmd::apply_at_start(&file)
+    {
+      return code;
+    }
+    mark_running();
+    appimage_setup::offer();
+  }
   match start(cli) {
     Ok(code) => code,
     Err(e) => {
@@ -339,6 +367,30 @@ fn main() -> ExitCode {
       eprintln!("{}error:{} {e:#}", style.render(), style.render_reset());
       ExitCode::FAILURE
     }
+  }
+}
+
+/// Marks this process as a running chook for as long as it runs, so that
+/// no update is put in place under it (see chook_core::updates::lock).
+/// Not in the sandboxed copy on Windows: the chook outside holds the mark.
+fn mark_running() {
+  if in_sandbox() {
+    return;
+  }
+  if let Some(data) = config::data_dir() {
+    updates::lock::hold(&data, std::time::Duration::from_secs(60));
+  }
+}
+
+/// True in the sandboxed copy of a session on Windows.
+fn in_sandbox() -> bool {
+  #[cfg(windows)]
+  {
+    chook_core::appcontainer::inside()
+  }
+  #[cfg(not(windows))]
+  {
+    false
   }
 }
 
@@ -555,7 +607,11 @@ fn start(cli: Cli) -> Result<ExitCode> {
     && std::io::stdout().is_terminal()
     && std::io::stderr().is_terminal();
   let update = if interactive && terminal {
-    updates::Check::for_session(update_setting(&file_config), agent.as_ref())
+    updates::Check::for_session(
+      update_setting(&file_config),
+      apply_setting(&file_config),
+      agent.as_ref(),
+    )
   } else {
     None
   };
@@ -602,6 +658,11 @@ struct Opening {
 /// `[updates] check` of the config file.
 pub fn update_setting(file: &FileConfig) -> Option<bool> {
   file.updates.as_ref().and_then(|u| u.check)
+}
+
+/// `[updates] apply` of the config file.
+pub fn apply_setting(file: &FileConfig) -> Option<bool> {
+  file.updates.as_ref().and_then(|u| u.apply)
 }
 
 fn dim_note(text: &str) {

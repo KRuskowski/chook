@@ -247,6 +247,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   // The daily look for a new release, when the client asks for it.
   let update = chook_core::updates::Check::for_session(
     crate::update_setting(&file_config),
+    crate::apply_setting(&file_config),
     agent.as_ref(),
   );
   let session = crate::build_session(&cli, provider, model, effort, agent)?;
