@@ -45,6 +45,8 @@ pub const SIDEBAR_ID: &str = "sidebar";
 pub const APPROVAL_ID: &str = "approval";
 /// The status line's row (popovers open above its pieces).
 pub const STATUS_ID: &str = "status";
+/// The line above the message field that shows chook at work.
+pub const WORKING_SLOT_ID: &str = "working-slot";
 /// The card of the open popover.
 pub const POPOVER_ID: &str = "popover";
 /// The side panel (memory, workspaces).
@@ -1373,6 +1375,7 @@ pub fn session(app: &App, list: Widget) -> Widget {
     body_children.push(e);
   }
   if app.model.ready() && composer_shown(app) {
+    body_children.push(working_slot(app));
     body_children.push(composer(app));
   }
   body_children.push(status_bar(app));
@@ -2522,6 +2525,23 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
 
 /// The last row of the transcript while the tab on show is at work: the
 /// chick pecking, a shimmering verb and the seconds so far.
+/// Height of the line above the message field that shows chook at work.
+pub const WORKING_SLOT_HEIGHT: f32 = 22.0;
+
+/// The line above the message field: the pecking chick and its verb
+/// while chook works, else empty. Its height never changes, so nothing
+/// above it moves when a turn starts or ends.
+pub fn working_slot(app: &App) -> Widget {
+  let mut slot = if app.verb_shown() {
+    working_row(app)
+  } else {
+    ui::spacer_fixed(1.0)
+  };
+  ui::set_height(&mut slot, WORKING_SLOT_HEIGHT);
+  ui::set_id(&mut slot, WORKING_SLOT_ID);
+  slot
+}
+
 pub fn working_row(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;

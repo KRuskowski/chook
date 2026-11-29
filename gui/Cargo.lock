@@ -1060,7 +1060,8 @@ dependencies = [
 [[package]]
 name = "gloomy-app"
 version = "0.1.0"
-source = "git+https://github.com/KRuskowski/gloomy?rev=7557fb2c62b4fec13a07f2f6a6b2596a0837102e#7557fb2c62b4fec13a07f2f6a6b2596a0837102e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c993414d2ff5e3af6b48f92dfe72d5c7769d259d74a5e1aab98267cb162bfd4"
 dependencies = [
  "anyhow",
  "gloomy-core",
@@ -1073,7 +1074,8 @@ dependencies = [
 [[package]]
 name = "gloomy-core"
 version = "0.1.0"
-source = "git+https://github.com/KRuskowski/gloomy?rev=7557fb2c62b4fec13a07f2f6a6b2596a0837102e#7557fb2c62b4fec13a07f2f6a6b2596a0837102e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45a6a14ee7fd4f79455c75ed3f3532e3f7ac4d982f53020a3ecafc582a8a7935"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1099,7 +1101,8 @@ dependencies = [
 [[package]]
 name = "gloomy-driver"
 version = "0.1.0"
-source = "git+https://github.com/KRuskowski/gloomy?rev=7557fb2c62b4fec13a07f2f6a6b2596a0837102e#7557fb2c62b4fec13a07f2f6a6b2596a0837102e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "835f1b460e55f64aed9c68f7fc5c7ddd236a4e73abfe093b5f266fd999464bf3"
 dependencies = [
  "anyhow",
  "glam",
