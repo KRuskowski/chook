@@ -106,6 +106,23 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ),
   ("/copy", "", "copy the last answer to the clipboard"),
   (
+    "/attach",
+    "[PATH]",
+    "attach an image, a PDF or a text file to the next message (a list \
+     without a path; also @path in a message)",
+  ),
+  (
+    "/detach",
+    "[N|all]",
+    "remove the last attached file, the Nth, or all",
+  ),
+  (
+    "/screenshot",
+    "[full]",
+    "take a screenshot (you pick the area) and attach it; full for the \
+     whole screen",
+  ),
+  (
     "/theme",
     "[name]",
     "switch the colour theme (a list without a name)",
@@ -217,6 +234,11 @@ const KEYS: &[(&str, &str)] = &[
     "Ctrl+G",
     "edit the input in your text editor ($VISUAL or $EDITOR)",
   ),
+  (
+    "@path, Tab",
+    "attach a file to the message; Tab completes the path; Backspace in \
+     the empty box removes the last attached file",
+  ),
   ("Up, Ctrl+R", "earlier input; Ctrl+R searches it"),
   (
     "Alt+Down, Alt+Up",
@@ -234,6 +256,14 @@ const KEYS: &[(&str, &str)] = &[
   ("Ctrl+D", "leave"),
 ];
 
+/// The first question of a run: its text, a file piped in, and the
+/// files of `-a`.
+pub struct First {
+  pub text: String,
+  pub files: Vec<chook_core::attach::Attachment>,
+  pub paths: Vec<PathBuf>,
+}
+
 /// Runs the interactive chat. `first` is a question to answer before the
 /// first prompt (may be empty). `start` says which conversation to load
 /// first. With `interactive` false, answer `first` in the loaded
@@ -241,18 +271,48 @@ const KEYS: &[(&str, &str)] = &[
 pub async fn run(
   session: Session,
   opts: TurnOptions,
-  first: String,
+  first: First,
   interactive: bool,
   start: Start,
   update: Option<chook_core::updates::Check>,
 ) -> Result<ExitCode> {
-  let one_shot = !interactive && !first.trim().is_empty();
+  let has_files = !first.files.is_empty() || !first.paths.is_empty();
+  let one_shot = !interactive && (!first.text.trim().is_empty() || has_files);
   let opening = Opening {
     start: start.clone(),
     one_shot,
     quiet: opts.quiet,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
+  for f in first.files {
+    repl.pending.push(f);
+  }
+  let cwd = std::env::current_dir().unwrap_or_default();
+  for path in &first.paths {
+    // Asked for on the command line: no question about it.
+    let path = cwd.join(path);
+    match repl.engine.read_attachment(path.clone()).await {
+      Ok((name, bytes)) => {
+        let a = chook_core::attach::from_bytes(&name, &bytes)?;
+        repl.pending.push(a);
+      }
+      Err(e) => {
+        repl.finish().await;
+        drop(repl);
+        let _ = task.await;
+        // `-a` used to switch the file tools on (now `--agent`).
+        let hint = if path.exists() {
+          String::new()
+        } else {
+          " (-a attaches a file; the file tools are on without it)".into()
+        };
+        return Err(
+          e.context(format!("cannot attach {}{hint}", path.display())),
+        );
+      }
+    }
+  }
+  let first = first.text;
   // A release the last look found shows under the banner; a new look
   // runs in the background.
   if let Some(check) = update.filter(|_| !one_shot) {
@@ -307,6 +367,12 @@ enum Command {
   Usage,
   Save(Option<String>),
   Copy,
+  /// `/attach [PATH]`.
+  Attach(Option<String>),
+  /// `/detach [N|all]`.
+  Detach(Option<String>),
+  /// `/screenshot [full]`: true to pick an area.
+  Screenshot(bool),
   Agent(Option<bool>),
   /// `/orchestrate [on|off]`.
   Orchestrate(Option<bool>),
@@ -460,6 +526,13 @@ fn parse_command(text: &str) -> Input {
     "/usage" => plain(Command::Usage),
     "/save" => Input::Command(Command::Save(arg)),
     "/copy" => plain(Command::Copy),
+    "/attach" => Input::Command(Command::Attach(arg)),
+    "/detach" => Input::Command(Command::Detach(arg)),
+    "/screenshot" => match arg.as_deref() {
+      None => Input::Command(Command::Screenshot(true)),
+      Some("full") => Input::Command(Command::Screenshot(false)),
+      Some(_) => Input::Invalid("use /screenshot, or /screenshot full".into()),
+    },
     "/agent" => match arg.as_deref() {
       None => Input::Command(Command::Agent(None)),
       Some("on") => Input::Command(Command::Agent(Some(true))),
@@ -590,6 +663,20 @@ fn complete_input(
   models: impl FnOnce() -> Vec<String>,
 ) -> (usize, Vec<String>) {
   let before = &line[..pos];
+  // `@pa<Tab>` and `/attach pa<Tab>`: file paths.
+  let word_start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+  let word = &before[word_start..];
+  let attach_arg = before.starts_with("/attach ");
+  if word.starts_with('@') || (attach_arg && word_start > 0) {
+    let typed = word.strip_prefix('@').unwrap_or(word);
+    let start = pos - typed.len();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = dirs::home_dir();
+    return (
+      start,
+      crate::attachments::complete_path(typed, &cwd, home.as_deref()),
+    );
+  }
   if !before.starts_with('/') {
     return (pos, Vec::new());
   }
@@ -828,6 +915,10 @@ struct Repl {
   /// The session asked its launcher to start it again with other
   /// folders (see chook_core::relaunch): leave and exit with its code.
   restart: bool,
+  /// Files for the next message.
+  pending: crate::attachments::Pending,
+  /// How this terminal shows images.
+  graphics: crate::attachments::Graphics,
 }
 
 impl Repl {
@@ -857,8 +948,20 @@ impl Repl {
       tasks: HashMap::new(),
       after_turn: None,
       restart: false,
+      pending: crate::attachments::Pending::default(),
+      graphics: crate::attachments::this_terminal(),
     };
     repl.drain();
+    // `@api/...` names a folder of a session with several.
+    let folders = repl.engine.status().folders;
+    if folders.len() > 1 {
+      crate::attachments::set_folders(
+        folders
+          .into_iter()
+          .map(|f| (f.name, PathBuf::from(f.path)))
+          .collect(),
+      );
+    }
     Ok((repl, task))
   }
 
@@ -1095,8 +1198,15 @@ impl Repl {
         print_error_text(&message);
         Ok(())
       }
-      Event::UserMessage { .. }
-      | Event::ApprovalResolved { .. }
+      Event::UserMessage { attachments, .. } => {
+        self.show_files(&attachments);
+        Ok(())
+      }
+      Event::ToolAttachments { attachments, .. } => {
+        self.show_files(&attachments);
+        Ok(())
+      }
+      Event::ApprovalResolved { .. }
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
@@ -1136,11 +1246,63 @@ impl Repl {
   /// Asks a new question and draws the answer. Without an answer, the
   /// question comes back to the next input line.
   async fn ask_question(&mut self, text: String) -> Asked {
-    self.engine.send_message(text);
+    let mut files = self.pending.take();
+    for word in crate::attachments::at_words(&text) {
+      let cwd = std::env::current_dir().unwrap_or_default();
+      let home = dirs::home_dir();
+      let path = crate::attachments::resolve(&word, &cwd, home.as_deref());
+      // `@alice` is a name, not a file. A sandbox may not even look at a
+      // file outside the project (Windows): such a file is tried too.
+      let candidate = match std::fs::metadata(&path) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+      };
+      if !candidate {
+        continue;
+      }
+      match self.attach_path(&word).await {
+        Some(a) => files.push(a),
+        None => {
+          self.pending.restore(files);
+          self.prefill = text;
+          return Asked::Nothing;
+        }
+      }
+    }
+    let images = files.iter().filter(|a| a.is_image()).count();
+    if images > 0 && self.engine.vision() == Some(false) {
+      let model = self.engine.status().model;
+      let what = if images == 1 {
+        "the image".to_string()
+      } else {
+        format!("the {images} images")
+      };
+      let question = format!(
+        "{}{model} does not see images. Send without {what}?",
+        margin()
+      );
+      let yes = tokio::task::block_in_place(|| {
+        crate::approval::chat_confirm(&question, false)
+      })
+      .unwrap_or(false);
+      if !yes {
+        note("not sent; /model picks a model that sees images");
+        self.pending.restore(files);
+        self.prefill = text;
+        return Asked::Nothing;
+      }
+      files.retain(|a| !a.is_image());
+    }
+    if text.trim().is_empty() && files.is_empty() {
+      return Asked::Nothing;
+    }
+    let sent = files.clone();
+    self.engine.send_with(text, files);
     let s = self.follow_turn().await;
     self.footer(&s);
     if let Some(back) = s.returned.clone() {
       self.prefill = back;
+      self.pending.restore(sent);
     }
     let continues = if self.one_shot {
       "chook -c continues"
@@ -1414,6 +1576,19 @@ impl Repl {
       };
       let pending = crate::anim::background_pending;
       let print_pending = crate::anim::background_flush;
+      let files = self.pending.clone();
+      let engine = self.engine.clone();
+      let chips = move || {
+        let model = engine.status().model;
+        let vision = chook_core::models::info(&model).vision;
+        files
+          .list()
+          .iter()
+          .map(|a| crate::attachments::chip(a, &model, vision))
+          .collect()
+      };
+      let files = self.pending.clone();
+      let detach = move || files.remove(None).map(|a| a.name);
       let hooks = Hooks {
         status: &status,
         complete: &complete,
@@ -1421,6 +1596,8 @@ impl Repl {
         pending: &pending,
         print_pending: &print_pending,
         cycle_mode: &cycle_mode,
+        chips: &chips,
+        detach: &detach,
       };
       tokio::task::block_in_place(|| f(&mut tui, &hooks))
     };
@@ -1658,6 +1835,16 @@ impl Repl {
       }
       Command::Save(file) => self.save_markdown(file).await,
       Command::Copy => self.copy().await,
+      Command::Attach(None) => self.list_pending(),
+      Command::Attach(Some(path)) => {
+        let path = path.trim().trim_matches(['"', '\'']).to_string();
+        if let Some(a) = self.attach_path(&path).await {
+          note(format!("attached {}", a.describe()));
+          self.pending.push(a);
+        }
+      }
+      Command::Detach(arg) => self.detach(arg.as_deref()),
+      Command::Screenshot(area) => self.screenshot(area).await,
       Command::Agent(on) => match self.engine.switch_tools(on).await {
         Ok(changed) => print_changed(&changed),
         Err(e) => print_error(&e),
@@ -2785,6 +2972,133 @@ impl Repl {
     }
   }
 
+  /// Prints the files of a message or a tool result: images drawn where
+  /// the terminal can, else a line each.
+  fn show_files(&self, files: &[chook_protocol::Attachment]) {
+    if files.is_empty() || !ui::stdout_layout() {
+      return;
+    }
+    let mut out = String::new();
+    for a in files {
+      out.push_str(&crate::attachments::show(
+        a,
+        self.graphics,
+        ui::columns(),
+        ui::rows(),
+      ));
+    }
+    print!("{out}");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+  }
+
+  /// Reads a file to attach. A file the session may read is read at
+  /// once; one outside the project only after the user said yes,
+  /// through the supervisor while the lock is on. None after a problem,
+  /// which is printed.
+  async fn attach_path(
+    &mut self,
+    word: &str,
+  ) -> Option<chook_core::attach::Attachment> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = dirs::home_dir();
+    let path = crate::attachments::resolve(word, &cwd, home.as_deref());
+    if self.pending.len() >= chook_core::attach::MAX_FILES {
+      warn(format!(
+        "at most {} files go with one message",
+        chook_core::attach::MAX_FILES
+      ));
+      return None;
+    }
+    if !self.engine.readable_inside(&path) {
+      let question = format!(
+        "{}attach {} from outside the project?",
+        margin(),
+        path.display()
+      );
+      let yes = tokio::task::block_in_place(|| {
+        crate::approval::chat_confirm(&question, true)
+      })
+      .unwrap_or(false);
+      if !yes {
+        note("not attached");
+        return None;
+      }
+    }
+    let read = self.engine.read_attachment(path.clone()).await;
+    let made = read
+      .and_then(|(name, bytes)| chook_core::attach::from_bytes(&name, &bytes));
+    match made {
+      Ok(a) => Some(a),
+      Err(e) => {
+        print_error(&e.context(format!("cannot attach {word}")));
+        None
+      }
+    }
+  }
+
+  /// `/attach` without a path: the files waiting for the next message.
+  fn list_pending(&self) {
+    let files = self.pending.list();
+    if files.is_empty() {
+      note(
+        "no files attached; /attach PATH or @path in a message attaches \
+         one, /screenshot takes a screenshot",
+      );
+      return;
+    }
+    for (i, a) in files.iter().enumerate() {
+      note(format!("{}. {}", i + 1, a.describe()));
+    }
+  }
+
+  /// `/detach [N|all]`.
+  fn detach(&self, arg: Option<&str>) {
+    match arg {
+      Some("all") => {
+        let n = self.pending.clear();
+        note(format!("removed {n} file{}", if n == 1 { "" } else { "s" }));
+      }
+      Some(n) => match n.parse::<usize>() {
+        Ok(n) if n >= 1 => match self.pending.remove(Some(n - 1)) {
+          Some(a) => note(format!("removed {}", a.name)),
+          None => warn(format!("there is no file {n}; /attach lists them")),
+        },
+        _ => warn("use /detach, /detach N or /detach all"),
+      },
+      None => match self.pending.remove(None) {
+        Some(a) => note(format!("removed {}", a.name)),
+        None => note("no files attached"),
+      },
+    }
+  }
+
+  /// `/screenshot`: the user takes a screenshot (the desktop's own dialog
+  /// asks), and it goes with the next message.
+  async fn screenshot(&mut self, area: bool) {
+    note(if area {
+      "taking a screenshot: choose the area on your screen (Esc cancels)"
+    } else {
+      "taking a screenshot of the whole screen"
+    });
+    match self.engine.screenshot(area).await {
+      Ok(Some(png)) => {
+        let name = chrono::Local::now()
+          .format("screenshot-%Y-%m-%d-%H%M%S.png")
+          .to_string();
+        match chook_core::attach::from_bytes(&name, &png) {
+          Ok(a) => {
+            note(format!("attached {}", a.describe()));
+            self.pending.push(a);
+          }
+          Err(e) => print_error(&e),
+        }
+      }
+      Ok(None) => note("no screenshot: cancelled"),
+      Err(e) => print_error(&e),
+    }
+  }
+
   async fn save_markdown(&self, file: Option<String>) {
     let markdown = match self.engine.export_markdown().await {
       Ok(Some(m)) => m,
@@ -2969,8 +3283,8 @@ fn margin() -> &'static str {
   if ui::stderr_layout() { " " } else { "" }
 }
 
-/// Rows of the `/model` list: tier, effort levels and price of each
-/// model. The current model shows the effort in use; the others the
+/// Rows of the `/model` list: tier, effort levels, price and whether it
+/// sees images. The current model shows the effort in use; the others the
 /// configured level, else their own starting level.
 fn model_items(
   names: &[String],
@@ -2987,8 +3301,21 @@ fn model_items(
       } else {
         wanted.or(info.start_level())
       };
-      let price = info.price.map(|p| p.short()).unwrap_or_default();
-      Item::new(name, &price).with_model(info.tier, info.levels, shown)
+      let price = info.price.map(|p| p.short());
+      let vision = match info.vision {
+        Some(true) => Some("sees images"),
+        Some(false) => Some("text only"),
+        None => None,
+      };
+      let about: Vec<String> = price
+        .into_iter()
+        .chain(vision.map(str::to_string))
+        .collect();
+      Item::new(name, &about.join(" · ")).with_model(
+        info.tier,
+        info.levels,
+        shown,
+      )
     })
     .collect()
 }
@@ -3308,10 +3635,12 @@ mod tests {
     let items = model_items(&names, "gemini-pro", Some(Effort::High), None);
     assert_eq!(items[0].effort(), Some(Effort::High));
     assert_eq!(items[0].tier, Some(crate::models::Tier::Frontier));
-    assert_eq!(items[0].about, "", "no price unless certain");
+    assert_eq!(items[0].about, "sees images", "no price unless certain");
     // Others start at their own level, or the configured one.
     assert_eq!(items[1].effort(), Some(Effort::Medium));
-    assert_eq!(items[1].about, "$4/$20");
+    assert_eq!(items[1].about, "$4/$20 · sees images");
+    assert_eq!(items[2].about, "text only");
+    assert_eq!(items[3].about, "", "not known either way");
     assert_eq!(items[2].effort(), None);
     assert!(items[2].levels.is_empty());
     assert_eq!(items[3].tier, None);

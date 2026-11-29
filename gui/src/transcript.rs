@@ -5,8 +5,8 @@
 //! cards that changed and patches a streaming answer in place.
 
 use chook_protocol::{
-  ApprovalRequest, Decision, Event, HistoryMessage, HistoryRole, NoticeKind,
-  Outcome, TurnOutcome, TurnSummary, Usage,
+  ApprovalRequest, Attachment, Decision, Event, HistoryMessage, HistoryRole,
+  NoticeKind, Outcome, TurnOutcome, TurnSummary, Usage,
 };
 
 /// Where a line of work stands.
@@ -41,8 +41,10 @@ pub enum Entry {
     messages: u64,
     notes: Vec<String>,
   },
+  /// A question, with the files attached to it.
   User {
     text: String,
+    attachments: Vec<Attachment>,
   },
   /// One request's answer. `reasoning` is shown folded unless
   /// `show_reasoning`.
@@ -61,6 +63,8 @@ pub enum Entry {
     state: ToolState,
     title: Option<String>,
     detail: Option<String>,
+    /// Files the call gave the model (an image `read_file` read).
+    attachments: Vec<Attachment>,
   },
   /// A change applied without asking.
   Change {
@@ -309,6 +313,7 @@ impl Transcript {
       match m.role {
         HistoryRole::User => entries.push(Entry::User {
           text: m.text.clone(),
+          attachments: m.attachments.clone(),
         }),
         HistoryRole::Assistant => {
           if !m.text.trim().is_empty() {
@@ -329,6 +334,7 @@ impl Transcript {
               state: ToolState::Done,
               title: Some(call.title.clone()),
               detail: None,
+              attachments: Vec::new(),
             });
           }
         }
@@ -336,10 +342,15 @@ impl Transcript {
           let at = m.tool_call_id.as_ref().and_then(|id| {
             lines.iter().find(|(l, _)| l == id).map(|(_, i)| *i)
           });
-          if let Some(Entry::Tool { state, detail, .. }) =
-            at.and_then(|i| entries.get_mut(i))
+          if let Some(Entry::Tool {
+            state,
+            detail,
+            attachments,
+            ..
+          }) = at.and_then(|i| entries.get_mut(i))
           {
             *detail = (!m.text.is_empty()).then(|| m.text.clone());
+            attachments.extend(m.attachments.iter().cloned());
             if m.is_error {
               *state = ToolState::Failed;
             }
@@ -394,12 +405,26 @@ impl Transcript {
           notes: notes.clone(),
         });
       }
-      Event::UserMessage { text } => {
+      Event::UserMessage { text, attachments } => {
         self.finish_request();
         self.busy = true;
         self.returned = None;
-        self.push(Entry::User { text: text.clone() });
+        self.push(Entry::User {
+          text: text.clone(),
+          attachments: attachments.clone(),
+        });
       }
+      Event::ToolAttachments {
+        id,
+        attachments: files,
+      } => match self.tool_by_id(id) {
+        Some(item) => self.update(item, |e| {
+          if let Entry::Tool { attachments, .. } = e {
+            attachments.extend(files.iter().cloned());
+          }
+        }),
+        None => return false,
+      },
       Event::RequestStarted { .. } => {
         self.finish_request();
         self.busy = true;
@@ -430,6 +455,7 @@ impl Transcript {
           state: ToolState::Preparing,
           title: None,
           detail: None,
+          attachments: Vec::new(),
         });
       }
       Event::ToolsStarted { .. } => {}
@@ -458,6 +484,7 @@ impl Transcript {
           state: ToolState::Running,
           title: None,
           detail: None,
+          attachments: Vec::new(),
         };
         match self.first_preparing().filter(|_| !*step) {
           Some(prep) => self.update(prep, |e| *e = entry),
@@ -495,6 +522,7 @@ impl Transcript {
             state: (*outcome).into(),
             title: t.clone(),
             detail: d.clone(),
+            attachments: Vec::new(),
           });
         }
       },
@@ -564,7 +592,7 @@ impl Transcript {
       // The question went back out of the conversation, into the
       // composer.
       let last_user = self.items.iter().rposition(
-        |i| matches!(&i.entry, Entry::User { text: t } if t == text),
+        |i| matches!(&i.entry, Entry::User { text: t, .. } if t == text),
       );
       if let Some(i) = last_user {
         self.items.remove(i);

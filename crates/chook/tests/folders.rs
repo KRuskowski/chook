@@ -376,6 +376,27 @@ fn a_project_restarts_with_one_more_folder_in_the_same_conversation() {
   let last_request = seen.lock().unwrap().last().unwrap().clone();
   let sent = last_request["messages"].to_string();
   assert!(sent.contains("list the files"), "{sent}");
+  // A file attached by its path in the model's terms: `notes/...`.
+  let r = server.call(
+    "turn/send",
+    json!({"text": "see this", "attachments": [{"path": "notes/todo.md"}]}),
+  );
+  assert!(r["error"].is_null(), "{r}");
+  let deadline = Instant::now() + STEP;
+  loop {
+    assert!(Instant::now() < deadline, "no turn_finished");
+    let msg = server.lines.recv_timeout(STEP).expect("an event");
+    if msg["params"]["type"] == "turn_finished" {
+      break;
+    }
+  }
+  let sent = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+  assert!(sent.contains("- ship"), "{sent}");
+  let outside = server.call(
+    "turn/send",
+    json!({"text": "x", "attachments": [{"path": "api/../../cfg/config.toml"}]}),
+  );
+  assert!(outside["error"].is_object(), "{outside}");
   // And a folder can go again; the last one cannot.
   let gone = server.call("folders/remove", json!({"name": "docs"}));
   assert_eq!(names(&gone["result"]["folders"]), ["api rw", "notes ro"]);

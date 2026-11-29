@@ -25,6 +25,8 @@
 //! {"op":"prune"}
 //! {"op":"shell","workspace":"..."}
 //! {"op":"run_editor","text":"..."}
+//! {"op":"screenshot","area":true}
+//! {"op":"read_file","path":"/home/me/Downloads/plot.png"}
 //! {"op":"save_login","provider":"...","url":null,"model":null,
 //!  "key":"...","make_default":false}
 //! {"op":"add_rule","class":"edit","glob":"src/main.rs","policy":"allow"}
@@ -53,7 +55,15 @@
 //! path, refuse a symbolic link or anything but a plain file there, take
 //! at most 32 KiB of text, write only over the revision the parent saw,
 //! and seal the new file again on Windows (see
-//! [`crate::instruction_files`]). It exits when the parent's end
+//! [`crate::instruction_files`]). A screenshot is taken only when `[sandbox]
+//! exec` lists `screenshot`, through the desktop's own dialog where there
+//! is one (see [`crate::capture`]); the parent sends the request only for
+//! the user's `/screenshot`. `read_file` reads one file the user attached
+//! from outside the project (the parent asks the user first): an absolute
+//! path to a regular file of at most 32 MB that is an image, a PDF or
+//! text, never one that looks like it holds secrets (keys, `.env`, the
+//! folders of SSH, GnuPG and cloud tools, chook's own config and data).
+//! It exits when the parent's end
 //! of the pipe closes, stopping the helpers that still run.
 //!
 //! The helper requests need a project with git repositories (the top of
@@ -248,6 +258,15 @@ pub enum Request {
   /// Ctrl+G: edit `text` in the user's editor, on the user's terminal.
   RunEditor {
     text: String,
+  },
+  /// `/screenshot`: a screenshot the user takes, `area` to pick a part.
+  Screenshot {
+    #[serde(default)]
+    area: bool,
+  },
+  /// A file the user attached from outside the project.
+  ReadFile {
+    path: PathBuf,
   },
   /// `/login` in a locked session: keep the key and settings.
   SaveLogin {
@@ -496,6 +515,16 @@ pub enum Reply {
   LoginSaved {
     /// What was done, one line each.
     messages: Vec<String>,
+  },
+  /// The screenshot as PNG (base64); none when the user cancelled.
+  Screenshot {
+    #[serde(default)]
+    data: Option<String>,
+  },
+  /// `read_file`: the file's bytes (base64) and its name.
+  FileRead {
+    name: String,
+    data: String,
   },
   RuleAdded {
     /// As written, e.g. `allow = ["edit:src/main.rs"]`.
@@ -1028,6 +1057,8 @@ impl Supervisor {
         short_name,
       } => self.rename(&workspace, &short_name),
       Request::RunEditor { text } => self.run_editor(&text),
+      Request::Screenshot { area } => self.screenshot(area),
+      Request::ReadFile { path } => read_attachment(&path),
       Request::SaveLogin {
         provider,
         url,
@@ -1074,6 +1105,19 @@ impl Supervisor {
         text: None,
         note: Some(note),
       }),
+    }
+  }
+
+  /// `/screenshot` under the lock.
+  fn screenshot(&self, area: bool) -> Result<Reply> {
+    if !self.setup.exec.iter().any(|p| p == "screenshot") {
+      bail!("screenshots are switched off ([sandbox] exec)");
+    }
+    match crate::capture::screenshot(area)? {
+      crate::capture::Shot::Image(bytes) => Ok(Reply::Screenshot {
+        data: Some(crate::attach::encode_base64(&bytes)),
+      }),
+      crate::capture::Shot::Cancelled => Ok(Reply::Screenshot { data: None }),
     }
   }
 
@@ -2224,6 +2268,87 @@ fn write_instructions(text: &str, revision: &str) -> Result<Reply> {
 /// How the helper says it was confined, from its startup line
 /// (`agent mode · root ... · Landlock fully enforced (ABI 7)`, or
 /// `AppContainer fully enforced (...)` on Windows).
+/// Why `path` may not be attached from outside the project, if it may
+/// not: it looks like it holds secrets.
+pub fn attachment_refused(path: &Path) -> Option<String> {
+  const PRIVATE_DIRS: [&str; 8] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".netrc",
+  ];
+  let shown = path.display().to_string();
+  let names: Vec<String> = path
+    .components()
+    .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+    .collect();
+  if names.iter().any(|n| PRIVATE_DIRS.contains(&n.as_str())) {
+    return Some(format!("`{shown}` is in a folder of keys or logins"));
+  }
+  let name = names.last().map(String::as_str).unwrap_or("");
+  if crate::sandbox::is_secret(name) {
+    return Some(format!("`{shown}` looks like it holds secrets"));
+  }
+  // The config file, the keys next to it, the key store, the data
+  // folder (conversations, the memory, the audit log).
+  let config = crate::config::config_path();
+  let own = [
+    config.clone(),
+    config.and_then(|p| p.parent().map(|d| d.join("keys"))),
+    crate::keystore::default_dir(),
+    crate::config::data_dir(),
+  ];
+  for dir in own.into_iter().flatten() {
+    let dir = crate::paths::canonical(&dir).unwrap_or(dir);
+    if path.starts_with(&dir) {
+      return Some(format!("`{shown}` is one of chook's own files"));
+    }
+  }
+  None
+}
+
+/// `read_file`: one file the user attached from outside the project.
+fn read_attachment(path: &Path) -> Result<Reply> {
+  let (name, bytes) = read_outside(path)?;
+  Ok(Reply::FileRead {
+    name,
+    data: crate::attach::encode_base64(&bytes),
+  })
+}
+
+/// Reads a file the user attached from outside the project, with the
+/// checks of the supervisor's `read_file`: its name and bytes.
+pub fn read_outside(path: &Path) -> Result<(String, Vec<u8>)> {
+  if !path.is_absolute() {
+    bail!("the path must be absolute");
+  }
+  let real = crate::paths::canonical(path)
+    .with_context(|| format!("cannot find {}", path.display()))?;
+  for p in [path, real.as_path()] {
+    if let Some(why) = attachment_refused(p) {
+      bail!("{why}; chook does not attach it");
+    }
+  }
+  let meta = std::fs::metadata(&real)?;
+  if !meta.is_file() {
+    bail!("{} is not a file", path.display());
+  }
+  let bytes = crate::engine::read_limited(&real)
+    .with_context(|| format!("cannot read {}", path.display()))?;
+  if crate::attach::sniff(&bytes) == crate::attach::Sniffed::Other {
+    bail!("{} is not an image, a PDF or a text file", path.display());
+  }
+  let name = path
+    .file_name()
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_else(|| "file".into());
+  Ok((name, bytes))
+}
+
 fn lock_line(data_dir: &Path) -> Option<String> {
   let text =
     std::fs::read_to_string(data_dir.join(workspace::LOG_FILE)).ok()?;
@@ -2445,6 +2570,30 @@ impl Client {
     }
   }
 
+  /// `/screenshot`: the PNG, or None when the user cancelled.
+  pub fn screenshot(&mut self, area: bool) -> Result<Option<Vec<u8>>> {
+    match self.call(&Request::Screenshot { area })? {
+      Reply::Screenshot { data: Some(d) } => {
+        Ok(Some(crate::attach::decode_base64(&d)?))
+      }
+      Reply::Screenshot { data: None } => Ok(None),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// A file the user attached from outside the project: its name and
+  /// bytes.
+  pub fn read_file(&mut self, path: &Path) -> Result<(String, Vec<u8>)> {
+    match self.call(&Request::ReadFile {
+      path: path.to_path_buf(),
+    })? {
+      Reply::FileRead { name, data } => {
+        Ok((name, crate::attach::decode_base64(&data)?))
+      }
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// The daily look for a newer release (see [`crate::updates`]): the
   /// newer release, if there is one.
   pub fn check_update(&mut self) -> Result<Option<crate::updates::Release>> {
@@ -2561,6 +2710,10 @@ mod tests {
       },
       Request::RunEditor {
         text: "draft\nmore".into(),
+      },
+      Request::Screenshot { area: true },
+      Request::ReadFile {
+        path: "/home/me/Downloads/plot.png".into(),
       },
       Request::SaveLogin {
         provider: "gw".into(),

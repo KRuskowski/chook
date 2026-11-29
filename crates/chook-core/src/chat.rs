@@ -78,6 +78,9 @@ pub struct Turn {
   /// The answer's content blocks as the Claude API sent them, to be kept
   /// with the conversation and sent back unchanged.
   pub blocks: Option<Value>,
+  /// chook's estimate of the prompt tokens the attachments took (in the
+  /// last request of the answer).
+  pub attachment_tokens: Option<u64>,
 }
 
 impl Turn {
@@ -100,6 +103,9 @@ impl Turn {
     self.cache_read = sum(self.cache_read, later.cache_read);
     self.cache_write = sum(self.cache_write, later.cache_write);
     self.elapsed += later.elapsed;
+    if later.attachment_tokens.is_some() {
+      self.attachment_tokens = later.attachment_tokens;
+    }
     self.interrupted |= later.interrupted;
     if self.budget.spend.is_none() {
       self.budget = later.budget.clone();
@@ -115,8 +121,18 @@ impl Turn {
       cache_write: self.cache_write,
       cost: self.cost,
       elapsed_ms: u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+      attachment_tokens: self.attachment_tokens,
     }
   }
+}
+
+/// chook's estimate of the prompt tokens the attachments of `messages`
+/// take with `model`; None without attachments.
+pub fn attachment_tokens(messages: &[Message], model: &str) -> Option<u64> {
+  let vision = crate::models::info(model).vision != Some(false);
+  let files: Vec<_> = messages.iter().flat_map(|m| &m.attachments).collect();
+  (!files.is_empty())
+    .then(|| files.iter().map(|a| a.tokens(model, vision)).sum())
 }
 
 /// Sends `messages` (offering `tools`, if any) with `request_opts` and
@@ -156,6 +172,7 @@ pub async fn run_turn(
     }
   };
   turn.budget = stream.budget.clone();
+  turn.attachment_tokens = attachment_tokens(messages, &session.model);
 
   let mut notices: Vec<String> = Vec::new();
   loop {

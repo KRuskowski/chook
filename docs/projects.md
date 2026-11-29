@@ -103,6 +103,7 @@ write_file notes/todo.md → refused: notes may only be read
 - Absolute paths still work when they lead into a folder; the result is shown under the folder's name.
 - The extra folders of `[sandbox] extra_read` and `extra_write` keep working and are still shown by their absolute path.
 - The system prompt names the folders and their access, and the project's name.
+- Attaching files works the same way: `@web/img/logo.png` in the terminal (Tab completes the folder names too; the current folder's own entries win over a folder name), and a relative `path` of an attachment over the protocol starts with the folder's name.
 
 ## Permissions
 

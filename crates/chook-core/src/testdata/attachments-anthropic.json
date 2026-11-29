@@ -1,0 +1,81 @@
+[
+  {
+    "content": [
+      {
+        "source": {
+          "data": "iVBORw0KGgo=",
+          "media_type": "image/png",
+          "type": "base64"
+        },
+        "type": "image"
+      },
+      {
+        "text": "<file name=\"notes.md\">\n# Notes\nhi\n</file>",
+        "type": "text"
+      },
+      {
+        "source": {
+          "data": "JVBERi0xLjQ=",
+          "media_type": "application/pdf",
+          "type": "base64"
+        },
+        "title": "paper.pdf",
+        "type": "document"
+      },
+      {
+        "text": "What do these show?",
+        "type": "text"
+      }
+    ],
+    "role": "user"
+  },
+  {
+    "content": [
+      {
+        "id": "call_1",
+        "input": {
+          "path": "img/logo.png"
+        },
+        "name": "read_file",
+        "type": "tool_use"
+      },
+      {
+        "id": "call_2",
+        "input": {
+          "path": "README.md"
+        },
+        "name": "read_file",
+        "type": "tool_use"
+      }
+    ],
+    "role": "assistant"
+  },
+  {
+    "content": [
+      {
+        "content": [
+          {
+            "text": "`img/logo.png` is an image.",
+            "type": "text"
+          },
+          {
+            "source": {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png",
+              "type": "base64"
+            },
+            "type": "image"
+          }
+        ],
+        "tool_use_id": "call_1",
+        "type": "tool_result"
+      },
+      {
+        "content": "# Readme",
+        "tool_use_id": "call_2",
+        "type": "tool_result"
+      }
+    ],
+    "role": "user"
+  }
+]

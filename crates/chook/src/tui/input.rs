@@ -19,6 +19,8 @@ pub enum Action {
   ClearScreen,
   /// Switch to the next permission mode (Shift+Tab).
   CycleMode,
+  /// Remove the last attachment (Backspace in an empty box).
+  Detach,
 }
 
 /// Completion candidates shown under the box.
@@ -55,6 +57,8 @@ pub struct Input {
   pub hint: Option<String>,
   /// Width of the text area, for Up/Down between rows.
   pub width: usize,
+  /// Files waiting for the message (their chips are in the box).
+  pub chips: usize,
 }
 
 /// True unless the text opens a `"""` block that is not closed yet.
@@ -187,6 +191,9 @@ impl Input {
       KeyCode::Char(c) if !ctrl && !alt => {
         let mut buf = [0; 4];
         t.insert(c.encode_utf8(&mut buf));
+      }
+      KeyCode::Backspace if t.is_empty() && self.chips > 0 => {
+        return Action::Detach;
       }
       KeyCode::Backspace if alt || ctrl => t.delete_word_before(),
       KeyCode::Backspace => t.backspace(),

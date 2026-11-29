@@ -13,6 +13,7 @@ homepage.workspace = true
 chook-protocol.workspace = true
 anstyle.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -20,7 +21,9 @@ dirs.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 ignore.workspace = true
+image.workspace = true
 keyring.workspace = true
+pdf-extract.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 muninn.workspace = true
@@ -51,6 +54,8 @@ dbus.workspace = true
 landlock.workspace = true
 
 [target."cfg(windows)".dependencies]
+# The snipping overlay's screenshot comes on the clipboard (capture.rs).
+arboard = { workspace = true, features = ["image-data"] }
 rpassword.workspace = true
 windows-sys.workspace = true
 

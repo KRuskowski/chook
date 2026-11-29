@@ -240,7 +240,9 @@ impl MemoryView {
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
   Initialize,
-  Send(String),
+  /// `turn/send`: the text and the files, back to the composer if it
+  /// fails.
+  Send(String, Vec<p::AttachmentInput>),
   HelperSend(String),
   Answer,
   Models,
@@ -340,6 +342,11 @@ pub struct Model {
   /// Text for the composer: a question the engine handed back, or a
   /// message that could not be sent.
   pub composer_refill: Option<String>,
+  /// Files for the composer's chips: those of a question the engine
+  /// handed back or that could not be sent.
+  pub files_refill: Vec<p::AttachmentInput>,
+  /// The files of the last question sent, until its turn is over.
+  last_files: Vec<p::AttachmentInput>,
   /// Notices for toasts, oldest first; the view takes them.
   notices: Vec<(NoticeKind, String)>,
   /// The server's stderr, newest last.
@@ -389,6 +396,8 @@ impl Model {
       composer_refill: None,
       restart: None,
       folders_busy: false,
+      files_refill: Vec::new(),
+      last_files: Vec::new(),
       notices: Vec::new(),
       log: VecDeque::new(),
       merging: None,
@@ -551,7 +560,7 @@ impl Model {
         Ok(init) => self.initialized(init),
         Err(e) => self.phase = Phase::Failed(format!("initialize: {e}")),
       },
-      Pending::Send(text) => {
+      Pending::Send(text, _) => {
         if let Ok(a) = parse::<p::Accepted>(result)
           && !a.queued
         {
@@ -719,7 +728,13 @@ impl Model {
   fn failed(&mut self, pending: Pending, message: String) {
     match pending {
       Pending::Initialize => self.phase = Phase::Failed(message),
-      Pending::Send(text) | Pending::HelperSend(text) => {
+      Pending::Send(text, files) => {
+        self.queued.retain(|q| *q != text);
+        self.composer_refill = Some(text);
+        self.files_refill = files;
+        self.notice(NoticeKind::Error, message);
+      }
+      Pending::HelperSend(text) => {
         self.queued.retain(|q| *q != text);
         self.composer_refill = Some(text);
         self.notice(NoticeKind::Error, message);
@@ -850,7 +865,7 @@ impl Model {
           }
         }
       }
-      Event::UserMessage { ref text } => {
+      Event::UserMessage { ref text, .. } => {
         if let Some(i) = self.queued.iter().position(|q| q == text) {
           self.queued.remove(i);
         }
@@ -869,8 +884,10 @@ impl Model {
           }
         }
         self.main.apply(&event);
+        let files = std::mem::take(&mut self.last_files);
         if let Some(text) = self.main.returned.take() {
           self.composer_refill = Some(text);
+          self.files_refill = files;
         }
         // A cancel answers the approvals it stopped.
         if !self.busy() {
@@ -1018,8 +1035,24 @@ impl Model {
   /// helper in a helper's view, the next task of a finished workspace
   /// in its view. Returns false when nothing was sent.
   pub fn submit(&mut self, text: &str) -> bool {
+    self.submit_with(text, Vec::new())
+  }
+
+  /// [`Model::submit`] with files, which go only to the main session.
+  pub fn submit_with(
+    &mut self,
+    text: &str,
+    files: Vec<p::AttachmentInput>,
+  ) -> bool {
     let text = text.trim_end().to_string();
-    if text.trim().is_empty() || !self.ready() {
+    if (text.trim().is_empty() && files.is_empty()) || !self.ready() {
+      return false;
+    }
+    if !files.is_empty() && self.tab != Tab::Main {
+      self.notice(
+        NoticeKind::Warning,
+        "files go only to the main conversation, not to helpers".to_string(),
+      );
       return false;
     }
     match self.tab.clone() {
@@ -1027,11 +1060,12 @@ impl Model {
         if self.busy() {
           self.queued.push(text.clone());
         }
-        self.request(
-          method::TURN_SEND,
-          json!({"text": text}),
-          Pending::Send(text),
-        );
+        self.last_files = files.clone();
+        let mut params = json!({"text": text});
+        if !files.is_empty() {
+          params["attachments"] = json!(files);
+        }
+        self.request(method::TURN_SEND, params, Pending::Send(text, files));
       }
       Tab::Helper(name) => {
         self.request(
@@ -1052,6 +1086,18 @@ impl Model {
       }
     }
     true
+  }
+
+  /// Whether the model in use sees images: what the model list says,
+  /// none when it does not know.
+  pub fn vision(&self) -> Option<bool> {
+    let model = &self.status.as_ref()?.model;
+    self.model_vision(model)
+  }
+
+  /// Whether `model` sees images, as the model list says.
+  pub fn model_vision(&self, model: &str) -> Option<bool> {
+    self.models.iter().find(|m| m.id == model)?.vision
   }
 
   /// Stops what the running turn waits for. Returns false when no turn

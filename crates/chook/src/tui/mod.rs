@@ -139,6 +139,10 @@ pub struct Hooks<'a> {
   pub print_pending: &'a dyn Fn(),
   /// Shift+Tab: switches to the next mode; the text says what happened.
   pub cycle_mode: &'a dyn Fn() -> String,
+  /// The chips of the files that go with the next message.
+  pub chips: &'a dyn Fn() -> Vec<String>,
+  /// Backspace in the empty box: removes the last file; says which.
+  pub detach: &'a dyn Fn() -> Option<String>,
 }
 
 /// Writes `bytes` to the terminal in one go, with stdout and stderr held so
@@ -951,8 +955,21 @@ impl Tui {
       };
       let line = self.status_line(&look, &status, hint);
       let to = self.view_name();
-      let mut view =
-        view::input(&look, &mut input, &self.history, line, to.as_deref());
+      // Files go only with messages to the main agent.
+      let chips = if self.view.is_none() {
+        (hooks.chips)()
+      } else {
+        Vec::new()
+      };
+      input.chips = chips.len();
+      let mut view = view::input(
+        &look,
+        &mut input,
+        &self.history,
+        line,
+        to.as_deref(),
+        &chips,
+      );
       view.lines.extend(panel);
       self.show(&view)?;
       self.follow_view()?;
@@ -1032,6 +1049,9 @@ impl Tui {
       match action {
         Action::None => {}
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
+        Action::Detach => {
+          input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
+        }
         Action::Submit(text) => break Read::Line(text),
         // In a view, Ctrl+D goes back to the main agent.
         Action::Eof if self.view.is_some() => break Read::Switch(Target::Main),
@@ -1363,7 +1383,10 @@ impl Tui {
       let look = self.look(ui::rows());
       let hint = input.hint.as_deref().map(view::Hint::Note);
       let line = self.status_line(&look, &(hooks.status)(), hint);
-      let mut view = view::input(&look, &mut input, &self.history, line, None);
+      let chips = (hooks.chips)();
+      input.chips = chips.len();
+      let mut view =
+        view::input(&look, &mut input, &self.history, line, None, &chips);
       if view.lines.len() >= ui::rows() {
         view.lines.truncate(ui::rows().saturating_sub(1).max(1));
       }
@@ -1393,6 +1416,9 @@ impl Tui {
       match action {
         Action::None => {}
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
+        Action::Detach => {
+          input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
+        }
         Action::Submit(text) => break Read::Line(text),
         Action::Eof => break Read::Eof,
         Action::Editor(text) => break Read::Editor(text),

@@ -418,6 +418,63 @@ fn binary_files_are_refused() {
 }
 
 #[test]
+fn images_come_back_as_an_image_with_the_result() {
+  use crate::attach::{Content, samples};
+  let f = fixture(Access::ReadOnly);
+  fs::create_dir_all(f.root.join("img")).unwrap();
+  fs::write(f.root.join("img/plot.png"), samples::png(2000, 1000)).unwrap();
+  let out = read(&f.sb, "img/plot.png").unwrap();
+  assert!(out.starts_with("`img/plot.png` is an image ("), "{out}");
+  assert!(out.contains("1568×784 as sent as PNG"), "{out}");
+  assert!(out.contains("scaled down from 2000×1000"), "{out}");
+  assert!(out.ends_with("it is attached to this result."), "{out}");
+  let files = f.sb.take_attachments();
+  assert_eq!(files.len(), 1);
+  assert!(matches!(
+    files[0].content,
+    Content::Image {
+      width: 1568,
+      height: 784,
+      ..
+    }
+  ));
+  assert!(f.sb.take_attachments().is_empty(), "taken once");
+  assert_eq!(
+    crate::agent::result_summary("read_file", &out).as_deref(),
+    Some("image 1568×784")
+  );
+  // Still only inside the sandbox.
+  fs::write(f.outside.join("o.png"), samples::png(4, 4)).unwrap();
+  assert!(read(&f.sb, "../outside/o.png").is_err());
+  assert!(f.sb.take_attachments().is_empty());
+}
+
+#[test]
+fn pdfs_come_back_as_their_text() {
+  let f = fixture(Access::ReadOnly);
+  let pdf = crate::attach::samples::pdf("Quarterly numbers", 2);
+  fs::write(f.root.join("report.pdf"), pdf).unwrap();
+  let out = read(&f.sb, "report.pdf").unwrap();
+  assert!(
+    out.starts_with("[`report.pdf`: the text of a PDF of 2 pages"),
+    "{out}"
+  );
+  assert!(
+    out.contains("layout, pictures and charts are lost"),
+    "{out}"
+  );
+  assert!(out.contains("Quarterly numbers"), "{out}");
+  assert!(
+    f.sb.take_attachments().is_empty(),
+    "no document for the model"
+  );
+  assert_eq!(
+    crate::agent::result_summary("read_file", &out).as_deref(),
+    Some("text of a PDF, 2 pages")
+  );
+}
+
+#[test]
 fn line_ranges() {
   let f = fixture(Access::ReadWrite);
   fs::write(f.root.join("l.txt"), "1\n2\n3\n4\n5\n").unwrap();

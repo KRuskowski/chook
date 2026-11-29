@@ -21,6 +21,7 @@
 //!   several folders, path completion.
 
 pub mod app;
+pub mod attach;
 pub mod highlight;
 pub mod hub;
 pub mod model;

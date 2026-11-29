@@ -168,6 +168,8 @@ pub struct Sandbox {
   decision: Mutex<Option<Decision>>,
   /// The outcome of the last call recorded, audit log or not.
   last_outcome: Mutex<Option<Outcome>>,
+  /// Files the last call gave the model (`read_file` of an image).
+  attachments: Mutex<Vec<crate::attach::Attachment>>,
 }
 
 impl std::fmt::Debug for Sandbox {
@@ -207,6 +209,7 @@ impl Sandbox {
       audit_error: Mutex::new(None),
       decision: Mutex::new(None),
       last_outcome: Mutex::new(None),
+      attachments: Mutex::new(Vec::new()),
     })
   }
 
@@ -479,6 +482,23 @@ impl Sandbox {
   /// The outcome of the last call recorded since the previous take.
   pub fn take_last_outcome(&self) -> Option<Outcome> {
     self.last_outcome.lock().ok().and_then(|mut l| l.take())
+  }
+
+  /// Keeps a file for the result of the call being run.
+  pub(crate) fn stash_attachment(&self, a: crate::attach::Attachment) {
+    if let Ok(mut list) = self.attachments.lock() {
+      list.push(a);
+    }
+  }
+
+  /// The files the calls since the previous take gave the model: they go
+  /// with the call's result (an image from `read_file`).
+  pub fn take_attachments(&self) -> Vec<crate::attach::Attachment> {
+    self
+      .attachments
+      .lock()
+      .map(|mut l| std::mem::take(&mut *l))
+      .unwrap_or_default()
   }
 
   pub fn record(

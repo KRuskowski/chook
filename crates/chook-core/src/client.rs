@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::anthropic;
+use crate::attach::Attachment;
 use crate::config::{Auth, Protocol, Provider};
 use crate::effort::Effort;
 
@@ -40,6 +41,11 @@ pub struct Message {
   /// Claude API; OpenAI has no such flag).
   #[serde(skip)]
   pub is_error: bool,
+  /// Files of a question, or those a tool result gave the model (images
+  /// from `read_file`). Sent as content parts; see [`openai_messages`]
+  /// and [`crate::anthropic::convert_messages`].
+  #[serde(skip)]
+  pub attachments: Vec<Attachment>,
 }
 
 impl Message {
@@ -51,6 +57,7 @@ impl Message {
       tool_call_id: None,
       blocks: None,
       is_error: false,
+      attachments: Vec::new(),
     }
   }
 }
@@ -73,6 +80,63 @@ impl Serialize for Message {
     }
     map.end()
   }
+}
+
+/// The `messages` of a chat completions request. Attachments become
+/// content parts: a question's files go in front of its text, images as
+/// `image_url` parts with a data URL (or, for a model that does not see
+/// images, a line saying so), text files and the text of PDFs as text
+/// parts. Tool messages take only text, so the images a tool result gave
+/// the model follow the run of tool messages in a user message of their
+/// own, and the tool result says so.
+pub fn openai_messages(messages: &[Message], vision: bool) -> Vec<Value> {
+  let mut out = Vec::with_capacity(messages.len());
+  let mut images: Vec<(String, &Attachment)> = Vec::new();
+  for (i, m) in messages.iter().enumerate() {
+    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    if !m.attachments.is_empty() {
+      if m.role == "tool" {
+        let mut text = m.content.clone();
+        for a in &m.attachments {
+          if vision && a.is_image() {
+            let id = m.tool_call_id.clone().unwrap_or_default();
+            images.push((id, a));
+            text.push_str(&format!(
+              "\n[the image `{}` follows in the next message]",
+              a.name
+            ));
+          } else {
+            text.push_str(&format!("\n{}", a.as_text()));
+          }
+        }
+        v["content"] = json!(text);
+      } else {
+        let mut parts: Vec<Value> = m
+          .attachments
+          .iter()
+          .map(|a| a.openai_part(vision))
+          .collect();
+        if !m.content.is_empty() {
+          parts.push(json!({"type": "text", "text": m.content}));
+        }
+        v["content"] = Value::Array(parts);
+      }
+    }
+    out.push(v);
+    let run_ends = messages.get(i + 1).is_none_or(|n| n.role != "tool");
+    if m.role == "tool" && run_ends && !images.is_empty() {
+      let mut parts = Vec::new();
+      for (id, a) in images.drain(..) {
+        parts.push(json!({
+          "type": "text",
+          "text": format!("[the image `{}` from tool call {id}]", a.name),
+        }));
+        parts.push(a.openai_part(true));
+      }
+      out.push(json!({"role": "user", "content": parts}));
+    }
+  }
+  out
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(
@@ -561,9 +625,10 @@ impl Client {
     if self.protocol == Protocol::Anthropic {
       return self.chat_anthropic(model, messages, tools, opts).await;
     }
+    let vision = crate::models::info(model).vision != Some(false);
     let mut body = json!({
       "model": model,
-      "messages": messages,
+      "messages": openai_messages(messages, vision),
       "stream": !opts.whole,
     });
     if !opts.whole {
@@ -618,6 +683,7 @@ impl Client {
         effort: opts.effort,
         reasoning: opts.reasoning,
         drop_mismatched_thinking: drop,
+        vision: crate::models::info(model).vision != Some(false),
       };
       let body = anthropic::request_body(messages, &params);
       let betas: &[&str] = if drop {

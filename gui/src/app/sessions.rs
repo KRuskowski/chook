@@ -31,6 +31,11 @@ pub(crate) struct Parked {
   mem_body: String,
   ws_text: String,
   instr_text: String,
+  drafts: Vec<crate::attach::Draft>,
+  editor: Option<super::EditorState>,
+  editor_kept: Option<(String, String)>,
+  confirm_blind: bool,
+  lightbox: Option<(String, String)>,
   popover_anchor: Option<String>,
   asked: Option<(u64, Option<String>)>,
   active_card: Option<(Tab, u64)>,
@@ -74,6 +79,11 @@ impl Parked {
       mem_body: String::new(),
       ws_text: String::new(),
       instr_text: String::new(),
+      drafts: Vec::new(),
+      editor: None,
+      editor_kept: None,
+      confirm_blind: false,
+      lightbox: None,
       popover_anchor: None,
       asked: None,
       active_card: None,
@@ -143,6 +153,11 @@ impl App {
     swap(&mut self.mem_body, &mut p.mem_body);
     swap(&mut self.ws_text, &mut p.ws_text);
     swap(&mut self.instr_text, &mut p.instr_text);
+    swap(&mut self.drafts, &mut p.drafts);
+    swap(&mut self.editor, &mut p.editor);
+    swap(&mut self.editor_kept, &mut p.editor_kept);
+    swap(&mut self.confirm_blind, &mut p.confirm_blind);
+    swap(&mut self.lightbox, &mut p.lightbox);
     swap(&mut self.popover_anchor, &mut p.popover_anchor);
     swap(&mut self.asked, &mut p.asked);
     swap(&mut self.active_card, &mut p.active_card);

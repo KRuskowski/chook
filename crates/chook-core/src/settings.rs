@@ -1289,7 +1289,7 @@ mod tests {
     assert_eq!(s.mode, Mode::AutoEdit);
     assert_eq!(s.origin, Origin::Default);
     assert!(s.landlock);
-    assert_eq!(s.exec, ["editor"]);
+    assert_eq!(s.exec, ["editor", "screenshot"]);
     assert_eq!(s.network, Network::Provider);
     assert!(s.perms.rules().is_empty());
     assert!(s.project_file.is_none());

@@ -57,6 +57,9 @@ pub struct Params<'a> {
   /// Drop thinking blocks that no longer match the conversation instead
   /// of failing (needs [`BINDING_BETA`]).
   pub drop_mismatched_thinking: bool,
+  /// The model sees images; without, attached images are sent as a line
+  /// saying they were left out.
+  pub vision: bool,
 }
 
 /// Whether `thinking: {type: "adaptive"}` may be sent to `model`. Current
@@ -80,7 +83,7 @@ pub fn adaptive_thinking(model: &str) -> bool {
 
 /// The JSON body of a Messages API request.
 pub fn request_body(messages: &[Message], p: &Params) -> Value {
-  let (system, messages) = convert_messages(messages);
+  let (system, messages) = convert_messages_for(messages, p.vision);
   let mut body = Map::new();
   body.insert("model".into(), json!(p.model));
   let default_max = if p.stream {
@@ -134,8 +137,20 @@ pub fn request_body(messages: &[Message], p: &Params) -> Value {
 }
 
 /// Splits chook's messages into the top-level system prompt and the
-/// Messages API `messages`, every message with a list of content blocks.
+/// Messages API `messages`, every message with a list of content blocks,
+/// for a model that sees images.
 pub fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
+  convert_messages_for(messages, true)
+}
+
+/// [`convert_messages`]; a question's files become blocks in front of its
+/// text (images, PDFs as documents, text files as text), a tool result's
+/// images go into the `tool_result`. Without `vision`, images become a
+/// line saying they were left out.
+pub fn convert_messages_for(
+  messages: &[Message],
+  vision: bool,
+) -> (Option<String>, Vec<Value>) {
   let mut system: Vec<&str> = Vec::new();
   let mut out: Vec<(&'static str, Vec<Value>)> = Vec::new();
   for msg in messages {
@@ -148,17 +163,39 @@ pub fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
       }
       "assistant" => ("assistant", assistant_blocks(msg)),
       "tool" => {
+        let content = if msg.attachments.is_empty() {
+          json!(msg.content)
+        } else {
+          let mut parts: Vec<Value> =
+            text_block(&msg.content).into_iter().collect();
+          for a in &msg.attachments {
+            parts.push(if a.is_image() {
+              a.anthropic_block(vision)
+            } else {
+              json!({"type": "text", "text": a.as_text()})
+            });
+          }
+          Value::Array(parts)
+        };
         let mut result = json!({
           "type": "tool_result",
           "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-          "content": msg.content,
+          "content": content,
         });
         if msg.is_error {
           result["is_error"] = json!(true);
         }
         ("user", vec![result])
       }
-      _ => ("user", text_block(&msg.content).into_iter().collect()),
+      _ => {
+        let mut blocks: Vec<Value> = msg
+          .attachments
+          .iter()
+          .map(|a| a.anthropic_block(vision))
+          .collect();
+        blocks.extend(text_block(&msg.content));
+        ("user", blocks)
+      }
     };
     if blocks.is_empty() {
       continue;
