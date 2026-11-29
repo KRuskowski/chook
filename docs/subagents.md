@@ -11,7 +11,7 @@ chook --allow spawn "the README and the CLI help disagree about the flags; \
 A typical run looks like this:
 
 ```
-agent mode · root ~/src/my-project · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · helpers: up to 3 at once · gemini · each locked in with Landlock
+agent mode · root ~/src/my-project · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · helpers: orchestrator, up to 3 at once · gemini · each locked in with Landlock
 ✓ started helper my-project-fix-readme
 ✓ started helper my-project-fix-help
 ◝ my-project-fix-readme (gemini) working… 41s
@@ -29,7 +29,7 @@ merge? [y/s/p/n/d/q] y
 
 ## What the model can do
 
-When helpers are available, the model gets five more tools:
+When helpers are available, the model gets six more tools:
 
 | Tool | What it does |
 |------|--------------|
@@ -37,9 +37,26 @@ When helpers are available, the model gets five more tools:
 | `agent_status` | State of one helper or all of them: queued, running, done, failed, timeout, interrupted or merged; how long it ran, how many files it changed, and its final answer. |
 | `wait_agents` | Wait until helpers have finished (all running ones, or the ones named; optionally with a time limit). Ctrl+C stops the wait; the helpers keep working. |
 | `agent_diff` | The changes of a finished helper: a summary per file and the patch (long patches are cut for the model; you always see all of it). |
+| `message_agent` | Send a helper more instructions: more work, corrections after a look at its changes, answers to its open questions. A running helper takes them in a turn of its own once its current one is over; a finished helper that is not merged yet continues its conversation in its workspace, on top of what it changed (as *resume* in `/workspaces` does). A merged helper cannot continue. It is decided like `spawn_agent` (the class `spawn`), so in `ask` and `auto-edit` mode it asks you first. |
 | `request_merge` | Ask you to merge a finished helper's changes into your project. |
 
-The model is told that helpers cannot see the conversation, so it should give each one a complete task, use them for independent pieces of work that touch different files, and look at the changes with `agent_diff` before asking to merge.
+The model is told that helpers cannot see the conversation, so it should give each one a complete task, and that it should look at the changes with `agent_diff` before asking to merge. How much it hands out depends on whether it is the *orchestrator* (the default, see below).
+
+## The orchestrator
+
+By default the model you talk to acts as an orchestrator: it plans the work and hands it to helpers instead of doing most of it itself. It is told to
+
+- understand the request and read enough of the code to plan;
+- split the work into independent tasks and start helpers for them in parallel, up to `max_agents` at once, keeping tightly coupled changes in one helper so that helpers do not get in each other's way;
+- give each helper a stable short name per area of work (`docs`, `tests`, `api`), so that it keeps what it knows across runs, and a self-contained task: the goal, the files and places, constraints, how the result is checked and what "done" means, because a helper cannot see the conversation;
+- keep track of the helpers (`wait_agents`, `agent_status`), answer their open questions, and send follow-up work or corrections to an existing helper with `message_agent` instead of starting a new one;
+- review every result critically with `agent_diff`, send it back with concrete corrections when it is not right, and only then ask you to merge it with `request_merge`;
+- do only what is not worth delegating itself: answering questions, edits of a few lines, coordination, merge conflicts and the final integration;
+- tell you at the end which helper did what.
+
+Helpers in turn are told that the agent that started them may send them follow-up instructions, and to end with a summary for its review: what they changed and in which files, how they checked it, and what is still open.
+
+The orchestrator needs helpers: in a folder that is not a git repository, in `plan` and `chat` mode, and when a rule denies `spawn`, the model is not told to orchestrate. With `orchestrate = false` (below) the model gets the earlier advice instead: use helpers for independent pieces of work that touch different files, and do small or tightly coupled changes itself. `/orchestrate off` does the same for the rest of a session, `/orchestrate on` switches back, and `/orchestrate` alone says which applies. The start line says `helpers: orchestrator, up to 3 at once` while the orchestrator is on, and `chook --permissions` says where the setting comes from. The desktop app has no switch for it yet; it follows the config file.
 
 The short name is what the model calls the helper, for example `login` or `docs`: lower-case letters, digits and dashes, starting with a letter, at most 24 characters, and not used by another helper of the same session. The other helper tools accept it in place of the workspace name, the helper's line shows it (`login · my-project-fix-login (gemini) working…`), and programs that drive chook (see [protocol.md](protocol.md)) use it to watch the helper and send it messages. The workspace keeps its `<project>-<words>` name.
 
@@ -68,7 +85,7 @@ Workspaces follow the layout of the takt workspace tool: your project is the *ro
 
 ## Memory
 
-Helpers share your [memory](memory.md): a helper reads your global and project facts and your `CHOOK.md`, but saves its own notes only to its workspace. After a merge, chook asks whether to keep the helper's notes for the project, for every project, or not at all (`yolo` mode keeps them for the project); `/drop NAME` deletes the notes that were not kept, together with the workspace.
+Helpers share your [memory](memory.md): a helper reads your global and project facts and your `CHOOK.md`, but saves its own notes only to its workspace and to its own agent layer. The agent layer is kept under the helper's short name and project: a helper started again under the same short name finds what it learned before (see [memory.md](memory.md)). After a merge, chook asks whether to keep the helper's notes for the project, for every project, or not at all (`yolo` mode keeps them for the project); `/drop NAME` deletes the notes that were not kept, together with the workspace.
 
 ## Merging
 
@@ -85,6 +102,7 @@ chook refuses to merge when your project has uncommitted changes to files the me
 | Command | What it does |
 |---------|--------------|
 | `/agents` | The helper workspaces of this project, with state, model, time and changed files. |
+| `/orchestrate [on\|off]` | Whether the model is the orchestrator of its helpers, for the rest of the session (see [The orchestrator](#the-orchestrator)). |
 | `/workspaces` | The workspace manager: every workspace of the project with its changes and size; watch, merge, resume, rename, open, drop, prune ([workspaces.md](workspaces.md)). |
 | `/helpers` | This session's helpers: number, name, state, what they do, tokens, cost, time. |
 | `/watch NAME` | Watch a helper: its output so far and then live; what you type goes to it. `/main` goes back. |
@@ -119,7 +137,7 @@ The supervisor starts whenever the file tools and the Landlock lock (on Windows,
 
 ### Helpers
 
-A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (with several repositories, `--root <its workspace folder>`; a resumed helper also gets `--continue`) (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line. It opens your memory folder (`CHOOK_MEMORY_DIR`) in its workspace's region (`CHOOK_MEMORY_WORKSPACE`), with write access to that region only; when your session runs with `--no-memory`, the helper gets `--no-memory` too.
+A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol.md)) started by the supervisor with `--root <its clone> --yes` (with several repositories, `--root <its workspace folder>`; a resumed helper also gets `--continue`) (so in `yolo` mode; deny rules from your config still apply to it), the same provider (`-p` or `--url`) and the chosen model. It finds its API key itself, before it locks itself in, from the same environment, so `key_cmd` works for helpers too. Its data folder is the workspace's `.chook` folder (through `CHOOK_DATA_DIR`), so its conversation and audit log are kept apart from yours. What it logs to stderr is kept in `.chook/helper.log`, starting with its own status line. It opens your memory folder (`CHOOK_MEMORY_DIR`) in its workspace's region (`CHOOK_MEMORY_WORKSPACE`), with write access to that region and its own agent layer only; when your session runs with `--no-memory`, the helper gets `--no-memory` too.
 
 The supervisor speaks JSON-RPC with it: it sends the task as the first message, relays its approval requests to your session (which asks you, or answers "nobody can be asked" when nobody can be; then a rule that asks makes the helper skip that call and say so), passes on messages sent to the helper while it works (each answered in a turn of its own), and asks it to end once its last turn is over. Its answers become the helper's summary. Every event of the helper (its answer as it is written, each tool call) is relayed to your session, tagged with the helper's name; the terminal shows the helper's line and its final line, and a program driving chook can show all of it.
 
@@ -154,7 +172,14 @@ max_agents = 3
 subagent_model = "mistral-small"
 # Minutes a helper may work before it is stopped (default 15).
 subagent_timeout = 15
+
+[helpers]
+# The model you talk to plans and hands the work to helpers (default true);
+# false: it does most of the work itself and delegates independent parts.
+orchestrate = true
 ```
+
+A project's `.chook/config.toml` can switch the orchestrator off for everyone who works in it (`[helpers] orchestrate = false`), but not on: like the rest of that file, it can only make chook more careful ([permissions.md](permissions.md#the-projects-chookconfigtoml)).
 
 The model can still pick another model for a single helper. A helper that runs out of time is stopped; what it changed until then is committed in its workspace and can be looked at and merged like any other.
 

@@ -126,6 +126,11 @@ pub struct ProviderConfig {
   pub system: Option<String>,
   /// Effort level for this provider's models (see [`crate::effort`]).
   pub effort: Option<crate::effort::Effort>,
+  /// The provider's embedding model, for `[memory] embeddings = {
+  /// provider = ... }` (OpenAI-compatible `/embeddings`).
+  pub embedding_model: Option<String>,
+  /// The vector length to ask that model for (OpenAI's `dimensions`).
+  pub embedding_dimensions: Option<u32>,
   pub key: Option<String>,
   pub key_env: Option<String>,
   pub key_file: Option<String>,
@@ -206,6 +211,14 @@ impl PermissionsConfig {
 }
 
 /// `[sandbox]`: the kernel lock and what it lets through.
+/// `[updates]`: the daily look for a newer release (see docs/updates.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesConfig {
+  /// Look once a day and say so when there is one (default true).
+  pub check: Option<bool>,
+}
+
 /// `[memory]`: what chook keeps across sessions (see docs/memory.md).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +230,80 @@ pub struct MemoryConfig {
   /// Characters of the memory index in the system prompt (default
   /// [`DEFAULT_MEMORY_BUDGET`]).
   pub budget: Option<usize>,
+  /// The files of other AI tools read besides `CHOOK.md`, in the
+  /// project (default [`crate::instruction_sources::default_names`]).
+  pub instruction_files: Option<Vec<String>>,
+  /// The user's own files for other tools (`~/.claude/CLAUDE.md`);
+  /// none by default.
+  pub user_instruction_files: Option<Vec<String>>,
+  /// Meaning search: `"local"` (default), `"off"`, or a table naming a
+  /// provider whose embeddings to use.
+  pub embeddings: Option<EmbeddingsConfig>,
+}
+
+/// `[memory] embeddings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbeddingsConfig {
+  /// `"local"` or `"off"`.
+  Name(String),
+  /// `{ provider = "...", model = "...", dimensions = 768 }`.
+  Provider(ProviderEmbeddings),
+}
+
+/// A string or a table, with the table's own errors (an unknown key is
+/// named) rather than "did not match any variant".
+impl<'de> Deserialize<'de> for EmbeddingsConfig {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+      type Value = EmbeddingsConfig;
+      fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(
+          "\"local\", \"off\" or a table such as { provider = \"openai\" }",
+        )
+      }
+      fn visit_str<E: serde::de::Error>(
+        self,
+        v: &str,
+      ) -> Result<Self::Value, E> {
+        Ok(EmbeddingsConfig::Name(v.to_string()))
+      }
+      fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        map: A,
+      ) -> Result<Self::Value, A::Error> {
+        ProviderEmbeddings::deserialize(
+          serde::de::value::MapAccessDeserializer::new(map),
+        )
+        .map(EmbeddingsConfig::Provider)
+      }
+    }
+    d.deserialize_any(V)
+  }
+}
+
+/// Embeddings from a provider (`[memory] embeddings = { ... }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEmbeddings {
+  /// The provider; default: the one the session uses.
+  pub provider: Option<String>,
+  /// The model; default: the provider's `embedding_model`.
+  pub model: Option<String>,
+  /// The vector length to ask for (OpenAI's `dimensions`); default: the
+  /// provider's `embedding_dimensions`, else the model's own.
+  pub dimensions: Option<u32>,
+}
+
+/// `[helpers]`: how the main agent works with helper agents (see
+/// docs/subagents.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelpersConfig {
+  /// The main agent plans and delegates the work to helpers (default
+  /// true); false: it delegates independent subtasks and does the rest
+  /// itself.
+  pub orchestrate: Option<bool>,
 }
 
 /// Characters of the memory index at the start of a session.
@@ -282,6 +369,8 @@ pub struct FileConfig {
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
   pub memory: Option<MemoryConfig>,
+  pub helpers: Option<HelpersConfig>,
+  pub updates: Option<UpdatesConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -331,6 +420,9 @@ pub struct ProviderDef {
   pub model: Option<String>,
   pub system: Option<String>,
   pub key: KeySource,
+  /// Its embedding model and vector length, when it has one.
+  pub embedding_model: Option<String>,
+  pub embedding_dimensions: Option<u32>,
 }
 
 /// The provider chosen for this run, key included.
@@ -349,6 +441,9 @@ pub struct Provider {
   pub key_cmd: Option<String>,
   pub model: Option<String>,
   pub system: Option<String>,
+  /// Its embedding model and vector length (see [`ProviderConfig`]).
+  pub embedding_model: Option<String>,
+  pub embedding_dimensions: Option<u32>,
 }
 
 /// Never shows the key or the header values.
@@ -977,6 +1072,12 @@ fn configured_providers(file: &FileConfig) -> Vec<ProviderDef> {
         if cfg.system.is_some() {
           def.system = cfg.system.clone();
         }
+        if cfg.embedding_model.is_some() {
+          def.embedding_model = cfg.embedding_model.clone();
+        }
+        if cfg.embedding_dimensions.is_some() {
+          def.embedding_dimensions = cfg.embedding_dimensions;
+        }
         def.key = def.key.overlay(&cfg.key_source());
       }
       None => defs.push(ProviderDef {
@@ -993,6 +1094,8 @@ fn configured_providers(file: &FileConfig) -> Vec<ProviderDef> {
         model: cfg.model.clone(),
         system: cfg.system.clone(),
         key: cfg.key_source(),
+        embedding_model: cfg.embedding_model.clone(),
+        embedding_dimensions: cfg.embedding_dimensions,
       }),
     }
   }
@@ -1034,6 +1137,8 @@ pub fn choose_provider(
           key_env: Some(API_KEY_ENV.into()),
           ..KeySource::default()
         },
+        embedding_model: None,
+        embedding_dimensions: None,
       },
       reason: Reason::Url,
     });
@@ -1118,6 +1223,8 @@ impl Provider {
       key_cmd: def.key.refresh_cmd(),
       model: overrides.model.or(def.model),
       system,
+      embedding_model: def.embedding_model,
+      embedding_dimensions: def.embedding_dimensions,
     })
   }
 }
@@ -1217,12 +1324,35 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # finds again in later sessions, and the instruction files CHOOK.md (in
 # this folder, and in a project). budget is how many characters of the
 # memory's index go into every conversation. --no-memory switches both off
-# for one run; `/memory` in the chat shows what is kept.
+# for one run; `/memory` in the chat shows what is kept. The memory stays
+# on this computer.
+# embeddings: how recall finds facts that say the same in other words:
+# "local" (the default: a small model on this computer, downloaded once),
+# "off" (words only), or a provider's embeddings, which sends the facts'
+# text to that provider, e.g. { provider = "openai", dimensions = 768 }.
 #
 # [memory]
 # enabled = true
 # instructions = true
 # budget = 8000
+# embeddings = "local"
+
+# Helper agents (more settings for them are at the top). orchestrate =
+# true (the default): the model you talk to plans the work, hands it to
+# helpers, reviews their changes and asks you to merge them. false: it
+# does most of the work itself and delegates only independent parts.
+# /orchestrate in the chat switches it for a session; a project can only
+# switch it off.
+#
+# [helpers]
+# orchestrate = true
+
+# New versions (docs/updates.md): once a day chook asks GitHub whether a
+# newer release is out and says so under the banner. It sends nothing
+# about you. check = false (or CHOOK_NO_UPDATE_CHECK=1) switches it off.
+#
+# [updates]
+# check = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -1522,6 +1652,7 @@ mod tests {
     assert_eq!(cfg.theme.as_deref(), Some("ocean"));
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
+    assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
     let sub = cfg.subagents();
     assert_eq!(sub.timeout, std::time::Duration::from_secs(15 * 60));
     assert_eq!(sub.workspaces_dir, Some(expand_tilde("~/chook-workspaces")));

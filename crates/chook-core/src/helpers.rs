@@ -1,6 +1,6 @@
 //! Helper agents, the parent's side: the tools the model gets
 //! (`spawn_agent`, `agent_status`, `wait_agents`, `agent_diff`,
-//! `request_merge`), the events that report running helpers, and the
+//! `message_agent`, `request_merge`), the events that report running helpers, and the
 //! connection to the supervisor process that does the actual work (see
 //! [`crate::supervisor`] and [`crate::workspace`]).
 //!
@@ -32,11 +32,12 @@ use crate::supervisor::{
 use crate::workspace::{self, State};
 
 /// Names of the helper tools.
-pub const TOOLS: [&str; 5] = [
+pub const TOOLS: [&str; 6] = [
   "spawn_agent",
   "agent_status",
   "wait_agents",
   "agent_diff",
+  "message_agent",
   "request_merge",
 ];
 /// Most bytes of a patch `agent_diff` sends to the model.
@@ -525,22 +526,14 @@ impl Helpers {
     Ok(workspace)
   }
 
-  /// One line for the status: `helpers: up to 3 at once · gemini ·
-  /// Landlock`.
-  pub fn status(&self) -> String {
-    let lock = match self.confinement {
-      Confinement::Landlock => "each locked in with Landlock",
-      Confinement::AppContainer => "each in its own AppContainer",
-      Confinement::None => "not kernel-sandboxed on this system",
-    };
-    let repos = if self.repos.len() > 1 {
-      format!(" · repositories {}", self.repos.join(", "))
-    } else {
-      String::new()
-    };
-    format!(
-      "helpers: up to {} at once{repos} · {} · {lock}",
-      self.max_agents, self.default_model
+  /// One line for the status (see [`status_line`]).
+  pub fn status(&self, orchestrate: bool) -> String {
+    status_line(
+      self.max_agents,
+      &self.repos,
+      &self.default_model,
+      self.confinement,
+      orchestrate,
     )
   }
 
@@ -606,6 +599,10 @@ impl Helpers {
       "agent_diff" => match text("name") {
         Some(name) => self.describe_diff(&self.resolve(&name)),
         None => Err(anyhow!("agent_diff needs a name")),
+      },
+      "message_agent" => match (text("name"), text("text")) {
+        (Some(name), Some(body)) => self.follow_up(&name, &body),
+        _ => Err(anyhow!("message_agent needs a name and a text")),
       },
       _ => return None,
     };
@@ -749,6 +746,57 @@ impl Helpers {
       } else {
         "started".to_string()
       }
+    ))
+  }
+
+  /// `message_agent`: a message for a running helper, or a new turn of
+  /// a finished one; what happened, for the model.
+  fn follow_up(&self, name: &str, text: &str) -> Result<String> {
+    let workspace = self.resolve_any(name);
+    workspace::validate_name(&workspace)?;
+    let state = |h: &Helpers| -> Result<State> {
+      h.list(Some(&workspace))?
+        .into_iter()
+        .next()
+        .map(|i| i.meta.state)
+        .ok_or_else(|| anyhow!("there is no helper named `{name}`"))
+    };
+    let mut now = state(self)?;
+    if now == State::Running {
+      match self.message(&workspace, text) {
+        Ok(()) => {
+          return Ok(format!(
+            "Sent to `{workspace}`; it takes the message in a turn of its \
+             own once its current one is over. Call wait_agents to wait \
+             for it."
+          ));
+        }
+        // It may have finished in the meantime.
+        Err(e) => {
+          now = state(self)?;
+          if !now.finished() {
+            return Err(e);
+          }
+        }
+      }
+    }
+    if now == State::Queued {
+      bail!(
+        "`{workspace}` is queued and has not started yet; send the message \
+         once it runs, or after it has finished"
+      );
+    }
+    if now == State::Merged {
+      bail!(
+        "`{workspace}` is merged already and cannot continue; start a new \
+         helper for more work"
+      );
+    }
+    let workspace = self.resume(&workspace, text, None)?;
+    Ok(format!(
+      "`{workspace}` continues its work with your message, in its own \
+       workspace on top of its earlier changes. Call wait_agents to wait \
+       for it, then agent_diff to review all of its changes."
     ))
   }
 
@@ -1335,6 +1383,32 @@ pub fn print_workspaces(dir: &Path) {
   println!("({})", dir.display());
 }
 
+/// One line for the status: `helpers: orchestrator, up to 3 at once ·
+/// gemini · each locked in with Landlock` (`orchestrator, ` when the
+/// main agent is one).
+fn status_line(
+  max_agents: usize,
+  repos: &[String],
+  model: &str,
+  confinement: Confinement,
+  orchestrate: bool,
+) -> String {
+  let lock = match confinement {
+    Confinement::Landlock => "each locked in with Landlock",
+    Confinement::AppContainer => "each in its own AppContainer",
+    Confinement::None => "not kernel-sandboxed on this system",
+  };
+  let repos = if repos.len() > 1 {
+    format!(" · repositories {}", repos.join(", "))
+  } else {
+    String::new()
+  };
+  format!(
+    "helpers: {}up to {max_agents} at once{repos} · {model} · {lock}",
+    if orchestrate { "orchestrator, " } else { "" },
+  )
+}
+
 /// The tool definitions; with several repositories `spawn_agent` takes
 /// the ones to copy.
 pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
@@ -1383,7 +1457,9 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
                           session. The user sees it in the helper's lines \
                           and can watch and message the helper by it; the \
                           other helper tools accept it in place of the \
-                          workspace name. Optional."
+                          workspace name. The same short name for the same \
+                          area of work lets the helper's own memory carry \
+                          over. Optional."
         },
         "model": {
           "type": "string",
@@ -1442,6 +1518,24 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
       &["name"],
     ),
     function(
+      "message_agent",
+      "Send a helper of this project follow-up instructions: more work, \
+       corrections after agent_diff, answers to its open questions. A \
+       running helper takes them in a turn of its own after its current \
+       one; a finished one that is not merged continues its conversation \
+       in its workspace, on top of its changes. Then wait_agents again. A \
+       merged helper cannot continue."
+        .to_string(),
+      json!({
+        "name": {"type": "string", "description": "The helper's name."},
+        "text": {
+          "type": "string",
+          "description": "The instructions, self-contained like a task."
+        }
+      }),
+      &["name", "text"],
+    ),
+    function(
       "request_merge",
       "Ask the user to merge a finished helper's changes into the project. \
        chook shows them the full diff; if they approve, the helper's \
@@ -1462,15 +1556,59 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
   defs
 }
 
-/// What the model is told about helpers in the agent instructions.
-pub fn system_prompt(available: Result<&Helpers, &Unavailable>) -> String {
+/// What the model is told about helpers in the agent instructions;
+/// `orchestrate` makes it the orchestrator, which plans and hands the
+/// work out (see [`helper_text`]).
+pub fn system_prompt(
+  available: Result<&Helpers, &Unavailable>,
+  orchestrate: bool,
+) -> String {
   match available {
-    Ok(h) => format!(
+    Ok(h) => helper_text(h.max_agents, &h.repos, orchestrate),
+    Err(Unavailable(why)) => {
+      format!(" Helper agents (spawn_agent) are not available here: {why}.")
+    }
+  }
+}
+
+/// The instructions about available helpers: for the orchestrator, or
+/// (`orchestrate` false) for an agent that does most of the work itself.
+fn helper_text(
+  max_agents: usize,
+  repos: &[String],
+  orchestrate: bool,
+) -> String {
+  let mut text = if orchestrate {
+    format!(
+      " You are the orchestrator: you plan the work and delegate it to \
+       helper agents, which do most of it. A helper (spawn_agent) is \
+       another model session with the same file tools, working in the \
+       background in its own git clone of the project on its own branch; \
+       up to {max_agents} run at once. It starts from the last commit \
+       (uncommitted changes are not in its copy) and cannot see this \
+       conversation. Read enough of the code to plan, then split the work \
+       into independent tasks and start them in parallel. Keep tightly \
+       coupled changes in one helper so that helpers do not conflict. Give \
+       each helper a stable short_name per area of work (docs, tests, api), \
+       under which it keeps what it learns for its later runs, and a \
+       self-contained task: goal, files and places, constraints, how \
+       to check the result, what done means. Track helpers with \
+       wait_agents and agent_status. Answer their open questions and send \
+       follow-up work to an existing helper with message_agent instead of \
+       starting a new one. Review every result critically with agent_diff: \
+       when it is not right, send it back with concrete corrections; when \
+       it is, call request_merge, which merges it if the user approves. Do \
+       yourself only what is not worth delegating: answering questions, \
+       edits of a few lines, coordination, merge conflicts, the final \
+       integration. At the end, tell the user which helper did what."
+    )
+  } else {
+    format!(
       " You can also delegate work to helper agents with spawn_agent. A \
        helper is another model session with the same file tools, working \
        in its own isolated copy of the project (a git clone on its own \
-       branch) in the background; up to {} run at once. Helpers suit \
-       independent subtasks that touch different files; do small or \
+       branch) in the background; up to {max_agents} run at once. Helpers \
+       suit independent subtasks that touch different files; do small or \
        tightly coupled changes yourself. A helper cannot see this \
        conversation, so give it a complete, self-contained task: which \
        files, what to change, and how it knows it is done. Helpers start \
@@ -1478,24 +1616,21 @@ pub fn system_prompt(available: Result<&Helpers, &Unavailable>) -> String {
        their copy. After starting helpers, call wait_agents (or \
        agent_status), review each result with agent_diff, and only then \
        call request_merge, which shows the changes to the user and merges \
-       them into the project if they approve.{}",
-      h.max_agents,
-      if h.repos.len() > 1 {
-        format!(
-          " The project has several git repositories ({}); a helper gets a \
-           copy of each (or of those you name in `repos`), one folder per \
-           repository, and its changes are merged per repository in that \
-           order.",
-          h.repos.join(", ")
-        )
-      } else {
-        String::new()
-      }
-    ),
-    Err(Unavailable(why)) => {
-      format!(" Helper agents (spawn_agent) are not available here: {why}.")
-    }
+       them into the project if they approve. Give each helper a stable \
+       short_name per area of work (docs, tests, api): it keeps what it \
+       learns under that name for its later runs."
+    )
+  };
+  if repos.len() > 1 {
+    text.push_str(&format!(
+      " The project has several git repositories ({}); a helper gets a \
+       copy of each (or of those you name in `repos`), one folder per \
+       repository, and its changes are merged per repository in that \
+       order.",
+      repos.join(", ")
+    ));
   }
+  text
 }
 
 /// What a helper is told about its role.
@@ -1503,9 +1638,12 @@ pub const HELPER_PROMPT: &str = " You are a helper agent: another agent \
   delegated the task in the user message to you. You work alone in an \
   isolated copy of the project; your changes are applied without asking \
   and reviewed later by the agent that started you. Do the task with the \
-  file tools and stay within its scope. Nobody can answer questions, so \
-  do not ask any. End with a short summary of what you changed (which \
-  files) and anything you could not do.";
+  file tools and stay within its scope. Nobody can answer questions while \
+  you work, so do not ask any: decide sensibly and name open points in \
+  your summary. Later messages from that agent are follow-up \
+  instructions or corrections for the same task. End each answer with a \
+  short summary for its review: what you changed and in which files, how \
+  you checked it, and what is still open or could not be done.";
 
 #[cfg(test)]
 mod tests {
@@ -1548,8 +1686,115 @@ mod tests {
   #[test]
   fn unavailable_helpers_are_explained() {
     let why = Unavailable("the folder is not a git repository".into());
-    let text = system_prompt(Err(&why));
-    assert!(text.contains("not available here"), "{text}");
-    assert!(text.contains("not a git repository"), "{text}");
+    for orchestrate in [true, false] {
+      let text = system_prompt(Err(&why), orchestrate);
+      assert!(text.contains("not available here"), "{text}");
+      assert!(text.contains("not a git repository"), "{text}");
+      assert!(!text.contains("orchestrator"), "{text}");
+    }
+  }
+
+  #[test]
+  fn the_orchestrator_plans_delegates_reviews_and_reports() {
+    let text = helper_text(3, &[], true);
+    for part in [
+      "You are the orchestrator",
+      "up to 3 run at once",
+      "cannot see this conversation",
+      "uncommitted changes",
+      "independent tasks",
+      "in parallel",
+      "tightly coupled changes in one helper",
+      "stable short_name per area of work",
+      "keeps what it learns",
+      "self-contained task",
+      "what done means",
+      "wait_agents and agent_status",
+      "message_agent",
+      "critically with agent_diff",
+      "concrete corrections",
+      "request_merge",
+      "edits of a few lines",
+      "which helper did what",
+    ] {
+      assert!(text.contains(part), "{part}: {text}");
+    }
+    // It goes into every request: kept short.
+    assert!(text.len() < 1_400, "{} characters", text.len());
+  }
+
+  #[test]
+  fn without_orchestrating_the_agent_does_most_of_the_work_itself() {
+    let text = helper_text(2, &[], false);
+    assert!(text.contains("up to 2 run at once"), "{text}");
+    assert!(
+      text.contains("do small or tightly coupled changes yourself"),
+      "{text}"
+    );
+    assert!(!text.contains("orchestrator"), "{text}");
+    assert!(!text.contains("message_agent"), "{text}");
+    // A helper's agent layer carries over under its short name.
+    assert!(
+      text.contains("keeps what it learns under that name"),
+      "{text}"
+    );
+  }
+
+  #[test]
+  fn several_repositories_are_named_either_way() {
+    let repos = ["api".to_string(), "web".to_string()];
+    for orchestrate in [true, false] {
+      let text = helper_text(3, &repos, orchestrate);
+      assert!(
+        text.contains("several git repositories (api, web)"),
+        "{text}"
+      );
+      assert!(!helper_text(3, &repos[..1], orchestrate).contains("several"));
+    }
+  }
+
+  #[test]
+  fn helpers_take_follow_ups_and_end_with_a_summary_for_review() {
+    for part in [
+      "You are a helper agent",
+      "do not ask any",
+      "open points in your summary",
+      "follow-up instructions or corrections",
+      "what you changed and in which files",
+      "how you checked it",
+      "what is still open",
+    ] {
+      assert!(HELPER_PROMPT.contains(part), "{part}: {HELPER_PROMPT}");
+    }
+  }
+
+  #[test]
+  fn the_status_line_says_whether_the_agent_orchestrates() {
+    let repos = ["api".to_string(), "web".to_string()];
+    assert_eq!(
+      status_line(3, &[], "gemini", Confinement::Landlock, true),
+      "helpers: orchestrator, up to 3 at once · gemini · each locked in \
+       with Landlock"
+    );
+    assert_eq!(
+      status_line(2, &repos, "m", Confinement::None, false),
+      "helpers: up to 2 at once · repositories api, web · m · not \
+       kernel-sandboxed on this system"
+    );
+  }
+
+  #[test]
+  fn message_agent_takes_a_name_and_a_text() {
+    let defs = definitions(3, &[]);
+    let def = defs
+      .iter()
+      .find(|d| d["function"]["name"] == "message_agent")
+      .expect("message_agent");
+    assert_eq!(
+      def["function"]["parameters"]["required"],
+      json!(["name", "text"])
+    );
+    let about = def["function"]["description"].as_str().unwrap();
+    assert!(about.contains("finished one that is not merged"), "{about}");
   }
 }

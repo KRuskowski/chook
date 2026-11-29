@@ -725,3 +725,138 @@ fn without_helper_approvals_the_engine_answers_unavailable() {
   server.response(bye, &mut events);
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Puts a fresh `update-check.json` naming `version` into every place the
+/// data folder can be under `home` (Linux, Windows, macOS), so the engine
+/// reports it without asking GitHub.
+fn cached_release(home: &Path, version: &str) {
+  let now = chrono_like_now();
+  let cache = json!({
+    "checked_at": now,
+    "etag": "\"test\"",
+    "latest": {
+      "version": version,
+      "url": format!(
+        "https://github.com/KRuskowski/chook/releases/tag/v{version}"
+      ),
+    },
+  });
+  for dir in [
+    home.join("xdg-data"),
+    home.join("appdata"),
+    home.join("Library").join("Application Support"),
+  ] {
+    let dir = dir.join("chook");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("update-check.json"), cache.to_string()).unwrap();
+  }
+}
+
+/// The current time as RFC 3339, without a date library.
+fn chrono_like_now() -> String {
+  let secs = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs() as i64;
+  let days = secs.div_euclid(86_400);
+  let rest = secs.rem_euclid(86_400);
+  // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+  let z = days + 719_468;
+  let era = z.div_euclid(146_097);
+  let doe = z.rem_euclid(146_097);
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = if mp < 10 { mp + 3 } else { mp - 9 };
+  let y = yoe + era * 400 + i64::from(m <= 2);
+  format!(
+    "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+    rest / 3600,
+    rest % 3600 / 60,
+    rest % 60
+  )
+}
+
+/// Initializes with `params`, then asks for the status; the events seen
+/// until its answer, and the initialize result.
+fn start_and_settle(server: &mut Server, params: Value) -> (Value, Vec<Value>) {
+  let mut events = Vec::new();
+  let init = server.send("initialize", params);
+  let init = server.response(init, &mut events);
+  let status = server.send("status", json!({}));
+  server.response(status, &mut events);
+  (init["result"].clone(), events)
+}
+
+fn update_events(events: &[Value]) -> Vec<&Value> {
+  events
+    .iter()
+    .filter(|e| e["type"] == "update_available")
+    .collect()
+}
+
+#[test]
+fn a_client_that_asks_hears_of_a_newer_release() {
+  let (url, _) = mock_provider();
+  let dir = scratch("update-on");
+  let project = dir.join("project");
+  cached_release(&dir, "999.0.0");
+  let mut server = Server::start(&dir, &project, &url);
+  let (result, events) = start_and_settle(
+    &mut server,
+    json!({"protocol_version": 1, "list_models": false,
+           "update_check": true}),
+  );
+  assert_eq!(result["capabilities"]["update_check"], true, "{result}");
+  let updates = update_events(&events);
+  assert_eq!(updates.len(), 1, "{events:#?}");
+  assert_eq!(updates[0]["version"], "999.0.0");
+  assert_eq!(updates[0]["current"], env!("CARGO_PKG_VERSION"));
+  assert_eq!(
+    updates[0]["url"],
+    "https://github.com/KRuskowski/chook/releases/tag/v999.0.0"
+  );
+}
+
+#[test]
+fn no_release_news_unless_asked_for_and_switched_on() {
+  let (url, _) = mock_provider();
+  // Not asked for.
+  let dir = scratch("update-not-asked");
+  let project = dir.join("project");
+  cached_release(&dir, "999.0.0");
+  let mut server = Server::start(&dir, &project, &url);
+  let (result, events) = start_and_settle(
+    &mut server,
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(result["capabilities"]["update_check"], false, "{result}");
+  assert!(update_events(&events).is_empty(), "{events:#?}");
+  // Asked for, but switched off in the config file.
+  let dir = scratch("update-off");
+  let project = dir.join("project");
+  cached_release(&dir, "999.0.0");
+  std::fs::write(dir.join("config.toml"), "[updates]\ncheck = false\n")
+    .unwrap();
+  let mut server = Server::start(&dir, &project, &url);
+  let (result, events) = start_and_settle(
+    &mut server,
+    json!({"protocol_version": 1, "list_models": false,
+           "update_check": true}),
+  );
+  assert_eq!(result["capabilities"]["update_check"], false, "{result}");
+  assert!(update_events(&events).is_empty(), "{events:#?}");
+  // Not newer than this chook: nothing to say.
+  let dir = scratch("update-same");
+  let project = dir.join("project");
+  cached_release(&dir, env!("CARGO_PKG_VERSION"));
+  let mut server = Server::start(&dir, &project, &url);
+  let (result, events) = start_and_settle(
+    &mut server,
+    json!({"protocol_version": 1, "list_models": false,
+           "update_check": true}),
+  );
+  assert_eq!(result["capabilities"]["update_check"], true, "{result}");
+  assert!(update_events(&events).is_empty(), "{events:#?}");
+}

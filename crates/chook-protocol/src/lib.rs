@@ -913,6 +913,16 @@ pub enum Event {
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
+  /// A newer chook release is published (the daily look, see
+  /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
+  /// one, and the release page. Sent at most once per new version and
+  /// session, and only when the client asked with `update_check` in
+  /// `initialize`.
+  UpdateAvailable {
+    version: String,
+    current: String,
+    url: String,
+  },
   /// Something went wrong outside a turn.
   Error { message: String },
 }
@@ -940,6 +950,11 @@ pub struct InitializeParams {
   /// `unavailable` itself.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// Look for a newer chook release once a day and report it with an
+  /// `update_available` event, unless the user switched that off
+  /// (`[updates] check = false`, `CHOOK_NO_UPDATE_CHECK`).
+  #[serde(default)]
+  pub update_check: bool,
 }
 
 fn yes() -> bool {
@@ -990,6 +1005,10 @@ pub struct Capabilities {
   /// `helpers/approve`.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// The engine looks for a newer release (the client asked with
+  /// `update_check` and the user did not switch it off).
+  #[serde(default)]
+  pub update_check: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1446,7 +1465,7 @@ pub struct WorkspacePruned {
 
 // The memory.
 
-/// Where a fact lives, which decides who sees it.
+/// The knowledge layer a fact lives in, which decides who sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -1457,8 +1476,10 @@ pub enum MemoryRegionKind {
   Project,
   /// One workspace (a helper's copy of the project).
   Workspace,
-  /// This run only; deleted when the session ends.
-  Session,
+  /// One agent of the project (the main agent, or a named helper), kept
+  /// across its runs. Replaces `session` (still accepted when sent).
+  #[serde(alias = "session")]
+  Agent,
 }
 
 /// What a fact is.
@@ -1476,6 +1497,24 @@ pub enum MemoryKind {
   Reference,
   /// Anything else.
   Note,
+  /// Something to do later; see [`MemoryFact::reminder`].
+  Reminder,
+}
+
+/// What makes a fact a reminder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryReminder {
+  /// When it comes up by itself: `session`, `path:<file, folder or
+  /// glob>`, `merge` or `date:YYYY-MM-DD`; none: only listed.
+  #[serde(default)]
+  pub trigger: Option<String>,
+  /// The trigger for people: `next session`, `when src/x.rs is touched`.
+  #[serde(default)]
+  pub when: Option<String>,
+  /// RFC 3339: when it was marked done; none while open.
+  #[serde(default)]
+  pub done: Option<String>,
 }
 
 /// A fact, without its body.
@@ -1487,7 +1526,8 @@ pub struct MemoryFact {
   pub name: String,
   pub kind: MemoryKind,
   pub region: MemoryRegionKind,
-  /// `global`, `project chook`, `workspace chook-fix-readme`, `session`.
+  /// `global`, `project chook`, `workspace chook-fix-readme`, `agent
+  /// main`.
   pub region_label: String,
   /// One line that says what the fact is and when it matters.
   pub description: String,
@@ -1507,6 +1547,9 @@ pub struct MemoryFact {
   /// Replaced by a newer fact (see `memory/get`).
   #[serde(default)]
   pub superseded: bool,
+  /// For a fact of kind `reminder`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reminder: Option<MemoryReminder>,
 }
 
 /// A link between two facts, or from a fact to what it is about.
@@ -1546,7 +1589,7 @@ pub struct MemoryFactDetails {
   pub superseded_reason: Option<String>,
 }
 
-/// A region the session sees.
+/// A knowledge layer the session sees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryRegion {
@@ -1573,15 +1616,20 @@ pub struct MemoryListParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryList {
-  /// Ordered by region (workspace, session, projects, global), then name.
+  /// Ordered by layer (agent, workspace, projects, global, helpers'
+  /// agents), then name.
   pub facts: Vec<MemoryFact>,
+  /// The open reminders among them (or of every layer when `region` is
+  /// given), to show first.
+  #[serde(default)]
+  pub reminders: Vec<MemoryFact>,
   pub regions: Vec<MemoryRegion>,
   /// The memory is on; when false the lists are empty and `off` says
   /// why.
   pub enabled: bool,
   #[serde(default)]
   pub off: Option<String>,
-  /// The database file.
+  /// The memory folder.
   #[serde(default)]
   pub path: Option<String>,
 }
@@ -1613,6 +1661,8 @@ pub enum MemoryVia {
   Link,
   /// No query: among the most important and recent.
   Top,
+  /// Close in meaning to the query, without sharing its words.
+  Meaning,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1662,6 +1712,10 @@ pub struct MemoryRememberParams {
   /// What it is about: file paths, `tool:x`, `topic:x`.
   #[serde(default)]
   pub about: Option<Vec<String>>,
+  /// Makes it a reminder that comes up by itself: `session`,
+  /// `path:<file, folder or glob>`, `merge` or `date:YYYY-MM-DD`.
+  #[serde(default)]
+  pub trigger: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1704,6 +1758,9 @@ pub struct MemoryUpdateParams {
   pub kind: Option<MemoryKind>,
   #[serde(default)]
   pub importance: Option<u8>,
+  /// For a reminder: true marks it done, false opens it again.
+  #[serde(default)]
+  pub done: Option<bool>,
 }
 
 /// The fact as it is after `memory/promote` or `memory/update`, or as it
@@ -1742,6 +1799,49 @@ pub enum InstructionAuthor {
   Repository,
 }
 
+/// Who an instruction file was written for: chook, or another AI tool
+/// whose file chook reads too.
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionTool {
+  /// `CHOOK.md`, `.chook/instructions.md`.
+  #[default]
+  Chook,
+  /// `AGENTS.md`: for AI agents in general.
+  Agents,
+  /// `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`.
+  ClaudeCode,
+  /// `GEMINI.md`.
+  Gemini,
+  /// `.github/copilot-instructions.md`.
+  Copilot,
+  /// `.cursor/rules/*.mdc`, `.cursorrules`.
+  Cursor,
+  /// `.windsurfrules`, `.windsurf/rules/*.md`.
+  Windsurf,
+  /// Not written for a tool in particular (`CONVENTIONS.md`).
+  Other,
+}
+
+impl InstructionTool {
+  /// The program's name, for people: `Claude Code`.
+  pub fn label(self) -> &'static str {
+    match self {
+      InstructionTool::Chook => "chook",
+      InstructionTool::Agents => "AI agents in general",
+      InstructionTool::ClaudeCode => "Claude Code",
+      InstructionTool::Gemini => "Gemini CLI",
+      InstructionTool::Copilot => "GitHub Copilot",
+      InstructionTool::Cursor => "Cursor",
+      InstructionTool::Windsurf => "Windsurf",
+      InstructionTool::Other => "other tools",
+    }
+  }
+}
+
 /// An instruction file that applies to the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1752,6 +1852,10 @@ pub struct InstructionFileInfo {
   pub id: String,
   pub scope: InstructionScope,
   pub author: InstructionAuthor,
+  /// Who it was written for; the model is told when it was another
+  /// program.
+  #[serde(default)]
+  pub tool: InstructionTool,
   /// As shown to the user: `~/.config/chook/CHOOK.md`, `src/CHOOK.md`.
   pub path: String,
   /// The file is there (an empty file counts as there).
@@ -1761,6 +1865,11 @@ pub struct InstructionFileInfo {
   /// It is in the system prompt now (or from the next message on, after
   /// a write).
   pub loaded: bool,
+  /// Why a file that is there is not in the system prompt: it holds the
+  /// same as another file, nothing but comments, leads out of the
+  /// project, or did not fit.
+  #[serde(default)]
+  pub not_loaded: Option<String>,
   /// It can be read and written through `instructions/read` and
   /// `instructions/write`.
   pub editable: bool,
@@ -1774,9 +1883,10 @@ pub struct InstructionFileInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct InstructionsList {
-  /// The user's file first, then the project's two (`CHOOK.md` always,
-  /// `.chook/instructions.md` when it exists), then folder files that
-  /// exist.
+  /// chook's own first: the user's file, the project's two (`CHOOK.md`
+  /// always, `.chook/instructions.md` when it exists), folder files that
+  /// exist; then the files of other tools that exist (`AGENTS.md`,
+  /// `CLAUDE.md`, ...), the user's before the project's.
   pub files: Vec<InstructionFileInfo>,
   /// The session uses instruction files; when false they can still be
   /// edited, and `off` says why they are not used.

@@ -1,17 +1,17 @@
 //! The storage interface. [`super::Memory`] (validation, access checks,
-//! ranking, the index, tools, export) talks to the database only through
+//! ranking, the index, tools, export) talks to the databases only through
 //! [`MemoryStore`], so a different backend can be swapped in without
-//! touching that code. [`super::sqlite::SqliteStore`] is the only
-//! implementation.
+//! touching that code. [`super::muninn_store::MuninnStore`] is the only
+//! implementation: one muninn database per layer instance.
 //!
 //! The store is deliberately dumb: it does what it is told for the region
-//! ids it is given. Visibility and write permissions are decided above it;
-//! [`MemoryStore::restrict_writes`] is the one place where a backend adds
-//! its own, independent enforcement.
+//! (layer) ids it is given. Visibility and write permissions are decided
+//! above it; [`MemoryStore::restrict_writes`] is the one place where a
+//! backend adds its own, independent enforcement.
 
 use anyhow::Result;
 
-use super::types::{Entity, Kind, RegionKind, Rel};
+use super::types::{Entity, Kind, RegionKind, Rel, Reminder};
 
 pub type FactId = i64;
 pub type RegionId = i64;
@@ -50,6 +50,8 @@ pub struct FactRow {
   pub last_used_at: Option<i64>,
   pub use_count: i64,
   pub superseded_by: Option<FactId>,
+  /// For [`Kind::Reminder`]: its trigger and whether it is done.
+  pub reminder: Option<Reminder>,
 }
 
 /// Where an edge or an `about` link came from: derived from the body
@@ -91,11 +93,30 @@ pub struct EdgeRow {
   pub created_at: i64,
 }
 
-/// A fact found by [`MemoryStore::search`]; a higher score is better.
+/// A fact found by [`MemoryStore::search`] (BM25) or
+/// [`MemoryStore::search_vectors`] (cosine similarity); a higher score is
+/// better.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchHit {
   pub id: FactId,
   pub score: f64,
+}
+
+/// The embedding model vectors are stored for: an identifier (the model
+/// and its settings) and the vector length.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VectorModel {
+  pub key: String,
+  pub dims: usize,
+}
+
+/// A fact whose vector is missing or stale: the text to embed and the
+/// hash of that text, stored with the vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorTodo {
+  pub id: FactId,
+  pub text: String,
+  pub hash: u64,
 }
 
 /// One search term; `prefix` also matches longer words.
@@ -128,14 +149,24 @@ pub struct StoreStats {
   pub dangling: i64,
   pub entities: i64,
   pub schema_version: i64,
-  /// Bytes on disk: the database and its write-ahead log.
+  /// Bytes on disk: every layer's database.
   pub bytes: u64,
+  /// Facts with a current vector of the store's model, when it has one.
+  pub vectors: i64,
 }
 
 /// What [`super::Memory`] needs from a database. Methods that take region
 /// ids only ever see facts in those regions.
 pub trait MemoryStore: Send {
   fn is_read_only(&self) -> bool;
+
+  /// Starts a read scope: until the matching [`MemoryStore::release`],
+  /// reads see one state of the databases (a backend may keep them open
+  /// meanwhile). Scopes nest; a write transaction is a scope too.
+  fn hold(&self) -> Result<()> {
+    Ok(())
+  }
+  fn release(&self) {}
 
   // Transactions: depth 0 starts a write transaction, deeper levels are
   // nested (savepoints). A rollback undoes only its own level.
@@ -148,6 +179,12 @@ pub trait MemoryStore: Send {
   /// backend itself. `None` lifts the restriction. A backend without such
   /// a mechanism may do nothing.
   fn restrict_writes(&mut self, writable: Option<&[RegionId]>) -> Result<()>;
+
+  /// The regions (layers) this handle works with, so a backend can open
+  /// them together at the start of every scope.
+  fn attach(&mut self, _ids: &[RegionId]) -> Result<()> {
+    Ok(())
+  }
 
   // Regions.
   fn region(&self, id: RegionId) -> Result<Option<RegionRow>>;
@@ -238,4 +275,67 @@ pub trait MemoryStore: Send {
   ) -> Result<Vec<SearchHit>>;
 
   fn stats(&self) -> Result<StoreStats>;
+
+  /// The folder of a region's database, for backends that keep one.
+  fn layer_dir(&self, _id: RegionId) -> Option<std::path::PathBuf> {
+    None
+  }
+
+  // Vectors (embeddings), derived from the facts' text.
+  /// The model vectors are stored and searched for; `None`: none.
+  fn vector_model(&self) -> Option<VectorModel> {
+    None
+  }
+  /// Stores and searches vectors of `model` from now on.
+  fn set_vector_model(&mut self, _model: Option<VectorModel>) {}
+  /// The `limit` facts of `regions` most similar to `query` (a vector of
+  /// [`MemoryStore::vector_model`]), with their cosine similarity, best
+  /// first. Facts without a current vector are not found.
+  fn search_vectors(
+    &self,
+    _query: &[f32],
+    _regions: &[RegionId],
+    _include_superseded: bool,
+    _limit: usize,
+  ) -> Result<Vec<SearchHit>> {
+    Ok(Vec::new())
+  }
+  /// Facts of `regions` this handle may write whose vector is missing or
+  /// was made from other text, at most `limit`.
+  fn missing_vectors(
+    &self,
+    _regions: &[RegionId],
+    _limit: usize,
+  ) -> Result<Vec<VectorTodo>> {
+    Ok(Vec::new())
+  }
+  /// Stores vectors (`id`, hash of the embedded text, vector); a vector
+  /// whose fact changed meanwhile (other hash) or is gone is dropped.
+  fn put_vectors(
+    &mut self,
+    _vectors: &[(FactId, u64, Vec<f32>)],
+  ) -> Result<usize> {
+    Ok(0)
+  }
+}
+
+/// The text a fact's vector is made from: its name as words, the
+/// description and the body.
+pub fn vector_text(f: &FactRow) -> String {
+  let mut text = format!("{}: {}", f.name.replace('-', " "), f.description);
+  if !f.body.is_empty() {
+    text.push('\n');
+    text.push_str(&f.body);
+  }
+  text
+}
+
+/// FNV-1a of `text`: identifies the text a vector was made from.
+pub fn text_hash(text: &str) -> u64 {
+  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+  for b in text.bytes() {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+  }
+  h
 }

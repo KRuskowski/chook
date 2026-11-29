@@ -1,12 +1,14 @@
-//! The vocabulary of the memory: regions, kinds, relations, access, and the
-//! context a session opens the memory in.
+//! The vocabulary of the memory: knowledge layers (called regions in the
+//! code), kinds, reminders, relations, access, and the context a session
+//! opens the memory in.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
-/// Where a fact lives, which decides who sees it.
+/// The knowledge layer a fact lives in, which decides who sees it. Each
+/// layer instance is a database of its own (see [`super::layers`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RegionKind {
   /// Applies everywhere: the user's preferences and habits.
@@ -15,8 +17,9 @@ pub enum RegionKind {
   Project,
   /// One chook workspace (a helper's clone, later multi-repo workspaces).
   Workspace,
-  /// One conversation; never in the start-up index.
-  Session,
+  /// One agent of a project (the main agent, or a named helper), kept
+  /// across its runs: what that agent learned about its own work.
+  Agent,
 }
 
 impl RegionKind {
@@ -24,7 +27,7 @@ impl RegionKind {
     RegionKind::Global,
     RegionKind::Project,
     RegionKind::Workspace,
-    RegionKind::Session,
+    RegionKind::Agent,
   ];
 
   pub fn as_str(self) -> &'static str {
@@ -32,20 +35,21 @@ impl RegionKind {
       RegionKind::Global => "global",
       RegionKind::Project => "project",
       RegionKind::Workspace => "workspace",
-      RegionKind::Session => "session",
+      RegionKind::Agent => "agent",
     }
   }
 
-  /// Parses a region name; `user` is accepted for `global` (the scope's
-  /// old name, and what Claude Code's memory calls it).
+  /// Parses a layer name; `user` is accepted for `global` (the scope's
+  /// old name, and what Claude Code's memory calls it), `session` for
+  /// `agent` (the layer it replaced).
   pub fn parse(text: &str) -> Result<RegionKind> {
     Ok(match text.trim().to_ascii_lowercase().as_str() {
       "global" | "user" => RegionKind::Global,
       "project" => RegionKind::Project,
       "workspace" => RegionKind::Workspace,
-      "session" => RegionKind::Session,
+      "agent" | "session" => RegionKind::Agent,
       other => bail!(
-        "unknown region `{other}`; use global, project, workspace or session"
+        "unknown layer `{other}`; use global, project, workspace or agent"
       ),
     })
   }
@@ -55,7 +59,7 @@ impl RegionKind {
       RegionKind::Global => 1,
       RegionKind::Project => 2,
       RegionKind::Workspace => 4,
-      RegionKind::Session => 8,
+      RegionKind::Agent => 8,
     }
   }
 }
@@ -76,7 +80,7 @@ impl RegionSet {
   pub const GLOBAL: RegionSet = RegionSet(1);
   pub const PROJECT: RegionSet = RegionSet(2);
   pub const WORKSPACE: RegionSet = RegionSet(4);
-  pub const SESSION: RegionSet = RegionSet(8);
+  pub const AGENT: RegionSet = RegionSet(8);
 
   pub fn of(kinds: &[RegionKind]) -> RegionSet {
     RegionSet(kinds.iter().fold(0, |acc, k| acc | k.bit()))
@@ -107,11 +111,11 @@ impl RegionSet {
 }
 
 /// What a handle may read and write. Enforced by [`super::Memory`] for
-/// every operation, by the tool definitions (write tools and regions a
-/// handle may not use are not offered), and below that by SQLite: a handle
-/// without write access opens the file read-only, and a handle confined to
-/// some regions installs connection-local triggers that abort any write
-/// outside them.
+/// every operation, by the tool definitions (write tools and layers a
+/// handle may not use are not offered), and below that by the store: a
+/// layer the handle may not write is opened read-only, so its database
+/// cannot be changed through this handle at all (and under Landlock a
+/// helper gets only read access to those folders).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryAccess {
   pub read: RegionSet,
@@ -127,17 +131,17 @@ impl MemoryAccess {
     }
   }
 
-  /// A helper agent: reads global, project and its workspace; writes only
-  /// its own workspace (and its session).
+  /// A helper agent: reads global, project, its workspace and its own
+  /// agent layer; writes only its workspace and its agent layer.
   pub fn helper() -> MemoryAccess {
     MemoryAccess {
       read: RegionSet::ALL,
-      write: RegionSet::WORKSPACE.union(RegionSet::SESSION),
+      write: RegionSet::WORKSPACE.union(RegionSet::AGENT),
     }
   }
 
-  /// Reading only (plan mode, `--memory stats`); the file is opened with
-  /// `SQLITE_OPEN_READ_ONLY`.
+  /// Reading only (plan mode, `--memory stats`); every layer is opened
+  /// read-only.
   pub fn read_only() -> MemoryAccess {
     MemoryAccess {
       read: RegionSet::ALL,
@@ -167,15 +171,19 @@ pub enum Kind {
   Reference,
   /// Anything else.
   Note,
+  /// Something to do later ("remember to do X"), with an optional
+  /// trigger; surfaced until it is marked done.
+  Reminder,
 }
 
 impl Kind {
-  pub const ALL: [Kind; 5] = [
+  pub const ALL: [Kind; 6] = [
     Kind::User,
     Kind::Feedback,
     Kind::Project,
     Kind::Reference,
     Kind::Note,
+    Kind::Reminder,
   ];
 
   pub fn as_str(self) -> &'static str {
@@ -185,15 +193,20 @@ impl Kind {
       Kind::Project => "project",
       Kind::Reference => "reference",
       Kind::Note => "note",
+      Kind::Reminder => "reminder",
     }
   }
 
   pub fn parse(text: &str) -> Result<Kind> {
     let text = text.trim().to_ascii_lowercase();
+    if text == "todo" {
+      return Ok(Kind::Reminder);
+    }
     match Kind::ALL.into_iter().find(|k| k.as_str() == text) {
       Some(kind) => Ok(kind),
       None => bail!(
-        "unknown kind `{text}`; use user, feedback, project, reference or note"
+        "unknown kind `{text}`; use user, feedback, project, reference, \
+         note or reminder"
       ),
     }
   }
@@ -203,6 +216,90 @@ impl fmt::Display for Kind {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(self.as_str())
   }
+}
+
+/// When a reminder comes up by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Trigger {
+  /// At the start of the next session (in its layer's scope).
+  Session,
+  /// When a file is read or changed whose path is this one, lies below
+  /// this folder, or matches this glob (`src/**/*.rs`).
+  Path(String),
+  /// Before work is merged (a helper's branch, a workspace).
+  Merge,
+  /// On or after this day, as seconds since the epoch (00:00 UTC).
+  Date(i64),
+}
+
+impl Trigger {
+  /// Parses `session`, `path:<path or glob>` (also `file:`), `merge`, or
+  /// `date:YYYY-MM-DD` (a bare date works too).
+  pub fn parse(text: &str) -> Result<Trigger> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    if matches!(lower.as_str(), "session" | "next-session" | "next session") {
+      return Ok(Trigger::Session);
+    }
+    if matches!(lower.as_str(), "merge" | "before-merge" | "before merge") {
+      return Ok(Trigger::Merge);
+    }
+    for prefix in ["path:", "file:"] {
+      if lower.starts_with(prefix) {
+        let path = text[prefix.len()..].trim().replace('\\', "/");
+        let path = path.trim_start_matches("./").to_string();
+        if path.is_empty() || path.contains('\n') || path.len() > 200 {
+          bail!("the path of a reminder must be one line, 1 to 200 bytes");
+        }
+        return Ok(Trigger::Path(path));
+      }
+    }
+    let date = lower.strip_prefix("date:").unwrap_or(&lower).trim();
+    if let Ok(day) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+      let ts = day.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+      return Ok(Trigger::Date(ts.timestamp()));
+    }
+    bail!(
+      "unknown reminder trigger `{text}`; use session, path:<file, folder or \
+       glob>, merge or date:YYYY-MM-DD"
+    )
+  }
+
+  /// The form [`Trigger::parse`] reads back.
+  pub fn spec(&self) -> String {
+    match self {
+      Trigger::Session => "session".to_string(),
+      Trigger::Path(p) => format!("path:{p}"),
+      Trigger::Merge => "merge".to_string(),
+      Trigger::Date(ts) => format!("date:{}", day(*ts)),
+    }
+  }
+
+  /// For people: `next session`, `when src/x.rs is touched`, ...
+  pub fn describe(&self) -> String {
+    match self {
+      Trigger::Session => "next session".to_string(),
+      Trigger::Path(p) => format!("when {p} is touched"),
+      Trigger::Merge => "before a merge".to_string(),
+      Trigger::Date(ts) => format!("on {}", day(*ts)),
+    }
+  }
+}
+
+fn day(ts: i64) -> String {
+  chrono::DateTime::from_timestamp(ts, 0)
+    .map(|d| d.format("%Y-%m-%d").to_string())
+    .unwrap_or_else(|| ts.to_string())
+}
+
+/// What makes a fact a reminder beyond its kind: when it comes up, and
+/// whether it is done.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Reminder {
+  /// `None`: only in the index and on recall, no trigger.
+  pub trigger: Option<Trigger>,
+  /// When it was marked done; `None` while open.
+  pub done_at: Option<i64>,
 }
 
 /// How two facts are related. `About` links a fact to an entity (a file,
@@ -400,15 +497,16 @@ impl WorkspaceRef {
   }
 }
 
-/// Where a session runs, which decides the regions it sees.
+/// Where a session runs, which decides the layers it sees.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Context {
   /// The session's own project (a plain session in a repository).
   pub project: Option<ProjectRef>,
   /// The workspace the session runs in, if any.
   pub workspace: Option<WorkspaceRef>,
-  /// An id for the conversation, for session-scoped notes.
-  pub session: Option<String>,
+  /// The agent's name (`main`, or a helper's), for its agent layer in the
+  /// session's project.
+  pub agent: Option<String>,
 }
 
 impl Context {
@@ -431,8 +529,17 @@ impl Context {
     }
   }
 
-  pub fn with_session(mut self, id: &str) -> Context {
-    self.session = Some(id.to_string());
+  pub fn with_agent(mut self, name: &str) -> Context {
+    self.agent = Some(name.to_string());
     self
+  }
+
+  /// The project an agent layer belongs to: the session's own, else the
+  /// workspace's first.
+  pub fn home_project(&self) -> Option<&ProjectRef> {
+    self
+      .project
+      .as_ref()
+      .or_else(|| self.workspace.as_ref().and_then(|w| w.projects.first()))
   }
 }

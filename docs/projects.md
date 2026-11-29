@@ -123,7 +123,7 @@ Each folder's own `.chook/config.toml` counts and may only tighten, as for a sin
 
 ## Instruction files
 
-Each folder's instruction files are read for it: `CHOOK.md` and `.chook/instructions.md` at the top of every folder, and `CHOOK.md` in the folders down to where chook was started when that lies inside a folder. In the system prompt each is named with its folder (`# Instructions from the repository (api/CHOOK.md)`), and like every repository file they count as written by whoever controls that folder, not by you. Your own `CHOOK.md` comes first, as always. `/instructions` and the desktop app's Instructions panel list them under the same names; the files of a read-only folder are shown but not edited.
+Each folder's instruction files are read for it: `CHOOK.md` and `.chook/instructions.md` at the top of every folder, the files of other tools that `[memory] instruction_files` names (`AGENTS.md`, `CLAUDE.md`, ...; see [memory.md](memory.md)), and those in the folders down to where chook was started when that lies inside a folder. In the system prompt each is named with its folder (`# Instructions from the repository (api/CHOOK.md)`), and like every repository file they count as written by whoever controls that folder, not by you. Your own `CHOOK.md` comes first, as always. `/instructions` and the desktop app's Instructions panel list them under the same names; the files of a read-only folder are shown but not edited.
 
 ## Helpers
 
@@ -135,7 +135,7 @@ Workspaces are recorded under the first folder of the project. `/workspaces` wor
 
 ## Memory
 
-The memory's project knowledge belongs to the project: a saved project keeps one region under its name (`project:shop`), whichever of its folders chook works in, and its helpers share it. A session with folders added ad hoc (`--add-dir`, `/add-dir`) keeps the region of the folder it was started in, as without the added folders.
+The memory's project knowledge belongs to the project: a saved project keeps one project layer under its name (`project:shop`), whichever of its folders chook works in, and its helpers share it; the main agent's own notes for the project follow the same key. The layer is found by the name alone, never by a folder's path, so the first folder's own layer (from sessions there without the project) stays apart. A session with folders added ad hoc (`--add-dir`, `/add-dir`) keeps the region of the folder it was started in, as without the added folders.
 
 ## The terminal and the desktop app
 

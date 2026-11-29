@@ -39,7 +39,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`) |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
@@ -63,13 +63,13 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `helpers/events` | `{name, limit?}` | `{events: [Event]}`: the newest events of a helper of this session (default 50) |
 | `helpers/approve` | `{name, id, decision, reason?}` | `{}`: answers a helper's approval request (see [Helpers' approvals](#helpers-approvals)) |
 | `helpers/rename` | `{name, new_name}` | Changed; a new short name for a helper of this session (the old one keeps working) |
-| `memory/list` | `{region?, superseded?}` | `MemoryList`: the facts the session sees, with its regions (see [Memory](#memory)) |
+| `memory/list` | `{region?, superseded?}` | `MemoryList`: the facts the session sees, with its knowledge layers and its open reminders (see [Memory](#memory)) |
 | `memory/recall` | `{query?, region?, limit?}` | `{results: [MemoryRecalled]}`: the facts that matter for a query, best first, each with why |
 | `memory/get` | `{name}` | `MemoryFactDetails`: one fact with its body and links |
-| `memory/remember` | `{name, description, body?, kind?, importance?, region?, about?}` | `MemoryRemembered`: saves a fact, or updates the one of that name in the target region |
+| `memory/remember` | `{name, description, body?, kind?, importance?, region?, about?, trigger?}` | `MemoryRemembered`: saves a fact (a reminder with `trigger`), or updates the one of that name in the target layer |
 | `memory/forget` | `{name}` | `{fact: MemoryFact}`: deletes a fact with its links; `fact` is how it was |
-| `memory/promote` | `{name, to}` | `{fact: MemoryFact}`: moves a fact to another region (`project`, `global`), keeping its links |
-| `memory/update` | `{name, description?, body?, kind?, importance?}` | `{fact: MemoryFact}`: changes some fields of a fact |
+| `memory/promote` | `{name, to}` | `{fact: MemoryFact}`: moves a fact to another layer (`project`, `global`), keeping its links |
+| `memory/update` | `{name, description?, body?, kind?, importance?, done?}` | `{fact: MemoryFact}`: changes some fields of a fact; `done` marks a reminder done (`true`) or open again (`false`) |
 | `workspaces/list` | none | `WorkspaceList`: every helper workspace of the project, also from earlier sessions and dropped ones (see [Workspaces](#workspaces)) |
 | `workspaces/get` | `{name}` | `WorkspaceInfo` with the changed files of each repository and the helper's final answer |
 | `workspaces/merge` | `{name}` | Changed; shows the changes of all its repositories as one `approval_requested` and merges them on a yes |
@@ -89,7 +89,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens.
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, project?, folders: [FolderInfo]}`. `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the `CHOOK.md` files it got (as shown to the user), `off` why the memory is off.
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, project?, folders: [FolderInfo]}`. `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
@@ -118,7 +118,7 @@ Either way the helper's `approval_resolved` follows, also inside a `helper` even
 
 ## Memory
 
-The `memory/*` methods are for a client's memory view (a desktop app's equivalent of `/memory`, see [memory.md](memory.md)). They act as the user: the session's permission rules for the model (`memory:write`) do not limit them, but the session's access does (a helper's session writes only its workspace). They never wait for a turn. In a chat without file tools they fail with `-32000`; with the memory switched off (`--no-memory`, `[memory] enabled = false`), `memory/list` answers `{"enabled": false, "off": "<why>", "facts": [], "regions": []}` and the others fail with `-32000`.
+The `memory/*` methods are for a client's memory view (a desktop app's equivalent of `/memory`, see [memory.md](memory.md)). The memory is kept in knowledge layers: `global`, `project`, `workspace` and `agent` (the field is still called `region`). They act as the user: the session's permission rules for the model (`memory:write`) do not limit them, but the session's access does (a helper's session writes only its workspace and its agent layer). They never wait for a turn. In a chat without file tools they fail with `-32000`; with the memory switched off (`--no-memory`, `[memory] enabled = false`), `memory/list` answers `{"enabled": false, "off": "<why>", "facts": [], "regions": []}` and the others fail with `-32000`.
 
 A fact is named by `name`, or `region/name` (`project/prefers-tabs`) when the same name is in several regions; without the region, the first match in the order workspace, session, project, global wins.
 
@@ -126,19 +126,20 @@ Values: `region` and `to` are `global`, `project`, `workspace` or `session`; `ki
 
 | Type | Fields |
 | --- | --- |
-| `MemoryFact` | `name, kind, region, region_label, description, importance, source, created, updated, last_used?, use_count, superseded` |
+| `MemoryFact` | `name, kind, region, region_label, description, importance, source, created, updated, last_used?, use_count, superseded, reminder?: {trigger?, when?, done?}` |
 | `MemoryFactDetails` | `fact: MemoryFact, body, links_out: [{rel, name}], links_in: [{rel, name}], about: [string], dangling: [name], superseded_by?, superseded_reason?` |
 | `MemoryRegion` | `kind, label, facts, writable` |
-| `MemoryList` | `facts: [MemoryFact], regions: [MemoryRegion], enabled, off?, path?` |
+| `MemoryList` | `facts: [MemoryFact], reminders: [MemoryFact], regions: [MemoryRegion], enabled, off?, path?` |
 | `MemoryRecalled` | `fact: MemoryFact, score, via, reasons: [string]` |
 | `MemoryRemembered` | `fact: MemoryFact, created, links: [name], dangling: [name], also_in: [label], similar: [name]` |
 
-- `region_label` is what to show: `global`, `project chook`, `workspace chook-fix-readme`, `session`. `source` is who wrote the fact: `main` (the model in a main session), a helper's workspace name, or `user` (`memory/remember`).
-- `memory/list` lists facts ordered by region (workspace, session, project, global), then name; superseded facts only with `superseded: true`. `regions` are the regions the session sees, in that order, with their fact counts (superseded included) and whether the session may write there; it is the same for every `region` filter.
-- `memory/recall`: `limit` 1 to 50, default 10. `score` only compares results of one answer. A look through `memory/recall` or `memory/get` does not count as the fact being used.
-- `memory/remember`: `name` is kebab-case (at most 64 characters), `description` one line (at most 200), `body` Markdown (at most 8 KiB) with `[[name]]` links. Without `region`: the workspace when the session is in one, else the project. Saving under an existing name in the target region updates that fact (`created: false`). Anything that looks like a secret (a key, a token, a password, a private key) is refused with `-32000`, and nothing is stored.
-- `memory/promote` refuses a name that is already taken in the target region, and a region the session may not write.
-- `memory/update` checks the new values like `memory/remember`.
+- `region` is the knowledge layer: `global`, `project`, `workspace` or `agent` (the agent's own notes, kept across its runs; `session`, its old name, is still accepted in requests). `region_label` is what to show: `global`, `project chook`, `workspace chook-fix-readme`, `agent main`. `source` is who wrote the fact: `main` (the model in a main session), a helper's workspace name, or `user` (`memory/remember`).
+- `kind` is `user`, `feedback`, `project`, `reference`, `note` or `reminder`. A reminder has `reminder`: `trigger` is when it comes up by itself (`session`, `path:<file, folder or glob>`, `merge`, `date:YYYY-MM-DD`; absent: only listed), `when` the same for people (`next session`, `when docs/ is touched`), `done` (RFC 3339) once it is done. Show open reminders first: `memory/list` gives them in `reminders` (of every layer the session sees, whatever `region` asks for).
+- `memory/list` lists facts ordered by layer (agent, workspace, project, global; for a main session then its helpers' agent layers), then name; superseded facts only with `superseded: true`. `regions` are the layers the session sees, in that order, with their fact counts (superseded included) and whether the session may write there; it is the same for every `region` filter. `path` is the memory folder.
+- `memory/recall`: `limit` 1 to 50, default 10. `score` only compares results of one answer. `via` is `text` (matched the words), `meaning` (close in meaning without sharing the words, when meaning search is on), `entity`, `link` or `top`. A look through `memory/recall` or `memory/get` does not count as the fact being used.
+- `memory/remember`: `name` is kebab-case (at most 64 characters), `description` one line (at most 200), `body` Markdown (at most 8 KiB) with `[[name]]` links. Without `region`: the workspace when the session is in one, else the project. `trigger` makes the fact a reminder. Saving under an existing name in the target region updates that fact (`created: false`). Anything that looks like a secret (a key, a token, a password, a private key) is refused with `-32000`, and nothing is stored.
+- `memory/promote` refuses a name that is already taken in the target layer, and a layer the session may not write.
+- `memory/update` checks the new values like `memory/remember`; `done` on a fact that is not a reminder is refused.
 - Errors (a fact that does not exist, a region the session cannot write, a refused secret) are `-32000` with a message for the user; malformed params are `-32602`.
 
 The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-params`, `memory-list`, `memory-recall-params`, `memory-recall-result`, `memory-name-params` (`memory/get`, `memory/forget`), `memory-fact-details`, `memory-remember-params`, `memory-remembered`, `memory-promote-params`, `memory-update-params` and `memory-fact-result`.
@@ -192,18 +193,20 @@ The JSON Schemas are `workspace-list.json`, `workspace-info.json`, `workspace-pa
 
 The `instructions/*` methods are for an editor of the instruction files (the desktop app's Instructions panel; `/instructions` in the terminal does the same, see [memory.md](memory.md#editing-them)). They act as the user: no approval is asked, and every save is recorded in the audit log as `edit_instructions`. Without file tools (`--chat`) they fail with `-32000`. With the instruction files switched off (`--no-memory`, `[memory] instructions = false`) they still work; `instructions/list` then says `enabled: false` and why in `off`, and a saved file applies in sessions that use them.
 
-A file is named by its `id` from `instructions/list`: `global` for the user's own `CHOOK.md` next to the config file, or the file's path in the project with `/` (`CHOOK.md`, `.chook/instructions.md`, `src/CHOOK.md`). Only the files the list names can be read and written; any other name is an error.
+A file is named by its `id` from `instructions/list`: `global` for the user's own `CHOOK.md` next to the config file, the file's path in the project with `/` (`CHOOK.md`, `.chook/instructions.md`, `src/CHOOK.md`, `AGENTS.md`), or, for the user's own files of other tools, the path as shown (`~/.claude/CLAUDE.md`). Only the files the list names can be read and written; any other name is an error.
 
 | Type | Fields |
 | --- | --- |
 | `InstructionsList` | `files: [InstructionFileInfo], enabled, off?, limit` |
-| `InstructionFileInfo` | `id, scope, author, path, exists, size, loaded, editable, not_editable?` |
+| `InstructionFileInfo` | `id, scope, author, tool, path, exists, size, loaded, not_loaded?, editable, not_editable?` |
 | `InstructionsText` | `file: InstructionFileInfo, text, revision` |
 | `InstructionsWritten` | `saved, file: InstructionFileInfo, revision, current?, note?` |
 
-- `files` are in the order the system prompt takes them, the nearest last: the user's file (`scope` `global`, `author` `user`), the project's `CHOOK.md` (`project`; listed also when it is not there yet, so that it can be written), `.chook/instructions.md` (`project`) and the `CHOOK.md` of each folder between the project's top and the folder the session started in (`folder`) when they exist. Project and folder files have `author` `repository`: they are shared with everyone who uses the repository, and the model is told so.
+- `files` are in the order the system prompt takes them: first chook's own, the nearest last: the user's file (`scope` `global`, `author` `user`), the project's `CHOOK.md` (`project`; listed also when it is not there yet, so that it can be written), `.chook/instructions.md` (`project`) and the `CHOOK.md` of each folder between the project's top and the folder the session started in (`folder`) when they exist. Then the files of other AI tools that exist: the user's own that the config names (`scope` `global`, `author` `user`), then the project's (`AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `CONVENTIONS.md` by default; `project` at the project's top, `folder` below it). Project and folder files have `author` `repository`: they are shared with everyone who uses the repository, and the model is told so.
+- `tool` says who a file was written for: `chook`, `agents` (`AGENTS.md`, for AI agents in general), `claude_code`, `gemini`, `copilot`, `cursor`, `windsurf` or `other`. For a file of one other program the model is told that its tool names and commands are that program's. Older servers leave it out; read a missing `tool` as `chook`.
+- `not_loaded` says why a file that is there is not in the system prompt: it holds the same as an earlier file (a copy, or a symbolic link to it), only imports files that are in use anyway (`@AGENTS.md`), holds nothing but comments, leads out of the project, or did not fit in the 96 KiB the files may have together.
 - `path` is what to show: the user's file with the home folder as `~`, the others relative to the project. `size` is in bytes. `loaded`: the file is in the system prompt, or will be from the next turn on. `limit` is the most bytes a file may have, 32768.
-- `editable` is false, with the reason in `not_editable`, for a file of more than `limit` bytes, one that is not UTF-8, a symbolic link at the place of the user's file, a project file that leads out of the project, and the user's file when the engine cannot reach it (under the sandbox lock without a supervisor, or in a helper).
+- `editable` is false, with the reason in `not_editable`, for a file of more than `limit` bytes, one that is not UTF-8, a symbolic link at the place of the user's file, a project file that leads out of the project, the user's file when the engine cannot reach it (under the sandbox lock without a supervisor, or in a helper), and the user's own files of other tools, which are read but never written. The project's files of other tools are project files and can be written.
 - `revision` identifies a file's content (an empty or missing file has the revision of an empty text). `instructions/write` saves `text` (UTF-8, at most `limit` bytes, no NUL) only when the file is still at `revision`; otherwise it writes nothing and answers `saved: false` with the text the file has now in `current` and its `revision`: show both versions, then reload (take `current`) or overwrite (write again with the new `revision`). A missing `revision` is `-32602`. Missing folders (`.chook/`) are created.
 - After a save, `note` says when it takes effect: the system prompt takes the new text from the next turn on (the next `turn/send`), and `status_changed` lists it in `memory.instructions` then.
 - The user's own file lies outside the project. While the engine is locked (Landlock, an AppContainer), the supervisor reads and writes it for the engine: it finds the file itself (no path ever crosses the pipe), refuses a symbolic link there, and on Windows seals the new file again so that a sandboxed process cannot change it.
@@ -212,7 +215,7 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 
 ```text
 > {"jsonrpc":"2.0","id":4,"method":"instructions/list"}
-< {"jsonrpc":"2.0","id":4,"result":{"files":[{"id":"global","scope":"global","author":"user","path":"~/.config/chook/CHOOK.md","exists":true,"size":18,"loaded":true,"editable":true,"not_editable":null},{"id":"CHOOK.md","scope":"project","author":"repository","path":"CHOOK.md","exists":false,"size":0,"loaded":false,"editable":true,"not_editable":null}],"enabled":true,"off":null,"limit":32768}}
+< {"jsonrpc":"2.0","id":4,"result":{"files":[{"id":"global","scope":"global","author":"user","tool":"chook","path":"~/.config/chook/CHOOK.md","exists":true,"size":18,"loaded":true,"not_loaded":null,"editable":true,"not_editable":null},{"id":"CHOOK.md","scope":"project","author":"repository","tool":"chook","path":"CHOOK.md","exists":false,"size":0,"loaded":false,"not_loaded":null,"editable":true,"not_editable":null},{"id":"AGENTS.md","scope":"project","author":"repository","tool":"agents","path":"AGENTS.md","exists":true,"size":1240,"loaded":true,"not_loaded":null,"editable":true,"not_editable":null},{"id":"CLAUDE.md","scope":"project","author":"repository","tool":"claude_code","path":"CLAUDE.md","exists":true,"size":11,"loaded":false,"not_loaded":"it only imports files that are in use anyway","editable":true,"not_editable":null}],"enabled":true,"off":null,"limit":32768}}
 > {"jsonrpc":"2.0","id":5,"method":"instructions/read","params":{"file":"global"}}
 < {"jsonrpc":"2.0","id":5,"result":{"file":{"id":"global",...},"text":"Answer in German.\n","revision":"18-a797329f47539c70"}}
 > {"jsonrpc":"2.0","id":6,"method":"instructions/write","params":{"file":"global","text":"Answer in German.\nKeep it short.\n","revision":"18-a797329f47539c70"}}
@@ -270,6 +273,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
+| `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).

@@ -1,8 +1,8 @@
 //! `/memory`: what chook remembers, in the footer's list like `/model`
-//! and `/permissions`. Browse the facts by region, search them (recall,
-//! with the reasons each fact was found), look at one fact with its links,
-//! and forget it, move it to the project or to global, or change its
-//! importance. Everything goes through the engine's `memory_*` methods, the
+//! and `/permissions`. Open reminders come first; then browse the facts
+//! by layer, search them (recall, with the reasons each fact was found),
+//! look at one fact with its links, and forget it, move it to the project
+//! or to global, change its importance, or mark a reminder done. Everything goes through the engine's `memory_*` methods, the
 //! same ones `chook serve` offers as `memory/*`.
 
 use anstyle::{Effects, Style};
@@ -22,6 +22,7 @@ const BOLD: Style = Style::new().effects(Effects::BOLD);
 /// Results of a search in the list.
 const RECALL_LIMIT: u32 = 20;
 const SEARCH: &str = "search";
+const REMINDERS: &str = "reminders";
 
 /// Shows a picker and returns the id chosen; `None` for Esc (or without an
 /// input box).
@@ -30,6 +31,7 @@ pub type Pick<'a> = dyn FnMut(Picker) -> Option<Result<Option<String>>> + 'a;
 /// Where the dialog is.
 enum View {
   Regions,
+  Reminders,
   Region(MemoryRegionKind),
   Search(String),
   Fact {
@@ -67,6 +69,7 @@ pub fn run(engine: &Engine, words: Option<String>, pick: Option<&mut Pick>) {
 fn step(engine: &Engine, view: View, pick: &mut Pick) -> Result<Option<View>> {
   match view {
     View::Regions => regions(engine, pick),
+    View::Reminders => reminders(engine, pick),
     View::Region(kind) => region(engine, kind, pick),
     View::Search(query) => search(engine, query, pick),
     View::Fact {
@@ -95,10 +98,24 @@ fn regions(engine: &Engine, pick: &mut Pick) -> Result<Option<View>> {
     ));
     return Ok(None);
   }
-  let mut items = vec![
-    Item::new(SEARCH, "find facts by words or a file name (recall)")
-      .with_id(SEARCH),
-  ];
+  let mut items = Vec::new();
+  if !list.reminders.is_empty() {
+    let n = list.reminders.len();
+    items.push(
+      Item::new(
+        "open reminders",
+        &format!("{n} thing{} to do", if n == 1 { "" } else { "s" }),
+      )
+      .with_id(REMINDERS),
+    );
+  }
+  items.push(
+    Item::new(
+      SEARCH,
+      "find facts by words, meaning or a file name (recall)",
+    )
+    .with_id(SEARCH),
+  );
   for r in &list.regions {
     items.push(region_item(r));
   }
@@ -116,6 +133,9 @@ fn regions(engine: &Engine, pick: &mut Pick) -> Result<Option<View>> {
   };
   if id == SEARCH {
     return ask_search(pick);
+  }
+  if id == REMINDERS {
+    return Ok(Some(View::Reminders));
   }
   Ok(
     list
@@ -140,6 +160,29 @@ fn region_item(r: &MemoryRegion) -> Item {
   Item::new(&r.label, &about).with_id(&region_id(r))
 }
 
+/// The open reminders, with when each comes up.
+fn reminders(engine: &Engine, pick: &mut Pick) -> Result<Option<View>> {
+  let list = engine.memory_list(MemoryListParams::default())?;
+  if list.reminders.is_empty() {
+    note("no open reminders");
+    return Ok(Some(View::Regions));
+  }
+  let items: Vec<Item> =
+    list.reminders.iter().map(|f| fact_item(f, true)).collect();
+  let mut picker = Picker::new("Memory · open reminders", "reminders", None);
+  picker.label = Some("Enter: look at it · Esc back".to_string());
+  picker.set_items(items);
+  picker.current = None;
+  Ok(Some(match chosen(pick(picker))? {
+    Some(id) => View::Fact {
+      name: id,
+      reasons: Vec::new(),
+      back: Box::new(View::Reminders),
+    },
+    None => View::Regions,
+  }))
+}
+
 /// The words to search for: typed into an empty list.
 fn ask_search(pick: &mut Pick) -> Result<Option<View>> {
   let mut picker = Picker::new("Search the memory", "words", None);
@@ -162,6 +205,13 @@ fn fact_item(f: &MemoryFact, region: bool) -> Item {
   }
   if region {
     about.push_str(&format!("{} · ", f.region_label));
+  }
+  if let Some(r) = &f.reminder {
+    match (&r.done, &r.when) {
+      (Some(_), _) => about.push_str("done · "),
+      (None, Some(when)) => about.push_str(&format!("{when} · ")),
+      (None, None) => {}
+    }
   }
   about.push_str(&f.description);
   if f.superseded {
@@ -270,7 +320,7 @@ fn fact(
   let d = engine.memory_get(name)?;
   print_details(&d, reasons);
   let list = engine.memory_list(MemoryListParams {
-    region: Some(MemoryRegionKind::Session),
+    region: Some(MemoryRegionKind::Agent),
     superseded: false,
   })?;
   let writable = |kind: MemoryRegionKind| {
@@ -279,6 +329,15 @@ fn fact(
   let f = &d.fact;
   let mut items = Vec::new();
   if writable(f.region) {
+    if let Some(r) = &f.reminder {
+      if r.done.is_none() {
+        items.push(Item::new("done", "mark it done").with_id("done:true"));
+      } else {
+        items.push(
+          Item::new("open again", "not done after all").with_id("done:false"),
+        );
+      }
+    }
     items
       .push(Item::new("forget", "delete it with its links").with_id("forget"));
     for (to, about) in [
@@ -363,11 +422,29 @@ fn fact(
         body: None,
         kind: None,
         importance,
+        done: None,
       })?;
       note(&format!(
         "[{}] now has importance {}",
         f.name,
         importance.unwrap_or(f.importance)
+      ));
+      Ok(Some(again(back)))
+    }
+    done if done.starts_with("done:") => {
+      let done = done.ends_with("true");
+      engine.memory_update(MemoryUpdateParams {
+        name: reference.clone(),
+        description: None,
+        body: None,
+        kind: None,
+        importance: None,
+        done: Some(done),
+      })?;
+      note(&format!(
+        "[{}] {}",
+        f.name,
+        if done { "is done" } else { "is open again" }
       ));
       Ok(Some(again(back)))
     }
@@ -394,6 +471,14 @@ fn print_details(d: &MemoryFactDetails, reasons: &[String]) {
     ui::paint(DIM, &meta, colors),
     f.description
   );
+  if let Some(r) = &f.reminder {
+    let state = match &r.done {
+      Some(done) => format!("done {}", done.get(..10).unwrap_or(done)),
+      None => "open".to_string(),
+    };
+    let when = r.when.clone().unwrap_or_else(|| "any time".to_string());
+    text.push_str(&format!("reminder · {state} · comes up {when}\n"));
+  }
   if let Some(new) = &d.superseded_by {
     text.push_str(&format!("superseded by [{new}]"));
     if let Some(why) = &d.superseded_reason {
@@ -480,6 +565,13 @@ fn print_plain(engine: &Engine, words: Option<&str>) {
             list.off.map(|w| format!(" ({w})")).unwrap_or_default()
           ));
           return Ok(());
+        }
+        if !list.reminders.is_empty() {
+          ui::print_text("open reminders", "");
+          for f in &list.reminders {
+            let item = fact_item(f, true);
+            ui::print_text(&format!("  {}  {}", item.name, item.about), "    ");
+          }
         }
         for r in &list.regions {
           ui::print_text(

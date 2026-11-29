@@ -11,23 +11,26 @@ use std::sync::LazyLock;
 use anyhow::{Context as _, Result, anyhow, bail};
 use regex::Regex;
 
+use super::muninn_store::MuninnStore;
 use super::project::{canonical, project_key, project_name, workspace_key};
 use super::recall::{self, looks_like_path};
 use super::secrets;
-use super::sqlite::SqliteStore;
 use super::store::{
   EdgeRow, FactId, FactRow, MemoryStore, Origin, RegionId, RegionRow,
-  StoreStats,
+  StoreStats, VectorModel,
 };
 use super::types::{
   Context, Entity, EntityKind, Kind, MemoryAccess, ProjectRef, RegionKind,
-  RegionSet, Rel, WorkspaceRef,
+  RegionSet, Rel, Reminder, Trigger, WorkspaceRef,
 };
 
 /// The folder inside chook's data folder that holds the memory.
 pub const DIR_NAME: &str = "memory";
-/// The database file in that folder.
+/// The SQLite database of earlier versions in that folder, converted
+/// once (see [`super::migrate`]).
 pub const DB_FILE: &str = "memory.db";
+/// The agent name of the main session.
+pub const MAIN_AGENT: &str = "main";
 /// Overrides the memory folder; the supervisor sets it for helpers, whose
 /// own data folder is inside their workspace.
 pub const DIR_ENV: &str = "CHOOK_MEMORY_DIR";
@@ -84,6 +87,11 @@ pub struct RememberInput {
   /// For imports: keep these times instead of now.
   pub created_at: Option<i64>,
   pub updated_at: Option<i64>,
+  /// When a reminder comes up by itself; makes the fact a reminder.
+  /// `None` keeps the trigger of an update.
+  pub trigger: Option<Trigger>,
+  /// For imports: when a reminder was done.
+  pub done_at: Option<i64>,
 }
 
 /// What `remember` did.
@@ -124,6 +132,8 @@ pub struct FactEdit {
   pub body: Option<String>,
   pub kind: Option<Kind>,
   pub importance: Option<u8>,
+  /// For a reminder: done (`true`) or open again (`false`).
+  pub done: Option<bool>,
 }
 
 /// Where `promote` moves workspace facts.
@@ -183,23 +193,27 @@ impl fmt::Display for Stats {
     }
     write!(
       f,
-      "schema version {}, {} KiB on disk",
+      "layout version {}, {} KiB on disk",
       s.schema_version,
       s.bytes.div_ceil(1024)
     )
   }
 }
 
-/// The regions a handle sees.
+/// The layers a handle sees.
 #[derive(Debug, Clone, Default)]
 pub(super) struct View {
-  /// Every region in the database (export, import, `--memory`).
+  /// Every layer (export, import, `--memory`).
   pub all: bool,
   pub global: Option<RegionRow>,
   /// The session's own project first.
   pub projects: Vec<RegionRow>,
   pub workspace: Option<RegionRow>,
-  pub session: Option<RegionRow>,
+  /// The agent's own layer.
+  pub agent: Option<RegionRow>,
+  /// For the main agent: its helpers' agent layers in the project, to
+  /// look at and promote from (never in the index or recall).
+  pub helpers: Vec<RegionRow>,
 }
 
 /// A memory handle: one database, seen from one context, with one access.
@@ -212,6 +226,21 @@ pub struct Memory {
   path: Option<PathBuf>,
   depth: usize,
   clock: Option<i64>,
+  /// What converting an older memory did, when this handle did it.
+  pub(super) migrated: Option<super::migrate::Report>,
+  /// Computes vectors for meaning search, when there is a model.
+  pub(super) embedder: Option<std::sync::Arc<dyn super::embed::Embedder>>,
+  /// The note of the last recall (see [`Memory::recall_note`]).
+  pub(super) recall_note: std::cell::RefCell<Option<String>>,
+}
+
+/// Ends a read scope of the store when dropped.
+pub(super) struct Held<'a>(&'a dyn MemoryStore);
+
+impl Drop for Held<'_> {
+  fn drop(&mut self) {
+    self.0.release();
+  }
 }
 
 static NAME: LazyLock<Regex> =
@@ -315,19 +344,41 @@ impl Memory {
     access: MemoryAccess,
     source: &str,
   ) -> Result<Memory> {
+    Memory::open_with(dir, ctx, access, source, None)
+  }
+
+  /// Like [`Memory::open`], storing and searching vectors of `vectors`.
+  /// A memory of an earlier version is converted first (once, by
+  /// whichever process opens it first).
+  pub fn open_with(
+    dir: &Path,
+    ctx: &Context,
+    access: MemoryAccess,
+    source: &str,
+    vectors: Option<VectorModel>,
+  ) -> Result<Memory> {
     let read_only = access.write.is_empty();
-    let path = dir.join(DB_FILE);
-    let store = SqliteStore::open(&path, read_only)?;
+    let migrated = super::migrate::run(dir, read_only)?;
+    let store = MuninnStore::open(dir, read_only, vectors)?;
     let mut memory = Memory::with_store(Box::new(store), ctx, access, source)?;
-    memory.path = Some(path);
+    memory.path = Some(dir.to_path_buf());
+    memory.migrated = migrated;
     Ok(memory)
   }
 
-  /// A handle that sees every region, with full access: for export,
+  /// A handle that sees every layer, with full access: for export,
   /// import, statistics and maintenance, never for the model.
   pub fn open_admin(dir: &Path) -> Result<Memory> {
-    let path = dir.join(DB_FILE);
-    let store = SqliteStore::open(&path, false)?;
+    Memory::open_admin_with(dir, None)
+  }
+
+  /// [`Memory::open_admin`] with vectors of `vectors`.
+  pub fn open_admin_with(
+    dir: &Path,
+    vectors: Option<VectorModel>,
+  ) -> Result<Memory> {
+    let migrated = super::migrate::run(dir, false)?;
+    let store = MuninnStore::open(dir, false, vectors)?;
     let mut memory = Memory::with_store(
       Box::new(store),
       &Context::global(),
@@ -335,7 +386,11 @@ impl Memory {
       "user",
     )?;
     memory.view.all = true;
-    memory.path = Some(path);
+    let ids: Vec<RegionId> =
+      memory.view_regions().iter().map(|r| r.id).collect();
+    memory.store.attach(&ids)?;
+    memory.path = Some(dir.to_path_buf());
+    memory.migrated = migrated;
     Ok(memory)
   }
 
@@ -354,8 +409,14 @@ impl Memory {
       path: None,
       depth: 0,
       clock: None,
+      migrated: None,
+      embedder: None,
+      recall_note: std::cell::RefCell::new(None),
     };
     memory.view = memory.resolve_view(ctx)?;
+    let ids: Vec<RegionId> =
+      memory.view_regions().iter().map(|r| r.id).collect();
+    memory.store.attach(&ids)?;
     if !memory.access.is_full() && !memory.store.is_read_only() {
       let writable: Vec<RegionId> = memory
         .view_regions()
@@ -374,6 +435,107 @@ impl Memory {
 
   pub fn path(&self) -> Option<&Path> {
     self.path.as_deref()
+  }
+
+  /// What converting a memory of an earlier version did, when this
+  /// handle converted it.
+  pub fn migrated(&self) -> Option<&super::migrate::Report> {
+    self.migrated.as_ref()
+  }
+
+  /// Uses `embedder` for meaning search (and its model for the vectors
+  /// stored from now on).
+  pub fn set_embedder(
+    &mut self,
+    embedder: Option<std::sync::Arc<dyn super::embed::Embedder>>,
+  ) {
+    if let Some(model) = embedder.as_ref().and_then(|e| e.model()) {
+      self.store.set_vector_model(Some(model));
+    }
+    self.embedder = embedder;
+  }
+
+  /// The folders of the layers this handle writes, and of those it only
+  /// reads.
+  pub fn layer_dirs(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut write = Vec::new();
+    let mut read = Vec::new();
+    for r in self.view_regions() {
+      let Some(dir) = self.store.layer_dir(r.id) else {
+        continue;
+      };
+      if self.can_write_region(&r) && !self.store.is_read_only() {
+        write.push(dir);
+      } else {
+        read.push(dir);
+      }
+    }
+    (write, read)
+  }
+
+  /// Facts of the layers this handle writes that need a vector.
+  pub fn vector_todo(
+    &self,
+    limit: usize,
+  ) -> Result<Vec<super::store::VectorTodo>> {
+    let ids: Vec<RegionId> = self
+      .view_regions()
+      .iter()
+      .filter(|r| self.can_write_region(r))
+      .map(|r| r.id)
+      .collect();
+    self.store.missing_vectors(&ids, limit)
+  }
+
+  /// Stores vectors made by `embedder` (see [`MemoryStore::put_vectors`]).
+  pub fn store_vectors(
+    &mut self,
+    embedder: &dyn super::embed::Embedder,
+    items: &[(FactId, u64, Vec<f32>)],
+  ) -> Result<usize> {
+    let model = embedder.model();
+    if model.is_some() && self.store.vector_model() != model {
+      self.store.set_vector_model(model);
+    }
+    self.store.put_vectors(items)
+  }
+
+  /// Gives facts without a vector one right away when the model answers
+  /// at once (a loaded local model); otherwise the background thread
+  /// does it. Errors only cost the vectors.
+  pub(super) fn fill_now(&mut self) {
+    if self.depth > 0 || self.store.is_read_only() {
+      return;
+    }
+    let Some(e) = self.embedder.clone().filter(|e| e.ready()) else {
+      return;
+    };
+    for _ in 0..8 {
+      let Ok(todo) = self.vector_todo(256) else {
+        return;
+      };
+      if todo.is_empty() {
+        return;
+      }
+      let texts: Vec<String> = todo.iter().map(|t| t.text.clone()).collect();
+      let Ok(vectors) = e.passages(&texts) else {
+        return;
+      };
+      let items: Vec<(FactId, u64, Vec<f32>)> = todo
+        .iter()
+        .zip(vectors)
+        .map(|(t, v)| (t.id, t.hash, v))
+        .collect();
+      if self.store_vectors(&*e, &items).unwrap_or(0) == 0 {
+        return;
+      }
+    }
+  }
+
+  /// A read scope: the store sees one state until it is dropped.
+  pub(super) fn held(&self) -> Result<Held<'_>> {
+    self.store.hold()?;
+    Ok(Held(&*self.store))
   }
 
   /// For tests: a fixed "now" in seconds since the epoch.
@@ -410,7 +572,8 @@ impl Memory {
   // ----- Regions -----
 
   fn resolve_view(&mut self, ctx: &Context) -> Result<View> {
-    let create = !self.store.is_read_only();
+    let writable = !self.store.is_read_only();
+    let create = writable;
     let now = self.now();
     let global = self.store.find_region(RegionKind::Global, "")?;
     let mut projects: Vec<RegionRow> = Vec::new();
@@ -434,6 +597,7 @@ impl Memory {
         }
       }
       let key = workspace_key(ws);
+      let create = writable && self.access.can_write(RegionKind::Workspace);
       let mut row = self.store.find_region(RegionKind::Workspace, &key)?;
       if row.is_none() && create {
         let mut new = RegionRow {
@@ -460,21 +624,36 @@ impl Memory {
       }
       workspace = row;
     }
-    let mut session = None;
-    if let Some(id) = &ctx.session {
-      session = self.store.find_region(RegionKind::Session, id)?;
-      if session.is_none() && create {
+    let mut agent = None;
+    let mut helpers = Vec::new();
+    if let (Some(name), Some(home)) = (&ctx.agent, ctx.home_project()) {
+      let project = project_key(home);
+      let key = agent_key(&project, name);
+      let create = writable && self.access.can_write(RegionKind::Agent);
+      agent = self.store.find_region(RegionKind::Agent, &key)?;
+      if agent.is_none() && create {
         let mut new = RegionRow {
           id: 0,
-          kind: RegionKind::Session,
-          key: id.clone(),
-          name: id.clone(),
+          kind: RegionKind::Agent,
+          key: key.clone(),
+          name: name.clone(),
           path: None,
           remote: None,
           created_at: now,
         };
         new.id = self.store.put_region(&new)?;
-        session = Some(new);
+        agent = Some(new);
+      }
+      // The main agent may look at what its helpers keep.
+      if self.access.is_full() {
+        let prefix = agent_key(&project, "");
+        helpers = self
+          .store
+          .regions()?
+          .into_iter()
+          .filter(|r| r.kind == RegionKind::Agent)
+          .filter(|r| r.key.starts_with(&prefix) && r.key != key)
+          .collect();
       }
     }
     Ok(View {
@@ -482,7 +661,8 @@ impl Memory {
       global,
       projects,
       workspace,
-      session,
+      agent,
+      helpers,
     })
   }
 
@@ -496,22 +676,36 @@ impl Memory {
     now: i64,
   ) -> Result<Option<RegionRow>> {
     let key = project_key(p);
-    let path = canonical(&p.root).to_string_lossy().into_owned();
     let name = project_name(p);
+    // A named project of several folders (crate::projects) is found by
+    // its name alone and keeps no folder path: its first folder's own
+    // region (a session there without the project) stays apart, and
+    // neither takes the other over through the path fallback.
+    let named = crate::projects::named_project(&p.root).is_some();
+    let path =
+      (!named).then(|| canonical(&p.root).to_string_lossy().into_owned());
     let found = match self.store.find_region(RegionKind::Project, &key)? {
       Some(row) => Some(row),
-      None => self.store.find_project_by_path(&path)?,
+      None => match &path {
+        Some(path) => self.store.find_project_by_path(path)?,
+        None => None,
+      },
     };
     match found {
       Some(mut row) => {
-        let wanted = (key, name, Some(path), p.remote.clone());
+        let wanted = (key, name, path, p.remote.clone());
         let have = (
           row.key.clone(),
           row.name.clone(),
           row.path.clone(),
           row.remote.clone(),
         );
-        if create && wanted != have {
+        // Only a handle that may write projects updates one; any writer
+        // may add a missing one (it starts empty).
+        if create
+          && self.access.can_write(RegionKind::Project)
+          && wanted != have
+        {
           (row.key, row.name, row.path, row.remote) = wanted;
           self.store.put_region(&row)?;
         }
@@ -523,7 +717,7 @@ impl Memory {
           kind: RegionKind::Project,
           key,
           name,
-          path: Some(path),
+          path,
           remote: p.remote.clone(),
           created_at: now,
         };
@@ -534,8 +728,10 @@ impl Memory {
     }
   }
 
-  /// The regions of the view in priority order: workspace, session,
-  /// projects, global. In an admin handle: every region, by the same order.
+  /// The layers of the view in priority order: the agent's own, the
+  /// workspace, the projects, global, then (for the main agent) its
+  /// helpers' agent layers. In an admin handle: every layer, by the same
+  /// order.
   pub(super) fn view_regions(&self) -> Vec<RegionRow> {
     if self.view.all {
       let mut all = self.store.regions().unwrap_or_default();
@@ -544,11 +740,18 @@ impl Memory {
     }
     let v = &self.view;
     let mut out = Vec::new();
+    out.extend(v.agent.clone());
     out.extend(v.workspace.clone());
-    out.extend(v.session.clone());
     out.extend(v.projects.iter().cloned());
     out.extend(v.global.clone());
+    out.extend(v.helpers.iter().cloned());
     out
+  }
+
+  /// Whether `id` is one of the helpers' agent layers (looked at, never
+  /// recalled or indexed).
+  pub(super) fn is_helper_layer(&self, id: RegionId) -> bool {
+    self.view.helpers.iter().any(|r| r.id == id)
   }
 
   /// The regions this handle may read, limited to `filter`.
@@ -572,7 +775,6 @@ impl Memory {
   pub(super) fn label(row: &RegionRow) -> String {
     match row.kind {
       RegionKind::Global => "global".to_string(),
-      RegionKind::Session => "session".to_string(),
       kind => format!("{kind} {}", row.name),
     }
   }
@@ -603,6 +805,7 @@ impl Memory {
   pub fn region_summary(
     &self,
   ) -> Result<Vec<(RegionKind, String, usize, bool)>> {
+    let _held = self.held()?;
     let mut out = Vec::new();
     for r in self.readable(RegionSet::ALL) {
       let n = self.store.facts_in(&[r.id], true)?.len();
@@ -691,6 +894,7 @@ impl Memory {
   /// Finds a visible fact by `name` or `region/name`; the workspace wins
   /// over the session, the projects and global.
   pub fn get(&self, name: &str) -> Result<Option<Fact>> {
+    let _held = self.held()?;
     let (kind, name) = split_ref(name);
     for region in self.readable(RegionSet::ALL) {
       if kind.is_some_and(|k| k != region.kind) {
@@ -739,6 +943,7 @@ impl Memory {
 
   /// A fact with its links, entities and replacement.
   pub fn details(&self, name: &str) -> Result<FactDetails> {
+    let _held = self.held()?;
     let fact = self.find(name)?;
     let visible = self.region_map();
     let mut links_out = Vec::new();
@@ -779,6 +984,8 @@ impl Memory {
       .map(|(e, _)| e)
       .collect();
     let dangling = self.store.dangling_from(fact.id)?;
+    links_out.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+    links_in.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
     Ok(FactDetails {
       fact,
       links_out,
@@ -802,6 +1009,7 @@ impl Memory {
 
   /// The visible facts of some regions, ordered by region then name.
   pub fn list(&self, filter: RegionSet, superseded: bool) -> Result<Vec<Fact>> {
+    let _held = self.held()?;
     let ids: Vec<RegionId> =
       self.readable(filter).iter().map(|r| r.id).collect();
     let rows = self.store.facts_in(&ids, superseded)?;
@@ -819,6 +1027,7 @@ impl Memory {
   }
 
   pub fn stats(&self) -> Result<Stats> {
+    let _held = self.held()?;
     let mut visible = Vec::new();
     for region in self.readable(RegionSet::ALL) {
       let n = self.store.facts_in(&[region.id], true)?.len();
@@ -839,7 +1048,9 @@ impl Memory {
   /// dangling and connected when such a fact appears.
   pub fn remember(&mut self, input: RememberInput) -> Result<Remembered> {
     let region = self.target_region(input.region)?;
-    self.remember_in(&region, input)
+    let done = self.remember_in(&region, input)?;
+    self.fill_now();
+    Ok(done)
   }
 
   /// [`Memory::remember`] into a given region (import).
@@ -895,6 +1106,9 @@ impl Memory {
     let region = region.clone();
     let now = self.now();
     let source = input.source.clone().unwrap_or_else(|| self.source.clone());
+    if let Some(Trigger::Path(p)) = &input.trigger {
+      check_secret("trigger", p)?;
+    }
 
     self.batch(|m| {
       let existing = m.store.find_fact(region.id, &name)?;
@@ -909,16 +1123,40 @@ impl Memory {
           if let Some(importance) = input.importance {
             row.importance = importance;
           }
+          if input.trigger.is_some() {
+            row.kind = Kind::Reminder;
+          }
+          if row.kind == Kind::Reminder {
+            let mut rem = row.reminder.clone().unwrap_or_default();
+            if let Some(t) = &input.trigger {
+              rem.trigger = Some(t.clone());
+            }
+            if input.done_at.is_some() {
+              rem.done_at = input.done_at;
+            }
+            row.reminder = Some(rem);
+          } else {
+            row.reminder = None;
+          }
           row.source = source.clone();
           row.updated_at = input.updated_at.unwrap_or(now);
           m.store.update_fact(&row)?;
           row
         }
         None => {
+          let kind = match (input.kind, &input.trigger) {
+            (Some(kind), _) => kind,
+            (None, Some(_)) => Kind::Reminder,
+            (None, None) => Kind::Note,
+          };
+          let reminder = (kind == Kind::Reminder).then(|| Reminder {
+            trigger: input.trigger.clone(),
+            done_at: input.done_at,
+          });
           let mut row = FactRow {
             id: 0,
             region: region.id,
-            kind: input.kind.unwrap_or(Kind::Note),
+            kind,
             name: name.clone(),
             description: description.clone(),
             body: body.clone(),
@@ -929,6 +1167,7 @@ impl Memory {
             last_used_at: None,
             use_count: 0,
             superseded_by: None,
+            reminder,
           };
           row.id = m.store.insert_fact(&row)?;
           row
@@ -1272,6 +1511,7 @@ impl Memory {
     row.region = target.id;
     row.updated_at = now;
     self.batch(|m| m.store.update_fact(&row))?;
+    self.fill_now();
     self.to_fact(row)
   }
 
@@ -1285,16 +1525,67 @@ impl Memory {
       .into_iter()
       .find(|r| r.id == fact.row.region)
       .ok_or_else(|| anyhow!("no region for {name}"))?;
+    let kind = change.kind.unwrap_or(fact.kind);
+    if change.done.is_some() && kind != Kind::Reminder {
+      bail!("[{}] is not a reminder", fact.name);
+    }
     let input = RememberInput {
       name: fact.name.clone(),
       description: change.description.unwrap_or(fact.description.clone()),
       body: change.body.unwrap_or(fact.body.clone()),
-      kind: Some(change.kind.unwrap_or(fact.kind)),
+      kind: Some(kind),
       importance: Some(change.importance.unwrap_or(fact.importance)),
       source: Some(fact.source.clone()),
       ..RememberInput::default()
     };
-    Ok(self.remember_in(&region, input)?.fact)
+    let done = change.done;
+    let now = self.now();
+    self.batch(|m| {
+      let mut fact = m.remember_in(&region, input)?.fact;
+      if let Some(done) = done {
+        let mut rem = fact.row.reminder.clone().unwrap_or_default();
+        rem.done_at = done.then_some(now);
+        fact.row.reminder = Some(rem);
+        m.store.update_fact(&fact.row)?;
+      }
+      Ok(fact)
+    })
+  }
+
+  /// Marks a reminder done (or open again).
+  pub fn set_done(&mut self, name: &str, done: bool) -> Result<Fact> {
+    self.edit(
+      name,
+      FactEdit {
+        done: Some(done),
+        ..FactEdit::default()
+      },
+    )
+  }
+
+  /// The open reminders this handle sees (not done, not superseded), in
+  /// the index's order of layers, then by name.
+  pub fn open_reminders(&self) -> Result<Vec<Fact>> {
+    let _held = self.held()?;
+    let regions: Vec<RegionRow> = self
+      .readable(RegionSet::ALL)
+      .into_iter()
+      .filter(|r| !self.is_helper_layer(r.id))
+      .collect();
+    let mut out = Vec::new();
+    for r in &regions {
+      for row in self.store.facts_in(&[r.id], false)? {
+        let open = row.kind == Kind::Reminder
+          && row
+            .reminder
+            .as_ref()
+            .is_none_or(|rem| rem.done_at.is_none());
+        if open {
+          out.push(self.to_fact(row)?);
+        }
+      }
+    }
+    Ok(out)
   }
 
   // ----- Lifecycle -----
@@ -1380,15 +1671,10 @@ impl Memory {
     self.drop_region(region.id)
   }
 
-  /// Deletes this session's notes; returns how many.
+  /// The end of a session: nothing is kept per run (an agent's notes
+  /// stay in its agent layer). Returns how many notes went: always 0.
   pub fn end_session(&mut self) -> Result<usize> {
-    let Some(session) = self.view.session.take() else {
-      return Ok(0);
-    };
-    if self.store.is_read_only() {
-      return Ok(0);
-    }
-    self.drop_region(session.id)
+    Ok(0)
   }
 
   fn drop_region(&mut self, id: RegionId) -> Result<usize> {
@@ -1411,11 +1697,12 @@ impl Memory {
   /// projects, global; never session), the most important and recent
   /// first, within `budget_chars`. Superseded facts are left out.
   pub fn index(&self, budget_chars: usize) -> Result<String> {
+    let _held = self.held()?;
     let now = self.now();
     let regions: Vec<RegionRow> = self
       .readable(RegionSet::ALL)
       .into_iter()
-      .filter(|r| r.kind != RegionKind::Session)
+      .filter(|r| !self.is_helper_layer(r.id))
       .collect();
     let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
     let mut facts = self.store.facts_in(&ids, false)?;
@@ -1471,10 +1758,29 @@ impl Memory {
       }
     }
     let mut out = String::new();
+    // Open reminders first, whatever their place in the ranking.
+    let reminders: Vec<&FactRow> = regions
+      .iter()
+      .filter_map(|r| chosen.get(&r.id))
+      .flatten()
+      .copied()
+      .filter(|f| is_open_reminder(f))
+      .collect();
+    if !reminders.is_empty() {
+      out.push_str("## open reminders\n");
+      for f in &reminders {
+        out.push_str(&reminder_line(f, now));
+      }
+    }
     for region in &regions {
       let Some(lines) = chosen.get(&region.id) else {
         continue;
       };
+      let lines: Vec<&&FactRow> =
+        lines.iter().filter(|f| !is_open_reminder(f)).collect();
+      if lines.is_empty() {
+        continue;
+      }
       if !out.is_empty() {
         out.push('\n');
       }
@@ -1496,12 +1802,37 @@ impl Memory {
   }
 }
 
-/// Order of regions: workspace first, global last.
+/// Order of layers: the agent's own first, global last.
 pub(super) fn region_rank(kind: RegionKind) -> u8 {
   match kind {
-    RegionKind::Workspace => 0,
-    RegionKind::Session => 1,
+    RegionKind::Agent => 0,
+    RegionKind::Workspace => 1,
     RegionKind::Project => 2,
     RegionKind::Global => 3,
   }
+}
+
+/// The key of an agent layer: the project's key and the agent's name.
+pub(super) fn agent_key(project_key: &str, agent: &str) -> String {
+  format!("{project_key}#{agent}")
+}
+
+/// A reminder that is not done.
+pub(super) fn is_open_reminder(f: &FactRow) -> bool {
+  f.kind == Kind::Reminder
+    && f.superseded_by.is_none()
+    && f.reminder.as_ref().is_none_or(|r| r.done_at.is_none())
+}
+
+/// `- [name] (next session) — description`, with `due` once a date has
+/// come.
+pub(super) fn reminder_line(f: &FactRow, now: i64) -> String {
+  let when = match f.reminder.as_ref().and_then(|r| r.trigger.as_ref()) {
+    Some(Trigger::Date(ts)) if *ts <= now => {
+      format!("{}, due now", Trigger::Date(*ts).describe())
+    }
+    Some(t) => t.describe(),
+    None => "any time".to_string(),
+  };
+  format!("- [{}] ({when}) — {}\n", f.name, f.description)
 }

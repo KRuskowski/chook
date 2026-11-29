@@ -4,7 +4,7 @@
 use chook_core::{
   agent, audit, client, config, editor, effort, helpers, instruction_files,
   keystore, lockdown, login, models, permissions, providers, sandbox, settings,
-  store, supervisor, trace,
+  store, supervisor, trace, updates,
 };
 
 mod anim;
@@ -274,7 +274,8 @@ pub struct Cli {
   pub no_memory: bool,
 
   /// The memory from the shell: `stats`, `export DIR` (a folder of
-  /// Markdown files) or `import DIR`.
+  /// Markdown files), `import DIR`, or `fetch-model` (downloads the local
+  /// model for meaning search once).
   #[arg(
     long,
     value_name = "CMD",
@@ -616,11 +617,22 @@ fn start(cli: Cli) -> Result<ExitCode> {
       .and_then(|p| p.effort)
       .or(file_config.effort)
   });
+  // The daily look for a new release: only for a chat on a terminal,
+  // never for piped or redirected output.
+  let terminal = std::io::stdin().is_terminal()
+    && std::io::stdout().is_terminal()
+    && std::io::stderr().is_terminal();
+  let update = if interactive && terminal {
+    updates::Check::for_session(update_setting(&file_config), agent.as_ref())
+  } else {
+    None
+  };
   let opening = Opening {
     prompt,
     interactive,
     start,
     effort,
+    update,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
 }
@@ -677,6 +689,13 @@ struct Opening {
   /// The effort level asked for (flag or config), before it is fitted to
   /// the model.
   effort: Option<effort::Effort>,
+  /// The daily look for a newer release, when it is on.
+  update: Option<updates::Check>,
+}
+
+/// `[updates] check` of the config file.
+pub fn update_setting(file: &FileConfig) -> Option<bool> {
+  file.updates.as_ref().and_then(|u| u.check)
 }
 
 fn dim_note(text: &str) {
@@ -847,6 +866,7 @@ fn start_tools(
   let live = instruction_files::Live::load_folders(
     settings.memory.instructions,
     user_dir.as_deref(),
+    &settings.memory.sources,
     &folders.list,
     &cwd,
   );
@@ -914,17 +934,36 @@ fn start_tools(
   {
     dim_note("helpers are not kernel-sandboxed on this system");
   }
+  // Meaning search with a provider's embeddings (opt-in): its key is
+  // fetched now, before the lock.
+  let (embedder, embed_url) = provider_embedder(&settings, provider, file);
   let lock = if settings.kernel_sandbox() {
-    let ports = (settings.network == Network::Provider)
-      .then(|| lockdown::connect_ports(&provider.url, &settings::proxy_urls()));
-    // The memory folder stays writable: SQLite keeps its WAL files next to
-    // the database. For a helper it is the parent's, outside its own data
-    // folder.
-    let memory_rw: Vec<PathBuf> = memory.dir.iter().cloned().collect();
+    let ports = (settings.network == Network::Provider).then(|| {
+      let mut ports =
+        lockdown::connect_ports(&provider.url, &settings::proxy_urls());
+      if let Some(url) = &embed_url {
+        for p in lockdown::connect_ports(url, &[]) {
+          if !ports.contains(&p) {
+            ports.push(p);
+          }
+        }
+      }
+      ports
+    });
+    // The memory: the main session may write all of it (it creates
+    // layers for projects and moves notes between them); a helper writes
+    // only its workspace and agent layers and reads the global and project
+    // layers and the local model, read-only.
+    let (memory_ro, memory_rw): (Vec<PathBuf>, Vec<PathBuf>) =
+      if helpers::is_helper() {
+        (memory.read_dirs.clone(), memory.write_dirs.clone())
+      } else {
+        (Vec::new(), memory.dir.iter().cloned().collect())
+      };
     let rules = lockdown::Rules::for_folders(&folders.list, &data)
       .with_extra(&settings.extra_read, &settings.extra_write)
-      .with_extra(&[], &memory_rw)
-      .with_connect(ports);
+      .with_extra(&memory_ro, &memory_rw)
+      .with_connect(ports.clone());
     #[cfg(not(windows))]
     let report = lockdown::restrict_with(&rules)?;
     // Returns only in the sandboxed copy, or when the session cannot be
@@ -933,15 +972,27 @@ fn start_tools(
     let report = {
       std::fs::create_dir_all(&data)
         .with_context(|| format!("cannot create {}", data.display()))?;
-      let carry =
-        carry(file, provider, piped, supervisor.as_ref(), carried_error);
+      let carry = carry(
+        file,
+        provider,
+        piped,
+        supervisor.as_ref(),
+        carried_error,
+        &settings.memory.sources.user_files,
+      );
       lockdown::confine(&rules, carry)?
     };
     if warden && let Some(warning) = settings.ignored_warning() {
       dim_note(&warning);
     }
+    // Inside the sandbox now: the threads meaning search starts are
+    // confined too. The local model is downloaded only where the lock
+    // lets connections to its server through (HTTPS, port 443).
+    let download = ports.as_ref().is_none_or(|p| p.contains(&443));
+    memory.start(download, embedder);
     Lock::Applied(report)
   } else {
+    memory.start(true, embedder);
     Lock::Skipped(
       settings
         .kernel_sandbox_off()
@@ -977,6 +1028,7 @@ fn start_tools(
       root: root.clone(),
       cwd,
       user_dir,
+      sources: settings.memory.sources.clone(),
       global,
       project: None,
       off,
@@ -1020,6 +1072,7 @@ fn carry(
     supervisor::Confinement,
   )>,
   helpers_error: Option<String>,
+  user_instruction_files: &[PathBuf],
 ) -> chook_core::appcontainer::Carry {
   let kind = if helpers::is_helper() {
     "helper"
@@ -1053,6 +1106,10 @@ fn carry(
     seal.push(Seal::file(path));
   }
   seal.extend(keystore::default_dir().map(Seal::folder));
+  // The user's files for other tools that the config names
+  // (`~/.claude/CLAUDE.md`): readable inside, since the sandboxed copy
+  // reads the instruction files again.
+  read_only.extend(user_instruction_files.iter().cloned());
   chook_core::appcontainer::Carry {
     kind,
     config: config_path.zip(file.text.as_deref().map(str::to_string)),
@@ -1067,6 +1124,55 @@ fn carry(
     seal,
     read_only,
   }
+}
+
+/// The provider embedder for `[memory] embeddings = { provider = ... }`,
+/// with its URL (for the network rules); none for the local model, or
+/// when it cannot be set up (said once).
+fn provider_embedder(
+  settings: &settings::Settings,
+  active: &Provider,
+  file: &FileConfig,
+) -> (
+  Option<std::sync::Arc<dyn chook_core::memory::embed::Embedder>>,
+  Option<String>,
+) {
+  let settings::Embeddings::Provider {
+    provider,
+    model,
+    dimensions,
+  } = &settings.memory.embeddings
+  else {
+    return (None, None);
+  };
+  let loaded = match provider.as_deref() {
+    None => Ok(active.clone()),
+    Some(name) if name == active.name => Ok(active.clone()),
+    Some(name) => Provider::load(config::Overrides {
+      provider: Some(name.to_string()),
+      ..config::Overrides::default()
+    }),
+  };
+  let p = match loaded {
+    Ok(p) => p,
+    Err(e) => {
+      dim_note(&format!("meaning search off: {e:#}"));
+      return (None, None);
+    }
+  };
+  let Some(model) = model.clone().or_else(|| p.embedding_model.clone()) else {
+    dim_note(&format!(
+      "meaning search off: provider `{}` names no embedding model; set \
+       embedding_model in its section or model in [memory] embeddings",
+      p.name
+    ));
+    return (None, None);
+  };
+  let _ = file;
+  let dims = dimensions.or(p.embedding_dimensions);
+  let url = p.url.clone();
+  let e = chook_core::memory::embed::ProviderEmbedder::new(p, &model, dims);
+  (Some(std::sync::Arc::new(e)), Some(url))
 }
 
 /// `chook --login [PROVIDER]`.
@@ -1175,6 +1281,7 @@ async fn run(
     opening.prompt,
     opening.interactive,
     opening.start,
+    opening.update,
   )
   .await
 }

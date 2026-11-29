@@ -93,7 +93,7 @@ order = ["api"]
 
 The repository itself is always part of the project. `repos` takes `.` (the project), folders below it, and folders directly next to it (`../web`); each must be the top of a git repository. In a folder of repositories, `repos` replaces the automatic list. `order` names repositories by their folder name (lower case, as in a workspace); the others follow in the order above (the project first, then `repos` as listed, or by name).
 
-Mind that a sibling named in a project's config file is copied into the helpers' workspaces, where the model can read it. chook names the repositories in its start line (`helpers: up to 3 at once · repositories api, web · …`); check them when you start chook in a repository you do not know.
+Mind that a sibling named in a project's config file is copied into the helpers' workspaces, where the model can read it. chook names the repositories in its start line (`helpers: orchestrator, up to 3 at once · repositories api, web · …`); check them when you start chook in a repository you do not know.
 
 ### What a helper gets
 

@@ -465,6 +465,16 @@ impl Engine {
     self.call_sync(move |st| st.switch_tools(on))
   }
 
+  /// `/orchestrate`, `/orchestrate on`, `/orchestrate off`: whether the
+  /// main agent is the orchestrator of its helpers, for the rest of the
+  /// session.
+  pub fn set_orchestrate(
+    &self,
+    on: Option<bool>,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| st.set_orchestrate(on))
+  }
+
   /// The provider's models with what chook knows about them.
   pub async fn list_models(
     &self,
@@ -991,6 +1001,7 @@ impl Engine {
       None => RegionSet::ALL,
     };
     let facts = mem.list(filter, params.superseded)?;
+    let reminders = mem.open_reminders()?;
     let regions = mem
       .region_summary()?
       .into_iter()
@@ -1003,6 +1014,7 @@ impl Engine {
       .collect();
     Ok(p::MemoryList {
       facts: facts.iter().map(crate::proto::memory_fact).collect(),
+      reminders: reminders.iter().map(crate::proto::memory_fact).collect(),
       regions,
       enabled: true,
       off: None,
@@ -1049,8 +1061,16 @@ impl Engine {
       region: params.region.map(Into::into),
       about: params.about,
       source: Some("user".to_string()),
+      trigger: params
+        .trigger
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(crate::memory::Trigger::parse)
+        .transpose()?,
       ..RememberInput::default()
     })?;
+    drop(mem);
+    self.memory()?.vectors_changed();
     Ok(crate::proto::memory_remembered(&done))
   }
 
@@ -1088,6 +1108,7 @@ impl Engine {
     let fact = mem.edit(
       &params.name,
       FactEdit {
+        done: params.done,
         description: params.description,
         body: params.body,
         kind: params.kind.map(Into::into),
@@ -1448,6 +1469,19 @@ impl State {
   fn account(&mut self, total: &Turn) {
     if let Some(cost) = total.cost {
       *self.session_cost.get_or_insert(0.0) += cost;
+    }
+    // Embeddings a provider computed for meaning search (opt-in) count
+    // towards the session's cost when it says what they cost.
+    if let Some(cost) = self
+      .shared
+      .memory
+      .as_ref()
+      .and_then(|m| m.take_embedding_usage().cost)
+    {
+      *self.session_cost.get_or_insert(0.0) += cost;
+      if let Some(spend) = &mut self.budget.spend {
+        *spend += cost;
+      }
     }
     if !total.interrupted {
       self.last = Some(total.usage());
@@ -2015,6 +2049,42 @@ impl State {
     changed
   }
 
+  fn set_orchestrate(&mut self, on: Option<bool>) -> Changed {
+    let Some(agent) = self.session.agent.as_ref() else {
+      return Changed::note(NO_TOOLS);
+    };
+    if let Err(helpers::Unavailable(why)) = &agent.helpers {
+      return Changed::note(format!(
+        "helper agents are not available here: {why}"
+      ));
+    }
+    if let Some(on) = on {
+      agent.set_orchestrate(on);
+    }
+    let mut changed = Changed::note(if agent.orchestrate() {
+      "orchestrator: the model plans the work, hands it to helpers and \
+       reviews their changes (/orchestrate off: it does most of the work \
+       itself)"
+    } else {
+      "no orchestrator: the model does most of the work itself and \
+       delegates only independent parts (/orchestrate on switches back)"
+    });
+    if agent.orchestrate() && !agent.orchestrating() {
+      let why = match agent.mode() {
+        mode @ (Mode::Plan | Mode::Chat) => format!("in {mode} mode"),
+        _ => "with the rules in force".to_string(),
+      };
+      changed = changed.and(
+        NoticeKind::Note,
+        format!(
+          "{why} the model cannot start helpers; it orchestrates once it can"
+        ),
+      );
+    }
+    self.publish_status();
+    changed
+  }
+
   fn switch_provider(&mut self, provider: Provider) -> Result<Changed> {
     let client = Client::new(&provider)?;
     self.shared.models.reset(client.clone());
@@ -2093,8 +2163,8 @@ impl State {
     })
   }
 
-  /// Stops the helpers and the supervisor, and deletes this run's
-  /// session notes from the memory (idempotent).
+  /// Stops the helpers and the supervisor, and ends the memory's session
+  /// (idempotent).
   fn stop(&mut self) {
     if let Some(h) = &self.shared.helpers {
       h.stop();

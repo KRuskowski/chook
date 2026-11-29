@@ -37,8 +37,19 @@
           "$ref": "#/$defs/MemoryRegionKind"
         },
         "region_label": {
-          "description": "`global`, `project chook`, `workspace chook-fix-readme`, `session`.",
+          "description": "`global`, `project chook`, `workspace chook-fix-readme`, `agent\nmain`.",
           "type": "string"
+        },
+        "reminder": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryReminder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a fact of kind `reminder`."
         },
         "source": {
           "description": "Who wrote it: `main`, a helper's workspace, `user`.",
@@ -100,11 +111,16 @@
           "const": "note",
           "description": "Anything else.",
           "type": "string"
+        },
+        {
+          "const": "reminder",
+          "description": "Something to do later; see [`MemoryFact::reminder`].",
+          "type": "string"
         }
       ]
     },
     "MemoryRegionKind": {
-      "description": "Where a fact lives, which decides who sees it.",
+      "description": "The knowledge layer a fact lives in, which decides who sees it.",
       "oneOf": [
         {
           "const": "global",
@@ -122,11 +138,41 @@
           "type": "string"
         },
         {
-          "const": "session",
-          "description": "This run only; deleted when the session ends.",
+          "const": "agent",
+          "description": "One agent of the project (the main agent, or a named helper), kept\nacross its runs. Replaces `session` (still accepted when sent).",
           "type": "string"
         }
       ]
+    },
+    "MemoryReminder": {
+      "description": "What makes a fact a reminder.",
+      "properties": {
+        "done": {
+          "default": null,
+          "description": "RFC 3339: when it was marked done; none while open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trigger": {
+          "default": null,
+          "description": "When it comes up by itself: `session`, `path:<file, folder or\nglob>`, `merge` or `date:YYYY-MM-DD`; none: only listed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when": {
+          "default": null,
+          "description": "The trigger for people: `next session`, `when src/x.rs is touched`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

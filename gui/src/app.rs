@@ -1927,6 +1927,8 @@ impl App {
         // The others only explain themselves in a tooltip.
         _ => {}
       },
+      ("mem-done", _) => self.model.memory_done(true),
+      ("mem-reopen", _) => self.model.memory_done(false),
       ("mem-project", _) => self
         .model
         .memory_promote(chook_protocol::MemoryRegionKind::Project),
@@ -2374,6 +2376,8 @@ fn static_tooltips() -> Tooltips {
     ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),
     ("mem-forget", "Delete this note"),
+    ("mem-done", "Mark this reminder done"),
+    ("mem-reopen", "This reminder is not done after all"),
     ("mem-project", "Keep this note for the whole project"),
     ("mem-global", "Keep this note for every project"),
     ("rename-helper", "Rename <kbd>Enter</kbd>"),

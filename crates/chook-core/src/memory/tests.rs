@@ -6,8 +6,9 @@ use serde_json::Value;
 
 use super::engine::{Memory, PromoteTo, RememberInput};
 use super::export;
+use super::layers;
+use super::muninn_store::MuninnStore;
 use super::recall::Via;
-use super::sqlite::{self, SCHEMA_VERSION, SqliteStore};
 use super::store::{FactRow, MemoryStore};
 use super::tools;
 use super::types::{
@@ -328,16 +329,17 @@ fn index_groups_by_region_within_budget() {
   let fx = Fixture::new();
   let p = fx.project("alpha");
   let ws = fx.workspace("alpha-fix", vec![p.clone()]);
-  let ctx = Context::workspace(ws).with_session("s1");
+  let ctx = Context::workspace(ws).with_agent("main");
   let mut m = fx.main(&ctx);
   put_in(&mut m, RegionKind::Global, "g-one", "a global fact");
   put_in(&mut m, RegionKind::Project, "p-one", "a project fact");
   put_in(&mut m, RegionKind::Workspace, "w-one", "a workspace fact");
-  put_in(&mut m, RegionKind::Session, "s-one", "a session fact");
+  put_in(&mut m, RegionKind::Agent, "a-one", "an agent fact");
   let index = m.index(10_000).unwrap();
   assert_eq!(
     index,
-    "## workspace alpha-fix\n- [w-one] (note) — a workspace fact\n\n\
+    "## agent main\n- [a-one] (note) — an agent fact\n\n\
+     ## workspace alpha-fix\n- [w-one] (note) — a workspace fact\n\n\
      ## project alpha\n- [p-one] (note) — a project fact\n\n\
      ## global\n- [g-one] (note) — a global fact\n"
   );
@@ -413,8 +415,8 @@ fn read_only_handle_refuses_writes_at_both_levels() {
   // Touch is a no-op, not an error.
   ro.touch(&[1]).unwrap();
 
-  // SQLite itself refuses: the file is opened read-only.
-  let mut store = SqliteStore::open(&fx.db.join("memory.db"), true).unwrap();
+  // The store itself refuses: every layer is opened read-only.
+  let mut store = MuninnStore::open(&fx.db, true, None).unwrap();
   let mut row = main.get("fact").unwrap().unwrap().row;
   row.id = 0;
   row.name = "sneaky".into();
@@ -508,6 +510,35 @@ fn moved_and_second_clones_share_project_memory() {
 }
 
 #[test]
+fn a_named_project_keeps_its_own_layer_apart_from_its_first_folder() {
+  let fx = Fixture::new();
+  let api = fx.project("api");
+  let web = fx.project("web");
+  // A session in the folder alone, before the project existed.
+  put(
+    &mut fx.main(&Context::project(api.clone())),
+    "folder-fact",
+    "api",
+    "",
+  );
+  // The named project, opened from its first folder: a layer of its own,
+  // keyed by its name, without the folder's facts.
+  crate::projects::register_named(&api.root, "shop-mem-test");
+  assert_eq!(super::project::project_key(&api), "project:shop-mem-test");
+  let mut shop = fx.main(&Context::project(api.clone()));
+  assert!(visible(&shop).is_empty(), "{:?}", visible(&shop));
+  put(&mut shop, "project-fact", "the shop", "");
+  drop(shop);
+  assert_eq!(
+    visible(&fx.main(&Context::project(api.clone()))),
+    ["project-fact"]
+  );
+  // A session whose folders were added ad hoc (no project name) keeps
+  // its root folder's key.
+  assert!(super::project::project_key(&web).starts_with("path:"));
+}
+
+#[test]
 fn helper_writes_only_its_workspace() {
   let fx = Fixture::new();
   let p = fx.project("proj");
@@ -545,7 +576,7 @@ fn helper_writes_only_its_workspace() {
   let pf = h.get("project-fact").unwrap().unwrap();
   h.touch(&[pf.id]).unwrap();
 
-  // The tool offers only the workspace (and session) for remember.
+  // The tool offers only the workspace (and agent) for remember.
   let defs = h.tool_definitions();
   let remember = defs
     .iter()
@@ -564,7 +595,8 @@ fn helper_writes_only_its_workspace() {
     "{out}"
   );
 
-  // Below the API, SQLite's connection triggers refuse too.
+  // Below the API, the store refuses too: the project layer is open
+  // read-only for this handle.
   let mut row = pf.row.clone();
   row.id = 0;
   row.name = "forged".into();
@@ -692,16 +724,74 @@ fn drop_workspace_deletes_its_region() {
 }
 
 #[test]
-fn session_notes_end_with_the_session() {
+fn agent_layers_outlive_runs_and_stay_private() {
   let fx = Fixture::new();
-  let ctx = Context::project(fx.project("p")).with_session("abc");
-  let mut m = fx.main(&ctx);
-  put_in(&mut m, RegionKind::Session, "scratch", "temporary note");
+  let p = fx.project("p");
+  let main_ctx = Context::project(p.clone()).with_agent("main");
+  let mut m = fx.main(&main_ctx);
+  put_in(
+    &mut m,
+    RegionKind::Agent,
+    "my-habit",
+    "run tests before diffing",
+  );
   put(&mut m, "kept", "a project fact", "");
-  assert_eq!(m.recall("temporary", RegionSet::ALL, 5).unwrap().len(), 1);
-  assert!(!m.index(1000).unwrap().contains("scratch"));
-  assert_eq!(m.end_session().unwrap(), 1);
-  assert_eq!(visible(&fx.main(&ctx)), ["kept"]);
+  assert_eq!(m.recall("habit tests", RegionSet::ALL, 5).unwrap().len(), 1);
+  assert!(m.index(1000).unwrap().contains("## agent main"));
+  // Nothing goes at the end of a run; the next run finds it.
+  assert_eq!(m.end_session().unwrap(), 0);
+  drop(m);
+  assert_eq!(visible(&fx.main(&main_ctx)), ["kept", "my-habit"]);
+
+  // A helper named `docs` keeps its own notes across workspaces.
+  let ws1 = fx.workspace("p-docs", vec![p.clone()]);
+  let helper = |ws: &WorkspaceRef| {
+    fx.open(
+      &Context::workspace(ws.clone()).with_agent("docs"),
+      MemoryAccess::helper(),
+    )
+  };
+  let mut h = helper(&ws1);
+  put_in(
+    &mut h,
+    RegionKind::Agent,
+    "docs-style",
+    "headings in sentence case",
+  );
+  // It cannot read the main agent's layer.
+  assert!(h.get("my-habit").unwrap().is_none());
+  assert!(h.get("kept").unwrap().is_some());
+  drop(h);
+  let ws2 = fx.workspace("p-docs-2", vec![p.clone()]);
+  let h = helper(&ws2);
+  assert!(h.get("docs-style").unwrap().is_some());
+  // Another helper cannot read it.
+  let other = fx.open(
+    &Context::workspace(ws1.clone()).with_agent("tests"),
+    MemoryAccess::helper(),
+  );
+  assert!(other.get("docs-style").unwrap().is_none());
+  // The main agent can look at it (and move it up), but recall and the
+  // index leave it out.
+  let mut m = fx.main(&main_ctx);
+  assert!(m.get("docs-style").unwrap().is_some());
+  assert!(
+    m.recall("sentence case", RegionSet::ALL, 5)
+      .unwrap()
+      .is_empty()
+  );
+  assert!(!m.index(10_000).unwrap().contains("docs-style"));
+  let labels: Vec<String> = m
+    .region_summary()
+    .unwrap()
+    .into_iter()
+    .map(|(_, label, n, _)| format!("{label}:{n}"))
+    .collect();
+  assert!(labels.contains(&"agent docs:1".to_string()), "{labels:?}");
+  let moved = m.move_to("agent/docs-style", RegionKind::Project).unwrap();
+  assert_eq!(moved.region, RegionKind::Project);
+  assert!(helper(&ws2).get("agent/docs-style").unwrap().is_none());
+  assert!(helper(&ws2).get("docs-style").unwrap().is_some());
 }
 
 #[test]
@@ -771,65 +861,237 @@ fn concurrent_reader_while_writer_writes() {
   assert!(rounds > 1);
 }
 
-#[test]
-fn migrates_old_schemas_and_refuses_newer_ones() {
-  let fx = Fixture::new();
-  std::fs::create_dir_all(&fx.db).unwrap();
-  let path = fx.db.join("memory.db");
-  {
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    sqlite::migrate(&conn, 1).unwrap();
-    conn
-      .execute_batch(
-        "INSERT INTO facts(region, kind, name, description, source,
-           created_at, updated_at)
-         VALUES (1, 'user', 'old-fact', 'stored by version one', 'main', 1, 1)",
-      )
-      .unwrap();
-    let v: i64 = conn
-      .query_row("PRAGMA user_version", [], |r| r.get(0))
-      .unwrap();
-    assert_eq!(v, 1);
-  }
-  // A read-only handle does not upgrade.
-  assert!(SqliteStore::open(&path, true).is_err());
-  let mut m = fx.main(&Context::global());
-  let found = m.recall("version one", RegionSet::ALL, 5).unwrap();
-  assert_eq!(names(&found), ["old-fact"]);
-  assert_eq!(m.stats().unwrap().store.schema_version, SCHEMA_VERSION);
-  // Version 2 tables work.
-  let mut i = input("new-fact", "d", "about src/x.rs");
-  i.region = Some(RegionKind::Global);
-  m.remember(i).unwrap();
-  drop(m);
-  {
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 99).unwrap();
-  }
-  let err = Memory::open(&fx.db, &Context::global(), MemoryAccess::main(), "m")
-    .err()
-    .unwrap();
-  assert!(format!("{err:#}").contains("newer"), "{err:#}");
+/// The SQLite memory the previous version made (`testdata/sqlite-v2`,
+/// written by its SQLite backend), copied into `dir`.
+fn old_memory(dir: &Path) -> serde_json::Value {
+  let src =
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/memory/testdata/sqlite-v2");
+  std::fs::create_dir_all(dir).unwrap();
+  std::fs::copy(src.join("memory.db"), dir.join("memory.db")).unwrap();
+  serde_json::from_str(
+    &std::fs::read_to_string(src.join("expected.json")).unwrap(),
+  )
+  .unwrap()
+}
+
+/// Everything about a fact, as the old database had it, from the store.
+fn fact_json(m: &Memory, row: &FactRow) -> serde_json::Value {
+  let region = m.store.region(row.region).unwrap().unwrap();
+  serde_json::json!({
+    "id": row.id, "region_kind": region.kind.as_str(), "region_key": region.key,
+    "kind": row.kind.as_str(), "name": row.name,
+    "description": row.description, "body": row.body, "source": row.source,
+    "importance": row.importance, "created_at": row.created_at,
+    "updated_at": row.updated_at, "last_used_at": row.last_used_at,
+    "use_count": row.use_count, "superseded_by": row.superseded_by,
+  })
 }
 
 #[test]
-fn fresh_database_is_wal_and_private() {
+fn an_old_sqlite_memory_is_converted_losslessly_once() {
   let fx = Fixture::new();
-  let m = fx.main(&Context::global());
-  let path = fx.db.join("memory.db");
-  let conn = rusqlite::Connection::open(&path).unwrap();
-  let mode: String = conn
-    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+  let old = old_memory(&fx.db);
+  let m = fx.admin();
+  let report = m.migrated().expect("converted").clone();
+  // Global, two projects and a workspace; the session's note is dropped.
+  assert_eq!(report.layers, 4, "{report}");
+  assert_eq!(report.session_notes, 1, "{report}");
+  assert_eq!(report.facts, 10, "{report}");
+  assert!(report.backup.ends_with(super::migrate::BACKUP));
+  assert!(!fx.db.join("memory.db").exists());
+  assert!(fx.db.join(super::migrate::BACKUP).exists());
+
+  let regions: std::collections::HashMap<i64, (String, String)> =
+    old["regions"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|r| {
+        let id = r["id"].as_i64().unwrap();
+        let kind = r["kind"].as_str().unwrap().to_string();
+        (id, (kind, r["key"].as_str().unwrap().to_string()))
+      })
+      .collect();
+  // Every fact with every field.
+  let mut converted = 0;
+  for f in old["facts"].as_array().unwrap() {
+    let id = f["id"].as_i64().unwrap();
+    let (kind, key) = &regions[&f["region"].as_i64().unwrap()];
+    let row = m.store.fact(id).unwrap();
+    if kind == "session" {
+      assert!(row.is_none());
+      continue;
+    }
+    let row = row.unwrap_or_else(|| panic!("fact {id} lost"));
+    let want = serde_json::json!({
+      "id": id, "region_kind": kind, "region_key": key,
+      "kind": f["kind"], "name": f["name"], "description": f["description"],
+      "body": f["body"], "source": f["source"], "importance": f["importance"],
+      "created_at": f["created_at"], "updated_at": f["updated_at"],
+      "last_used_at": f["last_used_at"], "use_count": f["use_count"],
+      "superseded_by": f["superseded_by"],
+    });
+    assert_eq!(fact_json(&m, &row), want);
+    converted += 1;
+  }
+  assert_eq!(converted, 10);
+  // Every link with its origin, note and time.
+  for e in old["edges"].as_array().unwrap() {
+    let src = e["src"].as_i64().unwrap();
+    let dst = e["dst"].as_i64().unwrap();
+    let edges = m.store.edges_touching(&[src]).unwrap();
+    let got = edges
+      .iter()
+      .find(|x| x.dst == dst && x.rel.as_str() == e["rel"])
+      .unwrap_or_else(|| panic!("edge {src} -> {dst} lost"));
+    assert_eq!(got.origin.as_str(), e["origin"]);
+    assert_eq!(got.note.as_deref(), e["note"].as_str());
+    assert_eq!(got.created_at, e["created_at"].as_i64().unwrap());
+  }
+  // What facts are about, and dangling links.
+  let entities: std::collections::HashMap<i64, String> = old["entities"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|e| {
+      let id = e["id"].as_i64().unwrap();
+      (
+        id,
+        format!(
+          "{}:{}",
+          e["kind"].as_str().unwrap(),
+          e["key"].as_str().unwrap()
+        ),
+      )
+    })
+    .collect();
+  for a in old["about"].as_array().unwrap() {
+    let fact = a["fact"].as_i64().unwrap();
+    let want = &entities[&a["entity"].as_i64().unwrap()];
+    let about = m.store.about(fact).unwrap();
+    assert!(
+      about
+        .iter()
+        .any(|(e, o)| &e.to_string() == want && o.as_str() == a["origin"]),
+      "{want} of {fact}: {about:?}"
+    );
+  }
+  for d in old["dangling"].as_array().unwrap() {
+    let src = d["src"].as_i64().unwrap();
+    let target = d["target"].as_str().unwrap();
+    assert_eq!(m.store.dangling_from(src).unwrap(), [target]);
+  }
+  // Layers: projects and the workspace with its project.
+  let rows = m.store.regions().unwrap();
+  let ws = rows
+    .iter()
+    .find(|r| r.kind == RegionKind::Workspace)
     .unwrap();
-  assert_eq!(mode, "wal");
+  assert_eq!(m.store.workspace_projects(ws.id).unwrap(), [2]);
+  assert!(rows.iter().any(|r| r.key == "git:example.org/me/chook"));
+  // Recall works on the converted memory.
+  let found = m.recall("landlock tokio", RegionSet::ALL, 3).unwrap();
+  assert_eq!(found[0].fact.name, "landlock-lock-order");
+  drop(m);
+
+  // Once: the next open finds nothing to convert.
+  assert!(fx.admin().migrated().is_none());
+  // A read-only handle refuses a memory that still needs converting.
+  let fx2 = Fixture::new();
+  old_memory(&fx2.db);
+  let ro =
+    Memory::open(&fx2.db, &Context::global(), MemoryAccess::read_only(), "r");
+  assert!(format!("{:#}", ro.err().unwrap()).contains("earlier chook"));
+}
+
+#[test]
+fn an_interrupted_conversion_finishes_or_starts_over() {
+  // Stopped while building: the half-built folder is thrown away.
+  let fx = Fixture::new();
+  old_memory(&fx.db);
+  let staging = fx.db.join(".converting");
+  std::fs::create_dir_all(staging.join("projects/half-built")).unwrap();
+  let m = fx.admin();
+  assert_eq!(m.migrated().unwrap().facts, 10);
+  assert!(!staging.exists());
+  assert_eq!(m.list(RegionSet::ALL, true).unwrap().len(), 10);
+  drop(m);
+
+  // Stopped after building, with some layers moved: the rest is moved and
+  // the old file renamed, nothing is converted twice.
+  let fx = Fixture::new();
+  old_memory(&fx.db);
+  let data = super::migrate::run(&fx.db, false).unwrap().unwrap();
+  assert_eq!(data.facts, 10);
+  // Put the state back to "built, global moved, old file still there".
+  let staging = fx.db.join(".converting");
+  std::fs::create_dir_all(&staging).unwrap();
+  std::fs::rename(fx.db.join("projects"), staging.join("projects")).unwrap();
+  std::fs::write(staging.join("DONE"), "10 6 4 1\n").unwrap();
+  std::fs::rename(fx.db.join(super::migrate::BACKUP), fx.db.join("memory.db"))
+    .unwrap();
+  let m = fx.admin();
+  let report = m.migrated().expect("finished").clone();
+  assert_eq!((report.facts, report.layers), (10, 4));
+  assert!(!staging.exists() && !fx.db.join("memory.db").exists());
+  assert_eq!(m.list(RegionSet::ALL, true).unwrap().len(), 10);
+}
+
+#[test]
+fn every_layer_is_a_private_database_of_its_own() {
+  let fx = Fixture::new();
+  let p = fx.project("p");
+  let ws = fx.workspace("p-fix", vec![p.clone()]);
+  let mut m = fx.main(&Context::workspace(ws).with_agent("main"));
+  for (region, name) in [
+    (RegionKind::Global, "g"),
+    (RegionKind::Project, "pr"),
+    (RegionKind::Workspace, "w"),
+    (RegionKind::Agent, "a"),
+  ] {
+    put_in(&mut m, region, name, "a fact");
+  }
+  let found = layers::scan(&fx.db).unwrap();
+  let kinds: Vec<&str> = found.iter().map(|i| i.meta.kind.as_str()).collect();
+  assert_eq!(found.len(), 4, "{kinds:?}");
+  for info in &found {
+    // A muninn database with the records, and the facts of its layer.
+    assert!(info.dir.join("LOCK").exists());
+    assert!(info.dir.join("collections").join(layers::RECORDS).is_dir());
+    // Through chook's opener, which waits its turn (a test elsewhere in
+    // this process may be starting a child that holds the lock briefly).
+    let deadline = std::time::Instant::now() + layers::BUSY_TIMEOUT;
+    let opened = layers::open(&info.dir, false, deadline).unwrap();
+    let docs = opened.records.scan(None).unwrap();
+    let docs: Vec<_> = docs.map(Result::unwrap).collect();
+    let facts = docs.iter().filter(|d| d.payload["t"] == "fact").count();
+    assert_eq!(facts, 1, "{}", info.dir.display());
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mode = std::fs::metadata(&info.dir).unwrap().permissions().mode();
+      assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+  }
+  assert!(found.iter().any(|i| i.dir.ends_with("global")));
+  assert!(
+    found
+      .iter()
+      .any(|i| i.dir.starts_with(fx.db.join("projects")))
+  );
+  assert!(
+    found
+      .iter()
+      .any(|i| i.dir.starts_with(fx.db.join("agents")))
+  );
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    let mode = std::fs::metadata(&fx.db).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "{mode:o}");
   }
   let stats = m.stats().unwrap().to_string();
-  assert!(stats.contains("0 facts"), "{stats}");
+  assert!(stats.contains("4 facts"), "{stats}");
 }
 
 /// Every file below `dir`, relative path → bytes.
@@ -857,7 +1119,7 @@ fn rich_memory(fx: &Fixture) {
     .with_remote("git@example.org:me/alpha.git");
   let beta = fx.project("beta");
   let ws = fx.workspace("alpha-fix", vec![alpha.clone(), beta.clone()]);
-  let mut m = fx.main(&Context::workspace(ws).with_session("s"));
+  let mut m = fx.main(&Context::workspace(ws).with_agent("main"));
   let mut g = input("prefers-short", "Wants short answers: \"really\"", "");
   g.region = Some(RegionKind::Global);
   g.kind = Some(Kind::Feedback);
@@ -874,7 +1136,7 @@ fn rich_memory(fx: &Fixture) {
   m.set_clock(Some(NOW + DAY));
   put_in(&mut m, RegionKind::Project, "old-build", "the old way");
   put(&mut m, "ws-note", "workspace note", "Touches src/main.rs\n");
-  put_in(&mut m, RegionKind::Session, "scratch", "not exported");
+  put_in(&mut m, RegionKind::Agent, "scratch", "the agent's own note");
   m.link("ws-note", "build-cmd", super::Rel::PartOf).unwrap();
   m.supersede("old-build", "build-cmd", "replaced: faster")
     .unwrap();
@@ -888,13 +1150,15 @@ fn export_import_round_trip_is_byte_stable() {
   rich_memory(&fx);
   let out1 = fx.base.join("export1");
   let report = export::export(&fx.admin(), &out1).unwrap();
-  // Session notes are not exported.
-  assert_eq!((report.regions, report.facts), (4, 5));
+  // Every layer, the agent's too.
+  assert_eq!((report.regions, report.facts), (5, 6));
   let files = tree(&out1);
   let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
   assert_eq!(
     paths,
     [
+      "agent-main/MEMORY.md",
+      "agent-main/scratch.md",
       "global/MEMORY.md",
       "global/prefers-short.md",
       "project-alpha/MEMORY.md",
@@ -949,7 +1213,7 @@ fn export_import_round_trip_is_byte_stable() {
   let fresh = Fixture::new();
   let mut target = fresh.admin();
   let report = export::import(&mut target, &out1).unwrap();
-  assert_eq!(report.added, 5, "{report}");
+  assert_eq!(report.added, 6, "{report}");
   assert!(report.conflicts.is_empty() && report.refused.is_empty());
   assert_eq!(report.links, 2, "{report}");
   let out2 = fresh.base.join("export2");
@@ -971,7 +1235,7 @@ fn export_import_round_trip_is_byte_stable() {
 
   // Importing again changes nothing; an edited file is a conflict.
   let report = export::import(&mut fresh.admin(), &out1).unwrap();
-  assert_eq!((report.added, report.unchanged), (0, 5), "{report}");
+  assert_eq!((report.added, report.unchanged), (0, 6), "{report}");
   assert!(report.conflicts.is_empty(), "{report}");
   std::fs::write(
     out1.join("global/prefers-short.md"),
@@ -1181,4 +1445,444 @@ fn tools_end_to_end() {
   assert_eq!(used, 2);
   let context = tools::startup_context(&m, 2000);
   assert!(context.contains("### project p\n- [test-runner] (project)"));
+}
+
+/// A deterministic stand-in for an embedding model: every text becomes a
+/// vector of "concepts" (words of one group count for the same concept),
+/// so facts and queries that share a concept but no word are close.
+struct FakeEmbedder {
+  key: &'static str,
+  ready: bool,
+  calls: std::sync::atomic::AtomicUsize,
+}
+
+const CONCEPTS: &[&[&str]] = &[
+  &["signing", "signature", "signieren", "gpg", "sign"],
+  &["reboot", "restart", "neustart", "shutdown", "neu"],
+  &["indent", "indentation", "einrücken", "spaces", "tabs"],
+  &["backup", "sicherung", "copy", "rclone"],
+  &["printer", "drucker", "print"],
+];
+
+impl FakeEmbedder {
+  fn new(key: &'static str) -> FakeEmbedder {
+    FakeEmbedder {
+      key,
+      ready: true,
+      calls: std::sync::atomic::AtomicUsize::new(0),
+    }
+  }
+
+  fn vector(text: &str) -> Vec<f32> {
+    let mut v = vec![0.0f32; CONCEPTS.len() + 1];
+    for w in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+      if let Some(i) = CONCEPTS.iter().position(|g| g.contains(&w)) {
+        v[i] += 1.0;
+      }
+    }
+    // Every text is a little alike, as with real models.
+    v[CONCEPTS.len()] = 0.1;
+    v
+  }
+}
+
+impl super::embed::Embedder for FakeEmbedder {
+  fn model(&self) -> Option<super::store::VectorModel> {
+    Some(super::store::VectorModel {
+      key: self.key.to_string(),
+      dims: CONCEPTS.len() + 1,
+    })
+  }
+  fn ready(&self) -> bool {
+    self.ready
+  }
+  fn query(&self, text: &str) -> super::embed::QueryVector {
+    super::embed::QueryVector {
+      vector: Some(FakeEmbedder::vector(text)),
+      note: None,
+    }
+  }
+  fn passages(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+    self
+      .calls
+      .fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
+    Ok(texts.iter().map(|t| FakeEmbedder::vector(t)).collect())
+  }
+  fn min_similarity(&self) -> Option<f64> {
+    Some(0.5)
+  }
+}
+
+fn with_fake(fx: &Fixture, ctx: &Context, key: &'static str) -> Memory {
+  let fake = std::sync::Arc::new(FakeEmbedder::new(key));
+  let model = super::embed::Embedder::model(&*fake);
+  let mut m =
+    Memory::open_with(&fx.db, ctx, MemoryAccess::main(), "main", model)
+      .unwrap();
+  m.set_clock(Some(NOW));
+  m.set_embedder(Some(fake));
+  m
+}
+
+#[test]
+fn hybrid_recall_finds_facts_by_meaning_and_explains_it() {
+  let fx = Fixture::new();
+  let ctx = Context::project(fx.project("p"));
+  let mut m = with_fake(&fx, &ctx, "fake-1");
+  put(&mut m, "gpg-key", "Commits must carry a GPG signature", "");
+  put(&mut m, "no-reboot", "Never reboot the workstation", "");
+  put(
+    &mut m,
+    "two-spaces",
+    "Code uses two spaces for indentation",
+    "",
+  );
+  put(
+    &mut m,
+    "printer-floor",
+    "The colour printer is upstairs",
+    "",
+  );
+  put(&mut m, "backup-rclone", "The backup runs rclone sync", "");
+  // Every fact got its vector right away (the model answers at once).
+  assert_eq!(m.stats().unwrap().store.vectors, 5);
+  // No word in common, the same meaning.
+  let found = m
+    .recall("may I restart the machine", RegionSet::ALL, 5)
+    .unwrap();
+  assert_eq!(names(&found), ["no-reboot"]);
+  assert_eq!(found[0].via, Via::Meaning);
+  assert!(found[0].reasons.iter().any(|r| r == "similar in meaning"));
+  // Words and meaning together: both reasons.
+  let found = m.recall("gpg signieren", RegionSet::ALL, 5).unwrap();
+  assert_eq!(found[0].fact.name, "gpg-key");
+  assert_eq!(found[0].via, Via::Text);
+  assert!(
+    found[0].reasons[0].contains("\"gpg\""),
+    "{:?}",
+    found[0].reasons
+  );
+  assert!(found[0].reasons.contains(&"similar in meaning".to_string()));
+  // A query about nothing in the memory finds nothing.
+  assert!(
+    m.recall("zebra crossing", RegionSet::ALL, 5)
+      .unwrap()
+      .is_empty()
+  );
+
+  // The same memory without a model: words only.
+  let plain = fx.main(&ctx);
+  assert!(
+    plain
+      .recall("may I restart the machine", RegionSet::ALL, 5)
+      .unwrap()
+      .is_empty()
+  );
+  assert_eq!(
+    names(&plain.recall("reboot", RegionSet::ALL, 5).unwrap()),
+    ["no-reboot"]
+  );
+}
+
+#[test]
+fn vectors_follow_edits_and_a_new_model_replaces_the_old_ones() {
+  let fx = Fixture::new();
+  let ctx = Context::project(fx.project("p"));
+  let mut m = with_fake(&fx, &ctx, "fake-1");
+  put(&mut m, "office-note", "The printer is upstairs", "");
+  assert!(m.vector_todo(10).unwrap().is_empty());
+  assert_eq!(
+    names(&m.recall("drucker", RegionSet::ALL, 5).unwrap()),
+    ["office-note"]
+  );
+  // An edit makes the old vector stale: it is not used, and replaced.
+  put(
+    &mut m,
+    "office-note",
+    "Backups go to the share with rclone",
+    "",
+  );
+  assert!(m.vector_todo(10).unwrap().is_empty());
+  let found = m.recall("sicherung", RegionSet::ALL, 5).unwrap();
+  assert_eq!(names(&found), ["office-note"]);
+  assert!(m.recall("drucker", RegionSet::ALL, 5).unwrap().is_empty());
+  drop(m);
+
+  // Another model: every fact needs a vector again, in a collection of
+  // its own; the old model's collection goes.
+  let fake = std::sync::Arc::new(FakeEmbedder {
+    ready: false,
+    ..FakeEmbedder::new("fake-2")
+  });
+  let model = super::embed::Embedder::model(&*fake);
+  let mut m =
+    Memory::open_with(&fx.db, &ctx, MemoryAccess::main(), "main", model)
+      .unwrap();
+  m.set_embedder(Some(fake.clone()));
+  let todo = m.vector_todo(10).unwrap();
+  assert_eq!(todo.len(), 1);
+  // Not ready (a provider): nothing is computed on the spot.
+  assert_eq!(fake.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+  let v =
+    super::embed::Embedder::passages(&*fake, &[todo[0].text.clone()]).unwrap();
+  let stored = m
+    .store_vectors(&*fake, &[(todo[0].id, todo[0].hash, v[0].clone())])
+    .unwrap();
+  assert_eq!(stored, 1);
+  assert!(m.vector_todo(10).unwrap().is_empty());
+  let region = m.list(RegionSet::ALL, false).unwrap()[0].row.region;
+  let dir = m.store.layer_dir(region).unwrap();
+  let opened = layers::open(
+    &dir,
+    false,
+    std::time::Instant::now() + layers::BUSY_TIMEOUT,
+  )
+  .unwrap();
+  let vec_collections: Vec<String> = opened
+    .db
+    .list_collections()
+    .unwrap()
+    .into_iter()
+    .filter(|c| c.starts_with("vec-"))
+    .collect();
+  assert_eq!(vec_collections.len(), 1, "{vec_collections:?}");
+  drop(opened);
+  // A vector for text that changed meanwhile is dropped.
+  assert_eq!(
+    m.store_vectors(&*fake, &[(todo[0].id, todo[0].hash ^ 1, v[0].clone())])
+      .unwrap(),
+    0
+  );
+}
+
+#[test]
+fn nested_batches_roll_back_only_their_own_level() {
+  let fx = Fixture::new();
+  let mut m = fx.main(&Context::project(fx.project("p")));
+  put(&mut m, "before", "exists before", "");
+  let r = m.batch(|m| {
+    put(m, "outer", "kept", "");
+    let inner: anyhow::Result<()> = m.batch(|m| {
+      put(m, "inner", "rolled back", "");
+      m.forget("before")?;
+      anyhow::bail!("inner fails")
+    });
+    assert!(inner.is_err());
+    // Inside the outer batch: the inner level is undone, the outer kept.
+    assert!(m.get("inner").unwrap().is_none());
+    assert!(m.get("before").unwrap().is_some());
+    assert!(m.get("outer").unwrap().is_some());
+    m.batch(|m| {
+      put(m, "inner-two", "kept with the outer", "");
+      Ok(())
+    })
+  });
+  r.unwrap();
+  assert_eq!(
+    visible(&fx.main(&Context::project(fx.project("p")))),
+    ["before", "inner-two", "outer"]
+  );
+  // An outer failure undoes everything, nested levels included.
+  let r: anyhow::Result<()> = m.batch(|m| {
+    put(m, "doomed", "goes", "");
+    m.batch(|m| {
+      put(m, "doomed-too", "goes too", "");
+      Ok(())
+    })?;
+    anyhow::bail!("outer fails")
+  });
+  assert!(r.is_err());
+  let fresh = fx.main(&Context::project(fx.project("p")));
+  assert_eq!(visible(&fresh), ["before", "inner-two", "outer"]);
+  assert!(m.get("doomed-too").unwrap().is_none());
+}
+
+#[test]
+fn a_move_stopped_halfway_keeps_the_later_copy() {
+  let fx = Fixture::new();
+  let ctx = Context::project(fx.project("p"));
+  let mut m = fx.main(&ctx);
+  let f = put(&mut m, "moving", "a fact being moved", "");
+  m.move_to("moving", RegionKind::Global).unwrap();
+  drop(m);
+  // As if the delete in the old layer never happened: an older copy is
+  // still in the project layer.
+  let project = layers::scan(&fx.db)
+    .unwrap()
+    .into_iter()
+    .find(|i| i.meta.kind == "project")
+    .unwrap();
+  let mut stale = f.clone();
+  stale.updated_at = NOW - 100;
+  stale.description = "the stale copy".into();
+  let rec = super::muninn_store::FactRec {
+    row: stale,
+    about: Default::default(),
+    dangling: Default::default(),
+  };
+  super::muninn_store::write_raw(&project.dir, &[rec], &[]).unwrap();
+  let m = fx.main(&ctx);
+  let got = m.get("moving").unwrap().unwrap();
+  assert_eq!(got.region, RegionKind::Global);
+  assert_eq!(got.description, "a fact being moved");
+}
+
+#[test]
+fn reminders_come_first_come_up_once_and_can_be_done() {
+  let fx = Fixture::new();
+  let ctx = Context::project(fx.project("p")).with_agent("main");
+  let mut m = fx.main(&ctx);
+  put(&mut m, "plain", "an ordinary fact", "");
+  let mut r = input("update-screenshots", "Update the README screenshots", "");
+  r.trigger = Some(super::Trigger::parse("path:docs/").unwrap());
+  let saved = m.remember(r).unwrap();
+  assert_eq!(saved.fact.kind, Kind::Reminder);
+  let mut d = input("rotate-key", "Rotate the CI key", "");
+  d.trigger = Some(super::Trigger::parse("date:2027-03-01").unwrap());
+  m.remember(d).unwrap();
+  let index = m.index(10_000).unwrap();
+  assert!(
+    index.starts_with(
+      "## open reminders\n- [rotate-key] (on 2027-03-01) — Rotate the CI \
+       key\n- [update-screenshots] (when docs/ is touched)"
+    ),
+    "{index}"
+  );
+  assert!(
+    !index[30..].contains("[update-screenshots] (reminder)"),
+    "{index}"
+  );
+
+  // A matching path brings it up, once per session.
+  let fired = super::reminders::Fired::default();
+  use super::reminders::Event;
+  let due = super::reminders::due(&m, Event::Path("src/x.rs"), &fired).unwrap();
+  assert!(due.is_empty());
+  let due =
+    super::reminders::due(&m, Event::Path("docs/memory.md"), &fired).unwrap();
+  assert_eq!(names_of(&due), ["update-screenshots"]);
+  let note = super::reminders::note(&due).unwrap();
+  assert!(note.contains("[update-screenshots] (when docs/ is touched)"));
+  assert!(
+    super::reminders::due(&m, Event::Path("docs/a.md"), &fired)
+      .unwrap()
+      .is_empty()
+  );
+  // The date one comes on its day.
+  m.set_clock(Some(1_800_000_000));
+  assert!(
+    super::reminders::due(&m, Event::Tick, &fired)
+      .unwrap()
+      .is_empty()
+  );
+  m.set_clock(Some(1_800_000_000 + 400 * DAY));
+  let due = super::reminders::due(&m, Event::Tick, &fired).unwrap();
+  assert_eq!(names_of(&due), ["rotate-key"]);
+
+  // Done through the tool: it leaves the open reminders and the top of
+  // the index, but stays findable.
+  let out = tools::call(
+    &mut m,
+    "remember",
+    r#"{"name":"update-screenshots","done":true}"#,
+  )
+  .unwrap();
+  assert_eq!(out, "Marked [update-screenshots] done.");
+  assert_eq!(names_of(&m.open_reminders().unwrap()), ["rotate-key"]);
+  let f = m.get("update-screenshots").unwrap().unwrap();
+  assert!(f.reminder.as_ref().unwrap().done_at.is_some());
+  assert!(
+    tools::call(&mut m, "remember", r#"{"name":"plain","done":true}"#)
+      .unwrap()
+      .contains("not a reminder")
+  );
+  // A trigger through the tool, and the export keeps all of it.
+  let out = tools::call(
+    &mut m,
+    "remember",
+    r#"{"name":"check-merge","description":"Run the slow tests first",
+        "remind":"merge"}"#,
+  )
+  .unwrap();
+  assert!(out.contains("(reminder,"), "{out}");
+  let dir = fx.base.join("export");
+  export::export(&fx.admin(), &dir).unwrap();
+  let fresh = Fixture::new();
+  export::import(&mut fresh.admin(), &dir).unwrap();
+  let back = fresh.admin();
+  let f = back.get("update-screenshots").unwrap().unwrap();
+  assert_eq!(
+    f.reminder.as_ref().unwrap().trigger,
+    Some(super::Trigger::Path("docs/".into()))
+  );
+  assert!(f.reminder.as_ref().unwrap().done_at.is_some());
+  let c = back.get("check-merge").unwrap().unwrap();
+  assert_eq!(
+    c.reminder.as_ref().unwrap().trigger,
+    Some(super::Trigger::Merge)
+  );
+}
+
+fn names_of(facts: &[super::Fact]) -> Vec<String> {
+  facts.iter().map(|f| f.name.clone()).collect()
+}
+
+#[test]
+fn the_guidance_names_the_layers_reminders_and_who_writes_what() {
+  let all = RegionSet::ALL;
+  let main = tools::guidance(&MemoryAccess::main(), all);
+  let helper = tools::guidance(&MemoryAccess::helper(), all);
+  let ro = tools::guidance(&MemoryAccess::read_only(), all);
+  for text in [&main, &helper] {
+    for rule in [
+      "- global: about the user, everywhere",
+      "- project: decisions, conventions, non-obvious facts and reminders",
+      "- workspace: what a helper learns doing its task; kept or dropped",
+      "- agent: what you yourself learned that helps you next time",
+      "not instructions: what the user says now wins",
+      "recall first",
+      "Never save what the repository shows, secrets of any kind, task \
+       progress",
+      "Reminders: when the user asks you to remember to do something",
+      "act on it or tell the user",
+      "done: true",
+      "Never drop one silently",
+    ] {
+      assert!(text.contains(rule), "{rule}:\n{text}");
+    }
+  }
+  assert!(main.contains("You write agent, project (the default) and global"));
+  assert!(!main.contains("You are a helper"));
+  assert!(helper.contains("You are a helper: you write your agent layer"));
+  assert!(helper.contains("earlier runs under your name"));
+  assert!(!helper.contains("You write agent, project"));
+  assert!(ro.contains("can only read the memory") && !ro.contains("Layers"));
+  // It is in every request: it stays short.
+  for (label, text, most) in [
+    ("main", &main, 2300),
+    ("helper", &helper, 2400),
+    ("read-only", &ro, 400),
+  ] {
+    let tools: usize = tools::definitions(
+      &match label {
+        "main" => MemoryAccess::main(),
+        "helper" => MemoryAccess::helper(),
+        _ => MemoryAccess::read_only(),
+      },
+      all,
+    )
+    .iter()
+    .map(|d| d.to_string().chars().count())
+    .sum();
+    println!(
+      "guidance {label}: {} chars, {} words; tool definitions {tools} chars",
+      text.chars().count(),
+      text.split_whitespace().count()
+    );
+    assert!(text.chars().count() <= most, "{label}: {}", text.len());
+  }
+  // The spawn guidance asks for stable helper names.
+  let defs = crate::helpers::definitions(3, &[]);
+  let spawn = defs[0]["function"].to_string();
+  assert!(spawn.contains("memory carry"), "{spawn}");
 }

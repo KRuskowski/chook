@@ -86,7 +86,9 @@ pub fn normalize_remote(url: &str) -> String {
 }
 
 /// The key of a project's region: `git:<normalized remote>` when it has a
-/// remote, else `path:<canonical folder>`.
+/// remote, else `path:<canonical folder>`. The only place that derives
+/// it (the agent layers' keys build on it too), so another notion of a
+/// project's identity is changed here alone.
 pub fn project_key(project: &ProjectRef) -> String {
   // A named multi-root project keeps one region under its name, whichever
   // of its folders it is detected from (see crate::projects).

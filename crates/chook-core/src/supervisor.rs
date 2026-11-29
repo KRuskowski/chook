@@ -277,6 +277,10 @@ pub enum Request {
     text: String,
     revision: String,
   },
+  /// The daily look for a newer chook release (see [`crate::updates`]),
+  /// which a locked session may not be able to make itself. It carries
+  /// nothing: the supervisor knows its version, the address is fixed.
+  CheckUpdate {},
   Shutdown,
 }
 
@@ -510,6 +514,12 @@ pub enum Reply {
     saved: bool,
     file: crate::instruction_files::FileState,
   },
+  /// `check_update`: the latest release, when it is newer than this
+  /// chook.
+  Update {
+    #[serde(default)]
+    latest: Option<crate::updates::Release>,
+  },
   Bye,
   Error {
     message: String,
@@ -528,8 +538,8 @@ pub struct LaunchSpec {
   pub root: PathBuf,
   /// The helper's data folder.
   pub data_dir: PathBuf,
-  /// The parent's memory folder, which the helper must be able to read
-  /// and write (it holds the database and its WAL files), if any.
+  /// The parent's memory folder (the knowledge layers), if any; the
+  /// helper writes its own layers in it and reads the shared ones.
   pub memory_dir: Option<PathBuf>,
   /// Where its stderr goes.
   pub log: PathBuf,
@@ -1040,6 +1050,7 @@ impl Supervisor {
       Request::WriteInstructions { text, revision } => {
         write_instructions(&text, &revision)
       }
+      Request::CheckUpdate {} => check_update(),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
@@ -1784,6 +1795,12 @@ impl Supervisor {
           crate::projects::validate_project_name(name)?;
           env.push((crate::projects::PROJECT_ENV.into(), name.into()));
         }
+        // Its agent layer: kept across its runs under its name (the short
+        // name when it has one, so `docs` stays `docs` across workspaces).
+        env.push((
+          crate::memory::session::AGENT_ENV.into(),
+          meta.display_name().to_string().into(),
+        ));
       }
       None => args.push("--no-memory".into()),
     }
@@ -2180,6 +2197,18 @@ fn read_instructions() -> Result<Reply> {
   })
 }
 
+/// The daily look for a newer release, for a locked session.
+fn check_update() -> Result<Reply> {
+  let data =
+    crate::config::data_dir().context("this system has no data folder")?;
+  let latest = crate::updates::refresh_blocking(
+    &data,
+    crate::updates::current_version(),
+    crate::updates::LATEST_URL,
+  )?;
+  Ok(Reply::Update { latest })
+}
+
 /// Saves the user's own instruction file over `revision`, sealed again.
 fn write_instructions(text: &str, revision: &str) -> Result<Reply> {
   use crate::instruction_files::{Written, global_path, write_checked};
@@ -2416,6 +2445,15 @@ impl Client {
     }
   }
 
+  /// The daily look for a newer release (see [`crate::updates`]): the
+  /// newer release, if there is one.
+  pub fn check_update(&mut self) -> Result<Option<crate::updates::Release>> {
+    match self.call(&Request::CheckUpdate {})? {
+      Reply::Update { latest } => Ok(latest),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Keeps a login; the lines say what was done.
   pub fn save_login(
     &mut self,
@@ -2541,6 +2579,7 @@ mod tests {
         text: "Answer in German.\n".into(),
         revision: "0-cbf29ce484222325".into(),
       },
+      Request::CheckUpdate {},
       Request::Shutdown,
     ];
     for r in requests {
