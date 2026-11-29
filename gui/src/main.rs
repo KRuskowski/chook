@@ -105,6 +105,25 @@ fn main() -> ExitCode {
     println!("chook-gui {}", env!("CARGO_PKG_VERSION"));
     return ExitCode::SUCCESS;
   }
+  // A chook update downloaded in the background is put in place by the
+  // chook next to the app (not one chosen with --chook or from PATH), and
+  // the new app starts instead of this one.
+  if args.chook.is_none() {
+    let exe = std::env::current_exe().ok();
+    let beside = start::locate_chook(
+      None,
+      exe.as_deref().and_then(Path::parent),
+      None,
+      Path::is_file,
+    );
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(chook) = beside
+      && chook_gui::update::apply_at_start(&chook, &raw)
+    {
+      return ExitCode::SUCCESS;
+    }
+  }
+  chook_gui::update::mark_running();
   match run(args) {
     Ok(()) => ExitCode::SUCCESS,
     Err(e) => {
