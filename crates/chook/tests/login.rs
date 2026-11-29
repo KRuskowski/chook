@@ -115,7 +115,11 @@ impl Home {
   /// no session bus (so no system keyring), no real config folder.
   fn command(&self, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
-    cmd.args(args).env_clear();
+    // Tests never download the local model.
+    cmd
+      .args(args)
+      .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1");
     if let Some(path) = std::env::var_os("PATH") {
       cmd.env("PATH", path);
     }

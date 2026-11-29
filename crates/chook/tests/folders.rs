@@ -157,7 +157,11 @@ impl Home {
   fn command(&self, url: &str) -> Command {
     let home = self.home();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
-    cmd.env_clear().current_dir(home.join("api"));
+    // Tests never download the local model.
+    cmd
+      .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
+      .current_dir(home.join("api"));
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);

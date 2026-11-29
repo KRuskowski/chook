@@ -206,7 +206,9 @@ impl Server {
     cmd
       .args(["--mode", "ask"])
       .args(extra)
+      // Tests never download the local model.
       .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -1188,7 +1190,9 @@ fn a_locked_engine_starts_without_a_config_file_in_the_data_folder() {
   cmd
     .args(["serve", "--stdio", "--url", "https://provider.invalid/v1"])
     .args(["-m", "mock-a"])
+    // Tests never download the local model.
     .env_clear()
+    .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
     .current_dir(&project)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())

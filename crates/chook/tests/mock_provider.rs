@@ -262,7 +262,9 @@ impl Sandbox {
     // test says otherwise.
     cmd
       .args(args)
+      // Tests never download the local model.
       .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .stdin(Stdio::null())
       .current_dir(&self.dir);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -1312,7 +1314,12 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
   );
   assert_ok(&out);
   let err = stderr(&out);
-  assert_eq!(stdout(&out), "Merged the helper's fix.\n", "{err}");
+  let ws = sb.workspaces().join("project-fix-add");
+  // What the helper said on its stderr, for the messages below.
+  let log = std::fs::read_to_string(ws.join(".chook/helper.log"))
+    .unwrap_or_else(|e| format!("(no helper log: {e})"));
+  let both = format!("{err}\nthe helper's log:\n{log}");
+  assert_eq!(stdout(&out), "Merged the helper's fix.\n", "{both}");
 
   // The parent was offered the helper tools and told about them.
   let reqs = mock.requests();
@@ -1320,8 +1327,8 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
     reqs.iter().filter(|r| !is_helper_request(r)).collect();
   let helper: Vec<&Request> =
     reqs.iter().filter(|r| is_helper_request(r)).collect();
-  assert_eq!(parent.len(), 4, "{err}");
-  assert_eq!(helper.len(), 2, "{err}");
+  assert_eq!(parent.len(), 4, "{both}");
+  assert_eq!(helper.len(), 2, "{both}");
   let names = tool_names(parent[0]);
   for name in ["spawn_agent", "wait_agents", "agent_diff", "request_merge"] {
     assert!(names.contains(&name.to_string()), "{names:?}");
@@ -1351,8 +1358,6 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
     tool_result(helper[1], "h_edit")
   );
   // ... and was locked in by the kernel like the parent.
-  let ws = sb.workspaces().join("project-fix-add");
-  let log = std::fs::read_to_string(ws.join(".chook/helper.log")).unwrap();
   // The helper's log keeps its whole startup line; the quiet parent
   // printed none.
   assert!(!err.contains("agent mode"), "{err}");
@@ -1779,7 +1784,7 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
     }
   }
   let started = std::time::Instant::now();
-  let child = cmd.spawn().unwrap();
+  let mut child = cmd.spawn().unwrap();
   let pid = child.id() as i32;
   // Ctrl+C once the parent waits for the helper.
   let deadline = started + Duration::from_secs(20);
@@ -1791,10 +1796,16 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
     < 2
     || !mock.requests().iter().any(is_helper_request)
   {
-    assert!(
-      std::time::Instant::now() < deadline,
-      "never got to the wait"
-    );
+    if std::time::Instant::now() >= deadline {
+      child.kill().ok();
+      let out = child.wait_with_output().unwrap();
+      let log = sb.workspaces().join("project-slow/.chook/helper.log");
+      panic!(
+        "never got to the wait\n{}\nthe helper's log:\n{}",
+        stderr(&out),
+        std::fs::read_to_string(log).unwrap_or_default()
+      );
+    }
     thread::sleep(Duration::from_millis(50));
   }
   thread::sleep(Duration::from_millis(800));

@@ -183,6 +183,21 @@ fn child(base: &std::path::Path) -> Result<(), String> {
   tx.send(()).ok();
   helper.join().ok();
 
+  // 1b. Threads that were joined do not count, although /proc may still
+  // list them for a moment (as the memory database's writer threads,
+  // started and joined while a helper opens its layers).
+  let mut still_listed = 0;
+  for _ in 0..500 {
+    std::thread::spawn(|| {}).join().ok();
+    if lockdown::sole_thread(std::time::Duration::ZERO).is_err() {
+      still_listed += 1;
+    }
+    lockdown::sole_thread(lockdown::THREAD_EXIT_WAIT).map_err(|others| {
+      format!("a joined thread still counts: {}", others.join(", "))
+    })?;
+  }
+  println!("joined threads still listed right after join: {still_listed}/500");
+
   // 2. Restrict for real.
   let report = lockdown::restrict_session(&root, &data)
     .map_err(|e| format!("restrict_session: {e:#}"))?;

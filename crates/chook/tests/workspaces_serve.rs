@@ -185,7 +185,9 @@ impl Server {
     cmd
       .args(["serve", "--stdio", "--url", url, "-m", "m"])
       .args(extra)
+      // Tests never download the local model.
       .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())

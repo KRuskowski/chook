@@ -831,6 +831,10 @@ impl Helpers {
     names: Option<Vec<String>>,
     timeout: Option<Duration>,
   ) -> Result<String> {
+    // Helpers that finished since the poller last looked get their final
+    // line now, also when none is left to wait for (else a merge right
+    // after this could come first, and the line would only say merged).
+    self.report_finished();
     let names = match names.filter(|n| !n.is_empty()) {
       Some(names) => {
         for n in &names {
