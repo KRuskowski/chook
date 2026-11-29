@@ -83,7 +83,7 @@ What a command can reach:
 |---|---|
 | The project folder, and every folder of a [project of several](projects.md) (and the extra folders of `[sandbox] extra_write`) | read, change, run programs; a read-only folder only read and run |
 | The repository's `.git` folder (and that of each repository in the project) | read only, on Linux (see below) |
-| A temporary folder of the session, which is also the commands' home folder (`HOME`, `TMPDIR`) | read, change; removed when the session ends |
+| A temporary folder of the session, which is also the commands' home folder (`HOME`, `TMPDIR`) | read, change; emptied when the session ends (the next session removes the empty folder) |
 | The system's programs and libraries (`/usr`, `/bin`, `/lib*`, `/opt`, `/nix`; on Windows `C:\Windows` and `C:\Program Files`) | read, run |
 | Toolchains in your home folder, where they exist: `~/.cargo/bin`, `~/.rustup`, `~/.local/bin`, `~/.local/lib`, `~/.nvm`, `~/.volta`, `~/.bun`, `~/.deno`, `~/.pyenv`, `~/.rbenv`, `~/.sdkman/candidates`, `~/go/bin`, `~/.dotnet`, `~/.elan`, `~/.ghcup/bin`, and the folders of `[run] read` | read, run |
 | Package caches and the git config: `~/.cargo/registry`, `~/.cargo/git`, `~/.cargo/config.toml`, `~/go/pkg/mod`, `~/.gitconfig`, `~/.config/git/config` | read only (cargo's lock files in `~/.cargo` can be written) |
