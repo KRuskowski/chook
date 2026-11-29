@@ -174,6 +174,8 @@ pub trait Link: Send + Sync {
 /// A running stdio server.
 struct Proc {
   child: Arc<Mutex<Child>>,
+  /// Its own temporary folder.
+  temp: Option<PathBuf>,
   stdin: Option<ChildStdin>,
   /// Set when the engine stopped it.
   stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -309,6 +311,7 @@ fn read_line(r: &mut impl BufRead) -> Option<Result<String, usize>> {
 
 impl Core {
   pub fn new(setup: Setup, emit: Emit) -> Result<Arc<Core>> {
+    remove_stale_temp();
     let rt = tokio::runtime::Builder::new_multi_thread()
       .worker_threads(2)
       .thread_name("mcp-host")
@@ -572,6 +575,7 @@ impl Core {
       name.clone(),
       Running::Stdio(Proc {
         child: Arc::clone(&child),
+        temp: temp.clone(),
         stdin,
         stopping: Arc::clone(&stopping),
       }),
@@ -784,10 +788,47 @@ impl Core {
           }
           std::thread::sleep(Duration::from_millis(20));
         }
+        // Here too: the host may end before the thread that waits for
+        // the server gets to it.
+        if let Some(t) = &p.temp {
+          let _ = std::fs::remove_dir_all(t);
+        }
       }
     }
   }
 }
+
+/// Removes the temporary folders of servers whose host no longer runs
+/// (killed, so that it could not clean up): `chook-mcp.<pid>.*` in the
+/// temporary folder, where no process `<pid>` exists. Linux only, where
+/// `/proc` tells.
+#[cfg(target_os = "linux")]
+fn remove_stale_temp() {
+  let Ok(list) = std::fs::read_dir(std::env::temp_dir()) else {
+    return;
+  };
+  for e in list.flatten() {
+    let name = e.file_name().to_string_lossy().into_owned();
+    let Some(pid) = name
+      .strip_prefix("chook-mcp.")
+      .and_then(|r| r.split('.').next())
+      .and_then(|p| p.parse::<u32>().ok())
+    else {
+      continue;
+    };
+    let mine = e.metadata().is_ok_and(|m| {
+      use std::os::unix::fs::MetadataExt;
+      // SAFETY: getuid has no preconditions.
+      m.uid() == unsafe { libc::getuid() }
+    });
+    if mine && !Path::new(&format!("/proc/{pid}")).exists() {
+      let _ = std::fs::remove_dir_all(e.path());
+    }
+  }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_stale_temp() {}
 
 /// Creates `dir` for this user alone (a leftover of the same name is
 /// emptied first).

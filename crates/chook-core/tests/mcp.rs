@@ -48,6 +48,7 @@ fn main() -> ExitCode {
     ("agent_permissions", tests::agent_permissions),
     ("confinement", tests::confinement),
     ("serve_host", tests::serve_host),
+    ("temp_folders", tests::temp_folders),
   ];
   let only = std::env::args().nth(1);
   let mut failed = 0;
@@ -1239,5 +1240,40 @@ mod tests {
     }
     let _ = child.wait();
     result
+  }
+
+  /// A stdio server's own temporary folder exists while it runs and is
+  /// gone when the session ends; one a killed host left is removed.
+  pub fn temp_folders(fx: &Fixture) -> Result<(), String> {
+    let tmp = std::env::temp_dir();
+    let ours = || -> Vec<PathBuf> {
+      let prefix = format!("chook-mcp.{}.", std::process::id());
+      std::fs::read_dir(&tmp)
+        .map(|l| {
+          l.flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+        })
+        .unwrap_or_default()
+    };
+    // No process has this id (it is above the kernel's limit).
+    let stale = tmp.join("chook-mcp.4000000000.gone.0");
+    if cfg!(target_os = "linux") {
+      std::fs::create_dir_all(&stale).map_err(|e| e.to_string())?;
+    }
+    let before = ours().len();
+    let s =
+      session(fx, &stdio_config("tf", "modern", &fx.log("tf"), ""), false)?;
+    ready(&s, "tf")?;
+    ensure!(
+      ours().len() == before + 1,
+      "no folder of its own: {:?}",
+      ours()
+    );
+    ensure!(!stale.exists(), "the stale folder is still there");
+    drop(s);
+    ensure!(ours().len() == before, "left behind: {:?}", ours());
+    Ok(())
   }
 }
