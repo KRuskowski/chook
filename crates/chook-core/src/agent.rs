@@ -169,6 +169,8 @@ struct State {
   origin: Origin,
   /// The mode `/agent on` goes back to.
   last_tools: Mode,
+  /// The main agent is the orchestrator of its helpers.
+  orchestrate: bool,
 }
 
 /// One row of the `/permissions` dialog.
@@ -226,6 +228,7 @@ impl Agent {
       } else {
         settings.mode
       },
+      orchestrate: settings.helpers.orchestrate,
     }));
     let shared = Arc::clone(&state);
     let root = sandbox.root().to_path_buf();
@@ -351,6 +354,27 @@ impl Agent {
     }
   }
 
+  /// Whether the main agent is to be the orchestrator of its helpers (the
+  /// setting; see [`Agent::orchestrating`]).
+  pub fn orchestrate(&self) -> bool {
+    self.state().orchestrate
+  }
+
+  /// `/orchestrate on|off`: for the rest of the session.
+  pub fn set_orchestrate(&self, on: bool) {
+    self.state().orchestrate = on;
+  }
+
+  /// Whether the model gets the orchestrator's instructions now: the
+  /// setting is on and the mode lets it start helpers (not `plan` or
+  /// `chat`, no rule denies `spawn`).
+  pub fn orchestrating(&self) -> bool {
+    let s = self.state();
+    s.orchestrate
+      && !matches!(s.mode, Mode::Plan | Mode::Chat)
+      && s.perms.offered(s.mode, s.origin, Class::Spawn)
+  }
+
   /// Shift+Tab: the next mode (see [`Mode::next`]).
   pub fn cycle_mode(&self) -> Mode {
     let next = self.mode().next();
@@ -459,7 +483,7 @@ impl Agent {
     if let Ok(h) = &self.helpers {
       for def in h.definitions() {
         let keep = match def["function"]["name"].as_str().unwrap_or("") {
-          "spawn_agent" => spawn,
+          "spawn_agent" | "message_agent" => spawn,
           "request_merge" => merge,
           _ => true,
         };
@@ -533,7 +557,7 @@ impl Agent {
       ));
     }
     if let Ok(h) = &self.helpers {
-      parts.push(h.status());
+      parts.push(h.status(self.orchestrate()));
     }
     parts.join(" · ")
   }
@@ -613,6 +637,7 @@ impl Agent {
     } else {
       text.push_str(&helpers::system_prompt(
         self.helpers.as_ref().map(|h| h.as_ref()),
+        self.orchestrating(),
       ));
     }
     if let Some(instructions) = self.instructions_prompt() {
@@ -1237,8 +1262,9 @@ impl Agent {
     })))
   }
 
-  /// `spawn_agent`, `agent_status`, `wait_agents`, `agent_diff` and
-  /// `request_merge`.
+  /// `spawn_agent`, `agent_status`, `wait_agents`, `agent_diff`,
+  /// `message_agent` (decided like `spawn_agent`: it gives a helper more
+  /// work) and `request_merge`.
   fn run_helper_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
     if let Err(Unavailable(why)) = &self.helpers {
       self.skipped(
@@ -1254,9 +1280,11 @@ impl Agent {
       *stopped |= stop;
       return result;
     }
-    if call.name == "spawn_agent" {
+    let message = call.name == "message_agent";
+    if call.name == "spawn_agent" || message {
       let h = self.helpers.as_ref().expect("checked above");
       let repos: Vec<String> = match args["repos"].as_array() {
+        _ if message => Vec::new(),
         Some(list) if !list.is_empty() && h.repos.len() > 1 => list
           .iter()
           .filter_map(|v| v.as_str().map(str::to_string))
@@ -1281,7 +1309,7 @@ impl Agent {
           let text = self.refusal(&call.name, Class::Spawn, &v);
           self.skipped(
             &call.name,
-            &format!("spawn_agent: {}", first_line(&text)),
+            &format!("{}: {}", call.name, first_line(&text)),
           );
           self.sandbox.record(
             &call.name,
@@ -1292,8 +1320,11 @@ impl Agent {
           return text;
         }
         Policy::Ask => {
-          let task = args["task"].as_str().unwrap_or("").trim().to_string();
-          let summary = if repos.is_empty() {
+          let key = if message { "text" } else { "task" };
+          let task = args[key].as_str().unwrap_or("").trim().to_string();
+          let summary = if message {
+            format!("Send helper {name} these instructions:")
+          } else if repos.is_empty() {
             "Start a helper agent with this task:".to_string()
           } else {
             format!(
@@ -1302,10 +1333,14 @@ impl Agent {
             )
           };
           let pending = Pending {
-            title: "spawn_agent",
+            title: if message {
+              "message_agent"
+            } else {
+              "spawn_agent"
+            },
             summary: &summary,
             body: &task,
-            verb: "start it?",
+            verb: if message { "send it?" } else { "start it?" },
             class: Class::Spawn,
             located: None,
             glob: None,
@@ -1329,6 +1364,7 @@ impl Agent {
       "spawn_agent" => "starting a helper".to_string(),
       "wait_agents" => "waiting for helpers".to_string(),
       "agent_diff" => format!("looking at the changes of {name}"),
+      "message_agent" => format!("sending helper {name} more instructions"),
       _ => "checking on helpers".to_string(),
     };
     // Waiting has the helpers' own lines to look at.
@@ -1347,10 +1383,11 @@ impl Agent {
         }
         "wait_agents" => "waited for helpers".to_string(),
         "agent_diff" => format!("looked at the changes of {name}"),
+        "message_agent" => format!("sent helper {name} more instructions"),
         _ => "checked on helpers".to_string(),
       })
     };
-    if call.name == "spawn_agent" {
+    if call.name == "spawn_agent" || message {
       let outcome = if line.is_ok() {
         audit::Outcome::Approved
       } else {
@@ -2209,5 +2246,65 @@ mod tests {
       Some("no matches")
     );
     assert_eq!(s("other", "done\nmore").as_deref(), Some("done"));
+  }
+
+  /// An agent in a fresh folder with the user config `user` and the
+  /// command line `flags`; helpers are not available.
+  fn agent_with(
+    user: &str,
+    flags: &crate::settings::Flags,
+  ) -> (tempfile::TempDir, Agent) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let user = crate::config::parse_file_config(user).unwrap();
+    let settings = crate::settings::resolve(&user, None, &root, flags).unwrap();
+    let sandbox =
+      Sandbox::new(&root, crate::sandbox::Access::ReadWrite).unwrap();
+    let agent = Agent::new(
+      sandbox,
+      &settings,
+      Lock::Skipped("a test".into()),
+      Err(Unavailable("not in this test".into())),
+      None,
+    );
+    (tmp, agent)
+  }
+
+  #[test]
+  fn the_agent_orchestrates_where_it_can_start_helpers() {
+    let flags = crate::settings::Flags::default();
+    let (_tmp, agent) = agent_with("", &flags);
+    assert!(agent.orchestrate());
+    for mode in [Mode::AutoEdit, Mode::Ask, Mode::Yolo] {
+      agent.set_mode(mode);
+      assert!(agent.orchestrating(), "{mode}");
+    }
+    for mode in [Mode::Plan, Mode::Chat] {
+      agent.set_mode(mode);
+      assert!(!agent.orchestrating(), "{mode}");
+    }
+    agent.set_mode(Mode::AutoEdit);
+    agent.set_orchestrate(false);
+    assert!(!agent.orchestrate() && !agent.orchestrating());
+    agent.set_orchestrate(true);
+    assert!(agent.orchestrating());
+    // Off in the config, or no helpers allowed.
+    let (_tmp, agent) = agent_with("[helpers]\norchestrate = false\n", &flags);
+    assert!(!agent.orchestrate() && !agent.orchestrating());
+    let deny = crate::settings::Flags {
+      deny: vec!["spawn".into()],
+      ..Default::default()
+    };
+    let (_tmp, agent) = agent_with("", &deny);
+    assert!(agent.orchestrate() && !agent.orchestrating());
+  }
+
+  #[test]
+  fn without_helpers_the_prompt_says_why_and_orchestrates_nothing() {
+    let (_tmp, agent) = agent_with("", &crate::settings::Flags::default());
+    assert!(agent.orchestrating());
+    let text = agent.system_prompt();
+    assert!(text.contains("are not available here"), "{text}");
+    assert!(!text.contains("orchestrator"), "{text}");
   }
 }

@@ -148,6 +148,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "helper agents of this project and their state",
   ),
   (
+    "/orchestrate",
+    "[on|off]",
+    "the model as orchestrator: it plans and hands the work to helpers",
+  ),
+  (
     "/workspaces",
     "",
     "manage helper workspaces: state, changes, size; merge, resume, \
@@ -236,10 +241,6 @@ const KEYS: &[(&str, &str)] = &[
   ("Ctrl+D", "leave"),
 ];
 
-/// Runs the interactive chat. `first` is a question to answer before the
-/// first prompt (may be empty). `start` says which conversation to load
-/// first. With `interactive` false, answer `first` in the loaded
-/// conversation and exit.
 /// The first question of a run: its text, a file piped in, and the
 /// files of `-a`.
 pub struct First {
@@ -248,12 +249,17 @@ pub struct First {
   pub paths: Vec<PathBuf>,
 }
 
+/// Runs the interactive chat. `first` is a question to answer before the
+/// first prompt (may be empty). `start` says which conversation to load
+/// first. With `interactive` false, answer `first` in the loaded
+/// conversation and exit.
 pub async fn run(
   session: Session,
   opts: TurnOptions,
   first: First,
   interactive: bool,
   start: Start,
+  update: Option<chook_core::updates::Check>,
 ) -> Result<ExitCode> {
   let has_files = !first.files.is_empty() || !first.paths.is_empty();
   let one_shot = !interactive && (!first.text.trim().is_empty() || has_files);
@@ -292,6 +298,11 @@ pub async fn run(
     }
   }
   let first = first.text;
+  // A release the last look found shows under the banner; a new look
+  // runs in the background.
+  if let Some(check) = update.filter(|_| !one_shot) {
+    chook_core::updates::spawn(check, repl.engine.sink());
+  }
   let code = if one_shot {
     repl.flush_intro();
     match repl.ask_question(first.trim().to_string()).await {
@@ -344,6 +355,8 @@ enum Command {
   /// `/screenshot [full]`: true to pick an area.
   Screenshot(bool),
   Agent(Option<bool>),
+  /// `/orchestrate [on|off]`.
+  Orchestrate(Option<bool>),
   Mode(Option<String>),
   Permissions,
   Agents,
@@ -502,6 +515,14 @@ fn parse_command(text: &str) -> Input {
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
     },
     "/agents" => plain(Command::Agents),
+    "/orchestrate" => match arg.as_deref() {
+      None => Input::Command(Command::Orchestrate(None)),
+      Some("on") => Input::Command(Command::Orchestrate(Some(true))),
+      Some("off") => Input::Command(Command::Orchestrate(Some(false))),
+      Some(_) => Input::Invalid(
+        "use /orchestrate, /orchestrate on or /orchestrate off".into(),
+      ),
+    },
     "/workspaces" => plain(Command::Workspaces),
     "/helpers" => plain(Command::Helpers),
     "/main" => plain(Command::Main),
@@ -667,6 +688,11 @@ fn warn(text: impl Display) {
   styled(YELLOW, text);
 }
 
+/// The note about a newer release, under the banner.
+fn update_line(version: &str, current: &str, url: &str) -> String {
+  format!("chook {version} is out (you have {current}): {url}")
+}
+
 fn print_error(e: &anyhow::Error) {
   print_error_text(&format!("{e:#}"));
 }
@@ -826,6 +852,9 @@ struct Repl {
   /// Notes for the start of the session (agent mode, the recap of a
   /// continued conversation), printed under the banner.
   intro: Vec<String>,
+  /// The notes under the banner are out; later ones are printed as they
+  /// come.
+  intro_done: bool,
   /// The session's first `session_started` was seen.
   started: bool,
   /// The approval keys were explained once.
@@ -862,6 +891,7 @@ impl Repl {
       prefill: String::new(),
       tui: None,
       intro: Vec::new(),
+      intro_done: false,
       started: false,
       legend_shown: false,
       request: None,
@@ -880,6 +910,7 @@ impl Repl {
     for line in std::mem::take(&mut self.intro) {
       note(line);
     }
+    self.intro_done = true;
   }
 
   /// Handles the events that are there, without waiting.
@@ -1087,6 +1118,19 @@ impl Repl {
       }
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
+        Ok(())
+      }
+      Event::UpdateAvailable {
+        version,
+        current,
+        url,
+      } => {
+        let line = update_line(&version, &current, &url);
+        if self.intro_done {
+          note(line);
+        } else {
+          self.intro.push(line);
+        }
         Ok(())
       }
       Event::Error { message } => {
@@ -1741,6 +1785,10 @@ impl Repl {
       Command::Detach(arg) => self.detach(arg.as_deref()),
       Command::Screenshot(area) => self.screenshot(area).await,
       Command::Agent(on) => match self.engine.switch_tools(on).await {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
+      Command::Orchestrate(on) => match self.engine.set_orchestrate(on).await {
         Ok(changed) => print_changed(&changed),
         Err(e) => print_error(&e),
       },
@@ -3123,7 +3171,8 @@ fn print_help() {
   };
   let hang = " ".repeat(22);
   for (name, args, what) in COMMANDS.iter().filter(|c| !c.2.is_empty()) {
-    let usage = format!("{name} {args}");
+    // A long usage keeps a space before its text.
+    let usage = format!("{name} {args} ");
     ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
   }
   println!();
@@ -3138,6 +3187,19 @@ mod tests {
 
   fn cmd(c: Command) -> Input {
     Input::Command(c)
+  }
+
+  #[test]
+  fn the_update_note_names_both_versions_and_the_page() {
+    assert_eq!(
+      update_line(
+        "0.2.0",
+        "0.1.0",
+        "https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+      ),
+      "chook 0.2.0 is out (you have 0.1.0): \
+       https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+    );
   }
 
   #[test]
@@ -3213,6 +3275,19 @@ mod tests {
     );
     assert_eq!(parse_input("/copy"), cmd(Command::Copy));
     assert_eq!(parse_input("/agents"), cmd(Command::Agents));
+    assert_eq!(parse_input("/orchestrate"), cmd(Command::Orchestrate(None)));
+    assert_eq!(
+      parse_input("/orchestrate on"),
+      cmd(Command::Orchestrate(Some(true)))
+    );
+    assert_eq!(
+      parse_input("/orchestrate off"),
+      cmd(Command::Orchestrate(Some(false)))
+    );
+    assert!(matches!(
+      parse_input("/orchestrate maybe"),
+      Input::Invalid(_)
+    ));
     assert_eq!(parse_input("/memory"), cmd(Command::Memory(None)));
     assert_eq!(
       parse_input("/instructions"),

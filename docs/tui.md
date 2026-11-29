@@ -126,20 +126,25 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 | `/merge NAME` | review a helper's changes and merge them |
 | `/drop NAME` | delete a helper's workspace (asks first) |
 | `/agents` | all helper workspaces of the project, also from earlier sessions |
+| `/orchestrate [on\|off]` | whether the model plans and hands the work to helpers (the orchestrator) or does most of it itself, for this session |
 | `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 
 ## Your instructions
 
-`/instructions` lists the instruction files (`CHOOK.md`, see [memory.md](memory.md#instruction-files)) that apply to this session, in the order the model gets them:
+`/instructions` lists the instruction files (`CHOOK.md`, and the files of other AI tools such as `AGENTS.md` and `CLAUDE.md`, see [memory.md](memory.md#instruction-files)) that apply to this session, in the order the model gets them, with who a file of another tool was written for and why a file that is there is not used:
 
 ```
  › /instructions
  ● everywhere (you)  ~/.config/chook/CHOOK.md     332 B · in use
  ○ this project      CHOOK.md                     not there yet · shared through the repository
+ ● this project      AGENTS.md                    1.2 KiB · in use · written for AI agents in general · shared through the repository
+ ○ this project      CLAUDE.md                    11 B · not in use: it only imports files that are in use anyway · written for Claude Code · shared through the repository
  /instructions global or /instructions project opens one in your editor; the model gets them in this order, the nearest last
 ```
+
+A project's file of another tool opens by its path, like a folder's: `/instructions AGENTS.md`. Your own files for other tools (`user_instruction_files`) are listed but not opened here.
 
 `/instructions global` opens your own file in your editor, `/instructions project` the project's `CHOOK.md`, and `/instructions src/CHOOK.md` a folder's file from the list. It is the editor Ctrl+G uses, started the same way (through the supervisor while the sandbox lock is on, and only when `[sandbox] exec` lists `editor`). A file that is not there yet starts with a short example in an HTML comment, which is not sent to the model. Save and close the editor to save the file; close it without a change to leave the file as it was. If the file was changed elsewhere while you edited it, chook asks whether to overwrite that change; if you say no, it prints your version so that nothing is lost. The change applies from your next message on.
 

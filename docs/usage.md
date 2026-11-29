@@ -243,6 +243,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `footer = "oneshot"` | the line with tokens, cost and time after an answer: `"oneshot"` (default: after `chook "question"` only; the chat shows it in its status line), `"always"`, or `"never"` |
 | `fun = false` | no hatching chick, chicken fact under the banner, mascot, chicks or idle chicken facts |
 | `effort = "high"` | how hard models that offer it think (`low`, `medium`, `high`, `xhigh`, `max`); also per provider (see [docs/effort.md](effort.md)) |
+| `[updates]` `check = false` | no daily look for a newer release (see [docs/updates.md](updates.md)) |
 
 | Variable | Meaning |
 |---|---|
@@ -257,6 +258,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `CHOOK_DATA_DIR` | use this folder for saved conversations, the audit log and the memory |
 | `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
 | `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
+| `CHOOK_NO_UPDATE_CHECK` | `1`: chook does not look for a newer release (see [docs/updates.md](updates.md)) |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
 
 ## Troubleshooting

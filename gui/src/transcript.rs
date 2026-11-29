@@ -566,7 +566,8 @@ impl Transcript {
       Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
-      | Event::Notice { .. } => return false,
+      | Event::Notice { .. }
+      | Event::UpdateAvailable { .. } => return false,
     }
     true
   }

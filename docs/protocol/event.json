@@ -1196,6 +1196,31 @@
       "type": "object"
     },
     {
+      "description": "A newer chook release is published (the daily look, see\ndocs/updates.md): `version` (e.g. `0.2.0`), the running `current`\none, and the release page. Sent at most once per new version and\nsession, and only when the client asked with `update_check` in\n`initialize`.",
+      "properties": {
+        "current": {
+          "type": "string"
+        },
+        "type": {
+          "const": "update_available",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "version",
+        "current",
+        "url"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Something went wrong outside a turn.",
       "properties": {
         "message": {

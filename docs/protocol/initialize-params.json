@@ -30,6 +30,11 @@
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
+    },
+    "update_check": {
+      "default": false,
+      "description": "Look for a newer chook release once a day and report it with an\n`update_available` event, unless the user switched that off\n(`[updates] check = false`, `CHOOK_NO_UPDATE_CHECK`).",
+      "type": "boolean"
     }
   },
   "required": [

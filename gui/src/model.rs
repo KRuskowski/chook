@@ -393,6 +393,9 @@ impl Model {
         "client_version": env!("CARGO_PKG_VERSION"),
         // Helpers' questions come to this window, not `unavailable`.
         "helper_approvals": true,
+        // A newer release shows as a notice (unless switched off in
+        // chook's config).
+        "update_check": true,
       }),
       Pending::Initialize,
     );
@@ -780,6 +783,14 @@ impl Model {
     match event {
       Event::StatusChanged(s) => self.status = Some(s),
       Event::Notice { kind, text } => self.notice(kind, text),
+      Event::UpdateAvailable {
+        version,
+        current,
+        url,
+      } => self.notice(
+        NoticeKind::Note,
+        format!("chook {version} is out (you have {current}): {url}"),
+      ),
       Event::ApprovalRequested(req) => {
         // A merge asked for from a helper's tab is reviewed there.
         let merged = self
@@ -2043,6 +2054,29 @@ mod tests {
     assert_eq!(
       methods(&m.take_outbox()),
       ["helpers/list", "workspaces/list"]
+    );
+  }
+
+  #[test]
+  fn asks_for_the_update_check_and_shows_a_new_release_as_a_notice() {
+    let mut m = Model::new();
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["update_check"], true);
+    m.line(&init_line(false));
+    m.take_outbox();
+    m.line(&event(
+      json!({"type": "update_available", "version": "0.2.0",
+      "current": "0.1.0",
+      "url": "https://github.com/KRuskowski/chook/releases/tag/v0.2.0"}),
+    ));
+    assert_eq!(
+      m.take_notices(),
+      [(
+        NoticeKind::Note,
+        "chook 0.2.0 is out (you have 0.1.0): \
+         https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+          .to_string()
+      )]
     );
   }
 

@@ -45,6 +45,11 @@
         "reasoning": {
           "description": "Reasoning deltas are sent (the session asks for reasoning).",
           "type": "boolean"
+        },
+        "update_check": {
+          "default": false,
+          "description": "The engine looks for a newer release (the client asked with\n`update_check` and the user did not switch it off).",
+          "type": "boolean"
         }
       },
       "required": [

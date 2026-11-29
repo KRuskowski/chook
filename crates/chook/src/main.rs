@@ -4,7 +4,7 @@
 use chook_core::{
   agent, audit, client, config, editor, effort, helpers, instruction_files,
   keystore, lockdown, login, models, permissions, providers, sandbox, settings,
-  store, supervisor, trace,
+  store, supervisor, trace, updates,
 };
 
 mod anim;
@@ -654,12 +654,23 @@ fn start(cli: Cli) -> Result<ExitCode> {
       .and_then(|p| p.effort)
       .or(file_config.effort)
   });
+  // The daily look for a new release: only for a chat on a terminal,
+  // never for piped or redirected output.
+  let terminal = std::io::stdin().is_terminal()
+    && std::io::stdout().is_terminal()
+    && std::io::stderr().is_terminal();
+  let update = if interactive && terminal {
+    updates::Check::for_session(update_setting(&file_config), agent.as_ref())
+  } else {
+    None
+  };
   let opening = Opening {
     prompt,
     interactive,
     start,
     effort,
     files,
+    update,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
 }
@@ -692,6 +703,13 @@ struct Opening {
   effort: Option<effort::Effort>,
   /// A file piped on stdin, for the first question.
   files: Vec<chook_core::attach::Attachment>,
+  /// The daily look for a newer release, when it is on.
+  update: Option<updates::Check>,
+}
+
+/// `[updates] check` of the config file.
+pub fn update_setting(file: &FileConfig) -> Option<bool> {
+  file.updates.as_ref().and_then(|u| u.check)
 }
 
 fn dim_note(text: &str) {
@@ -827,6 +845,7 @@ fn start_tools(
   let live = instruction_files::Live::load(
     settings.memory.instructions,
     user_dir.as_deref(),
+    &settings.memory.sources,
     &root,
     &cwd,
   );
@@ -906,8 +925,14 @@ fn start_tools(
     let report = {
       std::fs::create_dir_all(&data)
         .with_context(|| format!("cannot create {}", data.display()))?;
-      let carry =
-        carry(file, provider, piped, supervisor.as_ref(), carried_error);
+      let carry = carry(
+        file,
+        provider,
+        piped,
+        supervisor.as_ref(),
+        carried_error,
+        &settings.memory.sources.user_files,
+      );
       lockdown::confine(&rules, carry)?
     };
     if warden && let Some(warning) = settings.ignored_warning() {
@@ -950,6 +975,7 @@ fn start_tools(
       root: root.clone(),
       cwd,
       user_dir,
+      sources: settings.memory.sources.clone(),
       global,
       project: None,
       off,
@@ -992,6 +1018,7 @@ fn carry(
     supervisor::Confinement,
   )>,
   helpers_error: Option<String>,
+  user_instruction_files: &[PathBuf],
 ) -> chook_core::appcontainer::Carry {
   let kind = if helpers::is_helper() {
     "helper"
@@ -1021,6 +1048,10 @@ fn carry(
     seal.push(Seal::file(path));
   }
   seal.extend(keystore::default_dir().map(Seal::folder));
+  // The user's files for other tools that the config names
+  // (`~/.claude/CLAUDE.md`): readable inside, since the sandboxed copy
+  // reads the instruction files again.
+  read_only.extend(user_instruction_files.iter().cloned());
   chook_core::appcontainer::Carry {
     kind,
     config: config_path.zip(file.text.as_deref().map(str::to_string)),
@@ -1142,7 +1173,15 @@ async fn run(
     files: opening.files,
     paths: cli.attach.clone(),
   };
-  repl::run(session, opts, first, opening.interactive, opening.start).await
+  repl::run(
+    session,
+    opts,
+    first,
+    opening.interactive,
+    opening.start,
+    opening.update,
+  )
+  .await
 }
 
 #[cfg(test)]

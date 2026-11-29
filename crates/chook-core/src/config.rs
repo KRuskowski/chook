@@ -207,6 +207,14 @@ impl PermissionsConfig {
 }
 
 /// `[sandbox]`: the kernel lock and what it lets through.
+/// `[updates]`: the daily look for a newer release (see docs/updates.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesConfig {
+  /// Look once a day and say so when there is one (default true).
+  pub check: Option<bool>,
+}
+
 /// `[memory]`: what chook keeps across sessions (see docs/memory.md).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +226,23 @@ pub struct MemoryConfig {
   /// Characters of the memory index in the system prompt (default
   /// [`DEFAULT_MEMORY_BUDGET`]).
   pub budget: Option<usize>,
+  /// The files of other AI tools read besides `CHOOK.md`, in the
+  /// project (default [`crate::instruction_sources::default_names`]).
+  pub instruction_files: Option<Vec<String>>,
+  /// The user's own files for other tools (`~/.claude/CLAUDE.md`);
+  /// none by default.
+  pub user_instruction_files: Option<Vec<String>>,
+}
+
+/// `[helpers]`: how the main agent works with helper agents (see
+/// docs/subagents.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelpersConfig {
+  /// The main agent plans and delegates the work to helpers (default
+  /// true); false: it delegates independent subtasks and does the rest
+  /// itself.
+  pub orchestrate: Option<bool>,
 }
 
 /// Characters of the memory index at the start of a session.
@@ -283,6 +308,8 @@ pub struct FileConfig {
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
   pub memory: Option<MemoryConfig>,
+  pub helpers: Option<HelpersConfig>,
+  pub updates: Option<UpdatesConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1226,6 +1253,23 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # instructions = true
 # budget = 8000
 
+# Helper agents (more settings for them are at the top). orchestrate =
+# true (the default): the model you talk to plans the work, hands it to
+# helpers, reviews their changes and asks you to merge them. false: it
+# does most of the work itself and delegates only independent parts.
+# /orchestrate in the chat switches it for a session; a project can only
+# switch it off.
+#
+# [helpers]
+# orchestrate = true
+
+# New versions (docs/updates.md): once a day chook asks GitHub whether a
+# newer release is out and says so under the banner. It sends nothing
+# about you. check = false (or CHOOK_NO_UPDATE_CHECK=1) switches it off.
+#
+# [updates]
+# check = true
+
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
 #
@@ -1524,6 +1568,7 @@ mod tests {
     assert_eq!(cfg.theme.as_deref(), Some("ocean"));
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
+    assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
     let sub = cfg.subagents();
     assert_eq!(sub.timeout, std::time::Duration::from_secs(15 * 60));
     assert_eq!(sub.workspaces_dir, Some(expand_tilde("~/chook-workspaces")));
