@@ -245,7 +245,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
-| `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
+| `update_available` | `version, current, url, note?` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page, `note` a sentence on what happens next, e.g. that it is downloaded and installed at the next start); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).

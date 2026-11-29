@@ -21,17 +21,17 @@ An AI assistant that works on your files, in a window or in the terminal, with a
 
 Download from the [releases page](https://github.com/KRuskowski/chook/releases):
 
-- **Windows:** `chook-<version>-x86_64.msi`. No administrator rights needed. It adds **chook** (terminal) and **chook desktop** (window) to the Start menu.
-- **Debian and Ubuntu:**
+- **Windows:** `chook-<version>-x86_64.msi`. No administrator rights needed. It adds **chook** (terminal) and **chook desktop** (window) to the Start menu, and keeps itself up to date.
+- **Debian and Ubuntu:** from chook's apt repository, so that `apt upgrade` updates it (the four setup lines are in the [install guide](docs/install.md#debian-and-ubuntu)), or the downloaded packages:
 
   ```sh
   sudo apt install ./chook_0.1.0-1_amd64.deb ./chook-gui_0.1.0-1_amd64.deb
   ```
 
-- **Any Linux:** `chook-<version>-x86_64-linux.tar.gz`, a single static binary. For the desktop app, use `chook-gui-<version>-x86_64-linux.tar.gz`.
+- **Any Linux:** `chook-<version>-x86_64.AppImage`, one file with chook and the desktop app that keeps itself up to date (`aarch64` for ARM64, with chook only). For scripts and servers, `chook-<version>-x86_64-linux.tar.gz` is a single static binary.
 - **With Cargo** (also macOS): `cargo install --git https://github.com/KRuskowski/chook chook`
 
-Checksums, silent installs, zips and building from source are covered in [docs/install.md](docs/install.md).
+`chook update` installs a new version; updates are checked against chook's release signature first ([docs/updates.md](docs/updates.md)). Checksums, silent installs, zips and building from source are covered in [docs/install.md](docs/install.md).
 
 ## Quick start
 

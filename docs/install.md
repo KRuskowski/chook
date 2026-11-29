@@ -9,15 +9,17 @@ Every version on the [releases page](https://github.com/KRuskowski/chook/release
 | `chook_<version>-1_amd64.deb`, `chook_<version>-1_arm64.deb` | Debian, Ubuntu and their derivatives (x86_64, ARM64) |
 | `chook-<version>-x86_64.msi` | Windows 10 and 11, installer |
 | `chook-<version>-x86_64-windows.zip` | Windows 10 and 11, without installing |
-| `chook-<version>-x86_64-linux.tar.gz`, `chook-<version>-aarch64-linux.tar.gz` | any Linux distribution (fully static binary) |
+| `chook-<version>-x86_64.AppImage` | any Linux distribution (x86_64): chook and the desktop app in one file that updates itself |
+| `chook-<version>-aarch64.AppImage` | any Linux distribution (ARM64): chook, without the desktop app |
+| `chook-<version>-x86_64-linux.tar.gz`, `chook-<version>-aarch64-linux.tar.gz` | scripts and servers (fully static binary, no updates) |
 | `chook-gui_<version>-1_amd64.deb` | the desktop app for Debian 12, Ubuntu 22.04 and newer (x86_64) |
 | `chook-gui-<version>-x86_64-windows.zip` | the desktop app for Windows, without installing (the `.msi` already includes it) |
-| `chook-gui-<version>-x86_64-linux.tar.gz` | the desktop app for other Linux distributions (x86_64, glibc 2.31 or newer) |
-| `SHA256SUMS` | checksums of all of the above |
+| `chook-gui-<version>-x86_64-linux.tar.gz` | the desktop app for other Linux distributions (x86_64, glibc 2.31 or newer), without updates; the AppImage has it too |
+| `SHA256SUMS`, `SHA256SUMS.minisig` | checksums of all of the above, and their signature |
 
 ## New versions
 
-Once a day, chook asks GitHub whether a newer release is out and says so under the banner (the desktop app shows a notice). It sends nothing about you; [updates.md](updates.md) says what exactly is sent and how to switch it off. To update, install the newer file the same way as the first one.
+Once a day, chook asks GitHub whether a newer release is out and says so under the banner (the desktop app shows a notice). It sends nothing about you. The AppImage, the Windows installer (for you alone) and the Windows zip then update themselves: chook downloads the new version in the background, checks its signature, and installs it the next time it starts while no other chook runs; `chook update` does it right away. The Debian package is updated by apt (see below). [updates.md](updates.md) has the details: what is sent, what is checked, and how to switch it off.
 
 ## Check the download
 
@@ -25,6 +27,12 @@ Download `SHA256SUMS` next to the file and compare the checksum. On Linux:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
+```
+
+`SHA256SUMS.minisig` is the signature of `SHA256SUMS` with chook's release key, which chook checks itself before it installs an update. To check it by hand, with [minisign](https://jedisct1.github.io/minisign/) and the key from the repository (`packaging/chook-release.pub`):
+
+```sh
+minisign -Vm SHA256SUMS -p chook-release.pub
 ```
 
 In PowerShell on Windows (prints `True` if the file is intact):
@@ -41,7 +49,19 @@ $line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -F
 sudo apt install ./chook_0.1.0-1_amd64.deb
 ```
 
-The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. There is no apt repository yet: to update, install the newer `.deb` the same way. To remove chook: `sudo apt remove chook`.
+The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. To remove chook: `sudo apt remove chook`.
+
+**Updates through apt.** chook has an apt repository; set it up once, and `sudo apt upgrade` keeps chook (and the desktop app) up to date with the rest of the system:
+
+```sh
+sudo install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://kruskowski.github.io/chook/apt/chook.gpg | sudo tee /etc/apt/keyrings/chook.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/chook.gpg] https://kruskowski.github.io/chook/apt stable main" | sudo tee /etc/apt/sources.list.d/chook.list
+sudo apt update
+sudo apt install chook          # and chook-gui for the desktop app
+```
+
+The repository is signed with its own key, which apt checks; `signed-by` makes apt trust that key for this repository only. Without the repository, `chook update` downloads the newer package, checks its signature and prints the `sudo apt install ./…` line to install it.
 
 For the desktop app, install its package together with chook's (x86_64 only):
 
@@ -63,7 +83,7 @@ msiexec /i chook-0.1.0-x86_64.msi
 - **Start menu:** the installer adds a **chook** entry. It opens a terminal window in your profile folder with chook running; the window stays open after chook ends, so you can read its messages or start it again. A second entry, **chook desktop**, opens the [desktop app](../README.md#the-desktop-app).
 - **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.1.0-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
 - **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.1.0-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
-- **Updates:** installing a newer `.msi` replaces the older version in the same scope (per user or per machine); there is no need to uninstall first.
+- **Updates:** installed just for you, chook updates itself (see [updates.md](updates.md)): it downloads the new MSI in the background, checks its signature and installs it silently the next time it starts while no other chook runs, or right away with `chook update`. Installed for everyone, chook only says that a new version is out; the administrator installs it. Installing a newer `.msi` by hand replaces the older version in the same scope as well; there is no need to uninstall first.
 - **Uninstall:** *Settings → Apps → Installed apps → chook*, or `msiexec /x chook-0.1.0-x86_64.msi /qn`. This also takes the folder off the `PATH` again.
 - **PowerShell tab completion:** the installer puts the completion script next to `chook.exe`. To enable it, add this line to your PowerShell profile (`notepad $PROFILE`):
 
@@ -91,7 +111,25 @@ msiexec /i chook-0.1.0-x86_64.msi
 
 Windows 10 and 11 are supported. Use Windows Terminal (the default on Windows 11) for the best rendering. What works there and what differs from Linux: [docs/windows.md](windows.md).
 
+## Linux: the AppImage
+
+One file with chook and, on x86_64, the desktop app. It runs on any distribution and updates itself.
+
+```sh
+chmod +x chook-*-x86_64.AppImage
+./chook-*-x86_64.AppImage
+```
+
+The first time it runs in a terminal, chook offers to add itself to your app menu (chook in a terminal, and the desktop app) and to put `chook` and `chook-gui` links into `~/.local/bin`; it asks only once. Keep the AppImage where it is afterwards (for example in `~/Applications`): updates replace that file, and the links point to it.
+
+- `chook.AppImage` in a terminal runs chook; `chook.AppImage --gui`, the `chook-gui` link, the menu entry, or a double click in the file manager start the desktop app.
+- **FUSE.** An AppImage mounts itself with FUSE, which desktop installations have. On a minimal system or in a container without it, it stops with `Cannot mount AppImage, please check your FUSE setup`; install `fuse3`, or set `APPIMAGE_EXTRACT_AND_RUN=1`, which unpacks it to `/tmp` at every start instead (a little slower). For servers, the Debian package or the archive below fit better.
+- **Updates** need the AppImage's folder to be yours (it is replaced there). chook keeps the old file until the new one has started once.
+- The ARM64 AppImage has chook only; the desktop app is not built for ARM64 yet.
+
 ## Linux without a package (tar.gz)
+
+For scripts, servers and containers: a single static binary, without updates (chook still says when a new version is out).
 
 ```sh
 tar xzf chook-*-x86_64-linux.tar.gz

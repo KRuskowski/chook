@@ -84,6 +84,8 @@ There is still no tool that runs commands, on Windows as everywhere else.
 | Helper workspaces | `%APPDATA%\chook\workspaces\` (setting `workspaces_dir`) |
 | Your own themes | `%APPDATA%\chook\themes\` |
 | Records of what the sandbox may open, until it ends | `%APPDATA%\chook\sandbox\` |
+| The daily look for a new version, downloaded updates until they are installed | `%APPDATA%\chook\update-check.json`, `%APPDATA%\chook\updates\` |
+| The mark of running chook processes (see [updates.md](updates.md)) | `%APPDATA%\chook\running.lock` |
 | The sandbox's own temporary folder, while it runs | `%LOCALAPPDATA%\Packages\chook.…\` |
 
 `CHOOK_CONFIG` and `CHOOK_DATA_DIR` move them, as on Linux.
@@ -107,6 +109,10 @@ The sandboxed chook never reads the Credential Manager, the key file or the conf
 ## The desktop app
 
 The installer puts the desktop app, `chook-gui.exe`, next to `chook.exe` and adds a **chook desktop** entry to the Start menu that opens it without a console window; the zip `chook-gui-<version>-x86_64-windows.zip` has both programs. The app starts the `chook.exe` next to it and draws with Direct3D 12 or Vulkan. It has the same protection as chook itself on Windows, as described above: the app never touches your files, and the chook behind it runs in an AppContainer that holds it in the project folder. The installer test (`scripts/test-msi.ps1`, also tried on Windows 11) installs, upgrades and removes the app and runs `chook-gui --version`; the window itself has only been tried on Linux so far, not yet on Windows.
+
+## Updates
+
+Installed with the MSI just for you (the default) or from the zip, chook updates itself: it downloads a new version in the background, checks its signature, and installs it the next time it starts while no other chook of yours runs (another session, the desktop app, a helper), or right away with `chook update`. Windows does not let a running program be deleted, but it can be renamed: chook moves its own `chook.exe` and `chook-gui.exe` aside first and then runs the new MSI silently into the same folder (or unpacks the new zip there), so nothing has to be stopped and the `PATH` and Start menu entries stay. The old files are deleted at a later start. The update runs in the chook outside the sandbox, before the AppContainer is set up. Installed for all users (`ALLUSERS=1`), chook never asks for administrator rights: it says that a new version is out, and the administrator or the deployment tool installs it. Details: [updates.md](updates.md).
 
 ## Known limits
 
