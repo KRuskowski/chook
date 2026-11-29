@@ -1443,7 +1443,9 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
                           session. The user sees it in the helper's lines \
                           and can watch and message the helper by it; the \
                           other helper tools accept it in place of the \
-                          workspace name. Optional."
+                          workspace name. The same short name for the same \
+                          area of work lets the helper's own memory carry \
+                          over. Optional."
         },
         "model": {
           "type": "string",
@@ -1573,8 +1575,9 @@ fn helper_text(
        conversation. Read enough of the code to plan, then split the work \
        into independent tasks and start them in parallel. Keep tightly \
        coupled changes in one helper so that helpers do not conflict. Give \
-       each helper a stable short_name per area of work (docs, tests, api) \
-       and a self-contained task: goal, files and places, constraints, how \
+       each helper a stable short_name per area of work (docs, tests, api), \
+       under which it keeps what it learns for its later runs, and a \
+       self-contained task: goal, files and places, constraints, how \
        to check the result, what done means. Track helpers with \
        wait_agents and agent_status. Answer their open questions and send \
        follow-up work to an existing helper with message_agent instead of \
@@ -1599,7 +1602,9 @@ fn helper_text(
        their copy. After starting helpers, call wait_agents (or \
        agent_status), review each result with agent_diff, and only then \
        call request_merge, which shows the changes to the user and merges \
-       them into the project if they approve."
+       them into the project if they approve. Give each helper a stable \
+       short_name per area of work (docs, tests, api): it keeps what it \
+       learns under that name for its later runs."
     )
   };
   if repos.len() > 1 {
@@ -1687,6 +1692,7 @@ mod tests {
       "in parallel",
       "tightly coupled changes in one helper",
       "stable short_name per area of work",
+      "keeps what it learns",
       "self-contained task",
       "what done means",
       "wait_agents and agent_status",
@@ -1713,6 +1719,11 @@ mod tests {
     );
     assert!(!text.contains("orchestrator"), "{text}");
     assert!(!text.contains("message_agent"), "{text}");
+    // A helper's agent layer carries over under its short name.
+    assert!(
+      text.contains("keeps what it learns under that name"),
+      "{text}"
+    );
   }
 
   #[test]

@@ -560,8 +560,8 @@ pub struct LaunchSpec {
   pub root: PathBuf,
   /// The helper's data folder.
   pub data_dir: PathBuf,
-  /// The parent's memory folder, which the helper must be able to read
-  /// and write (it holds the database and its WAL files), if any.
+  /// The parent's memory folder (the knowledge layers), if any; the
+  /// helper writes its own layers in it and reads the shared ones.
   pub memory_dir: Option<PathBuf>,
   /// Where its stderr goes.
   pub log: PathBuf,
@@ -1823,6 +1823,12 @@ impl Supervisor {
         env.push((
           crate::memory::session::PROJECT_ENV.into(),
           self.ws().root.clone().into(),
+        ));
+        // Its agent layer: kept across its runs under its name (the short
+        // name when it has one, so `docs` stays `docs` across workspaces).
+        env.push((
+          crate::memory::session::AGENT_ENV.into(),
+          meta.display_name().to_string().into(),
         ));
       }
       None => args.push("--no-memory".into()),

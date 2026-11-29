@@ -29,17 +29,29 @@ fn preset(
       key_env: key_env.map(Into::into),
       ..KeySource::default()
     },
+    embedding_model: None,
+    embedding_dimensions: None,
   }
+}
+
+/// A preset with an embedding model (for `[memory] embeddings = {
+/// provider = ... }`; never used unless configured).
+fn with_embeddings(mut def: ProviderDef, model: &str) -> ProviderDef {
+  def.embedding_model = Some(model.into());
+  def
 }
 
 pub fn presets() -> Vec<ProviderDef> {
   vec![
-    preset(
-      "openai",
-      "https://api.openai.com/v1",
-      Some("OPENAI_API_KEY"),
-      Auth::Bearer,
-      Some("gpt-6-luna"),
+    with_embeddings(
+      preset(
+        "openai",
+        "https://api.openai.com/v1",
+        Some("OPENAI_API_KEY"),
+        Auth::Bearer,
+        Some("gpt-6-luna"),
+      ),
+      "text-embedding-3-small",
     ),
     // The Claude API in its own protocol (the Messages API): the root
     // URL, to which the client appends /v1/messages and /v1/models. API
@@ -55,19 +67,25 @@ pub fn presets() -> Vec<ProviderDef> {
       )
     },
     // `gemini-flash-latest` is moved to each new Flash release by Google.
-    preset(
-      "gemini",
-      "https://generativelanguage.googleapis.com/v1beta/openai",
-      Some("GEMINI_API_KEY"),
-      Auth::Bearer,
-      Some("gemini-flash-latest"),
+    with_embeddings(
+      preset(
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        Some("GEMINI_API_KEY"),
+        Auth::Bearer,
+        Some("gemini-flash-latest"),
+      ),
+      "gemini-embedding-001",
     ),
-    preset(
-      "mistral",
-      "https://api.mistral.ai/v1",
-      Some("MISTRAL_API_KEY"),
-      Auth::Bearer,
-      Some("mistral-small-latest"),
+    with_embeddings(
+      preset(
+        "mistral",
+        "https://api.mistral.ai/v1",
+        Some("MISTRAL_API_KEY"),
+        Auth::Bearer,
+        Some("mistral-small-latest"),
+      ),
+      "mistral-embed",
     ),
     // DeepSeek documents its base URL without /v1.
     preset(

@@ -256,7 +256,8 @@ pub struct Cli {
   pub no_memory: bool,
 
   /// The memory from the shell: `stats`, `export DIR` (a folder of
-  /// Markdown files) or `import DIR`.
+  /// Markdown files), `import DIR`, or `fetch-model` (downloads the local
+  /// model for meaning search once).
   #[arg(
     long,
     value_name = "CMD",
@@ -906,17 +907,36 @@ fn start_tools(
   {
     dim_note("helpers are not kernel-sandboxed on this system");
   }
+  // Meaning search with a provider's embeddings (opt-in): its key is
+  // fetched now, before the lock.
+  let (embedder, embed_url) = provider_embedder(&settings, provider, file);
   let lock = if settings.kernel_sandbox() {
-    let ports = (settings.network == Network::Provider)
-      .then(|| lockdown::connect_ports(&provider.url, &settings::proxy_urls()));
-    // The memory folder stays writable: SQLite keeps its WAL files next to
-    // the database. For a helper it is the parent's, outside its own data
-    // folder.
-    let memory_rw: Vec<PathBuf> = memory.dir.iter().cloned().collect();
+    let ports = (settings.network == Network::Provider).then(|| {
+      let mut ports =
+        lockdown::connect_ports(&provider.url, &settings::proxy_urls());
+      if let Some(url) = &embed_url {
+        for p in lockdown::connect_ports(url, &[]) {
+          if !ports.contains(&p) {
+            ports.push(p);
+          }
+        }
+      }
+      ports
+    });
+    // The memory: the main session may write all of it (it creates
+    // layers for projects and moves notes between them); a helper writes
+    // only its workspace and agent layers and reads the global and project
+    // layers and the local model, read-only.
+    let (memory_ro, memory_rw): (Vec<PathBuf>, Vec<PathBuf>) =
+      if helpers::is_helper() {
+        (memory.read_dirs.clone(), memory.write_dirs.clone())
+      } else {
+        (Vec::new(), memory.dir.iter().cloned().collect())
+      };
     let rules = lockdown::Rules::for_session(&root, &data)
       .with_extra(&settings.extra_read, &settings.extra_write)
-      .with_extra(&[], &memory_rw)
-      .with_connect(ports);
+      .with_extra(&memory_ro, &memory_rw)
+      .with_connect(ports.clone());
     #[cfg(not(windows))]
     let report = lockdown::restrict_with(&rules)?;
     // Returns only in the sandboxed copy, or when the session cannot be
@@ -938,8 +958,14 @@ fn start_tools(
     if warden && let Some(warning) = settings.ignored_warning() {
       dim_note(&warning);
     }
+    // Inside the sandbox now: the threads meaning search starts are
+    // confined too. The local model is downloaded only where the lock
+    // lets connections to its server through (HTTPS, port 443).
+    let download = ports.as_ref().is_none_or(|p| p.contains(&443));
+    memory.start(download, embedder);
     Lock::Applied(report)
   } else {
+    memory.start(true, embedder);
     Lock::Skipped(
       settings
         .kernel_sandbox_off()
@@ -1066,6 +1092,55 @@ fn carry(
     seal,
     read_only,
   }
+}
+
+/// The provider embedder for `[memory] embeddings = { provider = ... }`,
+/// with its URL (for the network rules); none for the local model, or
+/// when it cannot be set up (said once).
+fn provider_embedder(
+  settings: &settings::Settings,
+  active: &Provider,
+  file: &FileConfig,
+) -> (
+  Option<std::sync::Arc<dyn chook_core::memory::embed::Embedder>>,
+  Option<String>,
+) {
+  let settings::Embeddings::Provider {
+    provider,
+    model,
+    dimensions,
+  } = &settings.memory.embeddings
+  else {
+    return (None, None);
+  };
+  let loaded = match provider.as_deref() {
+    None => Ok(active.clone()),
+    Some(name) if name == active.name => Ok(active.clone()),
+    Some(name) => Provider::load(config::Overrides {
+      provider: Some(name.to_string()),
+      ..config::Overrides::default()
+    }),
+  };
+  let p = match loaded {
+    Ok(p) => p,
+    Err(e) => {
+      dim_note(&format!("meaning search off: {e:#}"));
+      return (None, None);
+    }
+  };
+  let Some(model) = model.clone().or_else(|| p.embedding_model.clone()) else {
+    dim_note(&format!(
+      "meaning search off: provider `{}` names no embedding model; set \
+       embedding_model in its section or model in [memory] embeddings",
+      p.name
+    ));
+    return (None, None);
+  };
+  let _ = file;
+  let dims = dimensions.or(p.embedding_dimensions);
+  let url = p.url.clone();
+  let e = chook_core::memory::embed::ProviderEmbedder::new(p, &model, dims);
+  (Some(std::sync::Arc::new(e)), Some(url))
 }
 
 /// `chook --login [PROVIDER]`.

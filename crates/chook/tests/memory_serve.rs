@@ -564,7 +564,7 @@ fn memory_methods_round_trip_and_fit_their_schemas() {
     .iter()
     .map(|r| r["kind"].as_str().unwrap())
     .collect();
-  assert_eq!(kinds, ["session", "project", "global"], "{list}");
+  assert_eq!(kinds, ["agent", "project", "global"], "{list}");
   let only_global = server.ok("memory/list", json!({"region": "global"}));
   fits("memory-list.json", &only_global);
   assert_eq!(only_global["facts"], json!([]));
@@ -760,10 +760,10 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
       t["function"]["parameters"]["properties"]["region"]["enum"].clone()
     })
     .unwrap();
-  assert_eq!(regions, json!(["workspace", "session"]));
+  assert_eq!(regions, json!(["workspace", "agent"]));
   let system = helper_reqs[0]["messages"][0]["content"].as_str().unwrap();
   assert!(
-    system.contains("You are a helper in a workspace"),
+    system.contains("You are a helper: you write your agent layer"),
     "{system}"
   );
   let saved = tool_result(&helper_reqs, "h_ws");

@@ -1642,7 +1642,7 @@ pub struct WorkspacePruned {
 
 // The memory.
 
-/// Where a fact lives, which decides who sees it.
+/// The knowledge layer a fact lives in, which decides who sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -1653,8 +1653,10 @@ pub enum MemoryRegionKind {
   Project,
   /// One workspace (a helper's copy of the project).
   Workspace,
-  /// This run only; deleted when the session ends.
-  Session,
+  /// One agent of the project (the main agent, or a named helper), kept
+  /// across its runs. Replaces `session` (still accepted when sent).
+  #[serde(alias = "session")]
+  Agent,
 }
 
 /// What a fact is.
@@ -1672,6 +1674,24 @@ pub enum MemoryKind {
   Reference,
   /// Anything else.
   Note,
+  /// Something to do later; see [`MemoryFact::reminder`].
+  Reminder,
+}
+
+/// What makes a fact a reminder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryReminder {
+  /// When it comes up by itself: `session`, `path:<file, folder or
+  /// glob>`, `merge` or `date:YYYY-MM-DD`; none: only listed.
+  #[serde(default)]
+  pub trigger: Option<String>,
+  /// The trigger for people: `next session`, `when src/x.rs is touched`.
+  #[serde(default)]
+  pub when: Option<String>,
+  /// RFC 3339: when it was marked done; none while open.
+  #[serde(default)]
+  pub done: Option<String>,
 }
 
 /// A fact, without its body.
@@ -1683,7 +1703,8 @@ pub struct MemoryFact {
   pub name: String,
   pub kind: MemoryKind,
   pub region: MemoryRegionKind,
-  /// `global`, `project chook`, `workspace chook-fix-readme`, `session`.
+  /// `global`, `project chook`, `workspace chook-fix-readme`, `agent
+  /// main`.
   pub region_label: String,
   /// One line that says what the fact is and when it matters.
   pub description: String,
@@ -1703,6 +1724,9 @@ pub struct MemoryFact {
   /// Replaced by a newer fact (see `memory/get`).
   #[serde(default)]
   pub superseded: bool,
+  /// For a fact of kind `reminder`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reminder: Option<MemoryReminder>,
 }
 
 /// A link between two facts, or from a fact to what it is about.
@@ -1742,7 +1766,7 @@ pub struct MemoryFactDetails {
   pub superseded_reason: Option<String>,
 }
 
-/// A region the session sees.
+/// A knowledge layer the session sees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryRegion {
@@ -1769,15 +1793,20 @@ pub struct MemoryListParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryList {
-  /// Ordered by region (workspace, session, projects, global), then name.
+  /// Ordered by layer (agent, workspace, projects, global, helpers'
+  /// agents), then name.
   pub facts: Vec<MemoryFact>,
+  /// The open reminders among them (or of every layer when `region` is
+  /// given), to show first.
+  #[serde(default)]
+  pub reminders: Vec<MemoryFact>,
   pub regions: Vec<MemoryRegion>,
   /// The memory is on; when false the lists are empty and `off` says
   /// why.
   pub enabled: bool,
   #[serde(default)]
   pub off: Option<String>,
-  /// The database file.
+  /// The memory folder.
   #[serde(default)]
   pub path: Option<String>,
 }
@@ -1809,6 +1838,8 @@ pub enum MemoryVia {
   Link,
   /// No query: among the most important and recent.
   Top,
+  /// Close in meaning to the query, without sharing its words.
+  Meaning,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1858,6 +1889,10 @@ pub struct MemoryRememberParams {
   /// What it is about: file paths, `tool:x`, `topic:x`.
   #[serde(default)]
   pub about: Option<Vec<String>>,
+  /// Makes it a reminder that comes up by itself: `session`,
+  /// `path:<file, folder or glob>`, `merge` or `date:YYYY-MM-DD`.
+  #[serde(default)]
+  pub trigger: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1900,6 +1935,9 @@ pub struct MemoryUpdateParams {
   pub kind: Option<MemoryKind>,
   #[serde(default)]
   pub importance: Option<u8>,
+  /// For a reminder: true marks it done, false opens it again.
+  #[serde(default)]
+  pub done: Option<bool>,
 }
 
 /// The fact as it is after `memory/promote` or `memory/update`, or as it

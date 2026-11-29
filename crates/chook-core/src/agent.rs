@@ -739,6 +739,39 @@ impl Agent {
   /// it is planned or written, then `✓`, `✗` or `–` (not applied). No
   /// animation runs while a change is shown and the answer is awaited.
   fn run_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    let mut out = self.run_call_inner(call, stopped);
+    if let Some(note) = self.reminder_note(call) {
+      out.push_str("\n\n");
+      out.push_str(&note);
+    }
+    out
+  }
+
+  /// Reminders the call brings up (a file they name was read or changed,
+  /// a merge, a date that came): a note for the model, each reminder
+  /// once per session.
+  fn reminder_note(&self, call: &ToolCall) -> Option<String> {
+    use memory::reminders::Event;
+    let mem = self.memory_on()?;
+    if !self.memory_readable() || memory::tools::is_memory_tool(&call.name) {
+      return None;
+    }
+    let path = requested_path(call).map(|p| {
+      let p = Path::new(&p);
+      p.strip_prefix(self.sandbox.root())
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
+    });
+    let event = match (call.name.as_str(), &path) {
+      ("request_merge", _) => Event::Merge,
+      (_, Some(p)) if Class::of_tool(&call.name).is_some() => Event::Path(p),
+      _ => Event::Tick,
+    };
+    mem.reminders_for(event)
+  }
+
+  fn run_call_inner(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
     if helpers::is_tool(&call.name) {
       return self.run_helper_call(call, stopped);
     }

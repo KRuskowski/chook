@@ -559,6 +559,60 @@ impl Client {
       .context("unexpected /key/info response")
   }
 
+  /// Vectors for `inputs` from `POST <url>/embeddings`, OpenAI's API
+  /// (which LiteLLM and the OpenAI-compatible endpoints of Gemini and
+  /// Mistral speak), in the order of `inputs`, with the usage: tokens,
+  /// and the cost when the answer or LiteLLM's header says.
+  pub async fn embeddings(
+    &self,
+    model: &str,
+    inputs: &[String],
+    dimensions: Option<u32>,
+  ) -> Result<(Vec<Vec<f32>>, crate::memory::embed::Usage)> {
+    if self.protocol == Protocol::Anthropic {
+      bail!("the Claude API has no embeddings endpoint");
+    }
+    let url = format!("{}/embeddings", self.base);
+    let mut body = json!({ "model": model, "input": inputs });
+    if let Some(d) = dimensions {
+      body["dimensions"] = d.into();
+    }
+    let resp = self
+      .send(|| self.authed(self.http.post(&url).json(&body)))
+      .await?;
+    let header_cost = header_f64(resp.headers(), "x-litellm-response-cost");
+    let v: Value = check(resp).await?.json().await?;
+    let mut data: Vec<(u64, Vec<f32>)> = Vec::new();
+    for (i, item) in v["data"].as_array().into_iter().flatten().enumerate() {
+      let index = item["index"].as_u64().unwrap_or(i as u64);
+      let vector: Vec<f32> = item["embedding"]
+        .as_array()
+        .ok_or_else(|| anyhow!("an embedding answer without vectors"))?
+        .iter()
+        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+        .collect();
+      data.push((index, vector));
+    }
+    if data.len() != inputs.len() {
+      bail!(
+        "the provider returned {} embeddings for {} texts",
+        data.len(),
+        inputs.len()
+      );
+    }
+    data.sort_by_key(|d| d.0);
+    let usage = &v["usage"];
+    let tokens = usage["prompt_tokens"]
+      .as_u64()
+      .or_else(|| usage["total_tokens"].as_u64())
+      .unwrap_or(0);
+    let cost = usage["cost"].as_f64().or(header_cost);
+    Ok((
+      data.into_iter().map(|d| d.1).collect(),
+      crate::memory::embed::Usage { tokens, cost },
+    ))
+  }
+
   /// Starts a streaming chat completion. Resolves once the gateway has
   /// answered with headers (which can take ~40 s on a cold start).
   pub async fn chat(
