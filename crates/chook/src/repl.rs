@@ -2162,7 +2162,7 @@ impl Repl {
         match scope {
           p::RewindScope::Files => "put the files back as they were",
           p::RewindScope::Conversation => "take the conversation back",
-          p::RewindScope::Both => "put the files back and the conversation",
+          p::RewindScope::Both => "put the files and the conversation back",
         }
       );
       let yes = tokio::task::block_in_place(|| {
