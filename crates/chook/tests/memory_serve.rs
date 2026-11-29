@@ -647,6 +647,103 @@ fn memory_methods_round_trip_and_fit_their_schemas() {
   assert_eq!(status["memory"]["enabled"], false);
 }
 
+#[test]
+fn memory_manager_methods_fit_their_schemas() {
+  let (url, _seen) = provider(|_| text("hi"));
+  let (_tmp, home, project) = scratch("manager", false);
+  let mut server = Server::start(&home, &project, &url, &[]);
+  for (name, description, body, kind) in [
+    (
+      "a",
+      "Signing keys are rotated yearly",
+      "see [[b]]",
+      "project",
+    ),
+    (
+      "b",
+      "The rotation is in the calendar",
+      "src/keys.rs",
+      "note",
+    ),
+    ("c", "Remember the key rotation", "", "reminder"),
+  ] {
+    server.ok(
+      "memory/remember",
+      json!({"name": name, "description": description, "body": body,
+             "kind": kind}),
+    );
+  }
+
+  let layers = server.ok("memory/layers", json!({}));
+  fits("memory-layers.json", &layers);
+  let labels: Vec<&str> = layers["layers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|l| l["label"].as_str().unwrap())
+    .collect();
+  assert_eq!(labels.len(), 3, "{layers}");
+  let project_layer = &layers["layers"][1];
+  assert_eq!(project_layer["facts"], 3);
+  assert_eq!(project_layer["open_reminders"], 1);
+  assert_eq!(layers["meaning"]["mode"], "local");
+  let global_id = layers["layers"][2]["id"].as_str().unwrap().to_string();
+
+  // The list names its layers by id; facts carry theirs.
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["regions"][1]["id"], project_layer["id"]);
+  assert_eq!(list["facts"][0]["layer"], project_layer["id"]);
+  let one = server.ok("memory/list", json!({"layer": project_layer["id"]}));
+  fits("memory-list.json", &one);
+  assert_eq!(one["facts"].as_array().unwrap().len(), 3);
+
+  // Recall says which words matched, and filters by kind.
+  let params = json!({"query": "rotated keys", "kind": "project"});
+  fits("memory-recall-params.json", &params);
+  let found = server.ok("memory/recall", params);
+  fits("memory-recall-result.json", &found);
+  let results = found["results"].as_array().unwrap();
+  assert_eq!(results.len(), 1, "{found}");
+  assert_eq!(results[0]["matched"], json!(["rotated", "keys"]));
+
+  let graph_params = json!({"limit": 10});
+  fits("memory-graph-params.json", &graph_params);
+  let graph = server.ok("memory/graph", graph_params);
+  fits("memory-graph.json", &graph);
+  let labels: Vec<&str> = graph["nodes"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|n| n["label"].as_str().unwrap())
+    .collect();
+  assert_eq!(labels, ["a", "b", "c", "src/keys.rs"]);
+  assert_eq!(
+    graph["edges"][0],
+    json!({"from": 0, "to": 1, "rel": "relates"})
+  );
+
+  let params = json!({"names": ["a", "@1/nope"], "layer": global_id});
+  fits("memory-move-params.json", &params);
+  let moved = server.ok("memory/move", params);
+  fits("memory-bulk-result.json", &moved);
+  assert_eq!(moved["done"][0]["region"], "global");
+  assert_eq!(moved["failed"][0]["name"], "@1/nope");
+  let moved = server.ok("memory/move", json!({"names": ["b"], "to": "agent"}));
+  assert_eq!(moved["done"][0]["region"], "agent");
+  let bad =
+    server.call("memory/move", json!({"names": ["b"]}), &mut Vec::new());
+  assert_eq!(bad["error"]["code"], -32000, "{bad}");
+
+  let params = json!({"names": ["global/a", "agent/b", "zzz"]});
+  fits("memory-names-params.json", &params);
+  let gone = server.ok("memory/forget_many", params);
+  fits("memory-bulk-result.json", &gone);
+  assert_eq!(gone["done"].as_array().unwrap().len(), 2);
+  assert_eq!(gone["failed"][0]["name"], "zzz");
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["facts"].as_array().unwrap().len(), 1);
+}
+
 const HELPER_TASK: &str = "HELPER: in calc.py make add return a + b";
 const SECOND_TASK: &str = "SECOND: look around and take notes";
 
@@ -713,7 +810,10 @@ fn helper_lock(home: &Path, workspace: &str) -> String {
   log
     .lines()
     .find(|l| l.starts_with("agent mode"))
-    .and_then(|l| l.split(" · ").find(|p| p.starts_with("Landlock")))
+    .and_then(|l| {
+      l.split(" · ")
+        .find(|p| p.starts_with("Landlock") || p.starts_with("AppContainer"))
+    })
     .unwrap_or("")
     .to_string()
 }
@@ -783,7 +883,14 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
     tool_result(&helper_reqs, "h_edit")
   );
   let lock = helper_lock(&home, "project-fix-add");
-  assert!(lock.starts_with("Landlock"), "{lock:?}");
+  // The helper says how it is locked in: Landlock on Linux, an
+  // AppContainer on Windows.
+  let kind = if cfg!(windows) {
+    "AppContainer"
+  } else {
+    "Landlock"
+  };
+  assert!(lock.starts_with(kind), "{lock:?}");
   if landlock_available() {
     assert!(lock.contains("fully enforced"), "{lock}");
   }
@@ -846,8 +953,11 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
     notes.contains("Kept 1 memory note of `project-fix-add` for every project"),
     "{merged}"
   );
+  // (Git for Windows checks files out with CRLF by default.)
   assert_eq!(
-    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    std::fs::read_to_string(project.join("calc.py"))
+      .unwrap()
+      .replace("\r\n", "\n"),
     "def add(a, b):\n  return a + b\n"
   );
   let list = server.ok("memory/list", json!({}));
@@ -889,4 +999,125 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
       "project-fix-add".to_string()
     )]
   );
+}
+
+/// `chook ARGS` in `project` with the scratch home; stdout, stderr and
+/// whether it succeeded.
+fn chook_cli(
+  home: &Path,
+  project: &Path,
+  args: &[&str],
+) -> (String, String, bool) {
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+  cmd.args(args).env_clear().current_dir(project);
+  for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+    if let Some(v) = std::env::var_os(var) {
+      cmd.env(var, v);
+    }
+  }
+  let out = cmd
+    .env("HOME", home)
+    .env("USERPROFILE", home)
+    .env("APPDATA", home.join("appdata"))
+    .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+    .env("XDG_DATA_HOME", home.join("xdg-data"))
+    .env("CHOOK_DATA_DIR", home.join("data"))
+    .env("CHOOK_CONFIG", home.join("config.toml"))
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+  (
+    String::from_utf8_lossy(&out.stdout).into_owned(),
+    String::from_utf8_lossy(&out.stderr).into_owned(),
+    out.status.success(),
+  )
+}
+
+#[test]
+fn chook_memory_from_the_shell() {
+  let (url, _seen) = provider(|_| text("hi"));
+  let (_tmp, home, project) = scratch("cli", false);
+  let mut server = Server::start(&home, &project, &url, &[]);
+  server.ok(
+    "memory/remember",
+    json!({"name": "uses-tabs", "description": "Python is indented with \
+           tabs here", "kind": "project", "importance": 2}),
+  );
+  drop(server);
+
+  // Piped: one tab-separated line per fact, no colours.
+  let (out, err, ok) = chook_cli(&home, &project, &["memory", "list"]);
+  assert!(ok, "{err}");
+  assert_eq!(
+    out,
+    "project project\tuses-tabs\tproject\t2\tPython is indented with tabs \
+     here\n"
+  );
+  assert!(!out.contains('\u{1b}'));
+  let (out, _, ok) =
+    chook_cli(&home, &project, &["memory", "search", "indent", "python"]);
+  assert!(ok);
+  assert!(out.contains("\tuses-tabs\tmatched words\t"), "{out}");
+  let (out, _, ok) = chook_cli(&home, &project, &["memory", "stats", "--json"]);
+  assert!(ok);
+  let v: Value = serde_json::from_str(&out).unwrap();
+  fits("memory-layers.json", &v);
+  // Elsewhere, this project's facts are not listed; --project finds them.
+  let (out, _, _) = chook_cli(&home, &home, &["memory", "list"]);
+  assert_eq!(out, "");
+  let dir = project.display().to_string();
+  let (out, _, _) =
+    chook_cli(&home, &home, &["memory", "list", "--project", &dir]);
+  assert!(out.contains("uses-tabs"));
+  // A saved project of several folders keeps its memory under its name;
+  // --project NAME finds it.
+  let api = home.join("api");
+  std::fs::create_dir_all(&api).unwrap();
+  std::fs::create_dir_all(home.join("projects")).unwrap();
+  std::fs::write(
+    home.join("projects").join("shop.toml"),
+    format!(
+      "folders = [{{ path = {:?}, name = \"api\" }}]\n",
+      api.display().to_string()
+    ),
+  )
+  .unwrap();
+  chook_core::projects::register_named(&api, "shop");
+  let ctx = chook_core::memory::session::context_for(&api);
+  let mut shop = Memory::open(
+    &home.join("data/memory"),
+    &ctx,
+    chook_core::memory::MemoryAccess::main(),
+    "main",
+  )
+  .unwrap();
+  shop
+    .remember(chook_core::memory::RememberInput {
+      name: "shop-uses-postgres".into(),
+      description: "The shop keeps its orders in PostgreSQL".into(),
+      ..Default::default()
+    })
+    .unwrap();
+  drop(shop);
+  let (out, err, ok) =
+    chook_cli(&home, &home, &["memory", "list", "--project", "shop"]);
+  assert!(ok, "{err}");
+  assert!(out.contains("project shop\tshop-uses-postgres"), "{out}");
+  let (out, _, _) = chook_cli(&home, &api, &["memory", "list"]);
+  assert!(
+    !out.contains("shop-uses-postgres"),
+    "the folder alone: {out}"
+  );
+  // Forgetting without a terminal needs --yes.
+  let (_, err, ok) =
+    chook_cli(&home, &project, &["memory", "forget", "uses-tabs"]);
+  assert!(!ok && err.contains("--yes"), "{err}");
+  // The old form still works.
+  let (out, err, ok) = chook_cli(&home, &project, &["--memory", "stats"]);
+  assert!(ok, "{err}");
+  assert!(out.contains("project project\t1\t"), "{out}");
+  let (out, _, ok) =
+    chook_cli(&home, &project, &["memory", "forget", "--yes", "uses-tabs"]);
+  assert!(ok);
+  assert_eq!(out, "forgot [uses-tabs] (project project)\n");
 }

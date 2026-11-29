@@ -45,25 +45,30 @@ use gloomy_core::{
 };
 
 use crate::model::{
-  ApprovalStage, Dialog, Incoming, MODES, Model, Tab, WorkspaceStage,
+  ApprovalStage, Dialog, FolderChange, Incoming, MODES, Model, Tab,
+  WorkspaceStage,
 };
 use crate::motion;
+use crate::projects::{self, Launch, SavedProject};
 use crate::start::Settings;
 pub use crate::start::TabsMode;
 use crate::transcript::{Entry, Transcript};
+use crate::view::memory::MEM_SEARCH_ID;
 use crate::view::{
-  self, APPROVAL_ID, COMPOSER_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
-  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID, STATUS_ID,
-  WS_FIELD_ID,
+  self, APPROVAL_ID, COMPOSER_ID, FOLDER_ID, HELPER_NAME_ID, LIST_ID,
+  MEM_BODY_ID, MEM_DESC_ID, MEM_NAME_ID, PATH_ID, PROJECT_NAME_ID, REASON_ID,
+  RENAME_ID, STATUS_ID, WS_FIELD_ID,
 };
 
 mod attach;
 mod editor;
 mod instructions;
+mod memory;
 mod sessions;
 
 pub use attach::GlueRequest;
 pub use editor::EditorState;
+pub use memory::MemDrag;
 pub use sessions::TabInfo;
 
 /// Which screen is up.
@@ -116,7 +121,18 @@ pub struct App {
   pub rename: String,
   pub helper_name: String,
   pub path_input: String,
-  /// The note form's fields in the memory panel.
+  /// The memory view's search box.
+  pub mem_search: String,
+  /// A card pressed in the memory view: its note, where, with which
+  /// modifiers (a click or the start of a drag).
+  mem_press: Option<(String, Vec2, Modifiers)>,
+  /// A card being dragged to another layer.
+  mem_drag: Option<MemDrag>,
+  /// The memory graph's layout, settling.
+  mem_layout: Option<crate::memgraph::Layout>,
+  /// Notes that just moved, sliding into their column.
+  mem_arriving: HashSet<String>,
+  /// The note form's fields in the memory view.
   pub mem_name: String,
   pub mem_desc: String,
   pub mem_body: String,
@@ -131,8 +147,14 @@ pub struct App {
   pub tooltips: Tooltips,
   /// The right-click menu, while open.
   pub menu: Option<ContextMenu>,
-  /// A folder the user chose; the window glue starts chook there.
-  pub open_request: Option<PathBuf>,
+  /// A folder or project the user chose; the window glue starts chook
+  /// so.
+  pub open_request: Option<Launch>,
+  /// How this session's chook was started (for a restart).
+  pub launch: Option<Launch>,
+  /// The folders popover's path field and its read-only switch.
+  pub folder_input: String,
+  pub folder_read_only: bool,
   /// The user went back to the folder choice; the glue stops chook.
   pub close_request: bool,
   /// The animations. Views read them while building, hence the cell.
@@ -187,6 +209,17 @@ pub struct App {
   confirm_close: Option<u64>,
   /// The sidebar's width when a drag of its edge began, and where.
   sidebar_drag: Option<(f32, f32)>,
+  /// The user's saved projects, for the start screen; the glue lists
+  /// them with chook when `projects_stale` is set.
+  pub projects: Vec<SavedProject>,
+  pub projects_stale: bool,
+  /// `chook project ...` commands for the glue to run: the session that
+  /// asked, the arguments, and what to open when it worked.
+  pub project_ops: Vec<(u64, Vec<String>, Option<Launch>)>,
+  /// The folders of a new project being put together on the start
+  /// screen (path, read-only), and its name.
+  pub new_project: Vec<(PathBuf, bool)>,
+  pub project_name: String,
   /// The text the toasts of a parked session start with, while it takes
   /// in lines.
   toast_prefix: Option<String>,
@@ -284,6 +317,14 @@ impl App {
       helper_name: String::new(),
       path_input: String::new(),
       open_request: None,
+      mem_search: String::new(),
+      mem_press: None,
+      mem_drag: None,
+      mem_layout: None,
+      mem_arriving: HashSet::new(),
+      launch: None,
+      folder_input: String::new(),
+      folder_read_only: false,
       mem_name: String::new(),
       mem_desc: String::new(),
       mem_body: String::new(),
@@ -317,6 +358,11 @@ impl App {
       confirm_close: None,
       sidebar_drag: None,
       toast_prefix: None,
+      projects: Vec::new(),
+      projects_stale: true,
+      project_ops: Vec::new(),
+      new_project: Vec::new(),
+      project_name: String::new(),
       drafts: Vec::new(),
       glue: Vec::new(),
       drop_hover: false,
@@ -409,6 +455,10 @@ impl App {
     if let Some(text) = self.model.composer_refill.take() {
       self.composer = text;
     }
+    if let Some((change, changed)) = self.model.restart.take() {
+      self.popover_anchor = None;
+      self.restart_with_folders(change, changed.restart);
+    }
     self.refill_files();
     self.instructions_fill();
     // The first helper of the session brings the sidebar out.
@@ -458,6 +508,7 @@ impl App {
     if let Some(o) = &mut self.overlay {
       moving |= gloomy_core::tick(o, dt);
     }
+    moving |= self.memory_frame();
     self.rebuild();
     moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
   }
@@ -467,6 +518,7 @@ impl App {
   pub fn settle(&mut self) {
     self.anim.get_mut().settle();
     self.toasts.settle();
+    self.memory_settle();
     self.rebuild();
   }
 
@@ -557,6 +609,7 @@ impl App {
   pub fn rebuild(&mut self) {
     self.harvest();
     self.track_motion();
+    self.memory_track();
     self.effects.get_mut().clear();
     for piece in view::status_pieces(&self.model, &self.theme) {
       if let (Some(action), Some(tip)) = (piece.action, piece.tip) {
@@ -681,6 +734,11 @@ impl App {
   /// card of the approval on show and the "working" row.
   fn transcript(&mut self) -> Widget {
     let tab = self.model.tab.clone();
+    if self.model.memory().is_some() {
+      // The memory view takes the conversation's place.
+      self.list_tab = None;
+      return view::memory::memory_page(self);
+    }
     if let Tab::Workspace(_) = tab {
       // A workspace has no conversation: its view.
       self.list_tab = None;
@@ -858,6 +916,7 @@ impl App {
     } else if let Some((body, width, placement)) = view::popover(self) {
       let fallback = match &self.model.dialog {
         Some(Dialog::Sessions { .. }) => "sessions",
+        Some(Dialog::Folders) => "folders",
         Some(Dialog::Effort) => "status:effort",
         Some(Dialog::Mode { .. }) => "status:mode",
         _ => "status:model",
@@ -897,6 +956,9 @@ impl App {
     if let Some(menu) = &self.menu {
       layers.push(menu.layer(size, &theme));
     }
+    if let Some(ghost) = view::memory::drag_ghost(self) {
+      layers.push(ghost);
+    }
     view::stack(layers, size)
   }
 
@@ -922,6 +984,10 @@ impl App {
       );
     }
     if self.screen == Screen::Session && self.model.ready() {
+      items.push(
+        MenuItem::new(format!("{}  Memory", ui_icon::Brain), "memory")
+          .with_keys("Ctrl+Shift+M"),
+      );
       items.push(
         MenuItem::new(
           format!("{}  Instructions", ui_icon::NotebookPen),
@@ -1030,6 +1096,7 @@ impl App {
             | Dialog::Effort
             | Dialog::Mode { .. }
             | Dialog::Sessions { .. }
+            | Dialog::Folders
         )
       )
   }
@@ -1103,7 +1170,16 @@ impl App {
         self.shortcut(&action);
         return;
       }
-      self.interaction.focused_id = Some(PATH_ID.into());
+      // Tab completes the folder being typed.
+      if key == Some(Key::Tab) && !self.focus_is(PROJECT_NAME_ID) {
+        if let Some(done) = projects::complete_dir(&self.path_input) {
+          self.path_input = done;
+        }
+        return;
+      }
+      if !self.focus_is(PROJECT_NAME_ID) || self.new_project.is_empty() {
+        self.interaction.focused_id = Some(PATH_ID.into());
+      }
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
       self.text_events();
       return;
@@ -1130,6 +1206,18 @@ impl App {
       self.interaction.focused_id = Some(HELPER_NAME_ID.into());
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
       self.text_events();
+      return;
+    }
+    if self.model.memory().is_some() {
+      // The app's own keys still work (but Esc is the view's).
+      if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string)
+        && action != "escape"
+        && !action.starts_with("instructions-")
+      {
+        self.shortcut(&action);
+        return;
+      }
+      self.memory_key(ev, clip);
       return;
     }
     if self.panel_open() && !self.focus_is(COMPOSER_ID) {
@@ -1303,6 +1391,13 @@ impl App {
           _ => {}
         }
       }
+      Some(Dialog::Folders) => {
+        if let Some(o) = self.overlay.as_mut() {
+          self.interaction.focused_id = Some(FOLDER_ID.into());
+          handle_input_event(o, &mut self.interaction, ev, clip);
+          self.text_events();
+        }
+      }
       Some(Dialog::Sessions { .. }) => {
         let renaming = self.focus_is(RENAME_ID);
         match key {
@@ -1340,25 +1435,8 @@ impl App {
     }
     let key = plain_key(ev);
     if key == Some(Key::Escape) {
-      if self.model.memory_form().is_some() {
-        // Out of the note form, back to the list.
-        self.model.memory_cancel_edit();
-        return;
-      }
       self.model.close_dialog();
       self.interaction.focused_id = Some(COMPOSER_ID.into());
-      return;
-    }
-    match &self.model.dialog {
-      Some(Dialog::Memory(_)) if self.model.memory_form().is_some() => {
-        self.memory_form_key(ev, clip)
-      }
-      Some(Dialog::Memory(_)) => match key {
-        Some(Key::Up) => self.model.memory_move(-1),
-        Some(Key::Down) => self.model.memory_move(1),
-        _ => {}
-      },
-      _ => {}
     }
   }
 
@@ -1380,10 +1458,7 @@ impl App {
         self.open_popover("sessions", |m| m.open_sessions());
       }
       "new" => self.model.new_session(),
-      "memory" => {
-        self.interaction.focused_id = None;
-        self.model.open_memory();
-      }
+      "memory" => self.toggle_memory(),
       "instructions" => self.open_instructions(),
       "instructions-save" | "instructions-preview" => {
         let verb = action.replace("instructions-", "instr-");
@@ -1425,6 +1500,9 @@ impl App {
 
   /// Shows `tab` in the main view.
   pub fn select_target(&mut self, tab: Tab) {
+    if self.model.memory().is_some() {
+      self.model.close_dialog();
+    }
     self.model.select(tab);
     if self.popover_open() {
       self.close_popover();
@@ -1536,12 +1614,14 @@ impl App {
           COMPOSER_ID => self.composer = text,
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
-          MEM_NAME_ID => self.mem_name = text,
           WS_FIELD_ID => self.ws_text = text,
-          MEM_DESC_ID => self.mem_desc = text,
-          MEM_BODY_ID => self.mem_body = text,
+          MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
+            self.memory_text(&id, text, false)
+          }
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
+          FOLDER_ID => self.folder_input = text,
+          PROJECT_NAME_ID => self.project_name = text,
           view::instructions::INSTR_ID => self.instr_text = text,
           view::editor::EDITOR_ID => {
             if let Some(e) = &mut self.editor {
@@ -1571,17 +1651,8 @@ impl App {
               self.ws_text.clear();
             }
           }
-          MEM_NAME_ID => {
-            self.mem_name = text;
-            self.interaction.focused_id = Some(MEM_DESC_ID.into());
-          }
-          MEM_DESC_ID => {
-            self.mem_desc = text;
-            self.interaction.focused_id = Some(MEM_BODY_ID.into());
-          }
-          MEM_BODY_ID => {
-            self.mem_body = text;
-            self.save_note();
+          MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
+            self.memory_text(&id, text, true)
           }
           PATH_ID => self.open(Path::new(text.trim())),
           _ => {}
@@ -1609,41 +1680,6 @@ impl App {
       Tab::Helper(name) => self.model.helper_cancel(&name),
       Tab::Workspace(_) => {}
     }
-  }
-
-  /// Keys of the memory panel's note form: Tab moves between the
-  /// fields, the rest goes to the focused one.
-  fn memory_form_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
-    let fields: &[&str] =
-      if self.model.memory_form().is_some_and(|e| e.name.is_none()) {
-        &[MEM_NAME_ID, MEM_DESC_ID, MEM_BODY_ID]
-      } else {
-        &[MEM_DESC_ID, MEM_BODY_ID]
-      };
-    let at = fields
-      .iter()
-      .position(|f| self.interaction.focused_id.as_deref() == Some(*f));
-    if let InputEvent::Key {
-      key: Key::Tab,
-      mods,
-      ..
-    } = ev
-    {
-      let n = fields.len();
-      let i = at.unwrap_or(0);
-      let next = if mods.shift {
-        (i + n - 1) % n
-      } else {
-        (i + 1) % n
-      };
-      self.interaction.focused_id = Some(fields[next].into());
-      return;
-    }
-    if at.is_none() {
-      self.interaction.focused_id = Some(fields[0].into());
-    }
-    handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
-    self.text_events();
   }
 
   /// Asks before an action on the workspace on show: a confirmation
@@ -1686,27 +1722,132 @@ impl App {
     })
   }
 
-  fn save_note(&mut self) {
-    let (name, desc, body) = (
-      self.mem_name.clone(),
-      self.mem_desc.clone(),
-      self.mem_body.clone(),
-    );
-    if self.model.memory_save(&name, &desc, &body) {
-      self.mem_name.clear();
-      self.mem_desc.clear();
-      self.mem_body.clear();
-    }
-  }
-
   /// Asks the glue to start chook in `dir`, if it is a folder.
   pub fn open(&mut self, dir: &Path) {
     let dir = expand_home(dir);
     if dir.is_dir() {
-      self.open_request = Some(dir);
-    } else if let Screen::Choose { error, .. } = &mut self.screen {
-      *error = Some(format!("not a folder: {}", dir.display()));
+      self.open_request = Some(Launch::folder(&dir));
+    } else {
+      self.choose_error(format!("not a folder: {}", dir.display()));
     }
+  }
+
+  /// Shows `why` on the start screen.
+  fn choose_error(&mut self, why: String) {
+    if let Screen::Choose { error, .. } = &mut self.screen {
+      *error = Some(why);
+    }
+  }
+
+  /// Asks the glue to open the saved project at `i` of the list.
+  pub fn open_project(&mut self, i: usize) {
+    let Some(p) = self.projects.get(i) else {
+      return;
+    };
+    match p.first_dir() {
+      Some(dir) => self.open_request = Some(Launch::project(&p.name, &dir)),
+      None => self.choose_error(format!("project {} has no folder", p.name)),
+    }
+  }
+
+  /// The typed path joins the new project's folders.
+  fn pick_for_project(&mut self) {
+    let typed = self.path_input.trim().to_string();
+    if typed.is_empty() {
+      self.choose_error("type a folder first, then add it".into());
+      return;
+    }
+    let dir = expand_home(Path::new(&typed));
+    if !dir.is_dir() {
+      self.choose_error(format!("not a folder: {}", dir.display()));
+      return;
+    }
+    if self.new_project.iter().any(|(d, _)| *d == dir) {
+      self.choose_error(format!("{} is in the list already", dir.display()));
+      return;
+    }
+    self.new_project.push((dir, false));
+    self.path_input.clear();
+    if let Screen::Choose { error, .. } = &mut self.screen {
+      *error = None;
+    }
+  }
+
+  /// Makes the new project with chook and opens it.
+  fn create_project(&mut self) {
+    let name = self.project_name.trim().to_string();
+    if self.new_project.is_empty() {
+      self.choose_error("add a folder to the project first".into());
+      return;
+    }
+    if name.is_empty() {
+      self.choose_error("give the project a name".into());
+      return;
+    }
+    let args = projects::new_project_args(&name, &self.new_project);
+    let first = self.new_project[0].0.clone();
+    let then = Launch::project(&name, &first);
+    self.project_ops.push((self.session_id, args, Some(then)));
+    self.new_project.clear();
+    self.project_name.clear();
+    self.projects_stale = true;
+  }
+
+  /// A `chook project` command of this session failed.
+  pub fn project_failed(&mut self, why: String) {
+    if matches!(self.screen, Screen::Choose { .. }) {
+      self.choose_error(why);
+    } else {
+      self.toasts.push(
+        format!("{}  {why}", ui_icon::TriangleAlert),
+        ToastKind::Warning,
+        8.0,
+      );
+    }
+  }
+
+  /// Adds the folders popover's path to the session.
+  fn add_folder(&mut self) {
+    let typed = self.folder_input.trim().to_string();
+    if typed.is_empty() {
+      return;
+    }
+    let path = expand_home(Path::new(&typed));
+    let path = std::path::absolute(&path).unwrap_or(path);
+    if self
+      .model
+      .folders_add(&path.to_string_lossy(), self.folder_read_only)
+    {
+      self.folder_input.clear();
+      self.folder_read_only = false;
+    }
+  }
+
+  /// The engine accepted a change of folders: save it to the project,
+  /// when the session is one, and start chook again with it.
+  fn restart_with_folders(&mut self, change: FolderChange, restart: String) {
+    let launch = self
+      .launch
+      .clone()
+      .or_else(|| self.dir.as_deref().map(Launch::folder));
+    let Some(launch) = launch else {
+      return;
+    };
+    if let Some(name) = launch.project_name().map(str::to_string) {
+      let args = match change {
+        FolderChange::Add(path, read_only) => {
+          let mut a = vec!["add".to_string(), name, path];
+          if read_only {
+            a.push("--read-only".into());
+          }
+          a
+        }
+        FolderChange::Remove(folder) => vec!["rm".to_string(), name, folder],
+      };
+      self.project_ops.push((self.session_id, args, None));
+      self.projects_stale = true;
+    }
+    self.open_request = Some(launch.restarted(&restart));
   }
 
   /// A click on something that reported `action`. Returns whether it
@@ -1726,6 +1867,9 @@ impl App {
       Tab::Main | Tab::Workspace(_) => None,
     };
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+    if verb.starts_with("mem") && self.memory_click(verb, arg) {
+      return true;
+    }
     match (verb, arg) {
       ("modal", "scrim") if self.editor.is_some() => {
         self.close_editor(false, false)
@@ -1867,39 +2011,8 @@ impl App {
           self.ws_text.clear();
         }
       }
-      ("mem", i) => {
-        self.interaction.focused_id = None;
-        self.model.memory_select(arg_index(i));
-      }
       (verb, arg) if verb.starts_with("instr-") => {
         self.instructions_click(verb, arg)
-      }
-      ("mem-forget", _) => self.model.memory_forget(),
-      ("mem-new", _) => {
-        self.mem_name.clear();
-        self.mem_desc.clear();
-        self.mem_body.clear();
-        self.model.memory_new();
-        self.interaction.focused_id = Some(MEM_NAME_ID.into());
-      }
-      ("mem-edit", _) => {
-        if let Some((desc, body)) = self.model.memory_edit() {
-          self.mem_desc = desc;
-          self.mem_body = body;
-          self.interaction.focused_id = Some(MEM_DESC_ID.into());
-        }
-      }
-      ("mem-save", _) => self.save_note(),
-      ("mem-cancel", _) => self.model.memory_cancel_edit(),
-      ("mem-imp", n) => {
-        if let Ok(n) = n.parse() {
-          self.model.memory_set_importance(n);
-        }
-      }
-      ("mem-kind", k) => {
-        if let Ok(k) = serde_json::from_value(serde_json::json!(k)) {
-          self.model.memory_set_kind(k);
-        }
       }
       ("status", what) => match what {
         "model" => self.open_popover(action, |m| m.open_models()),
@@ -1909,14 +2022,6 @@ impl App {
         // The others only explain themselves in a tooltip.
         _ => {}
       },
-      ("mem-done", _) => self.model.memory_done(true),
-      ("mem-reopen", _) => self.model.memory_done(false),
-      ("mem-project", _) => self
-        .model
-        .memory_promote(chook_protocol::MemoryRegionKind::Project),
-      ("mem-global", _) => self
-        .model
-        .memory_promote(chook_protocol::MemoryRegionKind::Global),
       ("choice", i) => {
         self.model.approval_pick(arg_index(i));
       }
@@ -2035,7 +2140,45 @@ impl App {
         }
       }
       ("choose", _) => self.close_request = true,
-      ("reopen", _) => self.open_request = self.dir.clone(),
+      ("reopen", _) => {
+        self.open_request = self
+          .launch
+          .clone()
+          .or_else(|| self.dir.as_deref().map(Launch::folder));
+      }
+      ("project", i) => self.open_project(arg_index(i)),
+      ("project-pick", _) => self.pick_for_project(),
+      ("project-unpick", i) => {
+        let i = arg_index(i);
+        if i < self.new_project.len() {
+          self.new_project.remove(i);
+        }
+      }
+      ("project-ro", i) => {
+        if let Some(f) = self.new_project.get_mut(arg_index(i)) {
+          f.1 = !f.1;
+        }
+      }
+      ("project-create", _) => self.create_project(),
+      ("project-open", _) => {
+        if let Some(l) = Launch::folders(&self.new_project) {
+          self.new_project.clear();
+          self.open_request = Some(l);
+        }
+      }
+      ("folders", _) => self.open_popover("folders", |m| m.open_folders()),
+      ("folder-add", _) => self.add_folder(),
+      ("folder-ro", _) => self.folder_read_only = !self.folder_read_only,
+      ("folder-remove", i) => {
+        let name = self
+          .model
+          .folders()
+          .get(arg_index(i))
+          .map(|f| f.name.clone());
+        if let Some(name) = name {
+          self.model.folders_remove(&name);
+        }
+      }
       ("recent", i) => {
         let dir = match &self.screen {
           Screen::Choose { recent, .. } => recent.get(arg_index(i)).cloned(),
@@ -2122,6 +2265,9 @@ impl App {
       self.settings.sidebar_width = w.round();
       return;
     }
+    if self.memory_drag_move(pos) {
+      return;
+    }
     let hit = self.hit(pos);
     self.tooltips.hover(hit.as_deref(), pos, Instant::now());
     // Dragging along the effort meter sets the effort under the pointer.
@@ -2173,6 +2319,11 @@ impl App {
       );
       return;
     }
+    if let Some(action) = self.hit(pos)
+      && self.memory_press(&action, pos, mods)
+    {
+      return;
+    }
     if self.hit(pos).as_deref() == Some("sidebar:resize") {
       // Dragging the sidebar's edge changes its width.
       self.sidebar_drag = Some((pos.x, self.settings.sidebar_width));
@@ -2206,6 +2357,10 @@ impl App {
     self.interaction.set_pressed(false);
     if self.sidebar_drag.take().is_some() {
       self.settings_changed = true;
+      return;
+    }
+    if self.memory_release(pos) {
+      self.sync_asked();
       return;
     }
     let mut interaction = std::mem::take(&mut self.interaction);
@@ -2327,11 +2482,18 @@ fn static_tooltips_base() -> Tooltips {
     ("ws-confirm", "Go ahead <kbd>Enter</kbd>"),
     ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),
-    ("mem-forget", "Delete this note"),
-    ("mem-done", "Mark this reminder done"),
-    ("mem-reopen", "This reminder is not done after all"),
-    ("mem-project", "Keep this note for the whole project"),
-    ("mem-global", "Keep this note for every project"),
+    ("mem-forget", "Forget: delete for good <kbd>Del</kbd>"),
+    (
+      "mem-mode:layers",
+      "The layers side by side; drag a note to another one",
+    ),
+    (
+      "mem-mode:graph",
+      "How the notes link to each other and to files",
+    ),
+    ("memory-close", "Back to the conversation <kbd>Esc</kbd>"),
+    ("mem-untick", "Untick every note"),
+    ("mem-unselect", "Close the note <kbd>Esc</kbd>"),
     ("rename-helper", "Rename <kbd>Enter</kbd>"),
     ("rename-helper:cancel", "Keep the name <kbd>Esc</kbd>"),
   ] {

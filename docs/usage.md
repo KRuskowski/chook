@@ -123,7 +123,7 @@ chook --mode ask "tidy up the README"
 chook --chat "just a question"
 ```
 
-The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
+The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`, or the folders of a project: `-P NAME`, `--add-dir DIR`, see [projects.md](projects.md)). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
 
 | Mode | What the model may do |
 |------|-----------------------|
@@ -181,7 +181,7 @@ chook "why does the build fail on stable?"     # a later session knows
 
 chook keeps two kinds of memory. **Instruction files** are yours to write: `CHOOK.md` next to the config file applies to every session, `CHOOK.md` at the top of a project to that project (marked as coming from the repository, so it cannot override you). `/instructions` lists them and `/instructions global` or `/instructions project` edits one in your editor; the desktop app has an Instructions panel. **Remembered facts** are saved by the model with a `remember` tool when you state a preference, correct it, or a decision is made, and found again with `recall`; every session starts with a short index of them. Facts are kept per project, globally (only what applies everywhere), per helper workspace and for the current session.
 
-`/memory` in the chat lists the facts by region, searches them, shows one with its links, and forgets it, moves it to the project or to global, or changes its importance. `chook --memory stats|export DIR|import DIR` works from the shell; an export is a folder of Markdown files. `plan` mode and a `deny = ["memory:write"]` rule keep the model from changing the memory, `--no-memory` starts without any of it, and anything that looks like a password, key or token is refused. Everything stays in `memory/` in chook's data folder, on your computer; facts reach your provider only as part of a conversation.
+`/memory` in the chat lists the facts by layer, searches them, shows one with its links, and forgets it, moves it to another layer, or changes its importance. `chook memory search|list|show|forget|promote|demote|edit|reminders|done|stats|export|import` does the same from the shell, and the desktop app has a memory view with the layers side by side, drag and drop and a graph of the links; an export is a folder of Markdown files. `plan` mode and a `deny = ["memory:write"]` rule keep the model from changing the memory, `--no-memory` starts without any of it, and anything that looks like a password, key or token is refused. Everything stays in `memory/` in chook's data folder, on your computer; facts reach your provider only as part of a conversation.
 
 Details: [docs/memory.md](memory.md).
 

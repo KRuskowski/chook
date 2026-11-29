@@ -253,13 +253,15 @@ impl Director {
   /// serve`: starts a scripted engine for each chosen folder, ends
   /// those of closed tabs, moves lines both ways.
   fn exchange(&mut self) {
-    for (id, dir) in self.app.take_open_requests() {
+    for (id, launch) in self.app.take_open_requests() {
       // The folder as the user knows it, `~/projects/coop`.
-      let shown = match dir.strip_prefix(&self.home) {
+      let shown = match launch.dir.strip_prefix(&self.home) {
         Ok(rest) => Path::new("~").join(rest),
-        Err(_) => dir,
+        Err(_) => launch.dir.clone(),
       };
-      self.app.session_started(id, &shown);
+      self
+        .app
+        .session_started(id, &chook_gui::projects::Launch::folder(&shown));
       quiet(&mut self.app);
       let root = shown.to_string_lossy().into_owned();
       // The second session's answers come quicker: the film is short.

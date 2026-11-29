@@ -29,6 +29,11 @@
             "null"
           ]
         },
+        "layer": {
+          "default": "",
+          "description": "The id of its layer (see [`MemoryRegion::id`]); `@<layer>/<name>`\nnames this fact exactly, wherever a name is taken.",
+          "type": "string"
+        },
         "name": {
           "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
           "type": "string"
@@ -127,6 +132,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "helper": {
+          "default": false,
+          "description": "A helper's agent layer: the main agent may look at it and move\nnotes out of it, not into it.",
+          "type": "boolean"
+        },
+        "id": {
+          "default": "",
+          "description": "Its id: several layers of a kind may be visible (the projects of a\nworkspace, the helpers' agent layers).",
+          "type": "string"
         },
         "kind": {
           "$ref": "#/$defs/MemoryRegionKind"

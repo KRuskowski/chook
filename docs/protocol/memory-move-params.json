@@ -1,0 +1,64 @@
+{
+  "$defs": {
+    "MemoryRegionKind": {
+      "description": "The knowledge layer a fact lives in, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "One agent of the project (the main agent, or a named helper), kept\nacross its runs. Replaces `session` (still accepted when sent).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "layer": {
+      "default": null,
+      "description": "The layer to move them to (its [`MemoryRegion::id`]).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "names": {
+      "description": "The facts: `name`, `region/name` or `@<layer>/name`.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Or the session's layer of this kind (when `layer` is not given)."
+    }
+  },
+  "required": [
+    "names"
+  ],
+  "title": "MemoryMoveParams",
+  "type": "object"
+}

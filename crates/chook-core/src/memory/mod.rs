@@ -90,6 +90,7 @@ pub mod engine;
 pub mod export;
 pub mod instructions;
 pub mod layers;
+pub mod manage;
 pub mod migrate;
 pub mod muninn_store;
 pub mod project;
@@ -102,12 +103,15 @@ pub mod tools;
 pub mod types;
 
 #[cfg(test)]
+mod recall_quality;
+#[cfg(test)]
 mod tests;
 
 pub use engine::{
   DB_FILE, DIR_ENV, DIR_NAME, Fact, FactDetails, FactEdit, MAIN_AGENT, Memory,
   PromoteReport, PromoteTo, RememberInput, Remembered, Stats, dir,
 };
+pub use manage::{Bulk, Graph, GraphEdge, GraphNode, LayerStats};
 pub use recall::{Recalled, Via};
 pub use store::MemoryStore;
 pub use types::{

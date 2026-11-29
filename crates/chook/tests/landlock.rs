@@ -7,8 +7,9 @@
 //! Three children run, each locked in its own way: the file system rules
 //! and the file tools; the network rules (`network = "provider"`: TCP only
 //! to one port, skipped where the kernel's Landlock ABI is older than 4);
-//! and the supervisor doing for a locked process what it may not do
-//! itself (writing the user's config and keys).
+//! the supervisor doing for a locked process what it may not do itself
+//! (writing the user's config and keys); and a session with several
+//! folders, one of them read-only.
 //!
 //! It needs network access for the HTTPS check; set `CHOOK_TEST_OFFLINE=1`
 //! to skip that part.
@@ -49,12 +50,14 @@ fn main() -> ExitCode {
       match std::env::var(MODE_ENV).as_deref() {
         Ok("net") => net_child(base),
         Ok("supervisor") => supervisor_child(base),
+        Ok("folders") => folders_child(base),
         _ => child(base),
       }
     }
     None => parent()
       .and_then(|()| net_parent())
-      .and_then(|()| supervisor_parent()),
+      .and_then(|()| supervisor_parent())
+      .and_then(|()| folders_parent()),
   };
   match result {
     Ok(()) => ExitCode::SUCCESS,
@@ -319,6 +322,143 @@ fn child(base: &std::path::Path) -> Result<(), String> {
 
 #[cfg(not(target_os = "linux"))]
 fn child(_: &std::path::Path) -> Result<(), String> {
+  Ok(())
+}
+
+/// Runs the `folders` child: a project of `api` (read-write) and `notes`
+/// (read-only), locked as chook locks it.
+fn folders_parent() -> Result<(), String> {
+  use std::fs;
+  let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+  let base = fs::canonicalize(temp.path()).map_err(|e| e.to_string())?;
+  for dir in ["api", "notes", "outside"] {
+    fs::create_dir_all(base.join(dir)).map_err(|e| e.to_string())?;
+  }
+  fs::write(base.join("notes/todo.md"), "- ship\n")
+    .map_err(|e| e.to_string())?;
+  let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+  let status = std::process::Command::new(exe)
+    .env(CHILD_ENV, &base)
+    .env(MODE_ENV, "folders")
+    .status()
+    .map_err(|e| format!("cannot start the folders child: {e}"))?;
+  if status.code() == Some(SKIPPED_EXIT) {
+    println!("landlock folders: SKIPPED, not enforced on this kernel");
+    return Ok(());
+  }
+  ensure!(status.success(), "the folders child failed: {status}");
+  ensure!(
+    !base.join("notes/planted.md").exists(),
+    "the child wrote into the read-only folder"
+  );
+  ensure!(
+    fs::read_to_string(base.join("notes/todo.md"))
+      .is_ok_and(|t| t == "- ship\n"),
+    "the read-only folder's file changed"
+  );
+  ensure!(
+    fs::read_to_string(base.join("api/new.rs")).is_ok_and(|t| t == "x\n"),
+    "the child's write_file into api did not arrive"
+  );
+  println!("landlock folders: all checks passed");
+  Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn folders_child(base: &std::path::Path) -> Result<(), String> {
+  use std::fs;
+
+  use chook_core::projects::{Folder, FolderAccess};
+  use lockdown::Level;
+  use sandbox::{Access, Sandbox};
+  use tools::ToolCall;
+
+  let folder = |name: &str, access| Folder {
+    name: name.into(),
+    path: base.join(name),
+    access,
+  };
+  let folders = [
+    folder("api", FolderAccess::Write),
+    folder("notes", FolderAccess::Read),
+  ];
+  let data = base.join("data");
+  let rules = lockdown::Rules::for_folders(&folders, &data);
+  let report = lockdown::restrict_with(&rules)
+    .map_err(|e| format!("restrict_with: {e:#}"))?;
+  println!("{}", report.summary());
+  if report.level == Level::NotEnforced {
+    std::process::exit(SKIPPED_EXIT);
+  }
+  let eacces = |what: &str, r: std::io::Result<()>| -> Result<(), String> {
+    match r {
+      Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+        println!("kernel refused {what}: {e}");
+        Ok(())
+      }
+      Err(e) => Err(format!("{what}: expected EACCES, got {e}")),
+      Ok(()) => Err(format!("{what}: succeeded")),
+    }
+  };
+  // The kernel: the read-only folder can be read and listed, not changed.
+  let todo = fs::read_to_string(base.join("notes/todo.md"))
+    .map_err(|e| format!("reading the read-only folder: {e}"))?;
+  ensure!(todo == "- ship\n", "read {todo:?}");
+  fs::read_dir(base.join("notes")).map_err(|e| format!("listing: {e}"))?;
+  eacces(
+    "creating a file in the read-only folder",
+    fs::write(base.join("notes/planted.md"), "x"),
+  )?;
+  eacces(
+    "changing a file in the read-only folder",
+    fs::write(base.join("notes/todo.md"), "x"),
+  )?;
+  eacces(
+    "reading outside the folders",
+    fs::read_dir(base.join("outside")).map(drop),
+  )?;
+  fs::write(base.join("api/probe"), "x").map_err(|e| format!("api: {e}"))?;
+  fs::remove_file(base.join("api/probe")).map_err(|e| e.to_string())?;
+
+  // The file tools refuse first, with a message for the model.
+  let sb = Sandbox::new(base.join("api"), Access::ReadWrite)
+    .and_then(|s| s.with_folders(&folders))
+    .map_err(|e| e.to_string())?;
+  let call = |name: &str, args: serde_json::Value| ToolCall {
+    id: "1".into(),
+    name: name.into(),
+    arguments: args.to_string(),
+  };
+  let err = sb
+    .plan(&call(
+      "write_file",
+      serde_json::json!({"path": "notes/planted.md", "content": "x"}),
+    ))
+    .unwrap_err()
+    .to_string();
+  ensure!(err.contains("may only read"), "{err}");
+  let plan = sb
+    .plan(&call(
+      "write_file",
+      serde_json::json!({"path": "api/new.rs", "content": "x\n"}),
+    ))
+    .map_err(|e| e.to_string())?;
+  let out = sb.apply(plan);
+  ensure!(out.starts_with("Created `api/new.rs`"), "{out}");
+  let out = sb
+    .plan(&call(
+      "read_file",
+      serde_json::json!({"path": "notes/todo.md"}),
+    ))
+    .map(|p| sb.apply(p))
+    .map_err(|e| e.to_string())?;
+  ensure!(out == "- ship\n", "{out}");
+  println!("folders under Landlock: ok");
+  Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn folders_child(_: &std::path::Path) -> Result<(), String> {
   Ok(())
 }
 

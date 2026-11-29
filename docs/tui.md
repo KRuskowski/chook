@@ -147,6 +147,16 @@ The helper's view shows its questions, the answers and its reports as lines in i
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 
+## Folders
+
+| Command | What it does |
+|---|---|
+| `/folders` | the session's folders: name, `rw` or `ro`, path |
+| `/add-dir [--read-only] PATH` | add a folder; chook starts again with it and goes on with the conversation |
+| `/remove-dir NAME` | leave a folder out (the one chook was started in stays) |
+
+With several folders the status line shows the project (`▣ shop`) or `2 folders`, and the startup line lists them: `folders: api (rw) · web (rw) · notes (ro)`. Adding or removing a folder is possible only while chook is idle; it starts the session again because the kernel lock cannot be widened (see [projects.md](projects.md)).
+
 ## Your instructions
 
 `/instructions` lists the instruction files (`CHOOK.md`, and the files of other AI tools such as `AGENTS.md` and `CLAUDE.md`, see [memory.md](memory.md#instruction-files)) that apply to this session, in the order the model gets them, with who a file of another tool was written for and why a file that is there is not used:
@@ -163,6 +173,23 @@ Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the 
 A project's file of another tool opens by its path, like a folder's: `/instructions AGENTS.md`. Your own files for other tools (`user_instruction_files`) are listed but not opened here.
 
 `/instructions global` opens your own file in your editor, `/instructions project` the project's `CHOOK.md`, and `/instructions src/CHOOK.md` a folder's file from the list. It is the editor Ctrl+G uses, started the same way (through the supervisor while the sandbox lock is on, and only when `[sandbox] exec` lists `editor`). A file that is not there yet starts with a short example in an HTML comment, which is not sent to the model. Save and close the editor to save the file; close it without a change to leave the file as it was. If the file was changed elsewhere while you edited it, chook asks whether to overwrite that change; if you say no, it prints your version so that nothing is lost. The change applies from your next message on.
+
+## What chook remembers
+
+`/memory` opens the memory in the footer's list, like `/model`: the open reminders first, a search, then every knowledge layer on its own with how many facts it has (the agent's own notes, the workspace, the project, global, and the helpers' agent layers, marked as a helper's own notes):
+
+```
+ › /memory
+   open reminders     1 thing to do
+   search             find facts by words, meaning or a file name (recall)
+   agent main         2 facts
+   project chook      14 facts
+   global             5 facts
+   agent docs         3 facts · a helper's own notes: look, move them out
+ Enter: open · Esc closes
+```
+
+Enter on a layer lists its facts (type to filter); Enter on a fact prints it in full and offers what can be done with it: done or open again (a reminder), forget (asks first), move to each layer it can go to, importance 0 to 3. A helper's note can be moved out of its layer or forgotten, not changed there. `/memory search WORDS` (or `/memory WORDS`) starts with a search, each result with why it was found; `/memory reminders` with the open reminders. Esc goes back a step. Without a terminal, `/memory` prints the layers and facts (or the search's results). The same from the shell, without a chat: `chook memory` (see [memory.md](memory.md#in-the-shell-chook-memory)).
 
 ## How it is drawn
 

@@ -1,5 +1,40 @@
 {
   "$defs": {
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        },
+        {
+          "const": "reminder",
+          "description": "Something to do later; see [`MemoryFact::reminder`].",
+          "type": "string"
+        }
+      ]
+    },
     "MemoryRegionKind": {
       "description": "The knowledge layer a fact lives in, which decides who sees it.",
       "oneOf": [
@@ -28,6 +63,18 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Only facts of this kind."
+    },
     "limit": {
       "default": null,
       "description": "At most this many (1 to 50, default 10).",

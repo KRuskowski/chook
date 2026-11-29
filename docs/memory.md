@@ -63,7 +63,7 @@ When the files together are over 96 KiB, the last ones in the order are cut firs
 You can open them in any editor, or let chook do it:
 
 - **In the terminal**, `/instructions` lists the files that apply to the session, where each applies, whether it is there and in use, and which come from the repository. `/instructions global` opens your own file in your editor (`$VISUAL` or `$EDITOR`, as Ctrl+G does), `/instructions project` the project's `CHOOK.md`; a folder's file is opened by its path (`/instructions src/CHOOK.md`). A file that is not there yet starts with a short example inside a comment. When you save and close the editor, chook saves the file; when it was changed elsewhere while you edited it, chook asks before it overwrites that change. See [tui.md](tui.md#your-instructions).
-- **In the desktop app**, the Instructions panel (the app's menu, the button at the top of the memory panel, or "Tell chook how you like to work" on the start page) edits them right beside the conversation, with a preview of the formatted text.
+- **In the desktop app**, the Instructions panel (the app's menu, the button at the top of the memory view, or "Tell chook how you like to work" on the start page) edits them right beside the conversation, with a preview of the formatted text.
 - **Programs** use the `instructions/*` methods of `chook serve` (see [protocol.md](protocol.md#instruction-files)).
 
 A change takes effect with your next message: chook reads the saved file into the system prompt of the next turn, also in a conversation that is already running. Saving is your own action, so nothing asks first, but every save is recorded in the audit log (`edit_instructions`). A file of more than 32 KiB, a file that is not UTF-8 text, and a symbolic link at the place of your own file cannot be edited this way (open them in your editor instead). A project file that is a symbolic link to another file in the project is followed; one that leads out of the project is refused.
@@ -160,30 +160,67 @@ When you merge a helper's work and it saved notes, chook asks whether to keep th
 
 In `yolo` mode they are kept for the project without asking. Notes you do not keep stay in the workspace, and `/drop NAME` deletes them together with it.
 
-## Looking at the memory: `/memory`
+## Managing the memory
+
+Three ways to look at what chook remembers and tidy it up: `/memory` in the chat, `chook memory` in the shell, and the desktop app's memory view. All of them are your own actions: the permission rules for the model (`memory:write`) do not limit them.
+
+### In the chat: `/memory`
 
 `/memory` opens a list in the chat's footer, like `/model` and `/permissions`:
 
-- **open reminders** first (when there are any), then **search**, then the knowledge layers with how many facts each has;
+- **open reminders** first (when there are any), then **search**, then every knowledge layer on its own with how many facts it has: the agent's own notes (`agent main`), the workspace, the project (or the projects of a workspace), global, and for the main session its helpers' agent layers (`agent docs`), marked as a helper's own notes;
 - Enter on a layer lists its facts (type to filter);
 - search takes a few words, a question or a file name and lists what recall finds, with why;
-- Enter on a fact prints it in full (its text, links, what it is about, how often it was used, for a reminder when it comes up), then offers: **done** or **open again** for a reminder, **forget** (asks first), **move to project** or **move to global**, and **importance 0** to **3**;
+- Enter on a fact prints it in full (its text, links, what it is about, how often it was used, for a reminder when it comes up), then offers: **done** or **open again** for a reminder, **forget** (asks first), **move to** each layer it can go to (the project, global, the agent's own notes, the workspace), and **importance 0** to **3**. A helper's note can be moved out of its layer and forgotten, but not changed there;
 - Esc goes back, and closes the list at the top.
 
-`/memory WORDS` starts with a search. Without the input box (`chook < script`), `/memory` prints the facts.
+`/memory search WORDS` (or just `/memory WORDS`) starts with a search, `/memory reminders` with the open reminders. Without the input box (`chook < script`), `/memory` prints the facts.
 
-From the shell, without starting a chat:
+### In the shell: `chook memory`
 
 ```sh
-chook --memory stats          # how many facts, per layer, where they are, and meaning search
-chook --memory export DIR     # every layer as a folder of Markdown files
-chook --memory import DIR     # back in (also reads a Claude Code memory folder)
-chook --memory fetch-model    # downloads the local model for meaning search once
+chook memory search "may I restart the machine"   # best first, with why each was found
+chook memory list                                 # the facts, by layer
+chook memory list --reminders                     # only the open reminders
+chook memory show uses-tokio                      # one fact in full
+chook memory forget old-idea                      # asks first; --yes does not
+chook memory promote uses-tokio                   # one layer wider: agent or workspace -> project -> global
+chook memory demote short-answers                 # one layer narrower: global -> project -> the agent's own notes
+chook memory edit uses-tokio                      # in your editor, as Markdown
+chook memory reminders                            # open reminders and when each comes up
+chook memory done update-screenshots              # marks it done (--undo opens it again)
+chook memory stats                                # per layer: facts, size, age, vectors; and the model
+chook memory export DIR | import DIR | fetch-model
 ```
+
+It works on the memory of the project of the current folder, as a chat started there sees it: the agent's own notes, the workspace (in a helper's workspace), the project and global. `--project DIR` picks another project, `--project NAME` a saved project of several folders (see `chook project`), whose memory is kept under its name; `--all-projects` lists, searches and counts every layer there is.
+
+- `search` takes `--layer global|project|workspace|agent`, `--kind user|feedback|project|reference|note|reminder` and `--limit N` (1 to 50, 10 by default). Each result says how it was found: **matched words** (the words of the query, also in another form: "rotated" finds "rotation", "starten" finds "Neustart"), **similar meaning** (it says the same in other words, or in another language), **about it** (it is about a file the query names) or **linked** (it is linked to a fact that matched). On a terminal the matched words are highlighted. When the local model is there, facts saved since it was last used get their vectors first, so they are found by meaning too.
+- `list` takes `--layer`, `--kind`, `--reminders` and `--superseded` (also facts replaced by newer ones).
+- `promote` and `demote` take `--to project|global|agent|workspace` for another layer; several names move together. A name already taken in the target layer is refused for that fact.
+- `edit` opens the fact in your editor (`$VISUAL`, then `$EDITOR`) as Markdown with a frontmatter: its description, kind, importance and, for a reminder, when it comes up (`trigger:`) and whether it is done (`done:`); the text below is the body. The name and the layer are shown but stay as they are. Saving and closing the editor saves the fact; leaving the file empty changes nothing. If the fact was changed elsewhere while you edited it (by a running chat, say), nothing is saved and your text is kept in a file whose name chook prints.
+- `stats` shows per layer how many facts it has (and open reminders), its size on disk, when its oldest fact was saved and its newest last changed, and how many facts have a vector for meaning search; then whether meaning search works and with which model.
+- Output is plain text, coloured only on a terminal. Piped into another program, every fact is one line with tab-separated fields (layer, name, kind, importance, description; search starts with the score and the way it was found), easy to `grep`, `cut` or `sort`. `--json` prints the shapes of the [protocol's](protocol.md#memory) `memory/*` methods: a list of `MemoryFact` for `list` and `reminders`, `MemoryRecallResult` for `search`, `MemoryFactDetails` for `show`, `MemoryLayers` for `stats`, `MemoryBulkResult` for `forget`, `promote` and `demote`.
+- `chook memory` runs outside any chat, so nothing sandboxes it, just like `/memory` it is your own action. It opens a layer only for the moment it reads or writes it, so a running chat is not held up, not even while `edit` waits for your editor.
+- The older forms `chook --memory stats`, `--memory export DIR`, `--memory import DIR` and `--memory fetch-model` still work (`--memory stats` counts every layer, like `chook memory stats --all-projects`).
 
 An export has one folder per layer with an index `MEMORY.md` and one Markdown file per fact, so the memory can be read, edited, kept in git and imported again. A reminder's file also says when it comes up (`trigger:`) and whether it is done (`done:`).
 
-Programs that drive chook (a desktop app) use the `memory/list`, `memory/recall`, `memory/get`, `memory/remember`, `memory/forget`, `memory/promote` and `memory/update` methods of [the protocol](protocol.md#memory).
+### In the desktop app: the memory view
+
+The brain button at the top (or in the sidebar, the app's menu, Ctrl+Shift+M) opens the memory in place of the conversation:
+
+- The knowledge layers side by side as columns of cards: the agent's own notes, the workspace, the project, global. Each column says how many notes it has, how much room they take, when one last changed and how many have a vector for meaning search. The helpers' notes are listed under the project. Each card shows a note's kind, name, importance, one line of its description, its age and, for a reminder, when it comes up.
+- **Drag a card to another column** to keep the note more widely (an agent's note for the project, a project's note everywhere) or more narrowly. Columns that take the note light up while you drag. A helper's notes can be dragged out of its layer, not into it.
+- **Tick several cards** (the box on a card, Ctrl+click, Shift+click for a range) to move them together, by dragging one of them or with the bar that appears, or to forget them (asks first).
+- **Search** as you type: the matching notes stay, best first, the words that matched are highlighted, and notes found because they say the same in other words are marked "similar meaning".
+- The **open reminders** are chips at the top, each with its moment and a button to mark it done.
+- **Graph** shows how the notes link to each other (`[[name]]` in their text, explicit links) and to the files, tools and topics they are about: notes as dots in the colour of their layer, bigger when more important, files as small squares, links as dotted lines. It settles into shape as it is drawn; click a dot to see the note. With many notes, the most connected and important ones are shown (up to 200) and the names of the less important ones only on demand.
+- A click on a card shows the note in a pane on the right, with its text, links and what it is about; **Edit** changes it right there, with the body in the same monospace field as the instructions editor.
+- On a narrow window the columns that do not fit fold into strips with their count; a click unfolds one, and a dragged card can be dropped on a strip too.
+- Esc steps back: out of the form, the note on show, the ticks, the search, then the view.
+
+Programs that drive chook (a desktop app) use the `memory/list`, `memory/recall`, `memory/get`, `memory/remember`, `memory/forget`, `memory/promote`, `memory/update`, `memory/layers`, `memory/move`, `memory/forget_many` and `memory/graph` methods of [the protocol](protocol.md#memory).
 
 ## Who may change the memory
 
@@ -213,7 +250,7 @@ Recall matches words, and it also finds facts that say the same thing in other w
 
 By default the model runs on your computer (`embeddings = "local"`): [blink-multilingual-64M-int8](https://huggingface.co/minishlab/blink-multilingual-64M-int8) by Minish (MIT licence), a 76 MB download that understands more than 100 languages. chook downloads it once, from a fixed address, and checks every file against a fixed SHA-256 checksum before using it; it lives in `models/` in the memory folder, and from then on everything works offline. It loads in the background in under a second after chook starts and answers in microseconds, so it never makes you wait.
 
-The download happens by itself the first time, unless chook's sandbox does not let it through: with `network = "provider"` (the default) a locked session may only connect to your provider's port, and the download needs port 443. If your provider uses another port, chook tells you once to run `chook --memory fetch-model`, which downloads the model outside the sandbox. Until the model is there, recall matches words only, and facts get their vectors later, in the background, as soon as it is.
+The download happens by itself, in the background, the first time a chat starts; chook says so once in the line under the banner. It only fetches the model's files from that fixed address and sends nothing about you or your memory. When chook's sandbox does not let the session through (with `network = "provider"`, the default, a locked session may only connect to your provider's port, and the download needs port 443), chook's supervisor, the small helper process outside the sandbox, downloads the model instead; the session uses it as soon as it is there. It never makes you wait. To decline the download, set `embeddings = "off"` (see below). `chook memory fetch-model` downloads the model ahead of time. Until the model is there, recall matches words only, and facts get their vectors later, in the background, as soon as it is.
 
 `embeddings = "off"` switches meaning search off: recall then matches words only.
 
@@ -228,13 +265,15 @@ embeddings = { provider = "openai", model = "text-embedding-3-small", dimensions
 
 When the model or its settings change, the facts get new vectors in the background; the old ones are deleted.
 
-How it compares, on a test memory of 217 facts in German and English with 59 questions (48 of them asked in other words than the facts use, 4 in the other language), on this machine:
+Matching words also finds other forms of a word: recall strips common English and German endings ("rotated" finds "rotation", "Sicherungen" finds "sicher"), finds a word as the end of a German compound ("starten" finds "Neustart"), and ranks a fact that has all the words of the query, in its name or next to each other as in the query, above one that has just one rare word.
+
+How it compares, on a test memory of 200 facts in German and English with 62 questions (most of them asked in other words than the facts use, some in the other language; it is in the source, `crates/chook-core/src/memory/testdata/recall/`):
 
 | | relevant facts among the first 5 | first relevant fact at place (average of 1/place) | best answer first |
 |---|---|---|---|
-| earlier versions (words only, SQLite) | 63% | 0.75 | 66% |
-| words only | 58% | 0.61 | 51% |
-| words and meaning (local model) | 73% | 0.87 | 80% |
+| words only, before this release | 71% | 0.74 | 60% |
+| words only | 75% | 0.82 | 71% |
+| words and meaning (local model) | 83% | 0.90 | 74% (as before) |
 
 ## Settings
 
@@ -263,7 +302,7 @@ user_instruction_files = ["~/.claude/CLAUDE.md"]
 
 The memory is kept in the `memory` folder of chook's data folder (`~/.local/share/chook/memory/` on Linux, `~/Library/Application Support/chook/memory/` on macOS, `%APPDATA%\chook\memory\` on Windows): `global/`, `projects/`, `workspaces/` and `agents/` hold one database each per layer, `models/` the local model, and `boards/` the team boards of helpers and their orchestrator, one database per project (not a layer: recall and the index never see it; see [subagents.md](subagents.md#questions-reports-and-the-team-board)). The folder is readable only by you. The file tools cannot reach it, even when chook runs in your home folder.
 
-Several chook programs can use the memory at the same time (chats in other terminals, helper agents, `chook --memory`): each opens a layer only for the moment it needs it and waits its turn, and sees what the others saved.
+Several chook programs can use the memory at the same time (chats in other terminals, helper agents, `chook memory`): each opens a layer only for the moment it needs it and waits its turn, and sees what the others saved.
 
 - **It stays on your computer.** Nothing of the memory is sent anywhere by itself. Facts leave your computer only as part of the requests to your provider, like the rest of the conversation: the index at the start, and what the model recalls or reads. The one exception is a provider's embeddings, which you have to switch on yourself (see above): then every fact's text and every recall question go to that provider too.
 - **Secrets are refused.** Anything that looks like a password, an API key, a token or a private key is rejected before it is stored, in every field; the model is told to note where a secret is kept instead (`the key is in the system keyring`), never its value.

@@ -63,6 +63,26 @@ impl Deref for Fact {
   }
 }
 
+impl Fact {
+  /// `@<layer id>/name`: names this fact in exactly its layer, also when
+  /// several layers of a kind are visible (projects, helpers' agents).
+  pub fn reference(&self) -> String {
+    layer_ref(self.row.region, &self.row.name)
+  }
+}
+
+/// `@<layer id in hex>/name`.
+pub fn layer_ref(layer: RegionId, name: &str) -> String {
+  format!("@{layer:x}/{name}")
+}
+
+/// The layer id and name of an `@<id>/name` reference.
+pub(super) fn split_layer(text: &str) -> Option<(RegionId, &str)> {
+  let (id, name) = text.trim().strip_prefix('@')?.split_once('/')?;
+  let id = RegionId::from_str_radix(id, 16).ok()?;
+  Some((id, name.trim()))
+}
+
 /// What `remember` stores. Only `name` and `description` are required.
 #[derive(Debug, Clone, Default)]
 pub struct RememberInput {
@@ -134,6 +154,9 @@ pub struct FactEdit {
   pub importance: Option<u8>,
   /// For a reminder: done (`true`) or open again (`false`).
   pub done: Option<bool>,
+  /// A new trigger (which makes the fact a reminder), or `Some(None)` to
+  /// take a reminder's trigger away.
+  pub trigger: Option<Option<Trigger>>,
 }
 
 /// Where `promote` moves workspace facts.
@@ -676,15 +699,24 @@ impl Memory {
     now: i64,
   ) -> Result<Option<RegionRow>> {
     let key = project_key(p);
-    let path = canonical(&p.root).to_string_lossy().into_owned();
     let name = project_name(p);
+    // A named project of several folders (crate::projects) is found by
+    // its name alone and keeps no folder path: its first folder's own
+    // region (a session there without the project) stays apart, and
+    // neither takes the other over through the path fallback.
+    let named = crate::projects::named_project(&p.root).is_some();
+    let path =
+      (!named).then(|| canonical(&p.root).to_string_lossy().into_owned());
     let found = match self.store.find_region(RegionKind::Project, &key)? {
       Some(row) => Some(row),
-      None => self.store.find_project_by_path(&path)?,
+      None => match &path {
+        Some(path) => self.store.find_project_by_path(path)?,
+        None => None,
+      },
     };
     match found {
       Some(mut row) => {
-        let wanted = (key, name, Some(path), p.remote.clone());
+        let wanted = (key, name, path, p.remote.clone());
         let have = (
           row.key.clone(),
           row.name.clone(),
@@ -708,7 +740,7 @@ impl Memory {
           kind: RegionKind::Project,
           key,
           name,
-          path: Some(path),
+          path,
           remote: p.remote.clone(),
           created_at: now,
         };
@@ -810,12 +842,12 @@ impl Memory {
     self.view.workspace.is_some()
   }
 
-  fn can_write_region(&self, row: &RegionRow) -> bool {
+  pub(super) fn can_write_region(&self, row: &RegionRow) -> bool {
     self.access.can_write(row.kind)
       && (self.view.all || self.view_regions().iter().any(|r| r.id == row.id))
   }
 
-  fn write_error(&self, row: &RegionRow) -> anyhow::Error {
+  pub(super) fn write_error(&self, row: &RegionRow) -> anyhow::Error {
     let allowed: Vec<&str> = self
       .writable_regions()
       .kinds()
@@ -886,6 +918,19 @@ impl Memory {
   /// over the session, the projects and global.
   pub fn get(&self, name: &str) -> Result<Option<Fact>> {
     let _held = self.held()?;
+    if let Some((id, bare)) = split_layer(name) {
+      let Some(region) = self
+        .readable(RegionSet::ALL)
+        .into_iter()
+        .find(|r| r.id == id)
+      else {
+        return Ok(None);
+      };
+      return match self.store.find_fact(region.id, bare)? {
+        Some(row) => Ok(Some(self.to_fact(row)?)),
+        None => Ok(None),
+      };
+    }
     let (kind, name) = split_ref(name);
     for region in self.readable(RegionSet::ALL) {
       if kind.is_some_and(|k| k != region.kind) {
@@ -903,7 +948,10 @@ impl Memory {
     if let Some(fact) = self.get(name)? {
       return Ok(fact);
     }
-    let (_, bare) = split_ref(name);
+    let bare = match split_layer(name) {
+      Some((_, bare)) => bare,
+      None => split_ref(name).1,
+    };
     let similar: Vec<String> = self
       .recall(&bare.replace('-', " "), RegionSet::ALL, 3)
       .unwrap_or_default()
@@ -919,7 +967,7 @@ impl Memory {
     )
   }
 
-  fn find_writable(&self, name: &str) -> Result<Fact> {
+  pub(super) fn find_writable(&self, name: &str) -> Result<Fact> {
     let fact = self.find(name)?;
     let region = self
       .view_regions()
@@ -1485,25 +1533,8 @@ impl Memory {
   /// project, a project fact made global), keeping its id and links. Both
   /// regions must be writable; a name already taken there is refused.
   pub fn move_to(&mut self, name: &str, to: RegionKind) -> Result<Fact> {
-    let fact = self.find_writable(name)?;
     let target = self.target_region(Some(to))?;
-    if target.id == fact.row.region {
-      bail!("[{}] is already in {}", fact.name, Memory::label(&target));
-    }
-    if self.store.find_fact(target.id, &fact.name)?.is_some() {
-      bail!(
-        "{} already has a memory named `{}`; forget or rename one first",
-        Memory::label(&target),
-        fact.name
-      );
-    }
-    let now = self.now();
-    let mut row = fact.row.clone();
-    row.region = target.id;
-    row.updated_at = now;
-    self.batch(|m| m.store.update_fact(&row))?;
-    self.fill_now();
-    self.to_fact(row)
+    self.move_to_layer(name, target.id)
   }
 
   /// Changes some fields of a fact in place (the user editing it in
@@ -1527,15 +1558,22 @@ impl Memory {
       kind: Some(kind),
       importance: Some(change.importance.unwrap_or(fact.importance)),
       source: Some(fact.source.clone()),
+      trigger: change.trigger.clone().flatten(),
       ..RememberInput::default()
     };
     let done = change.done;
+    let clear_trigger = matches!(change.trigger, Some(None));
     let now = self.now();
     self.batch(|m| {
       let mut fact = m.remember_in(&region, input)?.fact;
-      if let Some(done) = done {
+      if done.is_some() || (clear_trigger && fact.row.reminder.is_some()) {
         let mut rem = fact.row.reminder.clone().unwrap_or_default();
-        rem.done_at = done.then_some(now);
+        if let Some(done) = done {
+          rem.done_at = done.then_some(now);
+        }
+        if clear_trigger {
+          rem.trigger = None;
+        }
         fact.row.reminder = Some(rem);
         m.store.update_fact(&fact.row)?;
       }
