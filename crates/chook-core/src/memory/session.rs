@@ -16,23 +16,37 @@
 //!   clone was made from (its `origin`, when that is a local folder), so a
 //!   helper and its parent share the project's memory.
 //!
+//! Every session also has an agent layer: the main agent's in its
+//! project, or a helper's, named after it ([`AGENT_ENV`], else its
+//! workspace), so a helper started again under the same name finds what
+//! it learned before.
+//!
 //! A helper opens the main session's memory folder ([`DIR_ENV`], set by
 //! the supervisor) with [`MemoryAccess::helper`]: it reads global,
-//! project and its workspace and writes only its workspace. Without that
-//! variable a helper has no memory at all, rather than one of its own.
+//! project, its workspace and its agent layer, and writes only the last
+//! two. Without that variable a helper has no memory at all, rather than
+//! one of its own.
+//!
+//! Meaning search ([`super::embed`]) starts after the lock
+//! ([`SessionMemory::start`]): the local model loads in the background,
+//! and a background thread gives every fact without a vector one,
+//! batch by batch, without holding the memory for long.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
 
-use super::engine::{DIR_ENV, Memory, dir};
+use super::embed::{self, Embedder};
+use super::engine::{DIR_ENV, MAIN_AGENT, Memory, dir};
 use super::instructions::{self, Trust};
 use super::project::{canonical, origin_url};
+use super::reminders::{self, Event, Fired};
 use super::tools;
 use super::types::{Context, MemoryAccess, ProjectRef, WorkspaceRef};
-use crate::settings::MemorySettings;
+use crate::settings::{Embeddings, MemorySettings};
 
 /// Names the workspace a session runs in (the supervisor sets it for
 /// helpers).
@@ -41,16 +55,25 @@ pub const WORKSPACE_ENV: &str = "CHOOK_MEMORY_WORKSPACE";
 /// it): a helper of a project with several repositories works in a
 /// folder of clones, which cannot tell.
 pub const PROJECT_ENV: &str = "CHOOK_MEMORY_PROJECT";
+/// The agent name of a helper, for its agent layer (the supervisor sets
+/// it to the helper's name).
+pub const AGENT_ENV: &str = "CHOOK_MEMORY_AGENT";
+/// Facts given vectors per batch in the background.
+const FILL_BATCH: usize = 64;
 
 /// The memory of a session; see the module docs.
 pub struct SessionMemory {
   /// The database handle; `None` when the memory is off or could not be
   /// opened.
-  memory: Option<Mutex<Memory>>,
-  /// The memory folder, when the database is open: it must stay
-  /// writable under Landlock (the WAL files live next to the database)
-  /// and out of the file tools' reach.
+  memory: Option<Arc<Mutex<Memory>>>,
+  /// The memory folder, when the memory is open: out of the file tools'
+  /// reach, and (for the main session) writable under Landlock.
   pub dir: Option<PathBuf>,
+  /// The layer folders this session writes, and those it only reads
+  /// (with the model folder): a helper's Landlock rules give it exactly
+  /// these instead of the whole memory folder.
+  pub write_dirs: Vec<PathBuf>,
+  pub read_dirs: Vec<PathBuf>,
   /// The instruction files, rendered for the system prompt.
   instructions: String,
   /// The instruction files as shown to the user (`CHOOK.md`,
@@ -66,8 +89,20 @@ pub struct SessionMemory {
   pub workspace: Option<WorkspaceRef>,
   /// Why the memory is off (a setting, or an error opening it).
   pub off: Option<String>,
-  /// The id of this run's session region.
-  pub session: String,
+  /// The agent's name (`main`, or the helper's).
+  pub agent: String,
+  /// What converting an older memory did, said once in [`note`].
+  ///
+  /// [`note`]: SessionMemory::note
+  pub migrated: Option<String>,
+  /// Which embeddings the settings ask for.
+  embeddings: Embeddings,
+  /// The model for meaning search, once set.
+  embedder: Mutex<Option<Arc<dyn Embedder>>>,
+  /// Wakes the thread that fills in missing vectors.
+  wake: Arc<(Mutex<bool>, Condvar)>,
+  /// Reminders that came up in this session already.
+  fired: Fired,
 }
 
 impl SessionMemory {
@@ -83,7 +118,14 @@ impl SessionMemory {
       project: None,
       workspace: None,
       off: Some(why.to_string()),
-      session: String::new(),
+      agent: String::new(),
+      migrated: None,
+      write_dirs: Vec::new(),
+      read_dirs: Vec::new(),
+      embeddings: Embeddings::Off,
+      embedder: Mutex::new(None),
+      wake: Arc::new((Mutex::new(false), Condvar::new())),
+      fired: Fired::default(),
     }
   }
 
@@ -101,7 +143,7 @@ impl SessionMemory {
     let mut out = SessionMemory::none("");
     out.off = settings.off.clone();
     out.budget = settings.budget;
-    out.session = session_id();
+    out.embeddings = settings.embeddings.clone();
     if settings.instructions {
       let files = instructions::collect(root, cwd);
       out.instructions = instructions::render(&files, root);
@@ -120,18 +162,29 @@ impl SessionMemory {
       );
       return out;
     }
-    let (ctx, source) = context(root, &out.session);
+    let (ctx, source) = context(root);
+    out.agent = ctx.agent.clone().unwrap_or_default();
     let access = if helper {
       MemoryAccess::helper()
     } else {
       MemoryAccess::main()
     };
     let folder = dir(data_dir);
-    match Memory::open(&folder, &ctx, access, &source) {
+    let vectors = match &out.embeddings {
+      Embeddings::Local => Some(embed::LOCAL_MODEL.vector_model()),
+      // A provider's vector length is known once it answered.
+      _ => None,
+    };
+    match Memory::open_with(&folder, &ctx, access, &source, vectors) {
       Ok(memory) => {
         *out.index.get_mut().unwrap_or_else(|e| e.into_inner()) =
           tools::index_section(&memory, out.budget);
-        out.memory = Some(Mutex::new(memory));
+        out.migrated = memory.migrated().map(|r| r.to_string());
+        let (write, read) = memory.layer_dirs();
+        out.write_dirs = write;
+        out.read_dirs = read;
+        out.read_dirs.push(embed::models_dir(&folder));
+        out.memory = Some(Arc::new(Mutex::new(memory)));
         out.dir = Some(canonical(&folder));
         out.off = None;
       }
@@ -150,6 +203,71 @@ impl SessionMemory {
   /// True when the remembered facts are there to read and save.
   pub fn is_on(&self) -> bool {
     self.memory.is_some()
+  }
+
+  /// Starts meaning search, after the Landlock lock (the threads it
+  /// starts must be confined too): loads the local model in the
+  /// background (downloading it first when `download` allows and it is
+  /// missing), or uses `provider` for `embeddings = { provider = .. }`,
+  /// and starts the thread that gives facts without a vector one.
+  pub fn start(&self, download: bool, provider: Option<Arc<dyn Embedder>>) {
+    let (Some(memory), Some(dir)) = (&self.memory, &self.dir) else {
+      return;
+    };
+    let embedder: Arc<dyn Embedder> = match (&self.embeddings, provider) {
+      (Embeddings::Off, _) => return,
+      (Embeddings::Provider { .. }, Some(p)) => p,
+      (Embeddings::Provider { .. }, None) => return,
+      (Embeddings::Local, _) => {
+        let local = Arc::new(embed::LocalEmbedder::new(
+          dir,
+          embed::LOCAL_MODEL,
+          download,
+        ));
+        let wake = Arc::clone(&self.wake);
+        local.start(move || wake_up(&wake));
+        local
+      }
+    };
+    self.set_embedder(Arc::clone(&embedder));
+    let memory = Arc::clone(memory);
+    let wake = Arc::clone(&self.wake);
+    let _ = std::thread::Builder::new()
+      .name("chook-vectors".into())
+      .spawn(move || fill_forever(&memory, &*embedder, &wake));
+    self.vectors_changed();
+  }
+
+  /// Uses `embedder` for meaning search from now on.
+  pub fn set_embedder(&self, embedder: Arc<dyn Embedder>) {
+    if let Some(mut m) = self.lock() {
+      m.set_embedder(Some(Arc::clone(&embedder)));
+    }
+    *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedder);
+  }
+
+  /// Embedding usage since the last call (provider embeddings only).
+  pub fn take_embedding_usage(&self) -> embed::Usage {
+    self
+      .embedder
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .as_ref()
+      .map(|e| e.take_usage())
+      .unwrap_or_default()
+  }
+
+  /// Tells the background thread that facts changed.
+  pub fn vectors_changed(&self) {
+    wake_up(&self.wake);
+  }
+
+  /// The note about reminders that `event` brings up (each once per
+  /// session), for the model next to a tool's result.
+  pub fn reminders_for(&self, event: Event<'_>) -> Option<String> {
+    let m = self.lock()?;
+    let due = reminders::due(&m, event, &self.fired).ok()?;
+    reminders::note(&due)
   }
 
   /// The database, locked; `None` when the memory is off.
@@ -217,11 +335,15 @@ impl SessionMemory {
 
   /// Runs a memory tool call (see [`tools::call`]).
   pub fn call(&self, name: &str, arguments: &str) -> String {
-    match self.lock() {
+    let out = match self.lock() {
       Some(mut m) => tools::call(&mut m, name, arguments)
         .unwrap_or_else(|| format!("Error: {name} is not a memory tool.")),
       None => "Error: the memory is off in this session.".to_string(),
+    };
+    if tools::is_write_tool(name) {
+      self.vectors_changed();
     }
+    out
   }
 
   /// Takes a new snapshot of the index for the system prompt (a new
@@ -248,6 +370,9 @@ impl SessionMemory {
   /// CHOOK.md`. `None` when there is nothing worth a line.
   pub fn note(&self) -> Option<String> {
     let mut parts = Vec::new();
+    if let Some(m) = &self.migrated {
+      parts.push(m.clone());
+    }
     if self.is_on() {
       let n = self.facts_loaded();
       if n > 0 {
@@ -270,7 +395,7 @@ impl SessionMemory {
     (!parts.is_empty()).then(|| parts.join(" · "))
   }
 
-  /// Deletes this run's session notes (at the end of the session).
+  /// The end of the session: nothing per run is kept, so nothing goes.
   pub fn end_session(&self) -> usize {
     self
       .lock()
@@ -293,18 +418,61 @@ impl SessionMemory {
   }
 }
 
-/// An id for this run's session region: time and process.
-fn session_id() -> String {
-  format!(
-    "{}-{}",
-    chrono::Utc::now().format("%Y%m%dT%H%M%S%.3f"),
-    std::process::id()
-  )
+fn wake_up(wake: &(Mutex<bool>, Condvar)) {
+  *wake.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+  wake.1.notify_all();
+}
+
+/// The background thread: whenever woken (and every minute), gives
+/// facts without a current vector one, batch by batch. The memory is
+/// locked only to find the facts and to store the vectors, not while a
+/// provider computes them.
+fn fill_forever(
+  memory: &Mutex<Memory>,
+  embedder: &dyn Embedder,
+  wake: &(Mutex<bool>, Condvar),
+) {
+  loop {
+    {
+      let mut woken = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+      if !*woken {
+        woken = wake
+          .1
+          .wait_timeout(woken, Duration::from_secs(60))
+          .map(|(g, _)| g)
+          .unwrap_or_else(|e| e.into_inner().0);
+      }
+      *woken = false;
+    }
+    for _ in 0..10_000 {
+      let todo = {
+        let m = memory.lock().unwrap_or_else(|e| e.into_inner());
+        m.vector_todo(FILL_BATCH).unwrap_or_default()
+      };
+      if todo.is_empty() {
+        break;
+      }
+      let texts: Vec<String> = todo.iter().map(|t| t.text.clone()).collect();
+      let Ok(vectors) = embedder.passages(&texts) else {
+        // Not ready, or the provider failed: try again when woken.
+        break;
+      };
+      let items: Vec<(i64, u64, Vec<f32>)> = todo
+        .iter()
+        .zip(vectors)
+        .map(|(t, v)| (t.id, t.hash, v))
+        .collect();
+      let mut m = memory.lock().unwrap_or_else(|e| e.into_inner());
+      if m.store_vectors(embedder, &items).unwrap_or(0) == 0 {
+        break;
+      }
+    }
+  }
 }
 
 /// The context of a session in `root`, and the source its writes are
 /// recorded under.
-fn context(root: &Path, session: &str) -> (Context, String) {
+fn context(root: &Path) -> (Context, String) {
   let helper = crate::helpers::is_helper();
   let named = std::env::var(WORKSPACE_ENV)
     .ok()
@@ -341,9 +509,16 @@ fn context(root: &Path, session: &str) -> (Context, String) {
   };
   let source = match (&ctx.workspace, helper) {
     (Some(ws), true) => ws.name.clone(),
-    _ => "main".to_string(),
+    _ => MAIN_AGENT.to_string(),
   };
-  (ctx.with_session(session), source)
+  let agent = match helper {
+    true => std::env::var(AGENT_ENV)
+      .ok()
+      .filter(|n| !n.trim().is_empty())
+      .unwrap_or_else(|| source.clone()),
+    false => MAIN_AGENT.to_string(),
+  };
+  (ctx.with_agent(&agent), source)
 }
 
 /// The project a clone in a workspace belongs to: the repository its
@@ -386,6 +561,7 @@ mod tests {
       instructions: true,
       budget: 4_000,
       off: None,
+      embeddings: crate::settings::Embeddings::Off,
     }
   }
 
@@ -409,7 +585,7 @@ mod tests {
     )
     .unwrap();
     std::fs::write(ws.join(crate::workspace::META_FILE), "{}").unwrap();
-    let (ctx, source) = context(&clone, "s1");
+    let (ctx, source) = context(&clone);
     let w = ctx.workspace.expect("a workspace");
     assert_eq!(w.name, "main-fix");
     assert_eq!(w.dir, ws);
@@ -419,15 +595,15 @@ mod tests {
       Some("https://example.org/me/main.git")
     );
     assert_eq!(source, "main");
-    assert_eq!(ctx.session.as_deref(), Some("s1"));
+    assert_eq!(ctx.agent.as_deref(), Some("main"));
     // The main checkout itself is a plain project session.
-    let (ctx, _) = context(&main, "s2");
+    let (ctx, _) = context(&main);
     assert!(ctx.workspace.is_none());
     assert_eq!(ctx.project.unwrap().root, main);
   }
 
   #[test]
-  fn opens_with_instructions_index_and_session_notes() {
+  fn opens_with_instructions_index_and_agent_notes() {
     let tmp = tempfile::tempdir().unwrap();
     let base = canonical(tmp.path());
     let root = base.join("proj");
@@ -449,16 +625,16 @@ mod tests {
     assert!(saved.starts_with("Saved [uses-tabs]"), "{saved}");
     let note = m.call(
       "remember",
-      r#"{"name":"scratch","description":"A note for now","body":"",
-          "region":"session"}"#,
+      r#"{"name":"my-way","description":"Diff before committing","body":"",
+          "region":"agent"}"#,
     );
-    assert!(note.contains("in session"), "{note}");
+    assert!(note.contains("in agent main"), "{note}");
     // The snapshot changes only on refresh.
     assert!(!m.prompt(true).contains("uses-tabs"));
     m.refresh();
     assert!(m.prompt(true).contains("[uses-tabs]"));
-    assert!(!m.prompt(true).contains("[scratch]"));
-    assert_eq!(m.facts_loaded(), 1);
+    assert!(m.prompt(true).contains("[my-way]"));
+    assert_eq!(m.facts_loaded(), 2);
     assert!(m.prompt(false).contains("can only read the memory"));
     let names = |defs: Vec<Value>| -> Vec<String> {
       defs
@@ -468,12 +644,14 @@ mod tests {
     };
     assert!(names(m.definitions(true)).contains(&"remember".to_string()));
     assert_eq!(names(m.definitions(false)), ["recall", "memory_get"]);
-    assert_eq!(
-      m.note().unwrap(),
-      "memory: 1 fact (/memory) · instructions: \
-                                   CHOOK.md"
+    // The user's own CHOOK.md may be listed first, if they have one.
+    let note = m.note().unwrap();
+    assert!(
+      note.starts_with("memory: 2 facts (/memory) · instructions: ")
+        && note.ends_with("CHOOK.md"),
+      "{note}"
     );
-    assert_eq!(m.end_session(), 1);
+    assert_eq!(m.end_session(), 0);
     let off = MemorySettings {
       enabled: false,
       instructions: false,

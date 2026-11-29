@@ -209,7 +209,7 @@ impl From<crate::memory::RegionKind> for p::MemoryRegionKind {
       R::Global => p::MemoryRegionKind::Global,
       R::Project => p::MemoryRegionKind::Project,
       R::Workspace => p::MemoryRegionKind::Workspace,
-      R::Session => p::MemoryRegionKind::Session,
+      R::Agent => p::MemoryRegionKind::Agent,
     }
   }
 }
@@ -221,7 +221,7 @@ impl From<p::MemoryRegionKind> for crate::memory::RegionKind {
       p::MemoryRegionKind::Global => R::Global,
       p::MemoryRegionKind::Project => R::Project,
       p::MemoryRegionKind::Workspace => R::Workspace,
-      p::MemoryRegionKind::Session => R::Session,
+      p::MemoryRegionKind::Agent => R::Agent,
     }
   }
 }
@@ -235,6 +235,7 @@ impl From<crate::memory::Kind> for p::MemoryKind {
       K::Project => p::MemoryKind::Project,
       K::Reference => p::MemoryKind::Reference,
       K::Note => p::MemoryKind::Note,
+      K::Reminder => p::MemoryKind::Reminder,
     }
   }
 }
@@ -248,6 +249,7 @@ impl From<p::MemoryKind> for crate::memory::Kind {
       p::MemoryKind::Project => K::Project,
       p::MemoryKind::Reference => K::Reference,
       p::MemoryKind::Note => K::Note,
+      p::MemoryKind::Reminder => K::Reminder,
     }
   }
 }
@@ -260,6 +262,7 @@ impl From<crate::memory::Via> for p::MemoryVia {
       V::Entity => p::MemoryVia::Entity,
       V::Link => p::MemoryVia::Link,
       V::Top => p::MemoryVia::Top,
+      V::Meaning => p::MemoryVia::Meaning,
     }
   }
 }
@@ -285,6 +288,11 @@ pub fn memory_fact(f: &crate::memory::Fact) -> p::MemoryFact {
     last_used: f.last_used_at.map(rfc3339),
     use_count: u64::try_from(f.use_count).unwrap_or(0),
     superseded: f.superseded_by.is_some(),
+    reminder: f.reminder.as_ref().map(|r| p::MemoryReminder {
+      trigger: r.trigger.as_ref().map(|t| t.spec()),
+      when: r.trigger.as_ref().map(|t| t.describe()),
+      done: r.done_at.map(rfc3339),
+    }),
   }
 }
 

@@ -1369,7 +1369,9 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
                           session. The user sees it in the helper's lines \
                           and can watch and message the helper by it; the \
                           other helper tools accept it in place of the \
-                          workspace name. Optional."
+                          workspace name. The same short name for the same \
+                          area of work lets the helper's own memory carry \
+                          over. Optional."
         },
         "model": {
           "type": "string",
@@ -1464,7 +1466,10 @@ pub fn system_prompt(available: Result<&Helpers, &Unavailable>) -> String {
        their copy. After starting helpers, call wait_agents (or \
        agent_status), review each result with agent_diff, and only then \
        call request_merge, which shows the changes to the user and merges \
-       them into the project if they approve.{}",
+       them into the project if they approve. Give each helper a stable \
+       short_name per area of work (docs, tests, api): a helper keeps what \
+       it learns about its work under that name and finds it again when \
+       started under it later.{}",
       h.max_agents,
       if h.repos.len() > 1 {
         format!(

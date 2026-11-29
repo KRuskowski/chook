@@ -20,7 +20,7 @@
 //! ```text
 //! ---
 //! name: landlock-needs-wal-dir
-//! description: "SQLite under Landlock needs the whole memory folder"
+//! description: "A helper reads the project layer read-only"
 //! kind: project
 //! region: project
 //! project: "chook"
@@ -37,8 +37,10 @@
 //! Strings that could confuse a YAML reader are written as JSON strings
 //! (which YAML accepts), lists as JSON arrays. Only explicit links and
 //! `about` entries are listed: those in the body are found again on
-//! import. Session notes are not exported. Exporting the same memory
-//! twice gives the same bytes, and so does export → import → export.
+//! import. A reminder also has `trigger:` (when it has one) and `done:`
+//! (when it is done). Every layer is exported: global, projects,
+//! workspaces and agents. Exporting the same memory twice gives the same
+//! bytes, and so does export → import → export.
 //!
 //! Import is idempotent: a fact that exists with the same content is left
 //! alone, one that differs is reported as a conflict and not changed. It
@@ -55,7 +57,7 @@ use serde_json::Value;
 
 use super::engine::{Memory, RememberInput, slugify, validate_name};
 use super::store::{EdgeRow, FactId, FactRow, Origin, RegionId, RegionRow};
-use super::types::{Entity, Kind, RegionKind, RegionSet, Rel};
+use super::types::{Entity, Kind, RegionKind, RegionSet, Rel, Trigger};
 
 pub const INDEX_FILE: &str = "MEMORY.md";
 
@@ -184,11 +186,8 @@ fn parse_timestamp(text: &str) -> Option<i64> {
 /// `out`. Existing `.md` files in the region folders are replaced, so a
 /// re-export into the same folder drops forgotten facts.
 pub fn export(memory: &Memory, out: &Path) -> Result<ExportReport> {
-  let regions: Vec<RegionRow> = memory
-    .readable(RegionSet::ALL)
-    .into_iter()
-    .filter(|r| r.kind != RegionKind::Session)
-    .collect();
+  let _held = memory.held()?;
+  let regions: Vec<RegionRow> = memory.readable(RegionSet::ALL);
   let dirs = region_dirs(&regions);
   let mut names: HashMap<FactId, String> = HashMap::new();
   let mut per_region: Vec<(RegionRow, Vec<FactRow>)> = Vec::new();
@@ -250,6 +249,14 @@ pub fn export(memory: &Memory, out: &Path) -> Result<ExportReport> {
       file.push_str(&format!("source: {}\n", scalar(&f.source)));
       file.push_str(&format!("created: {}\n", timestamp(f.created_at)));
       file.push_str(&format!("updated: {}\n", timestamp(f.updated_at)));
+      if let Some(rem) = &f.reminder {
+        if let Some(t) = &rem.trigger {
+          file.push_str(&format!("trigger: {}\n", json(&t.spec())));
+        }
+        if let Some(done) = rem.done_at {
+          file.push_str(&format!("done: {}\n", timestamp(done)));
+        }
+      }
       let about: Vec<String> = memory
         .store
         .about(f.id)?
@@ -425,9 +432,6 @@ fn import_regions(
       .map(|n| n.to_string_lossy().into_owned())
       .unwrap_or_default();
     let kind = RegionKind::parse(&doc.get("region").unwrap_or_default())?;
-    if kind == RegionKind::Session {
-      continue;
-    }
     let region = import_region(memory, kind, doc, &regions, now)
       .with_context(|| format!("{}: bad {INDEX_FILE}", path.display()))?;
     regions.insert(dir_name.clone(), region.clone());
@@ -603,6 +607,11 @@ fn import_fact(
     None => None,
   };
   let about = doc.list("about");
+  let trigger = match doc.get("trigger") {
+    Some(t) => Some(Trigger::parse(&t)?),
+    None => None,
+  };
+  let done_at = doc.get("done").and_then(|t| parse_timestamp(&t));
   if let Some(existing) = memory.store.find_fact(region.id, &name)? {
     let mut stored_about: Vec<String> = memory
       .store
@@ -621,7 +630,9 @@ fn import_fact(
       && existing.description == description.trim()
       && existing.body == doc.body.trim_end()
       && existing.importance == importance.unwrap_or(existing.importance)
-      && stored_about == wanted_about;
+      && stored_about == wanted_about
+      && existing.reminder.as_ref().and_then(|r| r.trigger.clone()) == trigger
+      && existing.reminder.as_ref().and_then(|r| r.done_at) == done_at;
     if same {
       report.unchanged += 1;
       return Ok(Some((existing.id, doc)));
@@ -643,6 +654,8 @@ fn import_fact(
     source: Some(doc.get("source").unwrap_or_else(|| "import".into())),
     created_at: doc.get("created").and_then(|t| parse_timestamp(&t)),
     updated_at: doc.get("updated").and_then(|t| parse_timestamp(&t)),
+    trigger,
+    done_at,
   };
   let done = memory.remember_in(region, input)?;
   report.added += 1;

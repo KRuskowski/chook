@@ -37,9 +37,21 @@ indicatif = "0.18.6"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
-# SQLite for the memory store (chook-core/src/memory), compiled in so
-# release builds stay static; FTS5 is part of the bundled build.
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
+# The memory store (chook-core/src/memory): an embedded vector database
+# with full-text search, in pure Rust. Published as muninn-db, imported as
+# muninn. Pinned to a commit: chook needs Database::open_read_only,
+# Collection::write and scan, Query::boost and muninn::fuse, which are
+# newer than muninn-db 1.0.1; switch to the release that has them.
+muninn = { git = "https://github.com/KRuskowski/muninn", rev = "2e7d50efa23a034b74a610f600d70d831d35d697", package = "muninn-db" }
+# Local embeddings for the memory (static model2vec models, pure Rust).
+# Without default features: no Oniguruma (C) and no download client.
+model2vec-rs = { version = "0.5.1", default-features = false }
+# model2vec-rs's tokenizer; fancy-regex keeps it pure Rust (the default
+# Oniguruma is C, esaxx_fast is C++).
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+# Reads the SQLite memory of earlier versions once, to convert it.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+sha2 = "0.10.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 similar = "3.2.1"

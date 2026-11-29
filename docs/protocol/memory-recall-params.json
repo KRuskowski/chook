@@ -1,7 +1,7 @@
 {
   "$defs": {
     "MemoryRegionKind": {
-      "description": "Where a fact lives, which decides who sees it.",
+      "description": "The knowledge layer a fact lives in, which decides who sees it.",
       "oneOf": [
         {
           "const": "global",
@@ -19,8 +19,8 @@
           "type": "string"
         },
         {
-          "const": "session",
-          "description": "This run only; deleted when the session ends.",
+          "const": "agent",
+          "description": "One agent of the project (the main agent, or a named helper), kept\nacross its runs. Replaces `session` (still accepted when sent).",
           "type": "string"
         }
       ]

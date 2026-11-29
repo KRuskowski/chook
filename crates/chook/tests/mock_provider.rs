@@ -1885,7 +1885,7 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
       .collect()
   };
 
-  // Session 1: the model saves a fact, and a note for this session only.
+  // Session 1: the model saves a fact, and a note in its own agent layer.
   let first = MockServer::scripted(vec![
     tool_call_reply(
       "m1",
@@ -1902,9 +1902,9 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
       "remember",
       serde_json::json!({
         "name": "scratch-note",
-        "description": "Working on the nightly question right now",
+        "description": "Check the toolchain file before answering",
         "body": "",
-        "region": "session"
+        "region": "agent"
       }),
     ),
     text_reply("Noted."),
@@ -1935,16 +1935,19 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
   let saved = tool_result(&reqs[1], "m1");
   assert!(saved.starts_with("Saved [build-needs-nightly]"), "{saved}");
   let note = tool_result(&reqs[2], "m2");
-  assert!(note.contains("in session"), "{note}");
+  assert!(note.contains("in agent main"), "{note}");
   assert!(stderr(&out).contains("✓ remember build-needs-nightly"));
-  // The session note went with the session.
+  // Both are kept: the agent's note outlives the session.
   assert_eq!(
     facts(),
-    [("project".to_string(), "build-needs-nightly".to_string())]
+    [
+      ("agent".to_string(), "scratch-note".to_string()),
+      ("project".to_string(), "build-needs-nightly".to_string())
+    ]
   );
 
-  // Session 2: the fact is in the index; recall finds it with a reason;
-  // the session note of session 1 is gone; then the model forgets it.
+  // Session 2: both are in the index; recall finds the fact with a
+  // reason; then the model forgets it.
   let second = MockServer::scripted(vec![
     tool_call_reply(
       "r1",
@@ -1971,24 +1974,26 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
     ),
     "{system}"
   );
-  assert!(!system.contains("scratch-note"), "{system}");
+  assert!(
+    system.contains("## agent main\n- [scratch-note]"),
+    "{system}"
+  );
   let recalled = tool_result(&reqs[1], "r1");
   assert!(recalled.contains("[build-needs-nightly]"), "{recalled}");
   assert!(recalled.contains("why: matches"), "{recalled}");
-  assert!(!recalled.contains("scratch-note"), "{recalled}");
   let forgot = tool_result(&reqs[2], "f1");
   assert!(
     forgot.starts_with("Forgot [build-needs-nightly]"),
     "{forgot}"
   );
 
-  // Session 3: nothing left.
-  assert!(facts().is_empty(), "{:?}", facts());
+  // Session 3: only the agent's note is left.
+  assert_eq!(facts(), [("agent".to_string(), "scratch-note".to_string())]);
   let third = MockServer::start();
   let out = sb.run_detached(&project, &agent_args(&third.url, &["hi"]), &env);
   assert_ok(&out);
   let system = system_prompt(&third.only_request());
-  assert!(system.contains("## Memory index\n(empty)"), "{system}");
+  assert!(system.contains("[scratch-note]"), "{system}");
   assert!(!system.contains("build-needs-nightly"), "{system}");
 }
 

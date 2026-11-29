@@ -13,7 +13,7 @@ Checked on Windows 11 (25H2) with PowerShell 5.1 and cmd.exe:
 | Keys | everything in [tui.md](tui.md#keys): Shift+Tab, Alt+1 … Alt+9, Alt+0, Alt+↑↓ and Ctrl+↑↓, Esc, Alt+Enter and Ctrl+J for a new line, Ctrl+G, Ctrl+C, Ctrl+D |
 | Approvals | the question appears in the chat as on Linux; Ctrl+C at the question stops the answer |
 | Helper agents | started, watched (Alt+1), talked to, cancelled, merged and dropped; their questions come to the chat; `/workspaces` with all its actions, including a shell in a workspace (`%COMSPEC%`, normally cmd.exe) |
-| Memory | the database and its `-wal` and `-shm` files in `%APPDATA%\chook\memory\`, `/memory`, `chook --memory stats`, `export` and `import` |
+| Memory | the knowledge layers (one database each) and the local model in `%APPDATA%\chook\memory\`, `/memory`, `chook --memory stats`, `export`, `import` and `fetch-model` |
 | `chook serve --stdio` | for programs that drive chook, including helpers; `scripts/serve-client.py` works with Windows' Python |
 | Conversations | `chook -c`, `chook --resume`, `/resume` |
 | `/login` | keys in the Windows Credential Manager, or in a key file where it cannot be reached (see below) |
@@ -80,7 +80,7 @@ There is still no tool that runs commands, on Windows as everywhere else.
 | Settings | `%APPDATA%\chook\config.toml` |
 | Keys kept in a file | `%APPDATA%\chook\keys\<provider>` |
 | Conversations, audit log, input history | `%APPDATA%\chook\` |
-| Memory | `%APPDATA%\chook\memory\memory.db` |
+| Memory | `%APPDATA%\chook\memory\` |
 | Helper workspaces | `%APPDATA%\chook\workspaces\` (setting `workspaces_dir`) |
 | Your own themes | `%APPDATA%\chook\themes\` |
 | Records of what the sandbox may open, until it ends | `%APPDATA%\chook\sandbox\` |

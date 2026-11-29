@@ -1,0 +1,323 @@
+{
+  "about": [
+    {
+      "entity": 1,
+      "fact": 3,
+      "origin": "body"
+    },
+    {
+      "entity": 2,
+      "fact": 4,
+      "origin": "explicit"
+    },
+    {
+      "entity": 3,
+      "fact": 10,
+      "origin": "explicit"
+    },
+    {
+      "entity": 4,
+      "fact": 10,
+      "origin": "explicit"
+    }
+  ],
+  "dangling": [
+    {
+      "src": 5,
+      "target": "future-plan"
+    }
+  ],
+  "edges": [
+    {
+      "created_at": 1790003600,
+      "dst": 1,
+      "note": null,
+      "origin": "explicit",
+      "rel": "part_of",
+      "src": 3
+    },
+    {
+      "created_at": 1790003600,
+      "dst": 4,
+      "note": null,
+      "origin": "body",
+      "rel": "relates",
+      "src": 3
+    },
+    {
+      "created_at": 1790030000,
+      "dst": 11,
+      "note": null,
+      "origin": "body",
+      "rel": "relates",
+      "src": 3
+    },
+    {
+      "created_at": 1790003600,
+      "dst": 3,
+      "note": null,
+      "origin": "explicit",
+      "rel": "contradicts",
+      "src": 5
+    },
+    {
+      "created_at": 1790003600,
+      "dst": 6,
+      "note": "moved in 2.0",
+      "origin": "explicit",
+      "rel": "supersedes",
+      "src": 7
+    },
+    {
+      "created_at": 1790020000,
+      "dst": 4,
+      "note": null,
+      "origin": "body",
+      "rel": "relates",
+      "src": 10
+    }
+  ],
+  "entities": [
+    {
+      "id": 1,
+      "key": "src/lockdown.rs",
+      "kind": "file"
+    },
+    {
+      "id": 2,
+      "key": "sandbox",
+      "kind": "topic"
+    },
+    {
+      "id": 3,
+      "key": "mdbook",
+      "kind": "tool"
+    },
+    {
+      "id": 4,
+      "key": "docs/memory.md",
+      "kind": "file"
+    }
+  ],
+  "facts": [
+    {
+      "body": "No preamble.",
+      "created_at": 1790000000,
+      "description": "Wants short answers",
+      "id": 1,
+      "importance": 3,
+      "kind": "user",
+      "last_used_at": null,
+      "name": "prefers-short-answers",
+      "region": 1,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790000000,
+      "use_count": 0
+    },
+    {
+      "body": "Code bleibt englisch. Umlaute: äöüß „Zitat“",
+      "created_at": 1790000000,
+      "description": "Auf Deutsch antworten, wenn auf Deutsch gefragt",
+      "id": 2,
+      "importance": 2,
+      "kind": "feedback",
+      "last_used_at": null,
+      "name": "antworten-auf-deutsch",
+      "region": 1,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790000000,
+      "use_count": 0
+    },
+    {
+      "body": "See src/lockdown.rs and [[memory-folder-rw]]; also [[not-yet-written]].",
+      "created_at": 1790003600,
+      "description": "Landlock goes on before tokio starts",
+      "id": 3,
+      "importance": 2,
+      "kind": "project",
+      "last_used_at": 1790007200,
+      "name": "landlock-lock-order",
+      "region": 2,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790003600,
+      "use_count": 2
+    },
+    {
+      "body": "Helpers get it via CHOOK_MEMORY_DIR.",
+      "created_at": 1790003600,
+      "description": "The memory folder stays writable",
+      "id": 4,
+      "importance": 1,
+      "kind": "project",
+      "last_used_at": null,
+      "name": "memory-folder-rw",
+      "region": 2,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790003600,
+      "use_count": 0
+    },
+    {
+      "body": "Tag vX.Y.Z, CI builds. Later: [[future-plan]].\n\nSecond paragraph with `code` and a list:\n- one\n- two",
+      "created_at": 1790003600,
+      "description": "How to cut a release",
+      "id": 5,
+      "importance": 0,
+      "kind": "reference",
+      "last_used_at": null,
+      "name": "release-steps",
+      "region": 2,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790003600,
+      "use_count": 0
+    },
+    {
+      "body": "",
+      "created_at": 1790003600,
+      "description": "Server listens on 8080",
+      "id": 6,
+      "importance": 1,
+      "kind": "note",
+      "last_used_at": null,
+      "name": "port-old",
+      "region": 2,
+      "source": "main",
+      "superseded_by": 7,
+      "updated_at": 1790003600,
+      "use_count": 0
+    },
+    {
+      "body": "",
+      "created_at": 1790003600,
+      "description": "Server listens on 9090",
+      "id": 7,
+      "importance": 1,
+      "kind": "note",
+      "last_used_at": null,
+      "name": "port-new",
+      "region": 2,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790003600,
+      "use_count": 0
+    },
+    {
+      "body": "temporary",
+      "created_at": 1790003600,
+      "description": "a session note",
+      "id": 8,
+      "importance": 1,
+      "kind": "note",
+      "last_used_at": null,
+      "name": "scratch",
+      "region": 3,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790003600,
+      "use_count": 0
+    },
+    {
+      "body": "2026/ holds this year's notes.",
+      "created_at": 1790010000,
+      "description": "Notes are kept by year",
+      "id": 9,
+      "importance": 1,
+      "kind": "project",
+      "last_used_at": null,
+      "name": "notes-layout",
+      "region": 4,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790010000,
+      "use_count": 0
+    },
+    {
+      "body": "Retry once; [[memory-folder-rw]] is unrelated.",
+      "created_at": 1790020000,
+      "description": "The docs build fails now and then",
+      "id": 10,
+      "importance": 1,
+      "kind": "note",
+      "last_used_at": null,
+      "name": "docs-build-flaky",
+      "region": 5,
+      "source": "chook-fix-docs",
+      "superseded_by": null,
+      "updated_at": 1790020000,
+      "use_count": 0
+    },
+    {
+      "body": "",
+      "created_at": 1790030000,
+      "description": "Now it exists",
+      "id": 11,
+      "importance": 1,
+      "kind": "note",
+      "last_used_at": null,
+      "name": "not-yet-written",
+      "region": 2,
+      "source": "main",
+      "superseded_by": null,
+      "updated_at": 1790030000,
+      "use_count": 0
+    }
+  ],
+  "region_projects": [
+    {
+      "project": 2,
+      "workspace": 5
+    }
+  ],
+  "regions": [
+    {
+      "created_at": 0,
+      "id": 1,
+      "key": "",
+      "kind": "global",
+      "name": "global",
+      "path": null,
+      "remote": null
+    },
+    {
+      "created_at": 1795889538,
+      "id": 2,
+      "key": "git:example.org/me/chook",
+      "kind": "project",
+      "name": "chook",
+      "path": "/fixture/src/chook",
+      "remote": "https://example.org/me/chook.git"
+    },
+    {
+      "created_at": 1795889538,
+      "id": 3,
+      "key": "20261101T090000.000-1",
+      "kind": "session",
+      "name": "20261101T090000.000-1",
+      "path": null,
+      "remote": null
+    },
+    {
+      "created_at": 1795889538,
+      "id": 4,
+      "key": "path:/fixture/src/notes",
+      "kind": "project",
+      "name": "notes",
+      "path": "/fixture/src/notes",
+      "remote": null
+    },
+    {
+      "created_at": 1795889538,
+      "id": 5,
+      "key": "chook-fix-docs:/fixture/workspaces/chook-fix-docs",
+      "kind": "workspace",
+      "name": "chook-fix-docs",
+      "path": "/fixture/workspaces/chook-fix-docs",
+      "remote": null
+    }
+  ],
+  "user_version": 2
+}

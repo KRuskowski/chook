@@ -51,6 +51,25 @@ pub struct MemorySettings {
   pub budget: usize,
   /// Why the memory is off, when it is.
   pub off: Option<String>,
+  /// Meaning search for recall.
+  pub embeddings: Embeddings,
+}
+
+/// Where the vectors for meaning search come from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Embeddings {
+  /// None: recall matches words only.
+  Off,
+  /// The local model, on this computer (the default).
+  #[default]
+  Local,
+  /// A provider's embeddings endpoint (opt-in: the facts' text is sent
+  /// to it).
+  Provider {
+    provider: Option<String>,
+    model: Option<String>,
+    dimensions: Option<u32>,
+  },
 }
 
 /// The effective settings of a session.
@@ -353,6 +372,22 @@ pub fn resolve(
       .budget
       .unwrap_or(config::DEFAULT_MEMORY_BUDGET),
     off: None,
+    embeddings: match &memory_config.embeddings {
+      None => Embeddings::Local,
+      Some(config::EmbeddingsConfig::Name(n)) => match n.as_str() {
+        "local" => Embeddings::Local,
+        "off" => Embeddings::Off,
+        other => anyhow::bail!(
+          "in [memory]: embeddings must be \"local\", \"off\" or a table \
+           such as {{ provider = \"openai\" }}, not {other:?}"
+        ),
+      },
+      Some(config::EmbeddingsConfig::Provider(p)) => Embeddings::Provider {
+        provider: p.provider.clone(),
+        model: p.model.clone(),
+        dimensions: p.dimensions,
+      },
+    },
   };
   if !memory.enabled {
     memory.off = Some("[memory] enabled = false".to_string());
@@ -804,6 +839,40 @@ mod tests {
     let s = resolve(&user(""), Some(&d.config), &d.root, &flags).unwrap();
     assert!(!s.memory.enabled && !s.memory.instructions);
     assert_eq!(s.memory.off.as_deref(), Some("--no-memory"));
+  }
+
+  #[test]
+  fn meaning_search_is_local_by_default_and_a_provider_only_when_named() {
+    let d = dirs();
+    assert_eq!(
+      resolve_in(&d, "", None).memory.embeddings,
+      Embeddings::Local
+    );
+    let s = resolve_in(&d, "[memory]\nembeddings = \"off\"\n", None);
+    assert_eq!(s.memory.embeddings, Embeddings::Off);
+    let s = resolve_in(
+      &d,
+      "[memory]\nembeddings = { provider = \"gw\", model = \"e\", \
+       dimensions = 768 }\n",
+      None,
+    );
+    assert_eq!(
+      s.memory.embeddings,
+      Embeddings::Provider {
+        provider: Some("gw".into()),
+        model: Some("e".into()),
+        dimensions: Some(768),
+      }
+    );
+    let user = user("[memory]\nembeddings = \"cloud\"\n");
+    let err =
+      resolve(&user, Some(&d.config), &d.root, &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("\"local\", \"off\""), "{err}");
+    let err = config::parse_file_config(
+      "[memory]\nembeddings = { provider = \"gw\", size = 3 }\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown field `size`"), "{err}");
   }
 
   #[test]

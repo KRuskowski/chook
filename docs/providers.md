@@ -300,3 +300,34 @@ url = "https://ollama.com/v1"
 key_env = "OLLAMA_API_KEY"
 model = "gpt-oss:120b"
 ```
+
+## Embeddings
+
+chook finds remembered facts by meaning with a small model on your computer (see [memory.md](memory.md#finding-facts-by-meaning)); nothing of your memory goes to a provider for that. If you prefer your provider's embeddings, say so in `[memory]`, and chook uses its OpenAI-compatible `POST /embeddings`, with the provider's address, key, headers and `key_cmd` like every other request. **The text of every fact and every recall question is then sent to that provider.**
+
+```toml
+[memory]
+embeddings = { provider = "openai" }                 # the provider's embedding model
+# embeddings = { provider = "litellm", model = "gemini-embedding", dimensions = 768 }
+```
+
+Three built-in providers name an embedding model, used when `model` is not given:
+
+| Provider | Embedding model | Vector length | Checked against |
+|---|---|---|---|
+| `openai` | `text-embedding-3-small` | 1536, or what `dimensions` asks for | [embeddings guide](https://developers.openai.com/api/docs/guides/embeddings) |
+| `gemini` | `gemini-embedding-001` | the model's own | [OpenAI compatibility](https://aistudio.google.com/docs/openai) |
+| `mistral` | `mistral-embed` | 1024 | [text embeddings](https://docs.mistral.ai/inference/embeddings/text-embeddings) |
+
+Any other provider section can name one, for example a LiteLLM proxy that serves an embedding model:
+
+```toml
+[providers.litellm]
+url = "https://litellm.example.com/v1"
+key_file = "~/.config/chook/litellm-key"
+model = "gpt-oss"
+embedding_model = "gemini-embedding"    # a model_name from the proxy's config
+embedding_dimensions = 768              # sent as `dimensions`; leave out if the model has no choice
+```
+
+`dimensions` (in `[memory] embeddings`) and `embedding_dimensions` (in the provider section) ask for shorter vectors where the model supports it; 768 is plenty for a memory and keeps it small. Leave them out for a model that has a fixed length (Mistral's), or that refuses the parameter. When a locked session's network is limited to the provider's port (`[sandbox] network = "provider"`), the embeddings provider's port is allowed too. What the provider reports as the cost of embeddings is added to the session's cost.

@@ -573,9 +573,13 @@ impl Model {
         }
       }
       Pending::MemoryList => {
-        if let (Ok(list), Some(Dialog::Memory(view))) =
+        if let (Ok(mut list), Some(Dialog::Memory(view))) =
           (parse::<MemoryList>(result), &mut self.dialog)
         {
+          // Open reminders first, the rest in the engine's order.
+          list.facts.sort_by_key(|f| {
+            f.reminder.as_ref().is_none_or(|r| r.done.is_some())
+          });
           view.selected = view.selected.min(list.facts.len().saturating_sub(1));
           view.list = Some(list);
           view.details = None;
@@ -1856,6 +1860,27 @@ impl Model {
     );
   }
 
+  /// Marks the highlighted reminder done, or open again.
+  pub fn memory_done(&mut self, done: bool) {
+    let Some(Dialog::Memory(v)) = &self.dialog else {
+      return;
+    };
+    let Some(f) = v.fact() else {
+      return;
+    };
+    let what = if done {
+      format!("{} is done", f.name)
+    } else {
+      format!("{} is open again", f.name)
+    };
+    let name = qualified(f);
+    self.request(
+      method::MEMORY_UPDATE,
+      json!({"name": name, "done": done}),
+      Pending::MemoryChanged(what),
+    );
+  }
+
   /// Moves the highlighted fact to region `to`.
   pub fn memory_promote(&mut self, to: MemoryRegionKind) {
     let Some(Dialog::Memory(v)) = &self.dialog else {
@@ -2392,9 +2417,9 @@ mod tests {
     assert_eq!(methods(&out), ["memory/list"]);
     m.line(
       &json!({"jsonrpc": "2.0", "id": 2, "result": {
-        "facts": [fact("tabs", "session"), fact("short", "project")],
+        "facts": [fact("tabs", "agent"), fact("short", "project")],
         "regions": [
-          {"kind": "session", "label": "session", "facts": 1,
+          {"kind": "agent", "label": "agent main", "facts": 1,
            "writable": true},
           {"kind": "project", "label": "project p", "facts": 1,
            "writable": true}],
@@ -2404,10 +2429,10 @@ mod tests {
     // The first fact in full.
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["memory/get"]);
-    assert_eq!(out[0].params["name"], "session/tabs");
+    assert_eq!(out[0].params["name"], "agent/tabs");
     m.line(
       &json!({"jsonrpc": "2.0", "id": 3, "result": {
-        "fact": fact("tabs", "session"), "body": "Use **tabs**."}})
+        "fact": fact("tabs", "agent"), "body": "Use **tabs**."}})
       .to_string(),
     );
     let Some(Dialog::Memory(v)) = &m.dialog else {
@@ -2419,7 +2444,7 @@ mod tests {
     assert_eq!(methods(&out), ["memory/promote"]);
     assert_eq!(
       out[0].params,
-      json!({"name": "session/tabs",
+      json!({"name": "agent/tabs",
                                      "to": "project"})
     );
     m.line(
@@ -2435,6 +2460,49 @@ mod tests {
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["memory/get", "memory/forget"]);
     assert_eq!(out[1].params["name"], "project/short");
+  }
+
+  #[test]
+  fn open_reminders_come_first_and_can_be_marked_done() {
+    let mut m = ready(false);
+    m.open_memory();
+    m.take_outbox();
+    let mut reminder = fact("update-docs", "project");
+    reminder["kind"] = json!("reminder");
+    reminder["reminder"] = json!({"trigger": "path:docs/",
+                                  "when": "when docs/ is touched"});
+    let mut done = fact("old-chore", "project");
+    done["kind"] = json!("reminder");
+    done["reminder"] = json!({"done": "2026-11-01T00:00:00Z"});
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {
+        "facts": [fact("short", "project"), done, reminder],
+        "regions": [{"kind": "project", "label": "project p", "facts": 3,
+                     "writable": true}],
+        "enabled": true}})
+      .to_string(),
+    );
+    let Some(Dialog::Memory(v)) = &m.dialog else {
+      panic!("no memory dialog")
+    };
+    let names: Vec<&str> = v
+      .list
+      .as_ref()
+      .unwrap()
+      .facts
+      .iter()
+      .map(|f| f.name.as_str())
+      .collect();
+    assert_eq!(names, ["update-docs", "short", "old-chore"]);
+    m.take_outbox();
+    m.memory_done(true);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/update"]);
+    assert_eq!(
+      out[0].params,
+      json!({"name": "project/update-docs",
+                                     "done": true})
+    );
   }
 
   #[test]

@@ -27,6 +27,11 @@
           "const": "note",
           "description": "Anything else.",
           "type": "string"
+        },
+        {
+          "const": "reminder",
+          "description": "Something to do later; see [`MemoryFact::reminder`].",
+          "type": "string"
         }
       ]
     }
@@ -44,6 +49,14 @@
       "default": null,
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "done": {
+      "default": null,
+      "description": "For a reminder: true marks it done, false opens it again.",
+      "type": [
+        "boolean",
         "null"
       ]
     },

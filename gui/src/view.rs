@@ -3025,6 +3025,23 @@ fn panel(app: &App) -> Option<Widget> {
   Some(p)
 }
 
+/// A reminder that is not done yet.
+fn open_reminder(f: &chook_protocol::MemoryFact) -> bool {
+  f.reminder.as_ref().is_some_and(|r| r.done.is_none())
+}
+
+/// The third column of a fact's row: when an open reminder comes up,
+/// else its layer.
+fn row_place(f: &chook_protocol::MemoryFact) -> String {
+  match &f.reminder {
+    Some(r) if r.done.is_none() => {
+      r.when.clone().unwrap_or_else(|| "any time".to_string())
+    }
+    Some(_) => format!("done · {}", f.region_label),
+    None => f.region_label.clone(),
+  }
+}
+
 fn kind_color(k: MemoryKind) -> Color {
   let p = pal();
   match k {
@@ -3033,6 +3050,7 @@ fn kind_color(k: MemoryKind) -> Color {
     MemoryKind::Project => p.lime,
     MemoryKind::Reference => p.turquoise,
     MemoryKind::Note => p.grey70,
+    MemoryKind::Reminder => p.orchid,
   }
 }
 
@@ -3043,6 +3061,7 @@ fn kind_name(k: MemoryKind) -> &'static str {
     MemoryKind::Project => "project",
     MemoryKind::Reference => "reference",
     MemoryKind::Note => "note",
+    MemoryKind::Reminder => "reminder",
   }
 }
 
@@ -3133,9 +3152,13 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
         (
           inner * 0.52,
           ui::label(
-            &ui::fit(&f.region_label, FontFace::Sans, 12.5, inner * 0.3),
+            &ui::fit(&row_place(f), FontFace::Sans, 12.5, inner * 0.3),
             12.5,
-            c.text_secondary,
+            if open_reminder(f) {
+              pal().orchid
+            } else {
+              c.text_secondary
+            },
           ),
         ),
         (inner * 0.86, stars.label(12.0)),
@@ -3186,9 +3209,25 @@ pub fn memory_dialog(app: &App, inner: f32) -> Widget {
         theme,
       ));
     }
+    if let Some(r) = &f.reminder
+      && writable(f.region)
+    {
+      let (label, id) = if r.done.is_none() {
+        ("Done", "mem-done")
+      } else {
+        ("Open again", "mem-reopen")
+      };
+      buttons.push(ui::icon_button(
+        Icon::Check,
+        label,
+        id,
+        Look::Normal,
+        theme,
+      ));
+    }
     if matches!(
       f.region,
-      MemoryRegionKind::Workspace | MemoryRegionKind::Session
+      MemoryRegionKind::Workspace | MemoryRegionKind::Agent
     ) && writable(MemoryRegionKind::Project)
     {
       buttons.push(ui::icon_button(

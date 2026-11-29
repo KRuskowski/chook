@@ -924,6 +924,7 @@ impl Engine {
       None => RegionSet::ALL,
     };
     let facts = mem.list(filter, params.superseded)?;
+    let reminders = mem.open_reminders()?;
     let regions = mem
       .region_summary()?
       .into_iter()
@@ -936,6 +937,7 @@ impl Engine {
       .collect();
     Ok(p::MemoryList {
       facts: facts.iter().map(crate::proto::memory_fact).collect(),
+      reminders: reminders.iter().map(crate::proto::memory_fact).collect(),
       regions,
       enabled: true,
       off: None,
@@ -982,8 +984,16 @@ impl Engine {
       region: params.region.map(Into::into),
       about: params.about,
       source: Some("user".to_string()),
+      trigger: params
+        .trigger
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(crate::memory::Trigger::parse)
+        .transpose()?,
       ..RememberInput::default()
     })?;
+    drop(mem);
+    self.memory()?.vectors_changed();
     Ok(crate::proto::memory_remembered(&done))
   }
 
@@ -1021,6 +1031,7 @@ impl Engine {
     let fact = mem.edit(
       &params.name,
       FactEdit {
+        done: params.done,
         description: params.description,
         body: params.body,
         kind: params.kind.map(Into::into),
@@ -1327,6 +1338,19 @@ impl State {
   fn account(&mut self, total: &Turn) {
     if let Some(cost) = total.cost {
       *self.session_cost.get_or_insert(0.0) += cost;
+    }
+    // Embeddings a provider computed for meaning search (opt-in) count
+    // towards the session's cost when it says what they cost.
+    if let Some(cost) = self
+      .shared
+      .memory
+      .as_ref()
+      .and_then(|m| m.take_embedding_usage().cost)
+    {
+      *self.session_cost.get_or_insert(0.0) += cost;
+      if let Some(spend) = &mut self.budget.spend {
+        *spend += cost;
+      }
     }
     if !total.interrupted {
       self.last = Some(total.usage());
@@ -1921,8 +1945,8 @@ impl State {
     Ok(changed)
   }
 
-  /// Stops the helpers and the supervisor, and deletes this run's
-  /// session notes from the memory (idempotent).
+  /// Stops the helpers and the supervisor, and ends the memory's session
+  /// (idempotent).
   fn stop(&mut self) {
     if let Some(h) = &self.shared.helpers {
       h.stop();

@@ -23,13 +23,25 @@ ignore.workspace = true
 keyring.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
+muninn.workspace = true
+model2vec-rs.workspace = true
+tokenizers.workspace = true
+sha2.workspace = true
+# Only to convert the memory of earlier versions (see
+# src/memory/migrate.rs); `--no-default-features` leaves it out.
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
 tokio.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+
+[features]
+default = ["sqlite-migration"]
+# Converts the SQLite memory of chook versions before the layer
+# databases. Costs about 1 MB of binary.
+sqlite-migration = ["dep:rusqlite"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -44,6 +56,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite.workspace = true
 
 # The memory database across processes, under Landlock, and its benchmark
 # (CHOOK_MEMORY_BENCH=1); starts itself again as child processes.

@@ -251,6 +251,8 @@ pub async fn login(
     key_cmd: None,
     model: model.clone(),
     system: def.system.clone().or(file.system.clone()),
+    embedding_model: def.embedding_model.clone(),
+    embedding_dimensions: def.embedding_dimensions,
   };
   if env.locked {
     let Some(saver) = &env.saver else {
@@ -541,6 +543,8 @@ fn ask_new_server(
     model: None,
     system: None,
     key: KeySource::default(),
+    embedding_model: None,
+    embedding_dimensions: None,
   }))
 }
 
