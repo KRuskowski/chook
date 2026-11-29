@@ -219,6 +219,17 @@ pub struct MemoryConfig {
   pub budget: Option<usize>,
 }
 
+/// `[helpers]`: how the main agent works with helper agents (see
+/// docs/subagents.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelpersConfig {
+  /// The main agent plans and delegates the work to helpers (default
+  /// true); false: it delegates independent subtasks and does the rest
+  /// itself.
+  pub orchestrate: Option<bool>,
+}
+
 /// Characters of the memory index at the start of a session.
 pub const DEFAULT_MEMORY_BUDGET: usize = 8_000;
 /// The largest index budget accepted.
@@ -282,6 +293,7 @@ pub struct FileConfig {
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
   pub memory: Option<MemoryConfig>,
+  pub helpers: Option<HelpersConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1224,6 +1236,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # instructions = true
 # budget = 8000
 
+# Helper agents (more settings for them are at the top). orchestrate =
+# true (the default): the model you talk to plans the work, hands it to
+# helpers, reviews their changes and asks you to merge them. false: it
+# does most of the work itself and delegates only independent parts.
+# /orchestrate in the chat switches it for a session; a project can only
+# switch it off.
+#
+# [helpers]
+# orchestrate = true
+
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
 #
@@ -1522,6 +1544,7 @@ mod tests {
     assert_eq!(cfg.theme.as_deref(), Some("ocean"));
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
+    assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
     let sub = cfg.subagents();
     assert_eq!(sub.timeout, std::time::Duration::from_secs(15 * 60));
     assert_eq!(sub.workspaces_dir, Some(expand_tilde("~/chook-workspaces")));

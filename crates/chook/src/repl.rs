@@ -131,6 +131,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "helper agents of this project and their state",
   ),
   (
+    "/orchestrate",
+    "[on|off]",
+    "the model as orchestrator: it plans and hands the work to helpers",
+  ),
+  (
     "/workspaces",
     "",
     "manage helper workspaces: state, changes, size; merge, resume, \
@@ -278,6 +283,8 @@ enum Command {
   Save(Option<String>),
   Copy,
   Agent(Option<bool>),
+  /// `/orchestrate [on|off]`.
+  Orchestrate(Option<bool>),
   Mode(Option<String>),
   Permissions,
   Agents,
@@ -429,6 +436,14 @@ fn parse_command(text: &str) -> Input {
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
     },
     "/agents" => plain(Command::Agents),
+    "/orchestrate" => match arg.as_deref() {
+      None => Input::Command(Command::Orchestrate(None)),
+      Some("on") => Input::Command(Command::Orchestrate(Some(true))),
+      Some("off") => Input::Command(Command::Orchestrate(Some(false))),
+      Some(_) => Input::Invalid(
+        "use /orchestrate, /orchestrate on or /orchestrate off".into(),
+      ),
+    },
     "/workspaces" => plain(Command::Workspaces),
     "/helpers" => plain(Command::Helpers),
     "/main" => plain(Command::Main),
@@ -1564,6 +1579,10 @@ impl Repl {
       Command::Save(file) => self.save_markdown(file).await,
       Command::Copy => self.copy().await,
       Command::Agent(on) => match self.engine.switch_tools(on).await {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
+      Command::Orchestrate(on) => match self.engine.set_orchestrate(on).await {
         Ok(changed) => print_changed(&changed),
         Err(e) => print_error(&e),
       },
@@ -2806,7 +2825,8 @@ fn print_help() {
   };
   let hang = " ".repeat(22);
   for (name, args, what) in COMMANDS.iter().filter(|c| !c.2.is_empty()) {
-    let usage = format!("{name} {args}");
+    // A long usage keeps a space before its text.
+    let usage = format!("{name} {args} ");
     ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
   }
   println!();
@@ -2896,6 +2916,19 @@ mod tests {
     );
     assert_eq!(parse_input("/copy"), cmd(Command::Copy));
     assert_eq!(parse_input("/agents"), cmd(Command::Agents));
+    assert_eq!(parse_input("/orchestrate"), cmd(Command::Orchestrate(None)));
+    assert_eq!(
+      parse_input("/orchestrate on"),
+      cmd(Command::Orchestrate(Some(true)))
+    );
+    assert_eq!(
+      parse_input("/orchestrate off"),
+      cmd(Command::Orchestrate(Some(false)))
+    );
+    assert!(matches!(
+      parse_input("/orchestrate maybe"),
+      Input::Invalid(_)
+    ));
     assert_eq!(parse_input("/memory"), cmd(Command::Memory(None)));
     assert_eq!(
       parse_input("/instructions"),
