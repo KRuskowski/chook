@@ -1366,3 +1366,167 @@ fn approval_buttons_are_compact_with_their_keys_as_keycaps() {
     && t.contains("Esc")
     && t.contains("stops the turn")));
 }
+
+// The Instructions panel.
+
+/// The answers that open the Instructions panel on the user's file.
+fn instructions_open(app: &mut App) {
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["instructions/list"]);
+  let chook_protocol::Id::Number(id) = out[0].id.clone() else {
+    panic!("id")
+  };
+  let file = |id: &str, scope: &str, author: &str| {
+    json!({"id": id, "scope": scope, "author": author,
+           "path": if id == "global" { "~/.config/chook/CHOOK.md" } else { id },
+           "exists": id == "global", "size": 18, "loaded": id == "global",
+           "editable": true, "not_editable": null})
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "files": [file("global", "global", "user"),
+              file("CHOOK.md", "project", "repository")],
+    "enabled": true, "limit": 32768}}))]);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["instructions/read"]);
+  let chook_protocol::Id::Number(id) = out[0].id.clone() else {
+    panic!("id")
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "file": file("global", "global", "user"),
+    "text": "Answer in German.\n", "revision": "r1"}}))]);
+}
+
+#[test]
+fn the_instructions_panel_edits_and_saves_with_ctrl_s() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  chord(&mut app, "ctrl+shift+i", &mut clip);
+  assert!(app.panel_open());
+  instructions_open(&mut app);
+  assert_eq!(app.instr_text, "Answer in German.\n");
+  settled(&mut app);
+  assert!(
+    spot(&app, "instr-scope:CHOOK.md").is_some(),
+    "a scope switch"
+  );
+  // Typing goes to the text field, not the composer.
+  app.input(&key(Key::End), &mut clip);
+  typed(&mut app, "Be brief.", &mut clip);
+  assert_eq!(app.instr_text, "Answer in German.\nBe brief.");
+  assert!(app.composer.is_empty());
+  assert!(app.model.instructions().unwrap().dirty(&app.instr_text));
+  settled(&mut app);
+  assert!(
+    spot(&app, "instr-revert").is_some(),
+    "unsaved: Revert shows"
+  );
+  chord(&mut app, "ctrl+s", &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["instructions/write"]);
+  assert_eq!(
+    out[0].params,
+    json!({"file": "global", "text": "Answer in German.\nBe brief.",
+           "revision": "r1"})
+  );
+  // Esc closes; the panel comes back as it was.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(!app.panel_open());
+  assert!(app.focus_is(COMPOSER_ID));
+}
+
+#[test]
+fn the_instructions_panel_opens_from_the_menu_memory_and_splash() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  // The start page, in a session with file tools (a memory status).
+  settled(&mut app);
+  assert!(
+    spot(&app, "instructions").is_none(),
+    "not without file tools"
+  );
+  app.pump([event(json!({"type": "status_changed", "model": "a",
+    "provider": "p", "mode": "ask", "tools": true, "busy": false,
+    "helpers": [], "memory": {"enabled": true, "facts": 0,
+    "instructions": []}}))]);
+  settled(&mut app);
+  click_at(&mut app, "instructions", &mut clip);
+  assert!(app.model.instructions().is_some());
+  instructions_open(&mut app);
+  app.click("panel:close");
+  // The app's menu.
+  app.click("app-menu");
+  let menu = app.menu.clone().unwrap();
+  assert!(menu.contains("instructions"));
+  assert!(
+    menu
+      .items
+      .iter()
+      .any(|i| i.keys.as_deref() == Some("Ctrl+Shift+I"))
+  );
+  app.menu = None;
+  // The memory panel's header.
+  app.model.open_memory();
+  app.outbox();
+  settled(&mut app);
+  click_at(&mut app, "instructions", &mut clip);
+  assert!(app.model.instructions().is_some());
+}
+
+#[test]
+fn a_conflict_in_the_instructions_panel_is_reloaded_or_overwritten() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.click("instructions");
+  instructions_open(&mut app);
+  app.instr_text = "Mine.\n".into();
+  app.click("instr-save");
+  let out = app.outbox();
+  let chook_protocol::Id::Number(id) = out[0].id.clone() else {
+    panic!("id")
+  };
+  let file = json!({"id": "global", "scope": "global", "author": "user",
+    "path": "~/.config/chook/CHOOK.md", "exists": true, "size": 8,
+    "loaded": true, "editable": true});
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "saved": false, "file": file, "revision": "r7",
+    "current": "Theirs.\n"}}))]);
+  settled(&mut app);
+  assert!(spot(&app, "instr-reload").is_some());
+  assert!(spot(&app, "instr-overwrite").is_some());
+  // Ctrl+S does not write over it ...
+  chord(&mut app, "ctrl+s", &mut clip);
+  assert!(app.outbox().is_empty());
+  // ... Overwrite does, over the revision found.
+  click_at(&mut app, "instr-overwrite", &mut clip);
+  let out = app.outbox();
+  assert_eq!(out[0].params["revision"], "r7");
+  assert_eq!(out[0].params["text"], "Mine.\n");
+  // Reload takes theirs.
+  let chook_protocol::Id::Number(id) = out[0].id.clone() else {
+    panic!("id")
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "saved": false, "file": file, "revision": "r8",
+    "current": "Theirs again.\n"}}))]);
+  app.click("instr-reload");
+  assert_eq!(app.instr_text, "Theirs again.\n");
+  assert!(app.model.instructions().unwrap().conflict.is_none());
+}
+
+#[test]
+fn switching_scope_in_the_instructions_panel_reads_the_other_file() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.click("instructions");
+  instructions_open(&mut app);
+  app.instr_text = "Draft.\n".into();
+  settled(&mut app);
+  click_at(&mut app, "instr-scope:CHOOK.md", &mut clip);
+  let out = app.outbox();
+  assert_eq!(out[0].params, json!({"file": "CHOOK.md"}));
+  // Ctrl+P: the preview, and back.
+  chord(&mut app, "ctrl+p", &mut clip);
+  assert!(app.model.instructions().unwrap().preview);
+  chord(&mut app, "ctrl+p", &mut clip);
+  assert!(!app.model.instructions().unwrap().preview);
+}

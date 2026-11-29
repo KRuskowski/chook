@@ -57,6 +57,7 @@ use crate::view::{
   WS_FIELD_ID,
 };
 
+mod instructions;
 mod sessions;
 
 pub use sessions::TabInfo;
@@ -120,6 +121,8 @@ pub struct App {
   pub mem_body: String,
   /// The workspace panel's text field (a new name, a message).
   pub ws_text: String,
+  /// The text of the instruction file in the Instructions panel.
+  pub instr_text: String,
   /// Seconds since 1970 to show ages against; the clock when `None`
   /// (snapshots pin it).
   pub now_override: Option<i64>,
@@ -217,6 +220,9 @@ impl App {
       ("ctrl+o", "sessions"),
       ("ctrl+n", "new"),
       ("ctrl+shift+m", "memory"),
+      ("ctrl+shift+i", "instructions"),
+      ("ctrl+s", "instructions-save"),
+      ("ctrl+p", "instructions-preview"),
       ("ctrl+shift+w", "workspaces"),
       ("shift+tab", "mode"),
       ("ctrl+tab", "next-tab"),
@@ -265,6 +271,7 @@ impl App {
       mem_desc: String::new(),
       mem_body: String::new(),
       ws_text: String::new(),
+      instr_text: String::new(),
       now_override: None,
       tooltips: static_tooltips(),
       menu: None,
@@ -378,6 +385,7 @@ impl App {
     if let Some(text) = self.model.composer_refill.take() {
       self.composer = text;
     }
+    self.instructions_fill();
     // The first helper of the session brings the sidebar out.
     if !self.model.helpers.is_empty() && !self.auto_shown {
       self.auto_shown = true;
@@ -849,6 +857,15 @@ impl App {
           .with_keys("Ctrl+W"),
       );
     }
+    if self.screen == Screen::Session && self.model.ready() {
+      items.push(
+        MenuItem::new(
+          format!("{}  Instructions", ui_icon::NotebookPen),
+          "instructions",
+        )
+        .with_keys("Ctrl+Shift+I"),
+      );
+    }
     let side = if self.settings.sidebar {
       "Hide the sidebar"
     } else {
@@ -950,10 +967,13 @@ impl App {
       )
   }
 
-  /// The side panel (the memory) is open.
+  /// The side panel (the memory, the instructions) is open.
   pub fn panel_open(&self) -> bool {
     self.screen == Screen::Session
-      && matches!(self.model.dialog, Some(Dialog::Memory(_)))
+      && matches!(
+        self.model.dialog,
+        Some(Dialog::Memory(_) | Dialog::Instructions(_))
+      )
   }
 
   /// The sidebar is shown (in a session).
@@ -1220,6 +1240,10 @@ impl App {
 
   /// Keys of the side panel (memory, workspaces) while it has focus.
   fn panel_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    if matches!(self.model.dialog, Some(Dialog::Instructions(_))) {
+      self.instructions_key(ev, clip);
+      return;
+    }
     let key = plain_key(ev);
     if key == Some(Key::Escape) {
       if self.model.memory_form().is_some() {
@@ -1265,6 +1289,11 @@ impl App {
       "memory" => {
         self.interaction.focused_id = None;
         self.model.open_memory();
+      }
+      "instructions" => self.open_instructions(),
+      "instructions-save" | "instructions-preview" => {
+        let verb = action.replace("instructions-", "instr-");
+        self.instructions_click(&verb, "");
       }
       "workspaces" => {
         // The workspaces are in the sidebar: out with it, and the list
@@ -1415,6 +1444,7 @@ impl App {
           MEM_BODY_ID => self.mem_body = text,
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
+          view::instructions::INSTR_ID => self.instr_text = text,
           _ => {}
         },
         TextEvent::Submitted { id, text } => match id.as_str() {
@@ -1615,7 +1645,9 @@ impl App {
         self.open_popover("models", |m| m.open_models());
       }
       ("sessions", _) => self.shortcut("sessions"),
-      ("new", _) | ("memory", _) | ("workspaces", _) => self.shortcut(verb),
+      ("new", _) | ("memory", _) | ("workspaces", _) | ("instructions", _) => {
+        self.shortcut(verb)
+      }
       ("sidebar", "toggle") => self.toggle_sidebar(),
       ("sidebar", "resize") => {}
       ("side", i) => self.select_entry(arg_index(i)),
@@ -1695,6 +1727,9 @@ impl App {
       ("mem", i) => {
         self.interaction.focused_id = None;
         self.model.memory_select(arg_index(i));
+      }
+      (verb, arg) if verb.starts_with("instr-") => {
+        self.instructions_click(verb, arg)
       }
       ("mem-forget", _) => self.model.memory_forget(),
       ("mem-new", _) => {
@@ -2067,6 +2102,24 @@ fn static_tooltips() -> Tooltips {
       "A new conversation; this one stays saved <kbd>Ctrl+N</kbd>",
     ),
     ("memory", "What chook remembers <kbd>Ctrl+Shift+M</kbd>"),
+    (
+      "instructions",
+      "Your standing instructions (CHOOK.md) <kbd>Ctrl+Shift+I</kbd>",
+    ),
+    ("instr-save", "Save the file <kbd>Ctrl+S</kbd>"),
+    ("instr-revert", "Back to the file as it is saved"),
+    (
+      "instr-preview",
+      "The text, or how it reads <kbd>Ctrl+P</kbd>",
+    ),
+    (
+      "instr-reload",
+      "Take the version saved elsewhere; yours goes",
+    ),
+    (
+      "instr-overwrite",
+      "Save yours over the version saved elsewhere",
+    ),
     ("helper:cancel", "Stop this helper; its work so far is kept"),
     (
       "helper:merge",
@@ -2098,7 +2151,7 @@ fn static_tooltips() -> Tooltips {
       "sidebar:resize",
       "Drag to make the sidebar wider or narrower",
     ),
-    ("app-menu", "Tabs and the sidebar"),
+    ("app-menu", "Tabs, the sidebar and your instructions"),
     (
       "tab:new",
       "A new tab: another folder or conversation <kbd>Ctrl+T</kbd>",

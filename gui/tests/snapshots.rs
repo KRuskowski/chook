@@ -578,6 +578,96 @@ fn a_note_being_edited() {
   check("memory-edit", &mut app);
 }
 
+/// The status of a session with file tools, whose memory and
+/// instruction files are on.
+fn with_memory() -> Incoming {
+  event(json!({"type": "status_changed", "model": "claude-opus",
+    "effort": "high", "provider": "work", "mode": "ask", "tools": true,
+    "busy": false, "helpers": [], "budget": {"spend": 12.5, "max": 50.0},
+    "session_cost": 0.042,
+    "memory": {"enabled": true, "facts": 4,
+               "instructions": ["~/.config/chook/CHOOK.md"]}}))
+}
+
+fn instruction_file(id: &str, exists: bool, size: u64) -> Value {
+  let (scope, author, path) = match id {
+    "global" => ("global", "user", "~/.config/chook/CHOOK.md"),
+    "CHOOK.md" => ("project", "repository", "CHOOK.md"),
+    _ => ("folder", "repository", id),
+  };
+  json!({"id": id, "scope": scope, "author": author, "path": path,
+         "exists": exists, "size": size, "loaded": exists,
+         "editable": true, "not_editable": null})
+}
+
+const MY_INSTRUCTIONS: &str = "# How I like to work\n\n\
+  - Answer in German, code comments in English.\n\
+  - Keep answers short; no summary at the end.\n\
+  - Run the tests before you say something works.\n\n\
+  ## Rust\n\n\
+  - 2-space indents, 80 columns.\n\
+  - Comments above the code, never at the end of a line.\n";
+
+/// The Instructions panel, open on `id` with `text` (requests 4 and 5).
+fn instructions(id: &str, text: &str) -> App {
+  let mut app = session(true);
+  app.pump([with_memory()]);
+  app.click("instructions");
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "files": [instruction_file("global", true, 312),
+              instruction_file("CHOOK.md", true, 64),
+              instruction_file("src/CHOOK.md", true, 40)],
+    "enabled": true, "limit": 32768}}))]);
+  let out = app.outbox();
+  let mut next = 5;
+  if id != "global" {
+    // The user's own file is read first; then the one asked for.
+    app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+      "file": instruction_file("global", true, 312),
+      "text": MY_INSTRUCTIONS, "revision": "312-a"}}))]);
+    app.click(&format!("instr-scope:{id}"));
+    app.outbox();
+    next = 6;
+  }
+  let _ = out;
+  app.pump([line(json!({"jsonrpc": "2.0", "id": next, "result": {
+    "file": instruction_file(id, true, text.len() as u64),
+    "text": text, "revision": "r1"}}))]);
+  app
+}
+
+#[test]
+fn the_instructions_panel() {
+  let mut app = instructions("global", MY_INSTRUCTIONS);
+  // An unsaved line at the end: the dot in the title, Revert.
+  app
+    .instr_text
+    .push_str("- Prefer `anyhow` for errors in binaries.");
+  check("instructions", &mut app);
+}
+
+#[test]
+fn the_instructions_preview() {
+  let mut app = instructions("global", MY_INSTRUCTIONS);
+  assert!(app.click("instr-preview"));
+  check("instructions-preview", &mut app);
+}
+
+#[test]
+fn a_project_file_changed_elsewhere() {
+  let project = "Use tabs in Python.\nThe build is `make all`.\n";
+  let mut app = instructions("CHOOK.md", project);
+  app.instr_text = format!("{project}Never edit generated/.\n");
+  assert!(app.click("instr-save"));
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 7, "result": {
+    "saved": false, "file": instruction_file("CHOOK.md", true, 70),
+    "revision": "r2",
+    "current": "Use spaces in Python.\nThe build is `make all`.\n"}}))]);
+  check("instructions-conflict", &mut app);
+}
+
 /// Three workspaces: one of two repositories, done, with its files; one
 /// at work; one dropped.
 fn workspaces() -> Value {

@@ -17,6 +17,12 @@ use serde_json::{Value, json};
 
 use crate::transcript::{Entry, Transcript};
 
+mod instructions;
+
+pub use instructions::{
+  InstructionsConflict, InstructionsDoc, InstructionsView,
+};
+
 /// What the reader threads deliver.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
@@ -159,6 +165,8 @@ pub enum Dialog {
   RenameHelper(String),
   /// The memory: facts, the highlighted one and its details.
   Memory(Box<MemoryView>),
+  /// The instruction files (`CHOOK.md`), one of them in the editor.
+  Instructions(Box<InstructionsView>),
 }
 
 /// The memory dialog.
@@ -255,6 +263,11 @@ enum Pending {
   HelperRenamed(String, String),
   /// `memory/forget` or `memory/promote`: a notice, then the list again.
   MemoryChanged(String),
+  InstructionsList,
+  /// `instructions/read` of a file id.
+  InstructionsRead(String),
+  /// `instructions/write` of a file id with the text sent.
+  InstructionsWrite(String, String),
   Plain,
 }
 
@@ -326,6 +339,9 @@ pub struct Model {
   routed: Vec<(u64, String)>,
   /// The project's helper workspaces, for the sidebar.
   pub workspaces: WorkspacesView,
+  /// The Instructions panel as it was closed (with its drafts), for when
+  /// it opens again.
+  instructions_closed: Option<Box<InstructionsView>>,
 }
 
 impl Default for Model {
@@ -358,6 +374,7 @@ impl Model {
       merging: None,
       routed: Vec::new(),
       workspaces: WorkspacesView::default(),
+      instructions_closed: None,
     };
     m.request(
       method::INITIALIZE,
@@ -653,6 +670,11 @@ impl Model {
           }
         }
       }
+      Pending::InstructionsList
+      | Pending::InstructionsRead(_)
+      | Pending::InstructionsWrite(..) => {
+        instructions::answered(self, &pending, result)
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -683,6 +705,11 @@ impl Model {
       Pending::Merged => {
         self.merging = None;
         self.notice(NoticeKind::Error, message);
+      }
+      Pending::InstructionsList
+      | Pending::InstructionsRead(_)
+      | Pending::InstructionsWrite(..) => {
+        instructions::failed(self, &pending, message)
       }
       _ => self.notice(NoticeKind::Error, message),
     }
@@ -1373,7 +1400,9 @@ impl Model {
   }
 
   pub fn close_dialog(&mut self) {
-    self.dialog = None;
+    if let Some(Dialog::Instructions(v)) = self.dialog.take() {
+      self.instructions_closed = Some(v);
+    }
   }
 
   /// What the sidebar lists, in order: the session itself, its
