@@ -213,3 +213,5 @@ Several chook programs can use the memory at the same time (chats in other termi
 ## Coming from an earlier version
 
 Earlier versions kept the whole memory in one SQLite file, `memory/memory.db`. The first time the new version starts, it converts that file by itself: every fact with its kind, importance, times, use count, links and what it is about goes to its layer, and the old file is kept as `memory/memory.db.backup` (chook says so once). If the conversion is interrupted, it simply runs again at the next start. Notes of the old `session` layer are not converted: they were meant to go when their session ended, and the ones left are from sessions that did not end cleanly. You can delete the backup once you are happy with the new memory.
+
+The conversion is the only part of chook that still reads SQLite. It is built in by default (the `sqlite-migration` feature of `chook-core`; `--no-default-features` leaves it out, and such a build refuses to open an old `memory.db` and says why) and will be removed in a later release, after which an old memory can no longer be converted: start a version that has it once before you update past that release.

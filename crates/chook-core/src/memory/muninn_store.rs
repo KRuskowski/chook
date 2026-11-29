@@ -917,6 +917,7 @@ fn load(
 ) -> Result<State> {
   let mut st = State::default();
   for doc in opened.records.scan(None)? {
+    let doc = doc?;
     match doc.payload["t"].as_str() {
       Some("fact") => {
         let f = fact_from(&doc, region)?;
@@ -934,6 +935,7 @@ fn load(
     && let Ok(c) = opened.db.collection(&layers::vector_collection(model))
   {
     for doc in c.scan(None)? {
+      let doc = doc?;
       if let (Id::U64(id), Some(h)) = (&doc.id, doc.payload["h"].as_u64()) {
         st.vectors.insert(*id as FactId, h);
       }
@@ -2024,15 +2026,11 @@ pub(super) fn fuse(
       .map(|h| muninn::SearchHit::new(h.id as u64, h.score as f32))
       .collect()
   };
-  muninn::fuse(
-    &hits(vector),
-    &hits(text),
-    muninn::Fusion::Weighted {
-      vector: MEANING_WEIGHT,
-      text: 1.0 - MEANING_WEIGHT,
-    },
-    limit,
-  )
+  muninn::Fusion::Weighted {
+    vector: MEANING_WEIGHT,
+    text: 1.0 - MEANING_WEIGHT,
+  }
+  .fuse(&hits(vector), &hits(text), limit)
   .into_iter()
   .filter_map(|h| match h.id {
     Id::U64(id) => Some(SearchHit {

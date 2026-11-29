@@ -10,11 +10,10 @@
 //!   layers.lock               taken while a layer is created
 //! ```
 //!
-//! Every layer folder holds a muninn database (`LOCK`, `collections/`)
-//! plus two files of chook's: `layer.json`, the layer's identity (id,
-//! kind, key, name, folder, remote, its projects), written atomically by
-//! whoever may write the layer, and `GATE`, an empty file used to make
-//! the database lock fair (below).
+//! Every layer folder holds a muninn database (`LOCK`, `LOCK.turn`,
+//! `collections/`) plus one file of chook's: `layer.json`, the layer's
+//! identity (id, kind, key, name, folder, remote, its projects), written
+//! atomically by whoever may write the layer.
 //!
 //! # Several processes
 //!
@@ -26,15 +25,13 @@
 //! wrote before. A process that may not write a layer opens it
 //! read-only, which also works where Landlock gives it only read access.
 //!
-//! Turns are fair: before taking the database lock a process takes the
-//! layer's gate (an exclusive lock on `GATE`) and holds it only while it
-//! takes the database lock, except a writer that has to wait for readers
-//! to finish: it keeps the gate, so no new reader slips in before it.
-//! Several layers are always locked in the same order (by folder), so two
-//! processes never wait for each other in a circle. Every wait gives up
-//! after [`BUSY_TIMEOUT`].
+//! Turns are fair: muninn's lock wait ([`muninn::Options::lock_timeout`])
+//! lets a writer that waits for readers to finish go ahead of readers
+//! that arrive after it, so a steady stream of readers cannot keep it
+//! out. Several layers are always locked in the same order (by folder),
+//! so two processes never wait for each other in a circle. Every wait
+//! gives up after [`BUSY_TIMEOUT`].
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -48,8 +45,6 @@ use super::types::RegionKind;
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The identity of a layer, in its folder.
 pub const LAYER_FILE: &str = "layer.json";
-/// The fairness lock of a layer, in its folder.
-pub const GATE_FILE: &str = "GATE";
 /// Serializes the creation of layers.
 pub const CREATE_LOCK: &str = "layers.lock";
 /// The collection of a layer's facts and links.
@@ -264,8 +259,8 @@ pub fn with_create_lock<T>(
   out
 }
 
-/// Creates a layer: its folder, `layer.json`, the gate and the database
-/// with its collections, built under a temporary name and renamed, so a
+/// Creates a layer: its folder, `layer.json` and the database with its
+/// collections, built under a temporary name and renamed, so a
 /// half-made layer is never seen. Call it holding
 /// [`with_create_lock`].
 pub fn create(
@@ -285,7 +280,6 @@ pub fn create(
   std::fs::create_dir_all(&tmp)
     .with_context(|| format!("cannot create {}", tmp.display()))?;
   make_private(&tmp);
-  File::create(tmp.join(GATE_FILE))?;
   {
     let db = muninn::Database::open(&tmp, options())
       .with_context(|| format!("cannot create {}", tmp.display()))?;
@@ -396,59 +390,32 @@ pub struct Opened {
 /// Opens the database in `dir`, for writing or read-only, waiting for its
 /// turn (see the module docs) until `deadline`.
 pub fn open(dir: &Path, write: bool, deadline: Instant) -> Result<Opened> {
-  let gate_path = dir.join(GATE_FILE);
-  // Opened for reading: an exclusive flock needs no write access, so a
-  // helper with a read-only folder takes part in the turns too.
-  let gate = File::open(&gate_path)
-    .with_context(|| format!("cannot open {}", gate_path.display()))?;
-  let mut wait = Backoff::new();
-  let mut gated = false;
-  loop {
-    if !gated {
-      match gate.try_lock() {
-        Ok(()) => gated = true,
-        Err(std::fs::TryLockError::WouldBlock) => {}
-        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-      }
+  // At least a moment: a child process just started may still hold a
+  // copy of the lock (see muninn::Options::lock_timeout).
+  let wait = deadline
+    .saturating_duration_since(Instant::now())
+    .max(Duration::from_millis(50));
+  let options = options().lock_timeout(wait);
+  let opened = if write {
+    muninn::Database::open(dir, options)
+  } else {
+    muninn::Database::open_read_only(dir, options)
+  };
+  let db = match opened {
+    Ok(db) => db,
+    Err(e) if would_block(&e) => bail!(
+      "the memory is busy: another chook process has {} open for longer \
+       than {} s",
+      dir.display(),
+      BUSY_TIMEOUT.as_secs()
+    ),
+    Err(e) => {
+      return Err(anyhow!(e))
+        .with_context(|| format!("cannot open {}", dir.display()));
     }
-    if gated {
-      let opened = if write {
-        muninn::Database::open(dir, options())
-      } else {
-        muninn::Database::open_read_only(dir, options())
-      };
-      match opened {
-        Ok(db) => {
-          let _ = gate.unlock();
-          let records = db
-            .collection(RECORDS)
-            .with_context(|| format!("{} has no records", dir.display()))?;
-          return Ok(Opened { db, records, write });
-        }
-        Err(e) if would_block(&e) => {
-          // A reader lets others in while it waits; a writer keeps the
-          // gate until the readers inside are done.
-          if !write {
-            let _ = gate.unlock();
-            gated = false;
-          }
-        }
-        Err(e) => {
-          let _ = gate.unlock();
-          return Err(anyhow!(e))
-            .with_context(|| format!("cannot open {}", dir.display()));
-        }
-      }
-    }
-    if Instant::now() >= deadline {
-      let _ = gate.unlock();
-      bail!(
-        "the memory is busy: another chook process has {} open for longer \
-         than {} s",
-        dir.display(),
-        BUSY_TIMEOUT.as_secs()
-      );
-    }
-    wait.sleep();
-  }
+  };
+  let records = db
+    .collection(RECORDS)
+    .with_context(|| format!("{} has no records", dir.display()))?;
+  Ok(Opened { db, records, write })
 }

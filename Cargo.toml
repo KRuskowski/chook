@@ -39,10 +39,9 @@ regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
 # The memory store (chook-core/src/memory): an embedded vector database
 # with full-text search, in pure Rust. Published as muninn-db, imported as
-# muninn. Pinned to a commit: chook needs Database::open_read_only,
-# Collection::write and scan, Query::boost and muninn::fuse, which are
-# newer than muninn-db 1.0.1; switch to the release that has them.
-muninn = { git = "https://github.com/KRuskowski/muninn", rev = "2e7d50efa23a034b74a610f600d70d831d35d697", package = "muninn-db" }
+# muninn. 1.1 brings read-only opening with fair lock waits, combined
+# write batches, snapshot scans, field boosts and fusion.
+muninn = { package = "muninn-db", version = "1.1.0" }
 # Local embeddings for the memory (static model2vec models, pure Rust).
 # Without default features: no Oniguruma (C) and no download client.
 model2vec-rs = { version = "0.5.1", default-features = false }

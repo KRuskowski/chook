@@ -1034,6 +1034,7 @@ fn every_layer_is_a_private_database_of_its_own() {
     let deadline = std::time::Instant::now() + layers::BUSY_TIMEOUT;
     let opened = layers::open(&info.dir, false, deadline).unwrap();
     let docs = opened.records.scan(None).unwrap();
+    let docs: Vec<_> = docs.map(Result::unwrap).collect();
     let facts = docs.iter().filter(|d| d.payload["t"] == "fact").count();
     assert_eq!(facts, 1, "{}", info.dir.display());
     #[cfg(unix)]
