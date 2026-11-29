@@ -424,6 +424,9 @@ fn folders_parent() -> Result<(), String> {
   let status = std::process::Command::new(exe)
     .env(CHILD_ENV, &base)
     .env(MODE_ENV, "folders")
+    // Its temporary folder then lies in the throwaway data folder: a
+    // locked process can empty but not remove one in $XDG_RUNTIME_DIR.
+    .env_remove("XDG_RUNTIME_DIR")
     .status()
     .map_err(|e| format!("cannot start the folders child: {e}"))?;
   if status.code() == Some(SKIPPED_EXIT) {
@@ -570,6 +573,9 @@ fn net_parent() -> Result<(), String> {
   let status = std::process::Command::new(exe)
     .env(CHILD_ENV, &base)
     .env(MODE_ENV, "net")
+    // Its temporary folder then lies in the throwaway data folder: a
+    // locked process can empty but not remove one in $XDG_RUNTIME_DIR.
+    .env_remove("XDG_RUNTIME_DIR")
     .env(ALLOWED_ENV, a.to_string())
     .env(DENIED_ENV, d.to_string())
     .env(UDP_ENV, u.to_string())
@@ -689,6 +695,9 @@ fn supervisor_parent() -> Result<(), String> {
   let status = std::process::Command::new(exe)
     .env(CHILD_ENV, &base)
     .env(MODE_ENV, "supervisor")
+    // Its temporary folder then lies in the throwaway data folder: a
+    // locked process can empty but not remove one in $XDG_RUNTIME_DIR.
+    .env_remove("XDG_RUNTIME_DIR")
     .status()
     .map_err(|e| format!("cannot start the supervisor child: {e}"))?;
   if status.code() == Some(SKIPPED_EXIT) {
