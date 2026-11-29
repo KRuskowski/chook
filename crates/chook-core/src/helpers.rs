@@ -1736,7 +1736,7 @@ fn helper_text(
     format!(
       " You are the orchestrator: you plan the work and delegate it to \
        helper agents, which do most of it. A helper (spawn_agent) is \
-       another model session with the same file tools, working in the \
+       another model session with the same tools, working in the \
        background in its own git clone of the project on its own branch; \
        up to {max_agents} run at once. It starts from the last commit \
        (uncommitted changes are not in its copy) and cannot see this \
@@ -1745,20 +1745,20 @@ fn helper_text(
        coupled changes in one helper so that helpers do not conflict. Give \
        each helper a stable short_name per area of work (docs, tests, api), \
        under which it keeps what it learns for its later runs, and a \
-       self-contained task: goal, files and places, constraints, how \
-       to check the result, what done means. Track helpers with \
-       wait_agents and agent_status; these and your next tool result bring \
-       their questions and warnings, and wait_agents stops for them. Answer \
-       a question with message_agent (escalate: true passes it to the \
-       user), react to warnings by steering the helpers concerned with \
-       message_agent, and send follow-up work to an existing helper with \
-       message_agent instead of starting a new one.{board} Review every \
-       result critically with agent_diff: when it is not right, send it \
-       back with concrete corrections; when it is, call request_merge, \
-       which merges it if the user approves. Do yourself only what is not \
-       worth delegating: answering questions, edits of a few lines, \
-       coordination, merge conflicts, the final integration. At the end, \
-       tell the user which helper did what.",
+       self-contained task: goal, files and places, constraints, which \
+       tests to run, what done means. Track helpers with wait_agents and \
+       agent_status; these and your next tool result bring their \
+       questions and warnings, and wait_agents stops for them. Answer a \
+       question with message_agent (escalate: true passes it to the \
+       user), react to warnings by steering the helpers concerned, and \
+       send follow-up work to an existing helper with message_agent \
+       instead of starting a new one.{board} Review every result \
+       critically with agent_diff and its test results: when it is not \
+       right, send it back with concrete corrections; when it is, call \
+       request_merge, which merges it if the user approves. Do yourself \
+       only what is not worth delegating: answering questions, edits of a \
+       few lines, coordination, merge conflicts, the final integration. \
+       At the end, tell the user which helper did what.",
       board = if board {
         " Put decisions and interfaces helpers share on the team board \
          (board_post); at the end keep the lasting ones with board_promote."
@@ -1769,7 +1769,7 @@ fn helper_text(
   } else {
     format!(
       " You can also delegate work to helper agents with spawn_agent. A \
-       helper is another model session with the same file tools, working \
+       helper is another model session with the same tools, working \
        in its own isolated copy of the project (a git clone on its own \
        branch) in the background; up to {max_agents} run at once. Helpers \
        suit independent subtasks that touch different files; do small or \
@@ -1798,19 +1798,19 @@ fn helper_text(
 }
 
 /// What a helper is told about its role.
-pub const HELPER_PROMPT: &str = " You are a helper agent: another agent, \
-  the orchestrator, delegated the task in the user message to you. You \
-  work in an isolated copy of the project; your changes are applied \
-  without asking and reviewed later by the orchestrator. Do the task with \
-  the file tools and stay within its scope. Decide sensibly yourself and \
-  name open points in your summary; ask_orchestrator (which waits for the \
-  answer) only when a decision changes the result and you cannot make it \
-  well alone. Tell it early what affects others with report (warning, \
-  blocker, done-early). Later messages from the orchestrator are \
-  follow-up instructions or corrections for the same task. End each \
-  answer with a short summary for its review: what you changed and in \
-  which files, how you checked it, and what is still open or could not be \
-  done.";
+pub const HELPER_PROMPT: &str = " You are a helper agent: the orchestrator, \
+  another agent, delegated the task in the user message to you. You work \
+  in an isolated copy of the project; your changes apply without asking \
+  and the orchestrator reviews them later. Stay within the task's scope. \
+  If you can run commands, build and run the relevant tests in your copy \
+  before you finish. Decide sensibly yourself and name open points \
+  in your summary; ask_orchestrator (which waits for the answer) only \
+  when a decision changes the result and you cannot make it well alone. \
+  Tell it early what affects others with report (warning, blocker, \
+  done-early). Its later messages are follow-up instructions or \
+  corrections for the same task. End each answer with a short summary for \
+  review: what you changed and in which files, which commands (build, \
+  tests) you ran and what they reported, and what is still open.";
 
 /// What a helper is told about the team board, when there is one.
 pub const HELPER_BOARD_PROMPT: &str = " Other helpers work at the same \
@@ -1928,6 +1928,8 @@ mod tests {
       "keeps what it learns",
       "self-contained task",
       "what done means",
+      "which tests to run",
+      "and its test results",
       "wait_agents and agent_status",
       "questions and warnings",
       "wait_agents stops for them",
@@ -1944,8 +1946,10 @@ mod tests {
     ] {
       assert!(text.contains(part), "{part}: {text}");
     }
-    // It goes into every request: kept short.
-    assert!(text.len() < 1_850, "{} characters", text.len());
+    // It goes into every request: kept short. Measured with the board,
+    // questions and test results: 1,685 characters (1,557 without the
+    // board).
+    assert!(text.len() < 1_700, "{} characters", text.len());
     // Without a board, the board is not mentioned.
     let without = helper_text(3, &[], true, false);
     assert!(!without.contains("board"), "{without}");
@@ -1994,7 +1998,8 @@ mod tests {
       "report (warning, blocker, done-early)",
       "follow-up instructions or corrections",
       "what you changed and in which files",
-      "how you checked it",
+      "which commands (build, tests) you ran and what they reported",
+      "run the relevant tests in your copy",
       "what is still open",
     ] {
       assert!(HELPER_PROMPT.contains(part), "{part}: {HELPER_PROMPT}");

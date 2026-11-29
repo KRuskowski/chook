@@ -150,6 +150,10 @@ struct Shared {
   indexing: AtomicBool,
   /// A helper's way to its orchestrator.
   team: Option<Arc<crate::team::Link>>,
+  /// The MCP servers, with the file tools.
+  mcp: Option<Arc<crate::mcp::Mcp>>,
+  /// The model's commands, with the file tools; else why there are none.
+  commands: Result<Arc<crate::run::RunTools>, String>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -204,6 +208,11 @@ impl Engine {
       native_pdf: AtomicBool::new(false),
       indexing: AtomicBool::new(false),
       team: session.agent.as_ref().and_then(|a| a.team.clone()),
+      mcp: session.agent.as_ref().and_then(|a| a.mcp.clone()),
+      commands: match &session.agent {
+        Some(a) => a.run.clone(),
+        None => Err("this chat has no file tools".to_string()),
+      },
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -886,6 +895,68 @@ impl Engine {
     async move { f.await? }
   }
 
+  /// The model's commands in this session (`/commands`,
+  /// `commands/list`), the running ones first.
+  pub fn list_commands(&self) -> p::CommandList {
+    let tools = match &self.shared.commands {
+      Ok(t) => t,
+      Err(why) => {
+        return p::CommandList {
+          commands: Vec::new(),
+          unavailable: Some(why.clone()),
+          sandbox: None,
+        };
+      }
+    };
+    let mut commands: Vec<p::CommandInfo> =
+      tools.commands.list().iter().map(command_info).collect();
+    commands.sort_by_key(|c| (!c.running, std::cmp::Reverse(c.id)));
+    p::CommandList {
+      commands,
+      unavailable: None,
+      sandbox: Some(tools.describe()),
+    }
+  }
+
+  /// What command `id` printed, from byte `since` (the start and the end
+  /// of long output).
+  pub fn command_output(
+    &self,
+    id: u64,
+    since: Option<u64>,
+  ) -> Result<p::CommandOutput> {
+    let tools = self
+      .shared
+      .commands
+      .as_ref()
+      .map_err(|why| anyhow!("no commands in this session: {why}"))?;
+    let info = tools
+      .commands
+      .info(id)
+      .ok_or_else(|| anyhow!("there is no command {id}"))?;
+    let since = since.unwrap_or(0);
+    let text = info.output.window(
+      since,
+      crate::run::capture::HEAD,
+      crate::run::capture::TAIL,
+    );
+    Ok(p::CommandOutput {
+      command: command_info(&info),
+      text,
+      end: info.output.total(),
+    })
+  }
+
+  /// Stops command `id` and everything it started.
+  pub fn stop_command(&self, id: u64) -> Result<()> {
+    let tools = self
+      .shared
+      .commands
+      .as_ref()
+      .map_err(|why| anyhow!("no commands in this session: {why}"))?;
+    tools.commands.stop(id)
+  }
+
   /// The helpers of this project.
   pub fn list_helpers(&self) -> Result<HelperList> {
     let Some(h) = &self.shared.helpers else {
@@ -1564,6 +1635,65 @@ impl Engine {
     self.instructions()?.write(file, text, revision)
   }
 
+  fn mcp(&self) -> Result<&Arc<crate::mcp::Mcp>> {
+    self.shared.mcp.as_ref().ok_or_else(|| {
+      anyhow!(
+        "this session has no MCP servers (none is configured, see \
+         docs/mcp.md, or the chat has no file tools)"
+      )
+    })
+  }
+
+  /// The MCP servers with their state, tools and prompts (`mcp/list`,
+  /// `/mcp`). Never waits for a turn.
+  pub fn mcp_list(&self) -> p::McpList {
+    match &self.shared.mcp {
+      Some(m) => m.list(),
+      None => p::McpList {
+        unavailable: Some(match &self.shared.sandbox.root {
+          None => "this chat has no file tools".into(),
+          Some(_) => "no MCP server is configured (see docs/mcp.md)".into(),
+        }),
+        ..p::McpList::default()
+      },
+    }
+  }
+
+  /// The user approves a server of the project's `.mcp.json`; it starts.
+  pub fn mcp_approve(&self, server: &str) -> Result<Changed> {
+    let text = self.mcp()?.approve(server).map_err(|e| anyhow!(e))?;
+    Ok(Changed::note(text))
+  }
+
+  /// Switches a server on or off in this project.
+  pub fn mcp_enable(&self, server: &str, on: bool) -> Result<Changed> {
+    let text = self
+      .mcp()?
+      .set_enabled(server, on)
+      .map_err(|e| anyhow!(e))?;
+    Ok(Changed::note(text))
+  }
+
+  /// Starts a server again.
+  pub fn mcp_restart(&self, server: &str) -> Result<Changed> {
+    let text = self.mcp()?.restart(server).map_err(|e| anyhow!(e))?;
+    Ok(Changed::note(text))
+  }
+
+  /// A server's prompt with its arguments, as the text of a message.
+  /// Blocks until the server answers; call it where blocking is fine.
+  pub fn mcp_prompt(
+    &self,
+    server: &str,
+    prompt: &str,
+    arguments: &std::collections::BTreeMap<String, String>,
+  ) -> Result<String> {
+    self
+      .mcp()?
+      .prompt(server, prompt, arguments)
+      .map_err(|e| anyhow!(e))
+  }
+
   /// Ends the session: helpers that still run are stopped (their
   /// workspaces stay), the supervisor exits. Events about that are sent
   /// before this returns.
@@ -1784,8 +1914,10 @@ impl State {
         intro.push(agent.status());
         intro.extend(agent.broad_root_note());
         intro.extend(memory.and_then(|m| m.note()));
+        intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
       } else if !opening.quiet {
         intro.extend(agent.notable_status());
+        intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
         intro.extend(
           memory
             .and_then(|m| m.off.as_ref())
@@ -2342,6 +2474,10 @@ impl State {
     let interrupt = Arc::clone(&self.shared.interrupt);
     let mut told_blind = false;
     let mut overflowed = false;
+    // The tools of MCP servers that are still starting.
+    if let Some(agent) = &self.session.agent {
+      tokio::task::block_in_place(|| agent.wait_for_mcp());
+    }
     let end = loop {
       if !told_blind {
         told_blind = self.tell_if_blind();
@@ -3157,6 +3293,9 @@ impl State {
     if let Some(m) = &self.shared.memory {
       m.end_session();
     }
+    if let Some(m) = &self.shared.mcp {
+      m.shutdown();
+    }
   }
 }
 
@@ -3338,6 +3477,26 @@ impl Models {
       Err(e) => ModelState::Failed(e.clone()),
     };
     Some(result)
+  }
+}
+
+/// The protocol's view of a command.
+fn command_info(i: &crate::run::Info) -> p::CommandInfo {
+  let (running, exit_code, state, seconds) = match &i.finish {
+    None => (true, None, "running".to_string(), i.started.elapsed()),
+    Some(f) => (false, f.code, f.describe(), f.duration),
+  };
+  p::CommandInfo {
+    id: i.id,
+    command: i.command.clone(),
+    cwd: i.cwd.clone(),
+    background: i.background,
+    running,
+    seconds: seconds.as_secs_f64(),
+    exit_code,
+    state,
+    output_bytes: i.output.total(),
+    output_lines: i.output.lines(),
   }
 }
 

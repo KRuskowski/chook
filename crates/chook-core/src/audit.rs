@@ -63,6 +63,9 @@ pub struct Entry<'a> {
   /// The permission decision, for calls that needed one.
   #[serde(flatten)]
   pub decision: Option<Decision>,
+  /// For `run_command`: the command and how it ended.
+  #[serde(flatten)]
+  pub command: Option<CommandRecord>,
   /// For `web_fetch` and `web_search`: what went where.
   #[serde(flatten)]
   pub web: Option<WebRecord>,
@@ -100,6 +103,26 @@ pub struct WebRecord {
   pub results: Option<usize>,
 }
 
+/// What the audit log keeps of a command (`run_command`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CommandRecord {
+  /// The command line as the model sent it.
+  pub command: String,
+  /// The folder, relative to the project.
+  pub cwd: String,
+  /// The command's number in the session.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub id: Option<u64>,
+  /// The exit code, when it ended with one.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit: Option<i32>,
+  /// `exit 0`, `timed out`, `stopped`, `background`, ...
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ended: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub duration_ms: Option<u64>,
+}
+
 impl<'a> Entry<'a> {
   pub fn new(tool: &'a str, paths: Vec<String>, outcome: Outcome) -> Self {
     Entry {
@@ -111,6 +134,7 @@ impl<'a> Entry<'a> {
       bytes: 0,
       detail: None,
       decision: None,
+      command: None,
       web: None,
     }
   }

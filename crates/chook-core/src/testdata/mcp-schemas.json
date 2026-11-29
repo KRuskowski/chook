@@ -1,0 +1,100 @@
+{
+  "zod_draft07_nullable": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "owner": {"type": "string", "description": "Repository owner"},
+      "repo": {"type": "string"},
+      "labels": {"type": "array", "items": {"type": "string"}},
+      "milestone": {"type": ["number", "null"], "description": "Milestone number"}
+    },
+    "required": ["owner", "repo"],
+    "additionalProperties": false
+  },
+  "pydantic_defs_and_optional": {
+    "$defs": {
+      "Filter": {
+        "properties": {
+          "field": {"title": "Field", "type": "string"},
+          "op": {"enum": ["eq", "ne", "lt"], "title": "Op", "type": "string"}
+        },
+        "required": ["field", "op"],
+        "title": "Filter",
+        "type": "object"
+      }
+    },
+    "properties": {
+      "filters": {"items": {"$ref": "#/$defs/Filter"}, "title": "Filters", "type": "array"},
+      "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": null, "title": "Limit"}
+    },
+    "required": ["filters"],
+    "title": "queryArguments",
+    "type": "object"
+  },
+  "top_level_one_of": {
+    "oneOf": [
+      {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+      {"type": "object", "properties": {"url": {"type": "string", "format": "uri"}}, "required": ["url"]}
+    ]
+  },
+  "no_type_at_the_top": {
+    "properties": {}
+  },
+  "array_without_items": {
+    "type": "object",
+    "properties": {"tags": {"type": "array", "description": "Tags to set"}}
+  },
+  "recursive_definitions": {
+    "type": "object",
+    "properties": {"tree": {"$ref": "#/definitions/Node"}},
+    "definitions": {
+      "Node": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "children": {"type": "array", "items": {"$ref": "#/definitions/Node"}}
+        }
+      }
+    }
+  },
+  "all_of_parts": {
+    "allOf": [
+      {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+      {"properties": {"b": {"type": "integer", "exclusiveMinimum": 0}}}
+    ]
+  },
+  "const_type_list_bad_required": {
+    "type": "object",
+    "properties": {
+      "mode": {"const": "fast"},
+      "n": {"type": ["integer", "string"]}
+    },
+    "required": ["mode", "missing", "mode"]
+  },
+  "map_and_examples": {
+    "type": "object",
+    "properties": {
+      "env": {"type": "object", "additionalProperties": {"type": "string"}}
+    },
+    "examples": [{"env": {"A": "1"}}]
+  },
+  "draft04_tuple_and_exclusive": {
+    "type": "object",
+    "properties": {
+      "point": {"type": "array", "items": [{"type": "number"}, {"type": "number"}]},
+      "n": {"type": "number", "minimum": 0, "exclusiveMinimum": true}
+    }
+  },
+  "external_ref": {
+    "type": "object",
+    "properties": {
+      "cfg": {"$ref": "https://example.com/schemas/config.json", "description": "The configuration"}
+    }
+  },
+  "enum_with_null": {
+    "type": "object",
+    "properties": {
+      "color": {"type": ["string", "null"], "enum": ["red", "green", null], "default": "red"}
+    }
+  }
+}

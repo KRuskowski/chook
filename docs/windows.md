@@ -15,8 +15,10 @@ Checked on Windows 11 (25H2) with PowerShell 5.1 and cmd.exe:
 | Helper agents | started, watched (Alt+1), talked to, cancelled, merged and dropped; their questions come to the chat; `/workspaces` with all its actions, including a shell in a workspace (`%COMSPEC%`, normally cmd.exe) |
 | Memory | the knowledge layers (one database each) and the local model in `%APPDATA%\chook\memory\`, `/memory`, `chook memory` (search, list, edit, stats, `export`, `import`, `fetch-model`, ...) |
 | `chook serve --stdio` | for programs that drive chook, including helpers; `scripts/serve-client.py` works with Windows' Python |
+| The model's commands | in an AppContainer of their own: the checks of `crates/chook-core/tests/commands_windows.rs` (reading and writing outside, the network, the environment, timeouts, stopping, the end of the session) pass on Windows 11 25H2 |
 | Conversations | `chook -c`, `chook --resume`, `/resume` |
 | `/login` | keys in the Windows Credential Manager, or in a key file where it cannot be reached (see below) |
+| MCP servers | stdio and HTTP servers, `/mcp`, `.mcp.json` with its approval; servers are not sandboxed (see below) |
 
 Use Windows Terminal (the default on Windows 11) for the best rendering. Helper agents need [Git for Windows](https://git-scm.com/download/win) on the `PATH`.
 
@@ -46,6 +48,12 @@ What the sandboxed chook can reach:
 
 It cannot start any program either: it runs in a *job object* that allows only one process, kills it when the outer chook ends and cannot be left. Ctrl+G, `/login`, permanent rules, git and helpers go through the *supervisor*, which stays outside, as on Linux ([permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for)).
 
+## Commands
+
+The model's [commands](commands.md) run in a sandbox of their own. The chook outside starts a *runner* in a second AppContainer, `chook.run.…`, opened only to what commands need: the project folder (read, change and run programs), a temporary folder of the session (also the commands' `USERPROFILE`, `APPDATA` and `TEMP`), the usual toolchain folders in your user folder (`.cargo\bin`, `.rustup`, `.cargo\registry` read only, ...) and `.gitconfig`. Windows' own folders and `C:\Program Files` (Git for Windows, Visual Studio's tools) are readable and runnable for every AppContainer program anyway. chook's data folder, which the session's AppContainer may use, is out of the runner's reach, and so are the rest of your user folder, your keys and the Credential Manager. Each command runs with `cmd.exe /d /s /c` (`[run] shell = "powershell"` for PowerShell) in a job object of its own, nested in the runner's job (which keeps the limits for all of them: no breaking away, at most 512 processes, no changing the display or logging off; Windows does not nest a job with such UI limits of its own): when the command ends, times out or is stopped, the job ends everything it started, and when the session ends the runner's job ends all of it; nothing can break away. With `[run] network = "none"` (the default) the runner's AppContainer gets no network capability: no internet, no local network. With `"provider"` or `"any"` it gets the whole network, as the session does. The startup line says `commands: AppContainer chook.run.…, no network`.
+
+Opening the toolchain folders takes time like opening the project does (`~/.rustup` holds tens of thousands of files), at the start and the end of the session; the startup line says how long when it took more than a second. Commands in the runner's AppContainer could open the runner process itself (they share its AppContainer) and end it, which ends their own commands too; they cannot reach the session or anything outside the runner's job.
+
 Details:
 
 - **Your settings and keys.** On Windows chook's config file and key folder lie in its data folder (`%APPDATA%\chook`). So that the sandbox can neither read nor change them, chook makes them stop inheriting access from that folder (they keep exactly the access they had); the same goes for `CHOOK.md`, the `themes` folder, the `projects` folder (your project definitions, readable but not writable for the sandbox, so that a session cannot widen its own next start) and the `sandbox` folder. If one of them does not exist yet, chook creates it (an empty `config.toml` or `CHOOK.md`), so that the sandboxed chook cannot create it instead. `chook --init-config` still fills an empty `config.toml`.
@@ -60,6 +68,7 @@ Details:
 - **The network.** The AppContainer may use the whole network (the internet and the local network). `network = "provider"`, which on Linux limits connections to the provider's port, cannot be enforced: Windows offers AppContainers the network only as a whole, and limiting it further would need firewall rules, which need administrator rights.
 - **A provider on this computer.** Windows does not let AppContainer programs connect to this computer (`localhost`, `127.0.0.1`, or the computer's own address). With such a provider (Ollama on the same computer, for example) or a proxy there, chook runs without the sandbox and the startup line says why: `AppContainer not enforced (127.0.0.1 is this computer, and Windows does not let programs in an AppContainer connect to it; chook's path checks still apply)`. An administrator could exempt one AppContainer from this rule, but chook uses a new one for every session.
 - **The supervisor**, which runs git, your editor and the helpers, is not confined on any system; it accepts only a fixed set of checked requests ([subagents.md](subagents.md#why-a-supervisor)).
+- **MCP servers.** The chook outside starts the MCP host before it starts the sandboxed chook and hands it over, as it does with the supervisor, so [MCP servers](mcp.md) work in a sandboxed session. The servers themselves run without a sandbox on Windows (with a small environment of their own and no console window); `/mcp` says `not confined (MCP servers are sandboxed on Linux only)`. An AppContainer for each server would need access entries on the folders of every runtime and cache it uses (Node, Python, npm, uv), which chook does not change. Since the host runs outside the AppContainer, an MCP server on this computer (`http://localhost:...`) can be reached.
 - **Hard links** inside the project to files elsewhere share those files' access list, so such a file is opened to the sandbox too, as it is on Linux.
 - **Files that do not inherit access** (inheritance switched off by hand) inside the project stay out of reach of the sandbox.
 
@@ -74,7 +83,7 @@ appcontainer = false
 
 A project's `.chook/config.toml` cannot switch it off. Without the sandbox, chook's own checks still apply: every path a tool uses is resolved (links included) and must lie inside the project folder or an extra folder of your settings; chook's own settings, keys and data stay out of reach; modes, rules, approvals and the audit log work exactly as on Linux.
 
-There is still no tool that runs commands, on Windows as everywhere else.
+Without the sandbox (`appcontainer = false`, `--no-lockdown`, or when it cannot be set up), the model's commands run as you, and so each one asks first, whatever the mode and the rules say.
 
 ## Files
 

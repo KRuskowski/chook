@@ -2,8 +2,9 @@
 //! and what is never allowed.
 //!
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
-//! `edit`, `spawn`, `merge`, `exec` (programs started on the user's
-//! behalf, such as the editor), `memory` (the persistent memory's tools)
+//! `edit`, `spawn`, `merge`, `run` (the model's commands), `exec`
+//! (programs started on the user's behalf, such as the editor), `memory`
+//! (the persistent memory's tools), `mcp` (the tools of MCP servers)
 //! and `web` (fetching pages and searching the web, by domain).
 //! The session's *mode* ([`Mode`]) gives every class a default policy
 //! (allow, ask or deny); *rules* override it for a whole class or for
@@ -20,7 +21,13 @@
 //! against the helper's name, for `exec` against the program (`editor`),
 //! for `memory` against `read` or `write` (what the memory tool does),
 //! for `web` against the host of the address (`*.github.com` also covers
-//! `github.com`) or, for a search, the word `search`.
+//! `github.com`) or, for a search, the word `search`,
+//! for `mcp` against `<server>:<tool>` (a glob without `:` names servers:
+//! `mcp:github` is every tool of `github`),
+//! for `run` against the command line, normalized (see
+//! [`crate::run::cmdline`]): there `*` matches anything, spaces and `/`
+//! included, and a line of several commands is decided command by command
+//! (see [`crate::run::decide`]).
 //!
 //! How a call is decided ([`Permissions::decide`]):
 //!
@@ -57,11 +64,15 @@ pub enum Class {
   Spawn,
   /// `request_merge`.
   Merge,
+  /// `run_command`: the model's commands, in the runner's sandbox.
+  Run,
   /// Programs the supervisor starts on the user's behalf (the editor).
   Exec,
   /// The memory tools: `recall` and `memory_get` read, `remember`,
   /// `link_memories`, `forget_memory` and `supersede_memory` write.
   Memory,
+  /// The tools of MCP servers, by `<server>:<tool>`.
+  Mcp,
   /// `web_fetch` by the host it fetches from, and `web_search` (the
   /// name [`WEB_SEARCH`]).
   Web,
@@ -74,14 +85,16 @@ pub const MEMORY_WRITE: &str = "write";
 pub const WEB_SEARCH: &str = "search";
 
 impl Class {
-  pub const ALL: [Class; 8] = [
+  pub const ALL: [Class; 10] = [
     Class::Read,
     Class::Write,
     Class::Edit,
     Class::Spawn,
     Class::Merge,
+    Class::Run,
     Class::Exec,
     Class::Memory,
+    Class::Mcp,
     Class::Web,
   ];
 
@@ -92,8 +105,10 @@ impl Class {
       Class::Edit => "edit",
       Class::Spawn => "spawn",
       Class::Merge => "merge",
+      Class::Run => "run",
       Class::Exec => "exec",
       Class::Memory => "memory",
+      Class::Mcp => "mcp",
       Class::Web => "web",
     }
   }
@@ -115,7 +130,9 @@ impl Class {
       "edit_file" => Some(Class::Edit),
       "spawn_agent" | "message_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
+      "run_command" => Some(Class::Run),
       name if crate::memory::tools::is_memory_tool(name) => Some(Class::Memory),
+      name if crate::mcp::is_tool(name) => Some(Class::Mcp),
       name if crate::web::is_tool(name) => Some(Class::Web),
       _ => None,
     }
@@ -134,8 +151,10 @@ impl Class {
       Class::Edit => "edit_file",
       Class::Spawn => "spawn_agent, message_agent (helper agents)",
       Class::Merge => "request_merge (merging a helper's work)",
+      Class::Run => "run_command (the model's commands, in a sandbox)",
       Class::Exec => "programs chook starts for you (the editor)",
       Class::Memory => "the memory tools (memory:read, memory:write)",
+      Class::Mcp => "the tools of MCP servers (mcp:<server>:<tool>)",
       Class::Web => {
         "web_fetch by domain (web:docs.rs), web_search (web:search)"
       }
@@ -299,6 +318,23 @@ impl Mode {
     }
   }
 
+  /// The policy for a call of an MCP tool when no rule matches:
+  /// `read_only` is a tool the server marks read-only (and whose marks
+  /// chook believes). Such tools run without asking in `auto-edit` and
+  /// ask in `plan`; every other tool asks, except in `yolo`, and is not
+  /// offered in `plan` and `chat`.
+  pub fn mcp_policy(self, read_only: bool) -> Policy {
+    match (self, read_only) {
+      (Mode::Chat, _) => Policy::Deny,
+      (Mode::Plan, true) => Policy::Ask,
+      (Mode::Plan, false) => Policy::Deny,
+      (Mode::Ask, _) => Policy::Ask,
+      (Mode::AutoEdit, true) => Policy::Allow,
+      (Mode::AutoEdit, false) => Policy::Ask,
+      (Mode::Yolo, _) => Policy::Allow,
+    }
+  }
+
   /// The policy for changing the memory when no rule matches: refused in
   /// `chat` and in the read-only `plan`, allowed otherwise. Saving a
   /// memory never changes a file, so `ask` mode does not ask for it; an
@@ -380,7 +416,7 @@ impl Source {
   }
 
   /// 0 for flags, 1 for this session, 2 for the config files.
-  fn layer(&self) -> usize {
+  pub fn layer(&self) -> usize {
     match self {
       Source::Flag => 0,
       Source::Session => 1,
@@ -414,6 +450,8 @@ enum Pattern {
   Absolute(GlobMatcher),
   /// A helper or program name.
   Name(GlobMatcher),
+  /// A command line (normalized).
+  Command(GlobMatcher),
 }
 
 /// One `allow`, `ask` or `deny` entry.
@@ -455,6 +493,16 @@ impl Rule {
     self.pattern.is_none()
   }
 
+  /// True when the rule covers `class` on `subject`.
+  pub fn applies(&self, class: Class, subject: &Subject) -> bool {
+    self.matches(class, subject)
+  }
+
+  /// `run` or `run:*`: a rule for every command.
+  pub fn every_command(&self) -> bool {
+    self.class_wide() || self.glob.as_deref().map(str::trim) == Some("*")
+  }
+
   fn matches(&self, class: Class, subject: &Subject) -> bool {
     if self.class != class {
       return false;
@@ -472,6 +520,15 @@ impl Rule {
       // `merge:*@api` matches the repository part of a helper with
       // several repositories (`fix-x@api`); a glob without `@` matches the
       // helper's name only.
+      (Pattern::Name(m), Subject::Mcp { name, .. }) => {
+        // `mcp:github` is every tool of the server.
+        if self.glob.as_deref().is_some_and(|g| g.contains(':')) {
+          m.is_match(name)
+        } else {
+          m.is_match(name.split(':').next().unwrap_or(name))
+        }
+      }
+      (Pattern::Command(m), Subject::Command(line)) => m.is_match(line),
       // `web:*` is every site, never searching (`web:search`), and
       // `*.github.com` covers `github.com` too.
       (Pattern::Name(m), Subject::Name(name)) if class == Class::Web => {
@@ -529,6 +586,11 @@ pub enum Subject<'a> {
   Path { rel: Option<&'a str>, abs: &'a Path },
   /// A helper or program name.
   Name(&'a str),
+  /// An MCP tool: `<server>:<tool>`, and whether the server marks it
+  /// read-only (for the mode's default).
+  Mcp { name: &'a str, read_only: bool },
+  /// A command line, normalized.
+  Command(&'a str),
 }
 
 impl Subject<'_> {
@@ -624,10 +686,31 @@ pub fn parse_rule(
   }
   let pattern = if class.has_paths() {
     path_pattern(glob, home)?
+  } else if class == Class::Run {
+    let normalized = crate::run::cmdline::normalize_glob(glob);
+    let m = GlobBuilder::new(&normalized)
+      .literal_separator(false)
+      .backslash_escape(true)
+      .build()
+      .map_err(|e| RuleError(format!("bad pattern `{glob}`: {}", e.kind())))?
+      .compile_matcher();
+    return Ok(Rule {
+      policy,
+      class,
+      glob: Some(glob.to_string()),
+      pattern: Some(Pattern::Command(m)),
+      source,
+    });
   } else {
     if glob.contains('/') || glob.contains('\\') {
       return err(format!(
         "`{class_name}` rules match names, not paths (got `{glob}`)"
+      ));
+    }
+    if class == Class::Mcp && glob.matches(':').count() > 1 {
+      return err(format!(
+        "`mcp` rules are `mcp`, `mcp:<server>` or `mcp:<server>:<tool>` (got \
+         `mcp:{glob}`)"
       ));
     }
     // `<helper>@<repository>`, for helpers with several repositories.
@@ -942,6 +1025,10 @@ impl Permissions {
       (Class::Memory, Subject::Name(MEMORY_WRITE)) => {
         mode.memory_write_policy()
       }
+      (Class::Mcp, Subject::Mcp { read_only, .. }) => {
+        mode.mcp_policy(*read_only)
+      }
+      (Class::Mcp, _) => mode.mcp_policy(false),
       (Class::Web, Subject::Name(WEB_SEARCH)) => mode.web_search_policy(),
       _ => mode.default_policy(class, subject.outside()),
     };
@@ -1429,14 +1516,14 @@ mod tests {
   #[test]
   fn mode_defaults_per_class() {
     use Policy::{Allow as A, Ask as K, Deny as D};
-    // read, write, edit, spawn, merge, exec, memory (reading), web (a
-    // site; inside the project).
-    let table: [(Mode, [Policy; 8]); 5] = [
-      (Mode::Chat, [D, D, D, D, D, A, D, D]),
-      (Mode::Plan, [A, D, D, D, D, A, A, K]),
-      (Mode::Ask, [A, K, K, K, K, A, A, K]),
-      (Mode::AutoEdit, [A, A, A, K, K, A, A, K]),
-      (Mode::Yolo, [A, A, A, A, A, A, A, A]),
+    // read, write, edit, spawn, merge, run, exec, memory (reading), mcp
+    // (inside the project); web below.
+    let table: [(Mode, [Policy; 9]); 5] = [
+      (Mode::Chat, [D, D, D, D, D, D, A, D, D]),
+      (Mode::Plan, [A, D, D, D, D, D, A, A, D]),
+      (Mode::Ask, [A, K, K, K, K, K, A, A, K]),
+      (Mode::AutoEdit, [A, A, A, K, K, K, A, A, K]),
+      (Mode::Yolo, [A, A, A, A, A, A, A, A, A]),
     ];
     for (mode, expected) in table {
       for (class, want) in Class::ALL.into_iter().zip(expected) {
@@ -1651,5 +1738,28 @@ mod tests {
     assert!(e("merge:a@b@c").contains("one `@`"));
     assert!(e("merge:@api").contains("one `@`"));
     assert!(e("merge:*/api").contains("not paths"));
+  }
+
+  #[test]
+  fn run_rules_match_command_lines() {
+    let r = rule("run:cargo  test*", Policy::Allow, user(1));
+    assert_eq!(r.text(), "run:cargo  test*");
+    let p = Permissions::new(vec![r]);
+    let d = |line: &str| {
+      p.decide(
+        Mode::AutoEdit,
+        Origin::Default,
+        Class::Run,
+        &Subject::Command(line),
+      )
+      .policy
+    };
+    assert_eq!(d("cargo test"), Policy::Allow);
+    assert_eq!(d("cargo test -p a/b --lib"), Policy::Allow);
+    assert_eq!(d("cargo build"), Policy::Ask);
+    // Paths and `..` are text in a command.
+    let r =
+      parse_rule("run:./scripts/check.sh ../x", Policy::Deny, user(2), None);
+    assert!(r.is_ok());
   }
 }

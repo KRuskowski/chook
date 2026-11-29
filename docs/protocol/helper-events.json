@@ -1356,6 +1356,136 @@
           "type": "object"
         },
         {
+          "description": "The model's command `id` started (see docs/commands.md); `tool_id`\nis the `tool_started` line of its `run_command` call. `cwd` is\nrelative to the project folder.",
+          "properties": {
+            "background": {
+              "default": false,
+              "type": "boolean"
+            },
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tool_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "command_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "command",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "More output of command `id` (stdout and stderr together, colour\ncodes taken out), at most a few times a second.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "command_output",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Command `id` and everything it started have ended: its exit code\n(none when a signal ended it, it was stopped or timed out), how long\nit ran and how much it printed.",
+          "properties": {
+            "duration_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "default": null,
+              "description": "It could not be started: why.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "exit_code": {
+              "default": null,
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "output_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "output_lines": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "signal": {
+              "default": null,
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "stopped": {
+              "default": false,
+              "type": "boolean"
+            },
+            "timed_out": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "command_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "duration_ms",
+            "output_bytes",
+            "output_lines"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Something to tell the user.",
           "properties": {
             "kind": {
@@ -1528,6 +1658,20 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/McpServerInfo",
+          "description": "An MCP server's state, tools or prompts changed (it started, is\nready, failed, was approved or switched off).",
+          "properties": {
+            "type": {
+              "const": "mcp_server",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Something went wrong outside a turn.",
           "properties": {
             "message": {
@@ -1650,6 +1794,206 @@
           "type": "string"
         }
       ]
+    },
+    "McpPromptArg": {
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "required"
+      ],
+      "type": "object"
+    },
+    "McpPromptInfo": {
+      "description": "A prompt of an MCP server (in the terminal `/mcp:<server>:<prompt>`).",
+      "properties": {
+        "arguments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/McpPromptArg"
+          },
+          "type": "array"
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "McpServerInfo": {
+      "description": "One MCP server of the session.",
+      "properties": {
+        "approval": {
+          "default": null,
+          "description": "What approving a project server lets it do (the command, the folder,\nthe environment variables it gets), for the client to show.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approved": {
+          "description": "For project servers: the user approved this definition.",
+          "type": "boolean"
+        },
+        "command": {
+          "description": "The exact command line, or the address.",
+          "type": "string"
+        },
+        "confinement": {
+          "default": null,
+          "description": "How it is fenced in, e.g. `Landlock (ABI 7): ...` or `not confined\n(...)`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "default": null,
+          "description": "Why it is off or failed; for a running server its name and version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "On in this project (not switched off).",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "description": "`user` (the user's config) or `project` (the project's `.mcp.json`).",
+          "type": "string"
+        },
+        "prompts": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/McpPromptInfo"
+          },
+          "type": "array"
+        },
+        "protocol": {
+          "default": null,
+          "description": "The MCP version it speaks, e.g. `2026-07-28`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resources": {
+          "default": 0,
+          "description": "How many resources it lists.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/McpState"
+        },
+        "tools": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/McpToolInfo"
+          },
+          "type": "array"
+        },
+        "transport": {
+          "description": "`stdio` (a program chook starts) or `http`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "origin",
+        "transport",
+        "command",
+        "state",
+        "enabled",
+        "approved"
+      ],
+      "type": "object"
+    },
+    "McpState": {
+      "description": "Where an MCP server stands.",
+      "oneOf": [
+        {
+          "const": "needs_approval",
+          "description": "A server of the project's `.mcp.json` that waits for the user's\napproval; it does not run.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Switched off (`enabled = false`, or in this project).",
+          "type": "string"
+        },
+        {
+          "const": "starting",
+          "description": "Being started or connected to.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "Its tools are offered to the model.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It could not be started, or it ended; `detail` says why.",
+          "type": "string"
+        }
+      ]
+    },
+    "McpToolInfo": {
+      "description": "A tool of an MCP server.",
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "The name the model calls it by (`mcp__<server>__<tool>`), which\ntool lines carry as `tool`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The server's name for it.",
+          "type": "string"
+        },
+        "read_only": {
+          "description": "Marked read-only by a server whose marks chook believes: allowed\nwithout asking in `auto-edit`.",
+          "type": "boolean"
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "model_name",
+        "read_only"
+      ],
+      "type": "object"
     },
     "MemoryStatus": {
       "description": "The memory of a session, for the status line.",

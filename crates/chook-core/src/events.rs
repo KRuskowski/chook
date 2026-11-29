@@ -89,7 +89,7 @@ impl Task {
     }
   }
 
-  /// The line's id, which events about the call name.
+  /// The id of its `tool_started` event.
   pub fn id(&self) -> &str {
     &self.id
   }

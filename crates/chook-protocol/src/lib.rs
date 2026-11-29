@@ -316,6 +316,24 @@ pub mod method {
   /// [`crate::DocumentParams`] → [`crate::DocumentResult`]: deletes a
   /// document with its index.
   pub const DOCUMENTS_FORGET: &str = "documents/forget";
+  /// No params → [`crate::McpList`]: the MCP servers of the session,
+  /// their state, tools and prompts.
+  pub const MCP_LIST: &str = "mcp/list";
+  /// [`crate::McpServerParams`] → [`crate::Changed`]: the user approves a
+  /// server of the project's `.mcp.json` for this project, and it starts.
+  /// Only for the user's own word: the client shows
+  /// [`crate::McpServerInfo::approval`] first.
+  pub const MCP_APPROVE: &str = "mcp/approve";
+  /// [`crate::McpEnableParams`] → [`crate::Changed`]: switches a server
+  /// on or off in this project (kept for later sessions).
+  pub const MCP_ENABLE: &str = "mcp/enable";
+  /// [`crate::McpServerParams`] → [`crate::Changed`]: starts a server
+  /// again (after a crash, say).
+  pub const MCP_RESTART: &str = "mcp/restart";
+  /// [`crate::McpPromptParams`] → [`crate::McpPromptText`]: a server's
+  /// prompt with its arguments filled in, as the text of a message the
+  /// client can send.
+  pub const MCP_PROMPT: &str = "mcp/prompt";
   /// [`crate::FolderAddParams`] → [`crate::FoldersChanged`]: adds a folder
   /// to the session. The kernel sandbox cannot widen a running engine, so
   /// the client restarts it (see [`crate::FoldersChanged::restart`]).
@@ -323,11 +341,20 @@ pub mod method {
   /// [`crate::FolderRemoveParams`] → [`crate::FoldersChanged`]: leaves a
   /// folder out of the session, with the same restart.
   pub const FOLDERS_REMOVE: &str = "folders/remove";
+  /// No params → [`crate::CommandList`]: the commands the model ran in
+  /// this session, the running ones first.
+  pub const COMMANDS_LIST: &str = "commands/list";
+  /// [`crate::CommandOutputParams`] → [`crate::CommandOutput`]: what a
+  /// command printed (the start and the end of long output).
+  pub const COMMANDS_OUTPUT: &str = "commands/output";
+  /// [`crate::CommandParams`] → `{}`: stops a running command and
+  /// everything it started.
+  pub const COMMANDS_STOP: &str = "commands/stop";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 53] = [
+  pub const ALL: [&str; 61] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -379,8 +406,16 @@ pub mod method {
     DOCUMENTS_LIST,
     DOCUMENTS_KEEP,
     DOCUMENTS_FORGET,
+    MCP_LIST,
+    MCP_APPROVE,
+    MCP_ENABLE,
+    MCP_RESTART,
+    MCP_PROMPT,
     FOLDERS_ADD,
     FOLDERS_REMOVE,
+    COMMANDS_LIST,
+    COMMANDS_OUTPUT,
+    COMMANDS_STOP,
   ];
 }
 
@@ -1313,6 +1348,41 @@ pub enum Event {
   },
   /// An entry went up on the team board.
   BoardPosted { entry: BoardEntry },
+  /// The model's command `id` started (see docs/commands.md); `tool_id`
+  /// is the `tool_started` line of its `run_command` call. `cwd` is
+  /// relative to the project folder.
+  CommandStarted {
+    id: u64,
+    command: String,
+    cwd: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    tool_id: Option<String>,
+  },
+  /// More output of command `id` (stdout and stderr together, colour
+  /// codes taken out), at most a few times a second.
+  CommandOutput { id: u64, text: String },
+  /// Command `id` and everything it started have ended: its exit code
+  /// (none when a signal ended it, it was stopped or timed out), how long
+  /// it ran and how much it printed.
+  CommandFinished {
+    id: u64,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    signal: Option<i32>,
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(default)]
+    stopped: bool,
+    /// It could not be started: why.
+    #[serde(default)]
+    error: Option<String>,
+    duration_ms: u64,
+    output_bytes: u64,
+    output_lines: u64,
+  },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
   /// A newer chook release is published (the daily look, see
@@ -1363,6 +1433,9 @@ pub enum Event {
     #[serde(default)]
     error: Option<String>,
   },
+  /// An MCP server's state, tools or prompts changed (it started, is
+  /// ready, failed, was approved or switched off).
+  McpServer(McpServerInfo),
   /// Something went wrong outside a turn.
   Error { message: String },
 }
@@ -1421,6 +1494,65 @@ pub struct WebResult {
   pub domain: String,
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub snippet: String,
+}
+
+/// One of the model's commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandInfo {
+  pub id: u64,
+  pub command: String,
+  /// Relative to the project folder.
+  pub cwd: String,
+  pub background: bool,
+  /// Still running.
+  pub running: bool,
+  /// Seconds it ran (so far).
+  pub seconds: f64,
+  #[serde(default)]
+  pub exit_code: Option<i32>,
+  /// `exit 0`, `exit 1`, `timed out`, `stopped`, `running`, ...
+  pub state: String,
+  pub output_bytes: u64,
+  pub output_lines: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandList {
+  pub commands: Vec<CommandInfo>,
+  /// Why the model cannot run commands in this session, if it cannot.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+  /// How commands are confined, e.g. `Landlock ABI 7 · no network`.
+  #[serde(default)]
+  pub sandbox: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandParams {
+  pub id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandOutputParams {
+  pub id: u64,
+  /// Byte offset to start at (default 0).
+  #[serde(default)]
+  pub since: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandOutput {
+  pub command: CommandInfo,
+  /// The output from `since`; where parts are no longer kept, a line
+  /// `[… 3.4 MB left out …]` stands for them.
+  pub text: String,
+  /// Byte offset of the end of `text`, for the next request.
+  pub end: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2130,6 +2262,116 @@ pub struct BoardList {
   pub unavailable: Option<String>,
 }
 
+// MCP servers.
+
+/// Where an MCP server stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McpState {
+  /// A server of the project's `.mcp.json` that waits for the user's
+  /// approval; it does not run.
+  NeedsApproval,
+  /// Switched off (`enabled = false`, or in this project).
+  Off,
+  /// Being started or connected to.
+  Starting,
+  /// Its tools are offered to the model.
+  Ready,
+  /// It could not be started, or it ended; `detail` says why.
+  Failed,
+}
+
+/// One MCP server of the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpServerInfo {
+  pub name: String,
+  /// `user` (the user's config) or `project` (the project's `.mcp.json`).
+  pub origin: String,
+  /// `stdio` (a program chook starts) or `http`.
+  pub transport: String,
+  /// The exact command line, or the address.
+  pub command: String,
+  /// What approving a project server lets it do (the command, the folder,
+  /// the environment variables it gets), for the client to show.
+  #[serde(default)]
+  pub approval: Option<String>,
+  pub state: McpState,
+  /// Why it is off or failed; for a running server its name and version.
+  #[serde(default)]
+  pub detail: Option<String>,
+  /// How it is fenced in, e.g. `Landlock (ABI 7): ...` or `not confined
+  /// (...)`.
+  #[serde(default)]
+  pub confinement: Option<String>,
+  /// The MCP version it speaks, e.g. `2026-07-28`.
+  #[serde(default)]
+  pub protocol: Option<String>,
+  /// On in this project (not switched off).
+  pub enabled: bool,
+  /// For project servers: the user approved this definition.
+  pub approved: bool,
+  #[serde(default)]
+  pub tools: Vec<McpToolInfo>,
+  /// How many resources it lists.
+  #[serde(default)]
+  pub resources: u32,
+  #[serde(default)]
+  pub prompts: Vec<McpPromptInfo>,
+}
+
+/// A tool of an MCP server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpToolInfo {
+  /// The server's name for it.
+  pub name: String,
+  /// The name the model calls it by (`mcp__<server>__<tool>`), which
+  /// tool lines carry as `tool`.
+  pub model_name: String,
+  #[serde(default)]
+  pub title: Option<String>,
+  #[serde(default)]
+  pub description: String,
+  /// Marked read-only by a server whose marks chook believes: allowed
+  /// without asking in `auto-edit`.
+  pub read_only: bool,
+}
+
+/// A prompt of an MCP server (in the terminal `/mcp:<server>:<prompt>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptInfo {
+  pub name: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub arguments: Vec<McpPromptArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptArg {
+  pub name: String,
+  #[serde(default)]
+  pub description: String,
+  pub required: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpList {
+  pub servers: Vec<McpServerInfo>,
+  /// Servers that could not be used, one line each (a bad entry in
+  /// `.mcp.json`, say).
+  #[serde(default)]
+  pub problems: Vec<String>,
+  /// Why there are no MCP servers at all, if there are none.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+}
+
 /// Board entries to keep as notes in the project's memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -2151,6 +2393,35 @@ pub struct TeamReplyParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct TeamNoticeParams {
+  pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpServerParams {
+  pub server: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpEnableParams {
+  pub server: String,
+  pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptParams {
+  pub server: String,
+  pub prompt: String,
+  /// The prompt's arguments by name.
+  #[serde(default)]
+  pub arguments: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptText {
   pub text: String,
 }
 
@@ -3191,9 +3462,18 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("document-params.json", one::<DocumentParams>()),
     ("document-keep-params.json", one::<DocumentKeepParams>()),
     ("document-result.json", one::<DocumentResult>()),
+    ("mcp-list.json", one::<McpList>()),
+    ("mcp-server-params.json", one::<McpServerParams>()),
+    ("mcp-enable-params.json", one::<McpEnableParams>()),
+    ("mcp-prompt-params.json", one::<McpPromptParams>()),
+    ("mcp-prompt-text.json", one::<McpPromptText>()),
     ("folder-add-params.json", one::<FolderAddParams>()),
     ("folder-remove-params.json", one::<FolderRemoveParams>()),
     ("folders-changed.json", one::<FoldersChanged>()),
+    ("command-list.json", one::<CommandList>()),
+    ("command-params.json", one::<CommandParams>()),
+    ("command-output-params.json", one::<CommandOutputParams>()),
+    ("command-output.json", one::<CommandOutput>()),
   ]
 }
 
