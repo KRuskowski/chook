@@ -42,7 +42,10 @@ pub(crate) struct Parked {
   resume_after_start: bool,
   auto_shown: bool,
   alerted: Option<(u64, Option<String>)>,
-  open_request: Option<PathBuf>,
+  open_request: Option<Launch>,
+  launch: Option<Launch>,
+  folder_input: String,
+  folder_read_only: bool,
   close_request: bool,
   focused: Option<String>,
 }
@@ -83,6 +86,9 @@ impl Parked {
       auto_shown: false,
       alerted: None,
       open_request: None,
+      launch: None,
+      folder_input: String::new(),
+      folder_read_only: false,
       close_request: false,
       focused: Some(focused.into()),
     }
@@ -149,6 +155,9 @@ impl App {
     swap(&mut self.auto_shown, &mut p.auto_shown);
     swap(&mut self.alerted, &mut p.alerted);
     swap(&mut self.open_request, &mut p.open_request);
+    swap(&mut self.launch, &mut p.launch);
+    swap(&mut self.folder_input, &mut p.folder_input);
+    swap(&mut self.folder_read_only, &mut p.folder_read_only);
     swap(&mut self.close_request, &mut p.close_request);
     swap(&mut self.interaction.focused_id, &mut p.focused);
   }
@@ -429,16 +438,22 @@ impl App {
       .unwrap_or_default()
   }
 
-  /// Takes the folders sessions asked to start chook in.
-  pub fn take_open_requests(&mut self) -> Vec<(u64, PathBuf)> {
+  /// Takes the folders and projects sessions asked to start chook in.
+  pub fn take_open_requests(&mut self) -> Vec<(u64, Launch)> {
     let mut out = Vec::new();
     for id in self.session_ids() {
-      if let Some(Some(dir)) = self.with_session(id, |a| a.open_request.take())
-      {
-        out.push((id, dir));
+      if let Some(Some(l)) = self.with_session(id, |a| a.open_request.take()) {
+        out.push((id, l));
       }
     }
     out
+  }
+
+  /// Takes the `chook project` commands the sessions asked for.
+  pub fn take_project_ops(
+    &mut self,
+  ) -> Vec<(u64, Vec<String>, Option<Launch>)> {
+    std::mem::take(&mut self.project_ops)
   }
 
   /// Takes the sessions that went back to the folder choice (their
@@ -462,12 +477,14 @@ impl App {
     std::mem::take(&mut self.closed)
   }
 
-  /// Session `id` runs chook in `dir` now.
-  pub fn session_started(&mut self, id: u64, dir: &Path) {
+  /// Session `id` runs chook as `launch` says now.
+  pub fn session_started(&mut self, id: u64, launch: &Launch) {
     self.with_session(id, |a| {
       let resume = a.resume_after_start;
-      a.start_session(dir);
+      a.start_session(&launch.dir);
       a.resume_after_start = resume;
+      // With a restart's folders: "Restart chook" brings them back.
+      a.launch = Some(launch.clone());
     });
   }
 

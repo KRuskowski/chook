@@ -28,11 +28,15 @@ struct ProjectArgs {
 
 #[derive(Debug, Subcommand)]
 enum ProjectCommand {
-  /// Make a project of one or more folders (each read-write).
+  /// Make a project of one or more folders.
   New {
     name: String,
-    #[arg(required = true, value_name = "DIR")]
+    /// Folders the model may read and change.
+    #[arg(value_name = "DIR", required_unless_present = "read_only")]
     dirs: Vec<PathBuf>,
+    /// A folder the model may only read (repeatable).
+    #[arg(long, value_name = "DIR")]
+    read_only: Vec<PathBuf>,
   },
   /// Add a folder to a project.
   Add {
@@ -102,9 +106,16 @@ fn dir() -> Result<PathBuf> {
 fn run(command: ProjectCommand) -> Result<String> {
   let guard = Guard::system();
   match command {
-    ProjectCommand::New { name, dirs } => {
-      let folders: Vec<_> =
-        dirs.into_iter().map(|d| (d, FolderAccess::Write)).collect();
+    ProjectCommand::New {
+      name,
+      dirs,
+      read_only,
+    } => {
+      let folders: Vec<_> = dirs
+        .into_iter()
+        .map(|d| (d, FolderAccess::Write))
+        .chain(read_only.into_iter().map(|d| (d, FolderAccess::Read)))
+        .collect();
       let p = projects::create(&dir()?, &name, &folders, &guard)?;
       Ok(format!(
         "made project {} ({})\n{}open it with: chook -P {}\n",
@@ -311,5 +322,18 @@ mod tests {
     assert!(
       ProjectArgs::try_parse_from(["chook project", "new", "x"]).is_err()
     );
+    let p = ProjectArgs::try_parse_from([
+      "chook project",
+      "new",
+      "x",
+      "--read-only",
+      "/n",
+    ])
+    .unwrap();
+    assert!(matches!(
+      p.command,
+      ProjectCommand::New { ref dirs, ref read_only, .. }
+        if dirs.is_empty() && read_only.len() == 1
+    ));
   }
 }

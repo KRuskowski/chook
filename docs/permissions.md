@@ -74,7 +74,7 @@ A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it.
 
 Path globs:
 
-- are relative to the project folder: `src/main.rs`, `src/**`, `docs/*.md`;
+- are relative to the project folder: `src/main.rs`, `src/**`, `docs/*.md`; in a project of several folders they start with the folder's name: `edit:api/**`, `read:notes/private/**` ([projects.md](projects.md#permissions));
 - or absolute, for the extra folders of `[sandbox]`: `/srv/data/**`, or `~/notes/**` below your home folder;
 - `*` and `?` stay within one folder name, `**` spans any number of folders (`docs/**/*.md` also matches `docs/a.md`), and `[abc]` and `{a,b}` work as usual;
 - a glob that matches a folder also covers everything inside it: `read:secrets` keeps the model out of `secrets/` entirely;
@@ -170,6 +170,10 @@ network = "provider"       # or "any"
 ### Path checks (every system)
 
 Every path the model sends is resolved first: relative paths are joined to the project folder, `..` is resolved, symbolic links are followed, and the result must lie inside the project folder or one of the extra folders. Files that look like secrets (`.env`, private keys, credential files) are refused unless you start chook with `--allow-secrets`, and nothing inside `.git` is changed. chook's own files are always out of reach, even when they lie inside the folder (for example when you start chook in your home folder): the config file, the stored keys and chook's data folder with the audit log and the memory.
+
+### Folders of a project
+
+A project of several folders ([projects.md](projects.md)) is checked the same way, folder by folder: a path's first part names the folder, `..` cannot climb above the folders, a link from one folder into another counts as the folder it leads into, and a read-only folder refuses every change. Landlock and the AppContainer grant each folder read-write or read-only, as the project says. The folders come from your own config folder (a saved project) or the command line, never from a project's own config; each folder's `.chook/config.toml` can only tighten, and its path rules apply to that folder. Folders added while chook runs (`/add-dir`) start the session again, since the kernel lock cannot be widened.
 
 ### Extra folders
 

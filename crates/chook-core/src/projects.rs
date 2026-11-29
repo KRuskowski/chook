@@ -334,10 +334,26 @@ pub fn expand(path: &str) -> PathBuf {
   let rest = path
     .strip_prefix("~/")
     .or_else(|| path.strip_prefix("~\\").filter(|_| cfg!(windows)));
-  match (rest, dirs::home_dir()) {
-    (Some(rest), Some(home)) => home.join(rest),
+  match (rest, home_dir()) {
+    // Part by part, so that Windows gets its own separators.
+    (Some(rest), Some(home)) => rest
+      .split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+      .filter(|p| !p.is_empty())
+      .fold(home, |acc, p| acc.join(p)),
     _ => PathBuf::from(path),
   }
+}
+
+/// The home folder. In a Windows AppContainer the profile folder
+/// cannot be looked up, so the environment says it there.
+fn home_dir() -> Option<PathBuf> {
+  dirs::home_dir().or_else(|| {
+    ["USERPROFILE", "HOME"]
+      .iter()
+      .filter_map(std::env::var_os)
+      .map(PathBuf::from)
+      .find(|p| p.is_absolute())
+  })
 }
 
 /// `.` and `..` resolved without the file system.
@@ -653,10 +669,13 @@ fn write_doc(
     std::fs::create_dir_all(dir)
       .with_context(|| format!("cannot create {}", dir.display()))?;
   }
+  // Not sealed one by one (as the config file is): on Windows the
+  // sandbox seals the whole folder and grants it reading, which a sealed
+  // file would not inherit, so a locked session could not read its own
+  // project.
   let tmp = file.with_extension("toml.tmp");
-  let written = std::fs::write(&tmp, &text)
-    .and_then(|_| crate::config::seal_on_windows(&tmp))
-    .and_then(|_| std::fs::rename(&tmp, file));
+  let written =
+    std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, file));
   if written.is_err() {
     let _ = std::fs::remove_file(&tmp);
   }

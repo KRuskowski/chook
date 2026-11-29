@@ -68,7 +68,7 @@ Workspaces made by an older chook have only `workspace.json`. The first session 
 
 ## Projects with several repositories
 
-There are two ways to make a project of several repositories.
+There are three ways to make a project of several repositories. The third, a saved project of several folders (`chook -P NAME`, or folders added with `--add-dir`), is described in [projects.md](projects.md#helpers): every folder that is a git repository becomes a repository of the workspaces, named after the folder and merged in the project's `order`; folders without git are left out. The other two:
 
 **A folder that holds them.** Start chook in a folder that is not a git repository itself but contains some:
 

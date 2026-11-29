@@ -5,12 +5,13 @@
 //! tests both use it, so what they test is what runs.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::model::Incoming;
+use crate::projects::Launch;
 use crate::rpc::Connection;
 
 /// How long a closed session's process gets to stop on its own.
@@ -41,24 +42,39 @@ impl Hub {
     self.conns.contains_key(&id)
   }
 
-  /// One round: starts what the sessions ask for with `spawn` (a folder
-  /// to a connection, or why not), stops what they closed, and moves
-  /// lines and requests. Returns the folders chook was started in.
+  /// One round: runs the `chook project` commands the sessions ask for
+  /// with `project` (arguments to its output, or why not), starts what
+  /// they ask for with `spawn` (a launch to a connection, or why not),
+  /// stops what they closed, and moves lines and requests. Returns the
+  /// folders chook was started in.
   pub fn exchange(
     &mut self,
     app: &mut App,
-    spawn: &mut dyn FnMut(&Path) -> Result<Connection, String>,
+    spawn: &mut dyn FnMut(&Launch) -> Result<Connection, String>,
+    project: &mut dyn FnMut(&[String]) -> Result<String, String>,
   ) -> Vec<PathBuf> {
+    for (id, args, then) in app.take_project_ops() {
+      match project(&args) {
+        Ok(_) => {
+          if let Some(launch) = then {
+            app.with_session(id, |a| a.open_request = Some(launch));
+          }
+        }
+        Err(why) => {
+          app.with_session(id, |a| a.project_failed(why));
+        }
+      }
+    }
     let mut opened = Vec::new();
-    for (id, dir) in app.take_open_requests() {
+    for (id, launch) in app.take_open_requests() {
       if let Some(old) = self.conns.remove(&id) {
         close_later(old, Vec::new());
       }
-      match spawn(&dir) {
+      match spawn(&launch) {
         Ok(conn) => {
           self.conns.insert(id, conn);
-          app.session_started(id, &dir);
-          opened.push(dir);
+          app.session_started(id, &launch);
+          opened.push(launch.dir);
         }
         Err(why) => app.session_failed(id, why),
       }
