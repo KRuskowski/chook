@@ -574,6 +574,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   fun::set_enabled(file_config.fun != Some(false));
   chat::set_footer_mode(file_config.footer.unwrap_or_default());
   models::install(&file_config.models);
+  chook_core::context::install(file_config.context.as_ref());
 
   // Runs key_cmd, if any: impossible after the lockdown.
   let provider = Provider::load(Overrides {

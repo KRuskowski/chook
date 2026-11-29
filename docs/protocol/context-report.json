@@ -1,0 +1,115 @@
+{
+  "$defs": {
+    "ContextPart": {
+      "description": "One part of what fills the window.",
+      "properties": {
+        "name": {
+          "description": "`system prompt`, `instructions`, `memory index`, `tools`,\n`summary`, `messages`, `tool results`, `attachments`, `recalled`.",
+          "type": "string"
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "tokens"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What fills the model's context window, for `/context`.",
+  "properties": {
+    "archived_messages": {
+      "default": 0,
+      "description": "Messages sent as their summary or a stub, and the passages of the\narchive that keeps them searchable.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "archived_passages": {
+      "default": 0,
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "auto_compact": {
+      "type": "boolean"
+    },
+    "auto_recall": {
+      "type": "boolean"
+    },
+    "compact_model": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "compactions": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "meaning": {
+      "default": false,
+      "description": "The archive also searches by meaning (the local model is loaded).",
+      "type": "boolean"
+    },
+    "model": {
+      "type": "string"
+    },
+    "parts": {
+      "description": "chook's estimate, part by part (they add up to about `used`).",
+      "items": {
+        "$ref": "#/$defs/ContextPart"
+      },
+      "type": "array"
+    },
+    "reported": {
+      "default": false,
+      "type": "boolean"
+    },
+    "summary": {
+      "default": null,
+      "description": "The summary in force, if the conversation was summarized.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "threshold": {
+      "format": "double",
+      "type": "number"
+    },
+    "used": {
+      "description": "As in [`ContextStatus::used`].",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "window": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "model",
+    "used",
+    "parts",
+    "auto_compact",
+    "threshold",
+    "auto_recall"
+  ],
+  "title": "ContextReport",
+  "type": "object"
+}

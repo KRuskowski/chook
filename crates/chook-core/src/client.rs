@@ -705,7 +705,7 @@ impl Client {
           self.drop_mismatched_thinking.store(true, Ordering::Relaxed);
           continue;
         }
-        bail!(explain_error(400, &text));
+        return Err(http_error(400, &text));
       }
       let resp = check(resp).await?;
       if opts.whole {
@@ -745,14 +745,85 @@ fn budget_from_headers(headers: &HeaderMap) -> Budget {
   }
 }
 
-/// Turns a non-2xx response into a readable error.
+/// Turns a non-2xx response into a readable error; a request refused as
+/// too long for the model becomes a [`ContextOverflow`].
 async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
   let status = resp.status();
   if status.is_success() {
     return Ok(resp);
   }
   let text = resp.text().await.unwrap_or_default();
-  Err(anyhow!(explain_error(status.as_u16(), &text)))
+  Err(http_error(status.as_u16(), &text))
+}
+
+/// The error for an answer with `status` and `body`.
+fn http_error(status: u16, body: &str) -> anyhow::Error {
+  if is_context_overflow(status, body) {
+    return anyhow!(ContextOverflow(first_line(&error_message(body)).into()));
+  }
+  anyhow!(explain_error(status, body))
+}
+
+/// The provider refused a request because it does not fit the model's
+/// context window. The engine compacts the conversation and tries once
+/// more (see crate::context).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextOverflow(pub String);
+
+impl std::fmt::Display for ContextOverflow {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "the conversation does not fit the model's context window; \
+       /compact makes it smaller.\n  provider said: {}",
+      self.0
+    )
+  }
+}
+
+impl std::error::Error for ContextOverflow {}
+
+/// True when `e` is (or was caused by) a [`ContextOverflow`].
+pub fn is_overflow(e: &anyhow::Error) -> bool {
+  e.downcast_ref::<ContextOverflow>().is_some()
+}
+
+/// The message of an error body: `error.message`, `message`, or the body.
+fn error_message(body: &str) -> String {
+  let parsed: Option<Value> = serde_json::from_str(body).ok();
+  parsed
+    .as_ref()
+    .and_then(|v| {
+      v["error"]["message"]
+        .as_str()
+        .or(v["message"].as_str())
+        .or(v["detail"].as_str())
+    })
+    .unwrap_or(body)
+    .trim()
+    .to_string()
+}
+
+/// True when an error answer says the request is longer than the model's
+/// context window, in the words of the Claude API (`prompt is too long`,
+/// 413 `request_too_large`), OpenAI (`context_length_exceeded`), LiteLLM
+/// (`ContextWindowExceededError`), Gemini, Mistral and vLLM-style
+/// servers. Rate limits (429) never count, though they talk of tokens.
+pub fn is_context_overflow(status: u16, body: &str) -> bool {
+  if status == 429 || !(400..500).contains(&status) {
+    return false;
+  }
+  let lower = body.to_lowercase();
+  let says = |needle: &str| lower.contains(needle);
+  (status == 413 && (says("request_too_large") || says("too large")))
+    || says("prompt is too long")
+    || says("context_length_exceeded")
+    || says("contextwindowexceeded")
+    || says("maximum context length")
+    || says("context window") && (says("exceed") || says("too long"))
+    || says("input token count") && says("exceeds the maximum")
+    || says("too large for model with")
+    || says("reduce the length of the messages")
 }
 
 pub fn explain_error(status: u16, body: &str) -> String {
@@ -1089,6 +1160,68 @@ pub fn parse_chunk(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Error answers as the providers send them when a request does not fit
+  /// the window (and some that look alike but are not about it).
+  #[test]
+  fn context_overflow_errors_are_recognized() {
+    let anthropic = concat!(
+      r#"{"type":"error","error":{"type":"invalid_request_error","#,
+      r#""message":"prompt is too long: 215034 tokens > 200000 maximum"}}"#
+    );
+    let anthropic_bytes = concat!(
+      r#"{"type":"error","error":{"type":"request_too_large","#,
+      r#""message":"Request exceeds the maximum size"}}"#
+    );
+    let openai = concat!(
+      r#"{"error":{"message":"This model's maximum context length is "#,
+      r#"128000 tokens. However, your messages resulted in 130211 tokens. "#,
+      r#"Please reduce the length of the messages.","type":"#,
+      r#""invalid_request_error","param":"messages","code":"#,
+      r#""context_length_exceeded"}}"#
+    );
+    let litellm = concat!(
+      r#"{"error":{"message":"litellm.ContextWindowExceededError: "#,
+      r#"litellm.BadRequestError: ContextWindowExceededError: "#,
+      r#"VertexAIException - The input token count (1200000) exceeds the "#,
+      r#"maximum number of tokens allowed (1048576).","type":null,"#,
+      r#""param":null,"code":"400"}}"#
+    );
+    let gemini = concat!(
+      r#"[{"error":{"code":400,"message":"The input token count (1100000) "#,
+      r#"exceeds the maximum number of tokens allowed (1048576).","#,
+      r#""status":"INVALID_ARGUMENT"}}]"#
+    );
+    let mistral = concat!(
+      r#"{"object":"error","message":"Prompt contains 140000 tokens and 0 "#,
+      r#"draft tokens, too large for model with 131072 maximum context "#,
+      r#"length","type":"invalid_request_invalid_args"}"#
+    );
+    for (status, body) in [
+      (400, anthropic),
+      (413, anthropic_bytes),
+      (400, openai),
+      (400, litellm),
+      (400, gemini),
+      (400, mistral),
+    ] {
+      assert!(is_context_overflow(status, body), "{body}");
+      let e = http_error(status, body);
+      assert!(is_overflow(&e), "{body}");
+      assert!(is_overflow(&e.context("more")), "through context");
+    }
+    let rate = concat!(
+      r#"{"error":{"message":"Request too large for gpt-5 on tokens per "#,
+      r#"min (TPM): Limit 30000, Requested 50000.","type":"tokens","#,
+      r#""code":"rate_limit_exceeded"}}"#
+    );
+    assert!(!is_context_overflow(429, rate));
+    assert!(!is_context_overflow(400, r#"{"error":{"message":"bad"}}"#));
+    assert!(!is_context_overflow(500, anthropic));
+    let e = http_error(400, openai);
+    assert!(e.to_string().contains("/compact"), "{e}");
+    assert!(e.to_string().contains("maximum context"), "{e}");
+  }
 
   fn parse_chunk_alone(payload: &str) -> Result<Vec<Event>> {
     parse_chunk(payload, &mut CallAssembler::default())

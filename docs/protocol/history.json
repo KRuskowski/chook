@@ -116,6 +116,69 @@
         }
       ]
     },
+    "CompactReason": {
+      "description": "Why a conversation was compacted.",
+      "oneOf": [
+        {
+          "const": "manual",
+          "description": "`session/compact` (`/compact`).",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "The conversation filled the window past the threshold.",
+          "type": "string"
+        },
+        {
+          "const": "overflow",
+          "description": "The provider refused a request as too long; it is sent again.",
+          "type": "string"
+        }
+      ]
+    },
+    "HistoryCompaction": {
+      "description": "A point where the conversation was compacted.",
+      "properties": {
+        "at": {
+          "description": "The index (into `messages`) of the first message still sent word\nfor word: the messages before it are sent as `summary`. The divider\ngoes before it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/CompactReason"
+        },
+        "summary": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens_after": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_before": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at",
+        "reason",
+        "created",
+        "tokens_before",
+        "tokens_after"
+      ],
+      "type": "object"
+    },
     "HistoryMessage": {
       "description": "One message of a saved conversation.",
       "properties": {
@@ -125,6 +188,10 @@
             "$ref": "#/$defs/Attachment"
           },
           "type": "array"
+        },
+        "elided": {
+          "description": "The model gets a stub in place of this tool output or these files\n(they are in the archive).",
+          "type": "boolean"
         },
         "interrupted": {
           "default": false,
@@ -143,6 +210,15 @@
             "string",
             "null"
           ]
+        },
+        "recalled": {
+          "description": "Automatic recall sent passages of these earlier messages (numbered\nfrom 1) with this question.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         },
         "role": {
           "$ref": "#/$defs/HistoryRole"
@@ -216,8 +292,15 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "The current conversation, message by message.",
+  "description": "The current conversation, message by message. `messages` is the whole\nconversation, also what was compacted; `compactions` says where.",
   "properties": {
+    "compactions": {
+      "description": "Oldest first; the last one is in force.",
+      "items": {
+        "$ref": "#/$defs/HistoryCompaction"
+      },
+      "type": "array"
+    },
     "id": {
       "default": null,
       "type": [

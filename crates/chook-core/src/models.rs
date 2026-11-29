@@ -11,6 +11,7 @@
 //! effort = ["low", "medium", "high", "xhigh"]
 //! price = { input = 5.0, output = 25.0 }
 //! vision = true
+//! context = 200000
 //! ```
 //!
 //! A model that matches nothing has no tier, no effort and no price:
@@ -75,6 +76,8 @@ pub struct ModelConfig {
   pub price: Option<Price>,
   /// The model sees images.
   pub vision: Option<bool>,
+  /// The context window in tokens: how much one request may hold.
+  pub context: Option<u64>,
 }
 
 /// What is known about one model.
@@ -88,6 +91,8 @@ pub struct Info {
   pub price: Option<Price>,
   /// The model sees images; None when chook does not know.
   pub vision: Option<bool>,
+  /// The context window in tokens; None when chook does not know.
+  pub context: Option<u64>,
 }
 
 impl Info {
@@ -132,6 +137,27 @@ const VISION: &[(&str, bool)] = &[
   ("llama*", false),
   ("deepseek*", false),
   ("qwen*vl*", true),
+];
+
+/// Context windows in tokens, after any `vendor/` prefix, lower case;
+/// the first match wins. From the providers' model pages (November
+/// 2026); models that match nothing have no known window.
+const CONTEXT: &[(&str, u64)] = &[
+  ("claude-haiku-4-5*", 200_000),
+  ("claude-*", 1_000_000),
+  ("gemini*", 1_048_576),
+  ("gemma-3*", 131_072),
+  ("gpt-oss*", 131_072),
+  ("gpt-4.1*", 1_047_576),
+  ("gpt-4o*", 128_000),
+  ("gpt-5*", 400_000),
+  ("o3*", 200_000),
+  ("o4-mini*", 200_000),
+  ("magistral*", 128_000),
+  ("mistral*", 128_000),
+  ("llama-4*", 1_000_000),
+  ("llama*", 128_000),
+  ("deepseek*", 128_000),
 ];
 
 use Effort::{High, Low, Max, Medium, XHigh};
@@ -349,12 +375,17 @@ fn builtin(model: &str) -> Info {
       default: k.default,
       price: k.price.map(|(input, output)| Price { input, output }),
       vision: None,
+      context: None,
     })
     .unwrap_or_default();
   info.vision = VISION
     .iter()
     .find(|(pattern, _)| glob(pattern, base))
     .map(|(_, v)| *v);
+  info.context = CONTEXT
+    .iter()
+    .find(|(pattern, _)| glob(pattern, base))
+    .map(|(_, n)| *n);
   info
 }
 
@@ -382,6 +413,9 @@ fn lookup(model: &str, configured: &[(String, ModelConfig)]) -> Info {
     }
     if let Some(vision) = c.vision {
       info.vision = Some(vision);
+    }
+    if let Some(context) = c.context.filter(|&n| n > 0) {
+      info.context = Some(context);
     }
   }
   info
@@ -446,6 +480,35 @@ mod tests {
   }
 
   #[test]
+  fn context_windows() {
+    assert_eq!(info("claude-opus-5-5").context, Some(1_000_000));
+    assert_eq!(info("claude-haiku-4-5-20251001").context, Some(200_000));
+    assert_eq!(info("anthropic/claude-haiku-5-5").context, Some(1_000_000));
+    assert_eq!(info("gpt-oss-120b").context, Some(131_072));
+    assert_eq!(info("gemini-flash-latest").context, Some(1_048_576));
+    assert_eq!(info("my-local-model").context, None);
+    let mut map = BTreeMap::new();
+    map.insert(
+      "claude-haiku-5-5".to_string(),
+      ModelConfig {
+        context: Some(8_000),
+        ..ModelConfig::default()
+      },
+    );
+    map.insert(
+      "local-*".to_string(),
+      ModelConfig {
+        context: Some(0),
+        ..ModelConfig::default()
+      },
+    );
+    let configured = sorted(&map);
+    assert_eq!(lookup("claude-haiku-5-5", &configured).context, Some(8_000));
+    // 0 says nothing.
+    assert_eq!(lookup("local-x", &configured).context, None);
+  }
+
+  #[test]
   fn which_models_see_images() {
     for yes in [
       "claude-opus-5-5",
@@ -504,6 +567,7 @@ mod tests {
           output: 25.0,
         }),
         vision: None,
+        context: Some(32_000),
       },
     );
     map.insert(
@@ -539,6 +603,7 @@ mod tests {
       "sorted, no repeats"
     );
     assert_eq!(mine.price.unwrap().short(), "$5/$25");
+    assert_eq!(mine.context, Some(32_000));
     // The exact name beats the glob, and keeps the built-in tier.
     let pro = lookup("gemini-pro", &configured);
     assert!(pro.levels.is_empty());
@@ -572,10 +637,12 @@ mod tests {
       effort = ["low", "medium", "high", "xhigh"]
       price = { input = 5.0, output = 25.0 }
       vision = false
+      context = 64000
     "#;
     let f: File = toml::from_str(text).unwrap();
     let c = &f.models["my-frontier"];
     assert_eq!(c.vision, Some(false));
+    assert_eq!(c.context, Some(64_000));
     assert_eq!(c.tier, Some(Tier::Frontier));
     assert_eq!(c.effort.as_ref().unwrap().len(), 4);
     let bad = r#"

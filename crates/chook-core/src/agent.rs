@@ -185,6 +185,9 @@ pub struct ClassRow {
   pub narrower: usize,
 }
 
+/// A call the engine ran itself: its line and its result.
+pub type Local = crate::context::tools::Done;
+
 /// The file tools of a session.
 pub struct Agent {
   pub sandbox: Sandbox,
@@ -656,16 +659,31 @@ impl Agent {
   /// Runs one round of tool calls and returns one result per call. Blocks
   /// while waiting for the user's approval.
   pub fn run_calls(&mut self, calls: &[ToolCall]) -> Ran {
+    self.run_calls_with(calls, &mut |_| None)
+  }
+
+  /// [`Agent::run_calls`], where `local` runs the calls it knows (the
+  /// engine's own tools, which need the conversation) and returns their
+  /// line and result; it gets every call and answers None for the rest.
+  pub fn run_calls_with(
+    &mut self,
+    calls: &[ToolCall],
+    local: &mut dyn FnMut(&ToolCall) -> Option<Local>,
+  ) -> Ran {
     // Running helpers show their lines while chook works.
     self.events.emit(Event::ToolsStarted {
       count: u32::try_from(calls.len()).unwrap_or(u32::MAX),
     });
-    let ran = self.run_calls_inner(calls);
+    let ran = self.run_calls_inner(calls, local);
     self.events.emit(Event::ToolsFinished);
     ran
   }
 
-  fn run_calls_inner(&mut self, calls: &[ToolCall]) -> Ran {
+  fn run_calls_inner(
+    &mut self,
+    calls: &[ToolCall],
+    local: &mut dyn FnMut(&ToolCall) -> Option<Local>,
+  ) -> Ran {
     let mut ran = Ran::default();
     for call in calls {
       if ran.stopped {
@@ -677,6 +695,15 @@ impl Agent {
           call.id.clone(),
           "Not run: the user stopped this answer before this call.".to_string(),
         ));
+        continue;
+      }
+      if self.mode() != Mode::Chat
+        && let Some(done) = self.run_local(call, local)
+      {
+        if done.failed {
+          ran.failed.push(call.id.clone());
+        }
+        ran.results.push((call.id.clone(), done.result));
         continue;
       }
       self.sandbox.take_last_outcome();
@@ -696,6 +723,40 @@ impl Agent {
       ran.results.push((call.id.clone(), result));
     }
     ran
+  }
+
+  /// Runs `call` with `local` when it is one of the engine's tools,
+  /// with its line.
+  fn run_local(
+    &self,
+    call: &ToolCall,
+    local: &mut dyn FnMut(&ToolCall) -> Option<Local>,
+  ) -> Option<Local> {
+    if !crate::context::tools::is_tool(&call.name) {
+      return None;
+    }
+    let task = Task::start(&self.events, &call.name, &working_label(call));
+    let done = local(call)?;
+    task.finish(
+      if done.failed {
+        Outcome::Failed
+      } else {
+        Outcome::Done
+      },
+      Some(&done.title),
+      Some(&done.detail),
+    );
+    Some(done)
+  }
+
+  /// The parts of the system prompt that come from the instruction files
+  /// and the memory index, for `/context`.
+  pub fn prompt_parts(&self) -> (Option<String>, Option<String>) {
+    let memory = self
+      .memory_on()
+      .filter(|_| self.memory_readable())
+      .map(|m| m.prompt(self.memory_writable()));
+    (self.instructions_prompt(), memory)
   }
 
   /// Where a file tool call leads; `None` when the call has no usable
@@ -2068,6 +2129,10 @@ fn working_label(call: &ToolCall) -> String {
     "list_files" => format!("listing {path}"),
     "search" => format!("searching {path}"),
     "write_file" | "edit_file" => format!("preparing a change to {path}"),
+    "search_conversation" => "searching the earlier conversation".into(),
+    "read_turn" => {
+      format!("reading message #{}", args["n"].as_u64().unwrap_or(0))
+    }
     name => format!("running {}", clip(name, 64)),
   }
 }

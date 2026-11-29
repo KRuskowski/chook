@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "focus": {
+      "default": null,
+      "description": "What the summary should keep in mind, e.g. `the open bug in\nparser.rs`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "CompactParams",
+  "type": "object"
+}

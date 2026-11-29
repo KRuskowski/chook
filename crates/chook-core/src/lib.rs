@@ -18,6 +18,7 @@ pub mod capture;
 pub mod chat;
 pub mod client;
 pub mod config;
+pub mod context;
 pub mod editor;
 pub mod effort;
 pub mod engine;

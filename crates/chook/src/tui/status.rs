@@ -29,6 +29,8 @@ pub struct Status {
   /// Tokens and time of the last answer (`last 211→108 · 1.5s`); the
   /// first thing left out when space is short.
   pub last: Option<String>,
+  /// The context meter (`ctx 62%`) and the share of the window used.
+  pub context: Option<(String, f64)>,
   /// The main agent is working on a turn.
   pub busy: bool,
   /// The helper whose view is open (`watching login`); shown first.
@@ -63,6 +65,18 @@ pub fn budget_style(spend: f64, max: f64, t: &Theme) -> Style {
   if used < 0.5 {
     t.diff_added
   } else if used < 0.8 {
+    t.inline_code
+  } else {
+    t.diff_removed
+  }
+}
+
+/// The colour of the context meter: calm below 60 %, khaki below 80 %,
+/// coral from there on (compaction comes soon).
+pub fn context_style(share: f64, t: &Theme) -> Style {
+  if share < 0.6 {
+    t.dim
+  } else if share < 0.8 {
     t.inline_code
   } else {
     t.diff_removed
@@ -105,6 +119,9 @@ impl Status {
         budget_style(spend, max, t),
         format!("{} of ${max:.2}", format_cost(spend)),
       ));
+    }
+    if let Some((text, share)) = &self.context {
+      parts.push(part(5, context_style(*share, t), text.clone()));
     }
     if let Some(cost) = self.session_cost {
       let text = format!("session {}", format_cost(cost));

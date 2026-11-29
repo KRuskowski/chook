@@ -111,6 +111,7 @@ pub fn model_info(id: &str, current: bool) -> p::ModelInfo {
     start_level: info.start_level().map(Into::into),
     price: info.price.map(Into::into),
     vision: info.vision,
+    context: info.context,
     current,
   }
 }
@@ -123,7 +124,11 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
   use std::collections::HashMap;
   let mut tool_names: HashMap<&str, &str> = HashMap::new();
   let mut messages = Vec::new();
-  for e in &conv.messages {
+  let elided: &[usize] = conv
+    .compaction()
+    .map(|c| c.elided.as_slice())
+    .unwrap_or(&[]);
+  for (i, e) in conv.messages.iter().enumerate() {
     let role = match e.role.as_str() {
       "user" => p::HistoryRole::User,
       "assistant" => p::HistoryRole::Assistant,
@@ -169,12 +174,59 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
         .iter()
         .map(|a| a.info(&conv.model, vision, true))
         .collect(),
+      elided: elided.contains(&i),
+      recalled: e
+        .recalled
+        .iter()
+        .flat_map(|r| &r.messages)
+        .map(|&n| n as u64)
+        .collect(),
     });
   }
   p::History {
     id: conv.id.clone(),
     title: (!conv.messages.is_empty()).then(|| conv.title()),
     messages,
+    compactions: conv
+      .compactions
+      .iter()
+      .map(|c| p::HistoryCompaction {
+        at: c.upto as u64,
+        summary: c.summary.clone(),
+        reason: c.reason.into(),
+        created: c.created.to_rfc3339(),
+        tokens_before: c.tokens_before,
+        tokens_after: c.tokens_after,
+      })
+      .collect(),
+  }
+}
+
+impl From<crate::store::CompactReason> for p::CompactReason {
+  fn from(r: crate::store::CompactReason) -> p::CompactReason {
+    use crate::store::CompactReason as R;
+    match r {
+      R::Manual => p::CompactReason::Manual,
+      R::Auto => p::CompactReason::Auto,
+      R::Overflow => p::CompactReason::Overflow,
+    }
+  }
+}
+
+/// The protocol's form of what a compaction did.
+pub fn compacted(o: &crate::context::compact::Outcome) -> p::Compacted {
+  let c = &o.compaction;
+  p::Compacted {
+    reason: c.reason.into(),
+    tokens_before: c.tokens_before,
+    tokens_after: c.tokens_after,
+    summarized: o.summarized as u64,
+    elided: o.elided as u64,
+    at: c.upto as u64,
+    archived: o.archived as u64,
+    summary: c.summary.clone(),
+    model: c.model.clone(),
+    note: o.note.clone(),
   }
 }
 

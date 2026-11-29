@@ -22,7 +22,7 @@ Everything below the conversation is pinned to the bottom of the window, in this
 
 - **The conversation** uses the rest of the window. Lines that leave its top go into the terminal's own scrollback, so nothing printed ever disappears, and you scroll back with your terminal as usual.
 - **The input box** grows with long text (up to ten rows) and scrolls inside after that. While chook works it shows a dim `…`.
-- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent, and the tokens and time of the last answer. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
+- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent, how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
 - **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a dot in the colour of its state, its short name, what it does right now (a silly verb while it waits for its model, the file it reads, `asks: apply? edit_file a.rs` when it needs your yes, or `done`, `failed`, `merged`), its tokens and cost so far, and how long it has run. With the poultry on, a little chick pecks in front of every running helper. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
 
 On a window shorter than 10 rows the box is drawn right under the conversation instead, without the panel; from 14 rows on there is a status line.
@@ -130,6 +130,15 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 | `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
+
+## Long conversations
+
+When the conversation fills the model's context window, chook compacts it: a line spins while it does (`the context window is filling up: compacting the conversation`) and then says what came of it, for example `compacted the conversation: 812k tokens → 96k tokens`, with `214 messages summarized · 9 old outputs cut down · still searchable · the prompt cache starts over once` under it. When chook finds passages of the summarized part that fit a new question, a dim line says so under the question: `recalled 2 passages from earlier in this conversation (#12, #40)`.
+
+- `/compact [focus]` compacts now; the words after it tell the summary what to keep in mind. Ctrl+C stops it.
+- `/context` shows what fills the window: the system prompt, instructions, memory index, tools, summary, messages, tool results, attachments and recalled passages, each with its tokens and a bar, then how often the conversation was compacted and what its archive holds.
+
+See [context.md](context.md) for how it works and the settings.
 
 ## Your instructions
 

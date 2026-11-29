@@ -266,6 +266,18 @@ impl SessionMemory {
     *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedder);
   }
 
+  /// The local embedding model, when meaning search uses it: the
+  /// conversation archive takes only a local one, so its text stays on
+  /// this computer (see crate::context::archive).
+  pub fn local_embedder(&self) -> Option<Arc<dyn Embedder>> {
+    self
+      .embedder
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+      .filter(|e| e.model().is_some_and(|m| m.key.starts_with("local:")))
+  }
+
   /// Embedding usage since the last call (provider embeddings only).
   pub fn take_embedding_usage(&self) -> embed::Usage {
     self

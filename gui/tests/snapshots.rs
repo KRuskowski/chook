@@ -1103,3 +1103,124 @@ fn a_model_that_does_not_see_images_asks() {
   assert!(app.confirm_blind);
   check("no-vision", &mut app);
 }
+
+/// A session whose window is 71 % full, with models that know theirs.
+fn with_context() -> App {
+  let mut app = session(true);
+  app.pump([event(
+    json!({"type": "status_changed", "model": "claude-opus",
+    "effort": "high", "provider": "work", "mode": "ask", "tools": true,
+    "busy": false, "helpers": [], "session_cost": 0.042,
+    "context": {"window": 1000000, "used": 712000, "reported": true,
+                "auto_compact": true, "threshold": 0.8,
+                "compactions": 1}}),
+  )]);
+  app
+}
+
+#[test]
+fn the_context_meter_and_its_popover() {
+  let mut app = with_context();
+  app.pump(transcript_lines().into_iter().take(10));
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("status:context"));
+  let out = app.outbox();
+  assert_eq!(out.last().unwrap().method, "session/context");
+  let id = match out.last().unwrap().id {
+    chook_protocol::Id::Number(n) => n,
+    _ => panic!(),
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "model": "claude-opus", "window": 1000000, "used": 712000,
+    "reported": true,
+    "parts": [
+      {"name": "system prompt", "tokens": 2100},
+      {"name": "instructions", "tokens": 900},
+      {"name": "memory index", "tokens": 1400},
+      {"name": "tools", "tokens": 5200},
+      {"name": "summary", "tokens": 1800},
+      {"name": "messages", "tokens": 180000},
+      {"name": "tool results", "tokens": 512000},
+      {"name": "attachments", "tokens": 8400},
+      {"name": "recalled", "tokens": 600}],
+    "compactions": 1, "summary": "## Goals",
+    "archived_messages": 84, "archived_passages": 412, "meaning": true,
+    "auto_compact": true, "threshold": 0.8, "auto_recall": true}}))]);
+  assert!(app.click("compact:now"));
+  let out = app.outbox();
+  assert_eq!(out.last().unwrap().method, "session/compact");
+  let id = match out.last().unwrap().id {
+    chook_protocol::Id::Number(n) => n,
+    _ => panic!(),
+  };
+  // It ran; the line says what it did.
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "reason": "manual", "tokens_before": 712000, "tokens_after": 41000,
+    "summarized": 84, "elided": 6, "at": 90, "archived": 412,
+    "summary": "## Goals"}}))]);
+  app.outbox();
+  check("context", &mut app);
+}
+
+#[test]
+fn a_conversation_summarized_here() {
+  let mut app = with_context();
+  app.pump([event(json!({"type": "session_started", "id": "c1",
+    "title": "Release notes", "resumed": true, "messages": 6,
+    "notes": ["continuing “Release notes” · 6 earlier messages"]}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "id": "c1", "title": "Release notes", "messages": [
+      {"role": "user", "text": "Collect the changes since 0.3 for the \
+                               release notes."},
+      {"role": "assistant", "text": "", "tool_calls": [{"id": "a",
+        "name": "read_file", "title": "read CHANGELOG.md"}]},
+      {"role": "tool", "text": "412 lines", "tool_call_id": "a",
+       "elided": true},
+      {"role": "assistant", "text": "There are 23 changes since 0.3."},
+      {"role": "user", "text": "Which port did we settle on for staging?",
+       "recalled": [2]},
+      {"role": "assistant", "text": "**5433**, as decided at the start."}],
+    "compactions": [{"at": 4, "reason": "auto",
+      "created": "2026-11-29T10:00:00+01:00",
+      "tokens_before": 712000, "tokens_after": 41000,
+      "summary": "## Goals\n- write the release notes for 0.4\n\n\
+                  ## Decisions\n- staging uses port **5433**\n\n\
+                  ## Open tasks\n- group the 23 changes by area"}]}}))]);
+  let id = app
+    .shown()
+    .items()
+    .iter()
+    .find(|i| matches!(i.entry, chook_gui::transcript::Entry::Summary { .. }))
+    .map(|i| i.id)
+    .expect("a divider");
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click(&format!("summary:{id}")));
+  check("summarized", &mut app);
+}
+
+#[test]
+fn the_model_picker_with_context_windows() {
+  let mut app = session(true);
+  app.model.models = serde_json::from_value(json!([
+    {"id": "gemini-flash", "tier": "light", "levels": ["low", "high"],
+     "price": {"input": 0.3, "output": 2.5}, "vision": true,
+     "context": 1048576, "current": false},
+    {"id": "gpt-oss-120b", "tier": "standard",
+     "levels": ["low", "medium", "high"],
+     "price": {"input": 0.15, "output": 0.6}, "vision": false,
+     "context": 131072, "current": false},
+    {"id": "claude-opus", "tier": "frontier",
+     "levels": ["low", "medium", "high", "xhigh", "max"],
+     "start_level": "high", "price": {"input": 5.0, "output": 25.0},
+     "vision": true, "context": 1000000, "current": true},
+    {"id": "local-model", "levels": [], "current": false}
+  ]))
+  .unwrap();
+  app.model.open_models();
+  app.outbox();
+  if let Some(Dialog::Models(p)) = &mut app.model.dialog {
+    p.loading = false;
+  }
+  check("models-context", &mut app);
+}

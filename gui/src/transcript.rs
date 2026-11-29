@@ -5,8 +5,9 @@
 //! cards that changed and patches a streaming answer in place.
 
 use chook_protocol::{
-  ApprovalRequest, Attachment, Decision, Event, HistoryMessage, HistoryRole,
-  NoticeKind, Outcome, TurnOutcome, TurnSummary, Usage,
+  ApprovalRequest, Attachment, Compacted, Decision, Event, HistoryCompaction,
+  HistoryMessage, HistoryRole, NoticeKind, Outcome, TurnOutcome, TurnSummary,
+  Usage,
 };
 
 /// Where a line of work stands.
@@ -93,6 +94,22 @@ pub enum Entry {
   Note {
     kind: NoticeKind,
     text: String,
+  },
+  /// Where the conversation was summarized for the model: what comes
+  /// before it is sent as `summary` (shown when `open`).
+  Summary {
+    summary: String,
+    tokens_before: u64,
+    tokens_after: u64,
+    open: bool,
+  },
+  /// A compaction runs (until it is done or the turn ends).
+  Compacting,
+  /// Automatic recall sent passages of these earlier messages with the
+  /// question before.
+  Recalled {
+    passages: u32,
+    messages: Vec<u64>,
   },
 }
 
@@ -259,6 +276,68 @@ impl Transcript {
     });
   }
 
+  /// Shows or hides the summary of the divider `id`.
+  pub fn toggle_summary(&mut self, id: u64) {
+    self.update(id, |e| {
+      if let Entry::Summary { open, .. } = e {
+        *open = !*open;
+      }
+    });
+  }
+
+  fn drop_compacting(&mut self) {
+    self.remove_where(|e| matches!(e, Entry::Compacting));
+  }
+
+  /// The divider of a compaction, for `at`, the first message (of
+  /// `messages`, the whole conversation) still sent word for word: before
+  /// the question it starts with, or after the question whose answer it
+  /// cuts into. Appended when the transcript has no such question.
+  pub fn insert_summary(&mut self, messages: &[HistoryMessage], c: &Compacted) {
+    let Some(summary) = c.summary.clone() else {
+      return;
+    };
+    let at = c.at as usize;
+    let users = messages
+      .iter()
+      .take(at)
+      .filter(|m| m.role == HistoryRole::User)
+      .count();
+    let starts = messages
+      .get(at)
+      .is_some_and(|m| m.role == HistoryRole::User);
+    let questions: Vec<usize> = self
+      .items
+      .iter()
+      .enumerate()
+      .filter(|(_, i)| matches!(i.entry, Entry::User { .. }))
+      .map(|(n, _)| n)
+      .collect();
+    let place = if starts {
+      questions.get(users).copied()
+    } else {
+      users
+        .checked_sub(1)
+        .and_then(|q| questions.get(q))
+        .map(|&n| n + 1)
+    };
+    let id = self.tick();
+    let item = Item {
+      id,
+      rev: id,
+      entry: Entry::Summary {
+        summary,
+        tokens_before: c.tokens_before,
+        tokens_after: c.tokens_after,
+        open: false,
+      },
+    };
+    match place {
+      Some(n) => self.items.insert(n, item),
+      None => self.items.push(item),
+    }
+  }
+
   /// The assistant entry of the running request, made on first use.
   fn assistant(&mut self) -> u64 {
     if let Some(id) = self.current
@@ -307,14 +386,49 @@ impl Transcript {
   /// questions, the answers, and each tool call as a finished line with
   /// its result's summary.
   pub fn load_history(&mut self, messages: &[HistoryMessage]) {
+    self.load_history_with(messages, &[]);
+  }
+
+  /// [`Transcript::load_history`] with the conversation's compactions: a
+  /// divider before the first message each one kept word for word, and
+  /// a line under the questions that got passages recalled.
+  pub fn load_history_with(
+    &mut self,
+    messages: &[HistoryMessage],
+    compactions: &[HistoryCompaction],
+  ) {
     let mut entries = Vec::new();
     let mut lines: Vec<(String, usize)> = Vec::new();
-    for m in messages {
+    let mut seen: Vec<u64> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+      // The last summary at a place says everything before it.
+      if let Some(c) = compactions
+        .iter()
+        .rev()
+        .find(|c| c.at == i as u64 && c.summary.is_some())
+        .filter(|c| !seen.contains(&c.at))
+      {
+        seen.push(c.at);
+        entries.push(Entry::Summary {
+          summary: c.summary.clone().unwrap_or_default(),
+          tokens_before: c.tokens_before,
+          tokens_after: c.tokens_after,
+          open: false,
+        });
+      }
       match m.role {
-        HistoryRole::User => entries.push(Entry::User {
-          text: m.text.clone(),
-          attachments: m.attachments.clone(),
-        }),
+        HistoryRole::User => {
+          entries.push(Entry::User {
+            text: m.text.clone(),
+            attachments: m.attachments.clone(),
+          });
+          if !m.recalled.is_empty() {
+            entries.push(Entry::Recalled {
+              passages: m.recalled.len() as u32,
+              messages: m.recalled.clone(),
+            });
+          }
+        }
         HistoryRole::Assistant => {
           if !m.text.trim().is_empty() {
             entries.push(Entry::Assistant {
@@ -357,6 +471,19 @@ impl Transcript {
           }
         }
       }
+    }
+    // Everything was summarized.
+    if let Some(c) = compactions
+      .iter()
+      .rev()
+      .find(|c| c.at == messages.len() as u64 && c.summary.is_some())
+    {
+      entries.push(Entry::Summary {
+        summary: c.summary.clone().unwrap_or_default(),
+        tokens_before: c.tokens_before,
+        tokens_after: c.tokens_after,
+        open: false,
+      });
     }
     // After the start of the conversation, before anything newer.
     let at = self
@@ -558,6 +685,19 @@ impl Transcript {
         }
       }
       Event::TurnFinished(summary) => self.turn_finished(summary),
+      Event::CompactionStarted { .. } => {
+        self.drop_compacting();
+        self.push(Entry::Compacting);
+      }
+      // The divider comes with the history (see the model); here the
+      // line of work goes.
+      Event::ContextCompacted(_) => self.drop_compacting(),
+      Event::ContextRecalled { passages, messages } => {
+        self.push(Entry::Recalled {
+          passages: *passages,
+          messages: messages.clone(),
+        });
+      }
       Event::Error { message } => {
         self.push(Entry::Error {
           text: message.clone(),
@@ -574,6 +714,7 @@ impl Transcript {
 
   fn turn_finished(&mut self, s: &TurnSummary) {
     self.finish_request();
+    self.drop_compacting();
     self.busy = false;
     self.totals.add(&s.usage);
     // Lines of work that never got a final form.
@@ -632,6 +773,9 @@ mod tests {
         Entry::Turn { .. } => "turn",
         Entry::Error { .. } => "error",
         Entry::Note { .. } => "note",
+        Entry::Summary { .. } => "summary",
+        Entry::Compacting => "compacting",
+        Entry::Recalled { .. } => "recalled",
       })
       .collect()
   }

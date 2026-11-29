@@ -17,8 +17,8 @@ use chook_core::chat::Session;
 use chook_core::engine::{Engine, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
-  Changed, Decision, Event, HelperState, NoticeKind, Outcome, TurnOutcome,
-  TurnSummary,
+  Changed, CompactReason, Decision, Event, HelperState, NoticeKind, Outcome,
+  TurnOutcome, TurnSummary,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -87,6 +87,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "give this conversation a name for /resume",
   ),
   ("/retry", "", "drop the last answer and ask again"),
+  (
+    "/compact",
+    "[focus]",
+    "summarize the conversation so far to free the context window",
+  ),
+  ("/context", "", "what fills the model's context window"),
   ("/usage", "", "spend and budget of the key"),
   (
     "/login",
@@ -345,6 +351,10 @@ enum Command {
   Resume(Option<String>),
   Rename(String),
   Retry,
+  /// `/compact [FOCUS]`.
+  Compact(Option<String>),
+  /// `/context`.
+  Context,
   Usage,
   Save(Option<String>),
   Copy,
@@ -498,6 +508,8 @@ fn parse_command(text: &str) -> Input {
       ),
     },
     "/retry" => plain(Command::Retry),
+    "/compact" => Input::Command(Command::Compact(arg)),
+    "/context" => plain(Command::Context),
     "/usage" => plain(Command::Usage),
     "/save" => Input::Command(Command::Save(arg)),
     "/copy" => plain(Command::Copy),
@@ -863,6 +875,8 @@ struct Repl {
   request: Option<chat::Request>,
   /// Lines of tool calls that are still running, by id.
   tasks: HashMap<String, crate::anim::Task>,
+  /// The line of a compaction that runs.
+  compacting: Option<crate::anim::Task>,
   /// A panel action asked for during a turn, done after it.
   after_turn: Option<(Act, String)>,
   /// Files for the next message.
@@ -896,6 +910,7 @@ impl Repl {
       legend_shown: false,
       request: None,
       tasks: HashMap::new(),
+      compacting: None,
       after_turn: None,
       pending: crate::attachments::Pending::default(),
       graphics: crate::attachments::this_terminal(),
@@ -1010,6 +1025,7 @@ impl Repl {
       }
       Event::RequestStarted { model } => {
         self.end_request();
+        self.compacting = None;
         let provider = self.engine.status().provider;
         self.request =
           Some(chat::Request::start(&self.opts, &model, &provider));
@@ -1145,11 +1161,38 @@ impl Repl {
         self.show_files(&attachments);
         Ok(())
       }
+      Event::CompactionStarted { reason } => {
+        let label = match reason {
+          CompactReason::Manual => "compacting the conversation",
+          CompactReason::Auto => {
+            "the context window is filling up: compacting the conversation"
+          }
+          CompactReason::Overflow => "compacting the conversation to fit",
+        };
+        self.compacting = Some(crate::anim::Task::start(label));
+        Ok(())
+      }
+      Event::ContextCompacted(c) => {
+        let task = self
+          .compacting
+          .take()
+          .unwrap_or_else(|| crate::anim::Task::start(""));
+        let (title, detail) = compacted_lines(&c);
+        task.finish(crate::anim::Outcome::Done, Some(&title), Some(&detail));
+        Ok(())
+      }
+      Event::ContextRecalled { passages, messages } => {
+        note(recalled_line(passages, &messages));
+        Ok(())
+      }
+      Event::TurnFinished(_) => {
+        self.compacting = None;
+        Ok(())
+      }
       Event::ApprovalResolved { .. }
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
-      | Event::Helper { .. }
-      | Event::TurnFinished(_) => Ok(()),
+      | Event::Helper { .. } => Ok(()),
     };
     if let Err(e) = result {
       print_error(&e);
@@ -1766,6 +1809,8 @@ impl Repl {
         Err(e) => print_error(&e),
       },
       Command::Retry => self.retry().await,
+      Command::Compact(focus) => self.compact(focus).await,
+      Command::Context => self.context().await,
       Command::Usage => {
         let usage = chat::print_usage(self.engine.key_info());
         if let Some(Err(e)) = cancellable(usage).await {
@@ -2927,6 +2972,31 @@ impl Repl {
     }
   }
 
+  /// `/compact [focus]`.
+  async fn compact(&mut self, focus: Option<String>) {
+    let focus = focus.filter(|f| !f.trim().is_empty());
+    let result = cancellable(self.engine.compact(focus)).await;
+    self.drain();
+    self.compacting = None;
+    match result {
+      // The `context_compacted` event drew the line.
+      Some(Ok(_)) => {}
+      Some(Err(e)) => print_error(&e),
+      None => {
+        self.engine.cancel();
+        note("compaction stopped");
+      }
+    }
+  }
+
+  /// `/context`.
+  async fn context(&mut self) {
+    match self.engine.context().await {
+      Ok(report) => ui::print_text(&context_report(&report), "  "),
+      Err(e) => print_error(&e),
+    }
+  }
+
   async fn save_markdown(&self, file: Option<String>) {
     let markdown = match self.engine.export_markdown().await {
       Ok(Some(m)) => m,
@@ -2998,6 +3068,24 @@ fn describe_model(status: &chook_protocol::Status) -> String {
   }
 }
 
+/// `ctx 62%` with the share of the window used, or `ctx 41k` when the
+/// window is unknown; nothing before the first message.
+fn context_meter(c: &chook_protocol::ContextStatus) -> Option<(String, f64)> {
+  if c.used == 0 {
+    return None;
+  }
+  match c.window {
+    Some(w) if w > 0 => {
+      let share = c.used as f64 / w as f64;
+      Some((format!("ctx {:.0}%", (share * 100.0).min(999.0)), share))
+    }
+    _ => Some((
+      format!("ctx {}", chook_core::context::short_count(c.used)),
+      0.0,
+    )),
+  }
+}
+
 /// The status line's content from the engine's status.
 fn status_line(s: &chook_protocol::Status) -> Status {
   Status {
@@ -3011,6 +3099,7 @@ fn status_line(s: &chook_protocol::Status) -> Status {
     session_cost: s.session_cost,
     fun: fun::enabled(),
     last: s.last.as_ref().map(chat::last_text),
+    context: s.context.as_ref().and_then(context_meter),
     busy: s.busy,
     viewing: None,
     badge: None,
@@ -3133,8 +3222,12 @@ fn model_items(
         Some(false) => Some("text only"),
         None => None,
       };
+      let context = info
+        .context
+        .map(|n| format!("{} ctx", chook_core::context::short_count(n)));
       let about: Vec<String> = price
         .into_iter()
+        .chain(context)
         .chain(vision.map(str::to_string))
         .collect();
       Item::new(name, &about.join(" · ")).with_model(
@@ -3160,6 +3253,110 @@ fn resume_items(
         .with_search(&s.search_text())
     })
     .collect()
+}
+
+/// The final line of a compaction: what it did, and what it means.
+fn compacted_lines(c: &chook_protocol::Compacted) -> (String, String) {
+  use chook_core::context::short_tokens;
+  let mut what = Vec::new();
+  if c.summarized > 0 {
+    what.push(format!(
+      "{} message{} summarized",
+      c.summarized,
+      if c.summarized == 1 { "" } else { "s" }
+    ));
+  }
+  if c.elided > 0 {
+    what.push(format!(
+      "{} old output{} cut down",
+      c.elided,
+      if c.elided == 1 { "" } else { "s" }
+    ));
+  }
+  let title = format!(
+    "compacted the conversation: {} → {}",
+    short_tokens(c.tokens_before),
+    short_tokens(c.tokens_after)
+  );
+  what.push("still searchable".to_string());
+  what.push("the prompt cache starts over once".to_string());
+  (title, what.join(" · "))
+}
+
+/// `recalled 3 passages from earlier (#12, #40)`.
+fn recalled_line(passages: u32, messages: &[u64]) -> String {
+  let list: Vec<String> = messages.iter().map(|n| format!("#{n}")).collect();
+  format!(
+    "recalled {passages} passage{} from earlier in this conversation ({})",
+    if passages == 1 { "" } else { "s" },
+    list.join(", ")
+  )
+}
+
+/// `/context` as text: the meter, the parts, the compactions.
+fn context_report(r: &chook_protocol::ContextReport) -> String {
+  use chook_core::context::{short_count, short_tokens};
+  let mut out = match r.window {
+    Some(w) => format!(
+      "{} · {} of {} ({:.0} %){}\n",
+      r.model,
+      short_count(r.used),
+      short_tokens(w),
+      r.used as f64 * 100.0 / w.max(1) as f64,
+      if r.reported { "" } else { ", estimated" }
+    ),
+    None => format!(
+      "{} · {} (the context window of this model is unknown; \
+       [models.\"{}\"] context = N in the config file sets it)\n",
+      r.model,
+      short_tokens(r.used),
+      r.model
+    ),
+  };
+  out.push('\n');
+  let total: u64 = r.parts.iter().map(|p| p.tokens).sum::<u64>().max(1);
+  for p in r.parts.iter().filter(|p| p.tokens > 0) {
+    let share = p.tokens as f64 / total as f64;
+    let bar = "█".repeat(((share * 20.0).round() as usize).max(1));
+    out.push_str(&format!(
+      "  {:<14} {:>6}  {bar}\n",
+      p.name,
+      short_count(p.tokens)
+    ));
+  }
+  out.push('\n');
+  if r.compactions > 0 {
+    out.push_str(&format!(
+      "compacted {} time{} · {} earlier message{} in the archive ({} \
+       passages, search by {})\n",
+      r.compactions,
+      if r.compactions == 1 { "" } else { "s" },
+      r.archived_messages,
+      if r.archived_messages == 1 { "" } else { "s" },
+      r.archived_passages,
+      if r.meaning {
+        "words and meaning"
+      } else {
+        "words"
+      }
+    ));
+  }
+  let auto = if r.auto_compact {
+    format!(
+      "compacts by itself at {:.0} % of the window",
+      r.threshold * 100.0
+    )
+  } else {
+    "automatic compaction is off".to_string()
+  };
+  out.push_str(&format!(
+    "{auto} · recall {} · /compact [focus] does it now",
+    if r.auto_recall { "on" } else { "off" }
+  ));
+  if let Some(m) = &r.compact_model {
+    out.push_str(&format!(" · summaries by {m}"));
+  }
+  out
 }
 
 fn print_help() {
@@ -3434,7 +3631,7 @@ mod tests {
   }
 
   #[test]
-  fn model_rows_show_tier_effort_and_price() {
+  fn model_rows_show_tier_effort_price_and_window() {
     let names: Vec<String> = ["gemini-pro", "claude-opus-5-5", "llama", "x"]
       .map(String::from)
       .to_vec();
@@ -3442,11 +3639,14 @@ mod tests {
     let items = model_items(&names, "gemini-pro", Some(Effort::High), None);
     assert_eq!(items[0].effort(), Some(Effort::High));
     assert_eq!(items[0].tier, Some(crate::models::Tier::Frontier));
-    assert_eq!(items[0].about, "sees images", "no price unless certain");
+    assert_eq!(
+      items[0].about, "1M ctx · sees images",
+      "no price unless certain"
+    );
     // Others start at their own level, or the configured one.
     assert_eq!(items[1].effort(), Some(Effort::Medium));
-    assert_eq!(items[1].about, "$4/$20 · sees images");
-    assert_eq!(items[2].about, "text only");
+    assert_eq!(items[1].about, "$4/$20 · 1M ctx · sees images");
+    assert_eq!(items[2].about, "128k ctx · text only");
     assert_eq!(items[3].about, "", "not known either way");
     assert_eq!(items[2].effort(), None);
     assert!(items[2].levels.is_empty());

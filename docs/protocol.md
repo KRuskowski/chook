@@ -46,7 +46,9 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/resume` | `{id?}` | `SessionInfo`; without an id, the most recent conversation |
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
 | `session/rename` | `{name}` | `SessionInfo` |
-| `session/history` | none | `{id?, title?, messages: [HistoryMessage]}`: the current conversation message by message, to show a resumed one in full |
+| `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)) |
+| `session/compact` | `{focus?}` | `Compacted`: compacts the conversation now (`/compact`); waits for a running turn; error `-32000` "nothing to compact yet" when there is nothing to summarize or cut down |
+| `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
 | `turn/send` | `{text, attachments?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
@@ -85,15 +87,15 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too). `approval/answer` also takes `choice`, for a request with `choices` (below).
 
-`ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know).
+`ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, context?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know), `context` is its context window in tokens (absent when chook does not know it).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus}`; `context` is the meter of the status line, see [Long conversations](#long-conversations). `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?}`.
 
 `HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
 
-`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error, attachments?: [Attachment]}`; `attachments` are the files of a question, or those a tool result gave the model; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
+`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error, attachments?: [Attachment], elided?, recalled?: [n]}`; `elided` says the model gets a stub in place of this tool output or these files, `recalled` the messages (numbered from 1) automatic recall sent passages of with this question; `attachments` are the files of a question, or those a tool result gave the model; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
 
 ### Attachments
 
@@ -240,6 +242,16 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 < {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
 ```
 
+## Long conversations
+
+How chook keeps a conversation inside the model's window is in [context.md](context.md). For a client:
+
+- `ContextStatus` (in `Status.context`) is `{window?, used, reported, auto_compact, threshold, compactions}`: the model's window in tokens (absent when unknown), the tokens the next request takes (`reported`: it rests on the provider's count of the last request; else chook's estimate alone), whether and at which share of the window chook compacts by itself, and how often this conversation was compacted. A meter is `used / window`.
+- `ContextReport` (`session/context`) is `{model, window?, used, reported, parts: [{name, tokens}], compactions, summary?, archived_messages, archived_passages, meaning, auto_compact, threshold, auto_recall, compact_model?}`. `parts` are chook's estimate per part, in this order: `system prompt`, `instructions`, `memory index`, `tools`, `summary`, `messages`, `tool results`, `attachments`, `recalled`. `archived_*` count what the archive keeps searchable; `meaning` says it also searches by meaning.
+- `Compacted` (the result of `session/compact` and the event `context_compacted`) is `{reason, tokens_before, tokens_after, summarized, elided, at, archived, summary?, model?, note?}`: `reason` is `manual`, `auto` or `overflow`; `summarized` and `elided` count the messages newly summarized and cut down to a stub; `at` is the index of the first message still sent word for word (a transcript's divider goes before it); `archived` the passages written to the archive; `summary` the summary in force and `model` who wrote it; `note` something to tell the user (the summary failed, so only stubs).
+- `HistoryCompaction` (in `session/history`) is `{at, summary?, reason, created, tokens_before, tokens_after}`, oldest first; the last one is in force. `messages` always holds the whole conversation.
+- Once a conversation was compacted, the model has two more tools, `search_conversation` and `read_turn`; their lines come as `tool_started` and `tool_finished` like any other.
+
 ## Events
 
 Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...", ...}}`. Clients ignore types and fields they do not know.
@@ -266,6 +278,9 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
+| `compaction_started` | `reason` | the model is asked for a summary of the older part (`manual`, `auto` or `overflow`), which may take a moment; cutting outputs down needs none and sends no `compaction_started`. It ends with `context_compacted`, or (when the summary failed) with the next `request_started` or `turn_finished`, or the error of `session/compact` |
+| `context_compacted` | `Compacted` | the conversation was made smaller for the model; the prompt cache starts over once |
+| `context_recalled` | `passages, messages` | automatic recall sent passages of the summarized part with the question: how many, and the messages (numbered from 1) they come from |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `error` | `message` | something failed outside a turn |

@@ -195,6 +195,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   crate::trace::init();
   let file_config = crate::config::load_file_config()?;
   crate::models::install(&file_config.models);
+  chook_core::context::install(file_config.context.as_ref());
   // The chicken fact of the initialize answer follows `fun = false`.
   crate::fun::set_enabled(file_config.fun != Some(false));
   let provider = crate::config::Provider::load(crate::config::Overrides {
@@ -540,6 +541,10 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       with_params!(p::RenameParams, |p| later!(engine.rename(p.name)))
     }
     method::SESSION_HISTORY => later!(engine.history()),
+    method::SESSION_COMPACT => {
+      with_params!(p::CompactParams, |p| later!(engine.compact(p.focus)))
+    }
+    method::SESSION_CONTEXT => later!(engine.context()),
     method::TURN_SEND => with_params!(p::SendParams, |p| {
       if p.text.trim().is_empty() && p.attachments.is_empty() {
         return ready(Err(rpc_error(

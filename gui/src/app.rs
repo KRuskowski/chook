@@ -860,6 +860,7 @@ impl App {
         Some(Dialog::Sessions { .. }) => "sessions",
         Some(Dialog::Effort) => "status:effort",
         Some(Dialog::Mode { .. }) => "status:mode",
+        Some(Dialog::Context(_)) => "status:context",
         _ => "status:model",
       };
       let anchor = self.popover_anchor.as_deref().unwrap_or(fallback);
@@ -1030,6 +1031,7 @@ impl App {
             | Dialog::Effort
             | Dialog::Mode { .. }
             | Dialog::Sessions { .. }
+            | Dialog::Context(_)
         )
       )
   }
@@ -1288,6 +1290,11 @@ impl App {
         Some(Key::Enter) => self.model.picker_apply(),
         _ => {}
       },
+      Some(Dialog::Context(_)) => {
+        if key == Some(Key::Enter) {
+          self.model.compact_now();
+        }
+      }
       Some(Dialog::Effort) => match key {
         Some(Key::Left | Key::Down) => self.model.effort_step(-1),
         Some(Key::Right | Key::Up) => self.model.effort_step(1),
@@ -1879,6 +1886,7 @@ impl App {
         "model" => self.open_popover(action, |m| m.open_models()),
         "effort" => self.open_popover(action, |m| m.open_effort()),
         "mode" => self.open_popover(action, |m| m.open_mode()),
+        "context" => self.open_popover(action, |m| m.open_context()),
         "notes" => self.shortcut("memory"),
         // The others only explain themselves in a tooltip.
         _ => {}
@@ -2008,6 +2016,12 @@ impl App {
           self.model.shown_mut().toggle_reasoning(id);
         }
       }
+      ("summary", id) => {
+        if let Ok(id) = id.parse() {
+          self.model.shown_mut().toggle_summary(id);
+        }
+      }
+      ("compact", "now") => self.model.compact_now(),
       ("choose", _) => self.close_request = true,
       ("reopen", _) => self.open_request = self.dir.clone(),
       ("recent", i) => {

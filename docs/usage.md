@@ -79,7 +79,7 @@ Run `chook` without a question to start a chat, or add `-i` to keep chatting aft
   (•> gemini-pro · ▂▄▆ high · work · chat · session $0.00002
 ```
 
-The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model, its effort level as a small meter (`▂ low` to `▂▄▆█ max`, for models that have one), the provider, the mode (`chat`, `plan`, `ask`, `auto-edit` or `yolo`; Shift+Tab switches it), helper agents at work, what the key and this session have spent, and the tokens and time of the last answer when there is room. Each part has its own colour: the mode from calm blue for `chat` and `plan` over khaki and lime to coral for `yolo`, and the budget from green over khaki to coral as it gets used up. With `NO_COLOR` set it is plain text. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
+The box and the status line stay on the bottom rows of the window; the conversation scrolls above them and into your terminal's scrollback as usual. You type into the box; Enter sends, and Alt+Enter (or Shift+Enter, where the terminal tells them apart) starts a new line. Your message is repeated above the answer with a `›`, answers start with a `●`, and everything keeps a column of space on both sides. The line under the box shows the model, its effort level as a small meter (`▂ low` to `▂▄▆█ max`, for models that have one), the provider, the mode (`chat`, `plan`, `ask`, `auto-edit` or `yolo`; Shift+Tab switches it), helper agents at work, what the key and this session have spent, how full the model's context window is (`ctx 62%`; chook compacts the conversation by itself at 80 %, see [docs/context.md](context.md)), and the tokens and time of the last answer when there is room. Each part has its own colour: the mode from calm blue for `chat` and `plan` over khaki and lime to coral for `yolo`, and the budget from green over khaki to coral as it gets used up. With `NO_COLOR` set it is plain text. (Want the old line after every answer back? Set `footer = "always"` in the settings file.) Inside the chat:
 
 | Command | What it does |
 |---|---|
@@ -90,6 +90,8 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/resume` | switch to an earlier conversation from a list (the current one stays saved) |
 | `/rename <name>` | give this conversation a name for the `/resume` list |
 | `/retry` | ask for a new answer to the last question |
+| `/compact [focus]` | make a long conversation smaller now: old tool outputs become a line, the model summarizes the older part (see [docs/context.md](context.md)) |
+| `/context` | what fills the model's context window, part by part |
 | `/save` | save the conversation |
 | `/copy` | copy the last answer to the clipboard |
 | `/mode` | how much the model may do without asking (Shift+Tab steps through the modes) |
@@ -233,6 +235,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | Config file | `~/.config/chook/config.toml` (or `$XDG_CONFIG_HOME/chook/`) | `~/Library/Application Support/chook/config.toml` | `%APPDATA%\chook\config.toml` |
 | Saved conversations | `~/.local/share/chook/` (or `$XDG_DATA_HOME/chook/`) | `~/Library/Application Support/chook/` | `%APPDATA%\chook\` |
 | Memory | `memory/` in the folder of the saved conversations | same | same |
+| A conversation's archive (what compactions took out, kept searchable) | `conversations/<id>.archive/` next to the conversation | same | same |
 | Your instruction file | `CHOOK.md` next to the config file | same | same |
 
 `chook --providers` prints the config path on your system. A few settings in the config file that change how chook looks:
@@ -244,6 +247,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `fun = false` | no hatching chick, chicken fact under the banner, mascot, chicks or idle chicken facts |
 | `effort = "high"` | how hard models that offer it think (`low`, `medium`, `high`, `xhigh`, `max`); also per provider (see [docs/effort.md](effort.md)) |
 | `[updates]` `check = false` | no daily look for a newer release (see [docs/updates.md](updates.md)) |
+| `[context]` `threshold = 0.8` | when chook compacts a long conversation by itself, and more (see [docs/context.md](context.md)) |
 
 | Variable | Meaning |
 |---|---|

@@ -181,6 +181,12 @@ pub mod method {
   /// No params → [`crate::History`]: the messages of the current
   /// conversation, for a client that shows a resumed one in full.
   pub const SESSION_HISTORY: &str = "session/history";
+  /// Compacts the conversation now; params: [`crate::CompactParams`];
+  /// result: [`crate::Compacted`].
+  pub const SESSION_COMPACT: &str = "session/compact";
+  /// What fills the model's context window; result:
+  /// [`crate::ContextReport`].
+  pub const SESSION_CONTEXT: &str = "session/context";
   /// [`crate::SendParams`] → [`crate::Accepted`]. The turn runs in the
   /// background; its events follow, ending with `turn_finished`.
   pub const TURN_SEND: &str = "turn/send";
@@ -276,7 +282,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 41] = [
+  pub const ALL: [&str; 43] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -285,6 +291,8 @@ pub mod method {
     SESSION_LIST,
     SESSION_RENAME,
     SESSION_HISTORY,
+    SESSION_COMPACT,
+    SESSION_CONTEXT,
     TURN_SEND,
     TURN_RETRY,
     TURN_CANCEL,
@@ -473,6 +481,9 @@ pub struct ModelInfo {
   /// know.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vision: Option<bool>,
+  /// The context window in tokens, when chook knows it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub context: Option<u64>,
   /// The session uses this model.
   #[serde(default)]
   pub current: bool,
@@ -549,6 +560,127 @@ pub struct Status {
   /// The persistent memory; none in a chat without file tools.
   #[serde(default)]
   pub memory: Option<MemoryStatus>,
+  /// How full the model's context window is.
+  #[serde(default)]
+  pub context: Option<ContextStatus>,
+}
+
+/// How full the model's context window is, for the status line's meter.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ContextStatus {
+  /// The model's window in tokens; none when chook does not know it
+  /// (`[models."name"] context = N` tells it).
+  #[serde(default)]
+  pub window: Option<u64>,
+  /// Tokens the next request takes: the provider's count of the last
+  /// request, scaled for what came since.
+  pub used: u64,
+  /// `used` rests on a count from the provider (false: chook's estimate
+  /// alone, before the first answer).
+  #[serde(default)]
+  pub reported: bool,
+  /// Compaction starts by itself at `threshold` of the window.
+  pub auto_compact: bool,
+  pub threshold: f64,
+  /// How often this conversation was compacted.
+  #[serde(default)]
+  pub compactions: u32,
+}
+
+/// Why a conversation was compacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CompactReason {
+  /// `session/compact` (`/compact`).
+  Manual,
+  /// The conversation filled the window past the threshold.
+  Auto,
+  /// The provider refused a request as too long; it is sent again.
+  Overflow,
+}
+
+/// One part of what fills the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ContextPart {
+  /// `system prompt`, `instructions`, `memory index`, `tools`,
+  /// `summary`, `messages`, `tool results`, `attachments`, `recalled`.
+  pub name: String,
+  pub tokens: u64,
+}
+
+/// What fills the model's context window, for `/context`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ContextReport {
+  pub model: String,
+  #[serde(default)]
+  pub window: Option<u64>,
+  /// As in [`ContextStatus::used`].
+  pub used: u64,
+  #[serde(default)]
+  pub reported: bool,
+  /// chook's estimate, part by part (they add up to about `used`).
+  pub parts: Vec<ContextPart>,
+  #[serde(default)]
+  pub compactions: u32,
+  /// The summary in force, if the conversation was summarized.
+  #[serde(default)]
+  pub summary: Option<String>,
+  /// Messages sent as their summary or a stub, and the passages of the
+  /// archive that keeps them searchable.
+  #[serde(default)]
+  pub archived_messages: u64,
+  #[serde(default)]
+  pub archived_passages: u64,
+  /// The archive also searches by meaning (the local model is loaded).
+  #[serde(default)]
+  pub meaning: bool,
+  pub auto_compact: bool,
+  pub threshold: f64,
+  pub auto_recall: bool,
+  #[serde(default)]
+  pub compact_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CompactParams {
+  /// What the summary should keep in mind, e.g. `the open bug in
+  /// parser.rs`.
+  #[serde(default)]
+  pub focus: Option<String>,
+}
+
+/// What a compaction did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Compacted {
+  pub reason: CompactReason,
+  /// The prompt before and after, as chook estimates it.
+  pub tokens_before: u64,
+  pub tokens_after: u64,
+  /// Messages newly folded into the summary.
+  pub summarized: u64,
+  /// Tool outputs and files newly cut down to a stub.
+  pub elided: u64,
+  /// The index of the first message still sent word for word: the
+  /// transcript's divider goes before it.
+  pub at: u64,
+  /// Passages written to the conversation's archive.
+  #[serde(default)]
+  pub archived: u64,
+  /// The summary in force.
+  #[serde(default)]
+  pub summary: Option<String>,
+  /// The model that wrote it.
+  #[serde(default)]
+  pub model: Option<String>,
+  /// Something the user should know (the summary failed, ...).
+  #[serde(default)]
+  pub note: Option<String>,
 }
 
 /// The memory of a session, for the status line.
@@ -856,6 +988,15 @@ pub enum Event {
     workspace: String,
     event: Box<Event>,
   },
+  /// A compaction started (a summary may take a moment).
+  CompactionStarted { reason: CompactReason },
+  /// The conversation was made smaller for the model; the prompt cache
+  /// starts over once.
+  ContextCompacted(Compacted),
+  /// Automatic recall sent passages of the summarized part with the
+  /// question: how many, and the messages (numbered from 1) they come
+  /// from.
+  ContextRecalled { passages: u32, messages: Vec<u64> },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
   /// A newer chook release is published (the daily look, see
@@ -1038,9 +1179,35 @@ pub struct HistoryMessage {
   /// The files of a question, or those a tool result gave the model.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub attachments: Vec<Attachment>,
+  /// The model gets a stub in place of this tool output or these files
+  /// (they are in the archive).
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub elided: bool,
+  /// Automatic recall sent passages of these earlier messages (numbered
+  /// from 1) with this question.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub recalled: Vec<u64>,
 }
 
-/// The current conversation, message by message.
+/// A point where the conversation was compacted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HistoryCompaction {
+  /// The index (into `messages`) of the first message still sent word
+  /// for word: the messages before it are sent as `summary`. The divider
+  /// goes before it.
+  pub at: u64,
+  #[serde(default)]
+  pub summary: Option<String>,
+  pub reason: CompactReason,
+  /// RFC 3339.
+  pub created: String,
+  pub tokens_before: u64,
+  pub tokens_after: u64,
+}
+
+/// The current conversation, message by message. `messages` is the whole
+/// conversation, also what was compacted; `compactions` says where.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct History {
@@ -1049,6 +1216,9 @@ pub struct History {
   #[serde(default)]
   pub title: Option<String>,
   pub messages: Vec<HistoryMessage>,
+  /// Oldest first; the last one is in force.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub compactions: Vec<HistoryCompaction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2140,6 +2310,9 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("session-info.json", one::<SessionInfo>()),
     ("session-list.json", one::<SessionList>()),
     ("history.json", one::<History>()),
+    ("compact-params.json", one::<CompactParams>()),
+    ("compacted.json", one::<Compacted>()),
+    ("context-report.json", one::<ContextReport>()),
     ("resume-params.json", one::<ResumeParams>()),
     ("rename-params.json", one::<RenameParams>()),
     ("send-params.json", one::<SendParams>()),

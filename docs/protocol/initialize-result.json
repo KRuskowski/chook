@@ -59,6 +59,53 @@
       ],
       "type": "object"
     },
+    "ContextStatus": {
+      "description": "How full the model's context window is, for the status line's meter.",
+      "properties": {
+        "auto_compact": {
+          "description": "Compaction starts by itself at `threshold` of the window.",
+          "type": "boolean"
+        },
+        "compactions": {
+          "default": 0,
+          "description": "How often this conversation was compacted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reported": {
+          "default": false,
+          "description": "`used` rests on a count from the provider (false: chook's estimate\nalone, before the first answer).",
+          "type": "boolean"
+        },
+        "threshold": {
+          "format": "double",
+          "type": "number"
+        },
+        "used": {
+          "description": "Tokens the next request takes: the provider's count of the last\nrequest, scaled for what came since.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window": {
+          "default": null,
+          "description": "The model's window in tokens; none when chook does not know it\n(`[models.\"name\"] context = N` tells it).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "used",
+        "auto_compact",
+        "threshold"
+      ],
+      "type": "object"
+    },
     "Effort": {
       "description": "How hard the model thinks.",
       "enum": [
@@ -139,6 +186,15 @@
     "ModelInfo": {
       "description": "One model the provider offers, with what chook knows about it.",
       "properties": {
+        "context": {
+          "description": "The context window in tokens, when chook knows it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "current": {
           "default": false,
           "description": "The session uses this model.",
@@ -299,6 +355,18 @@
         "busy": {
           "description": "A turn is running.",
           "type": "boolean"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How full the model's context window is."
         },
         "conversation": {
           "default": null,
