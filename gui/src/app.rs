@@ -82,9 +82,6 @@ struct ListCache {
   /// Entry id and revision of each card.
   keys: Vec<(u64, u64)>,
   state: VirtualListState,
-  /// The list on show ends with the "working" row, which is not an
-  /// entry.
-  working: bool,
 }
 
 /// Revision that no entry has: the card is rebuilt at the next sync.
@@ -619,6 +616,12 @@ impl App {
 
   /// The tab on show is at work: the main session's turn, or the
   /// helper of the tab.
+  /// Whether the line above the message field shows chook at work: the
+  /// tab on show is busy and no approval card is waiting for an answer.
+  pub fn verb_shown(&self) -> bool {
+    self.shown_busy() && self.active_entry(&self.model.tab).is_none()
+  }
+
   pub fn shown_busy(&self) -> bool {
     match &self.model.tab {
       Tab::Main => self.model.busy(),
@@ -679,18 +682,10 @@ impl App {
     } else if self.active_card.as_ref().is_some_and(|(t, _)| *t == tab) {
       self.active_card = None;
     }
-    let working = self.shown_busy() && active.is_none();
-    if working {
-      items.push(view::working_row(self));
-      cache.state.invalidate(items.len() - 1);
-    } else if cache.working {
-      cache.state.invalidate(items.len());
-    }
     let mut list = view::transcript_list(items, &self.theme);
     if let Widget::VirtualList { state, .. } = &mut list {
       *state = std::mem::take(&mut cache.state);
     }
-    cache.working = working;
     self.lists.insert(tab.clone(), cache);
     self.list_tab = Some(tab);
     list
@@ -724,9 +719,6 @@ impl App {
     {
       let cache = self.lists.entry(tab).or_default();
       cache.items = std::mem::take(items);
-      if cache.working {
-        cache.items.pop();
-      }
       cache.state = std::mem::take(state);
     }
   }
