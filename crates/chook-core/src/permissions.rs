@@ -4,7 +4,7 @@
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
 //! `edit`, `spawn`, `merge`, `exec` (programs started on the user's
 //! behalf, such as the editor), `memory` (the persistent memory's tools)
-//! and `net` (reserved for a future web tool).
+//! and `web` (fetching pages and searching the web, by domain).
 //! The session's *mode* ([`Mode`]) gives every class a default policy
 //! (allow, ask or deny); *rules* override it for a whole class or for
 //! paths matching a glob.
@@ -18,7 +18,9 @@
 //! the canonical path the sandbox resolved (links followed), never against
 //! what the model wrote. For `spawn` and `merge` the glob is matched
 //! against the helper's name, for `exec` against the program (`editor`),
-//! for `memory` against `read` or `write` (what the memory tool does).
+//! for `memory` against `read` or `write` (what the memory tool does),
+//! for `web` against the host of the address (`*.github.com` also covers
+//! `github.com`) or, for a search, the word `search`.
 //!
 //! How a call is decided ([`Permissions::decide`]):
 //!
@@ -60,13 +62,16 @@ pub enum Class {
   /// The memory tools: `recall` and `memory_get` read, `remember`,
   /// `link_memories`, `forget_memory` and `supersede_memory` write.
   Memory,
-  /// Reserved for a future web tool.
-  Net,
+  /// `web_fetch` by the host it fetches from, and `web_search` (the
+  /// name [`WEB_SEARCH`]).
+  Web,
 }
 
 /// What a `memory` rule's glob is matched against.
 pub const MEMORY_READ: &str = "read";
 pub const MEMORY_WRITE: &str = "write";
+/// What a `web` rule's glob is matched against for a search.
+pub const WEB_SEARCH: &str = "search";
 
 impl Class {
   pub const ALL: [Class; 8] = [
@@ -77,7 +82,7 @@ impl Class {
     Class::Merge,
     Class::Exec,
     Class::Memory,
-    Class::Net,
+    Class::Web,
   ];
 
   pub fn name(self) -> &'static str {
@@ -89,11 +94,15 @@ impl Class {
       Class::Merge => "merge",
       Class::Exec => "exec",
       Class::Memory => "memory",
-      Class::Net => "net",
+      Class::Web => "web",
     }
   }
 
   pub fn parse(name: &str) -> Option<Class> {
+    // `net` was reserved for the web before there was a web tool.
+    if name == "net" {
+      return Some(Class::Web);
+    }
     Class::ALL.into_iter().find(|c| c.name() == name)
   }
 
@@ -107,6 +116,7 @@ impl Class {
       "spawn_agent" | "message_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
       name if crate::memory::tools::is_memory_tool(name) => Some(Class::Memory),
+      name if crate::web::is_tool(name) => Some(Class::Web),
       _ => None,
     }
   }
@@ -126,7 +136,9 @@ impl Class {
       Class::Merge => "request_merge (merging a helper's work)",
       Class::Exec => "programs chook starts for you (the editor)",
       Class::Memory => "the memory tools (memory:read, memory:write)",
-      Class::Net => "reserved for a future web tool",
+      Class::Web => {
+        "web_fetch by domain (web:docs.rs), web_search (web:search)"
+      }
     }
   }
 }
@@ -272,6 +284,9 @@ impl Mode {
       // The memory never touches the project's files.
       (_, Class::Memory) => Allow,
       (Mode::Yolo, _) => Allow,
+      // Every new site asks, also in plan mode (reading the web changes
+      // nothing here, but the address leaves the computer).
+      (_, Class::Web) => Ask,
       (Mode::Plan, Class::Read) => Allow,
       (Mode::Plan, _) => Deny,
       (Mode::Ask, Class::Read) if outside => Ask,
@@ -291,6 +306,17 @@ impl Mode {
   pub fn memory_write_policy(self) -> Policy {
     match self {
       Mode::Chat | Mode::Plan => Policy::Deny,
+      _ => Policy::Allow,
+    }
+  }
+
+  /// The policy for a web search when no rule matches: allowed in every
+  /// mode with tools. The search service is the user's own choice in
+  /// their config (or the provider, which sees the conversation anyway);
+  /// `ask = ["web:search"]` asks before each search.
+  pub fn web_search_policy(self) -> Policy {
+    match self {
+      Mode::Chat => Policy::Deny,
       _ => Policy::Allow,
     }
   }
@@ -446,6 +472,16 @@ impl Rule {
       // `merge:*@api` matches the repository part of a helper with
       // several repositories (`fix-x@api`); a glob without `@` matches the
       // helper's name only.
+      // `web:*` is every site, never searching (`web:search`), and
+      // `*.github.com` covers `github.com` too.
+      (Pattern::Name(m), Subject::Name(name)) if class == Class::Web => {
+        let glob = self.glob.as_deref().unwrap_or("");
+        if *name == WEB_SEARCH || glob == WEB_SEARCH {
+          return *name == glob;
+        }
+        let name = name.to_ascii_lowercase();
+        m.is_match(&name) || glob.strip_prefix("*.") == Some(name.as_str())
+      }
       (Pattern::Name(m), Subject::Name(name)) => {
         let glob_has = self.glob.as_deref().is_some_and(|g| g.contains('@'));
         glob_has == name.contains('@') && m.is_match(name)
@@ -609,6 +645,32 @@ pub fn parse_rule(
         "`memory` rules are `memory`, `memory:read` or `memory:write` (got \
          `memory:{glob}`)"
       ));
+    }
+    if class == Class::Web {
+      // An IPv6 address is written without brackets: `2001:db8::1`.
+      let ipv6 = glob.matches(':').count() >= 2
+        && glob
+          .chars()
+          .all(|c| c.is_ascii_hexdigit() || ":.*".contains(c));
+      if (glob.contains(':') && !ipv6)
+        || glob.contains('@')
+        || glob.contains(' ')
+      {
+        return err(format!(
+          "`web` rules name a domain, such as `web:docs.rs` or \
+           `web:*.github.com`, or `web:search` (got `web:{glob}`)"
+        ));
+      }
+      return Ok(Rule {
+        policy,
+        class,
+        glob: Some(glob.to_ascii_lowercase()),
+        pattern: Some(Pattern::Name(compile(
+          &glob.to_ascii_lowercase(),
+          false,
+        )?)),
+        source,
+      });
     }
     Pattern::Name(compile(glob, false)?)
   };
@@ -880,6 +942,7 @@ impl Permissions {
       (Class::Memory, Subject::Name(MEMORY_WRITE)) => {
         mode.memory_write_policy()
       }
+      (Class::Web, Subject::Name(WEB_SEARCH)) => mode.web_search_policy(),
       _ => mode.default_policy(class, subject.outside()),
     };
     Verdict {
@@ -1061,7 +1124,7 @@ mod tests {
     assert!(r.class_wide());
     assert_eq!(r.text(), "spawn");
     let r = rule("net", Policy::Deny, Source::Flag);
-    assert_eq!(r.class, Class::Net);
+    assert_eq!(r.class, Class::Web);
   }
 
   #[test]
@@ -1202,6 +1265,92 @@ mod tests {
   }
 
   #[test]
+  fn web_rules_name_domains_and_searching() {
+    let p = Permissions::new(vec![
+      rule("web:docs.rs", Policy::Allow, user(1)),
+      rule("web:*.GitHub.com", Policy::Allow, user(2)),
+      rule("web:*.internal", Policy::Deny, user(3)),
+      rule("web:ads.github.com", Policy::Deny, user(4)),
+    ]);
+    let o = Origin::Default;
+    let site = |m: Mode, host: &str| {
+      p.decide(m, o, Class::Web, &Subject::Name(host)).policy
+    };
+    let m = Mode::AutoEdit;
+    assert_eq!(site(m, "docs.rs"), Policy::Allow);
+    assert_eq!(site(m, "api.github.com"), Policy::Allow);
+    // `*.github.com` covers the domain itself.
+    assert_eq!(site(m, "github.com"), Policy::Allow);
+    assert_eq!(site(m, "notgithub.com"), Policy::Ask);
+    assert_eq!(site(m, "wiki.corp.internal"), Policy::Deny);
+    assert_eq!(site(m, "ads.github.com"), Policy::Deny);
+    assert_eq!(site(m, "example.org"), Policy::Ask);
+    // A new site asks in every mode with tools but yolo, plan included.
+    assert_eq!(site(Mode::Plan, "example.org"), Policy::Ask);
+    assert_eq!(site(Mode::Ask, "example.org"), Policy::Ask);
+    assert_eq!(site(Mode::Yolo, "example.org"), Policy::Allow);
+    assert_eq!(site(Mode::Chat, "example.org"), Policy::Deny);
+    assert_eq!(site(Mode::Yolo, "x.internal"), Policy::Deny);
+    // Searching: allowed in every mode with tools, by default.
+    let search = |p: &Permissions, m: Mode| {
+      p.decide(m, o, Class::Web, &Subject::Name(WEB_SEARCH))
+        .policy
+    };
+    assert_eq!(search(&p, Mode::Plan), Policy::Allow);
+    assert_eq!(search(&p, Mode::Ask), Policy::Allow);
+    assert_eq!(search(&p, Mode::Chat), Policy::Deny);
+    // `web:*` is every site, not searching; `web` is both.
+    let all = Permissions::new(vec![rule("web:*", Policy::Ask, user(1))]);
+    assert_eq!(
+      all
+        .decide(Mode::Yolo, o, Class::Web, &Subject::Name("a.b"))
+        .policy,
+      Policy::Ask
+    );
+    assert_eq!(search(&all, Mode::Yolo), Policy::Allow);
+    let no_search =
+      Permissions::new(vec![rule("web:search", Policy::Deny, user(1))]);
+    assert_eq!(search(&no_search, Mode::Yolo), Policy::Deny);
+    assert_eq!(
+      no_search
+        .decide(Mode::Yolo, o, Class::Web, &Subject::Name("a.b"))
+        .policy,
+      Policy::Allow
+    );
+    let none = Permissions::new(vec![rule("web", Policy::Deny, user(1))]);
+    assert_eq!(search(&none, Mode::Yolo), Policy::Deny);
+    assert!(!none.offered(Mode::AutoEdit, o, Class::Web));
+    // `net`, reserved before, is the same class.
+    assert_eq!(
+      rule("net:docs.rs", Policy::Allow, user(1)).class,
+      Class::Web
+    );
+    assert_eq!(Class::of_tool("web_fetch"), Some(Class::Web));
+    assert_eq!(Class::of_tool("web_search"), Some(Class::Web));
+    // Lowercased as written in a config file.
+    assert_eq!(
+      rule("web:*.GitHub.com", Policy::Allow, user(1)).text(),
+      "web:*.github.com"
+    );
+  }
+
+  #[test]
+  fn web_rules_are_checked() {
+    let bad = |t: &str| {
+      parse_rule(t, Policy::Allow, Source::Flag, None)
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(bad("web:docs.rs:443").contains("name a domain"));
+    assert!(bad("web:user@docs.rs").contains("only spawn and merge"));
+    assert!(bad("web:docs.rs/serde").contains("not paths"));
+    assert!(bad("web:https://docs.rs").contains("not paths"));
+    assert!(
+      parse_rule("web:2001:db8::1", Policy::Allow, Source::Flag, None).is_ok()
+    );
+  }
+
+  #[test]
   fn deny_beats_ask_beats_allow_beats_the_mode() {
     let src = |p| rule("edit:src/**", p, user(1));
     let all = |p| rule("edit", p, user(2));
@@ -1280,11 +1429,11 @@ mod tests {
   #[test]
   fn mode_defaults_per_class() {
     use Policy::{Allow as A, Ask as K, Deny as D};
-    // read, write, edit, spawn, merge, exec, memory (reading), net
-    // (inside the project).
+    // read, write, edit, spawn, merge, exec, memory (reading), web (a
+    // site; inside the project).
     let table: [(Mode, [Policy; 8]); 5] = [
       (Mode::Chat, [D, D, D, D, D, A, D, D]),
-      (Mode::Plan, [A, D, D, D, D, A, A, D]),
+      (Mode::Plan, [A, D, D, D, D, A, A, K]),
       (Mode::Ask, [A, K, K, K, K, A, A, K]),
       (Mode::AutoEdit, [A, A, A, K, K, A, A, K]),
       (Mode::Yolo, [A, A, A, A, A, A, A, A]),

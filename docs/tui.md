@@ -101,6 +101,29 @@ A file inside the project is read at once. One outside it is read only after you
 
 Pictures of the conversation (yours, and those the model read with `read_file`) are drawn in the conversation where the terminal can show pictures: with the kitty graphics protocol in kitty, WezTerm and Ghostty, as sixels in foot, mlterm and other sixel terminals. Elsewhere, and inside tmux or screen, each is a line: `[image: plot.png, 1280×720, 412 KB]`. Pictures go into the conversation above the box and its scrollback like text; the box stays where it is. `CHOOK_IMAGES=kitty`, `sixel` or `text` chooses when the guess is wrong.
 
+## The web
+
+When the model reads the web ([web.md](web.md)), each call is a line: the domain, the page's title, how much of the page was kept, and whether it was indexed or came from the cache. Searches show their results' domains; searches the provider ran inside its answer come after the answer's text, marked `(by the provider)`:
+
+```
+ ● web_search "duck egg incubation"
+   ⎿ 3 results: poultry.example.org, hens.example.com, en.wikipedia.org
+ ● web_fetch en.wikipedia.org/wiki/Muscovy_duck
+   ⎿ en.wikipedia.org · "Muscovy duck - Wikipedia" · 412 KB → 61 KB · indexed, 21 passages
+ ● web_fetch poultry.example.org/ducks
+   ⎿ poultry.example.org · "Incubating duck eggs" · 38 KB → 7 KB · cached
+```
+
+A site no rule names asks first, with the address and the site: `y` once, `s` for every page of that site this session, `p` always (a rule in your config), `n`/`d` no:
+
+```
+ ● web_fetch hens.example.com/chart
+   ⎿ Fetch https://hens.example.com/chart from hens.example.com
+   fetch? [y/s/p/n/d/q]
+```
+
+`/permissions` lists the class `web` with its rules (`allow web:docs.rs`, `deny web:search`).
+
 ## Watching a helper
 
 Alt+1 (or Enter on its row, or `/watch login`) opens a helper's *view*. It takes over the window like a full-screen program does (the terminal's alternate screen) and shows:

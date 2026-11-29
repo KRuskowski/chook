@@ -89,6 +89,11 @@ impl Task {
     }
   }
 
+  /// The line's id, which events about the call name.
+  pub fn id(&self) -> &str {
+    &self.id
+  }
+
   /// The line's final form: `title` (the call), `detail` (its result).
   pub fn finish(
     mut self,

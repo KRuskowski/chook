@@ -48,6 +48,8 @@ In `plan` mode only the first three are offered. In a git repository the model c
 
 When the conversation (or the project) has large documents, it also gets `search_document` and `read_document` to search them ([documents.md](documents.md)); they only read, so they work in `plan` mode too and need no permission.
 
+It can also read the web: `web_fetch` gets a page, cuts it down to its content (no navigation, ads or cookie banners) and gives it as Markdown, or indexes it like a large document when it is long; `web_search` searches through the service you set up, or your provider's own search. Each new site asks you first, also in `plan` mode, and addresses and queries leave your computer. [web.md](web.md) has the details.
+
 The model also gets the [memory](memory.md) tools (`remember`, `recall` and others) for facts that last between conversations, and the system prompt carries your `CHOOK.md` instruction files and an index of what is remembered. In `plan` mode the memory can be read but not changed.
 
 Once a long conversation was compacted to fit the model's context window, the model also gets `search_conversation` and `read_turn`, to look up what the summary left out: an earlier question, an answer, or a tool output that was cut down to a line ([context.md](context.md)).

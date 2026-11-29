@@ -1341,11 +1341,87 @@ pub enum Event {
   /// A document is indexed and searchable (or its vectors for meaning
   /// search were filled in later).
   DocumentIndexed { document: DocumentInfo },
+  /// `web_fetch` got a page (see docs/web.md): `tool_id` is the
+  /// `tool_started` line of the call, sent before its `tool_finished`.
+  WebFetched {
+    #[serde(default)]
+    tool_id: Option<String>,
+    page: WebPage,
+  },
+  /// A web search ran: through `web_search` (`tool_id` is its line) or
+  /// inside the model's answer, by the provider (`via` is `provider`;
+  /// the line is the one the engine opened for it).
+  WebSearched {
+    #[serde(default)]
+    tool_id: Option<String>,
+    query: String,
+    /// `provider`, `searxng`, `brave` or `tavily`.
+    via: String,
+    #[serde(default)]
+    results: Vec<WebResult>,
+    /// Why it failed, if it did.
+    #[serde(default)]
+    error: Option<String>,
+  },
   /// Something went wrong outside a turn.
   Error { message: String },
 }
 
 // Parameters and results.
+
+/// A page `web_fetch` got, for the tool line and the tool card.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WebPage {
+  /// The address asked for.
+  pub requested: String,
+  /// Where it led (after redirects).
+  pub url: String,
+  /// The host of `url`, as the permission rules see it.
+  pub domain: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  /// The HTTP status of the last answer (`304` for a page unchanged in
+  /// the cache).
+  pub status: u16,
+  /// `html`, `markdown`, `text`, `json` or `pdf`.
+  pub kind: String,
+  /// Bytes the server sent.
+  pub bytes: u64,
+  /// Bytes of text kept after cutting the page down to its content.
+  pub kept: u64,
+  /// About how many tokens the kept text is.
+  pub tokens: u64,
+  /// Too long to give whole: indexed as a document (see docs/documents.md).
+  #[serde(default)]
+  pub indexed: bool,
+  /// The document's id, when indexed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub document: Option<String>,
+  /// Its passages, when indexed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub chunks: Option<u32>,
+  /// Taken from the cache: nothing was fetched (or the server said it is
+  /// unchanged).
+  #[serde(default)]
+  pub cached: bool,
+  /// The page was longer than chook reads and is cut.
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default)]
+  pub redirects: u32,
+}
+
+/// One web search result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WebResult {
+  pub title: String,
+  pub url: String,
+  pub domain: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub snippet: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -2803,6 +2879,9 @@ pub struct DocumentInfo {
   /// It was attached in the current conversation.
   #[serde(default)]
   pub in_conversation: bool,
+  /// A web page's address (fetched with `web_fetch`, see docs/web.md).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

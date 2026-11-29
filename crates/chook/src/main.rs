@@ -1091,6 +1091,8 @@ fn start_tools(
       .map(|p| p.order.clone())
       .unwrap_or_default(),
   });
+  // The web: the search service's key is read now, before the lock.
+  let web_plan = web_plan(&settings, provider, file);
   let (supervisor, helpers_error) =
     if !helpers::is_helper() && (lock_planned || helper_setup.is_ok()) {
       start_supervisor(
@@ -1099,6 +1101,10 @@ fn start_tools(
           helpers: helper_setup.as_ref().ok().cloned(),
           exec: settings.exec.clone(),
           events: true,
+          web: web_plan.as_ref().map(|w| supervisor::WebSetup {
+            allow_private: w.allow_private,
+            search: w.searcher.clone(),
+          }),
         },
         lock_planned,
       )
@@ -1259,6 +1265,27 @@ fn start_tools(
       audit: Some(AuditLog::in_dir(&data)),
     },
   );
+  let web = web_plan.and_then(|plan| {
+    let route = if lock.active() {
+      // The locked network reaches only the provider: the supervisor
+      // fetches.
+      let (client, _) = supervisor.as_ref()?;
+      chook_core::web::Route::Supervisor(Arc::clone(client))
+    } else {
+      chook_core::web::Route::Direct {
+        fetcher: chook_core::web::net::Fetcher {
+          allow_private: plan.allow_private,
+          ..Default::default()
+        },
+        searcher: plan.searcher,
+      }
+    };
+    Some(Arc::new(chook_core::web::Web::new(
+      route,
+      plan.via,
+      Some(chook_core::web::cache::Cache::in_data_dir(&data)),
+    )))
+  });
   Ok(
     Agent::new(
       sandbox,
@@ -1270,8 +1297,91 @@ fn start_tools(
     .with_memory(memory)
     .with_instructions(editor)
     .with_documents(documents)
+    .with_web(web)
     .with_folders(folders),
   )
+}
+
+/// The web of a session, before the lock.
+struct WebPlan {
+  via: chook_core::web::SearchVia,
+  searcher: Option<chook_core::web::search::Searcher>,
+  allow_private: bool,
+}
+
+/// What the settings say about the web (see docs/web.md): none when it
+/// is off or the session is a helper's; the search service with its key
+/// (read now, before the lock), or the provider's own search for a
+/// provider that speaks the Claude Messages API.
+fn web_plan(
+  settings: &settings::Settings,
+  provider: &Provider,
+  file: &FileConfig,
+) -> Option<WebPlan> {
+  use chook_core::settings::SearchChoice;
+  use chook_core::web::SearchVia;
+  if !settings.web.enabled || helpers::is_helper() {
+    return None;
+  }
+  let claude = provider.protocol == config::Protocol::Anthropic;
+  let mut searcher = None;
+  let via = match settings.web.search {
+    SearchChoice::Off => SearchVia::Off,
+    SearchChoice::Auto if claude => SearchVia::Provider,
+    SearchChoice::Auto => SearchVia::Off,
+    SearchChoice::Provider if claude => SearchVia::Provider,
+    SearchChoice::Provider => {
+      dim_note(&format!(
+        "[web] search = \"provider\": {} has no search of its own that \
+         works with chook's tools; web_search is off (docs/web.md)",
+        provider.name
+      ));
+      SearchVia::Off
+    }
+    SearchChoice::Service(backend) => {
+      let web = file.web.clone().unwrap_or_default();
+      // In the Windows sandbox the supervisor has the key already.
+      let key = if inside_confined_copy() {
+        Ok(None)
+      } else {
+        web.key_source().resolve()
+      };
+      match key.and_then(|key| {
+        let endpoint = settings
+          .web
+          .searxng_url
+          .clone()
+          .filter(|_| backend == chook_core::web::search::Backend::Searxng);
+        chook_core::web::search::Searcher::new(backend, endpoint, key)
+      }) {
+        Ok(s) => {
+          searcher = Some(s);
+          SearchVia::Service(backend)
+        }
+        Err(_) if inside_confined_copy() => SearchVia::Service(backend),
+        Err(e) => {
+          dim_note(&format!("web search is off: {e:#}"));
+          SearchVia::Off
+        }
+      }
+    }
+  };
+  Some(WebPlan {
+    via,
+    searcher,
+    allow_private: settings.web.allow_private,
+  })
+}
+
+/// True inside the sandboxed copy of chook (Windows).
+#[cfg(windows)]
+fn inside_confined_copy() -> bool {
+  chook_core::appcontainer::inside()
+}
+
+#[cfg(not(windows))]
+fn inside_confined_copy() -> bool {
+  false
 }
 
 /// True when the kernel sandbox means starting a sandboxed copy of this

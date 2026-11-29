@@ -42,12 +42,15 @@ pub const OVERLAP_BYTES: usize = 320;
 const MAX_LEVEL: u8 = 6;
 
 /// How a document is cut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
   Pdf,
   Markdown,
   Code,
+  #[default]
   Text,
 }
 

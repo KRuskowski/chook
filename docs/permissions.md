@@ -41,7 +41,8 @@ Choose the mode:
 | `exec` | allow | allow | allow | allow | allow |
 | `memory:read` | deny | allow | allow | allow | allow |
 | `memory:write` | deny | deny | allow | allow | allow |
-| `net` | deny | deny | ask | ask | allow |
+| `web` (a site no rule names) | deny | ask | ask | ask | allow |
+| `web:search` | deny | allow | allow | allow | allow |
 
 For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
 
@@ -56,7 +57,7 @@ For files in an extra folder of `[sandbox]` (outside the project), `ask` mode al
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
 | `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |
 | `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
-| `net` | reserved for a future web tool; accepted in rules, used by nothing yet | (the host, later) |
+| `web` | `web_fetch` (by the host it fetches from, also after a redirect) and `web_search` ([web.md](web.md)) | the host (`docs.rs`; `*.github.com` also covers `github.com`), or `search` for searching |
 
 ## Rules
 
@@ -70,7 +71,7 @@ ask = ["write", "edit:Cargo.toml"]
 deny = ["read:secrets", "edit:Cargo.lock", "read:~/notes/private/**"]
 ```
 
-A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether.
+A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether. `web` rules name sites: `allow = ["web:docs.rs", "web:*.github.com"]`, `deny = ["web:*.internal"]`; `web:*` is every site but not searching, `web:search` is searching, `web` both. `net`, reserved for this before, is the same class.
 
 Path globs:
 
@@ -87,7 +88,7 @@ A `deny` rule for reading also keeps the files out of `list_files` and `search`.
 Mistakes in a rule are reported with the file and line, with a suggestion for typos:
 
 ```
-error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, exec, memory, net
+error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, exec, memory, web
 ```
 
 ## Where rules come from, and which one wins
@@ -117,7 +118,8 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `[sandbox] exec` with fewer programs, and `network = "provider"`;
 - `[memory] enabled = false`;
 - `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings));
-- `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator)).
+- `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator));
+- `[web] enabled = false`, `search = "off"` and `allow_private = false` ([web.md](web.md#permissions)).
 
 Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, names in `instruction_files` that your list does not have, `user_instruction_files`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
@@ -207,7 +209,7 @@ With `network = "provider"` (the default), a locked chook may open TCP connectio
 
 Opening a listening TCP port is refused as well. This needs Landlock ABI 4 (Linux 6.7) or later; the startup line says `network: TCP only to ports …` when it holds and `network not restricted …` with the reason when the kernel is older. Ordinary name lookups use UDP, which Landlock does not restrict before ABI 10, so they keep working; lookups through systemd-resolved go through a local socket, which is not restricted either. Helper agents restrict themselves the same way.
 
-Because of this, `/login` to a provider on a different port cannot reach it in a locked session; set `network = "any"` or log in from a new chook. `network = "any"` leaves the network alone.
+Because of this, `/login` to a provider on a different port cannot reach it in a locked session; set `network = "any"` or log in from a new chook. `network = "any"` leaves the network alone. Web pages and searches ([web.md](web.md)) go through the supervisor in a locked session, so they work with `network = "provider"`.
 
 On Windows the AppContainer gets the whole network or none, so `network = "provider"` cannot be enforced there; the startup line says `network not limited to the provider`. Limiting it further would need firewall rules, which need administrator rights.
 
@@ -231,6 +233,8 @@ A locked chook cannot write its config folder or start programs. So that this do
 | `save_login` | `/login`: keeps the key in the system keyring or the key file, and writes the provider's address, model and the default to your config file | provider and model names, `http(s)` address, a key without control characters; writes only your config file and key store |
 | `add_rule` | `p` at a prompt: appends the rule to your config file | the class, policy and glob are checked like any rule; no `..`; writes only your config file |
 | `screenshot` | `/screenshot`: a screenshot you take; your desktop asks what (the desktop portal, else `grim`/`slurp` or `maim`; the snipping overlay on Windows) | only when `[sandbox] exec` lists `screenshot`; only ever sent for your `/screenshot`, never for the model, which has no tool for it |
+| `web_fetch` | one web address the model may fetch, after the session decided about the site ([web.md](web.md)) | `http` or `https`, no user name; refused when the host resolves to this computer or a private network (unless your `[web] allow_private`, read before the lock), fetched from exactly the checked address, no redirect followed, at most 8 MB and 30 seconds |
+| `web_search` | a query for the search service of your `[web]` settings | only that service, its address and key from your config, read before the lock |
 | `read_file` | a file you attached from outside the project (`@~/Downloads/x.png`, `/attach`, `-a`), after you said yes | an absolute path to a plain file of at most 32 MB that is an image, a PDF or text; never one that looks like it holds secrets (`.env`, keys, the folders of SSH, GnuPG and cloud tools) nor chook's own config, keys and data |
 
 It also runs git and the [helper agents](subagents.md), in a git repository. The supervisor never runs a shell or a command made from the model's text, accepts nothing but these fixed requests, and finds your config file and key store itself; the locked chook cannot point it anywhere else.
@@ -244,4 +248,5 @@ Every tool call is appended to `audit.log` in chook's data folder, one JSON line
 ```json
 {"time":"2026-11-27T14:39:01.635Z","tool":"read_file","paths":["private/plan.txt"],"outcome":"denied","bytes":0,"detail":"Not allowed: ...","decision":"deny","rule":"deny read:private","source":"user /home/me/.config/chook/config.toml:2"}
 {"time":"2026-11-27T14:40:12.101Z","tool":"edit_file","paths":["src/parse.rs"],"outcome":"approved","bytes":2210,"decision":"ask","source":"mode ask (command line)","answer":"s"}
+{"time":"2026-11-29T21:05:44.210Z","tool":"web_fetch","paths":["https://docs.rs/serde"],"outcome":"approved","bytes":9480,"decision":"ask","source":"mode auto-edit (built-in default)","answer":"s","url":"https://docs.rs/serde","final_url":"https://docs.rs/serde/latest/serde/","status":200,"received":120344}
 ```

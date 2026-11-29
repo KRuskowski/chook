@@ -87,6 +87,11 @@ minisign-verify = "0.3.0"
 minisign = "0.10.0"
 embed-resource = "3.0.12"
 schemars = "1.2.3"
+# Web pages (chook-core/src/web): parsing HTML (html5ever) to cut it
+# down to its content as Markdown. Pure Rust.
+scraper = { version = "0.29.0", default-features = false }
+# scraper's tree, walked without recursion.
+ego-tree = "0.11.1"
 
 # Small, fast release binaries. panic stays "unwind" (the default): Ctrl+C
 # is handled through tokio's signal handling and does not depend on it.

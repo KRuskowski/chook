@@ -616,6 +616,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "url": {
+          "description": "A web page's address (fetched with `web_fetch`, see docs/web.md).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "vectors": {
           "description": "Every passage has its vector for meaning search; until then search\nmatches words only.",
           "type": "boolean"
@@ -1453,6 +1460,74 @@
           "type": "object"
         },
         {
+          "description": "`web_fetch` got a page (see docs/web.md): `tool_id` is the\n`tool_started` line of the call, sent before its `tool_finished`.",
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/WebPage"
+            },
+            "tool_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "web_fetched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A web search ran: through `web_search` (`tool_id` is its line) or\ninside the model's answer, by the provider (`via` is `provider`;\nthe line is the one the engine opened for it).",
+          "properties": {
+            "error": {
+              "default": null,
+              "description": "Why it failed, if it did.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "query": {
+              "type": "string"
+            },
+            "results": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/WebResult"
+              },
+              "type": "array"
+            },
+            "tool_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "web_searched",
+              "type": "string"
+            },
+            "via": {
+              "description": "`provider`, `searxng`, `brave` or `tavily`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "query",
+            "via"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Something went wrong outside a turn.",
           "properties": {
             "message": {
@@ -2043,6 +2118,129 @@
       },
       "required": [
         "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "WebPage": {
+      "description": "A page `web_fetch` got, for the tool line and the tool card.",
+      "properties": {
+        "bytes": {
+          "description": "Bytes the server sent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cached": {
+          "default": false,
+          "description": "Taken from the cache: nothing was fetched (or the server said it is\nunchanged).",
+          "type": "boolean"
+        },
+        "chunks": {
+          "description": "Its passages, when indexed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "document": {
+          "description": "The document's id, when indexed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain": {
+          "description": "The host of `url`, as the permission rules see it.",
+          "type": "string"
+        },
+        "indexed": {
+          "default": false,
+          "description": "Too long to give whole: indexed as a document (see docs/documents.md).",
+          "type": "boolean"
+        },
+        "kept": {
+          "description": "Bytes of text kept after cutting the page down to its content.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "description": "`html`, `markdown`, `text`, `json` or `pdf`.",
+          "type": "string"
+        },
+        "redirects": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requested": {
+          "description": "The address asked for.",
+          "type": "string"
+        },
+        "status": {
+          "description": "The HTTP status of the last answer (`304` for a page unchanged in\nthe cache).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "description": "About how many tokens the kept text is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "The page was longer than chook reads and is cut.",
+          "type": "boolean"
+        },
+        "url": {
+          "description": "Where it led (after redirects).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "requested",
+        "url",
+        "domain",
+        "status",
+        "kind",
+        "bytes",
+        "kept",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "WebResult": {
+      "description": "One web search result.",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "url",
+        "domain"
       ],
       "type": "object"
     }

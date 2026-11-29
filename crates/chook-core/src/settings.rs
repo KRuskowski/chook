@@ -88,6 +88,56 @@ pub struct HelperSettings {
   pub off: Option<String>,
 }
 
+/// Where web searches go, as the settings say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchChoice {
+  /// Not set: the provider's own search where it has one, else none.
+  #[default]
+  Auto,
+  Off,
+  Provider,
+  Service(crate::web::search::Backend),
+}
+
+/// Web lookup (see `docs/web.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSettings {
+  pub enabled: bool,
+  pub search: SearchChoice,
+  pub searxng_url: Option<String>,
+  pub allow_private: bool,
+  /// Why the web is off, when it is.
+  pub off: Option<String>,
+}
+
+impl Default for WebSettings {
+  fn default() -> WebSettings {
+    WebSettings {
+      enabled: true,
+      search: SearchChoice::Auto,
+      searxng_url: None,
+      allow_private: false,
+      off: None,
+    }
+  }
+}
+
+/// `[web] search` as written.
+pub fn parse_search(name: &str) -> Result<SearchChoice> {
+  use crate::web::search::Backend;
+  Ok(match name.trim() {
+    "provider" => SearchChoice::Provider,
+    "off" | "none" => SearchChoice::Off,
+    "searxng" => SearchChoice::Service(Backend::Searxng),
+    "brave" => SearchChoice::Service(Backend::Brave),
+    "tavily" => SearchChoice::Service(Backend::Tavily),
+    other => bail!(
+      "in [web]: search must be \"provider\", \"searxng\", \"brave\", \
+       \"tavily\" or \"off\", not {other:?}"
+    ),
+  })
+}
+
 /// The effective settings of a session.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -120,6 +170,7 @@ pub struct Settings {
   /// `[workspace]` of the project config: the repositories of the
   /// project, as written, and the order they are merged in.
   pub workspace: WorkspaceSettings,
+  pub web: WebSettings,
 }
 
 /// `[workspace]` of a project config (see [`crate::workspace::repo_set`]).
@@ -185,6 +236,15 @@ struct ProjectFile {
   helpers: ProjectHelpers,
   #[serde(default)]
   workspace: ProjectWorkspace,
+  #[serde(default)]
+  web: ProjectWeb,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectWeb {
+  enabled: Option<bool>,
+  search: Option<String>,
+  allow_private: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -230,6 +290,7 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("memory", &["enabled", "instruction_files"]),
   ("helpers", &["orchestrate"]),
   ("workspace", &["repos", "order"]),
+  ("web", &["enabled", "search", "allow_private"]),
 ];
 
 fn line_of(text: &str, pos: usize) -> usize {
@@ -249,6 +310,7 @@ struct Project {
   instruction_files: Option<Vec<String>>,
   orchestrate: Option<bool>,
   workspace: ProjectWorkspace,
+  web: ProjectWeb,
   ignored: Vec<String>,
 }
 
@@ -354,6 +416,7 @@ fn parse_project(
     instruction_files: typed.memory.instruction_files,
     orchestrate: typed.helpers.orchestrate,
     workspace: typed.workspace,
+    web: typed.web,
     ignored,
   })
 }
@@ -485,6 +548,25 @@ fn resolve_in(
     orchestrate,
     off: (!orchestrate).then(|| "[helpers] orchestrate = false".to_string()),
   };
+  let web_config = user.web.clone().unwrap_or_default();
+  let mut web = WebSettings {
+    enabled: web_config.enabled.unwrap_or(true),
+    search: match &web_config.search {
+      Some(name) => parse_search(name)?,
+      None => SearchChoice::Auto,
+    },
+    searxng_url: web_config.searxng_url.clone(),
+    allow_private: web_config.allow_private.unwrap_or(false),
+    off: None,
+  };
+  if !web.enabled {
+    web.off = Some("[web] enabled = false".to_string());
+  }
+  if web.search == SearchChoice::Service(crate::web::search::Backend::Searxng)
+    && web.searxng_url.is_none()
+  {
+    bail!("in [web]: search = \"searxng\" needs searxng_url");
+  }
 
   // The project config: only what tightens.
   let mut ignored = Vec::new();
@@ -597,6 +679,34 @@ fn resolve_in(
       }
       memory.sources.names.retain(|n| names.contains(n));
     }
+    // The web: off, no search, no private addresses; never more.
+    match project.web.enabled {
+      Some(false) if web.enabled => {
+        web.enabled = false;
+        web.off = Some(format!(
+          "[web] enabled = false in {}",
+          project.file.display()
+        ));
+      }
+      Some(true) if !web.enabled => {
+        ignored.push("web.enabled = true".to_string())
+      }
+      _ => {}
+    }
+    if let Some(name) = &project.web.search {
+      match parse_search(name) {
+        Ok(SearchChoice::Off) => web.search = SearchChoice::Off,
+        Ok(choice) if choice == web.search => {}
+        _ => ignored.push(format!("web.search = {name:?}")),
+      }
+    }
+    match project.web.allow_private {
+      Some(false) => web.allow_private = false,
+      Some(true) if !web.allow_private => {
+        ignored.push("web.allow_private = true".to_string())
+      }
+      _ => {}
+    }
     match project.orchestrate {
       Some(false) if helpers.orchestrate => {
         helpers.orchestrate = false;
@@ -657,6 +767,7 @@ fn resolve_in(
     memory,
     helpers,
     workspace,
+    web,
   })
 }
 
@@ -829,8 +940,8 @@ pub fn report(
   line("class   policy  decided by".into());
   for class in Class::ALL {
     let v = s.perms.class_policy(s.mode, s.origin, class);
-    let note = if class == Class::Net {
-      " (reserved: no tool uses it yet)"
+    let note = if class == Class::Web {
+      " (sites; web:search for searching)"
     } else {
       ""
     };
@@ -1067,6 +1178,80 @@ mod tests {
     let s = resolve(&user(""), Some(&d.config), &d.root, &flags).unwrap();
     assert!(!s.memory.enabled && !s.memory.instructions);
     assert_eq!(s.memory.off.as_deref(), Some("--no-memory"));
+  }
+
+  #[test]
+  fn the_web_is_on_by_default_and_a_project_can_only_narrow_it() {
+    use crate::web::search::Backend;
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert_eq!(s.web, WebSettings::default());
+    assert!(s.web.enabled && !s.web.allow_private);
+    assert_eq!(s.web.search, SearchChoice::Auto);
+    let user_text = "[web]\nsearch = \"searxng\"\n\
+                     searxng_url = \"http://localhost:8888\"\n\
+                     allow_private = true\n";
+    let s = resolve_in(&d, user_text, None);
+    assert_eq!(s.web.search, SearchChoice::Service(Backend::Searxng));
+    assert!(s.web.allow_private);
+    // A project switches searching and private addresses off ...
+    let s = resolve_in(
+      &d,
+      user_text,
+      Some("[web]\nsearch = \"off\"\nallow_private = false\n"),
+    );
+    assert_eq!(s.web.search, SearchChoice::Off);
+    assert!(!s.web.allow_private);
+    assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+    // ... or the web, and its web rules count; nothing else does.
+    let s = resolve_in(
+      &d,
+      "",
+      Some(
+        "[web]\nenabled = false\n[permissions]\n\
+         deny = [\"web:*.internal\"]\nallow = [\"web:*\"]\n",
+      ),
+    );
+    assert!(!s.web.enabled);
+    assert!(s.web.off.as_deref().unwrap().contains("config.toml"));
+    let rules: Vec<String> =
+      s.perms.rules().iter().map(|r| r.describe()).collect();
+    assert_eq!(rules, ["deny web:*.internal"]);
+    let s = resolve_in(
+      &d,
+      "[web]\nsearch = \"off\"\nenabled = false\n",
+      Some(
+        "[web]\nenabled = true\nsearch = \"brave\"\n\
+         allow_private = true\n",
+      ),
+    );
+    assert!(!s.web.enabled && !s.web.allow_private);
+    assert_eq!(s.web.search, SearchChoice::Off);
+    assert_eq!(
+      s.ignored,
+      [
+        "web.enabled = true",
+        "web.search = \"brave\"",
+        "web.allow_private = true"
+      ]
+    );
+    // Mistakes say where.
+    let e = resolve(
+      &user("[web]\nsearch = \"bing\"\n"),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("search must be"), "{e:#}");
+    let e = resolve(
+      &user("[web]\nsearch = \"searxng\"\n"),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("needs searxng_url"), "{e:#}");
   }
 
   #[test]

@@ -511,6 +511,19 @@ impl Sandbox {
     self.log(tool, paths, outcome, 0, detail);
   }
 
+  /// Records a `web_fetch` or `web_search` call with what went where.
+  pub fn record_web(
+    &self,
+    tool: &str,
+    outcome: Outcome,
+    bytes: u64,
+    detail: Option<&str>,
+    web: crate::audit::WebRecord,
+  ) {
+    let paths = web.url.iter().cloned().collect();
+    self.log_with(tool, paths, outcome, bytes, detail, Some(web));
+  }
+
   fn log(
     &self,
     tool: &str,
@@ -518,6 +531,18 @@ impl Sandbox {
     outcome: Outcome,
     bytes: u64,
     detail: Option<&str>,
+  ) {
+    self.log_with(tool, paths, outcome, bytes, detail, None);
+  }
+
+  fn log_with(
+    &self,
+    tool: &str,
+    paths: Vec<String>,
+    outcome: Outcome,
+    bytes: u64,
+    detail: Option<&str>,
+    web: Option<crate::audit::WebRecord>,
   ) {
     if let Ok(mut last) = self.last_outcome.lock() {
       *last = Some(outcome);
@@ -528,6 +553,7 @@ impl Sandbox {
     entry.bytes = bytes;
     entry.detail = detail;
     entry.decision = self.decision.lock().ok().and_then(|d| d.clone());
+    entry.web = web;
     if let Err(e) = audit.record(&entry)
       && let Ok(mut slot) = self.audit_error.lock()
     {

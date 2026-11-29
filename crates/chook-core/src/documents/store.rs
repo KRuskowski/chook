@@ -134,6 +134,9 @@ pub struct DocMeta {
   /// The model whose vectors every passage has, if any.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vectors: Option<String>,
+  /// The web address of a page fetched with `web_fetch`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
 }
 
 impl DocMeta {

@@ -32,7 +32,7 @@ use crate::memory::session::SessionMemory;
 use crate::memory::{self, PromoteTo};
 use crate::permissions::{
   self, Class, MEMORY_READ, MEMORY_WRITE, Mode, Origin, Permissions, Policy,
-  Rule, Source, Subject, Verdict,
+  Rule, Source, Subject, Verdict, WEB_SEARCH,
 };
 use crate::sandbox::{Located, Sandbox, Visibility, VisibilityFn};
 use crate::settings::Settings;
@@ -212,6 +212,8 @@ pub struct Agent {
   pub instructions: Option<Arc<crate::instruction_files::Editor>>,
   /// Large files indexed for search (see [`crate::documents`]).
   pub documents: Option<Arc<crate::documents::Documents>>,
+  /// Web lookup (see [`crate::web`]).
+  pub web: Option<Arc<crate::web::Web>>,
   /// A helper's way to its orchestrator (questions, reports, the board).
   pub team: Option<Arc<team::Link>>,
   /// The session's folders: the root, or the folders of a multi-root
@@ -272,6 +274,7 @@ impl Agent {
       memory: None,
       instructions: None,
       documents: None,
+      web: None,
       team: team::Link::for_helper(),
       folders: crate::projects::Folders::single(&root),
       events: SharedSink::default(),
@@ -303,6 +306,49 @@ impl Agent {
   ) -> Agent {
     self.documents = docs;
     self
+  }
+
+  /// The session's web lookup.
+  pub fn with_web(mut self, web: Option<Arc<crate::web::Web>>) -> Agent {
+    self.web = web;
+    self
+  }
+
+  /// The web, when the model may use it now: there is one, the mode is
+  /// not `chat` and no rule denies the whole class.
+  pub fn web_on(&self) -> Option<&Arc<crate::web::Web>> {
+    let s = self.state();
+    let on =
+      s.mode != Mode::Chat && s.perms.offered(s.mode, s.origin, Class::Web);
+    drop(s);
+    self.web.as_ref().filter(|_| on)
+  }
+
+  /// Whether the model may search now (any search: a service or the
+  /// provider's).
+  fn search_allowed(&self) -> Policy {
+    self.decide(Class::Web, &Subject::Name(WEB_SEARCH)).policy
+  }
+
+  /// The provider's own search tool, when the session uses it and the
+  /// rules let it search without asking (a search inside the answer
+  /// cannot be asked about); the domains deny rules name are left out of
+  /// its results.
+  pub fn native_search_tool(&self) -> Option<Value> {
+    let web = self.web_on()?;
+    if web.search != crate::web::SearchVia::Provider
+      || self.search_allowed() != Policy::Allow
+    {
+      return None;
+    }
+    let blocked: Vec<String> = self
+      .rules()
+      .iter()
+      .filter(|r| r.class == Class::Web && r.policy == Policy::Deny)
+      .filter_map(|r| r.glob.as_deref())
+      .filter_map(crate::web::native::blocked_domain)
+      .collect();
+    Some(crate::web::native::tool(&blocked))
   }
 
   /// The document store, when documents can be indexed and searched now
@@ -561,6 +607,11 @@ impl Agent {
     {
       list.extend(crate::documents::tools::definitions());
     }
+    if let Some(w) = self.web_on() {
+      let search =
+        w.service().is_some() && self.search_allowed() != Policy::Deny;
+      list.extend(crate::web::definitions(search));
+    }
     Some(Value::Array(list))
   }
 
@@ -741,6 +792,23 @@ impl Agent {
         text.push_str("\n\n");
         text.push_str(docs.trim_end());
       }
+    }
+    if let Some(w) = self.web_on() {
+      let searching = match &w.search {
+        crate::web::SearchVia::Provider
+          if self.native_search_tool().is_none() =>
+        {
+          crate::web::SearchVia::Off
+        }
+        crate::web::SearchVia::Service(_)
+          if self.search_allowed() == Policy::Deny =>
+        {
+          crate::web::SearchVia::Off
+        }
+        other => other.clone(),
+      };
+      text.push_str("\n\n");
+      text.push_str(&crate::web::prompt(&searching));
     }
     text
   }
@@ -984,6 +1052,9 @@ impl Agent {
     }
     if crate::documents::tools::is_tool(&call.name) {
       return self.run_document_call(call);
+    }
+    if crate::web::is_tool(&call.name) {
+      return self.run_web_call(call, stopped);
     }
     let tc = tools::ToolCall {
       id: call.id.clone(),
@@ -1290,6 +1361,8 @@ impl Agent {
       (Some(l), _) if p.class.has_paths() => {
         format!("{} of {}", p.class, l.shown)
       }
+      (_, Some(WEB_SEARCH)) if p.class == Class::Web => "web search".into(),
+      (_, Some(host)) if p.class == Class::Web => format!("fetch from {host}"),
       (_, Some(glob)) => format!("{} {glob}", p.class),
       _ => format!("{} call", p.class),
     };
@@ -1865,6 +1938,357 @@ impl Agent {
       Some(&summary),
     );
     result
+  }
+
+  /// `web_fetch` and `web_search`: decided by host (or as `web:search`),
+  /// asked about where the rules say so, run, and recorded.
+  fn run_web_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    let title = crate::web::title(&call.name, &call.arguments);
+    let Some(web) = self.web_on().cloned() else {
+      self.skipped(&call.name, &format!("{title}: the web is off"));
+      return "Not run: the web is switched off in this session.".to_string();
+    };
+    if call.name == crate::web::SEARCH {
+      return self.run_web_search(&web, call, &title, stopped);
+    }
+    let args = match serde_json::from_str::<crate::web::FetchArgs>(
+      if call.arguments.trim().is_empty() {
+        "{}"
+      } else {
+        &call.arguments
+      },
+    ) {
+      Ok(a) => a,
+      Err(e) => {
+        let text = format!("Error: invalid arguments for web_fetch: {e}");
+        self.sandbox.record(
+          &call.name,
+          Vec::new(),
+          audit::Outcome::Error,
+          Some(&text),
+        );
+        self.skipped(&call.name, &format!("{title}: {}", first_line(&text)));
+        return text;
+      }
+    };
+    let docs = self.documents_on().cloned();
+    let conversation = docs.as_ref().and_then(|d| d.conversation());
+    let docs_arg = match (&docs, &conversation) {
+      (Some(d), Some(c)) => Some((d.as_ref(), c.as_str())),
+      _ => None,
+    };
+    let mut task = Some(Task::start(&self.events, &call.name, &title));
+    let events = self.events.clone();
+    let tool = call.name.clone();
+    let mut refused_by: Option<audit::Outcome> = None;
+    let result = {
+      let mut gate = |url: &reqwest::Url, hop: crate::web::Hop| {
+        let host = crate::web::net::host_of(url);
+        let v = self.decide(Class::Web, &Subject::Name(&host));
+        self.sandbox.set_decision(Some(audit_decision(&v, None)));
+        match v.policy {
+          Policy::Deny => {
+            refused_by = Some(audit::Outcome::Denied);
+            Err(self.refusal(&tool, Class::Web, &v))
+          }
+          Policy::Allow => Ok(()),
+          // Nothing leaves the computer.
+          Policy::Ask if hop == crate::web::Hop::Cached => Ok(()),
+          Policy::Ask => {
+            drop(task.take());
+            let summary = match hop {
+              crate::web::Hop::Redirect => {
+                format!("The page redirects to {url}, on {host}")
+              }
+              _ => format!("Fetch {url} from {host}"),
+            };
+            let pending = Pending {
+              title: &title,
+              summary: &summary,
+              body: "",
+              verb: "fetch?",
+              class: Class::Web,
+              located: None,
+              glob: Some(&host),
+            };
+            match self.approve(&pending) {
+              Approval::Yes(key) => {
+                self
+                  .sandbox
+                  .set_decision(Some(audit_decision(&v, Some(key))));
+                task = Some(Task::start(&events, &tool, &title));
+                Ok(())
+              }
+              Approval::NoTerminal => {
+                refused_by = Some(audit::Outcome::Denied);
+                self.declined(&format!(
+                  "{host}: not fetched, there is no terminal to ask on"
+                ));
+                Err(format!(
+                  "Not fetched: {NO_APPROVAL}; the user has to allow \
+                   web:{host}."
+                ))
+              }
+              Approval::Declined(reason, key) => {
+                refused_by = Some(audit::Outcome::Denied);
+                self
+                  .sandbox
+                  .set_decision(Some(audit_decision(&v, Some(key))));
+                self.declined(&format!("{host}: not fetched, declined"));
+                let mut text =
+                  format!("The user declined fetching from {host}.");
+                if let Some(r) =
+                  reason.as_deref().map(str::trim).filter(|r| !r.is_empty())
+                {
+                  text.push_str(&format!(" Their reason: {r}"));
+                }
+                Err(text)
+              }
+              Approval::Quit => {
+                refused_by = Some(audit::Outcome::Denied);
+                self
+                  .sandbox
+                  .set_decision(Some(audit_decision(&v, Some("q"))));
+                *stopped = true;
+                self.declined(&format!(
+                  "{host}: not fetched, stopping this answer"
+                ));
+                Err("Not run: the user stopped this answer.".to_string())
+              }
+            }
+          }
+        }
+      };
+      web.fetch(&args.url, args.focus.as_deref(), docs_arg, &mut gate)
+    };
+    let record = |page: Option<&chook_protocol::WebPage>| {
+      let mut r = crate::audit::WebRecord {
+        url: Some(args.url.trim().to_string()),
+        ..Default::default()
+      };
+      if let Some(p) = page {
+        r.url = Some(p.requested.clone());
+        r.final_url = (p.url != p.requested).then(|| p.url.clone());
+        r.status = Some(p.status);
+        r.received = Some(p.bytes);
+        r.cached = p.cached;
+        r.document = p.document.clone();
+      }
+      r
+    };
+    match result {
+      crate::web::Fetch::Done(done) => {
+        self.sandbox.record_web(
+          &call.name,
+          audit::Outcome::Approved,
+          done.text.len() as u64,
+          None,
+          record(Some(&done.page)),
+        );
+        let task =
+          task.unwrap_or_else(|| Task::start(&self.events, &call.name, &title));
+        self.events.emit(Event::WebFetched {
+          tool_id: Some(task.id().to_string()),
+          page: done.page.clone(),
+        });
+        let summary = crate::web::summary(&done.page);
+        task.finish(Outcome::Done, Some(&title), Some(&summary));
+        if done.page.indexed
+          && !done.page.cached
+          && let (Some(id), Some(d)) = (&done.page.document, &docs)
+          && let Ok(listed) = d.find(id)
+        {
+          self.events.emit(Event::DocumentIndexed {
+            document: listed.info(),
+          });
+        }
+        done.text
+      }
+      crate::web::Fetch::Refused(text) => {
+        self.sandbox.record_web(
+          &call.name,
+          refused_by.unwrap_or(audit::Outcome::Denied),
+          0,
+          Some(&text),
+          record(None),
+        );
+        if let Some(task) = task {
+          task.finish(Outcome::Skipped, Some(&title), Some(&first_line(&text)));
+        }
+        text
+      }
+      crate::web::Fetch::Failed(e) => {
+        let text = format!("Could not fetch the page: {e}");
+        self.sandbox.record_web(
+          &call.name,
+          audit::Outcome::Error,
+          0,
+          Some(&e),
+          record(None),
+        );
+        let task =
+          task.unwrap_or_else(|| Task::start(&self.events, &call.name, &title));
+        task.finish(Outcome::Failed, Some(&title), Some(&first_line(&e)));
+        text
+      }
+    }
+  }
+
+  /// `web_search` through the session's search service.
+  fn run_web_search(
+    &mut self,
+    web: &Arc<crate::web::Web>,
+    call: &ToolCall,
+    title: &str,
+    stopped: &mut bool,
+  ) -> String {
+    let Some(backend) = web.service() else {
+      self.skipped(&call.name, &format!("{title}: no search service"));
+      return "Not run: there is no web search in this session; fetch \
+              addresses you know with web_fetch."
+        .to_string();
+    };
+    let args = serde_json::from_str::<crate::web::SearchArgs>(&call.arguments)
+      .map_err(|e| format!("invalid arguments for web_search: {e}"))
+      .and_then(|a| {
+        crate::web::search::check_query(&a.query)
+          .map(|q| (q, a.limit))
+          .map_err(|e| format!("{e:#}"))
+      });
+    let (query, limit) = match args {
+      Ok(a) => a,
+      Err(e) => {
+        let text = format!("Error: {e}");
+        self.sandbox.record(
+          &call.name,
+          Vec::new(),
+          audit::Outcome::Error,
+          Some(&text),
+        );
+        self.skipped(&call.name, &format!("{title}: {e}"));
+        return text;
+      }
+    };
+    let limit = limit
+      .map(|l| l as usize)
+      .unwrap_or(crate::web::search::LIMIT_DEFAULT)
+      .clamp(1, crate::web::search::LIMIT_MAX);
+    let record = |results: Option<usize>| crate::audit::WebRecord {
+      query: Some(query.clone()),
+      via: Some(backend.name().to_string()),
+      results,
+      ..Default::default()
+    };
+    let v = self.decide(Class::Web, &Subject::Name(WEB_SEARCH));
+    self.sandbox.set_decision(Some(audit_decision(&v, None)));
+    match v.policy {
+      Policy::Deny => {
+        let text = self.refusal(&call.name, Class::Web, &v);
+        self.skipped(&call.name, &format!("{title}: {}", first_line(&text)));
+        self.sandbox.record_web(
+          &call.name,
+          audit::Outcome::Denied,
+          0,
+          Some(&text),
+          record(None),
+        );
+        return text;
+      }
+      Policy::Ask => {
+        let summary = format!("Search {} for \"{query}\"", backend.label());
+        let pending = Pending {
+          title,
+          summary: &summary,
+          body: "",
+          verb: "search?",
+          class: Class::Web,
+          located: None,
+          glob: Some(WEB_SEARCH),
+        };
+        match self.approve(&pending) {
+          Approval::Yes(key) => {
+            self
+              .sandbox
+              .set_decision(Some(audit_decision(&v, Some(key))));
+          }
+          other => {
+            let text = self.not_done(&call.name, None, &v, other, stopped);
+            return text;
+          }
+        }
+      }
+      Policy::Allow => {}
+    }
+    let task = Task::start(&self.events, &call.name, title);
+    match web.run_search(&query, limit) {
+      Ok(hits) => {
+        self.sandbox.record_web(
+          &call.name,
+          audit::Outcome::Approved,
+          0,
+          None,
+          record(Some(hits.len())),
+        );
+        self.events.emit(Event::WebSearched {
+          tool_id: Some(task.id().to_string()),
+          query: query.clone(),
+          via: backend.name().to_string(),
+          results: crate::web::results(&hits),
+          error: None,
+        });
+        let summary = crate::chat::provider_search_summary(&hits, None);
+        task.finish(Outcome::Done, Some(title), Some(&summary));
+        crate::web::search::results_text(&query, backend.label(), &hits)
+      }
+      Err(e) => {
+        let e = format!("{e:#}");
+        self.sandbox.record_web(
+          &call.name,
+          audit::Outcome::Error,
+          0,
+          Some(&e),
+          record(None),
+        );
+        self.events.emit(Event::WebSearched {
+          tool_id: Some(task.id().to_string()),
+          query: query.clone(),
+          via: backend.name().to_string(),
+          results: Vec::new(),
+          error: Some(e.clone()),
+        });
+        task.finish(Outcome::Failed, Some(title), Some(&first_line(&e)));
+        format!("The search failed: {e}")
+      }
+    }
+  }
+
+  /// Records the searches the provider ran inside an answer: they are
+  /// web lookups like any other, though nothing could ask about them.
+  pub fn record_provider_searches(
+    &self,
+    searches: &[crate::chat::ProviderSearch],
+  ) {
+    for s in searches {
+      let v = self.decide(Class::Web, &Subject::Name(WEB_SEARCH));
+      self.sandbox.set_decision(Some(audit_decision(&v, None)));
+      self.sandbox.record_web(
+        crate::web::SEARCH,
+        if s.error.is_some() {
+          audit::Outcome::Error
+        } else {
+          audit::Outcome::Approved
+        },
+        0,
+        s.error.as_deref(),
+        crate::audit::WebRecord {
+          query: Some(s.query.clone()),
+          via: Some("provider".into()),
+          results: Some(s.results.len()),
+          ..Default::default()
+        },
+      );
+      self.sandbox.set_decision(None);
+    }
   }
 
   /// After a merge: when the helper saved notes in its workspace's
