@@ -59,7 +59,7 @@ Examples:
   chook --chat \"hi\"                  a plain chat without file tools
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
-  chook memory search \"tabs\"         what chook remembers (chook memory --help)
+  chook memory search \"tabs\"         what chook remembers (memory --help)
   chook --login                      enter an API key and keep it";
 
 #[derive(Debug, Parser)]
@@ -857,10 +857,21 @@ fn start_tools(
       dim_note(&warning);
     }
     // Inside the sandbox now: the threads meaning search starts are
-    // confined too. The local model is downloaded only where the lock
-    // lets connections to its server through (HTTPS, port 443).
-    let download = ports.as_ref().is_none_or(|p| p.contains(&443));
-    memory.start(download, embedder);
+    // confined too. The local model is downloaded by the session where
+    // the lock lets connections to its server through (HTTPS, port 443),
+    // else by the supervisor, outside the lock, in the background.
+    let direct = ports.as_ref().is_none_or(|p| p.contains(&443));
+    let fetch = match (&supervisor, direct) {
+      (_, true) => chook_core::memory::embed::Fetch::Direct,
+      (Some((client, _)), false) => {
+        let client = Arc::clone(client);
+        chook_core::memory::embed::Fetch::Via(Arc::new(move || {
+          client.lock().expect("supervisor").fetch_model()
+        }))
+      }
+      (None, false) => chook_core::memory::embed::Fetch::Never,
+    };
+    memory.start_with(fetch, embedder);
     Lock::Applied(report)
   } else {
     memory.start(true, embedder);

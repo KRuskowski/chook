@@ -103,6 +103,9 @@ pub struct SessionMemory {
   wake: Arc<(Mutex<bool>, Condvar)>,
   /// Reminders that came up in this session already.
   fired: Fired,
+  /// The local model is being downloaded for this session (said once,
+  /// under the banner).
+  fetching: Mutex<bool>,
 }
 
 impl SessionMemory {
@@ -126,6 +129,7 @@ impl SessionMemory {
       embedder: Mutex::new(None),
       wake: Arc::new((Mutex::new(false), Condvar::new())),
       fired: Fired::default(),
+      fetching: Mutex::new(false),
     }
   }
 
@@ -231,6 +235,21 @@ impl SessionMemory {
   /// missing), or uses `provider` for `embeddings = { provider = .. }`,
   /// and starts the thread that gives facts without a vector one.
   pub fn start(&self, download: bool, provider: Option<Arc<dyn Embedder>>) {
+    let fetch = if download {
+      embed::Fetch::Direct
+    } else {
+      embed::Fetch::Never
+    };
+    self.start_with(fetch, provider);
+  }
+
+  /// [`SessionMemory::start`], getting a missing local model by `fetch`
+  /// (in the background: the session never waits for it).
+  pub fn start_with(
+    &self,
+    fetch: embed::Fetch,
+    provider: Option<Arc<dyn Embedder>>,
+  ) {
     let (Some(memory), Some(dir)) = (&self.memory, &self.dir) else {
       return;
     };
@@ -239,10 +258,13 @@ impl SessionMemory {
       (Embeddings::Provider { .. }, Some(p)) => p,
       (Embeddings::Provider { .. }, None) => return,
       (Embeddings::Local, _) => {
-        let local = Arc::new(embed::LocalEmbedder::new(
+        if !embed::model_present(dir, &embed::LOCAL_MODEL) && fetch.possible() {
+          *self.fetching.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+        let local = Arc::new(embed::LocalEmbedder::with_fetch(
           dir,
           embed::LOCAL_MODEL,
-          download,
+          fetch,
         ));
         let wake = Arc::clone(&self.wake);
         local.start(move || wake_up(&wake));
@@ -442,6 +464,11 @@ impl SessionMemory {
         self.instruction_files.join(", ")
       ));
     }
+    if std::mem::take(
+      &mut *self.fetching.lock().unwrap_or_else(|e| e.into_inner()),
+    ) {
+      parts.push(fetch_notice());
+    }
     (!parts.is_empty()).then(|| parts.join(" · "))
   }
 
@@ -466,6 +493,16 @@ impl SessionMemory {
       self.project.iter().cloned().collect(),
     )
   }
+}
+
+/// Said once, the first time a session gets the local model.
+pub fn fetch_notice() -> String {
+  format!(
+    "meaning search: getting the local model once ({} MB, in the \
+     background; nothing is sent; [memory] embeddings = \"off\" declines \
+     it)",
+    embed::LOCAL_MODEL.total_bytes().div_ceil(1_000_000)
+  )
 }
 
 fn wake_up(wake: &(Mutex<bool>, Condvar)) {
@@ -729,5 +766,39 @@ mod tests {
     assert!(m.prompt(true).is_empty() && m.definitions(true).is_empty());
     assert_eq!(m.off.as_deref(), Some("--no-memory"));
     assert_eq!(m.note(), None);
+  }
+
+  #[test]
+  fn getting_the_model_is_said_once_and_only_when_it_can_be_had() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = canonical(tmp.path());
+    let root = base.join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let data = base.join("data");
+    let local = MemorySettings {
+      embeddings: Embeddings::Local,
+      ..settings()
+    };
+    let open =
+      || SessionMemory::open_in(&local, Some(&base), &root, &root, &data);
+    // It cannot be had: nothing said.
+    let m = open();
+    m.start_with(embed::Fetch::Never, None);
+    assert!(m.note().is_none_or(|n| !n.contains("meaning search")));
+    // Fetched elsewhere (here: never arrives, as no one fetches it).
+    let m = open();
+    m.start_with(embed::Fetch::Via(Arc::new(|| Ok(()))), None);
+    let note = m.note().unwrap();
+    assert!(note.contains("getting the local model once"), "{note}");
+    assert!(note.contains("embeddings = \"off\" declines it"), "{note}");
+    assert!(m.note().is_none_or(|n| !n.contains("meaning search")));
+    // Switched off: no download at all.
+    let off = MemorySettings {
+      embeddings: Embeddings::Off,
+      ..settings()
+    };
+    let m = SessionMemory::open_in(&off, Some(&base), &root, &root, &data);
+    m.start_with(embed::Fetch::Direct, None);
+    assert!(m.note().is_none_or(|n| !n.contains("meaning search")));
   }
 }

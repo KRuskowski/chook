@@ -274,6 +274,13 @@ pub enum Request {
   /// which a locked session may not be able to make itself. It carries
   /// nothing: the supervisor knows its version, the address is fixed.
   CheckUpdate {},
+  /// Starts downloading the local model for meaning search into the
+  /// memory folder (see [`crate::memory::embed::fetch_model`]), in the
+  /// background, for a session whose sandbox keeps it from the
+  /// download's server; the session sees the model appear. It carries
+  /// nothing: the address, the files, their checksums and the folder
+  /// are fixed.
+  FetchModel {},
   Shutdown,
 }
 
@@ -513,6 +520,8 @@ pub enum Reply {
     #[serde(default)]
     latest: Option<crate::updates::Release>,
   },
+  /// `fetch_model`: the download runs (or the model is there).
+  ModelFetching {},
   Bye,
   Error {
     message: String,
@@ -1041,6 +1050,7 @@ impl Supervisor {
         write_instructions(&text, &revision)
       }
       Request::CheckUpdate {} => check_update(),
+      Request::FetchModel {} => fetch_model(),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
@@ -2182,6 +2192,34 @@ fn read_instructions() -> Result<Reply> {
   })
 }
 
+/// The local model for meaning search, for a locked session: downloaded
+/// in a thread of its own (once per supervisor), so the other requests
+/// do not wait for it.
+fn fetch_model() -> Result<Reply> {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  static STARTED: AtomicBool = AtomicBool::new(false);
+  let data =
+    crate::config::data_dir().context("this system has no data folder")?;
+  let dir = crate::memory::dir(&data);
+  let spec = crate::memory::embed::LOCAL_MODEL;
+  if crate::memory::embed::model_present(&dir, &spec)
+    || STARTED.swap(true, Ordering::SeqCst)
+  {
+    return Ok(Reply::ModelFetching {});
+  }
+  std::thread::Builder::new()
+    .name("chook-fetch-model".into())
+    .spawn(move || {
+      if let Err(e) =
+        crate::memory::embed::fetch_model(&dir, &spec, &mut |_, _| {})
+      {
+        crate::trace::event(|| format!("fetching the local model: {e:#}"));
+        STARTED.store(false, Ordering::SeqCst);
+      }
+    })?;
+  Ok(Reply::ModelFetching {})
+}
+
 /// The daily look for a newer release, for a locked session.
 fn check_update() -> Result<Reply> {
   let data =
@@ -2439,6 +2477,15 @@ impl Client {
     }
   }
 
+  /// Has the local model downloaded, in the background (see
+  /// [`Request::FetchModel`]).
+  pub fn fetch_model(&mut self) -> Result<()> {
+    match self.call(&Request::FetchModel {})? {
+      Reply::ModelFetching {} => Ok(()),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Keeps a login; the lines say what was done.
   pub fn save_login(
     &mut self,
@@ -2565,6 +2612,7 @@ mod tests {
         revision: "0-cbf29ce484222325".into(),
       },
       Request::CheckUpdate {},
+      Request::FetchModel {},
       Request::Shutdown,
     ];
     for r in requests {
