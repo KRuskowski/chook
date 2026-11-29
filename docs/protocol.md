@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods and the `memory/*` methods are answered at once, also during a turn.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*` methods and the `instructions/*` methods are answered at once, also during a turn.
 
 ## Methods
 
@@ -77,6 +77,9 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `workspaces/rename` | `{name, new_name}` | Changed; a new short name for any workspace of the project |
 | `workspaces/resume` | `{name, text, model?}` | Changed; a new turn of a finished helper in its workspace, continuing its conversation |
 | `workspaces/prune` | none | `WorkspacePruned`: drops every merged workspace and forgets the dropped ones (ask the user first) |
+| `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
+| `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
+| `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -181,6 +184,39 @@ The JSON Schemas are `workspace-list.json`, `workspace-info.json`, `workspace-pa
 < {"jsonrpc":"2.0","id":6,"result":{"notices":[{"kind":"note","text":"Merged `shop-price`: web into main (af7ffce44d), api into main (3fb0cffe71) (2 files). Its workspace stays until the user drops it (/drop shop-price)."}]}}
 > {"jsonrpc":"2.0","id":8,"method":"workspaces/prune"}
 < {"jsonrpc":"2.0","id":8,"result":{"dropped":["shop-price"],"removed":["shop-price"],"notices":[{"kind":"note","text":"deleted 1 merged workspace"}]}}
+```
+
+## Instruction files
+
+The `instructions/*` methods are for an editor of the instruction files (the desktop app's Instructions panel; `/instructions` in the terminal does the same, see [memory.md](memory.md#editing-them)). They act as the user: no approval is asked, and every save is recorded in the audit log as `edit_instructions`. Without file tools (`--chat`) they fail with `-32000`. With the instruction files switched off (`--no-memory`, `[memory] instructions = false`) they still work; `instructions/list` then says `enabled: false` and why in `off`, and a saved file applies in sessions that use them.
+
+A file is named by its `id` from `instructions/list`: `global` for the user's own `CHOOK.md` next to the config file, or the file's path in the project with `/` (`CHOOK.md`, `.chook/instructions.md`, `src/CHOOK.md`). Only the files the list names can be read and written; any other name is an error.
+
+| Type | Fields |
+| --- | --- |
+| `InstructionsList` | `files: [InstructionFileInfo], enabled, off?, limit` |
+| `InstructionFileInfo` | `id, scope, author, path, exists, size, loaded, editable, not_editable?` |
+| `InstructionsText` | `file: InstructionFileInfo, text, revision` |
+| `InstructionsWritten` | `saved, file: InstructionFileInfo, revision, current?, note?` |
+
+- `files` are in the order the system prompt takes them, the nearest last: the user's file (`scope` `global`, `author` `user`), the project's `CHOOK.md` (`project`; listed also when it is not there yet, so that it can be written), `.chook/instructions.md` (`project`) and the `CHOOK.md` of each folder between the project's top and the folder the session started in (`folder`) when they exist. Project and folder files have `author` `repository`: they are shared with everyone who uses the repository, and the model is told so.
+- `path` is what to show: the user's file with the home folder as `~`, the others relative to the project. `size` is in bytes. `loaded`: the file is in the system prompt, or will be from the next turn on. `limit` is the most bytes a file may have, 32768.
+- `editable` is false, with the reason in `not_editable`, for a file of more than `limit` bytes, one that is not UTF-8, a symbolic link at the place of the user's file, a project file that leads out of the project, and the user's file when the engine cannot reach it (under the sandbox lock without a supervisor, or in a helper).
+- `revision` identifies a file's content (an empty or missing file has the revision of an empty text). `instructions/write` saves `text` (UTF-8, at most `limit` bytes, no NUL) only when the file is still at `revision`; otherwise it writes nothing and answers `saved: false` with the text the file has now in `current` and its `revision`: show both versions, then reload (take `current`) or overwrite (write again with the new `revision`). A missing `revision` is `-32602`. Missing folders (`.chook/`) are created.
+- After a save, `note` says when it takes effect: the system prompt takes the new text from the next turn on (the next `turn/send`), and `status_changed` lists it in `memory.instructions` then.
+- The user's own file lies outside the project. While the engine is locked (Landlock, an AppContainer), the supervisor reads and writes it for the engine: it finds the file itself (no path ever crosses the pipe), refuses a symbolic link there, and on Windows seals the new file again so that a sandboxed process cannot change it.
+
+The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (`instructions/read`), `instructions-text.json`, `instructions-write-params.json` and `instructions-written.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":4,"method":"instructions/list"}
+< {"jsonrpc":"2.0","id":4,"result":{"files":[{"id":"global","scope":"global","author":"user","path":"~/.config/chook/CHOOK.md","exists":true,"size":18,"loaded":true,"editable":true,"not_editable":null},{"id":"CHOOK.md","scope":"project","author":"repository","path":"CHOOK.md","exists":false,"size":0,"loaded":false,"editable":true,"not_editable":null}],"enabled":true,"off":null,"limit":32768}}
+> {"jsonrpc":"2.0","id":5,"method":"instructions/read","params":{"file":"global"}}
+< {"jsonrpc":"2.0","id":5,"result":{"file":{"id":"global",...},"text":"Answer in German.\n","revision":"18-a797329f47539c70"}}
+> {"jsonrpc":"2.0","id":6,"method":"instructions/write","params":{"file":"global","text":"Answer in German.\nKeep it short.\n","revision":"18-a797329f47539c70"}}
+< {"jsonrpc":"2.0","id":6,"result":{"saved":true,"file":{"id":"global",...,"size":33},"revision":"33-6f2f766ff8558754","current":null,"note":"Saved ~/.config/chook/CHOOK.md. chook follows it from your next message."}}
+> {"jsonrpc":"2.0","id":7,"method":"instructions/write","params":{"file":"global","text":"Answer in Dutch.\n","revision":"18-a797329f47539c70"}}
+< {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
 ```
 
 ## Events

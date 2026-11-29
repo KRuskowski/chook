@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "file": {
+      "description": "An [`InstructionFileInfo::id`].",
+      "type": "string"
+    },
+    "revision": {
+      "description": "The revision the text was based on (from `instructions/read`, or\nfrom a conflict's answer to overwrite the change made elsewhere).",
+      "type": "string"
+    },
+    "text": {
+      "description": "The new text: UTF-8, at most [`InstructionsList::limit`] bytes.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "file",
+    "text",
+    "revision"
+  ],
+  "title": "InstructionsWriteParams",
+  "type": "object"
+}

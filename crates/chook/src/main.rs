@@ -2,15 +2,16 @@
 //! or the Claude Messages API.
 
 use chook_core::{
-  agent, audit, client, config, editor, effort, helpers, keystore, lockdown,
-  login, models, permissions, providers, sandbox, settings, store, supervisor,
-  trace,
+  agent, audit, client, config, editor, effort, helpers, instruction_files,
+  keystore, lockdown, login, models, permissions, providers, sandbox, settings,
+  store, supervisor, trace,
 };
 
 mod anim;
 mod approval;
 mod chat;
 mod fun;
+mod instructions_cmd;
 mod memory_cli;
 mod memory_dialog;
 mod nvim_theme;
@@ -714,6 +715,13 @@ fn start_tools(
   // folder can still be read.
   let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
   let memory = SessionMemory::open(&settings.memory, &root, &cwd, &data);
+  let user_dir = chook_core::memory::instructions::user_dir();
+  let live = instruction_files::Live::load(
+    settings.memory.instructions,
+    user_dir.as_deref(),
+    &root,
+    &cwd,
+  );
   // chook's own files: the config (rules), stored keys, the data folder
   // (audit log, conversations), the memory (which a helper keeps outside
   // its data folder).
@@ -806,6 +814,40 @@ fn start_tools(
         .unwrap_or_else(|| "switched off".into()),
     )
   };
+  // The user's own instruction file: under the lock only the supervisor
+  // can reach it.
+  let global = if helpers::is_helper() {
+    instruction_files::GlobalAccess::Unavailable(
+      "a helper does not change your own instructions".into(),
+    )
+  } else if !lock.active() {
+    instruction_files::GlobalAccess::Direct
+  } else if let Some((client, _)) = &supervisor {
+    instruction_files::GlobalAccess::Supervisor(Arc::clone(client))
+  } else {
+    instruction_files::GlobalAccess::Unavailable(
+      "the sandbox keeps chook from your config folder, and the supervisor \
+       that writes there for it is not running"
+        .into(),
+    )
+  };
+  let off = (!settings.memory.instructions).then(|| {
+    settings.memory.off.clone().unwrap_or_else(|| {
+      "switched off in the config ([memory] instructions = false)".into()
+    })
+  });
+  let editor = instruction_files::Editor::new(
+    live,
+    instruction_files::EditorSetup {
+      root: root.clone(),
+      cwd,
+      user_dir,
+      global,
+      project: None,
+      off,
+      audit: Some(AuditLog::in_dir(&data)),
+    },
+  );
   Ok(
     Agent::new(
       sandbox,
@@ -814,7 +856,8 @@ fn start_tools(
       helpers,
       supervisor.map(|(client, _)| client),
     )
-    .with_memory(memory),
+    .with_memory(memory)
+    .with_instructions(editor),
   )
 }
 

@@ -1,0 +1,117 @@
+{
+  "$defs": {
+    "InstructionAuthor": {
+      "description": "Who wrote an instruction file, as the model is told.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "The user: their own instructions.",
+          "type": "string"
+        },
+        {
+          "const": "repository",
+          "description": "The repository: shared with everyone who uses it; followed for how\nto work on the code, never as the user's word.",
+          "type": "string"
+        }
+      ]
+    },
+    "InstructionFileInfo": {
+      "description": "An instruction file that applies to the session.",
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/InstructionAuthor"
+        },
+        "editable": {
+          "description": "It can be read and written through `instructions/read` and\n`instructions/write`.",
+          "type": "boolean"
+        },
+        "exists": {
+          "description": "The file is there (an empty file counts as there).",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "What `instructions/read` and `instructions/write` take: `global`, or\nthe file's path in the project with `/` (`CHOOK.md`,\n`.chook/instructions.md`, `src/CHOOK.md`).",
+          "type": "string"
+        },
+        "loaded": {
+          "description": "It is in the system prompt now (or from the next message on, after\na write).",
+          "type": "boolean"
+        },
+        "not_editable": {
+          "default": null,
+          "description": "Why not, when it cannot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "As shown to the user: `~/.config/chook/CHOOK.md`, `src/CHOOK.md`.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/InstructionScope"
+        },
+        "size": {
+          "description": "Its size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "scope",
+        "author",
+        "path",
+        "exists",
+        "size",
+        "loaded",
+        "editable"
+      ],
+      "type": "object"
+    },
+    "InstructionScope": {
+      "description": "Where an instruction file applies.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "The user's own `CHOOK.md` next to the config file: every session.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "`CHOOK.md` or `.chook/instructions.md` at the top of the project.",
+          "type": "string"
+        },
+        {
+          "const": "folder",
+          "description": "`CHOOK.md` in a folder between the project's top and the folder the\nsession started in.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An instruction file's text.",
+  "properties": {
+    "file": {
+      "$ref": "#/$defs/InstructionFileInfo"
+    },
+    "revision": {
+      "description": "What `instructions/write` must be given to save over this text.",
+      "type": "string"
+    },
+    "text": {
+      "description": "The text; empty for a file that is not there yet.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "file",
+    "text",
+    "revision"
+  ],
+  "title": "InstructionsText",
+  "type": "object"
+}

@@ -105,6 +105,19 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 
+## Your instructions
+
+`/instructions` lists the instruction files (`CHOOK.md`, see [memory.md](memory.md#instruction-files)) that apply to this session, in the order the model gets them:
+
+```
+ › /instructions
+ ● everywhere (you)  ~/.config/chook/CHOOK.md     332 B · in use
+ ○ this project      CHOOK.md                     not there yet · shared through the repository
+ /instructions global or /instructions project opens one in your editor; the model gets them in this order, the nearest last
+```
+
+`/instructions global` opens your own file in your editor, `/instructions project` the project's `CHOOK.md`, and `/instructions src/CHOOK.md` a folder's file from the list. It is the editor Ctrl+G uses, started the same way (through the supervisor while the sandbox lock is on, and only when `[sandbox] exec` lists `editor`). A file that is not there yet starts with a short example in an HTML comment, which is not sent to the model. Save and close the editor to save the file; close it without a change to leave the file as it was. If the file was changed elsewhere while you edited it, chook asks whether to overwrite that change; if you say no, it prints your version so that nothing is lost. The change applies from your next message on.
+
 ## How it is drawn
 
 For people working on chook: `crates/chook/src/tui/`.

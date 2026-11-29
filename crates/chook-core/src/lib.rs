@@ -21,6 +21,7 @@ pub mod effort;
 pub mod engine;
 pub mod events;
 pub mod helpers;
+pub mod instruction_files;
 pub mod keystore;
 pub mod lockdown;
 pub mod login;

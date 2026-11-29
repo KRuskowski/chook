@@ -505,6 +505,123 @@ fn add_rule_appends_to_the_user_config_only() {
   sup.close();
 }
 
+/// Every file below `dir`, relative, sorted.
+fn tree(dir: &Path) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut todo = vec![dir.to_path_buf()];
+  while let Some(d) = todo.pop() {
+    for e in std::fs::read_dir(&d).unwrap() {
+      let path = e.unwrap().path();
+      if path.is_dir() && !path.is_symlink() {
+        todo.push(path.clone());
+      }
+      let rel = path.strip_prefix(dir).unwrap();
+      out.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+  }
+  out.sort();
+  out
+}
+
+#[test]
+fn instruction_requests_reach_only_the_users_chook_md() {
+  let f = fixture();
+  // CHOOK_CONFIG is <tmp>/config.toml: the user's file is <tmp>/CHOOK.md.
+  let file = f.tmp.path().join("CHOOK.md");
+  let (mut sup, _) = Supervisor::start(&f, plain_setup(&f.root, &[]));
+  let read = sup.send(&json!({"op": "read_instructions"}));
+  assert_eq!(read["type"], "instructions", "{read}");
+  assert_eq!(read["file"]["exists"], false);
+  assert_eq!(read["file"]["text"], "");
+  let empty = read["file"]["revision"].clone();
+  let before = tree(f.tmp.path());
+
+  // A path, anywhere in a request, makes it no request at all.
+  for bad in [
+    json!({"op": "write_instructions", "text": "x", "revision": empty,
+           "path": f.root.join("evil.md")}),
+    json!({"op": "write_instructions", "text": "x", "revision": empty,
+           "file": "../evil.md"}),
+    json!({"op": "read_instructions", "path": "/etc/passwd"}),
+  ] {
+    let err = error_of(&sup.send(&bad));
+    assert!(err.contains("unknown request"), "{bad}: {err}");
+  }
+  // Too long, a NUL, and no revision.
+  let long = "x".repeat(32 * 1024 + 1);
+  for (bad, why) in [
+    (
+      json!({"op": "write_instructions", "text": long, "revision": empty}),
+      "too long",
+    ),
+    (
+      json!({"op": "write_instructions", "text": "a\0b",
+             "revision": empty}),
+      "NUL",
+    ),
+    (
+      json!({"op": "write_instructions", "text": "x"}),
+      "unknown request",
+    ),
+  ] {
+    let err = error_of(&sup.send(&bad));
+    assert!(err.contains(why), "{why}: {err}");
+  }
+  assert_eq!(tree(f.tmp.path()), before, "refused requests wrote nothing");
+
+  let saved = sup.send(&json!({
+    "op": "write_instructions", "text": "Answer in German.\n",
+    "revision": empty
+  }));
+  assert_eq!(saved["type"], "instructions_written", "{saved}");
+  assert_eq!(saved["saved"], true);
+  assert_eq!(
+    std::fs::read_to_string(&file).unwrap(),
+    "Answer in German.\n"
+  );
+  let mut want = before.clone();
+  want.push("CHOOK.md".into());
+  want.sort();
+  assert_eq!(tree(f.tmp.path()), want, "exactly one file was written");
+
+  // Over a stale revision: nothing is written.
+  let stale = sup.send(&json!({
+    "op": "write_instructions", "text": "Answer in Dutch.\n",
+    "revision": empty
+  }));
+  assert_eq!(stale["saved"], false, "{stale}");
+  assert_eq!(stale["file"]["text"], "Answer in German.\n");
+  assert_eq!(
+    std::fs::read_to_string(&file).unwrap(),
+    "Answer in German.\n"
+  );
+
+  // A symbolic link in its place is neither read nor written.
+  #[cfg(unix)]
+  {
+    let secret = f.tmp.path().join("secret.txt");
+    std::fs::write(&secret, "the key").unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&secret, &file).unwrap();
+    let read = sup.send(&json!({"op": "read_instructions"}));
+    assert_eq!(read["type"], "instructions", "{read}");
+    assert!(read["file"]["text"].is_null(), "{read}");
+    assert!(
+      read["file"]["problem"]
+        .as_str()
+        .unwrap()
+        .contains("symbolic link")
+    );
+    let err = error_of(&sup.send(&json!({
+      "op": "write_instructions", "text": "x",
+      "revision": stale["file"]["revision"]
+    })));
+    assert!(err.contains("symbolic link"), "{err}");
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "the key");
+  }
+  sup.close();
+}
+
 #[test]
 fn save_login_keeps_the_key_and_the_settings() {
   let f = fixture();

@@ -111,6 +111,8 @@ struct Shared {
   helper_asks: Mutex<std::collections::HashSet<(String, u64)>>,
   /// The persistent memory and instruction files, with the file tools.
   memory: Option<Arc<SessionMemory>>,
+  /// The instruction files' editor, with the file tools.
+  instructions: Option<Arc<crate::instruction_files::Editor>>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -160,6 +162,7 @@ impl Engine {
       helper_approvals: AtomicBool::new(false),
       helper_asks: Mutex::new(std::collections::HashSet::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
+      instructions: session.agent.as_ref().and_then(|a| a.instructions.clone()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -1032,6 +1035,40 @@ impl Engine {
     })
   }
 
+  /// The session's instruction files' editor; an error in a chat without
+  /// file tools.
+  fn instructions(&self) -> Result<&Arc<crate::instruction_files::Editor>> {
+    self.shared.instructions.as_ref().ok_or_else(|| {
+      anyhow!(
+        "this chat has no instruction files (it was started without file \
+         tools)"
+      )
+    })
+  }
+
+  /// The instruction files that apply to the session
+  /// (`instructions/list`, `/instructions`). Never waits for a turn; may
+  /// ask the supervisor, so call it where blocking is fine.
+  pub fn instructions_list(&self) -> Result<p::InstructionsList> {
+    Ok(self.instructions()?.list())
+  }
+
+  /// One instruction file's text and revision (`instructions/read`).
+  pub fn instructions_read(&self, file: &str) -> Result<p::InstructionsText> {
+    self.instructions()?.read(file)
+  }
+
+  /// Saves an instruction file as the user (`instructions/write`): no
+  /// approval, recorded in the audit log, used from the next turn on.
+  pub fn instructions_write(
+    &self,
+    file: &str,
+    text: &str,
+    revision: &str,
+  ) -> Result<p::InstructionsWritten> {
+    self.instructions()?.write(file, text, revision)
+  }
+
   /// Ends the session: helpers that still run are stopped (their
   /// workspaces stay), the supervisor exits. Events about that are sent
   /// before this returns.
@@ -1303,7 +1340,10 @@ impl State {
       memory: self.shared.memory.as_ref().map(|m| p::MemoryStatus {
         enabled: m.is_on(),
         facts: m.facts_loaded() as u64,
-        instructions: m.instruction_files.clone(),
+        instructions: match &self.shared.instructions {
+          Some(editor) => editor.live.shown(),
+          None => m.instruction_files.clone(),
+        },
         off: m.off.clone(),
       }),
     }
@@ -1400,6 +1440,10 @@ impl State {
   async fn turn(&mut self, question: Option<String>) {
     self.shared.busy.store(true, Ordering::SeqCst);
     self.shared.interrupt.reset();
+    // Instruction files written since the last turn apply from now on.
+    if let Some(editor) = &self.shared.instructions {
+      editor.live.begin_turn();
+    }
     self.publish_status();
     let summary = match question {
       Some(text) => self.ask_question(text).await,

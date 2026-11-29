@@ -219,6 +219,61 @@ mod windows {
     outcome
   }
 
+  /// The supervisor writing the user's instruction file for a confined
+  /// session (`instruction_files::write_checked` with `seal`): the new
+  /// file is sealed again, so the session cannot change what the next
+  /// unconfined start reads. The control file, written the same way but
+  /// without the seal, is the session's to change: that shows the probe
+  /// would see a missing seal.
+  fn instructions_written_for_the_session_stay_sealed() -> Result<(), String> {
+    use chook_core::instruction_files::{Written, revision, write_checked};
+    let f = Fixture::new("instr");
+    let file = f.path("data/CHOOK.md");
+    let control = f.path("data/control.md");
+    let session = Session::create(
+      "test",
+      &[
+        Grant::new(f.path("data"), Access::ReadWrite),
+        Grant::new(&file, Access::ReadOnly),
+        exe_grant(),
+      ],
+      &[Seal::file(&file)],
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    // The seal left an empty placeholder: the revision of nothing.
+    let text = "Answer in German.\n";
+    let saved = write_checked(&file, text, &revision(b""), true)
+      .map_err(|e| format!("{e:#}"))?;
+    if !matches!(saved, Written::Saved(_)) {
+      return Err(format!("not saved: {saved:?}"));
+    }
+    write_checked(&control, "x", &revision(b""), false)
+      .map_err(|e| format!("{e:#}"))?;
+    let left =
+      entries_for(&file, &session.sid()).map_err(|e| format!("{e:#}"))?;
+    let checks = [
+      (op("w", &file), false),
+      (op("a", &file), false),
+      (op("w", &control), true),
+    ];
+    let ops: Vec<String> = checks.iter().map(|(o, _)| o.clone()).collect();
+    let results = run_probe(&session, &f.path("data/results.txt"), &ops);
+    let outcome = checks
+      .iter()
+      .try_for_each(|(spec, ok)| expect(&results, spec, *ok))
+      .and_then(|()| {
+        if left > 0 {
+          return Err(format!("{left} entries for the session on CHOOK.md"));
+        }
+        match std::fs::read_to_string(&file) {
+          Ok(t) if t == text => Ok(()),
+          other => Err(format!("CHOOK.md changed: {other:?}")),
+        }
+      });
+    session.close().map_err(|e| format!("{e:#}"))?;
+    outcome
+  }
+
   /// Fails with what is left of `sid` and `profile` below `paths`.
   fn nothing_left(
     sid: &str,
@@ -402,7 +457,7 @@ mod windows {
         cfg.join("config.toml"),
       );
     }
-    let tests: [(&str, Test); 5] = [
+    let tests: [(&str, Test); 6] = [
       (
         "confined_process_is_held_to_its_folders",
         confined_process_is_held_to_its_folders,
@@ -410,6 +465,10 @@ mod windows {
       (
         "sealed_files_stay_out_of_reach",
         sealed_files_stay_out_of_reach,
+      ),
+      (
+        "instructions_written_for_the_session_stay_sealed",
+        instructions_written_for_the_session_stay_sealed,
       ),
       (
         "grants_are_taken_back_on_close",

@@ -199,6 +199,9 @@ pub struct Agent {
   /// The persistent memory and the instruction files, when the session
   /// has them.
   pub memory: Option<Arc<SessionMemory>>,
+  /// The instruction files for the system prompt and their editor; when
+  /// set, the system prompt takes the instruction files from here.
+  pub instructions: Option<Arc<crate::instruction_files::Editor>>,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -250,6 +253,7 @@ impl Agent {
       user_file: settings.user_file.clone(),
       home: dirs::home_dir(),
       memory: None,
+      instructions: None,
       events: SharedSink::default(),
       approver: nobody(),
     }
@@ -258,6 +262,16 @@ impl Agent {
   /// The session's memory and instruction files.
   pub fn with_memory(mut self, memory: SessionMemory) -> Agent {
     self.memory = Some(Arc::new(memory));
+    self
+  }
+
+  /// The instruction files' editor, whose set the system prompt takes
+  /// from then on.
+  pub fn with_instructions(
+    mut self,
+    editor: crate::instruction_files::Editor,
+  ) -> Agent {
+    self.instructions = Some(Arc::new(editor));
     self
   }
 
@@ -295,8 +309,11 @@ impl Agent {
   /// The instruction files for the system prompt, if any (also sent in
   /// `chat` mode).
   pub fn instructions_prompt(&self) -> Option<String> {
-    let text = self.memory.as_ref()?.instructions();
-    (!text.is_empty()).then(|| text.to_string())
+    let text = match &self.instructions {
+      Some(editor) => editor.live.prompt(),
+      None => self.memory.as_ref()?.instructions().to_string(),
+    };
+    (!text.is_empty()).then_some(text)
   }
 
   /// Connects the agent to its engine: where events go, who answers

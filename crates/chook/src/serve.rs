@@ -693,6 +693,23 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         )
       }
     }),
+    // They may ask the supervisor (the user's own file), which blocks.
+    method::INSTRUCTIONS_LIST => {
+      off_thread(engine, |e| e.instructions_list().map_err(failed))
+    }
+    method::INSTRUCTIONS_READ => with_params!(p::InstructionsFileParams, |p| {
+      off_thread(engine, move |e| {
+        e.instructions_read(&p.file).map_err(failed)
+      })
+    }),
+    method::INSTRUCTIONS_WRITE => {
+      with_params!(p::InstructionsWriteParams, |p| {
+        off_thread(engine, move |e| {
+          e.instructions_write(&p.file, &p.text, &p.revision)
+            .map_err(failed)
+        })
+      })
+    }
     other => ready(Err(rpc_error(
       error_code::METHOD_NOT_FOUND,
       format!("no method `{other}`"),

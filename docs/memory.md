@@ -15,9 +15,21 @@ Both are on by default whenever chook works with your files (not in a plain `--c
 | `CHOOK.md` and `.chook/instructions.md` at the top of the project folder | whoever controls the repository | sessions in that project |
 | `CHOOK.md` in a folder between the project folder and the folder you started chook in | the repository | sessions started there |
 
-They go into the system prompt in that order, so the nearest file comes last. Files from the repository are marked as such: the model is told to follow them for how to work on the code, but that they come from the repository rather than from you, cannot grant permissions and cannot override you. Each file is read up to 32 KiB, all together up to 96 KiB.
+They go into the system prompt in that order, so the nearest file comes last. Files from the repository are marked as such: the model is told to follow them for how to work on the code, but that they come from the repository rather than from you, cannot grant permissions and cannot override you. Each file is read up to 32 KiB, all together up to 96 KiB. HTML comments (`<!-- ... -->`) are notes for people and are not sent to the model, except inside code (between backticks or in a fenced block); a file with nothing but comments counts as empty.
 
 The files are also sent in `chat` mode. `[memory] instructions = false` switches them off.
+
+### Editing them
+
+You can open them in any editor, or let chook do it:
+
+- **In the terminal**, `/instructions` lists the files that apply to the session, where each applies, whether it is there and in use, and which come from the repository. `/instructions global` opens your own file in your editor (`$VISUAL` or `$EDITOR`, as Ctrl+G does), `/instructions project` the project's `CHOOK.md`; a folder's file is opened by its path (`/instructions src/CHOOK.md`). A file that is not there yet starts with a short example inside a comment. When you save and close the editor, chook saves the file; when it was changed elsewhere while you edited it, chook asks before it overwrites that change. See [tui.md](tui.md#your-instructions).
+- **In the desktop app**, the Instructions panel (the app's menu, the button at the top of the memory panel, or "Tell chook how you like to work" on the start page) edits them right beside the conversation, with a preview of the formatted text.
+- **Programs** use the `instructions/*` methods of `chook serve` (see [protocol.md](protocol.md#instruction-files)).
+
+A change takes effect with your next message: chook reads the saved file into the system prompt of the next turn, also in a conversation that is already running. Saving is your own action, so nothing asks first, but every save is recorded in the audit log (`edit_instructions`). A file of more than 32 KiB, a file that is not UTF-8 text, and a symbolic link at the place of your own file cannot be edited this way (open them in your editor instead). A project file that is a symbolic link to another file in the project is followed; one that leads out of the project is refused.
+
+While the sandbox lock is on, chook itself cannot reach your config folder, where your own `CHOOK.md` lies (on Linux Landlock hides it; on Windows the file is sealed, so that a sandboxed chook cannot change what the next chook without the sandbox reads). chook's supervisor, the small helper process that also starts your editor and saves logins, reads and writes that one file for it: it finds the file itself, takes no path, refuses a symbolic link there, takes at most 32 KiB of text, saves only over the version you edited, and on Windows seals the new file again. The model has no tool for any of this; only you, through `/instructions`, the desktop app or a program speaking the protocol, can save an instruction file.
 
 ## Remembered facts
 
