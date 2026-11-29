@@ -272,11 +272,29 @@ pub mod method {
   /// [`crate::InstructionsWriteParams`] → [`crate::InstructionsWritten`]:
   /// saves an instruction file, unless it changed since its revision.
   pub const INSTRUCTIONS_WRITE: &str = "instructions/write";
+  /// No params → [`crate::McpList`]: the MCP servers of the session,
+  /// their state, tools and prompts.
+  pub const MCP_LIST: &str = "mcp/list";
+  /// [`crate::McpServerParams`] → [`crate::Changed`]: the user approves a
+  /// server of the project's `.mcp.json` for this project, and it starts.
+  /// Only for the user's own word: the client shows
+  /// [`crate::McpServerInfo::approval`] first.
+  pub const MCP_APPROVE: &str = "mcp/approve";
+  /// [`crate::McpEnableParams`] → [`crate::Changed`]: switches a server
+  /// on or off in this project (kept for later sessions).
+  pub const MCP_ENABLE: &str = "mcp/enable";
+  /// [`crate::McpServerParams`] → [`crate::Changed`]: starts a server
+  /// again (after a crash, say).
+  pub const MCP_RESTART: &str = "mcp/restart";
+  /// [`crate::McpPromptParams`] → [`crate::McpPromptText`]: a server's
+  /// prompt with its arguments filled in, as the text of a message the
+  /// client can send.
+  pub const MCP_PROMPT: &str = "mcp/prompt";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 41] = [
+  pub const ALL: [&str; 46] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -318,6 +336,11 @@ pub mod method {
     INSTRUCTIONS_LIST,
     INSTRUCTIONS_READ,
     INSTRUCTIONS_WRITE,
+    MCP_LIST,
+    MCP_APPROVE,
+    MCP_ENABLE,
+    MCP_RESTART,
+    MCP_PROMPT,
   ];
 }
 
@@ -868,6 +891,9 @@ pub enum Event {
     current: String,
     url: String,
   },
+  /// An MCP server's state, tools or prompts changed (it started, is
+  /// ready, failed, was approved or switched off).
+  McpServer(McpServerInfo),
   /// Something went wrong outside a turn.
   Error { message: String },
 }
@@ -1454,6 +1480,145 @@ pub struct HelperRenameParams {
   /// Lower-case letters, digits and dashes, starting with a letter, at
   /// most 24 characters; not used by another helper of the session.
   pub new_name: String,
+}
+
+// MCP servers.
+
+/// Where an MCP server stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McpState {
+  /// A server of the project's `.mcp.json` that waits for the user's
+  /// approval; it does not run.
+  NeedsApproval,
+  /// Switched off (`enabled = false`, or in this project).
+  Off,
+  /// Being started or connected to.
+  Starting,
+  /// Its tools are offered to the model.
+  Ready,
+  /// It could not be started, or it ended; `detail` says why.
+  Failed,
+}
+
+/// One MCP server of the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpServerInfo {
+  pub name: String,
+  /// `user` (the user's config) or `project` (the project's `.mcp.json`).
+  pub origin: String,
+  /// `stdio` (a program chook starts) or `http`.
+  pub transport: String,
+  /// The exact command line, or the address.
+  pub command: String,
+  /// What approving a project server lets it do (the command, the folder,
+  /// the environment variables it gets), for the client to show.
+  #[serde(default)]
+  pub approval: Option<String>,
+  pub state: McpState,
+  /// Why it is off or failed; for a running server its name and version.
+  #[serde(default)]
+  pub detail: Option<String>,
+  /// How it is fenced in, e.g. `Landlock (ABI 7): ...` or `not confined
+  /// (...)`.
+  #[serde(default)]
+  pub confinement: Option<String>,
+  /// The MCP version it speaks, e.g. `2026-07-28`.
+  #[serde(default)]
+  pub protocol: Option<String>,
+  /// On in this project (not switched off).
+  pub enabled: bool,
+  /// For project servers: the user approved this definition.
+  pub approved: bool,
+  #[serde(default)]
+  pub tools: Vec<McpToolInfo>,
+  /// How many resources it lists.
+  #[serde(default)]
+  pub resources: u32,
+  #[serde(default)]
+  pub prompts: Vec<McpPromptInfo>,
+}
+
+/// A tool of an MCP server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpToolInfo {
+  /// The server's name for it.
+  pub name: String,
+  /// The name the model calls it by (`mcp__<server>__<tool>`), which
+  /// tool lines carry as `tool`.
+  pub model_name: String,
+  #[serde(default)]
+  pub title: Option<String>,
+  #[serde(default)]
+  pub description: String,
+  /// Marked read-only by a server whose marks chook believes: allowed
+  /// without asking in `auto-edit`.
+  pub read_only: bool,
+}
+
+/// A prompt of an MCP server (in the terminal `/mcp:<server>:<prompt>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptInfo {
+  pub name: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub arguments: Vec<McpPromptArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptArg {
+  pub name: String,
+  #[serde(default)]
+  pub description: String,
+  pub required: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpList {
+  pub servers: Vec<McpServerInfo>,
+  /// Servers that could not be used, one line each (a bad entry in
+  /// `.mcp.json`, say).
+  #[serde(default)]
+  pub problems: Vec<String>,
+  /// Why there are no MCP servers at all, if there are none.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpServerParams {
+  pub server: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpEnableParams {
+  pub server: String,
+  pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptParams {
+  pub server: String,
+  pub prompt: String,
+  /// The prompt's arguments by name.
+  #[serde(default)]
+  pub arguments: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct McpPromptText {
+  pub text: String,
 }
 
 // Workspaces.
@@ -2193,6 +2358,11 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<InstructionsWriteParams>(),
     ),
     ("instructions-written.json", one::<InstructionsWritten>()),
+    ("mcp-list.json", one::<McpList>()),
+    ("mcp-server-params.json", one::<McpServerParams>()),
+    ("mcp-enable-params.json", one::<McpEnableParams>()),
+    ("mcp-prompt-params.json", one::<McpPromptParams>()),
+    ("mcp-prompt-text.json", one::<McpPromptText>()),
   ]
 }
 

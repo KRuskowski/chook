@@ -3,8 +3,9 @@
 //!
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
 //! `edit`, `spawn`, `merge`, `exec` (programs started on the user's
-//! behalf, such as the editor), `memory` (the persistent memory's tools)
-//! and `net` (reserved for a future web tool).
+//! behalf, such as the editor), `memory` (the persistent memory's tools),
+//! `mcp` (the tools of MCP servers) and `net` (reserved for a future web
+//! tool).
 //! The session's *mode* ([`Mode`]) gives every class a default policy
 //! (allow, ask or deny); *rules* override it for a whole class or for
 //! paths matching a glob.
@@ -18,7 +19,9 @@
 //! the canonical path the sandbox resolved (links followed), never against
 //! what the model wrote. For `spawn` and `merge` the glob is matched
 //! against the helper's name, for `exec` against the program (`editor`),
-//! for `memory` against `read` or `write` (what the memory tool does).
+//! for `memory` against `read` or `write` (what the memory tool does),
+//! for `mcp` against `<server>:<tool>` (a glob without `:` names servers:
+//! `mcp:github` is every tool of `github`).
 //!
 //! How a call is decided ([`Permissions::decide`]):
 //!
@@ -60,6 +63,8 @@ pub enum Class {
   /// The memory tools: `recall` and `memory_get` read, `remember`,
   /// `link_memories`, `forget_memory` and `supersede_memory` write.
   Memory,
+  /// The tools of MCP servers, by `<server>:<tool>`.
+  Mcp,
   /// Reserved for a future web tool.
   Net,
 }
@@ -69,7 +74,7 @@ pub const MEMORY_READ: &str = "read";
 pub const MEMORY_WRITE: &str = "write";
 
 impl Class {
-  pub const ALL: [Class; 8] = [
+  pub const ALL: [Class; 9] = [
     Class::Read,
     Class::Write,
     Class::Edit,
@@ -77,6 +82,7 @@ impl Class {
     Class::Merge,
     Class::Exec,
     Class::Memory,
+    Class::Mcp,
     Class::Net,
   ];
 
@@ -89,6 +95,7 @@ impl Class {
       Class::Merge => "merge",
       Class::Exec => "exec",
       Class::Memory => "memory",
+      Class::Mcp => "mcp",
       Class::Net => "net",
     }
   }
@@ -107,6 +114,7 @@ impl Class {
       "spawn_agent" | "message_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
       name if crate::memory::tools::is_memory_tool(name) => Some(Class::Memory),
+      name if crate::mcp::is_tool(name) => Some(Class::Mcp),
       _ => None,
     }
   }
@@ -126,6 +134,7 @@ impl Class {
       Class::Merge => "request_merge (merging a helper's work)",
       Class::Exec => "programs chook starts for you (the editor)",
       Class::Memory => "the memory tools (memory:read, memory:write)",
+      Class::Mcp => "the tools of MCP servers (mcp:<server>:<tool>)",
       Class::Net => "reserved for a future web tool",
     }
   }
@@ -281,6 +290,23 @@ impl Mode {
       (Mode::AutoEdit, Class::Write | Class::Edit) if outside => Ask,
       (Mode::AutoEdit, Class::Write | Class::Edit) => Allow,
       (Mode::AutoEdit, _) => Ask,
+    }
+  }
+
+  /// The policy for a call of an MCP tool when no rule matches:
+  /// `read_only` is a tool the server marks read-only (and whose marks
+  /// chook believes). Such tools run without asking in `auto-edit` and
+  /// ask in `plan`; every other tool asks, except in `yolo`, and is not
+  /// offered in `plan` and `chat`.
+  pub fn mcp_policy(self, read_only: bool) -> Policy {
+    match (self, read_only) {
+      (Mode::Chat, _) => Policy::Deny,
+      (Mode::Plan, true) => Policy::Ask,
+      (Mode::Plan, false) => Policy::Deny,
+      (Mode::Ask, _) => Policy::Ask,
+      (Mode::AutoEdit, true) => Policy::Allow,
+      (Mode::AutoEdit, false) => Policy::Ask,
+      (Mode::Yolo, _) => Policy::Allow,
     }
   }
 
@@ -446,6 +472,14 @@ impl Rule {
       // `merge:*@api` matches the repository part of a helper with
       // several repositories (`fix-x@api`); a glob without `@` matches the
       // helper's name only.
+      (Pattern::Name(m), Subject::Mcp { name, .. }) => {
+        // `mcp:github` is every tool of the server.
+        if self.glob.as_deref().is_some_and(|g| g.contains(':')) {
+          m.is_match(name)
+        } else {
+          m.is_match(name.split(':').next().unwrap_or(name))
+        }
+      }
       (Pattern::Name(m), Subject::Name(name)) => {
         let glob_has = self.glob.as_deref().is_some_and(|g| g.contains('@'));
         glob_has == name.contains('@') && m.is_match(name)
@@ -493,6 +527,9 @@ pub enum Subject<'a> {
   Path { rel: Option<&'a str>, abs: &'a Path },
   /// A helper or program name.
   Name(&'a str),
+  /// An MCP tool: `<server>:<tool>`, and whether the server marks it
+  /// read-only (for the mode's default).
+  Mcp { name: &'a str, read_only: bool },
 }
 
 impl Subject<'_> {
@@ -592,6 +629,12 @@ pub fn parse_rule(
     if glob.contains('/') || glob.contains('\\') {
       return err(format!(
         "`{class_name}` rules match names, not paths (got `{glob}`)"
+      ));
+    }
+    if class == Class::Mcp && glob.matches(':').count() > 1 {
+      return err(format!(
+        "`mcp` rules are `mcp`, `mcp:<server>` or `mcp:<server>:<tool>` (got \
+         `mcp:{glob}`)"
       ));
     }
     // `<helper>@<repository>`, for helpers with several repositories.
@@ -849,6 +892,10 @@ impl Permissions {
       (Class::Memory, Subject::Name(MEMORY_WRITE)) => {
         mode.memory_write_policy()
       }
+      (Class::Mcp, Subject::Mcp { read_only, .. }) => {
+        mode.mcp_policy(*read_only)
+      }
+      (Class::Mcp, _) => mode.mcp_policy(false),
       _ => mode.default_policy(class, subject.outside()),
     };
     Verdict {

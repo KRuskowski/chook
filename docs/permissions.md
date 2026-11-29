@@ -42,8 +42,10 @@ Choose the mode:
 | `memory:read` | deny | allow | allow | allow | allow |
 | `memory:write` | deny | deny | allow | allow | allow |
 | `net` | deny | deny | ask | ask | allow |
+| `mcp` (a tool marked read-only) | deny | ask | ask | allow | allow |
+| `mcp` (any other tool) | deny | deny | ask | ask | allow |
 
-For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
+For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
 
 ## Classes
 
@@ -56,6 +58,7 @@ For files in an extra folder of `[sandbox]` (outside the project), `ask` mode al
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
 | `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |
 | `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
+| `mcp` | the tools of [MCP servers](mcp.md) (`mcp__<server>__<tool>`), and `mcp_read_resource` and `mcp_list_resources` (as `<server>:read_resource`) | `<server>:<tool>`; a glob without `:` names servers (`mcp:github` is every tool of `github`) |
 | `net` | reserved for a future web tool; accepted in rules, used by nothing yet | (the host, later) |
 
 ## Rules
@@ -70,7 +73,7 @@ ask = ["write", "edit:Cargo.toml"]
 deny = ["read:secrets", "edit:Cargo.lock", "read:~/notes/private/**"]
 ```
 
-A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether.
+A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether. `mcp` rules are `mcp`, `mcp:<server>` or `mcp:<server>:<tool>`, with globs in both parts: `allow = ["mcp:github:get_*"]`, `deny = ["mcp:*:delete_*"]`.
 
 Path globs:
 
@@ -87,7 +90,7 @@ A `deny` rule for reading also keeps the files out of `list_files` and `search`.
 Mistakes in a rule are reported with the file and line, with a suggestion for typos:
 
 ```
-error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, exec, memory, net
+error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, exec, memory, mcp, net
 ```
 
 ## Where rules come from, and which one wins
@@ -117,7 +120,10 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `[sandbox] exec` with fewer programs, and `network = "provider"`;
 - `[memory] enabled = false`;
 - `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings));
-- `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator)).
+- `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator));
+- `[mcp] enabled = false`, which starts no MCP servers in the project ([mcp.md](mcp.md)).
+
+A project's MCP servers come from its `.mcp.json`, not from this file, and run only after you approve them ([mcp.md](mcp.md#a-projects-servers-mcpjson)).
 
 Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, names in `instruction_files` that your list does not have, `user_instruction_files`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
@@ -209,7 +215,7 @@ On Windows the AppContainer gets the whole network or none, so `network = "provi
 
 ### What the sandbox does not cover
 
-- **Programs.** There is no tool that runs commands. Landlock (on Windows, the job object) forbids starting programs; the few things chook starts for you go through the supervisor (below).
+- **Programs.** There is no tool that runs commands. Landlock (on Windows, the job object) forbids starting programs; the few things chook starts for you go through the supervisor (below), and MCP servers through the MCP host, which fences each stdio server in on its own ([mcp.md](mcp.md#the-sandbox)).
 - **Unix sockets.** Name lookups through systemd-resolved and the Wayland clipboard need them; the file tools cannot open sockets anyway.
 - **UDP**, see above.
 - **What came before the lock.** The config file and the API key are read, and a `key_cmd` is run, before the lock goes on (on Windows, by the chook outside the AppContainer).
@@ -231,6 +237,8 @@ A locked chook cannot write its config folder or start programs. So that this do
 
 It also runs git and the [helper agents](subagents.md), in a git repository. The supervisor never runs a shell or a command made from the model's text, accepts nothing but these fixed requests, and finds your config file and key store itself; the locked chook cannot point it anywhere else.
 
+MCP servers have a host of their own, `chook __mcp-host`, started before the lock like the supervisor and given the server definitions then. It starts, stops and talks to those servers only, by name; it takes no program or address from the session ([mcp.md](mcp.md#the-sandbox)).
+
 The supervisor starts whenever the file tools and the Landlock lock (on Windows, the AppContainer) are on, and in a git repository for the helpers. Without the lock chook does these things itself.
 
 ## The audit log
@@ -240,4 +248,5 @@ Every tool call is appended to `audit.log` in chook's data folder, one JSON line
 ```json
 {"time":"2026-11-27T14:39:01.635Z","tool":"read_file","paths":["private/plan.txt"],"outcome":"denied","bytes":0,"detail":"Not allowed: ...","decision":"deny","rule":"deny read:private","source":"user /home/me/.config/chook/config.toml:2"}
 {"time":"2026-11-27T14:40:12.101Z","tool":"edit_file","paths":["src/parse.rs"],"outcome":"approved","bytes":2210,"decision":"ask","source":"mode ask (command line)","answer":"s"}
+{"time":"2026-11-29T10:02:44.318Z","tool":"mcp__github__create_issue","paths":["github:create_issue"],"outcome":"approved","bytes":0,"decision":"ask","source":"mode auto-edit (built-in default)","answer":"y"}
 ```

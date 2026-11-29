@@ -44,7 +44,9 @@ In `plan` mode only the first three are offered. In a git repository the model c
 
 The model also gets the [memory](memory.md) tools (`remember`, `recall` and others) for facts that last between conversations, and the system prompt carries your `CHOOK.md` instruction files and an index of what is remembered. In `plan` mode the memory can be read but not changed.
 
-There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, changes files and explains; you run what needs running.
+With [MCP servers](mcp.md) set up (in your config, or approved from the project's `.mcp.json`), the model also gets their tools, named `mcp__<server>__<tool>`: a GitHub server's issues, a database's queries, a documentation search. Their calls are decided under the permission class `mcp`: in `auto-edit` a tool the server marks read-only runs without asking and every other one asks; each stdio server runs in a fence of its own on Linux.
+
+There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook's own tools. It reads, changes files and explains; you run what needs running. MCP servers are the exception you choose: what their tools do (and whether they reach the network) is up to the servers you set up.
 
 Each call shows up as a line that is animated while it runs and then says how it ended: the bullet turns green when the call worked, red when it was refused or failed, and grey when it was not carried out, with a short result underneath:
 
@@ -146,6 +148,7 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 - `/memory` shows what chook remembers: browse by region, search, look at a fact, forget it, move it or change its importance ([memory.md](memory.md)).
 - Ctrl+G opens what you are typing in your text editor (`$VISUAL`, else `$EDITOR`, else `vi`; `notepad` on Windows). Save and close it, check the text, then press Enter to send. `[sandbox] exec = []` switches this off.
 - `/attach`, `/detach`, `@path` and `/screenshot` attach files and screenshots to the next message (see [Images, PDFs and files](#images-pdfs-and-files)).
+- `/mcp` lists the MCP servers with their state and tools, approves a project's, switches one off or on, restarts one; `/mcp:SERVER:PROMPT` sends a server's prompt ([mcp.md](mcp.md#in-the-chat)).
 
 ## Options
 

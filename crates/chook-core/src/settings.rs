@@ -115,6 +115,10 @@ pub struct Settings {
   /// `[workspace]` of the project config: the repositories of the
   /// project, as written, and the order they are merged in.
   pub workspace: WorkspaceSettings,
+  /// MCP servers at all (`[mcp] enabled`); a project may switch them off.
+  pub mcp: bool,
+  /// Why they are off, when they are.
+  pub mcp_off: Option<String>,
 }
 
 /// `[workspace]` of a project config (see [`crate::workspace::repo_set`]).
@@ -176,6 +180,13 @@ struct ProjectFile {
   helpers: ProjectHelpers,
   #[serde(default)]
   workspace: ProjectWorkspace,
+  #[serde(default)]
+  mcp: ProjectMcp,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectMcp {
+  enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -221,6 +232,7 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("memory", &["enabled", "instruction_files"]),
   ("helpers", &["orchestrate"]),
   ("workspace", &["repos", "order"]),
+  ("mcp", &["enabled"]),
 ];
 
 fn line_of(text: &str, pos: usize) -> usize {
@@ -240,6 +252,7 @@ struct Project {
   instruction_files: Option<Vec<String>>,
   orchestrate: Option<bool>,
   workspace: ProjectWorkspace,
+  mcp: Option<bool>,
   ignored: Vec<String>,
 }
 
@@ -335,6 +348,7 @@ fn parse_project(
     instruction_files: typed.memory.instruction_files,
     orchestrate: typed.helpers.orchestrate,
     workspace: typed.workspace,
+    mcp: typed.mcp.enabled,
     ignored,
   })
 }
@@ -430,6 +444,9 @@ pub fn resolve(
     off: (!orchestrate).then(|| "[helpers] orchestrate = false".to_string()),
   };
 
+  let mut mcp = user.mcp.as_ref().and_then(|m| m.enabled).unwrap_or(true);
+  let mut mcp_off = (!mcp).then(|| "[mcp] enabled = false".to_string());
+
   // The project config: only what tightens.
   let mut ignored = Vec::new();
   let mut project_file = None;
@@ -516,6 +533,17 @@ pub fn resolve(
       }
       memory.sources.names.retain(|n| names.contains(n));
     }
+    match project.mcp {
+      Some(false) if mcp => {
+        mcp = false;
+        mcp_off = Some(format!(
+          "[mcp] enabled = false in {}",
+          project.file.display()
+        ));
+      }
+      Some(true) if !mcp => ignored.push("mcp.enabled = true".to_string()),
+      _ => {}
+    }
     match project.orchestrate {
       Some(false) if helpers.orchestrate => {
         helpers.orchestrate = false;
@@ -575,6 +603,8 @@ pub fn resolve(
     memory,
     helpers,
     workspace,
+    mcp,
+    mcp_off,
   })
 }
 

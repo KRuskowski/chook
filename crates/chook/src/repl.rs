@@ -187,6 +187,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "what chook remembers: browse, search, forget (see docs/memory.md)",
   ),
   (
+    "/mcp",
+    "[NAME]",
+    "MCP servers: their state, tools and prompts; approve a project's, \
+     switch one off or on, restart it (/mcp:SERVER:PROMPT runs a prompt)",
+  ),
+  (
     "/instructions",
     "[global|project]",
     "your standing instructions (CHOOK.md): which apply here; with an \
@@ -380,6 +386,10 @@ enum Command {
   /// `/instructions [global|project]`: the instruction files, or one in
   /// the editor.
   Instructions(Option<String>),
+  /// `/mcp [NAME]`: the MCP servers, or one of them.
+  Mcp(Option<String>),
+  /// `/mcp:SERVER:PROMPT ARGS`: a server's prompt as the next message.
+  McpPrompt(String, String, String),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -547,6 +557,27 @@ fn parse_command(text: &str) -> Input {
       }
     }
     "/mode" => Input::Command(Command::Mode(arg)),
+    "/mcp" => match arg {
+      Some(a) if a.contains(char::is_whitespace) => {
+        Input::Invalid("use /mcp, or /mcp NAME with a server's name".into())
+      }
+      arg => Input::Command(Command::Mcp(arg)),
+    },
+    prompt if prompt.starts_with("/mcp:") => {
+      match prompt["/mcp:".len()..].split_once(':') {
+        Some((server, name)) if !server.is_empty() && !name.is_empty() => {
+          Input::Command(Command::McpPrompt(
+            server.to_string(),
+            name.to_string(),
+            arg.unwrap_or_default(),
+          ))
+        }
+        _ => Input::Invalid(
+          "use /mcp:SERVER:PROMPT [ARGUMENTS] (see /mcp for the prompts)"
+            .into(),
+        ),
+      }
+    }
     "/permissions" => plain(Command::Permissions),
     "/memory" => Input::Command(Command::Memory(arg)),
     "/instructions" => match arg {
@@ -678,6 +709,16 @@ fn complete_input(
 
 fn styled(style: Style, text: impl Display) {
   ui::eline(style, &text.to_string());
+}
+
+/// [`note`], for the dialogs.
+pub(crate) fn note_line(text: &str) {
+  note(text);
+}
+
+/// [`warn`], for the dialogs.
+pub(crate) fn warn_line(text: &str) {
+  warn(text);
 }
 
 fn note(text: impl Display) {
@@ -1149,6 +1190,7 @@ impl Repl {
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
+      | Event::McpServer(_)
       | Event::TurnFinished(_) => Ok(()),
     };
     if let Err(e) = result {
@@ -1471,6 +1513,11 @@ impl Repl {
         Asked::Partial | Asked::Nothing => {}
       },
       Input::Command(Command::Exit) => return false,
+      Input::Command(Command::McpPrompt(server, prompt, args)) => {
+        if let Some(text) = self.mcp_prompt(&server, &prompt, &args) {
+          return Box::pin(self.handle(Input::Text(text))).await;
+        }
+      }
       Input::Command(command) => self.command(command).await,
       Input::Invalid(msg) => warn(msg),
     }
@@ -1808,6 +1855,8 @@ impl Repl {
       Command::Nick(name, new) => self.nick(&name, &new),
       Command::Memory(words) => self.memory(words),
       Command::Instructions(arg) => self.instructions(arg).await,
+      Command::Mcp(name) => self.mcp(name),
+      Command::McpPrompt(..) => {}
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -2088,6 +2137,65 @@ impl Repl {
         .map(|r| r.map_err(anyhow::Error::from))
     };
     crate::memory_dialog::run(&engine, words, Some(&mut pick));
+  }
+
+  /// `/mcp [NAME]` (see [`crate::mcp_dialog`]).
+  fn mcp(&mut self, name: Option<String>) {
+    let engine = self.engine.clone();
+    if self.tui.is_none() {
+      return crate::mcp_dialog::run(&engine, name, None);
+    }
+    let mut pick = |picker: Picker| {
+      self
+        .with_tui(|tui, hooks| tui.pick(picker, &mut || None, hooks))
+        .map(|r| r.map_err(anyhow::Error::from))
+    };
+    crate::mcp_dialog::run(&engine, name, Some(&mut pick));
+  }
+
+  /// `/mcp:SERVER:PROMPT ARGS`: the prompt's text, to send as a message;
+  /// `None` after saying why not.
+  fn mcp_prompt(
+    &mut self,
+    server: &str,
+    prompt: &str,
+    args: &str,
+  ) -> Option<String> {
+    let list = self.engine.mcp_list();
+    let Some(s) = list.servers.iter().find(|s| s.name == server) else {
+      warn(format!("there is no MCP server `{server}` (see /mcp)"));
+      return None;
+    };
+    let Some(p) = s.prompts.iter().find(|p| p.name == prompt) else {
+      let names: Vec<&str> =
+        s.prompts.iter().map(|p| p.name.as_str()).collect();
+      warn(format!(
+        "{server} has no prompt `{prompt}`{}",
+        if names.is_empty() {
+          String::new()
+        } else {
+          format!("; it has {}", names.join(", "))
+        }
+      ));
+      return None;
+    };
+    let arguments = match crate::mcp_dialog::prompt_arguments(p, args) {
+      Ok(a) => a,
+      Err(e) => {
+        warn(e);
+        return None;
+      }
+    };
+    let engine = self.engine.clone();
+    match tokio::task::block_in_place(|| {
+      engine.mcp_prompt(server, prompt, &arguments)
+    }) {
+      Ok(text) => Some(text),
+      Err(e) => {
+        print_error(&e);
+        None
+      }
+    }
   }
 
   /// `/instructions`: the instruction files that apply; with an argument,

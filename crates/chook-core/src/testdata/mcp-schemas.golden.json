@@ -1,0 +1,201 @@
+{
+  "all_of_parts": {
+    "properties": {
+      "a": {
+        "type": "string"
+      },
+      "b": {
+        "description": "(more than 0)",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "a"
+    ],
+    "type": "object"
+  },
+  "array_without_items": {
+    "properties": {
+      "tags": {
+        "description": "Tags to set",
+        "items": {},
+        "type": "array"
+      }
+    },
+    "type": "object"
+  },
+  "const_type_list_bad_required": {
+    "properties": {
+      "mode": {
+        "enum": [
+          "fast"
+        ],
+        "type": "string"
+      },
+      "n": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "required": [
+      "mode"
+    ],
+    "type": "object"
+  },
+  "draft04_tuple_and_exclusive": {
+    "properties": {
+      "n": {
+        "minimum": 0,
+        "type": "number"
+      },
+      "point": {
+        "items": {
+          "type": "number"
+        },
+        "type": "array"
+      }
+    },
+    "type": "object"
+  },
+  "enum_with_null": {
+    "properties": {
+      "color": {
+        "description": "(default: \"red\")",
+        "enum": [
+          "red",
+          "green"
+        ],
+        "type": "string"
+      }
+    },
+    "type": "object"
+  },
+  "external_ref": {
+    "properties": {
+      "cfg": {
+        "description": "The configuration"
+      }
+    },
+    "type": "object"
+  },
+  "map_and_examples": {
+    "description": "(example: {\"env\":{\"A\":\"1\"}})",
+    "properties": {
+      "env": {
+        "description": "(any keys, each value a string)",
+        "type": "object"
+      }
+    },
+    "type": "object"
+  },
+  "no_type_at_the_top": {
+    "properties": {},
+    "type": "object"
+  },
+  "pydantic_defs_and_optional": {
+    "description": "queryArguments",
+    "properties": {
+      "filters": {
+        "description": "Filters",
+        "items": {
+          "description": "Filter",
+          "properties": {
+            "field": {
+              "description": "Field",
+              "type": "string"
+            },
+            "op": {
+              "description": "Op",
+              "enum": [
+                "eq",
+                "ne",
+                "lt"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "field",
+            "op"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "limit": {
+        "description": "Limit",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "filters"
+    ],
+    "type": "object"
+  },
+  "recursive_definitions": {
+    "properties": {
+      "tree": {
+        "properties": {
+          "children": {
+            "items": {
+              "description": "(the same structure again, nested)",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "object"
+  },
+  "top_level_one_of": {
+    "description": "Give the fields of one of these forms: form 1: id; form 2: url.",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "url": {
+        "description": "(format: uri)",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  },
+  "zod_draft07_nullable": {
+    "additionalProperties": false,
+    "properties": {
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "milestone": {
+        "description": "Milestone number",
+        "type": "number"
+      },
+      "owner": {
+        "description": "Repository owner",
+        "type": "string"
+      },
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo"
+    ],
+    "type": "object"
+  }
+}

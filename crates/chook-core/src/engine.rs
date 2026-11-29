@@ -113,6 +113,8 @@ struct Shared {
   memory: Option<Arc<SessionMemory>>,
   /// The instruction files' editor, with the file tools.
   instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// The MCP servers, with the file tools.
+  mcp: Option<Arc<crate::mcp::Mcp>>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -163,6 +165,7 @@ impl Engine {
       helper_asks: Mutex::new(std::collections::HashSet::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       instructions: session.agent.as_ref().and_then(|a| a.instructions.clone()),
+      mcp: session.agent.as_ref().and_then(|a| a.mcp.clone()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -1237,6 +1240,65 @@ impl Engine {
     self.instructions()?.write(file, text, revision)
   }
 
+  fn mcp(&self) -> Result<&Arc<crate::mcp::Mcp>> {
+    self.shared.mcp.as_ref().ok_or_else(|| {
+      anyhow!(
+        "this session has no MCP servers (none is configured, see \
+         docs/mcp.md, or the chat has no file tools)"
+      )
+    })
+  }
+
+  /// The MCP servers with their state, tools and prompts (`mcp/list`,
+  /// `/mcp`). Never waits for a turn.
+  pub fn mcp_list(&self) -> p::McpList {
+    match &self.shared.mcp {
+      Some(m) => m.list(),
+      None => p::McpList {
+        unavailable: Some(match &self.shared.sandbox.root {
+          None => "this chat has no file tools".into(),
+          Some(_) => "no MCP server is configured (see docs/mcp.md)".into(),
+        }),
+        ..p::McpList::default()
+      },
+    }
+  }
+
+  /// The user approves a server of the project's `.mcp.json`; it starts.
+  pub fn mcp_approve(&self, server: &str) -> Result<Changed> {
+    let text = self.mcp()?.approve(server).map_err(|e| anyhow!(e))?;
+    Ok(Changed::note(text))
+  }
+
+  /// Switches a server on or off in this project.
+  pub fn mcp_enable(&self, server: &str, on: bool) -> Result<Changed> {
+    let text = self
+      .mcp()?
+      .set_enabled(server, on)
+      .map_err(|e| anyhow!(e))?;
+    Ok(Changed::note(text))
+  }
+
+  /// Starts a server again.
+  pub fn mcp_restart(&self, server: &str) -> Result<Changed> {
+    let text = self.mcp()?.restart(server).map_err(|e| anyhow!(e))?;
+    Ok(Changed::note(text))
+  }
+
+  /// A server's prompt with its arguments, as the text of a message.
+  /// Blocks until the server answers; call it where blocking is fine.
+  pub fn mcp_prompt(
+    &self,
+    server: &str,
+    prompt: &str,
+    arguments: &std::collections::BTreeMap<String, String>,
+  ) -> Result<String> {
+    self
+      .mcp()?
+      .prompt(server, prompt, arguments)
+      .map_err(|e| anyhow!(e))
+  }
+
   /// Ends the session: helpers that still run are stopped (their
   /// workspaces stay), the supervisor exits. Events about that are sent
   /// before this returns.
@@ -1440,8 +1502,10 @@ impl State {
         intro.push(agent.status());
         intro.extend(agent.broad_root_note());
         intro.extend(memory.and_then(|m| m.note()));
+        intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
       } else if !opening.quiet {
         intro.extend(agent.notable_status());
+        intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
         intro.extend(
           memory
             .and_then(|m| m.off.as_ref())
@@ -1667,6 +1731,10 @@ impl State {
     let sink = self.shared.sink.clone();
     let interrupt = Arc::clone(&self.shared.interrupt);
     let mut told_blind = false;
+    // The tools of MCP servers that are still starting.
+    if let Some(agent) = &self.session.agent {
+      tokio::task::block_in_place(|| agent.wait_for_mcp());
+    }
     let end = loop {
       if !told_blind {
         told_blind = self.tell_if_blind();
@@ -2282,6 +2350,9 @@ impl State {
     }
     if let Some(m) = &self.shared.memory {
       m.end_session();
+    }
+    if let Some(m) = &self.shared.mcp {
+      m.shutdown();
     }
   }
 }

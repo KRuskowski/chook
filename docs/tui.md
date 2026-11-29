@@ -131,6 +131,21 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 
+## MCP servers
+
+`/mcp` lists the [MCP servers](mcp.md) of the session in the footer's list: each with its state (ready with its tools, starting, waiting for your approval, off, failed with why), its transport and where it comes from (your config or the project's `.mcp.json`).
+
+```
+ MCP servers · servers
+ › github    ready · 26 tools · stdio · your config
+   tracker   ready · 4 tools · 2 prompts · http · your config
+   db        waits for your approval (Enter) · stdio · project .mcp.json
+```
+
+Enter on a server shows what can be done with it, with its command line (for a project's server, exactly what approving it lets it do) and its fence: `approve`, `off` or `on` for this project, `restart`, and `tools`, which lists its tools by the names the model and the permission rules use (`mcp__github__get_issue`, `mcp:github:get_issue`) and its prompts as the commands that send them: `/mcp:SERVER:PROMPT ARGUMENTS`. `/mcp NAME` goes straight to one server. Without a terminal, `/mcp` prints the list.
+
+A call of an MCP tool shows as a line with the server, the tool and its arguments, then the first line of the result; Ctrl+C stops a call that takes too long and tells the server.
+
 ## Your instructions
 
 `/instructions` lists the instruction files (`CHOOK.md`, and the files of other AI tools such as `AGENTS.md` and `CLAUDE.md`, see [memory.md](memory.md#instruction-files)) that apply to this session, in the order the model gets them, with who a file of another tool was written for and why a file that is there is not used:

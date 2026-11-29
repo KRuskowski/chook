@@ -1478,6 +1478,9 @@ struct Handoff {
   /// The supervisor's pipes (inherited handles) and the helpers'
   /// confinement it reported.
   supervisor: Option<(u64, u64, Confinement)>,
+  /// The MCP host's pipes (inherited handles), when it runs.
+  #[serde(default)]
+  mcp: Option<(u64, u64)>,
   helpers_error: Option<String>,
   /// For the startup line.
   detail: String,
@@ -1485,6 +1488,26 @@ struct Handoff {
 
 static HANDOFF: OnceLock<Handoff> = OnceLock::new();
 static SUPERVISOR_TAKEN: Mutex<bool> = Mutex::new(false);
+static MCP_TAKEN: Mutex<bool> = Mutex::new(false);
+
+/// The MCP host the warden started, once.
+pub fn take_mcp_host() -> Option<crate::mcp::host::Process> {
+  let handoff = HANDOFF.get()?;
+  let mut taken = MCP_TAKEN.lock().ok()?;
+  if *taken {
+    return None;
+  }
+  *taken = true;
+  let (stdin, stdout) = handoff.mcp?;
+  // SAFETY: inherited pipe handles the warden passed for us alone.
+  let (stdin, stdout) = unsafe {
+    (
+      File::from_raw_handle(stdin as usize as RawHandle),
+      File::from_raw_handle(stdout as usize as RawHandle),
+    )
+  };
+  Some(crate::mcp::host::Process::from_pipes(stdin, stdout))
+}
 
 /// In the confined copy: reads what the warden handed over. Call it
 /// first thing in `main`, while there is a single thread. Does nothing
@@ -1569,6 +1592,8 @@ pub struct Carry {
   pub stdin: Option<String>,
   pub supervisor: Option<std::sync::Arc<Mutex<Client>>>,
   pub confinement: Option<Confinement>,
+  /// The MCP host's pipes, for the confined copy.
+  pub mcp_host: Option<(usize, usize)>,
   pub helpers_error: Option<String>,
   /// chook's own files, sealed when a grant would reach them.
   pub seal: Vec<Seal>,
@@ -1756,12 +1781,16 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
     supervisor: pipes
       .zip(carry.confinement)
       .map(|((i, o), conf)| (i as u64, o as u64, conf)),
+    mcp: carry.mcp_host.map(|(i, o)| (i as u64, o as u64)),
     helpers_error: carry.helpers_error,
     detail,
   };
   let (reader, mut writer) = std::io::pipe().context("cannot create a pipe")?;
   let mut inherit = vec![reader.as_raw_handle()];
   if let Some((i, o)) = pipes {
+    inherit.extend([i as RawHandle, o as RawHandle]);
+  }
+  if let Some((i, o)) = carry.mcp_host {
     inherit.extend([i as RawHandle, o as RawHandle]);
   }
   // SAFETY: no arguments; the line stays valid for the process' life.

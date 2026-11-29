@@ -567,7 +567,8 @@ impl Transcript {
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
       | Event::Notice { .. }
-      | Event::UpdateAvailable { .. } => return false,
+      | Event::UpdateAvailable { .. }
+      | Event::McpServer(_) => return false,
     }
     true
   }

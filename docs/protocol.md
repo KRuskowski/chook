@@ -80,6 +80,11 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `mcp/list` | none | `McpList`: the session's MCP servers with their state, tools and prompts (see [MCP servers](#mcp-servers)) |
+| `mcp/approve` | `{server}` | Changed; the user approves a server of the project's `.mcp.json` for this project, and it starts. Only on the user's word, after showing its `approval` |
+| `mcp/enable` | `{server, enabled}` | Changed; switches a server off or on in this project (kept for later sessions) |
+| `mcp/restart` | `{server}` | Changed; starts a server again (after a crash, say) |
+| `mcp/prompt` | `{server, prompt, arguments?}` | `{text}`: a server's prompt with its arguments (`{name: value}`), as the text of a message to send; waits for the server |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -240,6 +245,35 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 < {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
 ```
 
+## MCP servers
+
+The `mcp/*` methods are the terminal's `/mcp` ([mcp.md](mcp.md)): they show the servers and act on them as the user. Without file tools, or without any server configured, `mcp/list` answers with no servers and `unavailable` says why; the other methods fail with `-32000`. Changes of a server's state come as `mcp_server` events with the whole `McpServerInfo`.
+
+| Type | Fields |
+| --- | --- |
+| `McpList` | `servers: [McpServerInfo], problems: [string], unavailable?` |
+| `McpServerInfo` | `name, origin, transport, command, approval?, state, detail?, confinement?, protocol?, enabled, approved, tools: [McpToolInfo], resources, prompts: [McpPromptInfo]` |
+| `McpToolInfo` | `name, model_name, title?, description, read_only` |
+| `McpPromptInfo` | `name, description, arguments: [{name, description, required}]` |
+
+- `origin` is `user` (the user's config) or `project` (the project's `.mcp.json`); `transport` is `stdio` or `http`; `command` the exact command line or the address.
+- `state` is `needs_approval` (a project server not approved for this definition: it does not run), `off` (switched off; `detail` says where), `starting`, `ready` (its tools are offered; `detail` is its name and version) or `failed` (`detail` says why, with its last stderr line).
+- `approval`, for project servers: what approving lets it do (the command, the folder, the environment variables it would get from the user's), for a dialog. A changed `.mcp.json` makes a server `needs_approval` again.
+- `confinement` says how a running server is fenced in (`Landlock (ABI 7): ...`, `not confined (...)`); `protocol` the MCP version it speaks.
+- `model_name` is the name the model calls a tool by, and so the `tool` of its `tool_started` and `tool_finished` events (`mcp__github__get_issue`); the title of a finished line is `<server> · <tool> {arguments}`. `read_only` is the server's mark when chook believes it (see [mcp.md](mcp.md#permissions)).
+- Calls of MCP tools that need a yes come as `approval_requested` with `class` `mcp`, `title` `<server> · <tool> {arguments}` and the arguments as `diff`; `session_rule` is `allow mcp:<server>:<tool>`.
+
+The JSON Schemas are `mcp-list.json`, `mcp-server-params.json` (`mcp/approve`, `mcp/restart`), `mcp-enable-params.json`, `mcp-prompt-params.json` and `mcp-prompt-text.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":9,"method":"mcp/list"}
+< {"jsonrpc":"2.0","id":9,"result":{"servers":[{"name":"db","origin":"project","transport":"stdio","command":"uvx mcp-server-sqlite --db-path data/app.db","approval":"runs: uvx mcp-server-sqlite --db-path data/app.db\nproject folder: read","state":"needs_approval","detail":null,"confinement":null,"protocol":null,"enabled":true,"approved":false,"tools":[],"resources":0,"prompts":[]}],"problems":[],"unavailable":null}}
+> {"jsonrpc":"2.0","id":10,"method":"mcp/approve","params":{"server":"db"}}
+< {"jsonrpc":"2.0","id":10,"result":{"notices":[{"kind":"note","text":"approved db for this project; it starts"}]}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"mcp_server","name":"db","state":"starting",...}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"mcp_server","name":"db","state":"ready","detail":"sqlite 0.6.2","protocol":"2025-06-18","tools":[{"name":"read_query","model_name":"mcp__db__read_query",...}],...}}
+```
+
 ## Events
 
 Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...", ...}}`. Clients ignore types and fields they do not know.
@@ -268,6 +302,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
+| `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).

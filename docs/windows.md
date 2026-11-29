@@ -17,6 +17,7 @@ Checked on Windows 11 (25H2) with PowerShell 5.1 and cmd.exe:
 | `chook serve --stdio` | for programs that drive chook, including helpers; `scripts/serve-client.py` works with Windows' Python |
 | Conversations | `chook -c`, `chook --resume`, `/resume` |
 | `/login` | keys in the Windows Credential Manager, or in a key file where it cannot be reached (see below) |
+| MCP servers | stdio and HTTP servers, `/mcp`, `.mcp.json` with its approval; servers are not sandboxed (see below) |
 
 Use Windows Terminal (the default on Windows 11) for the best rendering. Helper agents need [Git for Windows](https://git-scm.com/download/win) on the `PATH`.
 
@@ -57,6 +58,7 @@ Details:
 - **The network.** The AppContainer may use the whole network (the internet and the local network). `network = "provider"`, which on Linux limits connections to the provider's port, cannot be enforced: Windows offers AppContainers the network only as a whole, and limiting it further would need firewall rules, which need administrator rights.
 - **A provider on this computer.** Windows does not let AppContainer programs connect to this computer (`localhost`, `127.0.0.1`, or the computer's own address). With such a provider (Ollama on the same computer, for example) or a proxy there, chook runs without the sandbox and the startup line says why: `AppContainer not enforced (127.0.0.1 is this computer, and Windows does not let programs in an AppContainer connect to it; chook's path checks still apply)`. An administrator could exempt one AppContainer from this rule, but chook uses a new one for every session.
 - **The supervisor**, which runs git, your editor and the helpers, is not confined on any system; it accepts only a fixed set of checked requests ([subagents.md](subagents.md#why-a-supervisor)).
+- **MCP servers.** The chook outside starts the MCP host before it starts the sandboxed chook and hands it over, as it does with the supervisor, so [MCP servers](mcp.md) work in a sandboxed session. The servers themselves run without a sandbox on Windows (with a small environment of their own and no console window); `/mcp` says `not confined (MCP servers are sandboxed on Linux only)`. An AppContainer for each server would need access entries on the folders of every runtime and cache it uses (Node, Python, npm, uv), which chook does not change. Since the host runs outside the AppContainer, an MCP server on this computer (`http://localhost:...`) can be reached.
 - **Hard links** inside the project to files elsewhere share those files' access list, so such a file is opened to the sandbox too, as it is on Linux.
 - **Files that do not inherit access** (inheritance switched off by hand) inside the project stay out of reach of the sandbox.
 
