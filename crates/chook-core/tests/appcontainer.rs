@@ -95,6 +95,7 @@ mod windows {
           .args(["/c", "exit 0"])
           .status()
           .map(drop),
+        "t" => scratch_probe(path),
         _ => Ok(()),
       };
       match result {
@@ -103,6 +104,34 @@ mod windows {
       }
     }
     std::fs::write(results, out).unwrap();
+  }
+
+  /// `t`: chook's temporary folder in data folder `data`, as a session
+  /// uses it: created (sweeping what crashed sessions left), a file and a
+  /// folder in it, a file replaced through a sibling, and removed at the
+  /// end.
+  fn scratch_probe(data: &Path) -> std::io::Result<()> {
+    use chook_core::scratch;
+    let fail = |what: &str| Err(std::io::Error::other(what.to_string()));
+    let root = scratch::init(data)?;
+    if !root.starts_with(data.join(scratch::DATA_SUBDIR)) {
+      return fail("the folder is not in the data folder");
+    }
+    let f = scratch::file("probe", "txt")?;
+    std::fs::write(f.path(), "scratch")?;
+    if std::fs::read_to_string(f.path())? != "scratch" {
+      return fail("the file did not read back");
+    }
+    let d = scratch::dir("probe")?;
+    std::fs::write(d.path().join("inner"), "x")?;
+    drop(d);
+    drop(f);
+    scratch::atomic_write(&data.join("conv.json"), b"{}")?;
+    scratch::cleanup();
+    if root.exists() {
+      return fail("the folder is still there after the end");
+    }
+    Ok(())
   }
 
   /// Runs the probe in `session` (or unconfined, see the module docs) and
@@ -179,6 +208,69 @@ mod windows {
     outcome?;
     if f.path("outside/new.txt").exists() {
       return Err("the probe wrote outside its folders".into());
+    }
+    Ok(())
+  }
+
+  /// The confined session keeps its temporary files in the data folder
+  /// granted to it (`%APPDATA%\chook\tmp\<id>`): it creates the folder,
+  /// uses and removes it, and removes what a crashed session left, while
+  /// the system's temporary folder stays out of reach.
+  fn confined_process_uses_its_temporary_folder() -> Result<(), String> {
+    let f = Fixture::new("scratch");
+    let config = f.path("data/config.toml");
+    let session = Session::create(
+      "test",
+      &[Grant::new(f.path("data"), Access::ReadWrite), exe_grant()],
+      &[Seal::file(&config), Seal::folder(f.path("data/sandbox"))],
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    let system_temp = std::env::temp_dir()
+      .join(format!("chook-ac-{}-system-temp.txt", std::process::id()));
+    let checks = [
+      (op("t", &f.path("data")), true),
+      (op("w", &system_temp), false),
+    ];
+    let ops: Vec<String> = checks.iter().map(|(o, _)| o.clone()).collect();
+    // First without a tmp folder: the session creates it.
+    let first = run_probe(&session, &f.path("data/results.txt"), &ops);
+    // Then with what a crashed session left: an unlocked, old folder.
+    let crashed = f.path("data/tmp/4194305-00112233445566ff");
+    std::fs::create_dir_all(&crashed).map_err(|e| e.to_string())?;
+    std::fs::write(crashed.join("prompt-0123456789abcdef.md"), "left")
+      .map_err(|e| e.to_string())?;
+    let lock = crashed.join(".lock");
+    std::fs::write(&lock, "").map_err(|e| e.to_string())?;
+    std::fs::OpenOptions::new()
+      .write(true)
+      .open(&lock)
+      .and_then(|l| {
+        l.set_modified(
+          std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        )
+      })
+      .map_err(|e| e.to_string())?;
+    let second = run_probe(&session, &f.path("data/results.txt"), &ops);
+    let outcome = checks.iter().try_for_each(|(spec, ok)| {
+      expect(&first, spec, *ok).and_then(|()| expect(&second, spec, *ok))
+    });
+    session.close().map_err(|e| format!("{e:#}"))?;
+    let wrote_system_temp = system_temp.exists();
+    let _ = std::fs::remove_file(&system_temp);
+    outcome?;
+    if wrote_system_temp {
+      return Err("the probe wrote to the system temporary folder".into());
+    }
+    if crashed.exists() {
+      return Err("the crashed session's folder is still there".into());
+    }
+    let left: Vec<_> = std::fs::read_dir(f.path("data/tmp"))
+      .map_err(|e| e.to_string())?
+      .flatten()
+      .map(|e| e.file_name())
+      .collect();
+    if !left.is_empty() {
+      return Err(format!("left in the tmp folder: {left:?}"));
     }
     Ok(())
   }
@@ -457,10 +549,14 @@ mod windows {
         cfg.join("config.toml"),
       );
     }
-    let tests: [(&str, Test); 6] = [
+    let tests: [(&str, Test); 7] = [
       (
         "confined_process_is_held_to_its_folders",
         confined_process_is_held_to_its_folders,
+      ),
+      (
+        "confined_process_uses_its_temporary_folder",
+        confined_process_uses_its_temporary_folder,
       ),
       (
         "sealed_files_stay_out_of_reach",

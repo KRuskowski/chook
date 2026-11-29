@@ -77,16 +77,17 @@ fn platform(area: bool) -> Result<Shot> {
 
 #[cfg(target_os = "macos")]
 fn platform(area: bool) -> Result<Shot> {
-  let file = std::env::temp_dir()
-    .join(format!("chook-screenshot-{}.png", std::process::id()));
+  // A private file of chook's own; screencapture writes over it.
+  let file = crate::scratch::file("screenshot", "png")
+    .context("cannot create a temporary file for the screenshot")?;
   let mut cmd = std::process::Command::new("screencapture");
   if area {
     cmd.arg("-i");
   }
-  cmd.arg(&file);
+  cmd.arg(file.path());
   let status = cmd.status().context("cannot start screencapture")?;
-  let bytes = std::fs::read(&file);
-  let _ = std::fs::remove_file(&file);
+  let bytes = std::fs::read(file.path());
+  drop(file);
   match bytes {
     Ok(b) if status.success() && !b.is_empty() => Ok(Shot::Image(b)),
     _ => Ok(Shot::Cancelled),

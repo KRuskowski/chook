@@ -29,7 +29,7 @@
 //! the file changed elsewhere meanwhile, nothing is written and the
 //! caller gets the file as it is now ([`Written::Conflict`]).
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -243,32 +243,15 @@ pub fn write_checked(
     .context("the file has no folder")?;
   std::fs::create_dir_all(dir)
     .with_context(|| format!("cannot create {}", dir.display()))?;
-  let name = path
-    .file_name()
-    .map(|n| n.to_string_lossy().into_owned())
-    .unwrap_or_default();
-  let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-  let _ = std::fs::remove_file(&tmp);
-  let written = (|| -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-      .write(true)
-      .create_new(true)
-      .open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    if let Ok(meta) = std::fs::metadata(path) {
-      std::fs::set_permissions(&tmp, meta.permissions())?;
-    }
-    if seal {
-      crate::config::seal_on_windows(&tmp)?;
-    }
-    std::fs::rename(&tmp, path)
-  })();
-  if written.is_err() {
-    let _ = std::fs::remove_file(&tmp);
-  }
-  written.with_context(|| format!("cannot write {}", path.display()))?;
+  let write = crate::scratch::AtomicWrite::new(path).keep_permissions();
+  let write = if seal {
+    write.before_rename(&crate::config::seal_on_windows)
+  } else {
+    write
+  };
+  write
+    .write(text.as_bytes())
+    .with_context(|| format!("cannot write {}", path.display()))?;
   Ok(Written::Saved(read_state(path)))
 }
 

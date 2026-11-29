@@ -112,7 +112,8 @@ pub fn spawn(exe: &Path, args: &[&str], setup: &Setup) -> Result<Commands> {
   // The runner needs nothing of chook's environment (keys included):
   // commands get theirs from the setup.
   cmd.env_clear();
-  for keep in ["PATH", "SystemRoot", "windir", "TMPDIR", "TEMP", "TMP"] {
+  // No TMPDIR: the runner gives commands a folder of their own.
+  for keep in ["PATH", "SystemRoot", "windir", "TEMP", "TMP"] {
     if let Some(v) = std::env::var_os(keep) {
       cmd.env(keep, v);
     }

@@ -673,13 +673,8 @@ fn write_doc(
   // sandbox seals the whole folder and grants it reading, which a sealed
   // file would not inherit, so a locked session could not read its own
   // project.
-  let tmp = file.with_extension("toml.tmp");
-  let written =
-    std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, file));
-  if written.is_err() {
-    let _ = std::fs::remove_file(&tmp);
-  }
-  written.with_context(|| format!("cannot write {}", file.display()))
+  crate::scratch::atomic_write(file, text.as_bytes())
+    .with_context(|| format!("cannot write {}", file.display()))
 }
 
 /// Sets the `folders` array of `doc` to `list`, one folder per line.

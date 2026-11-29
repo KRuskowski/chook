@@ -72,9 +72,11 @@ pub fn offer() {
     eprintln!("Not added; chook will not ask again for this AppImage.");
   }
   let _ = std::fs::create_dir_all(&data);
-  let _ = std::fs::write(
+  let _ = chook_core::scratch::atomic_write(
     &state,
-    serde_json::to_string(&Answer { file, added }).unwrap_or_default(),
+    serde_json::to_string(&Answer { file, added })
+      .unwrap_or_default()
+      .as_bytes(),
   );
 }
 
@@ -90,22 +92,24 @@ pub fn integrate(
   std::fs::create_dir_all(&apps)
     .with_context(|| format!("cannot create {}", apps.display()))?;
   let exec = desktop_quote(&file.to_string_lossy());
-  std::fs::write(
-    apps.join("chook.desktop"),
+  chook_core::scratch::atomic_write(
+    &apps.join("chook.desktop"),
     format!(
       "[Desktop Entry]\nType=Application\nName=chook\nComment=Chat with AI \
        models from the terminal\nExec={exec}\nIcon=chook\nTerminal=true\n\
        Categories=Development;Utility;\n"
-    ),
+    )
+    .as_bytes(),
   )?;
-  std::fs::write(
-    apps.join("chook-gui.desktop"),
+  chook_core::scratch::atomic_write(
+    &apps.join("chook-gui.desktop"),
     format!(
       "[Desktop Entry]\nType=Application\nName=chook desktop\nComment=Chat \
        with AI models in a window\nExec={exec} --gui\nIcon=chook\n\
        Terminal=false\nCategories=Development;Utility;\nStartupWMClass=\
        chook-gui\n"
-    ),
+    )
+    .as_bytes(),
   )?;
   notes.push(format!(
     "Added chook and chook desktop to the app menu ({}).",

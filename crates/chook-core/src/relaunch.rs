@@ -96,6 +96,9 @@ pub fn run(data_dir: &Path) -> Result<i32> {
     imp::watch(child.id());
     let status = child.wait().context("cannot wait for the session")?;
     imp::watch(0);
+    // What the session could not remove itself: its folder under the
+    // lock, or all of it when it was killed (see crate::scratch).
+    crate::scratch::sweep(data_dir);
     let code = imp::code(&status);
     if code != i32::from(RESTART_CODE) {
       let _ = std::fs::remove_file(&file);

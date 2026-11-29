@@ -37,7 +37,7 @@ What the sandboxed chook can reach:
 | | |
 |---|---|
 | The project folder | read and change |
-| chook's data folder (conversations, audit log, input history, memory, helper workspaces) | read and change |
+| chook's data folder (conversations, audit log, input history, memory, helper workspaces, temporary files) | read and change |
 | The extra folders of `[sandbox]` | `extra_read` read only, `extra_write` read and change |
 | The folders of a project ([projects.md](projects.md)) | read and change, or read only for a read-only folder |
 | Your project definitions (`projects\`) | read only |
@@ -61,6 +61,7 @@ Details:
 - **Folders added while chook runs.** `/add-dir`, `/remove-dir` and the desktop app's folder list start the session again with the new set: the outer chook takes the old grants back and gives the new ones, and the conversation goes on (see [projects.md](projects.md#why-chook-starts-again-and-what-happens-to-the-conversation)).
 - **One AppContainer per session.** Each session and each helper gets its own AppContainer profile (`chook.session.…`, `chook.engine.…`, `chook.helper.…`), so sessions and helpers cannot reach each other's folders. chook deletes the profile when the session ends.
 - **After a crash.** chook writes down what it opened before it opens anything, in the `sandbox` folder next to the config file. When chook is killed or the computer crashes, the next chook that starts removes what is left over. Closing the terminal window is handled right away.
+- **Temporary files.** The sandboxed chook keeps them in a folder of its own in `%APPDATA%\chook\tmp\`, inside the data folder it may use, never in your `%TEMP%`. It removes the folder when it ends; the chook outside removes what a crashed or killed copy left there, and so does the next chook that starts (see [architecture.md](architecture.md#temporary-files)).
 - **Under ssh.** Over an ssh login the sandboxed chook also needs to use the window station and desktop of that login; chook allows it for the session and removes it again.
 
 ## What is not confined
@@ -98,7 +99,8 @@ Without the sandbox (`appcontainer = false`, `--no-lockdown`, or when it cannot 
 | Records of what the sandbox may open, until it ends | `%APPDATA%\chook\sandbox\` |
 | The daily look for a new version, downloaded updates until they are installed | `%APPDATA%\chook\update-check.json`, `%APPDATA%\chook\updates\` |
 | The mark of running chook processes (see [updates.md](updates.md)) | `%APPDATA%\chook\running.lock` |
-| The sandbox's own temporary folder, while it runs | `%LOCALAPPDATA%\Packages\chook.…\` |
+| chook's temporary files (the text Ctrl+G opens in your editor, for example), one folder per running chook, removed when it ends | `%APPDATA%\chook\tmp\` |
+| The temporary folder Windows gives the sandbox, while it runs (chook does not use it) | `%LOCALAPPDATA%\Packages\chook.…\` |
 
 `CHOOK_CONFIG` and `CHOOK_DATA_DIR` move them, as on Linux.
 

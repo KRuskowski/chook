@@ -942,10 +942,7 @@ pub fn model_of(id: &str, provider: &str) -> Option<String> {
 /// Writes via a temporary file and a rename, so a crash never leaves a
 /// half-written conversation behind.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-  let tmp = path.with_extension("json.tmp");
-  fs::write(&tmp, text)
-    .with_context(|| format!("cannot write {}", tmp.display()))?;
-  fs::rename(&tmp, path)
+  crate::scratch::atomic_write(path, text.as_bytes())
     .with_context(|| format!("cannot write {}", path.display()))
 }
 

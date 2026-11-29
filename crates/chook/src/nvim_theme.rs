@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -373,29 +373,6 @@ pub fn to_tmtheme(name: &str, groups: &Groups) -> Result<String> {
   Ok(out)
 }
 
-/// A private temporary directory, removed when dropped.
-struct TempDir(PathBuf);
-
-impl TempDir {
-  fn new() -> Result<TempDir> {
-    let nanos = std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map(|d| d.subsec_nanos())
-      .unwrap_or(0);
-    let dir = std::env::temp_dir()
-      .join(format!("chook-nvim-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&dir)
-      .with_context(|| format!("cannot create {}", dir.display()))?;
-    Ok(TempDir(dir))
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
-
 /// The last lines of Neovim's output, for error messages.
 fn log_tail(path: &Path) -> String {
   let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -409,7 +386,7 @@ fn log_tail(path: &Path) -> String {
   }
 }
 
-/// Drops the "/tmp/.../export.lua:12: " prefix Lua puts on errors raised
+/// Drops the ".../export.lua:12: " prefix Lua puts on errors raised
 /// in chook's script; it only names a file that no longer exists.
 fn strip_script_location(err: &str) -> &str {
   let Some(at) = err.find("export.lua:") else {
@@ -422,10 +399,13 @@ fn strip_script_location(err: &str) -> &str {
 
 /// Runs Neovim and returns the highlight groups of colour scheme `name`.
 pub fn extract(name: &str, clean: bool) -> Result<Groups> {
-  let tmp = TempDir::new()?;
-  let script = tmp.0.join("export.lua");
-  let out = tmp.0.join("groups.json");
-  let log = tmp.0.join("nvim.log");
+  // A private folder in chook's own temporary folder, removed at the
+  // end of this function.
+  let tmp = chook_core::scratch::dir("nvim")
+    .context("cannot create a temporary folder for Neovim")?;
+  let script = tmp.path().join("export.lua");
+  let out = tmp.path().join("groups.json");
+  let log = tmp.path().join("nvim.log");
   std::fs::write(&script, SCRIPT).context("cannot write the Neovim script")?;
   let log_file = std::fs::File::create(&log)?;
 

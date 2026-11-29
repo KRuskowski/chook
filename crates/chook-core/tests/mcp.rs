@@ -30,6 +30,8 @@ fn main() -> ExitCode {
     return ExitCode::SUCCESS;
   }
   let fx = Fixture::new();
+  // The servers' temporary folders go with this process's own.
+  let _scratch = chook_core::scratch::guard();
   // SAFETY: still single-threaded.
   unsafe {
     std::env::set_var("HOME", &fx.home);
@@ -1247,23 +1249,19 @@ mod tests {
   /// A stdio server's own temporary folder exists while it runs and is
   /// gone when the session ends; one a killed host left is removed.
   pub fn temp_folders(fx: &Fixture) -> Result<(), String> {
-    let tmp = std::env::temp_dir();
+    // A server's folder is in this process's temporary folder (see
+    // chook_core::scratch, whose own tests sweep those of ended ones).
+    let tmp = chook_core::scratch::root().map_err(|e| e.to_string())?;
     let ours = || -> Vec<PathBuf> {
-      let prefix = format!("chook-mcp.{}.", std::process::id());
       std::fs::read_dir(&tmp)
         .map(|l| {
           l.flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .filter(|e| e.file_name().to_string_lossy().starts_with("mcp-tf-"))
             .map(|e| e.path())
             .collect()
         })
         .unwrap_or_default()
     };
-    // No process has this id (it is above the kernel's limit).
-    let stale = tmp.join("chook-mcp.4000000000.gone.0");
-    if cfg!(target_os = "linux") {
-      std::fs::create_dir_all(&stale).map_err(|e| e.to_string())?;
-    }
     let before = ours().len();
     let s =
       session(fx, &stdio_config("tf", "modern", &fx.log("tf"), ""), false)?;
@@ -1273,7 +1271,6 @@ mod tests {
       "no folder of its own: {:?}",
       ours()
     );
-    ensure!(!stale.exists(), "the stale folder is still there");
     drop(s);
     ensure!(ours().len() == before, "left behind: {:?}", ours());
     Ok(())

@@ -121,9 +121,7 @@ impl Cache {
   pub fn put(&self, entry: &Entry) -> std::io::Result<()> {
     std::fs::create_dir_all(&self.dir)?;
     let file = self.file(&entry.url);
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(entry)?)?;
-    std::fs::rename(&tmp, &file)?;
+    crate::scratch::atomic_write(&file, &serde_json::to_vec(entry)?)?;
     self.prune(MAX_TOTAL);
     Ok(())
   }

@@ -209,7 +209,6 @@ const PASSED_ENV: &[&str] = &[
   "LC_CTYPE",
   "LC_MESSAGES",
   "TZ",
-  "TMPDIR",
   "TERM",
   "SHELL",
   "XDG_CONFIG_HOME",
@@ -311,7 +310,6 @@ fn read_line(r: &mut impl BufRead) -> Option<Result<String, usize>> {
 
 impl Core {
   pub fn new(setup: Setup, emit: Emit) -> Result<Arc<Core>> {
-    remove_stale_temp();
     let rt = tokio::runtime::Builder::new_multi_thread()
       .worker_threads(2)
       .thread_name("mcp-host")
@@ -470,18 +468,12 @@ impl Core {
       Some(c) => expand_home(&ex(c)),
       None => self.setup.root.clone(),
     };
-    // A temporary folder of its own, readable only by the user.
-    static STARTS: std::sync::atomic::AtomicU64 =
-      std::sync::atomic::AtomicU64::new(0);
-    let n = STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = std::env::temp_dir().join(format!(
-      "chook-mcp.{}.{}.{n}",
-      std::process::id(),
-      def.key
-    ));
-    let temp = match make_private_dir(&temp) {
-      Ok(()) => {
-        for k in ["TMPDIR", "TMP", "TEMP"] {
+    // A temporary folder of its own, readable only by the user, in
+    // chook's temporary folder (see crate::scratch).
+    let temp = match crate::scratch::dir(&format!("mcp-{}", def.key)) {
+      Ok(dir) => {
+        let temp = dir.keep();
+        for k in [crate::scratch::TMPDIR_VAR, "TMP", "TEMP"] {
           if !env.contains_key(k) {
             vars.insert(k.to_string(), temp.display().to_string());
           }
@@ -796,51 +788,6 @@ impl Core {
       }
     }
   }
-}
-
-/// Removes the temporary folders of servers whose host no longer runs
-/// (killed, so that it could not clean up): `chook-mcp.<pid>.*` in the
-/// temporary folder, where no process `<pid>` exists. Linux only, where
-/// `/proc` tells.
-#[cfg(target_os = "linux")]
-fn remove_stale_temp() {
-  let Ok(list) = std::fs::read_dir(std::env::temp_dir()) else {
-    return;
-  };
-  for e in list.flatten() {
-    let name = e.file_name().to_string_lossy().into_owned();
-    let Some(pid) = name
-      .strip_prefix("chook-mcp.")
-      .and_then(|r| r.split('.').next())
-      .and_then(|p| p.parse::<u32>().ok())
-    else {
-      continue;
-    };
-    let mine = e.metadata().is_ok_and(|m| {
-      use std::os::unix::fs::MetadataExt;
-      // SAFETY: getuid has no preconditions.
-      m.uid() == unsafe { libc::getuid() }
-    });
-    if mine && !Path::new(&format!("/proc/{pid}")).exists() {
-      let _ = std::fs::remove_dir_all(e.path());
-    }
-  }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn remove_stale_temp() {}
-
-/// Creates `dir` for this user alone (a leftover of the same name is
-/// emptied first).
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
-  let _ = std::fs::remove_dir_all(dir);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().mode(0o700).create(dir)
-  }
-  #[cfg(not(unix))]
-  std::fs::DirBuilder::new().create(dir)
 }
 
 /// Kills a server and what it started in its process group.

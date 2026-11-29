@@ -372,9 +372,9 @@ pub fn set_failed(data_dir: &Path, failed: Option<&Failed>) {
   match failed {
     Some(f) => {
       let _ = std::fs::create_dir_all(stage::updates_dir(data_dir));
-      let _ = std::fs::write(
-        failed_path(data_dir),
-        serde_json::to_string(f).unwrap_or_default(),
+      let _ = crate::scratch::atomic_write(
+        &failed_path(data_dir),
+        serde_json::to_string(f).unwrap_or_default().as_bytes(),
       );
     }
     None => {
