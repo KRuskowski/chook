@@ -272,11 +272,18 @@ pub mod method {
   /// [`crate::InstructionsWriteParams`] → [`crate::InstructionsWritten`]:
   /// saves an instruction file, unless it changed since its revision.
   pub const INSTRUCTIONS_WRITE: &str = "instructions/write";
+  /// [`crate::FolderAddParams`] → [`crate::FoldersChanged`]: adds a folder
+  /// to the session. The kernel sandbox cannot widen a running engine, so
+  /// the client restarts it (see [`crate::FoldersChanged::restart`]).
+  pub const FOLDERS_ADD: &str = "folders/add";
+  /// [`crate::FolderRemoveParams`] → [`crate::FoldersChanged`]: leaves a
+  /// folder out of the session, with the same restart.
+  pub const FOLDERS_REMOVE: &str = "folders/remove";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 41] = [
+  pub const ALL: [&str; 43] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -318,6 +325,8 @@ pub mod method {
     INSTRUCTIONS_LIST,
     INSTRUCTIONS_READ,
     INSTRUCTIONS_WRITE,
+    FOLDERS_ADD,
+    FOLDERS_REMOVE,
   ];
 }
 
@@ -540,6 +549,72 @@ pub struct Status {
   /// The persistent memory; none in a chat without file tools.
   #[serde(default)]
   pub memory: Option<MemoryStatus>,
+  /// The named project the session belongs to (`chook -P NAME`).
+  #[serde(default)]
+  pub project: Option<String>,
+  /// The session's folders; the first is the one it started in. With
+  /// several, the model's paths start with a folder's name. Empty in a
+  /// chat without file tools.
+  #[serde(default)]
+  pub folders: Vec<FolderInfo>,
+}
+
+/// One folder of a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FolderInfo {
+  /// What the model calls it (the first part of its paths when the
+  /// session has several folders).
+  pub name: String,
+  pub path: String,
+  /// The model may change files in it (as the permissions allow); false
+  /// for a read-only folder.
+  pub writable: bool,
+}
+
+/// Params of `folders/add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FolderAddParams {
+  /// An absolute path.
+  pub path: String,
+  /// The model may only read it.
+  #[serde(default)]
+  pub read_only: bool,
+  /// What the model calls it; default: the folder's own name, made
+  /// unique.
+  #[serde(default)]
+  pub name: Option<String>,
+}
+
+/// Params of `folders/remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FolderRemoveParams {
+  /// The folder's name (see [`FolderInfo::name`]).
+  pub name: String,
+}
+
+/// The answer to `folders/add` and `folders/remove`. Nothing has changed
+/// yet: the engine is idle and its conversation saved, and the client
+/// now starts `chook serve` again with the environment variable
+/// `CHOOK_RESTART` set to [`FoldersChanged::restart`] (other arguments as
+/// before; `--continue` and `--resume` are overridden), then shuts this
+/// one down. The new engine opens the same conversation with the new
+/// folders, after checking them itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FoldersChanged {
+  #[serde(default)]
+  pub project: Option<String>,
+  /// The folders after the restart.
+  pub folders: Vec<FolderInfo>,
+  /// The conversation the new engine goes on with; none while it is
+  /// still empty.
+  #[serde(default)]
+  pub conversation: Option<String>,
+  /// The value for `CHOOK_RESTART`.
+  pub restart: String,
 }
 
 /// The memory of a session, for the status line.
@@ -892,6 +967,12 @@ pub struct SandboxReport {
   pub helpers: bool,
   #[serde(default)]
   pub helpers_note: Option<String>,
+  /// The named project (`chook -P NAME`).
+  #[serde(default)]
+  pub project: Option<String>,
+  /// The session's folders, as in [`Status::folders`].
+  #[serde(default)]
+  pub folders: Vec<FolderInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1824,6 +1905,9 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<InstructionsWriteParams>(),
     ),
     ("instructions-written.json", one::<InstructionsWritten>()),
+    ("folder-add-params.json", one::<FolderAddParams>()),
+    ("folder-remove-params.json", one::<FolderRemoveParams>()),
+    ("folders-changed.json", one::<FoldersChanged>()),
   ]
 }
 

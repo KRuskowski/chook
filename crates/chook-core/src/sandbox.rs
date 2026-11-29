@@ -78,6 +78,9 @@ pub(crate) struct Resolved {
   pub rel: String,
   /// Metadata of the target (links followed), when it exists.
   pub meta: Option<fs::Metadata>,
+  /// `.` of a session with several folders: no folder of its own, but
+  /// the list of the folders.
+  pub top: bool,
 }
 
 /// Where a path the model sent leads, before any check of what is there
@@ -110,6 +113,10 @@ pub type VisibilityFn = Arc<dyn Fn(&Path, &str) -> Visibility + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Area {
   Root,
+  /// A folder of a session with several, by its index.
+  Member(usize),
+  /// `.` of a session with several folders: above all of them.
+  Top,
   /// An extra folder of `[sandbox]`.
   Extra {
     base: PathBuf,
@@ -121,8 +128,24 @@ enum Area {
 /// listing a folder recursively.
 pub(crate) const SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
+/// A folder of a session with several (a multi-root project).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+  /// The first part of its paths, as the model sees them.
+  pub name: String,
+  /// Canonical.
+  pub path: PathBuf,
+  pub writable: bool,
+}
+
 /// The folder the model is locked into, with its access level and audit
 /// log. Cheap to share by reference; all methods take `&self`.
+///
+/// A session may have several folders ([`Sandbox::with_folders`]). Then
+/// every path the model sends starts with a folder's name (`api/src`),
+/// `.` stands for the list of folders, and `..` cannot lead above them;
+/// the root is the first (primary) folder. With one folder, paths are
+/// relative to it as they always were.
 pub struct Sandbox {
   root: PathBuf,
   /// The root as given (made absolute but not canonical), used only to word
@@ -132,6 +155,10 @@ pub struct Sandbox {
   allow_secrets: bool,
   /// Extra folders (canonical) and whether they may be written.
   extra: Vec<(PathBuf, bool)>,
+  /// The folders of a session with several; empty otherwise.
+  members: Vec<Member>,
+  /// A session with one folder that may only be read.
+  root_read_only: bool,
   /// chook's own folders (canonical), never touched by the tools.
   protected: Vec<PathBuf>,
   visibility: Option<VisibilityFn>,
@@ -149,6 +176,7 @@ impl std::fmt::Debug for Sandbox {
       .field("root", &self.root)
       .field("access", &self.access)
       .field("extra", &self.extra)
+      .field("members", &self.members)
       .finish_non_exhaustive()
   }
 }
@@ -171,6 +199,8 @@ impl Sandbox {
       access,
       allow_secrets: false,
       extra: Vec::new(),
+      members: Vec::new(),
+      root_read_only: false,
       protected: Vec::new(),
       visibility: None,
       audit: None,
@@ -192,6 +222,64 @@ impl Sandbox {
       }
     }
     self
+  }
+
+  /// The folders of the session, the first being the root given to
+  /// [`Sandbox::new`]. With more than one, the model's paths start with
+  /// the folder's name; read-only folders refuse changes. One folder
+  /// keeps the paths as they are (only its access counts).
+  pub fn with_folders(
+    mut self,
+    folders: &[crate::projects::Folder],
+  ) -> io::Result<Self> {
+    if folders.len() < 2 {
+      self.root_read_only = folders.first().is_some_and(|f| !f.writable());
+      self.members.clear();
+      return Ok(self);
+    }
+    let mut members = Vec::new();
+    for f in folders {
+      let path = crate::paths::canonical(&f.path)?;
+      members.push(Member {
+        name: f.name.clone(),
+        path,
+        writable: f.writable(),
+      });
+    }
+    self.root = members[0].path.clone();
+    self.lexical_root = self.root.clone();
+    self.members = members;
+    Ok(self)
+  }
+
+  /// True when the session has several folders.
+  pub fn multi(&self) -> bool {
+    !self.members.is_empty()
+  }
+
+  /// The folders of a session with several; empty otherwise.
+  pub fn members(&self) -> &[Member] {
+    &self.members
+  }
+
+  /// True when the root of a one-folder session may only be read.
+  pub fn root_read_only(&self) -> bool {
+    self.root_read_only
+  }
+
+  /// The folders of the project (the root, or every member), canonical:
+  /// what is not in one of them lies in an extra folder or outside.
+  pub fn project_paths(&self) -> Vec<PathBuf> {
+    if self.multi() {
+      self.members.iter().map(|m| m.path.clone()).collect()
+    } else {
+      vec![self.root.clone()]
+    }
+  }
+
+  /// The member `abs` (canonical) lies in.
+  fn member_of(&self, abs: &Path) -> Option<usize> {
+    self.members.iter().position(|m| abs.starts_with(&m.path))
   }
 
   /// Keeps the tools out of `paths` (chook's config file, key folder and
@@ -241,7 +329,14 @@ impl Sandbox {
   /// What the model sees for a canonical path: relative to the root, or
   /// absolute in an extra folder.
   pub(crate) fn display_of(&self, abs: &Path) -> String {
-    if abs.starts_with(&self.root) {
+    if let Some(i) = self.member_of(abs) {
+      let m = &self.members[i];
+      return match rel_of(&m.path, abs).as_str() {
+        "." => m.name.clone(),
+        rel => format!("{}/{rel}", m.name),
+      };
+    }
+    if !self.multi() && abs.starts_with(&self.root) {
       rel_of(&self.root, abs)
     } else {
       slashed(abs)
@@ -251,6 +346,9 @@ impl Sandbox {
   /// The folder whose ignore files apply to `abs`: the root or the extra
   /// folder it lies in.
   pub(crate) fn base_of(&self, abs: &Path) -> PathBuf {
+    if let Some(i) = self.member_of(abs) {
+      return self.members[i].path.clone();
+    }
     if abs.starts_with(&self.root) {
       return self.root.clone();
     }
@@ -426,8 +524,9 @@ impl Sandbox {
   pub fn locate(&self, input: &str, write: bool) -> Result<Located, ToolError> {
     let intent = if write { Intent::Write } else { Intent::List };
     let c = self.confine(input, intent)?;
+    let inside = matches!(c.area, Area::Root | Area::Member(_) | Area::Top);
     Ok(Located {
-      rel: (c.area == Area::Root).then(|| c.rel.clone()),
+      rel: inside.then(|| c.rel.clone()),
       shown: c.rel,
       abs: c.abs,
     })
@@ -462,6 +561,18 @@ impl Sandbox {
     }
     let joined = if path.is_absolute() {
       path.to_path_buf()
+    } else if self.multi() {
+      match self.virtual_path(input, path, intent)? {
+        Some(joined) => joined,
+        None => {
+          return Ok(Confined {
+            abs: PathBuf::new(),
+            rel: ".".to_string(),
+            lexical_rel: None,
+            area: Area::Top,
+          });
+        }
+      }
     } else {
       self.root.join(path)
     };
@@ -469,6 +580,7 @@ impl Sandbox {
     let lexical_extra = self.extra.iter().any(|(e, _)| normal.starts_with(e));
     let lexically_inside = normal.starts_with(&self.root)
       || normal.starts_with(&self.lexical_root)
+      || self.members.iter().any(|m| normal.starts_with(&m.path))
       || lexical_extra;
 
     let (existing, missing) = split_existing(&normal).map_err(|e| {
@@ -487,7 +599,9 @@ impl Sandbox {
         ToolError::new(format!("Cannot access `{input}`: {e}"))
       }
     })?;
-    let area = if canonical.starts_with(&self.root) {
+    let area = if let Some(i) = self.member_of(&canonical) {
+      Area::Member(i)
+    } else if !self.multi() && canonical.starts_with(&self.root) {
       Area::Root
     } else if let Some((base, writable)) =
       self.extra.iter().find(|(e, _)| canonical.starts_with(e))
@@ -497,10 +611,11 @@ impl Sandbox {
         writable: *writable,
       }
     } else {
-      let extra = if self.extra.is_empty() {
-        ""
-      } else {
-        " or one of the extra folders"
+      let extra = match (self.multi(), self.extra.is_empty()) {
+        (false, true) => "",
+        (false, false) => " or one of the extra folders",
+        (true, true) => " and its other folders",
+        (true, false) => ", its other folders and the extra folders",
       };
       return Err(ToolError::new(if lexically_inside {
         format!(
@@ -528,6 +643,23 @@ impl Sandbox {
          ([sandbox] extra_read)."
       )));
     }
+    if intent == Intent::Write {
+      let read_only = match &area {
+        Area::Member(i) if !self.members[*i].writable => {
+          Some(format!("the folder `{}`", self.members[*i].name))
+        }
+        Area::Root if self.root_read_only => {
+          Some("the project folder".to_string())
+        }
+        _ => None,
+      };
+      if let Some(what) = read_only {
+        return Err(ToolError::new(format!(
+          "Access denied: `{input}` is in {what}, which this session may \
+           only read; nothing there can be changed."
+        )));
+      }
+    }
     if self.protected.iter().any(|p| abs.starts_with(p)) {
       return Err(ToolError::new(format!(
         "Access denied: `{input}` is inside chook's own settings or data \
@@ -543,7 +675,15 @@ impl Sandbox {
         .or_else(|_| normal.strip_prefix(&self.lexical_root))
         .ok()
         .map(|r| rel_of(Path::new(""), r)),
+      Area::Member(i) => {
+        let m = &self.members[*i];
+        normal
+          .strip_prefix(&m.path)
+          .ok()
+          .map(|r| format!("{}/{}", m.name, rel_of(Path::new(""), r)))
+      }
       Area::Extra { .. } => Some(slashed(&normal)),
+      Area::Top => None,
     };
     Ok(Confined {
       abs,
@@ -551,6 +691,71 @@ impl Sandbox {
       lexical_rel,
       area,
     })
+  }
+
+  /// Where a relative path of a session with several folders leads: the
+  /// folder named by its first part, joined with the rest; `None` for
+  /// the folders' list itself (`.`). `..` stays inside the folders' list,
+  /// so `api/../web` is `web` and `api/../..` is refused.
+  fn virtual_path(
+    &self,
+    input: &str,
+    path: &Path,
+    intent: Intent,
+  ) -> Result<Option<PathBuf>, ToolError> {
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in path.components() {
+      match c {
+        Component::CurDir => {}
+        Component::ParentDir => {
+          if parts.pop().is_none() {
+            return Err(ToolError::new(format!(
+              "Access denied: `{input}` leads above the project's folders. \
+               Paths start with a folder's name ({}).",
+              self.member_names()
+            )));
+          }
+        }
+        Component::Normal(name) => parts.push(name),
+        _ => {
+          return Err(ToolError::new(format!(
+            "`{input}` is not a path inside the project's folders."
+          )));
+        }
+      }
+    }
+    let Some((first, rest)) = parts.split_first() else {
+      if intent == Intent::Write {
+        return Err(ToolError::new(
+          "That is the list of the project's folders, not a file.",
+        ));
+      }
+      return Ok(None);
+    };
+    let name = first.to_string_lossy();
+    let Some(m) = self.members.iter().find(|m| m.name == name) else {
+      return Err(ToolError::new(format!(
+        "`{input}` does not start with one of the project's folders ({}). \
+         Paths start with a folder's name, e.g. `{}/...`; list_files with \
+         path `.` shows the folders.",
+        self.member_names(),
+        self.members[0].name
+      )));
+    };
+    let mut joined = m.path.clone();
+    for part in rest {
+      joined.push(part);
+    }
+    Ok(Some(joined))
+  }
+
+  fn member_names(&self) -> String {
+    self
+      .members
+      .iter()
+      .map(|m| m.name.as_str())
+      .collect::<Vec<_>>()
+      .join(", ")
   }
 
   /// Resolves a model path and applies the policy for `intent`.
@@ -565,6 +770,22 @@ impl Sandbox {
       lexical_rel,
       area,
     } = self.confine(input, intent)?;
+    if area == Area::Top {
+      if intent == Intent::Read {
+        return Err(ToolError::new(format!(
+          "`{}` is not a file: it stands for the project's folders ({}). \
+           Use list_files to see what is in them.",
+          input.trim(),
+          self.member_names()
+        )));
+      }
+      return Ok(Resolved {
+        abs,
+        rel,
+        meta: None,
+        top: true,
+      });
+    }
     let input = match input.trim() {
       "" => ".",
       other => other,
@@ -618,6 +839,7 @@ impl Sandbox {
         }
         if abs == self.root
           || matches!(&area, Area::Extra { base, .. } if *base == abs)
+          || matches!(&area, Area::Member(i) if self.members[*i].path == abs)
         {
           return Err(ToolError::new("That is a folder, not a file."));
         }
@@ -630,7 +852,12 @@ impl Sandbox {
         }
       }
     }
-    Ok(Resolved { abs, rel, meta })
+    Ok(Resolved {
+      abs,
+      rel,
+      meta,
+      top: false,
+    })
   }
 
   /// Writes a planned change after checking that the world still matches
