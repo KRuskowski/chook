@@ -112,9 +112,9 @@ fn release(
   f.insert(
     "/latest.json".into(),
     format!(
-      r#"{{"tag_name":"v{version}","draft":false,"prerelease":false,
-      "html_url":"https://github.com/KRuskowski/chook/releases/tag/\
-      v{version}"}}"#
+      "{{\"tag_name\":\"v{version}\",\"draft\":false,\
+      \"prerelease\":false,\"html_url\":\
+      \"https://github.com/KRuskowski/chook/releases/tag/v{version}\"}}"
     )
     .into_bytes(),
   );

@@ -52,7 +52,7 @@ For files in an extra folder of `[sandbox]` (outside the project), `ask` mode al
 | `read` | `read_file`, `list_files`, `search` | the path |
 | `write` | `write_file` | the path |
 | `edit` | `edit_file` | the path |
-| `spawn` | `spawn_agent`, starting a [helper agent](subagents.md) | the helper's name, or `<helper>@<repository>` |
+| `spawn` | `spawn_agent`, starting a [helper agent](subagents.md), and `message_agent`, giving one more work | the helper's name, or `<helper>@<repository>` |
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
 | `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |
 | `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
@@ -115,9 +115,11 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `deny` and `ask` rules;
 - a `mode` stricter than the one you set (for example `plan`);
 - `[sandbox] exec` with fewer programs, and `network = "provider"`;
-- `[memory] enabled = false`.
+- `[memory] enabled = false`;
+- `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings));
+- `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator)).
 
-Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
+Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, names in `instruction_files` that your list does not have, `user_instruction_files`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
 ```
 ignored in /home/me/src/app/.chook/config.toml (a project file can only tighten): permissions.allow, permissions.mode = "yolo" (looser than auto-edit)
@@ -163,7 +165,7 @@ landlock = true            # false: chook's own path checks only (like --no-lock
 appcontainer = true        # the same on Windows
 extra_read = ["~/notes"]   # more folders the model may read
 extra_write = ["~/scratch"] # more folders it may read and change
-exec = ["editor"]          # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces); [] neither
+exec = ["editor", "screenshot"]  # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces), "screenshot" (/screenshot); [] none
 network = "provider"       # or "any"
 ```
 
@@ -224,6 +226,8 @@ A locked chook cannot write its config folder or start programs. So that this do
 | `run_editor` | Ctrl+G: writes your text to a temporary file, runs your `$VISUAL` / `$EDITOR` (else `vi`) on your terminal, and returns the edited text. chook gives the terminal free while it runs. | only when `[sandbox] exec` lists `editor`; the editor is your own setting, the text only goes into the file |
 | `save_login` | `/login`: keeps the key in the system keyring or the key file, and writes the provider's address, model and the default to your config file | provider and model names, `http(s)` address, a key without control characters; writes only your config file and key store |
 | `add_rule` | `p` at a prompt: appends the rule to your config file | the class, policy and glob are checked like any rule; no `..`; writes only your config file |
+| `screenshot` | `/screenshot`: a screenshot you take; your desktop asks what (the desktop portal, else `grim`/`slurp` or `maim`; the snipping overlay on Windows) | only when `[sandbox] exec` lists `screenshot`; only ever sent for your `/screenshot`, never for the model, which has no tool for it |
+| `read_file` | a file you attached from outside the project (`@~/Downloads/x.png`, `/attach`, `-a`), after you said yes | an absolute path to a plain file of at most 32 MB that is an image, a PDF or text; never one that looks like it holds secrets (`.env`, keys, the folders of SSH, GnuPG and cloud tools) nor chook's own config, keys and data |
 
 It also runs git and the [helper agents](subagents.md), in a git repository. The supervisor never runs a shell or a command made from the model's text, accepts nothing but these fixed requests, and finds your config file and key store itself; the locked chook cannot point it anywhere else.
 

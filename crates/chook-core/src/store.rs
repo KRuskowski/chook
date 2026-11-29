@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
+use crate::attach::Attachment;
 use crate::client::{Message, ToolCall};
 use crate::config;
 
@@ -47,6 +48,12 @@ pub struct Entry {
   /// as received (thinking included), sent back unchanged on later turns.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub blocks: Option<serde_json::Value>,
+  /// The files of a question, or those a tool result gave the model, as
+  /// they were sent (an image scaled down and without its metadata), so
+  /// that a continued conversation still has them when the files are
+  /// gone.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub attachments: Vec<Attachment>,
 }
 
 impl Entry {
@@ -60,6 +67,18 @@ impl Entry {
       tool_call_id: None,
       is_error: false,
       blocks: None,
+      attachments: Vec::new(),
+    }
+  }
+
+  /// A question with files.
+  pub fn user_with(
+    content: impl Into<String>,
+    attachments: Vec<Attachment>,
+  ) -> Entry {
+    Entry {
+      attachments,
+      ..Entry::user(content)
     }
   }
 
@@ -99,6 +118,7 @@ impl Entry {
       tool_call_id: None,
       is_error: false,
       blocks: None,
+      attachments: Vec::new(),
     }
   }
 
@@ -107,6 +127,14 @@ impl Entry {
   pub fn with_blocks(self, blocks: Option<serde_json::Value>) -> Entry {
     Entry {
       blocks: blocks.filter(|_| !self.interrupted),
+      ..self
+    }
+  }
+
+  /// The same message with files.
+  pub fn with_attachments(self, attachments: Vec<Attachment>) -> Entry {
+    Entry {
+      attachments,
       ..self
     }
   }
@@ -141,6 +169,7 @@ impl Entry {
       } else {
         self.blocks.clone()
       },
+      attachments: self.attachments.clone(),
       ..Message::new(&self.role, content)
     }
   }
@@ -195,8 +224,17 @@ impl Conversation {
     self
       .messages
       .iter()
-      .find(|e| e.role == "user" && !e.content.trim().is_empty())
-      .map_or_else(|| UNTITLED.to_string(), |e| title_from(&e.content))
+      .find(|e| {
+        e.role == "user"
+          && (!e.content.trim().is_empty() || !e.attachments.is_empty())
+      })
+      .map_or_else(
+        || UNTITLED.to_string(),
+        |e| match e.content.trim() {
+          "" => title_from(&e.attachments[0].name),
+          text => title_from(text),
+        },
+      )
   }
 
   /// The full request: system prompt (if any) and all messages.
@@ -268,8 +306,15 @@ impl Conversation {
         {
           last.content.push_str("\n\n");
           last.content.push_str(&text);
+          last.attachments.extend(entry.attachments.iter().cloned());
         }
-        _ => out.push(Message::new(role, text)),
+        _ => {
+          let mut m = Message::new(role, text);
+          if entry.tool_call_id.is_some() {
+            m.attachments = entry.attachments.clone();
+          }
+          out.push(m);
+        }
       }
     }
     out
@@ -314,6 +359,9 @@ impl Conversation {
           "\n### Result of {name}\n\n{fence}\n{}\n{fence}\n",
           entry.content.trim_end()
         ));
+        for a in &entry.attachments {
+          md.push_str(&format!("\n*Attached:* {}\n", a.describe()));
+        }
         continue;
       }
       let who = match (entry.role.as_str(), &entry.model) {
@@ -324,6 +372,9 @@ impl Conversation {
       md.push_str(&format!("\n## {who}\n"));
       if !entry.content.trim().is_empty() {
         md.push_str(&format!("\n{}\n", entry.content.trim_end()));
+      }
+      for a in &entry.attachments {
+        md.push_str(&format!("\n*Attached:* {}\n", a.describe()));
       }
       if entry.interrupted {
         md.push_str(&format!("\n*{STOPPED_MARK}*\n"));
@@ -771,6 +822,66 @@ mod tests {
     assert_eq!(req[0], Message::new("system", "be brief"));
     assert_eq!(req.len(), 4);
     assert!(conv.to_markdown().contains(&format!("*{STOPPED_MARK}*")));
+  }
+
+  #[test]
+  fn attachments_are_saved_with_the_conversation() {
+    use crate::attach::{Content, from_bytes, samples};
+    let tmp = TempDir::new();
+    let store = Store::new(&tmp.0);
+    let mut conv = Conversation::new("acme", "claude-opus-5-5", None);
+    let image = from_bytes("shot.png", &samples::png(40, 30)).unwrap();
+    let text = from_bytes("notes.md", b"# hi\n").unwrap();
+    conv
+      .messages
+      .push(Entry::user_with("look", vec![image.clone(), text]));
+    conv.messages.push(Entry::tool_calls(
+      "",
+      "m",
+      vec![ToolCall {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"a.png"}"#.into(),
+      }],
+    ));
+    conv.messages.push(
+      Entry::tool_result("c1", "`a.png` is an image.")
+        .with_attachments(vec![image.clone()]),
+    );
+    store.save(&mut conv).unwrap();
+    // The file holds the image itself, not a path that may be gone.
+    let id = conv.id.clone().unwrap();
+    let saved = fs::read_to_string(
+      tmp.0.join("conversations").join(format!("{id}.json")),
+    )
+    .unwrap();
+    let Content::Image { data, .. } = &image.content else {
+      panic!()
+    };
+    assert!(saved.contains(data.as_str()));
+    assert!(!saved.contains("/tmp"), "no paths are kept");
+    let back = store.load(&id).unwrap();
+    assert_eq!(back, conv);
+    assert_eq!(back.messages[0].attachments.len(), 2);
+    // ... and they go to the model again on the next request.
+    let req = back.request();
+    assert_eq!(req[0].attachments, back.messages[0].attachments);
+    assert_eq!(req[2].attachments, vec![image.clone()]);
+    // Without tools the tool result's image goes with its text.
+    let flat = back.request_without_tools();
+    assert_eq!(flat[2].role, "user");
+    assert_eq!(flat[2].attachments, vec![image]);
+    let md = back.to_markdown();
+    assert!(md.contains("*Attached:* shot.png, 40×30"), "{md}");
+    assert!(md.contains("*Attached:* notes.md, 1 line"), "{md}");
+  }
+
+  #[test]
+  fn a_question_of_only_files_is_named_after_the_first() {
+    let mut conv = Conversation::new("acme", "m", None);
+    let text = crate::attach::from_bytes("report.csv", b"a,b\n").unwrap();
+    conv.messages.push(Entry::user_with("", vec![text]));
+    assert_eq!(conv.title(), "report.csv");
   }
 
   fn agent_conversation() -> Conversation {

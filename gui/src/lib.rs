@@ -19,6 +19,7 @@
 //! - [`start`]: the command line, finding chook, recent folders.
 
 pub mod app;
+pub mod attach;
 pub mod highlight;
 pub mod hub;
 pub mod model;

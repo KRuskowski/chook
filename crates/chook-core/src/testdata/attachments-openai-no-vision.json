@@ -1,0 +1,59 @@
+[
+  {
+    "content": "be brief",
+    "role": "system"
+  },
+  {
+    "content": [
+      {
+        "text": "[image `plot.png` (640×480) left out: this model does not see images]",
+        "type": "text"
+      },
+      {
+        "text": "<file name=\"notes.md\">\n# Notes\nhi\n</file>",
+        "type": "text"
+      },
+      {
+        "text": "<file name=\"paper.pdf\" pages=\"1\">\n[the text of a PDF; its layout, pictures and charts are lost]\n[page 1]\nHello\n</file>",
+        "type": "text"
+      },
+      {
+        "text": "What do these show?",
+        "type": "text"
+      }
+    ],
+    "role": "user"
+  },
+  {
+    "content": null,
+    "role": "assistant",
+    "tool_calls": [
+      {
+        "function": {
+          "arguments": "{\"path\":\"img/logo.png\"}",
+          "name": "read_file"
+        },
+        "id": "call_1",
+        "type": "function"
+      },
+      {
+        "function": {
+          "arguments": "{\"path\":\"README.md\"}",
+          "name": "read_file"
+        },
+        "id": "call_2",
+        "type": "function"
+      }
+    ]
+  },
+  {
+    "content": "`img/logo.png` is an image.\n[image `img/logo.png` (640×480) left out: this model does not see images]",
+    "role": "tool",
+    "tool_call_id": "call_1"
+  },
+  {
+    "content": "# Readme",
+    "role": "tool",
+    "tool_call_id": "call_2"
+  }
+]

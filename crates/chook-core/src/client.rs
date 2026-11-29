@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::anthropic;
+use crate::attach::Attachment;
 use crate::config::{Auth, Protocol, Provider};
 use crate::effort::Effort;
 
@@ -40,6 +41,11 @@ pub struct Message {
   /// Claude API; OpenAI has no such flag).
   #[serde(skip)]
   pub is_error: bool,
+  /// Files of a question, or those a tool result gave the model (images
+  /// from `read_file`). Sent as content parts; see [`openai_messages`]
+  /// and [`crate::anthropic::convert_messages`].
+  #[serde(skip)]
+  pub attachments: Vec<Attachment>,
 }
 
 impl Message {
@@ -51,6 +57,7 @@ impl Message {
       tool_call_id: None,
       blocks: None,
       is_error: false,
+      attachments: Vec::new(),
     }
   }
 }
@@ -73,6 +80,63 @@ impl Serialize for Message {
     }
     map.end()
   }
+}
+
+/// The `messages` of a chat completions request. Attachments become
+/// content parts: a question's files go in front of its text, images as
+/// `image_url` parts with a data URL (or, for a model that does not see
+/// images, a line saying so), text files and the text of PDFs as text
+/// parts. Tool messages take only text, so the images a tool result gave
+/// the model follow the run of tool messages in a user message of their
+/// own, and the tool result says so.
+pub fn openai_messages(messages: &[Message], vision: bool) -> Vec<Value> {
+  let mut out = Vec::with_capacity(messages.len());
+  let mut images: Vec<(String, &Attachment)> = Vec::new();
+  for (i, m) in messages.iter().enumerate() {
+    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    if !m.attachments.is_empty() {
+      if m.role == "tool" {
+        let mut text = m.content.clone();
+        for a in &m.attachments {
+          if vision && a.is_image() {
+            let id = m.tool_call_id.clone().unwrap_or_default();
+            images.push((id, a));
+            text.push_str(&format!(
+              "\n[the image `{}` follows in the next message]",
+              a.name
+            ));
+          } else {
+            text.push_str(&format!("\n{}", a.as_text()));
+          }
+        }
+        v["content"] = json!(text);
+      } else {
+        let mut parts: Vec<Value> = m
+          .attachments
+          .iter()
+          .map(|a| a.openai_part(vision))
+          .collect();
+        if !m.content.is_empty() {
+          parts.push(json!({"type": "text", "text": m.content}));
+        }
+        v["content"] = Value::Array(parts);
+      }
+    }
+    out.push(v);
+    let run_ends = messages.get(i + 1).is_none_or(|n| n.role != "tool");
+    if m.role == "tool" && run_ends && !images.is_empty() {
+      let mut parts = Vec::new();
+      for (id, a) in images.drain(..) {
+        parts.push(json!({
+          "type": "text",
+          "text": format!("[the image `{}` from tool call {id}]", a.name),
+        }));
+        parts.push(a.openai_part(true));
+      }
+      out.push(json!({"role": "user", "content": parts}));
+    }
+  }
+  out
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(
@@ -495,6 +559,60 @@ impl Client {
       .context("unexpected /key/info response")
   }
 
+  /// Vectors for `inputs` from `POST <url>/embeddings`, OpenAI's API
+  /// (which LiteLLM and the OpenAI-compatible endpoints of Gemini and
+  /// Mistral speak), in the order of `inputs`, with the usage: tokens,
+  /// and the cost when the answer or LiteLLM's header says.
+  pub async fn embeddings(
+    &self,
+    model: &str,
+    inputs: &[String],
+    dimensions: Option<u32>,
+  ) -> Result<(Vec<Vec<f32>>, crate::memory::embed::Usage)> {
+    if self.protocol == Protocol::Anthropic {
+      bail!("the Claude API has no embeddings endpoint");
+    }
+    let url = format!("{}/embeddings", self.base);
+    let mut body = json!({ "model": model, "input": inputs });
+    if let Some(d) = dimensions {
+      body["dimensions"] = d.into();
+    }
+    let resp = self
+      .send(|| self.authed(self.http.post(&url).json(&body)))
+      .await?;
+    let header_cost = header_f64(resp.headers(), "x-litellm-response-cost");
+    let v: Value = check(resp).await?.json().await?;
+    let mut data: Vec<(u64, Vec<f32>)> = Vec::new();
+    for (i, item) in v["data"].as_array().into_iter().flatten().enumerate() {
+      let index = item["index"].as_u64().unwrap_or(i as u64);
+      let vector: Vec<f32> = item["embedding"]
+        .as_array()
+        .ok_or_else(|| anyhow!("an embedding answer without vectors"))?
+        .iter()
+        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+        .collect();
+      data.push((index, vector));
+    }
+    if data.len() != inputs.len() {
+      bail!(
+        "the provider returned {} embeddings for {} texts",
+        data.len(),
+        inputs.len()
+      );
+    }
+    data.sort_by_key(|d| d.0);
+    let usage = &v["usage"];
+    let tokens = usage["prompt_tokens"]
+      .as_u64()
+      .or_else(|| usage["total_tokens"].as_u64())
+      .unwrap_or(0);
+    let cost = usage["cost"].as_f64().or(header_cost);
+    Ok((
+      data.into_iter().map(|d| d.1).collect(),
+      crate::memory::embed::Usage { tokens, cost },
+    ))
+  }
+
   /// Starts a streaming chat completion. Resolves once the gateway has
   /// answered with headers (which can take ~40 s on a cold start).
   pub async fn chat(
@@ -507,9 +625,10 @@ impl Client {
     if self.protocol == Protocol::Anthropic {
       return self.chat_anthropic(model, messages, tools, opts).await;
     }
+    let vision = crate::models::info(model).vision != Some(false);
     let mut body = json!({
       "model": model,
-      "messages": messages,
+      "messages": openai_messages(messages, vision),
       "stream": !opts.whole,
     });
     if !opts.whole {
@@ -564,6 +683,7 @@ impl Client {
         effort: opts.effort,
         reasoning: opts.reasoning,
         drop_mismatched_thinking: drop,
+        vision: crate::models::info(model).vision != Some(false),
       };
       let body = anthropic::request_body(messages, &params);
       let betas: &[&str] = if drop {

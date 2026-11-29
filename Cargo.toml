@@ -19,6 +19,9 @@ chook-core = { path = "crates/chook-core" }
 chook-protocol = { path = "crates/chook-protocol" }
 anstyle = "1.0.14"
 anyhow = "1.0.105"
+# Attachments: base64 for images and PDFs in requests and saved
+# conversations.
+base64 = "0.23.1"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 bytes = "1.12.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
@@ -30,6 +33,9 @@ dirs = "7.0.0"
 futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
+# Attachments: decoding PNG, JPEG, WebP and GIF, scaling them down and
+# writing them again without their metadata. Pure Rust.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 indicatif = "0.18.6"
 # The system credential store: Secret Service (Linux, through libdbus,
 # built from source so release builds stay static), Windows Credential
@@ -37,9 +43,20 @@ indicatif = "0.18.6"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "system-proxy", "query"] }
-# SQLite for the memory store (chook-core/src/memory), compiled in so
-# release builds stay static; FTS5 is part of the bundled build.
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
+# The memory store (chook-core/src/memory): an embedded vector database
+# with full-text search, in pure Rust. Published as muninn-db, imported as
+# muninn. 1.1 brings read-only opening with fair lock waits, combined
+# write batches, snapshot scans, field boosts and fusion.
+muninn = { package = "muninn-db", version = "1.1.0" }
+# Local embeddings for the memory (static model2vec models, pure Rust).
+# Without default features: no Oniguruma (C) and no download client.
+model2vec-rs = { version = "0.5.1", default-features = false }
+# model2vec-rs's tokenizer; fancy-regex keeps it pure Rust (the default
+# Oniguruma is C, esaxx_fast is C++).
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+# Reads the SQLite memory of earlier versions once, to convert it.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+sha2 = "0.10.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 similar = "3.2.1"
@@ -49,6 +66,9 @@ toml = "1.2.3"
 toml_edit = "0.25.21"
 unicode-width = "0.2"
 libc = "0.2.191"
+# Attachments: the text of PDFs for providers without PDF input. Pure
+# Rust (lopdf).
+pdf-extract = "0.12.1"
 # Asks the session bus whether a Secret Service is running, without
 # starting one (see keystore.rs). Same libdbus as keyring's.
 dbus = { version = "0.9.12", features = ["vendored"] }
@@ -61,9 +81,8 @@ enable-ansi-support = "0.3.1"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_ApplicationInstallationAndServicing", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 tempfile = "3.27.0"
 # Checking updates: the release signature (minisign, Ed25519; no
-# dependencies) and the files' SHA-256 (sha2 is in the tree already).
+# dependencies); the files' SHA-256 with sha2 above.
 minisign-verify = "0.3.0"
-sha2 = "0.10.9"
 # Tests only: throwaway release keys and signatures.
 minisign = "0.10.0"
 embed-resource = "3.0.12"

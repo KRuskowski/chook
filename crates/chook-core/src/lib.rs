@@ -12,7 +12,9 @@ pub mod agent;
 pub mod anthropic;
 #[cfg(windows)]
 pub mod appcontainer;
+pub mod attach;
 pub mod audit;
+pub mod capture;
 pub mod chat;
 pub mod client;
 pub mod config;
@@ -22,6 +24,7 @@ pub mod engine;
 pub mod events;
 pub mod helpers;
 pub mod instruction_files;
+pub mod instruction_sources;
 pub mod keystore;
 pub mod lockdown;
 pub mod login;

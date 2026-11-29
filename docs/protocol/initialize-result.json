@@ -28,6 +28,11 @@
           "description": "Approval requests are sent as events and answered with\n`approval/answer`.",
           "type": "boolean"
         },
+        "attachments": {
+          "default": false,
+          "description": "`turn/send` takes `attachments` (images, PDFs, text files).",
+          "type": "boolean"
+        },
         "helper_approvals": {
           "default": false,
           "description": "Helpers' approval requests go to this client (it asked for them\nwith `helper_approvals` in `initialize`) and are answered with\n`helpers/approve`.",
@@ -195,6 +200,13 @@
             }
           ],
           "default": null
+        },
+        "vision": {
+          "description": "The model sees images: true, false, or none when chook does not\nknow.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -403,6 +415,15 @@
     "Usage": {
       "description": "Tokens, cost and time of a turn (all of its requests together).",
       "properties": {
+        "attachment_tokens": {
+          "description": "Of the prompt tokens, about how many the attachments (images, PDFs,\nfiles) of the conversation took: chook's estimate, the provider\ncounts them in `prompt_tokens`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cache_read": {
           "default": null,
           "description": "Prompt tokens that came from the provider's prompt cache.",

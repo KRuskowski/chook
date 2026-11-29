@@ -238,7 +238,9 @@ impl MemoryView {
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
   Initialize,
-  Send(String),
+  /// `turn/send`: the text and the files, back to the composer if it
+  /// fails.
+  Send(String, Vec<p::AttachmentInput>),
   HelperSend(String),
   Answer,
   Models,
@@ -327,6 +329,11 @@ pub struct Model {
   /// Text for the composer: a question the engine handed back, or a
   /// message that could not be sent.
   pub composer_refill: Option<String>,
+  /// Files for the composer's chips: those of a question the engine
+  /// handed back or that could not be sent.
+  pub files_refill: Vec<p::AttachmentInput>,
+  /// The files of the last question sent, until its turn is over.
+  last_files: Vec<p::AttachmentInput>,
   /// Notices for toasts, oldest first; the view takes them.
   notices: Vec<(NoticeKind, String)>,
   /// The server's stderr, newest last.
@@ -369,6 +376,8 @@ impl Model {
       dialog: None,
       queued: Vec::new(),
       composer_refill: None,
+      files_refill: Vec::new(),
+      last_files: Vec::new(),
       notices: Vec::new(),
       log: VecDeque::new(),
       merging: None,
@@ -531,7 +540,7 @@ impl Model {
         Ok(init) => self.initialized(init),
         Err(e) => self.phase = Phase::Failed(format!("initialize: {e}")),
       },
-      Pending::Send(text) => {
+      Pending::Send(text, _) => {
         if let Ok(a) = parse::<p::Accepted>(result)
           && !a.queued
         {
@@ -593,9 +602,13 @@ impl Model {
         }
       }
       Pending::MemoryList => {
-        if let (Ok(list), Some(Dialog::Memory(view))) =
+        if let (Ok(mut list), Some(Dialog::Memory(view))) =
           (parse::<MemoryList>(result), &mut self.dialog)
         {
+          // Open reminders first, the rest in the engine's order.
+          list.facts.sort_by_key(|f| {
+            f.reminder.as_ref().is_none_or(|r| r.done.is_some())
+          });
           view.selected = view.selected.min(list.facts.len().saturating_sub(1));
           view.list = Some(list);
           view.details = None;
@@ -685,7 +698,13 @@ impl Model {
   fn failed(&mut self, pending: Pending, message: String) {
     match pending {
       Pending::Initialize => self.phase = Phase::Failed(message),
-      Pending::Send(text) | Pending::HelperSend(text) => {
+      Pending::Send(text, files) => {
+        self.queued.retain(|q| *q != text);
+        self.composer_refill = Some(text);
+        self.files_refill = files;
+        self.notice(NoticeKind::Error, message);
+      }
+      Pending::HelperSend(text) => {
         self.queued.retain(|q| *q != text);
         self.composer_refill = Some(text);
         self.notice(NoticeKind::Error, message);
@@ -818,7 +837,7 @@ impl Model {
           }
         }
       }
-      Event::UserMessage { ref text } => {
+      Event::UserMessage { ref text, .. } => {
         if let Some(i) = self.queued.iter().position(|q| q == text) {
           self.queued.remove(i);
         }
@@ -837,8 +856,10 @@ impl Model {
           }
         }
         self.main.apply(&event);
+        let files = std::mem::take(&mut self.last_files);
         if let Some(text) = self.main.returned.take() {
           self.composer_refill = Some(text);
+          self.files_refill = files;
         }
         // A cancel answers the approvals it stopped.
         if !self.busy() {
@@ -986,8 +1007,24 @@ impl Model {
   /// helper in a helper's view, the next task of a finished workspace
   /// in its view. Returns false when nothing was sent.
   pub fn submit(&mut self, text: &str) -> bool {
+    self.submit_with(text, Vec::new())
+  }
+
+  /// [`Model::submit`] with files, which go only to the main session.
+  pub fn submit_with(
+    &mut self,
+    text: &str,
+    files: Vec<p::AttachmentInput>,
+  ) -> bool {
     let text = text.trim_end().to_string();
-    if text.trim().is_empty() || !self.ready() {
+    if (text.trim().is_empty() && files.is_empty()) || !self.ready() {
+      return false;
+    }
+    if !files.is_empty() && self.tab != Tab::Main {
+      self.notice(
+        NoticeKind::Warning,
+        "files go only to the main conversation, not to helpers".to_string(),
+      );
       return false;
     }
     match self.tab.clone() {
@@ -995,11 +1032,12 @@ impl Model {
         if self.busy() {
           self.queued.push(text.clone());
         }
-        self.request(
-          method::TURN_SEND,
-          json!({"text": text}),
-          Pending::Send(text),
-        );
+        self.last_files = files.clone();
+        let mut params = json!({"text": text});
+        if !files.is_empty() {
+          params["attachments"] = json!(files);
+        }
+        self.request(method::TURN_SEND, params, Pending::Send(text, files));
       }
       Tab::Helper(name) => {
         self.request(
@@ -1020,6 +1058,18 @@ impl Model {
       }
     }
     true
+  }
+
+  /// Whether the model in use sees images: what the model list says,
+  /// none when it does not know.
+  pub fn vision(&self) -> Option<bool> {
+    let model = &self.status.as_ref()?.model;
+    self.model_vision(model)
+  }
+
+  /// Whether `model` sees images, as the model list says.
+  pub fn model_vision(&self, model: &str) -> Option<bool> {
+    self.models.iter().find(|m| m.id == model)?.vision
   }
 
   /// Stops what the running turn waits for. Returns false when no turn
@@ -1902,6 +1952,27 @@ impl Model {
     );
   }
 
+  /// Marks the highlighted reminder done, or open again.
+  pub fn memory_done(&mut self, done: bool) {
+    let Some(Dialog::Memory(v)) = &self.dialog else {
+      return;
+    };
+    let Some(f) = v.fact() else {
+      return;
+    };
+    let what = if done {
+      format!("{} is done", f.name)
+    } else {
+      format!("{} is open again", f.name)
+    };
+    let name = qualified(f);
+    self.request(
+      method::MEMORY_UPDATE,
+      json!({"name": name, "done": done}),
+      Pending::MemoryChanged(what),
+    );
+  }
+
   /// Moves the highlighted fact to region `to`.
   pub fn memory_promote(&mut self, to: MemoryRegionKind) {
     let Some(Dialog::Memory(v)) = &self.dialog else {
@@ -2476,9 +2547,9 @@ mod tests {
     assert_eq!(methods(&out), ["memory/list"]);
     m.line(
       &json!({"jsonrpc": "2.0", "id": 2, "result": {
-        "facts": [fact("tabs", "session"), fact("short", "project")],
+        "facts": [fact("tabs", "agent"), fact("short", "project")],
         "regions": [
-          {"kind": "session", "label": "session", "facts": 1,
+          {"kind": "agent", "label": "agent main", "facts": 1,
            "writable": true},
           {"kind": "project", "label": "project p", "facts": 1,
            "writable": true}],
@@ -2488,10 +2559,10 @@ mod tests {
     // The first fact in full.
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["memory/get"]);
-    assert_eq!(out[0].params["name"], "session/tabs");
+    assert_eq!(out[0].params["name"], "agent/tabs");
     m.line(
       &json!({"jsonrpc": "2.0", "id": 3, "result": {
-        "fact": fact("tabs", "session"), "body": "Use **tabs**."}})
+        "fact": fact("tabs", "agent"), "body": "Use **tabs**."}})
       .to_string(),
     );
     let Some(Dialog::Memory(v)) = &m.dialog else {
@@ -2503,7 +2574,7 @@ mod tests {
     assert_eq!(methods(&out), ["memory/promote"]);
     assert_eq!(
       out[0].params,
-      json!({"name": "session/tabs",
+      json!({"name": "agent/tabs",
                                      "to": "project"})
     );
     m.line(
@@ -2519,6 +2590,49 @@ mod tests {
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["memory/get", "memory/forget"]);
     assert_eq!(out[1].params["name"], "project/short");
+  }
+
+  #[test]
+  fn open_reminders_come_first_and_can_be_marked_done() {
+    let mut m = ready(false);
+    m.open_memory();
+    m.take_outbox();
+    let mut reminder = fact("update-docs", "project");
+    reminder["kind"] = json!("reminder");
+    reminder["reminder"] = json!({"trigger": "path:docs/",
+                                  "when": "when docs/ is touched"});
+    let mut done = fact("old-chore", "project");
+    done["kind"] = json!("reminder");
+    done["reminder"] = json!({"done": "2026-11-01T00:00:00Z"});
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {
+        "facts": [fact("short", "project"), done, reminder],
+        "regions": [{"kind": "project", "label": "project p", "facts": 3,
+                     "writable": true}],
+        "enabled": true}})
+      .to_string(),
+    );
+    let Some(Dialog::Memory(v)) = &m.dialog else {
+      panic!("no memory dialog")
+    };
+    let names: Vec<&str> = v
+      .list
+      .as_ref()
+      .unwrap()
+      .facts
+      .iter()
+      .map(|f| f.name.as_str())
+      .collect();
+    assert_eq!(names, ["update-docs", "short", "old-chore"]);
+    m.take_outbox();
+    m.memory_done(true);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["memory/update"]);
+    assert_eq!(
+      out[0].params,
+      json!({"name": "project/update-docs",
+                                     "done": true})
+    );
   }
 
   #[test]

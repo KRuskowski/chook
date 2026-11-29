@@ -469,6 +469,10 @@ pub struct ModelInfo {
   pub start_level: Option<Effort>,
   #[serde(default)]
   pub price: Option<Price>,
+  /// The model sees images: true, false, or none when chook does not
+  /// know.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vision: Option<bool>,
   /// The session uses this model.
   #[serde(default)]
   pub current: bool,
@@ -502,6 +506,11 @@ pub struct Usage {
   #[serde(default)]
   pub cost: Option<f64>,
   pub elapsed_ms: u64,
+  /// Of the prompt tokens, about how many the attachments (images, PDFs,
+  /// files) of the conversation took: chook's estimate, the provider
+  /// counts them in `prompt_tokens`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub attachment_tokens: Option<u64>,
 }
 
 /// What the session looks like now.
@@ -764,8 +773,13 @@ pub enum Event {
     #[serde(default)]
     notes: Vec<String>,
   },
-  /// The user's message, as it went into the conversation.
-  UserMessage { text: String },
+  /// The user's message, as it went into the conversation, with the
+  /// files attached to it.
+  UserMessage {
+    text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<Attachment>,
+  },
   /// A request to the model started (the terminal UI shows a spinner).
   RequestStarted { model: String },
   /// The model started writing a tool call.
@@ -802,6 +816,12 @@ pub enum Event {
   },
   /// The line goes away without a final form (a diff follows).
   ToolCleared { id: String },
+  /// The tool call `id` gave the model files to look at (`read_file` of
+  /// an image): what the model got, for showing next to its line.
+  ToolAttachments {
+    id: String,
+    attachments: Vec<Attachment>,
+  },
   /// A change that is applied without asking, shown as it happens.
   ChangeShown {
     title: String,
@@ -928,6 +948,9 @@ pub struct Capabilities {
   /// `helpers/approve`.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// `turn/send` takes `attachments` (images, PDFs, text files).
+  #[serde(default)]
+  pub attachments: bool,
   /// The engine looks for a newer release (the client asked with
   /// `update_check` and the user did not switch it off).
   #[serde(default)]
@@ -1016,6 +1039,9 @@ pub struct HistoryMessage {
   /// For a tool result: the call failed.
   #[serde(default)]
   pub is_error: bool,
+  /// The files of a question, or those a tool result gave the model.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub attachments: Vec<Attachment>,
 }
 
 /// The current conversation, message by message.
@@ -1038,7 +1064,239 @@ pub struct SessionList {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SendParams {
+  /// The question; may be empty when there are attachments.
   pub text: String,
+  /// Files for the model, at most [`attach::MAX_FILES`].
+  #[serde(default)]
+  pub attachments: Vec<AttachmentInput>,
+}
+
+// Attachments.
+
+/// What kind of file an attachment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+  /// PNG, JPEG, WebP or GIF, sent to the model as an image.
+  Image,
+  /// A UTF-8 text file (code, a log, CSV, Markdown), sent as text.
+  Text,
+  /// A PDF: a document for the Claude API, its text for the others.
+  Pdf,
+}
+
+/// A file for `turn/send`. Either `data`, the file itself in base64 (at
+/// most [`attach::MAX_FILE_BYTES`] bytes before encoding), with `name`;
+/// or `path`, a file the engine reads itself, which works only inside
+/// what the engine's sandbox may read (the project). A client outside
+/// the sandbox (a desktop app) sends the bytes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentInput {
+  /// The file name shown to the user and the model, e.g. `plot.png`.
+  #[serde(default)]
+  pub name: Option<String>,
+  /// The file's bytes, base64 (standard alphabet, with padding).
+  #[serde(default)]
+  pub data: Option<String>,
+  /// A path, relative to the project or absolute.
+  #[serde(default)]
+  pub path: Option<String>,
+}
+
+/// A file attached to a message, as events and the history carry it:
+/// what chook made of it (an image scaled down and without its metadata,
+/// a text cut to the limit, a PDF's text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Attachment {
+  pub name: String,
+  pub kind: AttachmentKind,
+  /// e.g. `image/png`, `text/plain`, `application/pdf`.
+  pub media_type: String,
+  /// Bytes of the file as it was attached.
+  pub size: u64,
+  /// An image's size in pixels as the model gets it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub width: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub height: Option<u32>,
+  /// A PDF's pages.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pages: Option<u32>,
+  /// A text file's lines (of what is sent).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub lines: Option<u64>,
+  /// About how many prompt tokens it takes with the session's model.
+  #[serde(default)]
+  pub tokens: u64,
+  /// Only the start of the text is sent (see `note`).
+  #[serde(default)]
+  pub truncated: bool,
+  /// What the user should know, e.g. that a PDF's layout is lost.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+  /// A small PNG of an image (at most [`attach::THUMBNAIL_EDGE`] pixels
+  /// on its long edge), base64.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub thumbnail: Option<String>,
+  /// An image as the model gets it (PNG or JPEG, `media_type`), base64,
+  /// for a larger view.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub data: Option<String>,
+}
+
+/// Limits and estimates shared by the engine and its clients, so that a
+/// client can show what an image will cost before it is sent.
+pub mod attach {
+  /// Most files per message.
+  pub const MAX_FILES: usize = 20;
+  /// Largest file that can be attached, in bytes.
+  pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+  /// Images are scaled down to at most this many pixels on the long
+  /// edge: the native size of the standard tier of the Claude API, plenty
+  /// for the other providers, which scale further themselves.
+  pub const MAX_EDGE: u32 = 1568;
+  /// ... and to at most this many 28 x 28 patches (the Claude API's
+  /// visual tokens), about 1.2 megapixels.
+  pub const MAX_PATCHES: u64 = 1568;
+  /// Long edge of the thumbnails in events and the history.
+  pub const THUMBNAIL_EDGE: u32 = 256;
+
+  /// The size an image of `width` x `height` is sent at: scaled down,
+  /// keeping its aspect ratio, until it fits [`MAX_EDGE`] and
+  /// [`MAX_PATCHES`]; smaller images keep their size.
+  pub fn fit(width: u32, height: u32) -> (u32, u32) {
+    fit_within(width, height, MAX_EDGE, MAX_PATCHES)
+  }
+
+  /// [`fit`] with other limits.
+  pub fn fit_within(
+    width: u32,
+    height: u32,
+    max_edge: u32,
+    max_patches: u64,
+  ) -> (u32, u32) {
+    let (w, h) = (width.max(1) as f64, height.max(1) as f64);
+    let mut scale = (max_edge as f64 / w.max(h)).min(1.0);
+    let area = (max_patches * 28 * 28) as f64;
+    scale = scale.min((area / (w * h)).sqrt());
+    let size = |s: f64| {
+      (
+        ((w * s).floor() as u32).max(1),
+        ((h * s).floor() as u32).max(1),
+      )
+    };
+    let (mut nw, mut nh) = size(scale);
+    // Rounding up to whole patches can still go over: shrink a little.
+    while patches(nw, nh) > max_patches && scale > 0.0 {
+      scale *= 0.99;
+      (nw, nh) = size(scale);
+    }
+    (nw, nh)
+  }
+
+  /// 28 x 28 patches of an image, rounded up on both edges.
+  pub fn patches(width: u32, height: u32) -> u64 {
+    width.div_ceil(28) as u64 * height.div_ceil(28) as u64
+  }
+
+  /// About how many prompt tokens an image of this size costs with
+  /// `model` (as sent, after [`fit`]): the Claude API counts patches,
+  /// Gemini 258 per tile of up to 768 pixels, OpenAI-style models 85
+  /// plus 170 per tile of 512 pixels after scaling to fit 2048 and 768.
+  pub fn image_tokens(model: &str, width: u32, height: u32) -> u64 {
+    let base = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    let (w, h) = (width.max(1), height.max(1));
+    if base.contains("claude") {
+      return patches(w, h);
+    }
+    if base.contains("gemini") || base.contains("gemma") {
+      if w <= 384 && h <= 384 {
+        return 258;
+      }
+      return w.div_ceil(768) as u64 * h.div_ceil(768) as u64 * 258;
+    }
+    let (mut fw, mut fh) = (w as f64, h as f64);
+    let s = (2048.0 / fw.max(fh)).min(1.0);
+    fw *= s;
+    fh *= s;
+    let s = (768.0 / fw.min(fh)).min(1.0);
+    fw *= s;
+    fh *= s;
+    let tiles = (fw / 512.0).ceil() as u64 * (fh / 512.0).ceil() as u64;
+    85 + 170 * tiles
+  }
+
+  /// About how many tokens `text` is (four bytes a token).
+  pub fn text_tokens(text: &str) -> u64 {
+    (text.len() as u64).div_ceil(4)
+  }
+
+  /// About how many tokens a PDF costs: its text, and for the Claude
+  /// API, which also looks at every page as an image, a page's image.
+  pub fn pdf_tokens(model: &str, pages: u32, text: &str) -> u64 {
+    let page_image = if model.to_lowercase().contains("claude") {
+      1600
+    } else {
+      0
+    };
+    text_tokens(text) + pages as u64 * page_image
+  }
+
+  /// `1.2 MB`, `340 KB`, `12 B`.
+  pub fn size_label(bytes: u64) -> String {
+    const K: f64 = 1000.0;
+    let b = bytes as f64;
+    if b >= K * K {
+      format!("{:.1} MB", b / (K * K))
+    } else if b >= K {
+      format!("{:.0} KB", b / K)
+    } else {
+      format!("{bytes} B")
+    }
+  }
+
+  #[cfg(test)]
+  mod tests {
+    use super::*;
+
+    #[test]
+    fn big_images_are_fitted_keeping_their_shape() {
+      assert_eq!(fit(800, 600), (800, 600));
+      let (w, h) = fit(3840, 2160);
+      assert!(w <= MAX_EDGE && h <= MAX_EDGE, "{w}x{h}");
+      assert!(patches(w, h) <= MAX_PATCHES, "{w}x{h}");
+      let ratio = w as f64 / h as f64;
+      assert!((ratio - 16.0 / 9.0).abs() < 0.01, "{ratio}");
+      // A tall strip is limited by its long edge.
+      let (w, h) = fit(400, 8000);
+      assert_eq!(h, MAX_EDGE);
+      assert_eq!(w, 78);
+      assert_eq!(fit(0, 0), (1, 1));
+    }
+
+    #[test]
+    fn token_estimates_follow_each_provider() {
+      // The Claude API's own examples: 1000 x 1000 is 1296 tokens.
+      assert_eq!(image_tokens("claude-opus-5-5", 1000, 1000), 1296);
+      assert_eq!(image_tokens("anthropic/claude-x", 200, 200), 64);
+      assert_eq!(image_tokens("gemini-flash", 300, 300), 258);
+      assert_eq!(image_tokens("gemini", 1500, 800), 4 * 258);
+      // OpenAI: 1024 x 1024 becomes 768 x 768, four tiles.
+      assert_eq!(image_tokens("gpt-5", 1024, 1024), 85 + 4 * 170);
+      assert_eq!(image_tokens("gpt-5", 100, 100), 85 + 170);
+    }
+
+    #[test]
+    fn sizes_are_short() {
+      assert_eq!(size_label(12), "12 B");
+      assert_eq!(size_label(340_000), "340 KB");
+      assert_eq!(size_label(1_234_567), "1.2 MB");
+    }
+  }
 }
 
 /// A request that starts work in the background.
@@ -1388,7 +1646,7 @@ pub struct WorkspacePruned {
 
 // The memory.
 
-/// Where a fact lives, which decides who sees it.
+/// The knowledge layer a fact lives in, which decides who sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -1399,8 +1657,10 @@ pub enum MemoryRegionKind {
   Project,
   /// One workspace (a helper's copy of the project).
   Workspace,
-  /// This run only; deleted when the session ends.
-  Session,
+  /// One agent of the project (the main agent, or a named helper), kept
+  /// across its runs. Replaces `session` (still accepted when sent).
+  #[serde(alias = "session")]
+  Agent,
 }
 
 /// What a fact is.
@@ -1418,6 +1678,24 @@ pub enum MemoryKind {
   Reference,
   /// Anything else.
   Note,
+  /// Something to do later; see [`MemoryFact::reminder`].
+  Reminder,
+}
+
+/// What makes a fact a reminder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryReminder {
+  /// When it comes up by itself: `session`, `path:<file, folder or
+  /// glob>`, `merge` or `date:YYYY-MM-DD`; none: only listed.
+  #[serde(default)]
+  pub trigger: Option<String>,
+  /// The trigger for people: `next session`, `when src/x.rs is touched`.
+  #[serde(default)]
+  pub when: Option<String>,
+  /// RFC 3339: when it was marked done; none while open.
+  #[serde(default)]
+  pub done: Option<String>,
 }
 
 /// A fact, without its body.
@@ -1429,7 +1707,8 @@ pub struct MemoryFact {
   pub name: String,
   pub kind: MemoryKind,
   pub region: MemoryRegionKind,
-  /// `global`, `project chook`, `workspace chook-fix-readme`, `session`.
+  /// `global`, `project chook`, `workspace chook-fix-readme`, `agent
+  /// main`.
   pub region_label: String,
   /// One line that says what the fact is and when it matters.
   pub description: String,
@@ -1449,6 +1728,9 @@ pub struct MemoryFact {
   /// Replaced by a newer fact (see `memory/get`).
   #[serde(default)]
   pub superseded: bool,
+  /// For a fact of kind `reminder`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reminder: Option<MemoryReminder>,
 }
 
 /// A link between two facts, or from a fact to what it is about.
@@ -1488,7 +1770,7 @@ pub struct MemoryFactDetails {
   pub superseded_reason: Option<String>,
 }
 
-/// A region the session sees.
+/// A knowledge layer the session sees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryRegion {
@@ -1515,15 +1797,20 @@ pub struct MemoryListParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryList {
-  /// Ordered by region (workspace, session, projects, global), then name.
+  /// Ordered by layer (agent, workspace, projects, global, helpers'
+  /// agents), then name.
   pub facts: Vec<MemoryFact>,
+  /// The open reminders among them (or of every layer when `region` is
+  /// given), to show first.
+  #[serde(default)]
+  pub reminders: Vec<MemoryFact>,
   pub regions: Vec<MemoryRegion>,
   /// The memory is on; when false the lists are empty and `off` says
   /// why.
   pub enabled: bool,
   #[serde(default)]
   pub off: Option<String>,
-  /// The database file.
+  /// The memory folder.
   #[serde(default)]
   pub path: Option<String>,
 }
@@ -1555,6 +1842,8 @@ pub enum MemoryVia {
   Link,
   /// No query: among the most important and recent.
   Top,
+  /// Close in meaning to the query, without sharing its words.
+  Meaning,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1604,6 +1893,10 @@ pub struct MemoryRememberParams {
   /// What it is about: file paths, `tool:x`, `topic:x`.
   #[serde(default)]
   pub about: Option<Vec<String>>,
+  /// Makes it a reminder that comes up by itself: `session`,
+  /// `path:<file, folder or glob>`, `merge` or `date:YYYY-MM-DD`.
+  #[serde(default)]
+  pub trigger: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1646,6 +1939,9 @@ pub struct MemoryUpdateParams {
   pub kind: Option<MemoryKind>,
   #[serde(default)]
   pub importance: Option<u8>,
+  /// For a reminder: true marks it done, false opens it again.
+  #[serde(default)]
+  pub done: Option<bool>,
 }
 
 /// The fact as it is after `memory/promote` or `memory/update`, or as it
@@ -1684,6 +1980,49 @@ pub enum InstructionAuthor {
   Repository,
 }
 
+/// Who an instruction file was written for: chook, or another AI tool
+/// whose file chook reads too.
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionTool {
+  /// `CHOOK.md`, `.chook/instructions.md`.
+  #[default]
+  Chook,
+  /// `AGENTS.md`: for AI agents in general.
+  Agents,
+  /// `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`.
+  ClaudeCode,
+  /// `GEMINI.md`.
+  Gemini,
+  /// `.github/copilot-instructions.md`.
+  Copilot,
+  /// `.cursor/rules/*.mdc`, `.cursorrules`.
+  Cursor,
+  /// `.windsurfrules`, `.windsurf/rules/*.md`.
+  Windsurf,
+  /// Not written for a tool in particular (`CONVENTIONS.md`).
+  Other,
+}
+
+impl InstructionTool {
+  /// The program's name, for people: `Claude Code`.
+  pub fn label(self) -> &'static str {
+    match self {
+      InstructionTool::Chook => "chook",
+      InstructionTool::Agents => "AI agents in general",
+      InstructionTool::ClaudeCode => "Claude Code",
+      InstructionTool::Gemini => "Gemini CLI",
+      InstructionTool::Copilot => "GitHub Copilot",
+      InstructionTool::Cursor => "Cursor",
+      InstructionTool::Windsurf => "Windsurf",
+      InstructionTool::Other => "other tools",
+    }
+  }
+}
+
 /// An instruction file that applies to the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1694,6 +2033,10 @@ pub struct InstructionFileInfo {
   pub id: String,
   pub scope: InstructionScope,
   pub author: InstructionAuthor,
+  /// Who it was written for; the model is told when it was another
+  /// program.
+  #[serde(default)]
+  pub tool: InstructionTool,
   /// As shown to the user: `~/.config/chook/CHOOK.md`, `src/CHOOK.md`.
   pub path: String,
   /// The file is there (an empty file counts as there).
@@ -1703,6 +2046,11 @@ pub struct InstructionFileInfo {
   /// It is in the system prompt now (or from the next message on, after
   /// a write).
   pub loaded: bool,
+  /// Why a file that is there is not in the system prompt: it holds the
+  /// same as another file, nothing but comments, leads out of the
+  /// project, or did not fit.
+  #[serde(default)]
+  pub not_loaded: Option<String>,
   /// It can be read and written through `instructions/read` and
   /// `instructions/write`.
   pub editable: bool,
@@ -1716,9 +2064,10 @@ pub struct InstructionFileInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct InstructionsList {
-  /// The user's file first, then the project's two (`CHOOK.md` always,
-  /// `.chook/instructions.md` when it exists), then folder files that
-  /// exist.
+  /// chook's own first: the user's file, the project's two (`CHOOK.md`
+  /// always, `.chook/instructions.md` when it exists), folder files that
+  /// exist; then the files of other tools that exist (`AGENTS.md`,
+  /// `CLAUDE.md`, ...), the user's before the project's.
   pub files: Vec<InstructionFileInfo>,
   /// The session uses instruction files; when false they can still be
   /// edited, and `off` says why they are not used.
@@ -1798,6 +2147,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("resume-params.json", one::<ResumeParams>()),
     ("rename-params.json", one::<RenameParams>()),
     ("send-params.json", one::<SendParams>()),
+    ("attachment.json", one::<Attachment>()),
     ("accepted.json", one::<Accepted>()),
     ("answer-params.json", one::<AnswerParams>()),
     ("list-models-params.json", one::<ListModelsParams>()),

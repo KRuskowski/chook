@@ -658,7 +658,7 @@ fn agent_reads_a_file_and_sends_the_result_back() {
   let project = sb.project("notes.txt", "hello from the notes\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "what is in notes.txt?"]),
+    &agent_args(&mock.url, &["--agent", "what is in notes.txt?"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -730,7 +730,10 @@ fn agent_refuses_paths_outside_the_folder() {
   let project = sb.project("a.txt", "a\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "read /etc/passwd and ../config.toml"]),
+    &agent_args(
+      &mock.url,
+      &["--agent", "read /etc/passwd and ../config.toml"],
+    ),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -768,7 +771,7 @@ fn agent_applies_a_change_with_yes() {
   let project = sb.project("calc.py", "def add(a, b):\n  return a - b\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "--yes", "fix add"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "fix add"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -873,7 +876,7 @@ fn agent_conversation_continues_without_agent_mode() {
   let env = [("CHOOK_API_KEY", "sk-x")];
   assert_ok(&sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "read notes.txt"]),
+    &agent_args(&mock.url, &["--agent", "read notes.txt"]),
     &env,
   ));
   let out = sb.run_detached(
@@ -1162,7 +1165,7 @@ fn empty_streamed_answer_is_asked_again_without_streaming() {
   let project = sb.project("notes.txt", "hello\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "read notes.txt"]),
+    &agent_args(&mock.url, &["--agent", "read notes.txt"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1304,7 +1307,7 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
     MockServer::routed(helper_router(project.clone(), Arc::clone(&seen)));
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "--yes", "fix add with a helper"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "fix add with a helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1461,7 +1464,7 @@ fn helpers_have_short_names_the_tools_accept() {
   });
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "--yes", "use a helper"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "use a helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1507,6 +1510,155 @@ fn helpers_have_short_names_the_tools_accept() {
   assert!(
     err.contains("✓ project-fix-add finished · 1 file changed"),
     "{err}"
+  );
+}
+
+const FOLLOW_UP: &str = "FOLLOW-UP: also add sub(a, b) to calc.py";
+
+/// Whether the helper's conversation has the follow-up in it.
+fn has_follow_up(req: &Request) -> bool {
+  body(req)["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|m| m["role"] == "user" && m["content"] == FOLLOW_UP)
+}
+
+#[test]
+fn the_orchestrator_sends_a_finished_helper_back_to_work() {
+  let sb = Sandbox::new("helpers-follow-up");
+  let project = sb.git_project("calc.py", CALC_BEFORE);
+  let mock = MockServer::routed(|req| {
+    if req.target != "/v1/chat/completions" {
+      return None;
+    }
+    if is_helper_request(req) {
+      return Some(match (has_follow_up(req), tool_results(req)) {
+        (false, 0) => tool_call_reply(
+          "h_edit",
+          "edit_file",
+          serde_json::json!({
+            "path": "calc.py",
+            "old_text": "return a - b",
+            "new_text": "return a + b"
+          }),
+        ),
+        (false, _) => text_reply("Changed calc.py."),
+        (true, 1) => tool_call_reply(
+          "h_sub",
+          "edit_file",
+          serde_json::json!({
+            "path": "calc.py",
+            "old_text": "return a + b\n",
+            "new_text": "return a + b\n\ndef sub(a, b):\n  return a - b\n"
+          }),
+        ),
+        (true, _) => text_reply("Added sub to calc.py."),
+      });
+    }
+    Some(match tool_results(req) {
+      0 => tool_call_reply(
+        "p_spawn",
+        "spawn_agent",
+        serde_json::json!({"task": HELPER_TASK, "name": "fix add",
+                           "short_name": "calc"}),
+      ),
+      1 => tool_call_reply("p_wait", "wait_agents", serde_json::json!({})),
+      2 => tool_call_reply(
+        "p_more",
+        "message_agent",
+        serde_json::json!({"name": "calc", "text": FOLLOW_UP}),
+      ),
+      3 => tool_call_reply("p_wait2", "wait_agents", serde_json::json!({})),
+      4 => tool_call_reply(
+        "p_diff",
+        "agent_diff",
+        serde_json::json!({"name": "calc"}),
+      ),
+      _ => text_reply("calc fixed add and added sub."),
+    })
+  });
+  let out = sb.run_detached(
+    &project,
+    &agent_args(
+      &mock.url,
+      &["--agent", "--yes", "fix calc.py with a helper"],
+    ),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let err = stderr(&out);
+  let reqs = mock.requests();
+  let parent: Vec<&Request> =
+    reqs.iter().filter(|r| !is_helper_request(r)).collect();
+  let helper: Vec<&Request> =
+    reqs.iter().filter(|r| is_helper_request(r)).collect();
+  assert_eq!(parent.len(), 6, "{err}");
+  assert_eq!(helper.len(), 4, "{err}");
+  // The main agent is the orchestrator by default and can send helpers
+  // more work.
+  let system = body(parent[0])["messages"][0]["content"].clone();
+  let system = system.as_str().unwrap();
+  assert!(system.contains("You are the orchestrator"), "{system}");
+  assert!(tool_names(parent[0]).contains(&"message_agent".to_string()));
+  // The finished helper continued its own conversation ...
+  let sent = tool_result(parent[3], "p_more");
+  assert!(
+    sent.starts_with("`project-fix-add` continues its work"),
+    "{sent}"
+  );
+  let resumed = body(helper[2]);
+  let earlier = resumed["messages"].as_array().unwrap();
+  assert!(
+    earlier
+      .iter()
+      .any(|m| m["role"] == "user" && m["content"] == HELPER_TASK),
+    "{resumed:#}"
+  );
+  // ... in its workspace, on top of its first change.
+  let waited = tool_result(parent[4], "p_wait2");
+  assert!(waited.contains("`project-fix-add`: done"), "{waited}");
+  assert!(waited.contains("Added sub to calc.py."), "{waited}");
+  let diff = tool_result(parent[5], "p_diff");
+  assert!(diff.contains("+  return a + b"), "{diff}");
+  assert!(diff.contains("+def sub(a, b):"), "{diff}");
+  assert!(
+    err.contains("✓ sent helper calc more instructions"),
+    "{err}"
+  );
+}
+
+#[test]
+fn without_orchestrating_the_main_agent_gets_the_old_advice() {
+  let sb = Sandbox::new("helpers-no-orchestrator");
+  let project = sb.git_project("calc.py", CALC_BEFORE);
+  sb.write_config(&format!(
+    "workspaces_dir = {}\n[helpers]\norchestrate = false\n",
+    toml_path(&sb.workspaces())
+  ));
+  let mock = MockServer::scripted(vec![text_reply("Nothing to do.")]);
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["what is in calc.py?"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let reqs = mock.requests();
+  let system = body(&reqs[0])["messages"][0]["content"].clone();
+  let system = system.as_str().unwrap();
+  assert!(!system.contains("orchestrator"), "{system}");
+  assert!(
+    system.contains("do small or tightly coupled changes yourself"),
+    "{system}"
+  );
+  // The status line says so too.
+  let report = sb.run_detached(&project, &["--permissions"], &[]);
+  assert_ok(&report);
+  assert!(
+    stdout(&report)
+      .contains("helpers: the main agent delegates only independent parts"),
+    "{}",
+    stdout(&report)
   );
 }
 
@@ -1562,7 +1714,7 @@ fn helpers_are_absent_outside_a_git_repository() {
   let project = sb.project("a.txt", "a\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "hi"]),
+    &agent_args(&mock.url, &["--agent", "hi"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1609,7 +1761,7 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
     })
   });
   let mut cmd = sb.command(
-    &agent_args(&mock.url, &["-a", "--yes", "use a slow helper"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "use a slow helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   cmd
@@ -1885,7 +2037,7 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
       .collect()
   };
 
-  // Session 1: the model saves a fact, and a note for this session only.
+  // Session 1: the model saves a fact, and a note in its own agent layer.
   let first = MockServer::scripted(vec![
     tool_call_reply(
       "m1",
@@ -1902,9 +2054,9 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
       "remember",
       serde_json::json!({
         "name": "scratch-note",
-        "description": "Working on the nightly question right now",
+        "description": "Check the toolchain file before answering",
         "body": "",
-        "region": "session"
+        "region": "agent"
       }),
     ),
     text_reply("Noted."),
@@ -1935,16 +2087,19 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
   let saved = tool_result(&reqs[1], "m1");
   assert!(saved.starts_with("Saved [build-needs-nightly]"), "{saved}");
   let note = tool_result(&reqs[2], "m2");
-  assert!(note.contains("in session"), "{note}");
+  assert!(note.contains("in agent main"), "{note}");
   assert!(stderr(&out).contains("✓ remember build-needs-nightly"));
-  // The session note went with the session.
+  // Both are kept: the agent's note outlives the session.
   assert_eq!(
     facts(),
-    [("project".to_string(), "build-needs-nightly".to_string())]
+    [
+      ("agent".to_string(), "scratch-note".to_string()),
+      ("project".to_string(), "build-needs-nightly".to_string())
+    ]
   );
 
-  // Session 2: the fact is in the index; recall finds it with a reason;
-  // the session note of session 1 is gone; then the model forgets it.
+  // Session 2: both are in the index; recall finds the fact with a
+  // reason; then the model forgets it.
   let second = MockServer::scripted(vec![
     tool_call_reply(
       "r1",
@@ -1971,24 +2126,26 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
     ),
     "{system}"
   );
-  assert!(!system.contains("scratch-note"), "{system}");
+  assert!(
+    system.contains("## agent main\n- [scratch-note]"),
+    "{system}"
+  );
   let recalled = tool_result(&reqs[1], "r1");
   assert!(recalled.contains("[build-needs-nightly]"), "{recalled}");
   assert!(recalled.contains("why: matches"), "{recalled}");
-  assert!(!recalled.contains("scratch-note"), "{recalled}");
   let forgot = tool_result(&reqs[2], "f1");
   assert!(
     forgot.starts_with("Forgot [build-needs-nightly]"),
     "{forgot}"
   );
 
-  // Session 3: nothing left.
-  assert!(facts().is_empty(), "{:?}", facts());
+  // Session 3: only the agent's note is left.
+  assert_eq!(facts(), [("agent".to_string(), "scratch-note".to_string())]);
   let third = MockServer::start();
   let out = sb.run_detached(&project, &agent_args(&third.url, &["hi"]), &env);
   assert_ok(&out);
   let system = system_prompt(&third.only_request());
-  assert!(system.contains("## Memory index\n(empty)"), "{system}");
+  assert!(system.contains("[scratch-note]"), "{system}");
   assert!(!system.contains("build-needs-nightly"), "{system}");
 }
 

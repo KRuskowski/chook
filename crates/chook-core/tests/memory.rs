@@ -7,10 +7,12 @@
 //!
 //! - Landlock (Linux): a child restricted like a chook session (the data
 //!   folder, which holds `memory/`, read-write) creates, writes and reads
-//!   the database; a second child restricted like a helper (its clone and
-//!   its own data folder, plus only the main memory folder) reads the
-//!   project's facts and writes to its workspace. The parent checks that
-//!   nothing else was created and that both children's writes arrived.
+//!   the layer databases; a second child restricted like a helper (its
+//!   clone and its own data folder, its workspace and agent layers
+//!   read-write, the global and project layers read-only) reads the
+//!   project's facts and writes to its workspace, and cannot change the
+//!   project layer's files at all. The parent checks that nothing else
+//!   was created and that both children's writes arrived.
 //! - Processes: one writer and two readers run at the same time on one
 //!   database; readers must never see an error or a count going back.
 //! - `CHOOK_MEMORY_BENCH=1`: cold open, recall p50/p95 at 5,000 and
@@ -144,16 +146,15 @@ fn landlock_parent() -> Result<(), String> {
   let status = run_child("helper", &base)?.wait().map_err(err)?;
   ensure!(status.success(), "the helper child failed: {status}");
 
-  // Only the memory folder got files: the database and its WAL files.
+  // Only the memory folder got files: the layers and the creation lock.
   let mut files: Vec<String> = std::fs::read_dir(&l.memory)
     .map_err(err)?
     .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
     .collect();
   files.sort();
   println!("files in the memory folder: {files:?}");
-  ensure!(files.contains(&"memory.db".to_string()), "no database");
   ensure!(
-    files.iter().all(|f| f.starts_with("memory.db")),
+    files == ["agents", "global", "layers.lock", "projects", "workspaces"],
     "unexpected files: {files:?}"
   );
   ensure!(
@@ -176,9 +177,9 @@ fn landlock_parent() -> Result<(), String> {
   ensure!(
     names
       == [
-        "global:likes-tests",
-        "project:wal-under-landlock",
         "workspace:helper-finding",
+        "project:wal-under-landlock",
+        "global:likes-tests",
       ],
     "stored: {names:?}"
   );
@@ -223,12 +224,11 @@ fn session_child(base: &Path) -> Result<(), String> {
   .map_err(err)?;
   let found = m.recall("writable wal", RegionSet::ALL, 5).map_err(err)?;
   ensure!(found.len() == 1, "recall under Landlock: {}", found.len());
-  // WAL really is in use: its files exist next to the database while the
-  // connection is open (SQLite removes them when the last one closes).
-  for suffix in ["-wal", "-shm"] {
-    let file = l.memory.join(format!("memory.db{suffix}"));
-    ensure!(file.exists(), "{} missing under Landlock", file.display());
-  }
+  // Each layer is a muninn database with its write-ahead log.
+  ensure!(
+    l.memory.join("global/collections/records/wal").is_dir(),
+    "no global layer under Landlock"
+  );
   // A database outside the allowed folders cannot be created.
   let refused = Memory::open(
     &l.outside.join("memory"),
@@ -249,8 +249,20 @@ fn session_child(base: &Path) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn helper_child(base: &Path) -> Result<(), String> {
   let l = Layout::new(base);
+  // Opened before the lock, as chook does: that creates the helper's own
+  // layers and tells which folders it writes and which it only reads.
+  let mut m = Memory::open(
+    &l.memory,
+    &Context::workspace(l.workspace()).with_agent("proj-helper"),
+    MemoryAccess::helper(),
+    "proj-helper",
+  )
+  .map_err(|e| format!("open as helper: {e:#}"))?;
+  let (write, read) = m.layer_dirs();
+  ensure!(write.len() == 2, "the helper writes {write:?}");
+  ensure!(read.len() == 2, "the helper reads {read:?}");
   let rules = lockdown::Rules::for_session(&l.clone, &l.ws_data)
-    .with_extra(&[], std::slice::from_ref(&l.memory));
+    .with_extra(&read, &write);
   let report =
     lockdown::restrict_with(&rules).map_err(|e| format!("restrict: {e:#}"))?;
   println!("helper child: {}", report.summary());
@@ -258,13 +270,22 @@ fn helper_child(base: &Path) -> Result<(), String> {
     std::fs::read_dir(&l.data).is_err(),
     "the helper can list the main data folder"
   );
-  let mut m = Memory::open(
-    &l.memory,
-    &Context::workspace(l.workspace()),
-    MemoryAccess::helper(),
-    "proj-helper",
-  )
-  .map_err(|e| format!("open as helper under Landlock: {e:#}"))?;
+  // The project layer's files cannot be changed, not even its lock.
+  let project_dir = read
+    .iter()
+    .find(|d| d.starts_with(l.memory.join("projects")))
+    .ok_or("no project layer")?;
+  ensure!(
+    std::fs::write(project_dir.join("x"), "x").is_err(),
+    "the helper can write into the project layer"
+  );
+  ensure!(
+    std::fs::OpenOptions::new()
+      .write(true)
+      .open(project_dir.join("LOCK"))
+      .is_err(),
+    "the helper can open the project layer for writing"
+  );
   let found = m.recall("wal", RegionSet::ALL, 5).map_err(err)?;
   ensure!(found.len() == 1, "the helper does not see the project fact");
   m.remember(RememberInput {
@@ -277,6 +298,11 @@ fn helper_child(base: &Path) -> Result<(), String> {
     ..input("helper-escape", "must not be stored")
   });
   ensure!(refused.is_err(), "the helper wrote to the project");
+  m.remember(RememberInput {
+    region: Some(RegionKind::Agent),
+    ..input("helper-habit", "the helper's own way of working")
+  })
+  .map_err(err)?;
   println!("helper child: read project, write workspace under Landlock: ok");
   Ok(())
 }

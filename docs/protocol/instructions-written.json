@@ -45,6 +45,14 @@
             "null"
           ]
         },
+        "not_loaded": {
+          "default": null,
+          "description": "Why a file that is there is not in the system prompt: it holds the\nsame as another file, nothing but comments, leads out of the\nproject, or did not fit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "description": "As shown to the user: `~/.config/chook/CHOOK.md`, `src/CHOOK.md`.",
           "type": "string"
@@ -57,6 +65,11 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "tool": {
+          "$ref": "#/$defs/InstructionTool",
+          "default": "chook",
+          "description": "Who it was written for; the model is told when it was another\nprogram."
         }
       },
       "required": [
@@ -87,6 +100,51 @@
         {
           "const": "folder",
           "description": "`CHOOK.md` in a folder between the project's top and the folder the\nsession started in.",
+          "type": "string"
+        }
+      ]
+    },
+    "InstructionTool": {
+      "description": "Who an instruction file was written for: chook, or another AI tool\nwhose file chook reads too.",
+      "oneOf": [
+        {
+          "const": "chook",
+          "description": "`CHOOK.md`, `.chook/instructions.md`.",
+          "type": "string"
+        },
+        {
+          "const": "agents",
+          "description": "`AGENTS.md`: for AI agents in general.",
+          "type": "string"
+        },
+        {
+          "const": "claude_code",
+          "description": "`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`.",
+          "type": "string"
+        },
+        {
+          "const": "gemini",
+          "description": "`GEMINI.md`.",
+          "type": "string"
+        },
+        {
+          "const": "copilot",
+          "description": "`.github/copilot-instructions.md`.",
+          "type": "string"
+        },
+        {
+          "const": "cursor",
+          "description": "`.cursor/rules/*.mdc`, `.cursorrules`.",
+          "type": "string"
+        },
+        {
+          "const": "windsurf",
+          "description": "`.windsurfrules`, `.windsurf/rules/*.md`.",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "Not written for a tool in particular (`CONVENTIONS.md`).",
           "type": "string"
         }
       ]

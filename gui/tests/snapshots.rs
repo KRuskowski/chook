@@ -48,14 +48,16 @@ fn init(helpers: bool) -> Incoming {
                      "reasoning": true, "helper_approvals": helpers},
     "models": [
       {"id": "gemini-flash", "tier": "light", "levels": ["low", "high"],
-       "price": {"input": 0.3, "output": 2.5}, "current": false},
+       "price": {"input": 0.3, "output": 2.5}, "vision": true,
+       "current": false},
       {"id": "gpt-oss-120b", "tier": "standard",
        "levels": ["low", "medium", "high"],
-       "price": {"input": 0.15, "output": 0.6}, "current": false},
+       "price": {"input": 0.15, "output": 0.6}, "vision": false,
+       "current": false},
       {"id": "claude-opus", "tier": "frontier",
        "levels": ["low", "medium", "high", "xhigh", "max"],
        "start_level": "high", "price": {"input": 5.0, "output": 25.0},
-       "current": true},
+       "vision": true, "current": true},
       {"id": "local-model", "levels": [], "current": false}
     ],
     "status": {"model": "claude-opus", "effort": "high", "provider": "work",
@@ -654,6 +656,61 @@ fn the_instructions_preview() {
   check("instructions-preview", &mut app);
 }
 
+/// A file of another tool, in the list (see `instruction_file`).
+fn other_tool_file(id: &str, tool: &str, author: &str, loaded: bool) -> Value {
+  let scope = match (author, id.contains('/')) {
+    ("user", _) => "global",
+    (_, true) => "folder",
+    _ => "project",
+  };
+  json!({"id": id, "scope": scope, "author": author, "tool": tool,
+         "path": id, "exists": true, "size": 120, "loaded": loaded,
+         "not_loaded": if loaded { Value::Null } else {
+           json!("it holds the same as AGENTS.md, which is in use")
+         },
+         "editable": author != "user",
+         "not_editable": if author == "user" {
+           json!("it is your file for another tool, outside the project: \
+                  chook reads it at the start but does not change it; open \
+                  it in your editor")
+         } else { Value::Null }})
+}
+
+/// The Instructions panel in a project that also has files for other
+/// tools, open on its `CLAUDE.md`: the scope switch takes two rows.
+#[test]
+fn the_instructions_of_other_tools() {
+  let mut app = session(true);
+  app.pump([with_memory()]);
+  app.click("instructions");
+  app.outbox();
+  let claude = other_tool_file("CLAUDE.md", "claude_code", "repository", true);
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "files": [
+      instruction_file("global", true, 312),
+      instruction_file("CHOOK.md", true, 64),
+      other_tool_file("~/.claude/CLAUDE.md", "claude_code", "user", true),
+      other_tool_file("AGENTS.md", "agents", "repository", true),
+      claude.clone(),
+      other_tool_file("GEMINI.md", "gemini", "repository", false),
+      other_tool_file(".github/copilot-instructions.md", "copilot",
+                      "repository", true),
+    ],
+    "enabled": true, "limit": 32768}}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+    "file": instruction_file("global", true, 312),
+    "text": MY_INSTRUCTIONS, "revision": "312-a"}}))]);
+  assert!(app.click("instr-scope:CLAUDE.md"));
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 6, "result": {
+    "file": claude,
+    "text": "@AGENTS.md\n\n## Claude Code\n\n- Use the Bash tool for \
+             `make lint`.\n- Run /review before a commit.\n",
+    "revision": "r1"}}))]);
+  check("instructions-other-tools", &mut app);
+}
+
 #[test]
 fn a_project_file_changed_elsewhere() {
   let project = "Use tabs in Python.\nThe build is `make all`.\n";
@@ -917,4 +974,132 @@ fn icons_sit_in_the_middle_of_their_buttons() {
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
   let img = render("icon-centring", &mut app).unwrap();
   assert_centred("stop", &img, send);
+}
+
+// Attachments.
+
+/// A small picture made in code: a gradient with a circle.
+fn picture_png(w: u32, h: u32) -> Vec<u8> {
+  let img = image::RgbImage::from_fn(w, h, |x, y| {
+    let (cx, cy) = (w as f32 * 0.6, h as f32 * 0.45);
+    let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+    if d < h as f32 * 0.25 {
+      image::Rgb([240, 200, 60])
+    } else {
+      image::Rgb([
+        (40 + x * 120 / w) as u8,
+        (60 + y * 100 / h) as u8,
+        (140 + (x + y) * 60 / (w + h)) as u8,
+      ])
+    }
+  });
+  let mut out = std::io::Cursor::new(Vec::new());
+  image::DynamicImage::ImageRgb8(img)
+    .write_to(&mut out, image::ImageFormat::Png)
+    .unwrap();
+  out.into_inner()
+}
+
+/// A question with a picture and a text file, a `read_file` of an
+/// image, and two files waiting in the composer.
+fn with_attachments() -> App {
+  let mut app = session(true);
+  let thumb = chook_gui::attach::encode(&picture_png(256, 144));
+  let full = chook_gui::attach::encode(&picture_png(1280, 720));
+  let logo = chook_gui::attach::encode(&picture_png(96, 96));
+  app.pump([
+    event(json!({"type": "user_message",
+      "text": "The chart in the screenshot looks wrong; the notes say why.",
+      "attachments": [
+        {"name": "screenshot.png", "kind": "image", "media_type": "image/png",
+         "size": 412000, "width": 1280, "height": 720, "tokens": 1190,
+         "thumbnail": thumb, "data": full},
+        {"name": "notes.md", "kind": "text", "media_type": "text/plain",
+         "size": 2100, "lines": 48, "tokens": 540}]})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 1})),
+    event(json!({"type": "tool_started", "id": "t1", "tool": "read",
+                 "label": "reading assets/logo.png"})),
+    event(
+      json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+                 "title": "read assets/logo.png", "detail": "image 96×96"}),
+    ),
+    event(
+      json!({"type": "tool_attachments", "id": "t1", "attachments": [
+      {"name": "logo.png", "kind": "image", "media_type": "image/png",
+       "size": 5300, "width": 96, "height": 96, "tokens": 16,
+       "thumbnail": logo}]}),
+    ),
+    event(json!({"type": "tools_finished"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "assistant_delta",
+      "text": "The y axis starts at 40, not 0, so the bars look three times \
+               as different as they are."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "claude-opus", "usage": {"prompt_tokens": 2950,
+      "completion_tokens": 31, "attachment_tokens": 1206,
+      "elapsed_ms": 2100}, "interrupted": false, "added": true,
+      "nothing": false, "retry": false, "max_rounds": 30})),
+  ]);
+  app.attach_bytes("pie.png", picture_png(800, 600));
+  app.attach_bytes("report.csv", b"month,sales\njan,10\nfeb,12\n".to_vec());
+  app.composer = "And this one?".into();
+  app
+}
+
+#[test]
+fn attachments_in_the_conversation_and_the_composer() {
+  let mut app = with_attachments();
+  check("attachments", &mut app);
+}
+
+#[test]
+fn a_picture_opened_larger() {
+  let mut app = with_attachments();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let id = app
+    .shown()
+    .items()
+    .iter()
+    .find(|i| matches!(i.entry, chook_gui::transcript::Entry::User { .. }))
+    .map(|i| i.id)
+    .unwrap();
+  assert!(app.click(&format!("picture:{id}:0")));
+  check("lightbox", &mut app);
+}
+
+#[test]
+fn files_dragged_over_the_window() {
+  let mut app = with_attachments();
+  app.file_drop(gloomy_app::FileDrop::Hovered("/tmp/x.png".into()));
+  check("drop", &mut app);
+}
+
+#[test]
+fn the_larger_editor() {
+  let mut app = session(true);
+  app.attach_bytes("pie.png", picture_png(800, 600));
+  app.composer = "# Review\n\nPlease look at:\n\n- the **chart** in the \
+                  screenshot\n- the `sales` column\n\nand tell me what is \
+                  off."
+    .into();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("editor:open"));
+  check("editor", &mut app);
+}
+
+#[test]
+fn a_model_that_does_not_see_images_asks() {
+  let mut app = with_attachments();
+  app.pump([event(
+    json!({"type": "status_changed", "model": "gpt-oss-120b",
+    "effort": "medium", "provider": "work", "mode": "ask", "tools": true,
+    "busy": false, "helpers": []}),
+  )]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("send"));
+  assert!(app.confirm_blind);
+  check("no-vision", &mut app);
 }

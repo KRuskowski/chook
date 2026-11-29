@@ -393,9 +393,9 @@ pub mod testing {
       self.put(
         "/latest.json",
         format!(
-          r#"{{"tag_name":"v{version}","draft":false,"prerelease":false,
-          "html_url":"https://github.com/KRuskowski/chook/releases/tag/\
-          v{version}"}}"#
+          "{{\"tag_name\":\"v{version}\",\"draft\":false,\
+          \"prerelease\":false,\"html_url\":\
+          \"https://github.com/KRuskowski/chook/releases/tag/v{version}\"}}"
         ),
       );
     }

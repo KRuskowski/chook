@@ -264,10 +264,94 @@ impl Engine {
   /// Sends a message; the turn runs on the session's task and reports
   /// through events, ending with `turn_finished`.
   pub fn send_message(&self, text: String) -> Accepted {
+    self.send_with(text, Vec::new())
+  }
+
+  /// Sends a message with files (see [`crate::attach`]).
+  pub fn send_with(
+    &self,
+    text: String,
+    attachments: Vec<crate::attach::Attachment>,
+  ) -> Accepted {
     let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
-    let job: Job = Box::new(move |st| Box::pin(st.turn(Some(text))));
+    let job: Job =
+      Box::new(move |st| Box::pin(st.turn(Some((text, attachments)))));
     let _ = self.tx.send(job);
     Accepted { queued }
+  }
+
+  /// Whether the model in use sees images: true, false, or None when
+  /// chook does not know.
+  pub fn vision(&self) -> Option<bool> {
+    crate::models::info(&self.status().model).vision
+  }
+
+  /// The files of the protocol's `turn/send`: bytes are taken as they
+  /// are; a path is read by the engine itself, so it has to be inside
+  /// what the file tools may read.
+  pub fn attachments_of(
+    &self,
+    inputs: &[p::AttachmentInput],
+  ) -> Result<Vec<crate::attach::Attachment>> {
+    if inputs.len() > crate::attach::MAX_FILES {
+      bail!(
+        "at most {} files can be attached to one message",
+        crate::attach::MAX_FILES
+      );
+    }
+    let mut out = Vec::new();
+    for input in inputs {
+      let (name, bytes) = match (&input.data, &input.path) {
+        (Some(data), None) => {
+          // Base64 is a third longer than the bytes.
+          if data.len() > crate::attach::MAX_FILE_BYTES / 3 * 4 + 8 {
+            bail!(
+              "an attachment is larger than {}",
+              crate::attach::size_label(crate::attach::MAX_FILE_BYTES as u64)
+            );
+          }
+          let name = input.name.clone().unwrap_or_else(|| "file".into());
+          (name, crate::attach::decode_base64(data)?)
+        }
+        (None, Some(path)) => {
+          let abs = self.readable_path(path)?;
+          let name = input.name.clone().unwrap_or_else(|| path.clone());
+          let bytes = read_limited(&abs)
+            .with_context(|| format!("cannot read `{path}`"))?;
+          (name, bytes)
+        }
+        _ => bail!("an attachment needs either `data` or `path`"),
+      };
+      out.push(crate::attach::from_bytes(&name, &bytes)?);
+    }
+    Ok(out)
+  }
+
+  /// Where `path` (relative to the project, or absolute) leads, if the
+  /// file tools may read it there.
+  fn readable_path(&self, path: &str) -> Result<PathBuf> {
+    let Some(root) = self.root() else {
+      bail!(
+        "this session has no project folder to read `{path}` from; send \
+         the file's bytes instead"
+      );
+    };
+    let p = std::path::Path::new(path);
+    let abs = if p.is_absolute() {
+      p.to_path_buf()
+    } else {
+      root.join(p)
+    };
+    let abs = crate::paths::canonical(&abs)
+      .with_context(|| format!("cannot find `{path}`"))?;
+    let root = crate::paths::canonical(&root).unwrap_or(root);
+    if !abs.starts_with(&root) {
+      bail!(
+        "`{path}` is outside the project, which the engine cannot read; \
+         send the file's bytes instead"
+      );
+    }
+    Ok(abs)
   }
 
   /// Drops the last answer and asks the last question again.
@@ -399,6 +483,16 @@ impl Engine {
     on: Option<bool>,
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
     self.call_sync(move |st| st.switch_tools(on))
+  }
+
+  /// `/orchestrate`, `/orchestrate on`, `/orchestrate off`: whether the
+  /// main agent is the orchestrator of its helpers, for the rest of the
+  /// session.
+  pub fn set_orchestrate(
+    &self,
+    on: Option<bool>,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    self.call_sync(move |st| st.set_orchestrate(on))
   }
 
   /// The provider's models with what chook knows about them.
@@ -563,6 +657,69 @@ impl Engine {
       None => Err(anyhow!("this chat has no supervisor")),
     });
     async move { f.await? }
+  }
+
+  /// `/screenshot` (the user's word only): the PNG, or None when the user
+  /// cancelled. Through the supervisor while the lock is on.
+  pub fn screenshot(
+    &self,
+    area: bool,
+  ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send + 'static {
+    let f = self.call_sync(move |st| match &st.session.agent {
+      Some(a) => tokio::task::block_in_place(|| a.screenshot(area)),
+      // A chat without file tools is not locked.
+      None => tokio::task::block_in_place(|| {
+        Ok(match crate::capture::screenshot(area)? {
+          crate::capture::Shot::Image(b) => Some(b),
+          crate::capture::Shot::Cancelled => None,
+        })
+      }),
+    });
+    async move { f.await? }
+  }
+
+  /// Reads a file the user attached: directly when the session may read
+  /// it, else (outside the project, under the lock) through the
+  /// supervisor, which refuses files that look like secrets. Its name
+  /// and bytes.
+  pub fn read_attachment(
+    &self,
+    path: PathBuf,
+  ) -> impl Future<Output = Result<(String, Vec<u8>)>> + Send + 'static {
+    let f = self.call_sync(move |st| {
+      let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+      let inside = st.session.agent.as_ref().is_some_and(|a| {
+        a.sandbox.locate(&path.to_string_lossy(), false).is_ok()
+      });
+      if inside || st.session.agent.is_none() {
+        if let Some(why) = crate::supervisor::attachment_refused(&path)
+          && !inside
+        {
+          bail!("{why}; chook does not attach it");
+        }
+        let bytes = read_limited(&path)
+          .with_context(|| format!("cannot read {}", path.display()))?;
+        return Ok((name, bytes));
+      }
+      let agent = st.session.agent.as_ref().expect("checked above");
+      tokio::task::block_in_place(|| agent.read_outside(&path))
+    });
+    async move { f.await? }
+  }
+
+  /// Whether `path` is inside what the session's file tools may read
+  /// (no question is needed to attach it).
+  pub fn readable_inside(&self, path: &std::path::Path) -> bool {
+    match self.root() {
+      Some(root) => {
+        let root = crate::paths::canonical(&root).unwrap_or(root);
+        crate::paths::canonical(path).is_ok_and(|p| p.starts_with(&root))
+      }
+      None => false,
+    }
   }
 
   /// How `/login` keeps a key while the kernel lock is on.
@@ -927,6 +1084,7 @@ impl Engine {
       None => RegionSet::ALL,
     };
     let facts = mem.list(filter, params.superseded)?;
+    let reminders = mem.open_reminders()?;
     let regions = mem
       .region_summary()?
       .into_iter()
@@ -939,6 +1097,7 @@ impl Engine {
       .collect();
     Ok(p::MemoryList {
       facts: facts.iter().map(crate::proto::memory_fact).collect(),
+      reminders: reminders.iter().map(crate::proto::memory_fact).collect(),
       regions,
       enabled: true,
       off: None,
@@ -985,8 +1144,16 @@ impl Engine {
       region: params.region.map(Into::into),
       about: params.about,
       source: Some("user".to_string()),
+      trigger: params
+        .trigger
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(crate::memory::Trigger::parse)
+        .transpose()?,
       ..RememberInput::default()
     })?;
+    drop(mem);
+    self.memory()?.vectors_changed();
     Ok(crate::proto::memory_remembered(&done))
   }
 
@@ -1024,6 +1191,7 @@ impl Engine {
     let fact = mem.edit(
       &params.name,
       FactEdit {
+        done: params.done,
         description: params.description,
         body: params.body,
         kind: params.kind.map(Into::into),
@@ -1075,6 +1243,23 @@ impl Engine {
   pub fn shutdown(&self) -> impl Future<Output = Result<()>> + Send + 'static {
     self.call_sync(|st| st.stop())
   }
+}
+
+/// Reads a file of at most [`crate::attach::MAX_FILE_BYTES`].
+pub fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+  use std::io::Read;
+  let limit = crate::attach::MAX_FILE_BYTES as u64;
+  let mut bytes = Vec::new();
+  std::fs::File::open(path)?
+    .take(limit + 1)
+    .read_to_end(&mut bytes)?;
+  if bytes.len() as u64 > limit {
+    return Err(std::io::Error::other(format!(
+      "the file is larger than {}",
+      crate::attach::size_label(limit)
+    )));
+  }
+  Ok(bytes)
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1368,6 +1553,19 @@ impl State {
     if let Some(cost) = total.cost {
       *self.session_cost.get_or_insert(0.0) += cost;
     }
+    // Embeddings a provider computed for meaning search (opt-in) count
+    // towards the session's cost when it says what they cost.
+    if let Some(cost) = self
+      .shared
+      .memory
+      .as_ref()
+      .and_then(|m| m.take_embedding_usage().cost)
+    {
+      *self.session_cost.get_or_insert(0.0) += cost;
+      if let Some(spend) = &mut self.budget.spend {
+        *spend += cost;
+      }
+    }
     if !total.interrupted {
       self.last = Some(total.usage());
     }
@@ -1437,7 +1635,10 @@ impl State {
   }
 
   /// One turn: a new question (`Some`) or a retry of the last one.
-  async fn turn(&mut self, question: Option<String>) {
+  async fn turn(
+    &mut self,
+    question: Option<(String, Vec<crate::attach::Attachment>)>,
+  ) {
     self.shared.busy.store(true, Ordering::SeqCst);
     self.shared.interrupt.reset();
     // Instruction files written since the last turn apply from now on.
@@ -1446,7 +1647,7 @@ impl State {
     }
     self.publish_status();
     let summary = match question {
-      Some(text) => self.ask_question(text).await,
+      Some((text, files)) => self.ask_question(text, files).await,
       None => self.retry().await,
     };
     self.shared.busy.store(false, Ordering::SeqCst);
@@ -1465,7 +1666,11 @@ impl State {
     let mut rounds = 0;
     let sink = self.shared.sink.clone();
     let interrupt = Arc::clone(&self.shared.interrupt);
+    let mut told_blind = false;
     let end = loop {
+      if !told_blind {
+        told_blind = self.tell_if_blind();
+      }
       let tools = self.session.agent.as_ref().and_then(|a| a.tools());
       let request = self.request(tools.is_some());
       let opts = self.session.request_options();
@@ -1564,14 +1769,25 @@ impl State {
             .collect(),
           stopped: false,
           failed: Vec::new(),
+          attachments: Vec::new(),
         },
       };
+      let mut files: HashMap<String, Vec<crate::attach::Attachment>> =
+        ran.attachments.into_iter().collect();
       for (id, result) in ran.results {
         let failed = ran.failed.contains(&id);
-        self
-          .conv
-          .messages
-          .push(Entry::tool_result(&id, result).failed(failed));
+        let given = files.remove(&id).unwrap_or_default();
+        if !given.is_empty() {
+          sink.emit(Event::ToolAttachments {
+            id: id.clone(),
+            attachments: self.attachment_infos(&given),
+          });
+        }
+        self.conv.messages.push(
+          Entry::tool_result(&id, result)
+            .failed(failed)
+            .with_attachments(given),
+        );
       }
       self.save();
       if ran.stopped {
@@ -1592,6 +1808,51 @@ impl State {
       self.save();
     }
     Asked { end, total, added }
+  }
+
+  /// The protocol's form of files, with estimates for the model in use.
+  fn attachment_infos(
+    &self,
+    files: &[crate::attach::Attachment],
+  ) -> Vec<p::Attachment> {
+    let vision = crate::models::info(&self.session.model).vision;
+    files
+      .iter()
+      .map(|f| f.info(&self.session.model, vision != Some(false), true))
+      .collect()
+  }
+
+  /// Says so when the conversation has images and the model is known not
+  /// to see them: they are sent as a line each instead. Returns whether
+  /// it said so.
+  fn tell_if_blind(&self) -> bool {
+    let model = &self.session.model;
+    if crate::models::info(model).vision != Some(false) {
+      return false;
+    }
+    let images = self
+      .conv
+      .messages
+      .iter()
+      .flat_map(|e| &e.attachments)
+      .filter(|a| a.is_image())
+      .count();
+    if images == 0 {
+      return false;
+    }
+    let what = if images == 1 {
+      "the image of this conversation is".to_string()
+    } else {
+      format!("the {images} images of this conversation are")
+    };
+    self.notice(
+      NoticeKind::Warning,
+      format!(
+        "{model} does not see images: {what} sent as a line saying so \
+         (/model picks one that does)"
+      ),
+    );
+    true
   }
 
   /// The end of a turn, for the client.
@@ -1628,18 +1889,30 @@ impl State {
 
   /// Asks a new question. Without an answer, the question is taken back
   /// out of the conversation and returned to the client.
-  async fn ask_question(&mut self, text: String) -> TurnSummary {
+  async fn ask_question(
+    &mut self,
+    text: String,
+    files: Vec<crate::attach::Attachment>,
+  ) -> TurnSummary {
     // The first question names the conversation, unless /rename did.
     let titled = self.conv.title.is_none()
       && !self.conv.messages.iter().any(|e| e.role == "user");
     if titled {
-      self.conv.title = Some(crate::store::title_from(&text));
+      let name = match (text.trim(), files.first()) {
+        ("", Some(f)) => f.name.clone(),
+        _ => text.clone(),
+      };
+      self.conv.title = Some(crate::store::title_from(&name));
     }
-    self.conv.messages.push(Entry::user(text.clone()));
+    let infos = self.attachment_infos(&files);
     self
-      .shared
-      .sink
-      .emit(Event::UserMessage { text: text.clone() });
+      .conv
+      .messages
+      .push(Entry::user_with(text.clone(), files));
+    self.shared.sink.emit(Event::UserMessage {
+      text: text.clone(),
+      attachments: infos,
+    });
     let asked_at = self.conv.messages.len();
     let asked = self.ask().await;
     let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
@@ -1934,6 +2207,42 @@ impl State {
     changed
   }
 
+  fn set_orchestrate(&mut self, on: Option<bool>) -> Changed {
+    let Some(agent) = self.session.agent.as_ref() else {
+      return Changed::note(NO_TOOLS);
+    };
+    if let Err(helpers::Unavailable(why)) = &agent.helpers {
+      return Changed::note(format!(
+        "helper agents are not available here: {why}"
+      ));
+    }
+    if let Some(on) = on {
+      agent.set_orchestrate(on);
+    }
+    let mut changed = Changed::note(if agent.orchestrate() {
+      "orchestrator: the model plans the work, hands it to helpers and \
+       reviews their changes (/orchestrate off: it does most of the work \
+       itself)"
+    } else {
+      "no orchestrator: the model does most of the work itself and \
+       delegates only independent parts (/orchestrate on switches back)"
+    });
+    if agent.orchestrate() && !agent.orchestrating() {
+      let why = match agent.mode() {
+        mode @ (Mode::Plan | Mode::Chat) => format!("in {mode} mode"),
+        _ => "with the rules in force".to_string(),
+      };
+      changed = changed.and(
+        NoticeKind::Note,
+        format!(
+          "{why} the model cannot start helpers; it orchestrates once it can"
+        ),
+      );
+    }
+    self.publish_status();
+    changed
+  }
+
   fn switch_provider(&mut self, provider: Provider) -> Result<Changed> {
     let client = Client::new(&provider)?;
     self.shared.models.reset(client.clone());
@@ -1965,8 +2274,8 @@ impl State {
     Ok(changed)
   }
 
-  /// Stops the helpers and the supervisor, and deletes this run's
-  /// session notes from the memory (idempotent).
+  /// Stops the helpers and the supervisor, and ends the memory's session
+  /// (idempotent).
   fn stop(&mut self) {
     if let Some(h) = &self.shared.helpers {
       h.stop();

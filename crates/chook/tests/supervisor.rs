@@ -107,7 +107,12 @@ impl Supervisor {
       .env("XDG_CONFIG_HOME", f.tmp.path().join("cfg"))
       .env("XDG_DATA_HOME", f.tmp.path().join("data"))
       .env("CHOOK_CONFIG", f.tmp.path().join("config.toml"))
-      .env("CHOOK_API_KEY", "sk-test");
+      .env("CHOOK_API_KEY", "sk-test")
+      // No desktop: a screenshot request can never reach a real one.
+      .env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/nonexistent/chook-bus",
+      );
     let mut child = cmd.spawn().expect("start the supervisor");
     let stdin = child.stdin.take();
     let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -692,6 +697,97 @@ fn the_editor_needs_exec_and_a_terminal() {
     Supervisor::start_with(&f, plain_setup(&f.root, &["editor"]), true);
   let err = error_of(&sup.send(&json!({"op": "run_editor", "text": "x"})));
   assert!(err.contains("no terminal for the editor"), "{err}");
+  sup.close();
+}
+
+#[test]
+fn screenshots_need_exec_and_a_desktop() {
+  let f = fixture();
+  let (mut sup, _) = Supervisor::start(&f, plain_setup(&f.root, &["editor"]));
+  let err = error_of(&sup.send(&json!({"op": "screenshot", "area": true})));
+  assert!(err.contains("screenshots are switched off"), "{err}");
+  sup.close();
+  // Allowed, but there is no desktop (no bus, no display): it says so.
+  let (mut sup, _) =
+    Supervisor::start(&f, plain_setup(&f.root, &["screenshot"]));
+  let err = error_of(&sup.send(&json!({"op": "screenshot", "area": true})));
+  if cfg!(target_os = "linux") {
+    assert!(err.contains("no way to take a screenshot here"), "{err}");
+  }
+  // Unknown fields make the request invalid.
+  let reply = sup.send(&json!({"op": "screenshot", "path": "/tmp/x"}));
+  assert_eq!(reply["type"], "error", "{reply}");
+  sup.close();
+}
+
+#[test]
+fn files_from_outside_are_read_only_when_they_are_plain_files() {
+  let f = fixture();
+  let (mut sup, _) = Supervisor::start(&f, plain_setup(&f.root, &[]));
+  let downloads = f.tmp.path().join("Downloads");
+  std::fs::create_dir_all(&downloads).unwrap();
+  std::fs::write(
+    downloads.join("notes.md"),
+    "# from outside
+",
+  )
+  .unwrap();
+  let reply = sup.send(&json!({"op": "read_file",
+                               "path": downloads.join("notes.md")}));
+  assert_eq!(reply["type"], "file_read", "{reply}");
+  assert_eq!(reply["name"], "notes.md");
+  // "# from outside\n" in base64.
+  assert_eq!(reply["data"], "IyBmcm9tIG91dHNpZGUK");
+  // Not relative, not a folder, not a binary, not a secret.
+  let ssh = f.tmp.path().join(".ssh");
+  std::fs::create_dir_all(&ssh).unwrap();
+  std::fs::write(
+    ssh.join("config"),
+    "Host x
+",
+  )
+  .unwrap();
+  std::fs::write(
+    downloads.join(".env"),
+    "KEY=1
+",
+  )
+  .unwrap();
+  std::fs::write(
+    downloads.join("server.key"),
+    "k
+",
+  )
+  .unwrap();
+  std::fs::write(downloads.join("tool.bin"), b"ELF ").unwrap();
+  for (path, why) in [
+    (json!("notes.md"), "must be absolute"),
+    (json!(downloads), "is not a file"),
+    (
+      json!(downloads.join("tool.bin")),
+      "not an image, a PDF or a text",
+    ),
+    (json!(ssh.join("config")), "folder of keys or logins"),
+    (json!(downloads.join(".env")), "looks like it holds secrets"),
+    (
+      json!(downloads.join("server.key")),
+      "looks like it holds secrets",
+    ),
+    (json!(f.tmp.path().join("config.toml")), "cannot find"),
+  ] {
+    let err = error_of(&sup.send(&json!({"op": "read_file", "path": path})));
+    assert!(err.contains(why), "{path}: {err}");
+  }
+  // chook's own config is not handed out either.
+  std::fs::write(
+    f.tmp.path().join("config.toml"),
+    "[x]
+",
+  )
+  .unwrap();
+  let err = error_of(&sup.send(&json!({"op": "read_file",
+    "path": f.tmp.path().join("config.toml")})));
+  assert!(err.contains("one of chook's own files"), "{err}");
   sup.close();
 }
 

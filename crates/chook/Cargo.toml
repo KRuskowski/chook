@@ -24,6 +24,7 @@ clap_mangen.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
+image.workspace = true
 indicatif.workspace = true
 serde.workspace = true
 serde_json.workspace = true

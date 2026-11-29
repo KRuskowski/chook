@@ -7,6 +7,14 @@
 //! - `base` says how it was found:
 //!   - a full-text hit: its BM25 score (name weighted 4, description 2,
 //!     body 1) divided by the best hit's, so the best hit has 1.0;
+//!   - with meaning search (vectors from the embedding model): the
+//!     full-text hits and the facts closest in meaning are fused by
+//!     muninn's hybrid fusion (normalised scores, meaning weighted 0.7,
+//!     words 0.3), and `base` is the fused score divided by the best one.
+//!     A fact counts as close in meaning only when its similarity reaches
+//!     the model's floor (0.25 for the local model) and stands out from
+//!     the rest of the memory (see [`MEANING_Z`]), so a query about
+//!     nothing in the memory finds nothing;
 //!   - a fact about a file the query names: 0.9; about another entity
 //!     (topic, tool, ...) named by a query word: 0.7;
 //!   - a neighbour, one edge away from one of the top hits: that hit's
@@ -16,8 +24,9 @@
 //!   `(1 + 0.25 × importance) × (0.5 + 0.5 × recency) ×
 //!   (1 + 0.1 × ln(1 + use_count)) × region weight`, where `recency =
 //!   0.5^(age / 30 days)` with the age taken from the later of the last
-//!   update and the last use, and the region weight is 1.3 for the
-//!   workspace, 1.2 for the session, 1.1 for a project and 1.0 for global.
+//!   update and the last use, and the layer weight is 1.4 for the agent's
+//!   own layer, 1.3 for the workspace, 1.1 for a project and 1.0 for
+//!   global, so on equal terms the closer layer comes first.
 //!
 //! So relevance decides first; importance can lift a fact by up to 1.75×,
 //! staleness can halve it. The start-up index orders by `prior` alone.
@@ -28,12 +37,24 @@ use std::collections::HashMap;
 use anyhow::Result;
 
 use super::engine::{Fact, Memory, paths_in};
-use super::store::{FactId, FactRow, RegionId, Term};
+use super::store::{FactId, FactRow, RegionId, SearchHit, Term};
 use super::types::{RegionKind, RegionSet, Rel};
 
 pub const HALF_LIFE_DAYS: f64 = 30.0;
 /// Full-text candidates looked at before re-ranking.
 const CANDIDATES: usize = 200;
+/// A fact is close in meaning when its similarity to the query lies this
+/// many standard deviations above the mean similarity of all facts (and
+/// reaches the model's floor, when it has one).
+pub const MEANING_Z: f64 = 1.5;
+/// Without a floor (a provider's model) the similarity must stand out
+/// this much instead.
+pub const MEANING_Z_NO_FLOOR: f64 = 3.0;
+/// Below this many facts with vectors, the spread says little: a fact
+/// must be closer than halfway from the mean to the best.
+const MEANING_MIN_FACTS: usize = 12;
+/// At most this many facts are found by meaning alone.
+const MEANING_CANDIDATES: usize = 20;
 
 /// How a recalled fact was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +65,9 @@ pub enum Via {
   Entity,
   /// Linked to a fact that matched.
   Link,
+  /// Close in meaning to the query (vector search), without sharing its
+  /// words.
+  Meaning,
   /// No query: the most important and recent facts.
   Top,
 }
@@ -62,7 +86,14 @@ const STOP_WORDS: &[&str] = &[
   "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from",
   "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to",
   "was", "we", "what", "when", "where", "which", "who", "why", "with", "you",
-  "der", "die", "das", "und", "ist",
+  // German.
+  "der", "die", "das", "und", "ist", "ein", "eine", "einen", "einem", "einer",
+  "eines", "den", "dem", "des", "für", "mit", "von", "zu", "zum", "zur", "im",
+  "auf", "aus", "bei", "beim", "vom", "nicht", "wie", "wird", "werden", "wir",
+  "ich", "du", "sie", "er", "es", "wer", "wo", "wann", "warum", "oder", "aber",
+  "auch", "noch", "nur", "so", "dass", "als", "am", "bis", "nach", "über",
+  "um", "sind", "hat", "haben", "kann", "soll", "darf", "muss", "man", "sich",
+  "mich", "mir", "mein", "meine", "welche",
 ];
 
 /// The words of a query, lower case, without stop words and repeats; words
@@ -127,11 +158,46 @@ fn recency(fact: &FactRow, now: i64) -> f64 {
 
 fn region_weight(kind: RegionKind) -> f64 {
   match kind {
+    RegionKind::Agent => 1.4,
     RegionKind::Workspace => 1.3,
-    RegionKind::Session => 1.2,
     RegionKind::Project => 1.1,
     RegionKind::Global => 1.0,
   }
+}
+
+/// The vector hits that stand out from the rest (`all`: every fact's
+/// similarity, best first) and reach `floor`, the model's least
+/// similarity worth counting.
+pub(super) fn meaningful(
+  all: &[SearchHit],
+  floor: Option<f64>,
+) -> Vec<SearchHit> {
+  if all.is_empty() {
+    return Vec::new();
+  }
+  let n = all.len() as f64;
+  let mean = all.iter().map(|h| h.score).sum::<f64>() / n;
+  let var = all.iter().map(|h| (h.score - mean).powi(2)).sum::<f64>() / n;
+  let best = all[0].score;
+  let z = if floor.is_some() {
+    MEANING_Z
+  } else {
+    MEANING_Z_NO_FLOOR
+  };
+  let cut = if all.len() < MEANING_MIN_FACTS {
+    mean + 0.5 * (best - mean)
+  } else {
+    mean + z * var.sqrt()
+  };
+  let floor = floor.unwrap_or(f64::MIN);
+  all
+    .iter()
+    .filter(|h| h.score >= cut && h.score >= floor)
+    // With one fact there is no spread: the floor decides.
+    .filter(|h| all.len() == 1 || h.score > mean)
+    .take(MEANING_CANDIDATES)
+    .copied()
+    .collect()
 }
 
 /// What a fact is worth regardless of the query (see the module docs).
@@ -170,8 +236,14 @@ impl Memory {
     limit: usize,
   ) -> Result<Vec<Recalled>> {
     let limit = limit.clamp(1, 50);
+    let _held = self.held()?;
     let now = self.now();
-    let regions = self.readable(filter);
+    *self.recall_note.borrow_mut() = None;
+    let regions: Vec<_> = self
+      .readable(filter)
+      .into_iter()
+      .filter(|r| !self.is_helper_layer(r.id))
+      .collect();
     let kind_of: HashMap<RegionId, RegionKind> =
       regions.iter().map(|r| (r.id, r.kind)).collect();
     let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
@@ -240,20 +312,42 @@ impl Memory {
         .collect();
     }
 
-    // 1. Full-text hits.
+    // 1. Full-text hits, fused with the facts closest in meaning when
+    // there are vectors.
     let hits = self.store.search(&terms, &ids, false, CANDIDATES)?;
-    let best = hits.first().map_or(1.0, |h| h.score).max(f64::EPSILON);
-    for hit in hits {
+    let close = self.meaning_hits(query, &ids)?;
+    let text_ids: std::collections::HashSet<FactId> =
+      hits.iter().map(|h| h.id).collect();
+    let close_ids: std::collections::HashSet<FactId> =
+      close.iter().map(|h| h.id).collect();
+    let fused = if close.is_empty() {
+      hits
+    } else {
+      super::muninn_store::fuse(&close, &hits, CANDIDATES)
+    };
+    let best = fused.first().map_or(1.0, |h| h.score).max(f64::EPSILON);
+    for hit in fused {
       if !load(&mut rows, hit.id)? {
         continue;
       }
-      let reason = match_reason(&rows[&hit.id], &terms);
+      let mut reasons = Vec::new();
+      if text_ids.contains(&hit.id) {
+        reasons.push(match_reason(&rows[&hit.id], &terms));
+      }
+      if close_ids.contains(&hit.id) {
+        reasons.push("similar in meaning".to_string());
+      }
+      let via = if text_ids.contains(&hit.id) {
+        Via::Text
+      } else {
+        Via::Meaning
+      };
       found.insert(
         hit.id,
         Candidate {
           base: (hit.score / best).clamp(0.0, 1.0),
-          via: Via::Text,
-          reasons: vec![reason],
+          via,
+          reasons,
         },
       );
     }
@@ -358,6 +452,37 @@ impl Memory {
       });
     }
     Ok(out)
+  }
+}
+
+impl Memory {
+  /// The facts that stand out as close in meaning to `query`, when there
+  /// is an embedding model; otherwise none, with a note for the user
+  /// when the model failed.
+  fn meaning_hits(
+    &self,
+    query: &str,
+    ids: &[RegionId],
+  ) -> Result<Vec<SearchHit>> {
+    let Some(embedder) = &self.embedder else {
+      return Ok(Vec::new());
+    };
+    if self.store.vector_model().is_none() {
+      return Ok(Vec::new());
+    }
+    let q = embedder.query(query);
+    *self.recall_note.borrow_mut() = q.note;
+    let Some(vector) = q.vector else {
+      return Ok(Vec::new());
+    };
+    let all = self.store.search_vectors(&vector, ids, false, usize::MAX)?;
+    Ok(meaningful(&all, embedder.min_similarity()))
+  }
+
+  /// A one-line note about the last recall for the user (meaning search
+  /// failed and recall matched words only), at most once in a row.
+  pub fn recall_note(&self) -> Option<String> {
+    self.recall_note.borrow().clone()
   }
 }
 

@@ -110,6 +110,7 @@ pub fn model_info(id: &str, current: bool) -> p::ModelInfo {
     default_level: info.default.map(Into::into),
     start_level: info.start_level().map(Into::into),
     price: info.price.map(Into::into),
+    vision: info.vision,
     current,
   }
 }
@@ -154,6 +155,7 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
     } else {
       e.content.clone()
     };
+    let vision = crate::models::info(&conv.model).vision != Some(false);
     messages.push(p::HistoryMessage {
       role,
       text,
@@ -162,6 +164,11 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
       tool_calls: calls,
       tool_call_id: e.tool_call_id.clone(),
       is_error: e.is_error,
+      attachments: e
+        .attachments
+        .iter()
+        .map(|a| a.info(&conv.model, vision, true))
+        .collect(),
     });
   }
   p::History {
@@ -209,7 +216,7 @@ impl From<crate::memory::RegionKind> for p::MemoryRegionKind {
       R::Global => p::MemoryRegionKind::Global,
       R::Project => p::MemoryRegionKind::Project,
       R::Workspace => p::MemoryRegionKind::Workspace,
-      R::Session => p::MemoryRegionKind::Session,
+      R::Agent => p::MemoryRegionKind::Agent,
     }
   }
 }
@@ -221,7 +228,7 @@ impl From<p::MemoryRegionKind> for crate::memory::RegionKind {
       p::MemoryRegionKind::Global => R::Global,
       p::MemoryRegionKind::Project => R::Project,
       p::MemoryRegionKind::Workspace => R::Workspace,
-      p::MemoryRegionKind::Session => R::Session,
+      p::MemoryRegionKind::Agent => R::Agent,
     }
   }
 }
@@ -235,6 +242,7 @@ impl From<crate::memory::Kind> for p::MemoryKind {
       K::Project => p::MemoryKind::Project,
       K::Reference => p::MemoryKind::Reference,
       K::Note => p::MemoryKind::Note,
+      K::Reminder => p::MemoryKind::Reminder,
     }
   }
 }
@@ -248,6 +256,7 @@ impl From<p::MemoryKind> for crate::memory::Kind {
       p::MemoryKind::Project => K::Project,
       p::MemoryKind::Reference => K::Reference,
       p::MemoryKind::Note => K::Note,
+      p::MemoryKind::Reminder => K::Reminder,
     }
   }
 }
@@ -260,6 +269,7 @@ impl From<crate::memory::Via> for p::MemoryVia {
       V::Entity => p::MemoryVia::Entity,
       V::Link => p::MemoryVia::Link,
       V::Top => p::MemoryVia::Top,
+      V::Meaning => p::MemoryVia::Meaning,
     }
   }
 }
@@ -285,6 +295,11 @@ pub fn memory_fact(f: &crate::memory::Fact) -> p::MemoryFact {
     last_used: f.last_used_at.map(rfc3339),
     use_count: u64::try_from(f.use_count).unwrap_or(0),
     superseded: f.superseded_by.is_some(),
+    reminder: f.reminder.as_ref().map(|r| p::MemoryReminder {
+      trigger: r.trigger.as_ref().map(|t| t.spec()),
+      when: r.trigger.as_ref().map(|t| t.describe()),
+      done: r.done_at.map(rfc3339),
+    }),
   }
 }
 
@@ -421,6 +436,37 @@ mod tests {
         serde_json::json!(m.name())
       );
     }
+  }
+
+  #[test]
+  fn history_carries_the_attachments() {
+    use crate::store::{Conversation, Entry};
+    let mut conv = Conversation::new("acme", "claude-opus-5-5", None);
+    let image = crate::attach::from_bytes(
+      "shot.png",
+      &crate::attach::samples::png(300, 150),
+    )
+    .unwrap();
+    conv
+      .messages
+      .push(Entry::user_with("what is this?", vec![image.clone()]));
+    conv.messages.push(Entry::assistant(
+      "a gradient",
+      "claude-opus-5-5",
+      false,
+    ));
+    let h = history(&conv);
+    assert_eq!(h.messages.len(), 2);
+    let a = &h.messages[0].attachments[0];
+    assert_eq!(a.name, "shot.png");
+    assert_eq!(a.kind, p::AttachmentKind::Image);
+    assert_eq!((a.width, a.height), (Some(300), Some(150)));
+    assert_eq!(a.tokens, 11 * 6);
+    assert!(a.thumbnail.is_some() && a.data.is_some());
+    assert!(h.messages[1].attachments.is_empty());
+    // On the wire, messages without files carry no `attachments`.
+    let v = serde_json::to_value(&h.messages[1]).unwrap();
+    assert!(v.get("attachments").is_none(), "{v}");
   }
 
   #[test]

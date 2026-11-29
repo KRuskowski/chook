@@ -307,11 +307,9 @@ fn a_turn_with_an_approval_through_the_app() {
   let entries: Vec<&Entry> =
     app.model.main.items().iter().map(|i| &i.entry).collect();
   assert!(matches!(entries[0], Entry::Session { resumed: true, .. }));
-  assert!(
-    entries
-      .iter()
-      .any(|e| matches!(e, Entry::User { text } if text == "write the notes"))
-  );
+  assert!(entries.iter().any(
+    |e| matches!(e, Entry::User { text, .. } if text == "write the notes")
+  ));
   assert!(entries.iter().any(|e| matches!(
     e,
     Entry::Tool { title: Some(t), .. } if t.contains("notes.txt")
