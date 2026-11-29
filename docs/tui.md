@@ -41,6 +41,7 @@ The colours come from the active theme (`/theme`): psychotropic by default, or o
 | Backspace in the empty box | remove the last attached file |
 | Ctrl+C | empty the box, or stop an answer |
 | Ctrl+L | clear the screen |
+| Ctrl+O | the whole output of the last command the model ran (`/output`) |
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
 | **Alt+Down**, Ctrl+Down | into the helper panel, then down a row |
 | **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
@@ -113,6 +114,25 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 - While the main agent works, the question waits until you open the helper's view (Alt+1), or until the answer is complete.
 
 `y`, `s`, `n`, `d` and `q` mean what they always mean, for that helper's session. `p` would write a rule into your settings file on behalf of a helper; chook does not do that, and allows the change for the rest of the helper's session instead. A helper waits for your answer until its time limit (`subagent_timeout`).
+
+## The model's commands
+
+A command the model runs ([commands.md](commands.md)) is a line like any other tool call, animated while it runs, with the last three lines of its output under it as they come (one on a window shorter than 16 rows), inside the conversation above the box, so the box, the status line and the panel stay where they are. When it ends, the line says how (`exit 0 · 4.2 s · 38 lines`) and its last four lines stay under it, with how many more there were:
+
+```
+ ● ran `cargo test -p parser`
+   ⎿ exit 101 · 4.2 s · 38 lines
+     test result: FAILED. 11 passed; 1 failed
+     … 34 more lines · Ctrl+O shows all
+```
+
+| Command | What it does |
+|---|---|
+| Ctrl+O, `/output [ID]` | the whole output of the last command, or of command `ID` (what chook keeps: the first 64 KB and the last 192 KB) |
+| `/commands` | the commands of this session, running ones first: number, state, time, lines, `[bg]` for background ones |
+| `/stop ID` | stop a command and everything it started, a background one too |
+
+Ctrl+C while a command runs stops it, and the answer with it. A command the model started in the background keeps running after the answer; when it ends, a line says so before your next prompt.
 
 ## Commands for helpers
 

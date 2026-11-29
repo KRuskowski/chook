@@ -36,6 +36,7 @@ pub mod presets;
 pub mod proto;
 pub mod providers;
 pub mod registry;
+pub mod run;
 pub mod sandbox;
 pub mod settings;
 pub mod store;

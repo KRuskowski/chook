@@ -208,8 +208,10 @@ pub enum Access {
   ReadWrite,
   /// Read and list.
   ReadOnly,
-  /// Read and execute: chook's own program.
+  /// Read and execute: chook's own program, the toolchains of commands.
   Execute,
+  /// Everything of `ReadWrite` and executing: the project, for commands.
+  ReadWriteExecute,
 }
 
 impl Access {
@@ -218,12 +220,16 @@ impl Access {
       Access::ReadWrite => READ_WRITE,
       Access::ReadOnly => READ,
       Access::Execute => READ | FILE_EXECUTE,
+      Access::ReadWriteExecute => READ_WRITE | FILE_EXECUTE,
     }
   }
 
   /// True when `self` allows everything `other` does.
   fn covers(self, other: Access) -> bool {
-    self == other || (self == Access::ReadWrite && other == Access::ReadOnly)
+    self == other
+      || (self == Access::ReadWrite && other == Access::ReadOnly)
+      || (self == Access::Execute && other == Access::ReadOnly)
+      || self == Access::ReadWriteExecute
   }
 }
 
@@ -1086,6 +1092,24 @@ impl Session {
     spawn(&self.sid, exe, command_line, &env, inherit)
   }
 
+  /// Starts `exe` like [`Session::spawn`], with what `options` says
+  /// instead of the defaults: its own standard handles, only the given
+  /// environment, no network, and a job that lets it start processes.
+  pub fn spawn_with(
+    &self,
+    exe: &Path,
+    command_line: &OsStr,
+    options: &SpawnOptions,
+  ) -> Result<Confined> {
+    let mut env: Vec<(OsString, OsString)> = options.env.clone();
+    if let Some(temp) = profile_folder(self.profile()) {
+      let temp = temp.join("AC").join("Temp");
+      env.push(("TEMP".into(), temp.clone().into()));
+      env.push(("TMP".into(), temp.into()));
+    }
+    spawn_inner(&self.sid, exe, command_line, &env, options)
+  }
+
   /// Takes back every grant, deletes the profile and the record.
   pub fn close(self) -> Result<()> {
     let _lock = LedgerLock::take(&self.dir)?;
@@ -1107,6 +1131,27 @@ impl Session {
     std::mem::forget(self);
   }
 }
+
+/// How [`Session::spawn_with`] starts a process.
+#[derive(Default)]
+pub struct SpawnOptions {
+  /// Standard input, output and error (default: this process's).
+  pub stdio: Option<[RawHandle; 3]>,
+  /// More handles to inherit.
+  pub inherit: Vec<RawHandle>,
+  /// The environment: only these with `clean`, else this process's plus
+  /// these.
+  pub env: Vec<(OsString, OsString)>,
+  pub clean: bool,
+  /// The network capabilities (internet, local network).
+  pub network: bool,
+  /// The job lets the process start others (most [`TREE_PROCESSES`]),
+  /// still without breaking away.
+  pub tree: bool,
+}
+
+/// Most processes in a command runner's job.
+pub const TREE_PROCESSES: u32 = 512;
 
 /// A process running in an AppContainer and its job.
 pub struct Confined {
@@ -1177,7 +1222,15 @@ pub fn quote_arg(arg: &OsStr) -> OsString {
 /// This process's environment with `extra` set, as a sorted block for
 /// `CreateProcessW`.
 fn environment_block(extra: &[(OsString, OsString)]) -> Vec<u16> {
-  let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+  environment_block_from(std::env::vars_os(), extra)
+}
+
+/// `base` with `extra` set, as a sorted block for `CreateProcessW`.
+pub fn environment_block_from(
+  base: impl Iterator<Item = (OsString, OsString)>,
+  extra: &[(OsString, OsString)],
+) -> Vec<u16> {
+  let mut vars: Vec<(OsString, OsString)> = base
     .filter(|(k, _)| {
       !extra.iter().any(|(e, _)| {
         e.to_string_lossy()
@@ -1262,7 +1315,9 @@ impl Drop for Attributes {
   }
 }
 
-fn new_job() -> Result<OwnedHandle> {
+/// A job that kills what is in it when closed, without breaking away,
+/// with at most `processes` processes in it.
+pub fn job_with(processes: u32) -> Result<OwnedHandle> {
   // SAFETY: an anonymous job; the handle is owned from here on.
   let job = unsafe { CreateJobObjectW(null(), null()) };
   if job.is_null() {
@@ -1277,7 +1332,7 @@ fn new_job() -> Result<OwnedHandle> {
   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
     | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-  limits.BasicLimitInformation.ActiveProcessLimit = 1;
+  limits.BasicLimitInformation.ActiveProcessLimit = processes;
   let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
     UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
       | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
@@ -1328,10 +1383,35 @@ fn spawn(
   env: &[(OsString, OsString)],
   inherit: &[RawHandle],
 ) -> Result<Confined> {
-  let caps: Vec<Sid> = NETWORK_CAPABILITIES
-    .iter()
-    .map(|c| Sid::parse(c))
-    .collect::<Result<_>>()?;
+  spawn_inner(
+    sid,
+    exe,
+    command_line,
+    env,
+    &SpawnOptions {
+      inherit: inherit.to_vec(),
+      network: true,
+      ..SpawnOptions::default()
+    },
+  )
+}
+
+fn spawn_inner(
+  sid: &Sid,
+  exe: &Path,
+  command_line: &OsStr,
+  env: &[(OsString, OsString)],
+  options: &SpawnOptions,
+) -> Result<Confined> {
+  let inherit = &options.inherit[..];
+  let caps: Vec<Sid> = if options.network {
+    NETWORK_CAPABILITIES
+      .iter()
+      .map(|c| Sid::parse(c))
+      .collect::<Result<_>>()?
+  } else {
+    Vec::new()
+  };
   let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = caps
     .iter()
     .map(|c| SID_AND_ATTRIBUTES {
@@ -1341,12 +1421,16 @@ fn spawn(
     .collect();
   let capabilities = SECURITY_CAPABILITIES {
     AppContainerSid: sid.ptr,
-    Capabilities: cap_attrs.as_mut_ptr(),
+    Capabilities: if cap_attrs.is_empty() {
+      null_mut()
+    } else {
+      cap_attrs.as_mut_ptr()
+    },
     CapabilityCount: cap_attrs.len() as u32,
     Reserved: 0,
   };
   // Only these handles are inherited, whatever else is inheritable.
-  let stdio = std_handles();
+  let stdio = options.stdio.unwrap_or_else(std_handles);
   let mut handles: Vec<RawHandle> = Vec::new();
   for &h in stdio.iter().chain(inherit) {
     if usable(h) && !handles.contains(&h) {
@@ -1395,7 +1479,11 @@ fn spawn(
   si.StartupInfo.hStdError = stdio[2];
   si.lpAttributeList = attrs.list();
   let mut line = wide(command_line);
-  let block = environment_block(env);
+  let block = if options.clean {
+    environment_block_from(std::iter::empty(), env)
+  } else {
+    environment_block(env)
+  };
   let mut flags = EXTENDED_STARTUPINFO_PRESENT
     | CREATE_SUSPENDED
     | CREATE_UNICODE_ENVIRONMENT;
@@ -1436,7 +1524,7 @@ fn spawn(
       OwnedHandle::from_raw_handle(pi.hThread),
     )
   };
-  let job = match new_job() {
+  let job = match job_with(if options.tree { TREE_PROCESSES } else { 1 }) {
     Ok(job) => job,
     Err(e) => {
       // SAFETY: our suspended child.
@@ -1463,6 +1551,282 @@ fn spawn(
   })
 }
 
+/// Starts `exe` with `command_line` in `cwd`, with exactly the
+/// environment `env`, the standard handles `stdio` (and no other handle
+/// inherited), suspended; puts it into `job` and lets it run. The process
+/// gets this process's token: inside an AppContainer, the same one. Its
+/// handle and id.
+pub fn start_in_job(
+  exe: &Path,
+  command_line: &OsStr,
+  cwd: &Path,
+  env: &[(OsString, OsString)],
+  stdio: [RawHandle; 3],
+  job: &OwnedHandle,
+) -> Result<(OwnedHandle, u32)> {
+  let mut handles: Vec<RawHandle> = Vec::new();
+  for &h in &stdio {
+    if usable(h) && !handles.contains(&h) {
+      handles.push(h);
+    }
+  }
+  let mut flags_before = Vec::new();
+  for &h in &handles {
+    let mut flags = 0u32;
+    // SAFETY: valid handles of this process.
+    unsafe {
+      windows_sys::Win32::Foundation::GetHandleInformation(h, &mut flags);
+      SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    }
+    flags_before.push((h, flags & HANDLE_FLAG_INHERIT));
+  }
+  let restore = || {
+    for &(h, flags) in &flags_before {
+      // SAFETY: valid handles of this process.
+      unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, flags) };
+    }
+  };
+  let mut attrs = Attributes::new(1)?;
+  // SAFETY: `handles` lives until CreateProcessW returns.
+  unsafe {
+    attrs.set(
+      PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+      handles.as_ptr() as *const c_void,
+      handles.len() * std::mem::size_of::<RawHandle>(),
+    )?;
+  }
+  // SAFETY: zeroed is a valid empty STARTUPINFOEXW.
+  let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+  si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = stdio[0];
+  si.StartupInfo.hStdOutput = stdio[1];
+  si.StartupInfo.hStdError = stdio[2];
+  si.lpAttributeList = attrs.list();
+  let mut line = wide(command_line);
+  let block = environment_block_from(std::iter::empty(), env);
+  let flags = EXTENDED_STARTUPINFO_PRESENT
+    | CREATE_SUSPENDED
+    | CREATE_UNICODE_ENVIRONMENT
+    | CREATE_NO_WINDOW;
+  let dir = wide(cwd);
+  // SAFETY: zeroed is a valid empty PROCESS_INFORMATION.
+  let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+  // SAFETY: all pointers are valid for the call; the command line buffer
+  // is writable as CreateProcessW requires.
+  let ok = unsafe {
+    CreateProcessW(
+      wide(exe).as_ptr(),
+      line.as_mut_ptr(),
+      null(),
+      null(),
+      1,
+      flags,
+      block.as_ptr() as *const c_void,
+      dir.as_ptr(),
+      &si.StartupInfo,
+      &mut pi,
+    )
+  };
+  let error = (ok == 0).then(|| last_error("cannot start the command"));
+  restore();
+  drop(attrs);
+  if let Some(e) = error {
+    return Err(e);
+  }
+  // SAFETY: handles from CreateProcessW, owned from here on.
+  let (process, thread) = unsafe {
+    (
+      OwnedHandle::from_raw_handle(pi.hProcess),
+      OwnedHandle::from_raw_handle(pi.hThread),
+    )
+  };
+  // SAFETY: valid job and process handles.
+  if unsafe {
+    AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle())
+  } == 0
+  {
+    let e = last_error("cannot put the command in its job");
+    // SAFETY: our suspended child.
+    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+    return Err(e);
+  }
+  // SAFETY: the suspended main thread of our child.
+  unsafe { ResumeThread(thread.as_raw_handle()) };
+  Ok((process, pi.dwProcessId))
+}
+
+/// Ends everything in `job`.
+pub fn kill_job(job: &OwnedHandle) {
+  // SAFETY: a job handle we own.
+  unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+}
+
+/// Waits for `process` to end; its exit code.
+pub fn wait_process(process: &OwnedHandle) -> u32 {
+  let mut code = 1u32;
+  // SAFETY: a process handle we own.
+  unsafe {
+    WaitForSingleObject(process.as_raw_handle(), INFINITE);
+    GetExitCodeProcess(process.as_raw_handle(), &mut code);
+  }
+  code
+}
+
+// The command runner, started by the warden in an AppContainer of its own.
+
+/// What the warden started for the commands.
+pub struct RunnerStarted {
+  /// Its AppContainer; [`Session::close`] takes it back.
+  pub session: Session,
+  pub child: Confined,
+  /// The runner's stdin and stdout, for [`crate::run::commands::handed`].
+  pub stdin: File,
+  pub stdout: File,
+  pub report: crate::run::wire::Report,
+}
+
+/// The environment variable that tells the runner its profile's name.
+pub const RUN_PROFILE_ENV: &str = "CHOOK_RUN_PROFILE";
+
+/// Starts the runner of the model's commands in an AppContainer of its
+/// own (profile `chook.run.…`), opened to the folders of `setup` and
+/// nothing of chook's: the project read, write and execute, the
+/// toolchains read and execute, a few files read only; in a job that lets
+/// it start the commands' processes, without breaking away; with network
+/// capabilities only when the commands' network is on. Hands it `setup`
+/// and waits for its report.
+pub fn start_runner(
+  setup: &crate::run::wire::Setup,
+  seals: &[Seal],
+) -> Result<RunnerStarted> {
+  use crate::run::wire::{Message, NetSetup};
+  let exe = std::env::current_exe().context("cannot find chook itself")?;
+  let mut grants: Vec<Grant> = Vec::new();
+  for p in &setup.read_write {
+    grants.push(Grant::new(p, Access::ReadWriteExecute));
+  }
+  for p in &setup.exec {
+    grants.push(Grant::new(p, Access::Execute));
+  }
+  for p in setup.read_only.iter().chain(&setup.write_files) {
+    grants.push(Grant::new(p, Access::ReadOnly));
+  }
+  grants.push(Grant::new(&exe, Access::Execute));
+  let session = Session::create("run", &grants, seals)?;
+  let (in_r, mut in_w) = std::io::pipe().context("cannot create a pipe")?;
+  let (mut out_r, out_w) = std::io::pipe().context("cannot create a pipe")?;
+  let nul = File::options()
+    .write(true)
+    .open("NUL")
+    .context("cannot open NUL")?;
+  let mut env: Vec<(OsString, OsString)> = ["SystemRoot", "windir"]
+    .iter()
+    .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
+    .collect();
+  env.push((RUN_PROFILE_ENV.into(), session.profile().into()));
+  let options = SpawnOptions {
+    stdio: Some([
+      in_r.as_raw_handle(),
+      out_w.as_raw_handle(),
+      nul.as_raw_handle(),
+    ]),
+    inherit: Vec::new(),
+    env,
+    clean: true,
+    network: setup.network != NetSetup::None,
+    tree: true,
+  };
+  let mut line = quote_arg(exe.as_os_str());
+  line.push(" ");
+  line.push(crate::run::runner::ARG);
+  let child = match session.spawn_with(&exe, &line, &options) {
+    Ok(c) => c,
+    Err(e) => {
+      let _ = session.close();
+      return Err(e);
+    }
+  };
+  drop((in_r, out_w, nul));
+  let fail = |child: Confined, session: Session, e: anyhow::Error| {
+    child.kill();
+    let _ = session.close();
+    Err(e)
+  };
+  let text = serde_json::to_string(setup)? + "\n";
+  if let Err(e) = in_w.write_all(text.as_bytes()).and_then(|_| in_w.flush()) {
+    return fail(
+      child,
+      session,
+      anyhow!("the command runner did not start: {e}"),
+    );
+  }
+  // Byte by byte: nothing after the first line may be taken from the pipe.
+  let mut answer = Vec::new();
+  let mut byte = [0u8; 1];
+  loop {
+    match out_r.read(&mut byte) {
+      Ok(1) if byte[0] == b'\n' => break,
+      Ok(1) => answer.push(byte[0]),
+      _ => {
+        return fail(
+          child,
+          session,
+          anyhow!("the command runner ended at once"),
+        );
+      }
+    }
+  }
+  let report = match serde_json::from_slice::<Message>(&answer) {
+    Ok(Message::Ready { report }) => report,
+    Ok(Message::Error { message }) => {
+      return fail(child, session, anyhow!(message));
+    }
+    _ => {
+      return fail(
+        child,
+        session,
+        anyhow!("the command runner answered something else"),
+      );
+    }
+  };
+  Ok(RunnerStarted {
+    session,
+    child,
+    stdin: File::from(OwnedHandle::from(in_w)),
+    stdout: File::from(OwnedHandle::from(out_r)),
+    report,
+  })
+}
+
+static RUNNER_TAKEN: Mutex<bool> = Mutex::new(false);
+
+/// In the confined copy, once: the runner the warden started (its stdin,
+/// stdout and report), or why it did not start; `None` when the warden
+/// started none.
+#[allow(clippy::type_complexity)]
+pub fn take_runner()
+-> Option<Result<(File, File, crate::run::wire::Report), String>> {
+  let handoff = HANDOFF.get()?;
+  let mut taken = RUNNER_TAKEN.lock().ok()?;
+  if *taken {
+    return None;
+  }
+  *taken = true;
+  if let Some(why) = &handoff.runner_error {
+    return Some(Err(why.clone()));
+  }
+  let (stdin, stdout, report) = handoff.runner.clone()?;
+  // SAFETY: inherited pipe handles the warden passed for us alone.
+  let files = unsafe {
+    (
+      File::from_raw_handle(stdin as usize as RawHandle),
+      File::from_raw_handle(stdout as usize as RawHandle),
+    )
+  };
+  Some(Ok((files.0, files.1, report)))
+}
+
 // The warden and the hand-off.
 
 /// What the confined copy needs from the warden: the reasons it cannot
@@ -1479,6 +1843,12 @@ struct Handoff {
   /// confinement it reported.
   supervisor: Option<(u64, u64, Confinement)>,
   helpers_error: Option<String>,
+  /// The command runner's pipes (inherited handles) and its report.
+  #[serde(default)]
+  runner: Option<(u64, u64, crate::run::wire::Report)>,
+  /// Why there is no command runner.
+  #[serde(default)]
+  runner_error: Option<String>,
   /// For the startup line.
   detail: String,
 }
@@ -1575,6 +1945,9 @@ pub struct Carry {
   /// Folders readable from inside when they exist (themes, the global
   /// instructions).
   pub read_only: Vec<PathBuf>,
+  /// The command runner to start (see [`start_runner`]), or why there is
+  /// none.
+  pub run: Option<Result<crate::run::wire::Setup, String>>,
 }
 
 /// The host of `url` when it is this computer.
@@ -1659,6 +2032,9 @@ fn refusal(rules: &Rules, carry: &Carry) -> Option<String> {
 struct Warden {
   session: Option<Session>,
   child: Option<Confined>,
+  /// The command runner's AppContainer and process.
+  run_session: Option<Session>,
+  runner: Option<Confined>,
 }
 
 static WARDEN: Mutex<Option<Warden>> = Mutex::new(None);
@@ -1684,10 +2060,17 @@ fn finish_warden() {
   {
     child.kill();
   }
-  if let Some(session) = warden.session.take()
-    && let Err(e) = session.close()
+  if let Some(runner) = warden.runner.take() {
+    runner.kill();
+    runner.wait_timeout(Some(Duration::from_secs(5)));
+  }
+  for session in [warden.session.take(), warden.run_session.take()]
+    .into_iter()
+    .flatten()
   {
-    eprintln!("chook: {e:#}");
+    if let Err(e) = session.close() {
+      eprintln!("chook: {e:#}");
+    }
   }
 }
 
@@ -1749,6 +2132,17 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
     .supervisor
     .as_ref()
     .and_then(|c| c.lock().ok()?.pipes());
+  let (runner, runner_error) = match &carry.run {
+    None => (None, None),
+    Some(Err(why)) => (None, Some(why.clone())),
+    Some(Ok(setup)) => match start_runner(setup, &carry.seal) {
+      Ok(r) => (Some(r), None),
+      Err(e) => (
+        None,
+        Some(format!("the command sandbox could not be set up: {e:#}")),
+      ),
+    },
+  };
   let handoff = Handoff {
     config: carry.config,
     provider: Some((carry.provider, carry.key)),
@@ -1757,12 +2151,23 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
       .zip(carry.confinement)
       .map(|((i, o), conf)| (i as u64, o as u64, conf)),
     helpers_error: carry.helpers_error,
+    runner: runner.as_ref().map(|r| {
+      (
+        r.stdin.as_raw_handle() as u64,
+        r.stdout.as_raw_handle() as u64,
+        r.report.clone(),
+      )
+    }),
+    runner_error,
     detail,
   };
   let (reader, mut writer) = std::io::pipe().context("cannot create a pipe")?;
   let mut inherit = vec![reader.as_raw_handle()];
   if let Some((i, o)) = pipes {
     inherit.extend([i as RawHandle, o as RawHandle]);
+  }
+  if let Some(r) = &runner {
+    inherit.extend([r.stdin.as_raw_handle(), r.stdout.as_raw_handle()]);
   }
   // SAFETY: no arguments; the line stays valid for the process' life.
   let command_line = unsafe { from_wide(GetCommandLineW()) };
@@ -1775,14 +2180,29 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
     Err(e) => {
       let why = format!("{e:#}");
       let _ = session.close();
+      if let Some(r) = runner {
+        r.child.kill();
+        let _ = r.session.close();
+      }
       return Ok(not_enforced(rules, why));
     }
   };
   drop(reader);
+  // The runner's pipes belong to the confined copy now: once it ends, the
+  // runner sees them close and stops.
+  let (run_session, runner_child) = match runner {
+    Some(r) => {
+      drop((r.stdin, r.stdout));
+      (Some(r.session), Some(r.child))
+    }
+    None => (None, None),
+  };
   // From here on this process only waits and cleans up.
   *WARDEN.lock().unwrap() = Some(Warden {
     session: Some(session),
     child: Some(child),
+    run_session,
+    runner: runner_child,
   });
   // SAFETY: a handler with the right signature, for the process' life.
   unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };

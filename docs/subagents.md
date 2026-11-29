@@ -54,7 +54,7 @@ By default the model you talk to acts as an orchestrator: it plans the work and 
 - do only what is not worth delegating itself: answering questions, edits of a few lines, coordination, merge conflicts and the final integration;
 - tell you at the end which helper did what.
 
-Helpers in turn are told that the agent that started them may send them follow-up instructions, and to end with a summary for its review: what they changed and in which files, how they checked it, and what is still open.
+Helpers in turn are told that the agent that started them may send them follow-up instructions, to build and run the relevant tests in their copy before they finish (they can run [commands](commands.md) there, sandboxed like yours), and to end with a summary for its review: what they changed and in which files, which commands they ran and what those reported, and what is still open. The orchestrator says in each task how the result is checked and asks for the test results when a summary lacks them.
 
 The orchestrator needs helpers: in a folder that is not a git repository, in `plan` and `chat` mode, and when a rule denies `spawn`, the model is not told to orchestrate. With `orchestrate = false` (below) the model gets the earlier advice instead: use helpers for independent pieces of work that touch different files, and do small or tightly coupled changes itself. `/orchestrate off` does the same for the rest of a session, `/orchestrate on` switches back, and `/orchestrate` alone says which applies. The start line says `helpers: orchestrator, up to 3 at once` while the orchestrator is on, and `chook --permissions` says where the setting comes from. The desktop app has no switch for it yet; it follows the config file.
 
@@ -141,7 +141,7 @@ A helper is `chook serve --stdio` (the engine protocol of [protocol.md](protocol
 
 The supervisor speaks JSON-RPC with it: it sends the task as the first message, relays its approval requests to your session (which asks you, or answers "nobody can be asked" when nobody can be; then a rule that asks makes the helper skip that call and say so), passes on messages sent to the helper while it works (each answered in a turn of its own), and asks it to end once its last turn is over. Its answers become the helper's summary. Every event of the helper (its answer as it is written, each tool call) is relayed to your session, tagged with the helper's name; the terminal shows the helper's line and its final line, and a program driving chook can show all of it.
 
-A helper applies its changes without asking: it works on a copy, and you review everything at the merge.
+A helper applies its changes without asking: it works on a copy, and you review everything at the merge. Its commands run without asking too (it runs in `yolo` mode), in a runner of its own that holds them in the helper's clone exactly as yours are held in the project ([commands.md](commands.md#the-sandbox)); your `deny` and `ask` rules for `run` still apply, and an `ask` comes to you as a question.
 
 ### What is confined, per system
 
@@ -150,6 +150,7 @@ A helper applies its changes without asking: it works on a copy, and you review 
 | Your chook session | Landlock: project folder and data folder only, no programs | AppContainer: the same folders, no programs | path checks |
 | Supervisor | not confined; fixed requests only (see above) | same | same |
 | Each helper | Landlock: its clone, its `.chook` folder and the memory folder only, no programs | AppContainer of its own: the same folders, no programs | path checks only |
+| Commands (yours and each helper's) | a runner of their own: Landlock with programs allowed in the project or clone, the toolchains and the system; seccomp; a pid namespace per command | an AppContainer of their own, a job per command | not confined: each command asks |
 
 On Linux each helper locks itself in at startup exactly like chook does, network restriction included; its log starts with a line such as `agent mode · root …/my-project · yolo · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53`, and `agent_status` reports it. A helper cannot read or change your project, other workspaces, or the record of its workspace (a helper with several repositories can reach the copy `workspace.json` in its folder, which chook does not trust).
 

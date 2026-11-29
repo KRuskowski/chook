@@ -74,3 +74,9 @@ harness = false
 [[test]]
 name = "appcontainer"
 harness = false
+
+# The sandbox of the model's commands on Windows (an AppContainer of its
+# own); starts itself again as the runner and as a sleeper.
+[[test]]
+name = "commands_windows"
+harness = false

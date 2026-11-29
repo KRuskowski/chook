@@ -66,6 +66,30 @@ pub enum Entry {
     /// Files the call gave the model (an image `read_file` read).
     attachments: Vec<Attachment>,
   },
+  /// A command the model runs (`run_command`): its output as it comes,
+  /// and how it ended.
+  Command {
+    /// The command's number in the session.
+    id: u64,
+    /// The `tool_started` line it replaces.
+    tool_id: Option<String>,
+    command: String,
+    cwd: String,
+    background: bool,
+    /// The output kept: the last [`COMMAND_KEEP`] bytes.
+    output: String,
+    /// Bytes left out at the start of `output`.
+    dropped: u64,
+    running: bool,
+    exit_code: Option<i32>,
+    /// `timed out`, `stopped`, `not started: …`, when it did not simply
+    /// exit.
+    ended: Option<String>,
+    duration_ms: u64,
+    lines: u64,
+    /// The whole output is shown, not only its last lines.
+    expanded: bool,
+  },
   /// A change applied without asking.
   Change {
     title: String,
@@ -95,6 +119,9 @@ pub enum Entry {
     text: String,
   },
 }
+
+/// Bytes of a command's output a card keeps.
+pub const COMMAND_KEEP: usize = 256 * 1024;
 
 /// What a conversation's turns took so far: tokens, dollars (when the
 /// provider says) and time.
@@ -176,6 +203,15 @@ impl Transcript {
           label,
           ..
         } => return Some(format!("{label}…")),
+        Entry::Command {
+          running: true,
+          background: false,
+          command,
+          ..
+        } => {
+          let first: String = command.chars().take(40).collect();
+          return Some(format!("running `{first}`…"));
+        }
         Entry::Tool {
           state: ToolState::Preparing,
           tool,
@@ -248,6 +284,31 @@ impl Transcript {
 
   fn remove_where(&mut self, f: impl Fn(&Entry) -> bool) {
     self.items.retain(|i| !f(&i.entry));
+  }
+
+  /// Folds or unfolds the output of the command entry `id`.
+  pub fn toggle_command(&mut self, id: u64) {
+    self.update(id, |e| {
+      if let Entry::Command { expanded, .. } = e {
+        *expanded = !*expanded;
+      }
+    });
+  }
+
+  fn command_by_id(&self, want: u64) -> Option<u64> {
+    self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Command { id, .. } if *id == want => Some(i.id),
+      _ => None,
+    })
+  }
+
+  fn command_by_tool(&self, want: &str) -> Option<u64> {
+    self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Command {
+        tool_id: Some(t), ..
+      } if t == want => Some(i.id),
+      _ => None,
+    })
   }
 
   /// Folds or unfolds the reasoning of the assistant entry `id`.
@@ -493,6 +554,8 @@ impl Transcript {
           }
         }
       }
+      // A command's card stands for its tool line.
+      Event::ToolFinished { id, .. } if self.command_by_tool(id).is_some() => {}
       Event::ToolFinished {
         id,
         outcome,
@@ -543,6 +606,91 @@ impl Transcript {
           diff: diff.clone(),
         });
       }
+      Event::CommandStarted {
+        id,
+        command,
+        cwd,
+        background,
+        tool_id,
+      } => {
+        let entry = Entry::Command {
+          id: *id,
+          tool_id: tool_id.clone(),
+          command: command.clone(),
+          cwd: cwd.clone(),
+          background: *background,
+          output: String::new(),
+          dropped: 0,
+          running: true,
+          exit_code: None,
+          ended: None,
+          duration_ms: 0,
+          lines: 0,
+          expanded: false,
+        };
+        match tool_id.as_deref().and_then(|t| self.tool_by_id(t)) {
+          Some(line) => self.update(line, |e| *e = entry),
+          None => {
+            self.push(entry);
+          }
+        }
+      }
+      Event::CommandOutput { id, text } => match self.command_by_id(*id) {
+        Some(item) => self.update(item, |e| {
+          if let Entry::Command {
+            output, dropped, ..
+          } = e
+          {
+            output.push_str(text);
+            if output.len() > COMMAND_KEEP {
+              let mut cut = output.len() - COMMAND_KEEP;
+              while !output.is_char_boundary(cut) {
+                cut += 1;
+              }
+              // At a line start, so that the first line is whole.
+              let cut = output[cut..].find('\n').map_or(cut, |n| cut + n + 1);
+              output.drain(..cut);
+              *dropped += cut as u64;
+            }
+          }
+        }),
+        None => return false,
+      },
+      Event::CommandFinished {
+        id,
+        exit_code: code,
+        timed_out,
+        stopped,
+        error,
+        duration_ms: ms,
+        output_lines,
+        ..
+      } => match self.command_by_id(*id) {
+        Some(item) => self.update(item, |e| {
+          if let Entry::Command {
+            running,
+            exit_code,
+            ended,
+            duration_ms,
+            lines,
+            ..
+          } = e
+          {
+            *running = false;
+            *exit_code = *code;
+            *duration_ms = *ms;
+            *lines = *output_lines;
+            *ended = match error {
+              Some(e) => Some(format!("not started: {e}")),
+              None if *timed_out => Some("timed out".into()),
+              None if *stopped => Some("stopped".into()),
+              None if code.is_none() => Some("killed".into()),
+              None => None,
+            };
+          }
+        }),
+        None => return false,
+      },
       Event::ApprovalRequested(req) => self.approval(req),
       Event::ApprovalResolved { id, decision: d } => {
         let found = self.items.iter().rev().find_map(|i| match &i.entry {
@@ -627,6 +775,7 @@ mod tests {
         Entry::User { .. } => "user",
         Entry::Assistant { .. } => "assistant",
         Entry::Tool { .. } => "tool",
+        Entry::Command { .. } => "command",
         Entry::Change { .. } => "change",
         Entry::Approval { .. } => "approval",
         Entry::Turn { .. } => "turn",
@@ -703,6 +852,55 @@ mod tests {
       }
       e => panic!("{e:?}"),
     }
+  }
+
+  #[test]
+  fn a_command_card_replaces_its_line_and_fills_up() {
+    let mut t = Transcript::new();
+    t.apply(&ev(json!({"type": "tool_started", "id": "t1",
+                       "tool": "run_command", "label": "running `ls`"})));
+    t.apply(&ev(
+      json!({"type": "command_started", "id": 1, "command": "ls",
+                       "cwd": ".", "tool_id": "t1"}),
+    ));
+    assert_eq!(kinds(&t), ["command"]);
+    t.apply(&ev(
+      json!({"type": "command_output", "id": 1, "text": "a\n"}),
+    ));
+    t.apply(&ev(
+      json!({"type": "command_output", "id": 1, "text": "b\n"}),
+    ));
+    t.apply(&ev(
+      json!({"type": "command_finished", "id": 1, "exit_code": 2,
+                       "duration_ms": 30, "output_bytes": 4,
+                       "output_lines": 2}),
+    ));
+    t.apply(&ev(json!({"type": "tool_finished", "id": "t1",
+                       "outcome": "failed", "title": "ran `ls`"})));
+    assert_eq!(kinds(&t), ["command"]);
+    let id = t.items()[0].id;
+    match &t.items()[0].entry {
+      Entry::Command {
+        output,
+        running,
+        exit_code,
+        lines,
+        expanded,
+        ..
+      } => {
+        assert_eq!(output, "a\nb\n");
+        assert!(!running);
+        assert_eq!(*exit_code, Some(2));
+        assert_eq!(*lines, 2);
+        assert!(!expanded);
+      }
+      e => panic!("{e:?}"),
+    }
+    t.toggle_command(id);
+    assert!(matches!(
+      t.items()[0].entry,
+      Entry::Command { expanded: true, .. }
+    ));
   }
 
   #[test]

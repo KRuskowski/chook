@@ -21,6 +21,8 @@ pub enum Action {
   CycleMode,
   /// Remove the last attachment (Backspace in an empty box).
   Detach,
+  /// Show the whole output of the last command (Ctrl+O).
+  ShowOutput,
 }
 
 /// Completion candidates shown under the box.
@@ -168,6 +170,7 @@ impl Input {
       }
       KeyCode::Char('g') if ctrl => return Action::Editor(t.text().into()),
       KeyCode::Char('l') if ctrl => return Action::ClearScreen,
+      KeyCode::Char('o') if ctrl => return Action::ShowOutput,
       KeyCode::Char('r') if ctrl => {
         self.search = Some(Search {
           query: String::new(),

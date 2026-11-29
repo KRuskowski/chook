@@ -44,6 +44,12 @@ What the sandboxed chook can reach:
 
 It cannot start any program either: it runs in a *job object* that allows only one process, kills it when the outer chook ends and cannot be left. Ctrl+G, `/login`, permanent rules, git and helpers go through the *supervisor*, which stays outside, as on Linux ([permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for)).
 
+## Commands
+
+The model's [commands](commands.md) run in a sandbox of their own. The chook outside starts a *runner* in a second AppContainer, `chook.run.…`, opened only to what commands need: the project folder (read, change and run programs), a temporary folder of the session (also the commands' `USERPROFILE`, `APPDATA` and `TEMP`), the usual toolchain folders in your user folder (`.cargo\bin`, `.rustup`, `.cargo\registry` read only, ...) and `.gitconfig`. Windows' own folders and `C:\Program Files` (Git for Windows, Visual Studio's tools) are readable and runnable for every AppContainer program anyway. chook's data folder, which the session's AppContainer may use, is out of the runner's reach, and so are the rest of your user folder, your keys and the Credential Manager. Each command runs with `cmd.exe /d /s /c` (`[run] shell = "powershell"` for PowerShell) in a job object of its own, inside the runner's job: when the command ends, times out or is stopped, the job ends everything it started, and when the session ends the runner's job ends all of it; nothing can break away. With `[run] network = "none"` (the default) the runner's AppContainer gets no network capability: no internet, no local network. With `"provider"` or `"any"` it gets the whole network, as the session does. The startup line says `commands: AppContainer chook.run.…, no network`.
+
+Opening the toolchain folders takes time like opening the project does (`~/.rustup` holds tens of thousands of files), at the start and the end of the session; the startup line says how long when it took more than a second. Commands in the runner's AppContainer could open the runner process itself (they share its AppContainer) and end it, which ends their own commands too; they cannot reach the session or anything outside the runner's job.
+
 Details:
 
 - **Your settings and keys.** On Windows chook's config file and key folder lie in its data folder (`%APPDATA%\chook`). So that the sandbox can neither read nor change them, chook makes them stop inheriting access from that folder (they keep exactly the access they had); the same goes for `CHOOK.md`, the `themes` folder and the `sandbox` folder. If one of them does not exist yet, chook creates it (an empty `config.toml` or `CHOOK.md`), so that the sandboxed chook cannot create it instead. `chook --init-config` still fills an empty `config.toml`.
@@ -71,7 +77,7 @@ appcontainer = false
 
 A project's `.chook/config.toml` cannot switch it off. Without the sandbox, chook's own checks still apply: every path a tool uses is resolved (links included) and must lie inside the project folder or an extra folder of your settings; chook's own settings, keys and data stay out of reach; modes, rules, approvals and the audit log work exactly as on Linux.
 
-There is still no tool that runs commands, on Windows as everywhere else.
+Without the sandbox (`appcontainer = false`, `--no-lockdown`, or when it cannot be set up), the model's commands run as you, and so each one asks first, whatever the mode and the rules say.
 
 ## Files
 

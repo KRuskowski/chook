@@ -48,6 +48,12 @@ tempfile.workspace = true
 name = "landlock"
 harness = false
 
+# The sandbox of the model's commands: sets environment variables before
+# any thread starts, so it runs without the test harness.
+[[test]]
+name = "commands"
+harness = false
+
 [build-dependencies]
 embed-resource.workspace = true
 

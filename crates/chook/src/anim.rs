@@ -394,9 +394,14 @@ pub enum Outcome {
   Skipped,
 }
 
+/// Most lines of live output under a running task (a command).
+pub const TAIL_LINES: usize = 3;
+
 /// A line for one piece of work, animated while it runs.
 pub struct Task {
   pb: Option<ProgressBar>,
+  /// Lines of live output under it, dim.
+  tail: Vec<ProgressBar>,
   finished: bool,
 }
 
@@ -416,6 +421,7 @@ impl Task {
     if !live() {
       return Task {
         pb: None,
+        tail: Vec::new(),
         finished: false,
       };
     }
@@ -447,7 +453,59 @@ impl Task {
     pb.enable_steady_tick(TICK);
     Task {
       pb: Some(pb),
+      tail: Vec::new(),
       finished: false,
+    }
+  }
+
+  /// Shows `lines` (the last lines a command printed) under the line,
+  /// at most [`TAIL_LINES`] of them, fewer on a short terminal.
+  pub fn set_tail(&mut self, lines: &[String]) {
+    let Some(pb) = &self.pb else { return };
+    if paused() {
+      return;
+    }
+    let rows = crossterm::terminal::size().map_or(24, |(_, r)| r as usize);
+    let room = if rows < 16 { 1 } else { TAIL_LINES };
+    let lines = &lines[lines.len().saturating_sub(room)..];
+    while self.tail.len() > lines.len() {
+      if let Some(bar) = self.tail.pop() {
+        bar.finish_and_clear();
+        multi().remove(&bar);
+      }
+    }
+    let colors = stderr_colors();
+    let width = ui::columns().saturating_sub(8);
+    for (i, line) in lines.iter().enumerate() {
+      if i == self.tail.len() {
+        let after = self.tail.last().unwrap_or(pb).clone();
+        let bar = multi().insert_after(
+          &after,
+          ProgressBar::with_draw_target(
+            None,
+            indicatif::ProgressDrawTarget::hidden(),
+          ),
+        );
+        let template = if colors {
+          "     {msg:.dim}"
+        } else {
+          "     {msg}"
+        };
+        bar.set_style(
+          ProgressStyle::with_template(template).expect("valid template"),
+        );
+        self.tail.push(bar);
+      }
+      let text = wrap::truncate(&line.replace('\t', "  "), width);
+      self.tail[i].set_message(text);
+      self.tail[i].tick();
+    }
+  }
+
+  fn clear_tail(&mut self) {
+    for bar in self.tail.drain(..) {
+      bar.finish_and_clear();
+      multi().remove(&bar);
     }
   }
 
@@ -461,6 +519,7 @@ impl Task {
     detail: Option<&str>,
   ) {
     self.finished = true;
+    self.clear_tail();
     if let Some(pb) = self.pb.take() {
       pb.finish_and_clear();
       multi().remove(&pb);
@@ -510,6 +569,7 @@ fn plain_text(
 
 impl Drop for Task {
   fn drop(&mut self) {
+    self.clear_tail();
     if !self.finished
       && let Some(pb) = self.pb.take()
     {

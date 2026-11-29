@@ -586,6 +586,23 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))
     }
+    method::COMMANDS_LIST => ready(value(engine.list_commands())),
+    method::COMMANDS_OUTPUT => with_params!(p::CommandOutputParams, |p| {
+      ready(
+        engine
+          .command_output(p.id, p.since)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::COMMANDS_STOP => with_params!(p::CommandParams, |p| {
+      ready(
+        engine
+          .stop_command(p.id)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
     method::HELPERS_SEND => with_params!(p::HelperMessageParams, |p| {
       ready(
         engine

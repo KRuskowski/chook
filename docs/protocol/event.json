@@ -1175,6 +1175,136 @@
       "type": "object"
     },
     {
+      "description": "The model's command `id` started (see docs/commands.md); `tool_id`\nis the `tool_started` line of its `run_command` call. `cwd` is\nrelative to the project folder.",
+      "properties": {
+        "background": {
+          "default": false,
+          "type": "boolean"
+        },
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "const": "command_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "command",
+        "cwd"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "More output of command `id` (stdout and stderr together, colour\ncodes taken out), at most a few times a second.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "command_output",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Command `id` and everything it started have ended: its exit code\n(none when a signal ended it, it was stopped or timed out), how long\nit ran and how much it printed.",
+      "properties": {
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "default": null,
+          "description": "It could not be started: why.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_lines": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signal": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stopped": {
+          "default": false,
+          "type": "boolean"
+        },
+        "timed_out": {
+          "default": false,
+          "type": "boolean"
+        },
+        "type": {
+          "const": "command_finished",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "duration_ms",
+        "output_bytes",
+        "output_lines"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Something to tell the user.",
       "properties": {
         "kind": {

@@ -113,6 +113,8 @@ struct Shared {
   memory: Option<Arc<SessionMemory>>,
   /// The instruction files' editor, with the file tools.
   instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// The model's commands, with the file tools; else why there are none.
+  commands: Result<Arc<crate::run::RunTools>, String>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -163,6 +165,10 @@ impl Engine {
       helper_asks: Mutex::new(std::collections::HashSet::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       instructions: session.agent.as_ref().and_then(|a| a.instructions.clone()),
+      commands: match &session.agent {
+        Some(a) => a.run.clone(),
+        None => Err("this chat has no file tools".to_string()),
+      },
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -737,6 +743,68 @@ impl Engine {
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
     let f = self.call_sync(move |st| st.switch_provider(provider));
     async move { f.await? }
+  }
+
+  /// The model's commands in this session (`/commands`,
+  /// `commands/list`), the running ones first.
+  pub fn list_commands(&self) -> p::CommandList {
+    let tools = match &self.shared.commands {
+      Ok(t) => t,
+      Err(why) => {
+        return p::CommandList {
+          commands: Vec::new(),
+          unavailable: Some(why.clone()),
+          sandbox: None,
+        };
+      }
+    };
+    let mut commands: Vec<p::CommandInfo> =
+      tools.commands.list().iter().map(command_info).collect();
+    commands.sort_by_key(|c| (!c.running, std::cmp::Reverse(c.id)));
+    p::CommandList {
+      commands,
+      unavailable: None,
+      sandbox: Some(tools.describe()),
+    }
+  }
+
+  /// What command `id` printed, from byte `since` (the start and the end
+  /// of long output).
+  pub fn command_output(
+    &self,
+    id: u64,
+    since: Option<u64>,
+  ) -> Result<p::CommandOutput> {
+    let tools = self
+      .shared
+      .commands
+      .as_ref()
+      .map_err(|why| anyhow!("no commands in this session: {why}"))?;
+    let info = tools
+      .commands
+      .info(id)
+      .ok_or_else(|| anyhow!("there is no command {id}"))?;
+    let since = since.unwrap_or(0);
+    let text = info.output.window(
+      since,
+      crate::run::capture::HEAD,
+      crate::run::capture::TAIL,
+    );
+    Ok(p::CommandOutput {
+      command: command_info(&info),
+      text,
+      end: info.output.total(),
+    })
+  }
+
+  /// Stops command `id` and everything it started.
+  pub fn stop_command(&self, id: u64) -> Result<()> {
+    let tools = self
+      .shared
+      .commands
+      .as_ref()
+      .map_err(|why| anyhow!("no commands in this session: {why}"))?;
+    tools.commands.stop(id)
   }
 
   /// The helpers of this project.
@@ -2464,6 +2532,26 @@ impl Models {
       Err(e) => ModelState::Failed(e.clone()),
     };
     Some(result)
+  }
+}
+
+/// The protocol's view of a command.
+fn command_info(i: &crate::run::Info) -> p::CommandInfo {
+  let (running, exit_code, state, seconds) = match &i.finish {
+    None => (true, None, "running".to_string(), i.started.elapsed()),
+    Some(f) => (false, f.code, f.describe(), f.duration),
+  };
+  p::CommandInfo {
+    id: i.id,
+    command: i.command.clone(),
+    cwd: i.cwd.clone(),
+    background: i.background,
+    running,
+    seconds: seconds.as_secs_f64(),
+    exit_code,
+    state,
+    output_bytes: i.output.total(),
+    output_lines: i.output.lines(),
   }
 }
 

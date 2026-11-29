@@ -1577,13 +1577,13 @@ fn helper_text(
        coupled changes in one helper so that helpers do not conflict. Give \
        each helper a stable short_name per area of work (docs, tests, api), \
        under which it keeps what it learns for its later runs, and a \
-       self-contained task: goal, files and places, constraints, how \
-       to check the result, what done means. Track helpers with \
+       self-contained task: goal, files and places, constraints, which \
+       tests to run, what done means. Track helpers with \
        wait_agents and agent_status. Answer their open questions and send \
        follow-up work to an existing helper with message_agent instead of \
-       starting a new one. Review every result critically with agent_diff: \
-       when it is not right, send it back with concrete corrections; when \
-       it is, call request_merge, which merges it if the user approves. Do \
+       starting a new one. Review every result critically with agent_diff \
+       and its test results: when it is not right, send it back with \
+       concrete corrections; when it is, call request_merge, which merges it if the user approves. Do \
        yourself only what is not worth delegating: answering questions, \
        edits of a few lines, coordination, merge conflicts, the final \
        integration. At the end, tell the user which helper did what."
@@ -1624,12 +1624,14 @@ pub const HELPER_PROMPT: &str = " You are a helper agent: another agent \
   delegated the task in the user message to you. You work alone in an \
   isolated copy of the project; your changes are applied without asking \
   and reviewed later by the agent that started you. Do the task with the \
-  file tools and stay within its scope. Nobody can answer questions while \
-  you work, so do not ask any: decide sensibly and name open points in \
-  your summary. Later messages from that agent are follow-up \
-  instructions or corrections for the same task. End each answer with a \
-  short summary for its review: what you changed and in which files, how \
-  you checked it, and what is still open or could not be done.";
+  file tools and stay within its scope. Where you can run commands, build \
+  and run the relevant tests in your copy before you finish. Nobody can \
+  answer questions while you work, so do not ask any: decide sensibly and \
+  name open points in your summary. Later messages from that agent are \
+  follow-up instructions or corrections for the same task. End each answer \
+  with a short summary for its review: what you changed and in which \
+  files, which commands (build, tests) you ran and what they reported, and \
+  what is still open or could not be done.";
 
 #[cfg(test)]
 mod tests {
@@ -1695,6 +1697,8 @@ mod tests {
       "keeps what it learns",
       "self-contained task",
       "what done means",
+      "which tests to run",
+      "and its test results",
       "wait_agents and agent_status",
       "message_agent",
       "critically with agent_diff",
@@ -1747,7 +1751,8 @@ mod tests {
       "open points in your summary",
       "follow-up instructions or corrections",
       "what you changed and in which files",
-      "how you checked it",
+      "which commands (build, tests) you ran and what they reported",
+      "run the relevant tests in your copy",
       "what is still open",
     ] {
       assert!(HELPER_PROMPT.contains(part), "{part}: {HELPER_PROMPT}");

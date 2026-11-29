@@ -40,6 +40,8 @@ use crate::supervisor;
 use crate::tools;
 use crate::workspace;
 
+mod commands;
+
 /// Most rounds of tool calls for one question before chook stops asking
 /// the model again.
 pub const MAX_ROUNDS: usize = 30;
@@ -158,6 +160,9 @@ struct Pending<'a> {
   /// The glob of `s` and `p` rules for a class of names (`write` for
   /// `memory`); `None` covers the whole class.
   glob: Option<&'a str>,
+  /// The glob of a `p` rule when it differs from `glob` (a command's
+  /// prefix rule).
+  permanent_glob: Option<&'a str>,
 }
 
 /// The mode and rules of a session; shared with the sandbox, which asks
@@ -206,6 +211,10 @@ pub struct Agent {
   /// The instruction files for the system prompt and their editor; when
   /// set, the system prompt takes the instruction files from here.
   pub instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// The model's commands, or why there are none.
+  pub run: Result<Arc<crate::run::RunTools>, String>,
+  /// What stops a wait (for helpers, for a command).
+  interrupt: Option<Arc<Interrupt>>,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -259,9 +268,20 @@ impl Agent {
       home: dirs::home_dir(),
       memory: None,
       instructions: None,
+      run: Err("commands are not set up in this session".into()),
+      interrupt: None,
       events: SharedSink::default(),
       approver: nobody(),
     }
+  }
+
+  /// The model's commands (or why there are none).
+  pub fn with_run(
+    mut self,
+    run: Result<crate::run::RunTools, String>,
+  ) -> Agent {
+    self.run = run.map(Arc::new);
+    self
   }
 
   /// The session's memory and instruction files.
@@ -330,8 +350,12 @@ impl Agent {
     interrupt: Arc<Interrupt>,
   ) {
     if let Ok(h) = &self.helpers {
-      h.connect(events.clone(), interrupt);
+      h.connect(events.clone(), Arc::clone(&interrupt));
     }
+    if let Ok(r) = &self.run {
+      r.commands.connect(events.clone());
+    }
+    self.interrupt = Some(interrupt);
     self.events = events;
     self.approver = approver;
   }
@@ -492,6 +516,11 @@ impl Agent {
         }
       }
     }
+    if self.run_offered()
+      && let Ok(r) = &self.run
+    {
+      list.extend(crate::run::definitions(&r.settings));
+    }
     if let Some(m) = self.memory_on()
       && self.memory_readable()
     {
@@ -556,6 +585,11 @@ impl Agent {
         path.display()
       ));
     }
+    match &self.run {
+      Ok(r) if r.settings.enabled => parts.push(r.describe()),
+      Ok(_) => {}
+      Err(why) => parts.push(format!("no commands ({why})")),
+    }
     if let Ok(h) = &self.helpers {
       parts.push(h.status(self.orchestrate()));
     }
@@ -573,9 +607,9 @@ impl Agent {
     let mut text = format!(
       "You can work with the files of one project folder (named `{name}`) \
        through the tools you have been given. All paths are relative to \
-       that folder; nothing outside it can be reached, and there is no tool \
-       that runs commands. Look at the files (list_files, search, \
-       read_file) before answering questions about them."
+       that folder; nothing outside it can be reached through them. Look at \
+       the files (list_files, search, read_file) before answering questions \
+       about them."
     );
     let extra = self.sandbox.extra();
     if !extra.is_empty() {
@@ -631,6 +665,13 @@ impl Agent {
            confirmed it.",
         );
       }
+    }
+    if self.run_offered()
+      && let Ok(r) = &self.run
+    {
+      text.push_str(&crate::run::prompt(&r.settings, &r.commands.report));
+    } else if self.mode() != Mode::Plan {
+      text.push_str(" You cannot run commands in this session.");
     }
     if helpers::is_helper() {
       text.push_str(helpers::HELPER_PROMPT);
@@ -778,6 +819,9 @@ impl Agent {
     if memory::tools::is_memory_tool(&call.name) {
       return self.run_memory_call(call, stopped);
     }
+    if crate::run::is_tool(&call.name) {
+      return self.run_command_call(call, stopped);
+    }
     let tc = tools::ToolCall {
       id: call.id.clone(),
       name: call.name.clone(),
@@ -838,6 +882,7 @@ impl Agent {
         class: Class::Read,
         located: located.as_ref(),
         glob: None,
+        permanent_glob: None,
       };
       let answer = match self.approve(&pending) {
         Approval::Yes(key) => {
@@ -927,6 +972,7 @@ impl Agent {
       class: class.unwrap_or(Class::Write),
       located: located.as_ref(),
       glob: None,
+      permanent_glob: None,
     };
     match self.approve(&pending) {
       Approval::Yes(key) => {
@@ -1080,6 +1126,7 @@ impl Agent {
   /// when that fails).
   fn approve(&mut self, p: &Pending) -> Approval {
     let target = match (p.located, p.glob) {
+      _ if p.class == Class::Run => "run of this exact command".to_string(),
       (Some(l), _) if p.class.has_paths() => {
         format!("{} of {}", p.class, l.shown)
       }
@@ -1171,6 +1218,7 @@ impl Agent {
       } else {
         permissions::exact_glob(l.rel.as_deref(), &l.abs, self.home.as_deref())
       }),
+      _ if permanent => p.permanent_glob.or(p.glob).map(str::to_string),
       _ => p.glob.map(str::to_string),
     };
     let text = match &glob {
@@ -1377,6 +1425,7 @@ impl Agent {
             class: Class::Spawn,
             located: None,
             glob: None,
+            permanent_glob: None,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -1493,6 +1542,7 @@ impl Agent {
           class: Class::Memory,
           located: None,
           glob: Some(what),
+          permanent_glob: None,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -1766,6 +1816,7 @@ impl Agent {
         class: Class::Merge,
         located: None,
         glob: None,
+        permanent_glob: None,
       };
       self.approve(&pending)
     };
@@ -2068,6 +2119,12 @@ fn working_label(call: &ToolCall) -> String {
     "list_files" => format!("listing {path}"),
     "search" => format!("searching {path}"),
     "write_file" | "edit_file" => format!("preparing a change to {path}"),
+    "run_command" => {
+      format!(
+        "running `{}`",
+        clip(args["command"].as_str().unwrap_or(""), 70)
+      )
+    }
     name => format!("running {}", clip(name, 64)),
   }
 }
@@ -2185,6 +2242,12 @@ pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
     }
     "write_file" | "edit_file" => {
       format!("{} {}", call.name, path.unwrap_or_default())
+    }
+    "run_command" => {
+      format!(
+        "run `{}`",
+        clip(text("command").as_deref().unwrap_or(""), 70)
+      )
     }
     name => format!("{} {}", clip(name, 64), clip(&call.arguments, 80)),
   }

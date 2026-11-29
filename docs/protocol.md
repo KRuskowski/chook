@@ -12,7 +12,7 @@ chook serve --stdio [options]
 
 The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
 
-Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs, and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
+Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs (the model's commands go to the runner it started before the lock, see [commands.md](commands.md)), and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
 
 stderr is a log: the agent status line at the start (`agent mode · root ... · Landlock fully enforced (ABI 7) · ...`) and an `error: ...` line for every turn that fails. Clients may show it or drop it.
 
@@ -80,6 +80,9 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `commands/list` | none | `CommandList`: the model's commands of this session, running ones first (see [Commands](#commands)) |
+| `commands/output` | `{id, since?}` | `CommandOutput`: what command `id` printed from byte `since` (default 0) |
+| `commands/stop` | `{id}` | `{}`: stops a running command and everything it started |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -266,11 +269,20 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
+| `command_started` | `id, command, cwd, background, tool_id?` | the model's command `id` started; `tool_id` is the `tool_started` line of its `run_command` call, which a client may draw as the command's card instead |
+| `command_output` | `id, text` | more output of command `id` (stdout and stderr together, colour codes taken out), a few times a second at most |
+| `command_finished` | `id, exit_code?, signal?, timed_out, stopped, error?, duration_ms, output_bytes, output_lines` | command `id` and everything it started have ended; `error` when it could not start |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
+
+## Commands
+
+The model's commands ([commands.md](commands.md)) are reported as they run: `command_started`, then `command_output` events as it prints, then `command_finished`. A foreground command belongs to its `run_command` call (`tool_id`), whose `tool_finished` follows; a background one goes on after its call, until it ends or `commands/stop`. Approving a command is an `approval_requested` with `class: "run"` and `verb: "run?"`; its `diff` is the command line.
+
+`CommandInfo` is `{id, command, cwd, background, running, seconds, exit_code?, state, output_bytes, output_lines}`; `state` is `running`, `exit 0`, `exit 1`, `timed out`, `stopped`, `killed by signal 9` or `not started: …`. `CommandList` is `{commands: [CommandInfo], unavailable?, sandbox?}`: `unavailable` says why the session has no commands, `sandbox` how they are confined (`commands: Landlock ABI 7, no network`). `CommandOutput` is `{command: CommandInfo, text, end}`: chook keeps the first 64 KB and the last 192 KB of every command's output, and a line `[… 3.4 MB left out …]` stands for what is no longer kept; `end` is the offset for the next `since`. Commands of helpers come inside their `helper` events; `commands/*` are about the session's own.
 
 ## Example
 

@@ -1549,6 +1549,19 @@ impl Model {
     });
   }
 
+  /// Stops one of the model's commands (the card's Stop button). The
+  /// main session's: a helper's commands end with the helper.
+  pub fn command_stop(&mut self, id: u64) {
+    if !matches!(self.tab, Tab::Main) {
+      self.notice(
+        NoticeKind::Note,
+        "a helper's commands end with the helper (cancel it to stop them)",
+      );
+      return;
+    }
+    self.request(method::COMMANDS_STOP, json!({"id": id}), Pending::Plain);
+  }
+
   pub fn helper_cancel(&mut self, name: &str) {
     self.request(
       method::HELPERS_CANCEL,
