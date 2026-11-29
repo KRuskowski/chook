@@ -145,14 +145,17 @@ fn read_only_mounts(dirs: &[std::path::PathBuf]) -> Result<(), String> {
       return Err(err("cannot look at .git"));
     }
     let mut keep: libc::c_ulong = 0;
-    for (st_flag, ms_flag) in [
-      (libc::ST_NOSUID, libc::MS_NOSUID),
-      (libc::ST_NODEV, libc::MS_NODEV),
-      (libc::ST_NOEXEC, libc::MS_NOEXEC),
-      (libc::ST_NOATIME, libc::MS_NOATIME),
-      (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-      (libc::ST_RELATIME, libc::MS_RELATIME),
-    ] {
+    // The statvfs flags (as the kernel reports them; musl's libc does not
+    // name them all) and the mount flags they stand for.
+    let flags: [(libc::c_ulong, libc::c_ulong); 6] = [
+      (2, libc::MS_NOSUID),
+      (4, libc::MS_NODEV),
+      (8, libc::MS_NOEXEC),
+      (1024, libc::MS_NOATIME),
+      (2048, libc::MS_NODIRATIME),
+      (4096, libc::MS_RELATIME),
+    ];
+    for (st_flag, ms_flag) in flags {
       if st.f_flag & st_flag != 0 {
         keep |= ms_flag;
       }
