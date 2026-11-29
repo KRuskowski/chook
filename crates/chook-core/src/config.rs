@@ -206,6 +206,14 @@ impl PermissionsConfig {
 }
 
 /// `[sandbox]`: the kernel lock and what it lets through.
+/// `[updates]`: the daily look for a newer release (see docs/updates.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesConfig {
+  /// Look once a day and say so when there is one (default true).
+  pub check: Option<bool>,
+}
+
 /// `[memory]`: what chook keeps across sessions (see docs/memory.md).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,6 +302,7 @@ pub struct FileConfig {
   pub sandbox: Option<SandboxConfig>,
   pub memory: Option<MemoryConfig>,
   pub helpers: Option<HelpersConfig>,
+  pub updates: Option<UpdatesConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1245,6 +1254,13 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # [helpers]
 # orchestrate = true
+
+# New versions (docs/updates.md): once a day chook asks GitHub whether a
+# newer release is out and says so under the banner. It sends nothing
+# about you. check = false (or CHOOK_NO_UPDATE_CHECK=1) switches it off.
+#
+# [updates]
+# check = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
