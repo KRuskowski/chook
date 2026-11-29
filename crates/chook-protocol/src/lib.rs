@@ -838,6 +838,16 @@ pub enum Event {
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
+  /// A newer chook release is published (the daily look, see
+  /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
+  /// one, and the release page. Sent at most once per new version and
+  /// session, and only when the client asked with `update_check` in
+  /// `initialize`.
+  UpdateAvailable {
+    version: String,
+    current: String,
+    url: String,
+  },
   /// Something went wrong outside a turn.
   Error { message: String },
 }
@@ -865,6 +875,11 @@ pub struct InitializeParams {
   /// `unavailable` itself.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// Look for a newer chook release once a day and report it with an
+  /// `update_available` event, unless the user switched that off
+  /// (`[updates] check = false`, `CHOOK_NO_UPDATE_CHECK`).
+  #[serde(default)]
+  pub update_check: bool,
 }
 
 fn yes() -> bool {
@@ -909,6 +924,10 @@ pub struct Capabilities {
   /// `helpers/approve`.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// The engine looks for a newer release (the client asked with
+  /// `update_check` and the user did not switch it off).
+  #[serde(default)]
+  pub update_check: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

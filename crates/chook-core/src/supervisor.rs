@@ -270,6 +270,10 @@ pub enum Request {
     text: String,
     revision: String,
   },
+  /// The daily look for a newer chook release (see [`crate::updates`]),
+  /// which a locked session may not be able to make itself. It carries
+  /// nothing: the supervisor knows its version, the address is fixed.
+  CheckUpdate {},
   Shutdown,
 }
 
@@ -502,6 +506,12 @@ pub enum Reply {
   InstructionsWritten {
     saved: bool,
     file: crate::instruction_files::FileState,
+  },
+  /// `check_update`: the latest release, when it is newer than this
+  /// chook.
+  Update {
+    #[serde(default)]
+    latest: Option<crate::updates::Release>,
   },
   Bye,
   Error {
@@ -1030,6 +1040,7 @@ impl Supervisor {
       Request::WriteInstructions { text, revision } => {
         write_instructions(&text, &revision)
       }
+      Request::CheckUpdate {} => check_update(),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
@@ -2165,6 +2176,18 @@ fn read_instructions() -> Result<Reply> {
   })
 }
 
+/// The daily look for a newer release, for a locked session.
+fn check_update() -> Result<Reply> {
+  let data =
+    crate::config::data_dir().context("this system has no data folder")?;
+  let latest = crate::updates::refresh_blocking(
+    &data,
+    crate::updates::current_version(),
+    crate::updates::LATEST_URL,
+  )?;
+  Ok(Reply::Update { latest })
+}
+
 /// Saves the user's own instruction file over `revision`, sealed again.
 fn write_instructions(text: &str, revision: &str) -> Result<Reply> {
   use crate::instruction_files::{Written, global_path, write_checked};
@@ -2401,6 +2424,15 @@ impl Client {
     }
   }
 
+  /// The daily look for a newer release (see [`crate::updates`]): the
+  /// newer release, if there is one.
+  pub fn check_update(&mut self) -> Result<Option<crate::updates::Release>> {
+    match self.call(&Request::CheckUpdate {})? {
+      Reply::Update { latest } => Ok(latest),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Keeps a login; the lines say what was done.
   pub fn save_login(
     &mut self,
@@ -2526,6 +2558,7 @@ mod tests {
         text: "Answer in German.\n".into(),
         revision: "0-cbf29ce484222325".into(),
       },
+      Request::CheckUpdate {},
       Request::Shutdown,
     ];
     for r in requests {

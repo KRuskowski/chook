@@ -244,6 +244,11 @@ fn start(cli: Cli) -> Result<ExitCode> {
       .and_then(|p| p.effort)
       .or(file_config.effort)
   });
+  // The daily look for a new release, when the client asks for it.
+  let update = chook_core::updates::Check::for_session(
+    crate::update_setting(&file_config),
+    agent.as_ref(),
+  );
   let session = crate::build_session(&cli, provider, model, effort, agent)?;
   let opening = Opening {
     start,
@@ -251,7 +256,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
     quiet: true,
   };
   let reasoning = cli.reasoning;
-  crate::runtime()?.block_on(serve(session, opening, reasoning))
+  crate::runtime()?.block_on(serve(session, opening, reasoning, update))
 }
 
 /// What the writer task puts on stdout.
@@ -288,6 +293,7 @@ async fn serve(
   session: chook_core::chat::Session,
   opening: Opening,
   reasoning: bool,
+  update: Option<chook_core::updates::Check>,
 ) -> Result<ExitCode> {
   let (out_tx, out_rx) = mpsc::unbounded_channel::<Out>();
   let writer = writer(out_rx);
@@ -377,6 +383,7 @@ async fn serve(
   };
   let sandbox = engine.sandbox();
   let helper_approvals = params.helper_approvals && sandbox.helpers;
+  let update = update.filter(|_| params.update_check);
   engine.set_helper_approvals(helper_approvals);
   let result = p::InitializeResult {
     protocol_version: PROTOCOL_VERSION,
@@ -386,6 +393,7 @@ async fn serve(
       helpers: sandbox.helpers,
       reasoning,
       helper_approvals,
+      update_check: update.is_some(),
     },
     models,
     models_error,
@@ -397,6 +405,9 @@ async fn serve(
     init.id,
     serde_json::to_value(result).unwrap_or_default(),
   )));
+  if let Some(check) = update {
+    chook_core::updates::spawn(check, engine.sink());
+  }
   let forward = {
     let out_tx = out_tx.clone();
     tokio::spawn(async move {

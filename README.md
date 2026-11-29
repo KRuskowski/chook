@@ -54,6 +54,7 @@ chook-gui starts chook in the project folder you choose and talks to it in the b
 - [docs/usage.md](docs/usage.md): the full guide, covering the chat and its keys, working with files, helpers, memory, settings, environment variables and troubleshooting
 - [docs/tui.md](docs/tui.md): the terminal screen and all its keys
 - [docs/windows.md](docs/windows.md): what differs on Windows
+- [docs/updates.md](docs/updates.md): how chook tells you about new versions, what it sends, and the plans for updating
 - [docs/themes.md](docs/themes.md), [docs/effort.md](docs/effort.md), [docs/architecture.md](docs/architecture.md)
 - [CHANGELOG.md](CHANGELOG.md)
 

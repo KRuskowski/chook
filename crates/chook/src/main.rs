@@ -4,7 +4,7 @@
 use chook_core::{
   agent, audit, client, config, editor, effort, helpers, instruction_files,
   keystore, lockdown, login, models, permissions, providers, sandbox, settings,
-  store, supervisor, trace,
+  store, supervisor, trace, updates,
 };
 
 mod anim;
@@ -549,11 +549,22 @@ fn start(cli: Cli) -> Result<ExitCode> {
       .and_then(|p| p.effort)
       .or(file_config.effort)
   });
+  // The daily look for a new release: only for a chat on a terminal,
+  // never for piped or redirected output.
+  let terminal = std::io::stdin().is_terminal()
+    && std::io::stdout().is_terminal()
+    && std::io::stderr().is_terminal();
+  let update = if interactive && terminal {
+    updates::Check::for_session(update_setting(&file_config), agent.as_ref())
+  } else {
+    None
+  };
   let opening = Opening {
     prompt,
     interactive,
     start,
     effort,
+    update,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
 }
@@ -584,6 +595,13 @@ struct Opening {
   /// The effort level asked for (flag or config), before it is fitted to
   /// the model.
   effort: Option<effort::Effort>,
+  /// The daily look for a newer release, when it is on.
+  update: Option<updates::Check>,
+}
+
+/// `[updates] check` of the config file.
+pub fn update_setting(file: &FileConfig) -> Option<bool> {
+  file.updates.as_ref().and_then(|u| u.check)
 }
 
 fn dim_note(text: &str) {
@@ -1035,6 +1053,7 @@ async fn run(
     opening.prompt,
     opening.interactive,
     opening.start,
+    opening.update,
   )
   .await
 }

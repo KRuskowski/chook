@@ -224,6 +224,7 @@ pub async fn run(
   first: String,
   interactive: bool,
   start: Start,
+  update: Option<chook_core::updates::Check>,
 ) -> Result<ExitCode> {
   let one_shot = !interactive && !first.trim().is_empty();
   let opening = Opening {
@@ -232,6 +233,11 @@ pub async fn run(
     quiet: opts.quiet,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
+  // A release the last look found shows under the banner; a new look
+  // runs in the background.
+  if let Some(check) = update.filter(|_| !one_shot) {
+    chook_core::updates::spawn(check, repl.engine.sink());
+  }
   let code = if one_shot {
     repl.flush_intro();
     match repl.ask_question(first.trim().to_string()).await {
@@ -580,6 +586,11 @@ fn warn(text: impl Display) {
   styled(YELLOW, text);
 }
 
+/// The note about a newer release, under the banner.
+fn update_line(version: &str, current: &str, url: &str) -> String {
+  format!("chook {version} is out (you have {current}): {url}")
+}
+
 fn print_error(e: &anyhow::Error) {
   print_error_text(&format!("{e:#}"));
 }
@@ -739,6 +750,9 @@ struct Repl {
   /// Notes for the start of the session (agent mode, the recap of a
   /// continued conversation), printed under the banner.
   intro: Vec<String>,
+  /// The notes under the banner are out; later ones are printed as they
+  /// come.
+  intro_done: bool,
   /// The session's first `session_started` was seen.
   started: bool,
   /// The approval keys were explained once.
@@ -771,6 +785,7 @@ impl Repl {
       prefill: String::new(),
       tui: None,
       intro: Vec::new(),
+      intro_done: false,
       started: false,
       legend_shown: false,
       request: None,
@@ -787,6 +802,7 @@ impl Repl {
     for line in std::mem::take(&mut self.intro) {
       note(line);
     }
+    self.intro_done = true;
   }
 
   /// Handles the events that are there, without waiting.
@@ -994,6 +1010,19 @@ impl Repl {
       }
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
+        Ok(())
+      }
+      Event::UpdateAvailable {
+        version,
+        current,
+        url,
+      } => {
+        let line = update_line(&version, &current, &url);
+        if self.intro_done {
+          note(line);
+        } else {
+          self.intro.push(line);
+        }
         Ok(())
       }
       Event::Error { message } => {
@@ -2821,6 +2850,19 @@ mod tests {
 
   fn cmd(c: Command) -> Input {
     Input::Command(c)
+  }
+
+  #[test]
+  fn the_update_note_names_both_versions_and_the_page() {
+    assert_eq!(
+      update_line(
+        "0.2.0",
+        "0.1.0",
+        "https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+      ),
+      "chook 0.2.0 is out (you have 0.1.0): \
+       https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+    );
   }
 
   #[test]
