@@ -307,11 +307,9 @@ pub fn read_meta(dir: &Path) -> Result<SetMeta> {
 
 fn write_meta(dir: &Path, meta: &SetMeta) -> Result<()> {
   let text = serde_json::to_string_pretty(meta)? + "\n";
-  let tmp = dir.join(format!("{SET_FILE}.tmp"));
-  std::fs::write(&tmp, text)
-    .with_context(|| format!("cannot write {}", tmp.display()))?;
-  std::fs::rename(&tmp, dir.join(SET_FILE))
-    .with_context(|| format!("cannot write {}", dir.display()))
+  let path = dir.join(SET_FILE);
+  crate::scratch::atomic_write(&path, text.as_bytes())
+    .with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn chunk_doc(doc: &DocMeta, c: &Chunk) -> Document {

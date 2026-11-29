@@ -37,7 +37,9 @@ fn main() -> anyhow::Result<()> {
   let bytes = std::fs::read(file)?;
   let questions: Vec<Question> =
     serde_json::from_str(&std::fs::read_to_string(questions)?)?;
-  let data = tempfile::tempdir()?;
+  // The index lives in chook's temporary folder until the run ends.
+  let _scratch = chook_core::scratch::guard();
+  let data = chook_core::scratch::dir("documents-bench")?;
   let docs = Documents::open(data.path(), None);
   let mode = if let Some(memory) = rest.first() {
     let e = Arc::new(LocalEmbedder::new(

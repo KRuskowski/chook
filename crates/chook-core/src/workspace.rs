@@ -771,11 +771,8 @@ pub(crate) fn read_meta(path: &Path) -> Result<Meta> {
 /// Written to a temporary file and renamed, so readers never see half a
 /// file.
 pub(crate) fn write_meta(path: &Path, meta: &Meta) -> Result<()> {
-  let tmp = path.with_extension("json.tmp");
-  let text = serde_json::to_string_pretty(meta)?;
-  std::fs::write(&tmp, text + "\n")
-    .with_context(|| format!("cannot write {}", tmp.display()))?;
-  std::fs::rename(&tmp, path)
+  let text = serde_json::to_string_pretty(meta)? + "\n";
+  crate::scratch::atomic_write(path, text.as_bytes())
     .with_context(|| format!("cannot write {}", path.display()))
 }
 

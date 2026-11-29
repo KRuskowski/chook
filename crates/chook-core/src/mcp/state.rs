@@ -74,10 +74,7 @@ impl State {
         .with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(&data)? + "\n";
-    let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&tmp, text)
-      .with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
+    crate::scratch::atomic_write(path, text.as_bytes())
       .with_context(|| format!("cannot write {}", path.display()))
   }
 

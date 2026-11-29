@@ -236,7 +236,7 @@ A locked chook cannot write its config folder or start programs. So that this do
 
 | Request | What it does | Checks |
 |---------|--------------|--------|
-| `run_editor` | Ctrl+G: writes your text to a temporary file, runs your `$VISUAL` / `$EDITOR` (else `vi`) on your terminal, and returns the edited text. chook gives the terminal free while it runs. | only when `[sandbox] exec` lists `editor`; the editor is your own setting, the text only goes into the file |
+| `run_editor` | Ctrl+G: writes your text to a temporary file in its own private folder (see [architecture.md](architecture.md#temporary-files)), runs your `$VISUAL` / `$EDITOR` (else `vi`) on your terminal, and returns the edited text. chook gives the terminal free while it runs. | only when `[sandbox] exec` lists `editor`; the editor is your own setting, the text only goes into the file |
 | `save_login` | `/login`: keeps the key in the system keyring or the key file, and writes the provider's address, model and the default to your config file | provider and model names, `http(s)` address, a key without control characters; writes only your config file and key store |
 | `add_rule` | `p` at a prompt: appends the rule to your config file | the class, policy and glob are checked like any rule; no `..`; writes only your config file |
 | `screenshot` | `/screenshot`: a screenshot you take; your desktop asks what (the desktop portal, else `grim`/`slurp` or `maim`; the snipping overlay on Windows) | only when `[sandbox] exec` lists `screenshot`; only ever sent for your `/screenshot`, never for the model, which has no tool for it |

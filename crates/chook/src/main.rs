@@ -359,6 +359,10 @@ fn main() -> ExitCode {
     println!("{}", updates::apply::selftest_reply());
     return ExitCode::SUCCESS;
   }
+  // This process's temporary folder (chook_core::scratch) goes when main
+  // returns, whichever way: the session, the supervisor, serve, the
+  // memory commands.
+  let _scratch = chook_core::scratch::guard();
   // Windows: in the sandboxed copy of a session, take what the unconfined
   // chook that started it hands over (see chook_core::appcontainer).
   #[cfg(windows)]
@@ -683,6 +687,10 @@ fn start(cli: Cli) -> Result<ExitCode> {
   }
   fun::set_enabled(file_config.fun != Some(false));
   chat::set_footer_mode(file_config.footer.unwrap_or_default());
+  // A full temporary folder is told like chook's other notes.
+  chook_core::scratch::set_notice(|text| {
+    crate::ui::eline(Style::new().effects(Effects::DIMMED), text)
+  });
   models::install(&file_config.models);
   chook_core::context::install(file_config.context.as_ref());
 
@@ -1088,6 +1096,12 @@ fn start_tools(
     .protect(&protected)
     .with_audit_log(AuditLog::in_dir(&data))
     .allow_secrets(cli.allow_secrets);
+
+  // The temporary folder, made now so that the lock includes it; this
+  // also removes what crashed sessions left there.
+  if let Err(e) = chook_core::scratch::init(&data) {
+    dim_note(&format!("no temporary folder: {e}"));
+  }
 
   // The supervisor: started before the lock, which forbids starting
   // programs.

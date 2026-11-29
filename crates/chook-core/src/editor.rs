@@ -5,12 +5,11 @@
 //! through the shell, with the file name passed as a separate argument on
 //! Unix so that no quoting can break it.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 /// The editor command line the user configured.
 pub fn editor() -> String {
@@ -63,8 +62,9 @@ pub enum Edited {
   Kept(String),
 }
 
-/// Writes `text` to a temporary `chook-prompt-*.md` file, opens it in
-/// `editor` and returns what was saved. The file is removed afterwards.
+/// Writes `text` to a temporary `prompt-*.md` file in chook's own
+/// temporary folder, opens it in `editor` and returns what was saved.
+/// The file is removed afterwards.
 pub fn edit(editor: &str, text: &str) -> Result<Edited> {
   edit_with(editor, text, |_| Ok(()))
 }
@@ -76,11 +76,11 @@ pub fn edit_with(
   text: &str,
   configure: impl FnOnce(&mut Command) -> std::io::Result<()>,
 ) -> Result<Edited> {
-  let path = temp_file(text)?;
-  let mut cmd = command(editor, &path);
+  let file = temp_file(text)?;
+  let mut cmd = command(editor, file.path());
   let status = configure(&mut cmd).and_then(|_| cmd.status());
-  let saved = fs::read_to_string(&path);
-  let _ = fs::remove_file(&path);
+  let saved = fs::read_to_string(file.path());
+  drop(file);
   let status =
     status.with_context(|| format!("cannot start the editor `{editor}`"))?;
   if !status.success() {
@@ -98,37 +98,19 @@ pub fn edit_with(
   Ok(Edited::Text(saved.to_string()))
 }
 
-fn temp_file(text: &str) -> Result<PathBuf> {
-  let dir = std::env::temp_dir();
-  let stamp = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.subsec_nanos())
-    .unwrap_or(0);
-  for n in 0..100 {
-    let path = dir.join(format!(
-      "chook-prompt-{}-{stamp}-{n}.md",
-      std::process::id()
-    ));
-    let file = OpenOptions::new().write(true).create_new(true).open(&path);
-    match file {
-      Ok(mut file) => {
-        let mut body = text.to_string();
-        if !body.is_empty() && !body.ends_with('\n') {
-          body.push('\n');
-        }
-        file
-          .write_all(body.as_bytes())
-          .with_context(|| format!("cannot write {}", path.display()))?;
-        return Ok(path);
-      }
-      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-      Err(e) => {
-        return Err(e)
-          .with_context(|| format!("cannot create {}", path.display()));
-      }
-    }
+/// The text in a new file of chook's own temporary folder (see
+/// [`crate::scratch`]), readable only by the user, removed when the
+/// handle goes.
+fn temp_file(text: &str) -> Result<crate::scratch::ScratchFile> {
+  let file = crate::scratch::file("prompt", "md")
+    .context("cannot create a temporary file for the editor")?;
+  let mut body = text.to_string();
+  if !body.is_empty() && !body.ends_with('\n') {
+    body.push('\n');
   }
-  bail!("cannot create a temporary file in {}", dir.display())
+  fs::write(file.path(), body)
+    .with_context(|| format!("cannot write {}", file.path().display()))?;
+  Ok(file)
 }
 
 #[cfg(all(test, unix))]
@@ -160,6 +142,34 @@ mod tests {
     let editor = format!("sh '{}' 'added line'", script.display());
     let got = edit(&editor, "first\nsecond").unwrap();
     assert_eq!(got, Edited::Text("first\nsecond\nadded line".into()));
+  }
+
+  /// The text goes to a private file in chook's own temporary folder,
+  /// never to the shared one, and the file is gone afterwards.
+  #[test]
+  fn the_editor_gets_a_private_file_of_chooks_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record");
+    let script = dir.path().join("editor.sh");
+    fs::write(
+      &script,
+      "#!/bin/sh\nprintf '%s\\n' \"$2\" > \"$1\"\n\
+       ls -ln \"$2\" >> \"$1\"\nprintf 'more\\n' >> \"$2\"\n",
+    )
+    .unwrap();
+    let editor = format!("sh '{}' '{}'", script.display(), record.display());
+    let got = edit(&editor, "text").unwrap();
+    assert_eq!(got, Edited::Text("text\nmore".into()));
+    let seen = fs::read_to_string(&record).unwrap();
+    let mut lines = seen.lines();
+    let path = Path::new(lines.next().unwrap());
+    assert_eq!(
+      path.parent(),
+      Some(crate::scratch::root().unwrap().as_path())
+    );
+    let listing = lines.next().unwrap();
+    assert!(listing.starts_with("-rw-------"), "{listing}");
+    assert!(!path.exists(), "the file is still there");
   }
 
   #[test]
