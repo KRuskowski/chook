@@ -10,7 +10,7 @@
 chook serve --stdio [options]
 ```
 
-The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
+The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-P/--project NAME`, `--add-dir DIR`, `--add-dir-read-only DIR`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
 
 Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs, and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
 
@@ -80,6 +80,8 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
+| `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -87,9 +89,9 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, project?, folders: [FolderInfo]}`. `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
 
-`SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?}`.
+`SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
 `HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
 
@@ -238,6 +240,29 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 < {"jsonrpc":"2.0","id":6,"result":{"saved":true,"file":{"id":"global",...,"size":33},"revision":"33-6f2f766ff8558754","current":null,"note":"Saved ~/.config/chook/CHOOK.md. chook follows it from your next message."}}
 > {"jsonrpc":"2.0","id":7,"method":"instructions/write","params":{"file":"global","text":"Answer in Dutch.\n","revision":"18-a797329f47539c70"}}
 < {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
+```
+
+## Folders
+
+A session may have several folders ([projects.md](projects.md)): a saved project (`-P NAME`), or folders added with `--add-dir`. Then every path in tool lines and approvals starts with the folder's name (`api/src/main.rs`). `initialize` and `status` carry the folders in `folders` (and the project in `project`).
+
+The engine is locked to its folders (Landlock, an AppContainer), and that lock cannot be widened while it runs. So `folders/add` and `folders/remove` change nothing in the running engine; they check what they can, save the conversation and answer what the next engine takes over:
+
+| Type | Fields |
+| --- | --- |
+| `FolderAddParams` | `path` (absolute), `read_only?` (default false), `name?` (default: the folder's name, made unique) |
+| `FolderRemoveParams` | `name`: one of the session's folders; not the first of a session without a saved project |
+| `FoldersChanged` | `project?, folders: [FolderInfo], conversation?, restart` |
+
+The client then starts `chook serve` again, with its other arguments as before and the environment variable `CHOOK_RESTART` set to `restart` (an opaque value; `--continue` and `--resume` are overridden by it), and sends `shutdown` to the old one. The new engine checks the folders itself, as at any start (they must exist, may not be `/` or the home folder, may not hold chook's config, may not overlap); if one cannot be used it does not start, and the client can start it again without `CHOOK_RESTART`. It opens `conversation` (none when the conversation was still empty) with the new folders.
+
+Both are refused (`-32000`) while a turn runs or helpers work (their workspaces stay and are listed by `workspaces/list` after the restart), without file tools, and in a helper. Session rules (answers `s`) do not carry over. The desktop app also saves a change to a saved project with `chook project add` or `rm`; the protocol methods change the session only.
+
+The JSON Schemas are `folder-add-params.json`, `folder-remove-params.json` and `folders-changed.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":8,"method":"folders/add","params":{"path":"/home/me/notes","read_only":true}}
+< {"jsonrpc":"2.0","id":8,"result":{"project":null,"folders":[{"name":"api","path":"/home/me/api","writable":true},{"name":"notes","path":"/home/me/notes","writable":false}],"conversation":"2026-11-29-1412-3f9a","restart":"{...}"}}
 ```
 
 ## Events

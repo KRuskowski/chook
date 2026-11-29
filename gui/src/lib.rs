@@ -17,6 +17,8 @@
 //! - [`hub`]: one child process per session (tab), between them and
 //!   the app.
 //! - [`start`]: the command line, finding chook, recent folders.
+//! - [`projects`]: how a session's chook starts, saved projects of
+//!   several folders, path completion.
 
 pub mod app;
 pub mod attach;
@@ -24,6 +26,7 @@ pub mod highlight;
 pub mod hub;
 pub mod model;
 pub mod motion;
+pub mod projects;
 pub mod rpc;
 pub mod start;
 pub mod transcript;

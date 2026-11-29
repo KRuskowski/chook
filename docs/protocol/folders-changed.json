@@ -1,0 +1,62 @@
+{
+  "$defs": {
+    "FolderInfo": {
+      "description": "One folder of a session.",
+      "properties": {
+        "name": {
+          "description": "What the model calls it (the first part of its paths when the\nsession has several folders).",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "writable": {
+          "description": "The model may change files in it (as the permissions allow); false\nfor a read-only folder.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "writable"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to `folders/add` and `folders/remove`. Nothing has changed\nyet: the engine is idle and its conversation saved, and the client\nnow starts `chook serve` again with the environment variable\n`CHOOK_RESTART` set to [`FoldersChanged::restart`] (other arguments as\nbefore; `--continue` and `--resume` are overridden), then shuts this\none down. The new engine opens the same conversation with the new\nfolders, after checking them itself.",
+  "properties": {
+    "conversation": {
+      "default": null,
+      "description": "The conversation the new engine goes on with; none while it is\nstill empty.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "folders": {
+      "description": "The folders after the restart.",
+      "items": {
+        "$ref": "#/$defs/FolderInfo"
+      },
+      "type": "array"
+    },
+    "project": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "restart": {
+      "description": "The value for `CHOOK_RESTART`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "folders",
+    "restart"
+  ],
+  "title": "FoldersChanged",
+  "type": "object"
+}

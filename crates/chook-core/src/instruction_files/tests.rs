@@ -523,3 +523,127 @@ fn a_write_through_a_link_reaches_the_file_it_leads_to_once() {
   assert!(!prompt.contains("Run make test."), "{prompt}");
   assert_eq!(prompt.matches("Run make check.").count(), 1);
 }
+
+#[test]
+fn each_folder_of_a_project_brings_its_own_instructions() {
+  use crate::projects::{Folder, FolderAccess};
+  let f = fixture();
+  let notes = f.base.join("notes");
+  std::fs::create_dir_all(&notes).unwrap();
+  std::fs::create_dir_all(&f.user).unwrap();
+  std::fs::write(f.user.join(FILE_NAME), "Be brief.\n").unwrap();
+  std::fs::write(f.root.join(FILE_NAME), "Run the tests.\n").unwrap();
+  std::fs::write(f.cwd.join(FILE_NAME), "Mind the parser.\n").unwrap();
+  std::fs::write(notes.join(FILE_NAME), "Notes are in German.\n").unwrap();
+  let folders = [
+    Folder {
+      name: "api".into(),
+      path: f.root.clone(),
+      access: FolderAccess::Write,
+    },
+    Folder {
+      name: "notes".into(),
+      path: notes.clone(),
+      access: FolderAccess::Read,
+    },
+  ];
+  let live = Live::load_folders(
+    true,
+    Some(&f.user),
+    &Sources::default(),
+    &folders,
+    &f.cwd,
+  );
+  let user_shown = crate::config::tilde(&f.user.join(FILE_NAME));
+  assert_eq!(
+    live.shown(),
+    [
+      user_shown.as_str(),
+      "api/CHOOK.md",
+      "api/src/CHOOK.md",
+      "notes/CHOOK.md"
+    ]
+  );
+  let prompt = live.prompt();
+  for want in [
+    "# Instructions from the repository (api/CHOOK.md)",
+    "# Instructions from the repository (api/src/CHOOK.md)",
+    "# Instructions from the repository (notes/CHOOK.md)\nWritten by",
+    "Notes are in German.",
+  ] {
+    assert!(prompt.contains(want), "{want}: {prompt}");
+  }
+  // The editor names them the same way; a read-only folder's file is
+  // not written.
+  let editor = Editor::new(
+    live,
+    EditorSetup {
+      root: f.root.clone(),
+      cwd: f.cwd.clone(),
+      user_dir: Some(f.user.clone()),
+      sources: Sources::default(),
+      global: GlobalAccess::Direct,
+      project: None,
+      off: None,
+      audit: None,
+    },
+  );
+  let list = editor.list();
+  let ids: Vec<&str> = list.files.iter().map(|i| i.id.as_str()).collect();
+  assert_eq!(
+    ids,
+    [GLOBAL, "api/CHOOK.md", "api/src/CHOOK.md", "notes/CHOOK.md"]
+  );
+  let notes_info = &list.files[3];
+  assert_eq!(notes_info.scope, p::InstructionScope::Project);
+  assert!(!notes_info.editable);
+  assert!(
+    notes_info
+      .not_editable
+      .as_deref()
+      .unwrap()
+      .contains("may only be read")
+  );
+  let text = editor.read("api/CHOOK.md").unwrap();
+  let saved = editor
+    .write("api/CHOOK.md", "Run all tests.\n", &text.revision)
+    .unwrap();
+  assert!(saved.saved);
+  assert_eq!(
+    std::fs::read_to_string(f.root.join(FILE_NAME)).unwrap(),
+    "Run all tests.\n"
+  );
+  assert!(editor.write("notes/CHOOK.md", "x", &revision(b"")).is_err());
+  // The files of other tools count per folder too, under its name.
+  std::fs::write(notes.join("AGENTS.md"), "Agents: be careful.\n").unwrap();
+  let live = Live::load_folders(
+    true,
+    Some(&f.user),
+    &Sources::default(),
+    &folders,
+    &f.cwd,
+  );
+  assert!(live.shown().contains(&"notes/AGENTS.md".to_string()));
+  assert!(
+    live.prompt().contains("notes/AGENTS.md"),
+    "{}",
+    live.prompt()
+  );
+}
+
+#[test]
+fn one_folder_of_a_project_reads_as_before() {
+  use crate::projects::{Folder, FolderAccess};
+  let f = fixture();
+  std::fs::write(f.root.join(FILE_NAME), "Run the tests.\n").unwrap();
+  let folders = [Folder {
+    name: "api".into(),
+    path: f.root.clone(),
+    access: FolderAccess::Write,
+  }];
+  let one =
+    Live::load_folders(true, None, &Sources::default(), &folders, &f.cwd);
+  let plain = Live::load(true, None, &Sources::default(), &f.root, &f.cwd);
+  assert_eq!(one.shown(), ["CHOOK.md"]);
+  assert_eq!(one.prompt(), plain.prompt());
+}

@@ -131,6 +131,16 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 
+## Folders
+
+| Command | What it does |
+|---|---|
+| `/folders` | the session's folders: name, `rw` or `ro`, path |
+| `/add-dir [--read-only] PATH` | add a folder; chook starts again with it and goes on with the conversation |
+| `/remove-dir NAME` | leave a folder out (the one chook was started in stays) |
+
+With several folders the status line shows the project (`▣ shop`) or `2 folders`, and the startup line lists them: `folders: api (rw) · web (rw) · notes (ro)`. Adding or removing a folder is possible only while chook is idle; it starts the session again because the kernel lock cannot be widened (see [projects.md](projects.md)).
+
 ## Your instructions
 
 `/instructions` lists the instruction files (`CHOOK.md`, and the files of other AI tools such as `AGENTS.md` and `CLAUDE.md`, see [memory.md](memory.md#instruction-files)) that apply to this session, in the order the model gets them, with who a file of another tool was written for and why a file that is there is not used:

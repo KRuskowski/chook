@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chook_core::engine::{Engine, Opening, Start};
+use chook_core::engine::{Engine, FolderChange, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
   self as p, Event, Message, Notification, PROTOCOL_VERSION, Response,
@@ -111,8 +111,20 @@ pub struct ServeArgs {
   pub mode: Option<Mode>,
 
   /// The folder the model works in (default: the current folder).
-  #[arg(long, value_name = "DIR")]
+  #[arg(long, value_name = "DIR", conflicts_with = "project")]
   pub root: Option<std::path::PathBuf>,
+
+  /// Open a project made of several folders (see `chook project list`).
+  #[arg(short = 'P', long, value_name = "NAME")]
+  pub project: Option<String>,
+
+  /// Add a folder for this session (repeatable).
+  #[arg(long, value_name = "DIR")]
+  pub add_dir: Vec<std::path::PathBuf>,
+
+  /// Add a folder the model may only read (repeatable).
+  #[arg(long, value_name = "DIR")]
+  pub add_dir_read_only: Vec<std::path::PathBuf>,
 
   /// Nothing asks: the same as --mode yolo.
   #[arg(short, long)]
@@ -160,6 +172,9 @@ impl ServeArgs {
     cli.chat = self.chat;
     cli.mode = self.mode;
     cli.root = self.root;
+    cli.project = self.project;
+    cli.add_dir = self.add_dir;
+    cli.add_dir_read_only = self.add_dir_read_only;
     cli.yes = self.yes;
     cli.allow_rules = self.allow_rules;
     cli.ask_rules = self.ask_rules;
@@ -197,19 +212,33 @@ fn start(cli: Cli) -> Result<ExitCode> {
   crate::models::install(&file_config.models);
   // The chicken fact of the initialize answer follows `fun = false`.
   crate::fun::set_enabled(file_config.fun != Some(false));
+  // The folders: a restart's (CHOOK_RESTART), the project's, the root
+  // and --add-dir.
+  let folders = if cli.chat_only(&file_config) {
+    None
+  } else {
+    Some(crate::project_cmd::resolve(&cli)?)
+  };
+  let project_model = folders
+    .as_ref()
+    .and_then(|f| f.project.as_ref())
+    .and_then(|p| p.model.clone());
   let provider = crate::config::Provider::load(crate::config::Overrides {
     provider: cli.provider.clone(),
     url: cli.url.clone(),
-    model: cli.model.clone(),
+    model: cli.model.clone().or(project_model),
     system: cli.system.clone(),
   })?;
-  let start = if cli.continue_last {
-    Start::Last
-  } else {
-    match &cli.resume {
+  let start = match folders.as_ref().filter(|f| f.restarted) {
+    Some(f) => match &f.resume {
+      Some(id) => Start::Id(id.clone()),
+      None => Start::New,
+    },
+    None if cli.continue_last => Start::Last,
+    None => match &cli.resume {
       Some(Some(id)) => Start::Id(id.clone()),
       _ => Start::New,
-    }
+    },
   };
   let model = provider.model.clone().or_else(|| match &start {
     Start::New | Start::Pick => None,
@@ -222,16 +251,16 @@ fn start(cli: Cli) -> Result<ExitCode> {
       provider.name
     );
   };
-  let agent = if cli.chat_only(&file_config) {
-    None
-  } else {
-    Some(crate::start_tools(
+  let agent = match folders {
+    None => None,
+    Some(folders) => Some(crate::start_tools(
       &cli,
       &provider,
       &model,
       &file_config,
       None,
-    )?)
+      folders,
+    )?),
   };
   // The log: how the engine is confined, as the terminal shows it.
   if let Some(a) = &agent {
@@ -727,6 +756,24 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         })
       })
     }
+    method::FOLDERS_ADD => with_params!(p::FolderAddParams, |p| {
+      let path = std::path::PathBuf::from(&p.path);
+      if !path.is_absolute() {
+        ready(Err(rpc_error(
+          error_code::INVALID_PARAMS,
+          "the path must be absolute",
+        )))
+      } else {
+        later!(engine.change_folders(FolderChange::Add {
+          path,
+          read_only: p.read_only,
+          name: p.name,
+        }))
+      }
+    }),
+    method::FOLDERS_REMOVE => with_params!(p::FolderRemoveParams, |p| {
+      later!(engine.change_folders(FolderChange::Remove(p.name)))
+    }),
     other => ready(Err(rpc_error(
       error_code::METHOD_NOT_FOUND,
       format!("no method `{other}`"),
