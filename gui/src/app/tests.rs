@@ -273,7 +273,10 @@ fn a_failed_start_offers_a_restart() {
   ]);
   app.frame(size(), 0.0);
   assert!(app.click("reopen"));
-  assert_eq!(app.open_request.as_deref(), Some(Path::new("/p")));
+  assert_eq!(
+    app.open_request.as_ref().map(|l| l.dir.as_path()),
+    Some(Path::new("/p"))
+  );
   assert!(app.click("choose"));
   assert!(app.close_request);
 }
@@ -290,7 +293,7 @@ fn the_start_screen_opens_typed_folders_only() {
   let here = std::env::current_dir().unwrap();
   app.path_input = here.to_string_lossy().into_owned();
   assert!(app.click("open-path"));
-  assert_eq!(app.open_request, Some(here));
+  assert_eq!(app.open_request, Some(Launch::folder(&here)));
 }
 
 #[test]
@@ -1177,7 +1180,7 @@ fn the_sidebar_hides_remembers_and_its_edge_drags() {
 /// What the glue does for session `id`: it runs chook now, and chook
 /// answered `initialize`.
 fn start_engine(app: &mut App, id: u64, dir: &Path) {
-  app.session_started(id, dir);
+  app.session_started(id, &Launch::folder(dir));
   app.take_outbox_of(id);
   app.pump_session(
     id,
@@ -1208,7 +1211,10 @@ fn tabs_are_sessions_and_a_question_in_another_one_is_announced() {
   };
   assert_eq!(here.as_deref(), Some(Path::new("/")));
   assert!(app.click("here:open"));
-  assert_eq!(app.take_open_requests(), [(second, PathBuf::from("/"))]);
+  assert_eq!(
+    app.take_open_requests(),
+    [(second, Launch::folder(Path::new("/")))]
+  );
   start_engine(&mut app, second, Path::new("/"));
   assert!(app.model.ready());
   // Back to the first: its conversation is as it was.
@@ -1563,4 +1569,184 @@ fn switching_scope_in_the_instructions_panel_reads_the_other_file() {
   assert!(app.model.instructions().unwrap().preview);
   chord(&mut app, "ctrl+p", &mut clip);
   assert!(!app.model.instructions().unwrap().preview);
+}
+
+/// A session of the saved project `shop` (api, notes read-only), as
+/// the glue starts it.
+fn project_session() -> App {
+  let mut app = App::choose(size(), vec![]);
+  app.projects = vec![crate::projects::SavedProject {
+    name: "shop".into(),
+    folders: vec![chook_protocol::FolderInfo {
+      name: "api".into(),
+      path: "/w/api".into(),
+      writable: true,
+    }],
+  }];
+  app.frame(size(), 0.0);
+  assert!(app.click("project:0"));
+  let id = app.session_id();
+  let opened = app.take_open_requests();
+  assert_eq!(opened, [(id, Launch::project("shop", Path::new("/w/api")))]);
+  app.session_started(id, &opened[0].1);
+  app.outbox();
+  app.pump([
+    line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": false,
+                       "reasoning": false},
+      "models": [],
+      "status": {"model": "a", "provider": "p", "mode": "ask",
+                 "tools": true, "busy": false, "helpers": [],
+                 "project": "shop",
+                 "folders": [
+                   {"name": "api", "path": "/w/api", "writable": true},
+                   {"name": "notes", "path": "/n", "writable": false}]},
+      "sandbox": {"root": "/w/api", "locked": true, "lock": "Landlock",
+                  "helpers": false}}})),
+    event(json!({"type": "session_started", "resumed": false,
+                 "messages": 0})),
+  ]);
+  app.outbox();
+  app.frame(size(), 0.0);
+  app
+}
+
+#[test]
+fn a_folder_added_in_the_popover_restarts_chook_and_saves_the_project() {
+  let mut app = project_session();
+  assert_eq!(app.model.project(), Some("shop"));
+  assert!(app.click("folders"));
+  assert!(matches!(app.model.dialog, Some(Dialog::Folders)));
+  app.folder_input = "/w/web".into();
+  assert!(app.click("folder-ro"));
+  assert!(app.click("folder-add"));
+  let sent = app.outbox();
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].method, "folders/add");
+  assert_eq!(sent[0].params["path"], "/w/web");
+  assert_eq!(sent[0].params["read_only"], true);
+  // While it is on its way, nothing else goes out.
+  assert!(!app.model.folders_add("/w/x", false));
+  let id = sent[0].id.clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "project": "shop", "conversation": "c-1", "restart": "{\"r\":1}",
+    "folders": [{"name": "api", "path": "/w/api", "writable": true},
+                {"name": "notes", "path": "/n", "writable": false},
+                {"name": "web", "path": "/w/web", "writable": false}]}}))]);
+  // The change goes into the project, and chook starts again with it.
+  let session = app.session_id();
+  assert_eq!(
+    app.take_project_ops(),
+    [(
+      session,
+      vec![
+        "add".into(),
+        "shop".into(),
+        "/w/web".into(),
+        "--read-only".into()
+      ],
+      None
+    )]
+  );
+  let restart = app.open_request.clone().expect("a restart");
+  assert_eq!(restart.args, ["-P", "shop"]);
+  assert_eq!(
+    restart.env,
+    [(crate::projects::RESTART_ENV.into(), "{\"r\":1}".into())]
+  );
+  assert!(app.model.dialog.is_none());
+  // A refused change is a warning; nothing restarts.
+  let mut app = project_session();
+  assert!(app.click("folders"));
+  assert!(app.click("folder-remove:1"));
+  let sent = app.outbox();
+  assert_eq!(sent[0].method, "folders/remove");
+  assert_eq!(sent[0].params["name"], "notes");
+  let id = sent[0].id.clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "error": {
+    "code": -32000, "message": "helpers are working"}}))]);
+  assert!(app.open_request.is_none());
+  assert!(app.take_project_ops().is_empty());
+  assert!(
+    app
+      .toasts
+      .toasts()
+      .iter()
+      .any(|t| t.text.contains("helpers"))
+  );
+}
+
+#[test]
+fn the_start_screen_puts_a_project_together() {
+  let mut app = App::choose(size(), vec![]);
+  let mut clip = MemoryClipboard::new();
+  app.frame(size(), 0.0);
+  let here = std::env::current_dir().unwrap();
+  let parent = here.parent().unwrap().to_path_buf();
+  // Nothing typed, or no folder: refused with a word.
+  assert!(app.click("project-pick"));
+  assert!(app.new_project.is_empty());
+  app.path_input = "/no/such/place".into();
+  assert!(app.click("project-pick"));
+  assert!(matches!(&app.screen, Screen::Choose { error: Some(_), .. }));
+  for d in [&here, &parent] {
+    app.path_input = d.to_string_lossy().into_owned();
+    assert!(app.click("project-pick"));
+  }
+  assert!(app.path_input.is_empty());
+  app.path_input = here.to_string_lossy().into_owned();
+  assert!(app.click("project-pick"));
+  assert_eq!(app.new_project.len(), 2, "no folder twice");
+  assert!(app.click("project-ro:1"));
+  assert_eq!(app.new_project[1], (parent.clone(), true));
+  // A name is needed.
+  assert!(app.click("project-create"));
+  assert!(app.project_ops.is_empty());
+  app.project_name = "duo".into();
+  assert!(app.click("project-create"));
+  let id = app.session_id();
+  let ops = app.take_project_ops();
+  assert_eq!(ops.len(), 1);
+  let (session, args, then) = &ops[0];
+  assert_eq!(*session, id);
+  assert_eq!(
+    args,
+    &[
+      "new".to_string(),
+      "duo".into(),
+      here.to_string_lossy().into_owned(),
+      "--read-only".into(),
+      parent.to_string_lossy().into_owned(),
+    ]
+  );
+  assert_eq!(then, &Some(Launch::project("duo", &here)));
+  assert!(app.new_project.is_empty() && app.projects_stale);
+  // Or the folders once, without saving.
+  app.new_project = vec![(here.clone(), false), (parent.clone(), true)];
+  assert!(app.click("project-open"));
+  let open = app.open_request.clone().unwrap();
+  assert_eq!(open.dir, here);
+  assert_eq!(
+    open.args,
+    [
+      "--add-dir-read-only".to_string(),
+      parent.to_string_lossy().into()
+    ]
+  );
+  // A failed command says why on the start screen.
+  app.project_failed("there is a project `duo` already".into());
+  assert!(matches!(&app.screen,
+    Screen::Choose { error: Some(e), .. } if e.contains("already")));
+  // Tab completes the typed folder.
+  let base = parent.to_string_lossy().into_owned();
+  let name = here.file_name().unwrap().to_string_lossy().into_owned();
+  app.path_input.clear();
+  typed(&mut app, &format!("{base}/{}", &name[..1]), &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  assert!(
+    app.path_input.len() > base.len() + 2,
+    "completed: {}",
+    app.path_input
+  );
 }

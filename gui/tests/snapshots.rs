@@ -309,6 +309,84 @@ fn start_screen() {
   check("start", &mut app);
 }
 
+/// The start screen with saved projects and a new project being put
+/// together from two folders, one of them read-only.
+#[test]
+fn start_screen_with_projects() {
+  use chook_gui::projects::SavedProject;
+  let folder =
+    |name: &str, path: &str, writable: bool| chook_protocol::FolderInfo {
+      name: name.into(),
+      path: path.into(),
+      writable,
+    };
+  let mut app = App::choose(
+    Vec2::new(W as f32, H as f32),
+    vec![
+      PathBuf::from("/home/me/projects/calc"),
+      PathBuf::from("/home/me/notes"),
+    ],
+  );
+  app.projects = vec![
+    SavedProject {
+      name: "shop".into(),
+      folders: vec![
+        folder("api", "/home/me/dev/api", true),
+        folder("web", "/srv/www/shop", true),
+        folder("notes", "/home/me/notes", false),
+      ],
+    },
+    SavedProject {
+      name: "thesis".into(),
+      folders: vec![
+        folder("text", "/home/me/thesis", true),
+        folder("data", "/mnt/lab/measurements", false),
+      ],
+    },
+  ];
+  app.new_project = vec![
+    (PathBuf::from("/home/me/dev/calc-core"), false),
+    (PathBuf::from("/home/me/specs"), true),
+  ];
+  app.project_name = "calc".into();
+  app.path_input = "/home/me/dev/calc-ui".into();
+  check("start-projects", &mut app);
+}
+
+/// A session of a saved project with its folders popover open.
+#[test]
+fn the_folders_of_a_project() {
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/dev/api"));
+  app.outbox();
+  let mut init = match init(false) {
+    Incoming::Line(l) => serde_json::from_str::<Value>(&l).unwrap(),
+    other => panic!("{other:?}"),
+  };
+  let folders = json!([
+    {"name": "api", "path": "/home/me/dev/api", "writable": true},
+    {"name": "web", "path": "/srv/www/shop", "writable": true},
+    {"name": "notes", "path": "/home/me/notes", "writable": false}
+  ]);
+  let sandbox = &mut init["result"]["sandbox"];
+  sandbox["root"] = json!("/home/me/dev/api");
+  sandbox["project"] = json!("shop");
+  sandbox["folders"] = folders.clone();
+  init["result"]["status"]["project"] = json!("shop");
+  init["result"]["status"]["folders"] = folders;
+  let started = event(json!({
+    "type": "session_started", "resumed": false, "messages": 0,
+    "notes": ["agent mode · project shop · folders: api (rw) · web (rw) · \
+               notes (ro) · ask · Landlock fully enforced (ABI 7)"]}));
+  app.pump([line(init), started]);
+  app.outbox();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("folders"));
+  app.folder_input = "/home/me/dev/shared-ui".into();
+  assert!(app.click("folder-ro"));
+  check("folders", &mut app);
+}
+
 #[test]
 fn streaming_transcript_with_code() {
   let mut app = session(true);
@@ -858,7 +936,7 @@ fn the_mode_picker() {
 /// What the glue does for session `id` of `app`: chook runs in `dir`
 /// and answered `initialize`.
 fn start_engine(app: &mut App, id: u64, dir: &Path) {
-  app.session_started(id, dir);
+  app.session_started(id, &chook_gui::projects::Launch::folder(dir));
   app.take_outbox_of(id);
   app.pump_session(id, [init(true), started()]);
   app.take_outbox_of(id);

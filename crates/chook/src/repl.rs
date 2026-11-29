@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Color, Effects, Reset, Style};
 use anyhow::Result;
 use chook_core::chat::Session;
-use chook_core::engine::{Engine, Opening, Start};
+use chook_core::engine::{Engine, FolderChange, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
   Changed, CompactReason, Decision, Event, HelperState, NoticeKind, Outcome,
@@ -198,6 +198,21 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "your standing instructions (CHOOK.md): which apply here; with an \
      argument, edit yours or the project's in your editor",
   ),
+  (
+    "/folders",
+    "",
+    "the session's folders and what the model may do there",
+  ),
+  (
+    "/add-dir",
+    "[--read-only] PATH",
+    "add a folder: chook starts again with it, in this conversation",
+  ),
+  (
+    "/remove-dir",
+    "NAME",
+    "leave a folder out: chook starts again without it",
+  ),
   ("/cluck", "", "a chicken fact"),
   ("/exit", "", "leave (also /quit or Ctrl+D)"),
   ("/quit", "", ""),
@@ -322,9 +337,13 @@ pub async fn run(
       .await
       .map(|()| ExitCode::SUCCESS)
   };
+  let restart = repl.restart;
   repl.finish().await;
   drop(repl);
   let _ = task.await;
+  if restart {
+    return Ok(ExitCode::from(chook_core::relaunch::RESTART_CODE));
+  }
   code
 }
 
@@ -393,6 +412,12 @@ enum Command {
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
+  /// `/folders`.
+  Folders,
+  /// `/add-dir [--read-only] PATH`.
+  AddDir(String, bool),
+  /// `/remove-dir NAME`.
+  RemoveDir(String),
   Cluck,
   Egg,
   Exit,
@@ -598,6 +623,28 @@ fn parse_command(text: &str) -> Input {
     // Not in the list on purpose.
     "/egg" => plain(Command::Egg),
     "/exit" | "/quit" => plain(Command::Exit),
+    "/folders" => plain(Command::Folders),
+    "/add-dir" => {
+      let text = arg.as_deref().unwrap_or("");
+      let (read_only, path) = match text
+        .strip_prefix("--read-only")
+        .or_else(|| text.strip_prefix("-r "))
+      {
+        Some(rest) => (true, rest.trim()),
+        None => (false, text),
+      };
+      if path.is_empty() {
+        Input::Invalid("usage: /add-dir [--read-only] PATH".into())
+      } else {
+        Input::Command(Command::AddDir(path.to_string(), read_only))
+      }
+    }
+    "/remove-dir" => match arg {
+      Some(name) => Input::Command(Command::RemoveDir(name)),
+      None => Input::Invalid(
+        "usage: /remove-dir NAME (see /folders for the names)".into(),
+      ),
+    },
     _ => Input::Invalid(unknown_command(name)),
   }
 }
@@ -879,6 +926,9 @@ struct Repl {
   compacting: Option<crate::anim::Task>,
   /// A panel action asked for during a turn, done after it.
   after_turn: Option<(Act, String)>,
+  /// The session asked its launcher to start it again with other
+  /// folders (see chook_core::relaunch): leave and exit with its code.
+  restart: bool,
   /// Files for the next message.
   pending: crate::attachments::Pending,
   /// How this terminal shows images.
@@ -912,10 +962,21 @@ impl Repl {
       tasks: HashMap::new(),
       compacting: None,
       after_turn: None,
+      restart: false,
       pending: crate::attachments::Pending::default(),
       graphics: crate::attachments::this_terminal(),
     };
     repl.drain();
+    // `@api/...` names a folder of a session with several.
+    let folders = repl.engine.status().folders;
+    if folders.len() > 1 {
+      crate::attachments::set_folders(
+        folders
+          .into_iter()
+          .map(|f| (f.name, PathBuf::from(f.path)))
+          .collect(),
+      );
+    }
     Ok((repl, task))
   }
 
@@ -1518,7 +1579,7 @@ impl Repl {
       Input::Invalid(msg) => warn(msg),
     }
     self.drain();
-    true
+    !self.restart
   }
 
   /// The mascot cheers (true) or gets dizzy (false).
@@ -1864,8 +1925,119 @@ impl Repl {
         ui::print_text(&format!("{face} {fact}"), "    ");
       }
       Command::Egg => ui::print_text(fun::egg(), ""),
+      Command::Folders => self.print_folders(),
+      Command::AddDir(path, read_only) => {
+        let path = chook_core::projects::expand(&path);
+        match std::path::absolute(&path) {
+          Ok(path) => {
+            self
+              .change_folders(FolderChange::Add {
+                path,
+                read_only,
+                name: None,
+              })
+              .await
+          }
+          Err(e) => warn(format!("cannot use {}: {e}", path.display())),
+        }
+      }
+      Command::RemoveDir(name) => {
+        self.change_folders(FolderChange::Remove(name)).await
+      }
       Command::Exit => {}
     }
+  }
+
+  /// `/folders`: the session's folders, one per line.
+  fn print_folders(&self) {
+    let status = self.engine.status();
+    if status.folders.is_empty() {
+      note("this chat has no file tools, so it has no folders");
+      return;
+    }
+    if let Some(name) = &status.project {
+      note(format!("project {name}"));
+    }
+    let width = status
+      .folders
+      .iter()
+      .map(|f| f.name.len())
+      .max()
+      .unwrap_or(0);
+    for f in &status.folders {
+      note(format!(
+        "  {:<width$}  {}  {}",
+        f.name,
+        if f.writable { "rw" } else { "ro" },
+        crate::config::tilde(std::path::Path::new(&f.path))
+      ));
+    }
+    if status.folders.len() == 1 {
+      note("/add-dir PATH adds a folder (chook starts again with it)");
+    } else {
+      note("paths start with the folder's name; /add-dir, /remove-dir");
+    }
+  }
+
+  /// `/add-dir`, `/remove-dir`: plans the change with the engine and asks
+  /// the launcher to start the session again with it.
+  async fn change_folders(&mut self, change: FolderChange) {
+    let changed = match self.engine.change_folders(change).await {
+      Ok(c) => c,
+      Err(e) => return print_error(&e),
+    };
+    let restart =
+      match chook_core::projects::Restart::from_env(&changed.restart) {
+        Ok(r) => r,
+        Err(e) => return print_error(&e),
+      };
+    let summary = restart
+      .folders
+      .as_ref()
+      .map(|f| f.summary())
+      .unwrap_or_default();
+    if !chook_core::relaunch::available() {
+      let resume = changed
+        .conversation
+        .as_ref()
+        .map(|id| format!(" -r {id}"))
+        .unwrap_or_default();
+      let project = restart.folders.as_ref().and_then(|f| f.project.clone());
+      if let Some(name) = project {
+        warn(format!(
+          "this chook cannot start itself again (it runs without a \
+           launcher: no terminal, or CHOOK_LAUNCHER=never); the kernel sandbox \
+           cannot grow while it runs. Change the project with `chook project \
+           add` or `rm`, leave and start: chook -P {name}{resume}"
+        ));
+        return;
+      }
+      let flags: Vec<String> = restart
+        .folders
+        .iter()
+        .flat_map(|f| f.list.iter().skip(1))
+        .map(|f| {
+          let flag = if f.writable() {
+            "--add-dir"
+          } else {
+            "--add-dir-read-only"
+          };
+          format!(" {flag} {}", crate::config::tilde(&f.path))
+        })
+        .collect();
+      warn(format!(
+        "this chook cannot start itself again (it runs without a launcher: \
+         no terminal, or CHOOK_LAUNCHER=never); the kernel sandbox cannot grow \
+         while it runs. Leave and start: chook{}{resume}",
+        flags.concat()
+      ));
+      return;
+    }
+    if let Err(e) = chook_core::relaunch::request(&restart) {
+      return print_error(&e);
+    }
+    note(format!("starting again with the folders {summary} …"));
+    self.restart = true;
   }
 
   async fn list_models(&mut self) {
@@ -3103,6 +3275,8 @@ fn status_line(s: &chook_protocol::Status) -> Status {
     busy: s.busy,
     viewing: None,
     badge: None,
+    project: s.project.clone(),
+    folders: s.folders.len(),
   }
 }
 
@@ -3513,6 +3687,25 @@ mod tests {
     assert!(matches!(parse_input("/merge"), Input::Invalid(_)));
     assert!(matches!(parse_input("/drop a b"), Input::Invalid(_)));
     assert_eq!(parse_input("/exit"), cmd(Command::Exit));
+    assert_eq!(parse_input("/folders"), cmd(Command::Folders));
+    assert_eq!(
+      parse_input("/add-dir ~/notes"),
+      cmd(Command::AddDir("~/notes".into(), false))
+    );
+    assert_eq!(
+      parse_input("/add-dir --read-only /srv/docs"),
+      cmd(Command::AddDir("/srv/docs".into(), true))
+    );
+    assert_eq!(
+      parse_input("/add-dir -r /srv/docs"),
+      cmd(Command::AddDir("/srv/docs".into(), true))
+    );
+    assert!(matches!(parse_input("/add-dir"), Input::Invalid(_)));
+    assert_eq!(
+      parse_input("/remove-dir web"),
+      cmd(Command::RemoveDir("web".into()))
+    );
+    assert!(matches!(parse_input("/remove-dir"), Input::Invalid(_)));
     assert_eq!(parse_input("/quit"), cmd(Command::Exit));
     assert_eq!(parse_input("/login"), cmd(Command::Login(None)));
     assert_eq!(
@@ -3627,7 +3820,7 @@ mod tests {
     let (_, found) = complete_input("/ef", 3, Vec::new);
     assert!(found.is_empty());
     let (_, found) = complete_input("/re", 3, Vec::new);
-    assert_eq!(found, ["/resume", "/rename", "/retry"]);
+    assert_eq!(found, ["/resume", "/rename", "/retry", "/remove-dir"]);
   }
 
   #[test]

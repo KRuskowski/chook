@@ -37,6 +37,11 @@ pub struct Status {
   pub viewing: Option<String>,
   /// Somebody waits for an approval: `login asks · Alt+1`.
   pub badge: Option<String>,
+  /// The named project of the session (`chook -P NAME`).
+  pub project: Option<String>,
+  /// How many folders the session has (`3 folders` when more than one
+  /// and no project names them).
+  pub folders: usize,
 }
 
 /// One part of the line: the order in which it is left out when the line
@@ -103,6 +108,13 @@ impl Status {
     }
     if !self.mode.is_empty() {
       parts.push(part(8, mode_style(&self.mode, t), self.mode.clone()));
+    }
+    match &self.project {
+      Some(name) => parts.push(part(6, t.list_marker, format!("▣ {name}"))),
+      None if self.folders > 1 => {
+        parts.push(part(5, t.list_marker, format!("{} folders", self.folders)))
+      }
+      None => {}
     }
     let helpers = match (self.helpers, self.fun) {
       (0, _) => None,
@@ -207,6 +219,29 @@ mod tests {
       "gemini · gateway · ask · 2 helpers running · $1.50 of $50.00 · \
        session $0.00420"
     );
+  }
+
+  #[test]
+  fn the_project_and_the_folders_are_shown() {
+    let named = Status {
+      project: Some("shop".into()),
+      folders: 3,
+      ..full()
+    };
+    assert_eq!(
+      named.line(200),
+      "gemini · gateway · ask · ▣ shop · 2 helpers running · $1.50 of \
+       $50.00 · session $0.00420"
+    );
+    let adhoc = Status {
+      folders: 2,
+      ..full()
+    };
+    assert!(adhoc.line(200).contains("ask · 2 folders · 2 helpers"));
+    assert!(!full().line(200).contains("folder"));
+    // The project stays longer than the cost when space is short.
+    let short = named.line(45);
+    assert!(short.contains("▣ shop"), "{short}");
   }
 
   #[test]

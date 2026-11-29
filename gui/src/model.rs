@@ -171,6 +171,8 @@ pub enum Dialog {
   Instructions(Box<InstructionsView>),
   /// What fills the context window, and "Compact now".
   Context(Box<ContextView>),
+  /// The session's folders, with a field to add one.
+  Folders,
 }
 
 /// The memory dialog.
@@ -280,7 +282,18 @@ enum Pending {
   Compact,
   /// `session/history` to place the divider of this compaction.
   Divider(Box<p::Compacted>),
+  /// `folders/add` or `folders/remove`: the change, for the app.
+  Folders(FolderChange),
   Plain,
+}
+
+/// A change of the session's folders asked for (see [`Model::restart`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderChange {
+  /// A path, read-only or not.
+  Add(String, bool),
+  /// A folder's name.
+  Remove(String),
 }
 
 /// The modes in the order Shift+Tab goes through them.
@@ -359,6 +372,11 @@ pub struct Model {
   /// The Instructions panel as it was closed (with its drafts), for when
   /// it opens again.
   instructions_closed: Option<Box<InstructionsView>>,
+  /// The engine accepted a change of folders: the app starts it again
+  /// with the restart (see docs/protocol.md#folders).
+  pub restart: Option<(FolderChange, p::FoldersChanged)>,
+  /// A change of folders is on its way.
+  pub folders_busy: bool,
 }
 
 impl Default for Model {
@@ -386,6 +404,8 @@ impl Model {
       dialog: None,
       queued: Vec::new(),
       composer_refill: None,
+      restart: None,
+      folders_busy: false,
       files_refill: Vec::new(),
       last_files: Vec::new(),
       notices: Vec::new(),
@@ -704,6 +724,16 @@ impl Model {
       | Pending::InstructionsWrite(..) => {
         instructions::answered(self, &pending, result)
       }
+      Pending::Folders(change) => {
+        self.folders_busy = false;
+        match parse::<p::FoldersChanged>(result) {
+          Ok(changed) => {
+            self.dialog = None;
+            self.restart = Some((change, changed));
+          }
+          Err(e) => self.notice(NoticeKind::Error, format!("folders: {e}")),
+        }
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -740,6 +770,10 @@ impl Model {
       Pending::Merged => {
         self.merging = None;
         self.notice(NoticeKind::Error, message);
+      }
+      Pending::Folders(_) => {
+        self.folders_busy = false;
+        self.notice(NoticeKind::Warning, message);
       }
       Pending::InstructionsList
       | Pending::InstructionsRead(_)
@@ -1424,6 +1458,57 @@ impl Model {
   }
 
   /// Opens the list of saved conversations.
+  /// The session's folders (from the status; empty without file tools).
+  pub fn folders(&self) -> &[p::FolderInfo] {
+    self
+      .status
+      .as_ref()
+      .map(|s| s.folders.as_slice())
+      .unwrap_or_default()
+  }
+
+  /// The saved project the session opened, if any.
+  pub fn project(&self) -> Option<&str> {
+    self.status.as_ref().and_then(|s| s.project.as_deref())
+  }
+
+  /// Opens the folders popover.
+  pub fn open_folders(&mut self) {
+    if self.ready() && !self.folders().is_empty() {
+      self.dialog = Some(Dialog::Folders);
+    }
+  }
+
+  /// Asks the engine to add `path` (absolute) as a folder; its answer
+  /// becomes [`Model::restart`]. False when nothing was sent.
+  pub fn folders_add(&mut self, path: &str, read_only: bool) -> bool {
+    let path = path.trim();
+    if !self.ready() || path.is_empty() || self.folders_busy {
+      return false;
+    }
+    self.folders_busy = true;
+    self.request(
+      method::FOLDERS_ADD,
+      json!({"path": path, "read_only": read_only}),
+      Pending::Folders(FolderChange::Add(path.to_string(), read_only)),
+    );
+    true
+  }
+
+  /// Asks the engine to leave out the folder `name`.
+  pub fn folders_remove(&mut self, name: &str) -> bool {
+    if !self.ready() || self.folders_busy {
+      return false;
+    }
+    self.folders_busy = true;
+    self.request(
+      method::FOLDERS_REMOVE,
+      json!({"name": name}),
+      Pending::Folders(FolderChange::Remove(name.to_string())),
+    );
+    true
+  }
+
   pub fn open_sessions(&mut self) {
     if self.ready() {
       self.dialog = Some(Dialog::Sessions {

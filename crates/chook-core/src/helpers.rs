@@ -68,6 +68,12 @@ pub struct Plan {
   pub memory_dir: Option<PathBuf>,
   /// `[workspace]` of the project config: its repositories.
   pub workspace: crate::settings::WorkspaceSettings,
+  /// The session's folders: with several, every git repository among
+  /// them is a repository of the helpers' workspaces, and `[workspace]`
+  /// is not used.
+  pub folders: crate::projects::Folders,
+  /// Merge order of a project with several folders (folder names).
+  pub order: Vec<String>,
 }
 
 /// Why helpers are not available, for the model and the user.
@@ -86,11 +92,17 @@ pub fn setup(plan: &Plan) -> Result<HelperSetup, Unavailable> {
   if is_helper() {
     return no("you are a helper agent yourself; helpers cannot start helpers");
   }
-  let repos = match workspace::repo_set(
-    &plan.root,
-    &plan.workspace.repos,
-    &plan.workspace.order,
-  ) {
+  let per_repo = plan.folders.multi();
+  let found = if per_repo {
+    workspace::folder_repos(&plan.folders.list, &plan.order)
+  } else {
+    workspace::repo_set(
+      &plan.root,
+      &plan.workspace.repos,
+      &plan.workspace.order,
+    )
+  };
+  let repos = match found {
     Ok(repos) => repos,
     Err(e) => {
       let from = plan
@@ -119,6 +131,8 @@ pub fn setup(plan: &Plan) -> Result<HelperSetup, Unavailable> {
     default_model,
     memory_dir: plan.memory_dir.clone(),
     repos,
+    per_repo,
+    project: plan.folders.project.clone(),
   })
 }
 

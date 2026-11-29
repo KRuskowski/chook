@@ -39,13 +39,15 @@ pub struct Connection {
 }
 
 impl Connection {
-  /// Starts `chook serve --stdio [args]` in `dir`.
+  /// Starts `chook serve --stdio [args] [launch.args]` in the launch's
+  /// folder, with its environment.
   pub fn spawn(
     chook: &Path,
-    dir: &Path,
+    launch: &crate::projects::Launch,
     args: &[String],
     wake: Wake,
   ) -> io::Result<Connection> {
+    let dir = launch.dir.as_path();
     // A relative path would be looked up from `dir`, the child's working
     // folder; a bare name is looked up on PATH.
     let chook = if chook.components().count() > 1 {
@@ -57,6 +59,8 @@ impl Connection {
     cmd
       .args(["serve", "--stdio"])
       .args(args)
+      .args(&launch.args)
+      .envs(launch.env.iter().map(|(k, v)| (k, v)))
       .current_dir(dir)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
