@@ -50,6 +50,8 @@ When the conversation (or the project) has large documents, it also gets `search
 
 The model also gets the [memory](memory.md) tools (`remember`, `recall` and others) for facts that last between conversations, and the system prompt carries your `CHOOK.md` instruction files and an index of what is remembered. In `plan` mode the memory can be read but not changed.
 
+Once a long conversation was compacted to fit the model's context window, the model also gets `search_conversation` and `read_turn`, to look up what the summary left out: an earlier question, an answer, or a tool output that was cut down to a line ([context.md](context.md)).
+
 There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, changes files and explains; you run what needs running.
 
 Each call shows up as a line that is animated while it runs and then says how it ended: the bullet turns green when the call worked, red when it was refused or failed, and grey when it was not carried out, with a short result underneath:
@@ -151,6 +153,7 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 - `/permissions` lists the classes, their current policy and every rule with its source, and lets you change a class for this session or remove session rules.
 - `/agent` shows the status line again; `/agent off` is `/mode chat`, `/agent on` goes back to the mode before. Earlier tool calls are then sent to the model as plain text, so the conversation stays readable for it.
 - `/retry` drops the last answer *and the tool calls that led to it* and asks again. Files that were already changed stay changed.
+- `/compact [focus]` makes a long conversation smaller now, `/context` shows what fills the model's context window; chook also compacts by itself when the window fills up, and keeps what it took out searchable ([context.md](context.md)).
 - A conversation can be continued without the tools (`chook --chat -c`); the tool calls are passed along as text.
 - `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md); `/workspaces` manages all their workspaces ([workspaces.md](workspaces.md)).
 - `/memory` shows what chook remembers: browse by region, search, look at a fact, forget it, move it or change its importance ([memory.md](memory.md)).

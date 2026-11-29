@@ -307,6 +307,28 @@ pub struct HelpersConfig {
   pub orchestrate: Option<bool>,
 }
 
+/// `[context]`: how chook keeps a long conversation inside the model's
+/// context window (see docs/context.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextConfig {
+  /// Compact the conversation by itself when it fills the window past
+  /// `threshold` (default true).
+  pub auto_compact: Option<bool>,
+  /// The share of the window that starts a compaction (default 0.8).
+  pub threshold: Option<f64>,
+  /// The model that writes the summary (default: the session's model).
+  pub compact_model: Option<String>,
+  /// Questions kept word for word after a summary (default 2).
+  pub keep_turns: Option<usize>,
+  /// Tool outputs and files older than this many questions are the first
+  /// to be cut down to a stub (default 4).
+  pub elide_after: Option<usize>,
+  /// Before each question after a compaction, look up the archive of the
+  /// summarized part and add what fits the question (default true).
+  pub auto_recall: Option<bool>,
+}
+
 /// Characters of the memory index at the start of a session.
 pub const DEFAULT_MEMORY_BUDGET: usize = 8_000;
 /// The largest index budget accepted.
@@ -372,6 +394,7 @@ pub struct FileConfig {
   pub memory: Option<MemoryConfig>,
   pub helpers: Option<HelpersConfig>,
   pub updates: Option<UpdatesConfig>,
+  pub context: Option<ContextConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1355,6 +1378,23 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # [updates]
 # check = true
+
+# Long conversations (docs/context.md): when a conversation fills the
+# model's context window past threshold, chook first cuts old tool outputs
+# down to a line, then has the model summarize the older part and keeps
+# the last keep_turns questions word for word. Nothing is lost: what was
+# summarized stays searchable on this computer, the model can look it up,
+# and with auto_recall chook adds what fits each new question. /compact in
+# the chat does it at once, /context shows what fills the window.
+# compact_model: a cheaper model for the summaries (same provider).
+#
+# [context]
+# auto_compact = true
+# threshold = 0.8
+# keep_turns = 2
+# elide_after = 4
+# auto_recall = true
+# compact_model = "claude-haiku-5-5"
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.

@@ -250,6 +250,150 @@
       ],
       "type": "object"
     },
+    "CompactReason": {
+      "description": "Why a conversation was compacted.",
+      "oneOf": [
+        {
+          "const": "manual",
+          "description": "`session/compact` (`/compact`).",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "The conversation filled the window past the threshold.",
+          "type": "string"
+        },
+        {
+          "const": "overflow",
+          "description": "The provider refused a request as too long; it is sent again.",
+          "type": "string"
+        }
+      ]
+    },
+    "Compacted": {
+      "description": "What a compaction did.",
+      "properties": {
+        "archived": {
+          "default": 0,
+          "description": "Passages written to the conversation's archive.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "at": {
+          "description": "The index of the first message still sent word for word: the\ntranscript's divider goes before it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "elided": {
+          "description": "Tool outputs and files newly cut down to a stub.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "default": null,
+          "description": "The model that wrote it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "default": null,
+          "description": "Something the user should know (the summary failed, ...).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/CompactReason"
+        },
+        "summarized": {
+          "description": "Messages newly folded into the summary.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "default": null,
+          "description": "The summary in force.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens_after": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_before": {
+          "description": "The prompt before and after, as chook estimates it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reason",
+        "tokens_before",
+        "tokens_after",
+        "summarized",
+        "elided",
+        "at"
+      ],
+      "type": "object"
+    },
+    "ContextStatus": {
+      "description": "How full the model's context window is, for the status line's meter.",
+      "properties": {
+        "auto_compact": {
+          "description": "Compaction starts by itself at `threshold` of the window.",
+          "type": "boolean"
+        },
+        "compactions": {
+          "default": 0,
+          "description": "How often this conversation was compacted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reported": {
+          "default": false,
+          "description": "`used` rests on a count from the provider (false: chook's estimate\nalone, before the first answer).",
+          "type": "boolean"
+        },
+        "threshold": {
+          "format": "double",
+          "type": "number"
+        },
+        "used": {
+          "description": "Tokens the next request takes: the provider's count of the last\nrequest, scaled for what came since.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window": {
+          "default": null,
+          "description": "The model's window in tokens; none when chook does not know it\n(`[models.\"name\"] context = N` tells it).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "used",
+        "auto_compact",
+        "threshold"
+      ],
+      "type": "object"
+    },
     "Decision": {
       "description": "The answer to an approval request. The short forms are what the\nterminal UI's prompt takes and are accepted as well.",
       "oneOf": [
@@ -929,6 +1073,65 @@
           "type": "object"
         },
         {
+          "description": "A compaction started (a summary may take a moment).",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/CompactReason"
+            },
+            "type": {
+              "const": "compaction_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Compacted",
+          "description": "The conversation was made smaller for the model; the prompt cache\nstarts over once.",
+          "properties": {
+            "type": {
+              "const": "context_compacted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Automatic recall sent passages of the summarized part with the\nquestion: how many, and the messages (numbered from 1) they come\nfrom.",
+          "properties": {
+            "messages": {
+              "items": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "passages": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "context_recalled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "passages",
+            "messages"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Something to tell the user.",
           "properties": {
             "kind": {
@@ -1209,6 +1412,18 @@
         "busy": {
           "description": "A turn is running.",
           "type": "boolean"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How full the model's context window is."
         },
         "conversation": {
           "default": null,

@@ -42,6 +42,14 @@ pub const TOOLS: [&str; 6] = [
 ];
 /// Most bytes of a patch `agent_diff` sends to the model.
 const PATCH_LIMIT: usize = 48 * 1024;
+/// Characters of a helper's final answer and of its error in what the
+/// orchestrator gets from agent_status and wait_agents (its context).
+const ANSWER_LIMIT: usize = 4_000;
+const ERROR_LIMIT: usize = 600;
+/// Characters of a diff's file list in agent_diff.
+const STAT_LIMIT: usize = 6_000;
+/// Most workspaces agent_status describes at once (busy ones first).
+const STATUS_LIMIT: usize = 20;
 /// How often running helpers are checked.
 const POLL: Duration = Duration::from_millis(400);
 /// `wait_agents` without a timeout waits at most this long.
@@ -815,13 +823,7 @@ impl Helpers {
     if infos.is_empty() {
       return Ok("There are no helper workspaces for this project.".into());
     }
-    Ok(
-      infos
-        .iter()
-        .map(describe_info)
-        .collect::<Vec<_>>()
-        .join("\n\n"),
-    )
+    Ok(describe_infos(infos))
   }
 
   /// Blocks until the helpers named (default: all queued or running ones
@@ -891,14 +893,7 @@ impl Helpers {
         "The user stopped the wait (Ctrl+C); the helpers keep running."
       }
     };
-    Ok(format!(
-      "{head}\n\n{}",
-      infos
-        .iter()
-        .map(describe_info)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-    ))
+    Ok(format!("{head}\n\n{}", describe_infos(infos)))
   }
 
   async fn wait_until_done(
@@ -955,7 +950,7 @@ impl Helpers {
       if d.diff.files.len() == 1 { "" } else { "s" },
       d.diff.added,
       d.diff.removed,
-      d.diff.stat
+      clip(&d.diff.stat, STAT_LIMIT)
     );
     if !d.blocking.is_empty() {
       out.push_str(&format!(
@@ -1323,12 +1318,33 @@ fn describe_info(info: &Info) -> String {
     lines.push(format!("files changed: {n}"));
   }
   if let Some(e) = &m.error {
-    lines.push(format!("error: {e}"));
+    lines.push(format!("error: {}", clip(e, ERROR_LIMIT)));
   }
   if let Some(s) = &m.summary {
+    let mut s = clip(s, ANSWER_LIMIT);
+    if s.ends_with('…') {
+      s.push_str(" (cut; agent_diff shows its changes)");
+    }
     lines.push(format!("its final answer:\n{s}"));
   }
   lines.join("\n")
+}
+
+/// Workspaces for the model, busy ones first, at most [`STATUS_LIMIT`]:
+/// what the orchestrator reads stays short however many there are.
+fn describe_infos(mut infos: Vec<Info>) -> String {
+  infos.sort_by_key(|i| !i.meta.state.active());
+  let more = infos.len().saturating_sub(STATUS_LIMIT);
+  let mut out: Vec<String> =
+    infos.iter().take(STATUS_LIMIT).map(describe_info).collect();
+  if more > 0 {
+    out.push(format!(
+      "… and {more} more finished workspace{} (agent_status with a name \
+       describes one)",
+      if more == 1 { "" } else { "s" }
+    ));
+  }
+  out.join("\n\n")
 }
 
 pub fn duration(secs: i64) -> String {
@@ -1678,6 +1694,51 @@ mod tests {
         .unwrap()
         .contains("Up to 3")
     );
+  }
+
+  /// What the orchestrator reads about its helpers is its context: it
+  /// stays short however long their answers and however many there are.
+  #[test]
+  fn the_orchestrators_view_of_helpers_is_bounded() {
+    let info = |i: usize, state: State| Info {
+      meta: workspace::Meta {
+        name: format!("p-h{i}"),
+        task: "x".repeat(10_000),
+        model: None,
+        state,
+        root: std::path::PathBuf::from("/p"),
+        repo: "p".into(),
+        branch: format!("h{i}"),
+        base_commit: "abcd".into(),
+        base_branch: None,
+        created: chrono::Local::now(),
+        started: None,
+        finished: None,
+        summary: Some("a long final answer. ".repeat(5_000)),
+        error: Some("e".repeat(5_000)),
+        files_changed: Some(3),
+        lock: None,
+        short_name: None,
+        repos: Vec::new(),
+        session: None,
+        updated: None,
+        last_task: None,
+        adopted: false,
+      },
+      elapsed_secs: Some(5),
+      path: std::path::PathBuf::from("/w"),
+      log: std::path::PathBuf::from("/w/log"),
+    };
+    let mut infos: Vec<Info> = (0..30).map(|i| info(i, State::Done)).collect();
+    infos.push(info(99, State::Running));
+    let text = describe_infos(infos);
+    let per = 300 + ERROR_LIMIT + ANSWER_LIMIT + 200;
+    assert!(text.len() < STATUS_LIMIT * per, "{}", text.len());
+    assert!(text.starts_with("`p-h99`: running"), "busy ones first");
+    assert!(text.contains("… and 11 more finished workspaces"));
+    assert!(text.contains("(cut; agent_diff shows its changes)"));
+    let one = describe_info(&info(1, State::Done));
+    assert!(one.len() < per, "{}", one.len());
   }
 
   #[test]

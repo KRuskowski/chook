@@ -16,10 +16,12 @@ use serde_json::{Value, json};
 
 use crate::transcript::{Entry, Transcript};
 
+mod context;
 mod documents;
 mod instructions;
 mod memory;
 
+pub use context::{ContextView, compacted_line, meter, short};
 pub use documents::{DocumentsView, Indexing, extent, scope_label};
 pub use instructions::{
   InstructionsConflict, InstructionsDoc, InstructionsView,
@@ -174,6 +176,8 @@ pub enum Dialog {
   Instructions(Box<InstructionsView>),
   /// The indexed documents the model searches.
   Documents(Box<DocumentsView>),
+  /// What fills the context window, and "Compact now".
+  Context(Box<ContextView>),
   /// The session's folders, with a field to add one.
   Folders,
 }
@@ -251,6 +255,12 @@ enum Pending {
   /// `documents/keep` (empty: say where it went) or `documents/forget`
   /// (what to say): a notice, then the list again.
   DocumentsChanged(String),
+  /// `session/context` for the popover.
+  Context,
+  /// `session/compact` from the popover.
+  Compact,
+  /// `session/history` to place the divider of this compaction.
+  Divider(Box<p::Compacted>),
   /// `folders/add` or `folders/remove`: the change, for the app.
   Folders(FolderChange),
   Plain,
@@ -608,8 +618,11 @@ impl Model {
       }
       Pending::History => {
         if let Ok(h) = parse::<p::History>(result) {
-          self.main.load_history(&h.messages);
+          self.main.load_history_with(&h.messages, &h.compactions);
         }
+      }
+      Pending::Context | Pending::Compact | Pending::Divider(_) => {
+        context::answered(self, pending, result)
       }
       Pending::Workspaces => {
         if let Ok(list) = parse::<WorkspaceList>(result) {
@@ -724,6 +737,9 @@ impl Model {
       }
       Pending::DocumentsList | Pending::DocumentsChanged(_) => {
         documents::failed(self, &pending, message)
+      }
+      Pending::Context | Pending::Compact | Pending::Divider(_) => {
+        context::failed(self, pending, message)
       }
       _ => self.notice(NoticeKind::Error, message),
     }
@@ -885,6 +901,10 @@ impl Model {
         workspace,
         event,
       } => self.helper_event(&name, &workspace, *event),
+      Event::ContextCompacted(ref c) => {
+        self.main.apply(&event);
+        self.compacted(c.clone());
+      }
       other => {
         self.main.apply(&other);
       }

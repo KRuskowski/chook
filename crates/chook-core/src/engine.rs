@@ -34,13 +34,15 @@ use crate::agent::{self, Agent, ClassRow, Lock, MAX_ROUNDS};
 use crate::chat::{self, Session, Turn};
 use crate::client::{Budget, Client, KeyInfo, Message};
 use crate::config::{self, Provider};
+use crate::context::archive::{self, Archive};
+use crate::context::{self as ctx, compact};
 use crate::effort::Effort;
 use crate::events::{Interrupt, SharedSink, Sink};
 use crate::helpers::{self, Helpers};
 use crate::memory::session::SessionMemory;
 use crate::memory::{FactEdit, RegionKind, RegionSet, RememberInput};
 use crate::permissions::{Class, Mode, Policy, Rule, Subject};
-use crate::store::{Conversation, Entry, Store};
+use crate::store::{CompactReason, Conversation, Entry, Store};
 
 /// How long `set_model` waits for the model list to check the name.
 const CHECK_WAIT: Duration = Duration::from_secs(3);
@@ -219,6 +221,10 @@ impl Engine {
       session_cost: None,
       budget: Budget::default(),
       last: None,
+      reported: None,
+      archive: None,
+      archive_warned: false,
+      compacted_at: None,
       shared: Arc::clone(&shared),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
@@ -499,6 +505,24 @@ impl Engine {
   ) -> impl Future<Output = Result<chook_protocol::History>> + Send + 'static
   {
     self.call_sync(|st| crate::proto::history(&st.conv))
+  }
+
+  /// Compacts the conversation now (`/compact`): old outputs become
+  /// stubs and the model summarizes all but the last questions, with
+  /// `focus` in mind. Waits for a running turn.
+  pub fn compact(
+    &self,
+    focus: Option<String>,
+  ) -> impl Future<Output = Result<p::Compacted>> + Send + 'static {
+    let f = self.call(move |st| Box::pin(st.compact_now(focus)));
+    async move { f.await? }
+  }
+
+  /// What fills the model's context window (`/context`).
+  pub fn context(
+    &self,
+  ) -> impl Future<Output = Result<p::ContextReport>> + Send + 'static {
+    self.call_sync(|st| st.context_report())
   }
 
   /// Names the current conversation.
@@ -1620,6 +1644,7 @@ fn placeholder_status(session: &Session) -> Status {
     conversation: None,
     title: None,
     memory: None,
+    context: None,
     project: None,
     folders: Vec::new(),
   }
@@ -1655,6 +1680,16 @@ struct State {
   budget: Budget,
   /// Tokens and time of the last complete answer.
   last: Option<p::Usage>,
+  /// The provider's count of the last request's prompt, with chook's
+  /// estimate of it, to scale later estimates.
+  reported: Option<ctx::Reported>,
+  /// The archive of the current conversation (its id), once opened.
+  archive: Option<(String, Arc<Archive>)>,
+  /// The archive could not be opened (said once).
+  archive_warned: bool,
+  /// Messages at the last automatic compaction: none again until the
+  /// conversation grew.
+  compacted_at: Option<usize>,
   shared: Arc<Shared>,
 }
 
@@ -1770,6 +1805,7 @@ impl State {
         },
         off: m.off.clone(),
       }),
+      context: Some(self.context_status()),
       project: self
         .session
         .agent
@@ -1781,6 +1817,302 @@ impl State {
         .as_ref()
         .map(|a| folder_infos(&a.folders))
         .unwrap_or_default(),
+    }
+  }
+
+  /// The meter of the status line.
+  fn context_status(&self) -> p::ContextStatus {
+    let s = ctx::settings();
+    let (used, reported) = self.context_used();
+    p::ContextStatus {
+      window: self.window(),
+      used,
+      reported,
+      auto_compact: s.auto_compact,
+      threshold: s.threshold,
+      compactions: self.conv.compactions.len() as u32,
+    }
+  }
+
+  /// The model's context window, when chook knows it.
+  fn window(&self) -> Option<u64> {
+    crate::models::info(&self.session.model).context
+  }
+
+  /// The tools of the next request: the agent's, and once the
+  /// conversation was compacted, the ones that look back into it.
+  fn tools_now(&self) -> Option<serde_json::Value> {
+    let mut tools = self.session.agent.as_ref().and_then(|a| a.tools())?;
+    if !self.conv.compactions.is_empty()
+      && let serde_json::Value::Array(list) = &mut tools
+    {
+      list.extend(ctx::tools::definitions());
+    }
+    Some(tools)
+  }
+
+  /// chook's estimate of the next request: (the system prompt and the
+  /// tools, everything).
+  fn estimate(&self) -> (u64, u64) {
+    let tools = self.tools_now();
+    let model = &self.session.model;
+    let vision = crate::models::info(model).vision != Some(false);
+    let system = self
+      .system_text(tools.is_some())
+      .map(|t| ctx::estimate_message(&Message::new("system", t), model, vision))
+      .unwrap_or(0);
+    let fixed = system + ctx::estimate_tools(tools.as_ref());
+    (fixed, fixed + ctx::conversation_tokens(&self.conv, model))
+  }
+
+  /// Tokens the next request takes, and whether that rests on the
+  /// provider's count.
+  fn context_used(&self) -> (u64, bool) {
+    let n = self.conv.compactions.len();
+    let (_, estimate) = self.estimate();
+    let reported = self.reported.as_ref().is_some_and(|r| r.compactions == n);
+    (
+      ctx::calibrated(estimate, self.reported.as_ref(), n),
+      reported,
+    )
+  }
+
+  /// The system prompt of the next request: the agent's instructions (or
+  /// only the instruction files without tools) in front of the user's.
+  fn system_text(&self, with_tools: bool) -> Option<String> {
+    let front = self.session.agent.as_ref().and_then(|a| {
+      if with_tools {
+        Some(a.system_prompt())
+      } else {
+        a.instructions_prompt()
+      }
+    });
+    match (front, &self.conv.system) {
+      (Some(f), Some(own)) => Some(format!("{f}\n\n{own}")),
+      (Some(f), None) => Some(f),
+      (None, own) => own.clone(),
+    }
+  }
+
+  /// The archive of the current conversation, opened on first use; None
+  /// before the conversation was saved, or when it cannot be opened.
+  fn open_archive(&mut self) -> Option<Arc<Archive>> {
+    let id = self.conv.id.clone()?;
+    if let Some((open, a)) = &self.archive
+      && *open == id
+    {
+      return Some(Arc::clone(a));
+    }
+    let dir = archive::dir_for(self.store.as_ref()?.root(), &id);
+    let embedder = self.shared.memory.as_ref().and_then(|m| m.local_embedder());
+    match Archive::open(&dir, embedder) {
+      Ok(a) => {
+        let a = Arc::new(a);
+        self.archive = Some((id, Arc::clone(&a)));
+        Some(a)
+      }
+      Err(e) => {
+        if !self.archive_warned {
+          self.archive_warned = true;
+          self.notice(
+            NoticeKind::Warning,
+            format!(
+              "the conversation's archive cannot be opened, so what is \
+               summarized cannot be looked up: {e:#}"
+            ),
+          );
+        }
+        None
+      }
+    }
+  }
+
+  /// Compacts the conversation for `reason`; None when there was nothing
+  /// to do.
+  async fn run_compaction(
+    &mut self,
+    reason: CompactReason,
+    focus: Option<String>,
+  ) -> Result<Option<p::Compacted>> {
+    let s = ctx::settings();
+    // The archive is named after the saved conversation.
+    if self.conv.id.is_none() && !self.conv.messages.is_empty() {
+      self.save();
+    }
+    let archive = self.open_archive();
+    let (fixed, _) = self.estimate();
+    let model = self.session.model.clone();
+    let summarizer = s.compact_model.clone().unwrap_or_else(|| model.clone());
+    let sink = self.shared.sink.clone();
+    let started = move || {
+      sink.emit(Event::CompactionStarted {
+        reason: reason.into(),
+      })
+    };
+    let job = compact::Job {
+      reason,
+      focus,
+      settings: &s,
+      model: &model,
+      summarizer: &summarizer,
+      window: self.window(),
+      fixed,
+      archive: archive.as_deref(),
+      scale: self
+        .reported
+        .as_ref()
+        .filter(|r| r.compactions == self.conv.compactions.len())
+        .map(|r| r.ratio())
+        .unwrap_or(1.0),
+      started: &started,
+    };
+    let interrupt = Arc::clone(&self.shared.interrupt);
+    let outcome =
+      compact::compact(&job, &mut self.conv, &self.session.client, &interrupt)
+        .await?;
+    let Some(o) = outcome else {
+      return Ok(None);
+    };
+    if let Some(cost) = o.usage.as_ref().and_then(|t| t.cost) {
+      *self.session_cost.get_or_insert(0.0) += cost;
+    }
+    self.reported = None;
+    self.save();
+    let done = crate::proto::compacted(&o);
+    self.shared.sink.emit(Event::ContextCompacted(done.clone()));
+    if let Some(note) = &o.note {
+      self.notice(NoticeKind::Warning, note.clone());
+    }
+    self.publish_status();
+    Ok(Some(done))
+  }
+
+  /// `/compact`.
+  async fn compact_now(
+    &mut self,
+    focus: Option<String>,
+  ) -> Result<p::Compacted> {
+    self.shared.busy.store(true, Ordering::SeqCst);
+    self.shared.interrupt.reset();
+    self.publish_status();
+    let r = self.run_compaction(CompactReason::Manual, focus).await;
+    self.shared.busy.store(false, Ordering::SeqCst);
+    self.publish_status();
+    match r? {
+      Some(done) => Ok(done),
+      None => bail!(
+        "nothing to compact yet: the conversation has no earlier questions \
+         to summarize and no large outputs to cut down"
+      ),
+    }
+  }
+
+  /// Compacts when the next request would fill the window past the
+  /// threshold.
+  async fn auto_compact(&mut self) -> Result<()> {
+    let s = ctx::settings();
+    let Some(window) = self.window().filter(|_| s.auto_compact) else {
+      return Ok(());
+    };
+    let (used, _) = self.context_used();
+    let len = self.conv.messages.len();
+    if (used as f64) < window as f64 * s.threshold
+      || self.compacted_at == Some(len)
+    {
+      return Ok(());
+    }
+    self.compacted_at = Some(len);
+    match self.run_compaction(CompactReason::Auto, None).await {
+      Ok(_) => Ok(()),
+      Err(e) if e.to_string() == "stopped" => Err(e),
+      Err(e) => {
+        self.notice(
+          NoticeKind::Warning,
+          format!("compacting the conversation failed: {e:#}"),
+        );
+        Ok(())
+      }
+    }
+  }
+
+  /// Passages of the archive for a new question (automatic recall).
+  fn recall_for(&mut self, question: &str) -> Option<crate::store::Recall> {
+    let s = ctx::settings();
+    if !s.auto_recall || self.conv.compaction().is_none() {
+      return None;
+    }
+    let archive = self.open_archive()?;
+    ctx::tools::recall(question, &self.conv, &archive, &s)
+  }
+
+  /// `/context`: what fills the window, part by part.
+  fn context_report(&mut self) -> p::ContextReport {
+    let s = ctx::settings();
+    let tools = self.tools_now();
+    let model = self.session.model.clone();
+    let request = self.request(tools.is_some());
+    let (instructions, memory) = match &self.session.agent {
+      Some(a) if tools.is_some() => a.prompt_parts(),
+      Some(a) => (a.instructions_prompt(), None),
+      None => (None, None),
+    };
+    let est =
+      |t: &Option<String>| t.as_deref().map(ctx::estimate_text).unwrap_or(0);
+    let summary = self.conv.compaction().and_then(|c| c.summary.clone());
+    let mut b = ctx::Breakdown::of(
+      &request,
+      tools.as_ref(),
+      &model,
+      est(&instructions),
+      est(&memory),
+      summary.as_deref(),
+    );
+    let recalled: u64 = self
+      .conv
+      .sent()
+      .iter()
+      .filter_map(|e| e.recalled.as_ref())
+      .map(|r| ctx::estimate_text(&r.text))
+      .sum();
+    b.recalled = recalled;
+    b.messages = b.messages.saturating_sub(recalled);
+    let part = |name: &str, tokens: u64| p::ContextPart {
+      name: name.to_string(),
+      tokens,
+    };
+    let parts = vec![
+      part("system prompt", b.system),
+      part("instructions", b.instructions),
+      part("memory index", b.memory),
+      part("tools", b.tools),
+      part("summary", b.summary),
+      part("messages", b.messages),
+      part("tool results", b.tool_results),
+      part("attachments", b.attachments),
+      part("recalled", b.recalled),
+    ];
+    let (used, reported) = self.context_used();
+    let compacted = self.conv.compaction().cloned();
+    let archive = compacted.as_ref().and_then(|_| self.open_archive());
+    let left_out = compacted
+      .as_ref()
+      .map(|c| c.upto + c.elided.iter().filter(|&&i| i >= c.upto).count())
+      .unwrap_or(0);
+    p::ContextReport {
+      model,
+      window: self.window(),
+      used,
+      reported,
+      parts,
+      compactions: self.conv.compactions.len() as u32,
+      summary: compacted.and_then(|c| c.summary),
+      archived_messages: left_out as u64,
+      archived_passages: archive.as_ref().map(|a| a.len() as u64).unwrap_or(0),
+      meaning: archive.as_ref().is_some_and(|a| a.meaning()),
+      auto_compact: s.auto_compact,
+      threshold: s.threshold,
+      auto_recall: s.auto_recall,
+      compact_model: s.compact_model,
     }
   }
 
@@ -1931,13 +2263,18 @@ impl State {
     let sink = self.shared.sink.clone();
     let interrupt = Arc::clone(&self.shared.interrupt);
     let mut told_blind = false;
+    let mut overflowed = false;
     let end = loop {
       if !told_blind {
         told_blind = self.tell_if_blind();
       }
-      let tools = self.session.agent.as_ref().and_then(|a| a.tools());
+      if let Err(e) = self.auto_compact().await {
+        break Err(e);
+      }
+      let tools = self.tools_now();
       let request = self.request(tools.is_some());
       let opts = self.session.request_options();
+      let estimated = self.estimate().1;
       let mut turn = match chat::run_turn(
         &self.session,
         &request,
@@ -1949,8 +2286,34 @@ impl State {
       .await
       {
         Ok(turn) => turn,
+        // Too long for the model: compact once and send it again.
+        Err(e) if crate::client::is_overflow(&e) && !overflowed => {
+          overflowed = true;
+          self.notice(
+            NoticeKind::Warning,
+            format!(
+              "the provider refused the request as too long for {}'s \
+               context window; compacting the conversation and sending it \
+               again",
+              self.session.model
+            ),
+          );
+          match self.run_compaction(CompactReason::Overflow, None).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => break Err(e),
+            Err(again) => break Err(again),
+          }
+        }
         Err(e) => break Err(e),
       };
+      overflowed = false;
+      if let Some(prompt) = turn.prompt_tokens.filter(|&n| n > 0) {
+        self.reported = Some(ctx::Reported {
+          prompt,
+          estimated,
+          compactions: self.conv.compactions.len(),
+        });
+      }
       // Some gateways drop streamed tool calls now and then (seen with
       // gpt-oss behind LiteLLM): the stream ends with neither text nor a
       // call. Asking once more without streaming gets the call. (The
@@ -2013,13 +2376,28 @@ impl State {
         self.save();
       }
       self.note_session();
+      let archive = if calls.iter().any(|c| ctx::tools::is_tool(&c.name)) {
+        self.open_archive()
+      } else {
+        None
+      };
+      let conv = &self.conv;
       let ran = match self
         .session
         .agent
         .as_mut()
         .filter(|a| a.mode() != Mode::Chat)
       {
-        Some(agent) => tokio::task::block_in_place(|| agent.run_calls(&calls)),
+        Some(agent) => tokio::task::block_in_place(|| {
+          agent.run_calls_with(&calls, &mut |call| {
+            Some(ctx::tools::run(
+              &call.name,
+              &call.arguments,
+              conv,
+              archive.as_deref(),
+            ))
+          })
+        }),
         None => agent::Ran {
           results: calls
             .iter()
@@ -2178,6 +2556,15 @@ impl State {
       text: text.clone(),
       attachments: infos,
     });
+    if let Some(recall) = self.recall_for(&text) {
+      self.shared.sink.emit(Event::ContextRecalled {
+        passages: recall.passages as u32,
+        messages: recall.messages.iter().map(|&n| n as u64).collect(),
+      });
+      if let Some(last) = self.conv.messages.last_mut() {
+        last.recalled = Some(recall);
+      }
+    }
     let asked_at = self.conv.messages.len();
     let asked = self.ask().await;
     let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
@@ -2187,6 +2574,7 @@ impl State {
       && self.conv.messages.len() == asked_at
     {
       self.conv.messages.pop();
+      self.conv.fit_compactions();
       if titled {
         self.conv.title = None;
       }
@@ -2282,12 +2670,15 @@ impl State {
       };
     };
     let old = self.conv.messages.split_off(question + 1);
+    let compactions = self.conv.compactions.clone();
+    self.conv.fit_compactions();
     let asked = self.ask().await;
     let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
     if stopped_early
       || (asked.end.is_err() && self.conv.messages.len() == question + 1)
     {
       self.conv.messages.extend(old);
+      self.conv.compactions = compactions;
     }
     self.summary(&asked, stopped_early, true)
   }
@@ -2299,6 +2690,7 @@ impl State {
     let system = self.conv.system.clone();
     self.conv = fresh_conversation(&self.session);
     self.conv.system = system;
+    self.forget_context();
     self.started(false, Vec::new());
     SessionInfo {
       id: None,
@@ -2306,6 +2698,15 @@ impl State {
       messages: 0,
       notes: vec!["new conversation".into()],
     }
+  }
+
+  /// Forgets what belonged to the conversation before (another one
+  /// starts).
+  fn forget_context(&mut self) {
+    self.reported = None;
+    self.archive = None;
+    self.archive_warned = false;
+    self.compacted_at = None;
   }
 
   /// Reports the (new or resumed) conversation.
@@ -2355,6 +2756,7 @@ impl State {
       m.refresh();
     }
     self.conv = conv;
+    self.forget_context();
     self.started(true, lines.clone());
     Ok(self.info(lines))
   }

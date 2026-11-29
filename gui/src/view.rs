@@ -931,6 +931,16 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       mode_tip(s.mode)
     ),
   ));
+  if let Some((text, share)) = s.context.as_ref().and_then(crate::model::meter)
+  {
+    out.push(piece(
+      Rich::new()
+        .icon(Icon::Layers, dim)
+        .add(&text, context_color(share, theme)),
+      "status:context",
+      context_tip(s.context.as_ref().expect("a meter")),
+    ));
+  }
   if let Some(u) = &s.last
     && let Some(t) = usage_text(u)
   {
@@ -1018,15 +1028,52 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
   out
 }
 
+/// The colour of the context meter: calm below 60 %, khaki below 80 %,
+/// coral from there on (a compaction comes soon).
+pub fn context_color(share: f64, theme: &Theme) -> Color {
+  if share < 0.6 {
+    theme.colors.text_secondary
+  } else if share < 0.8 {
+    pal().khaki
+  } else {
+    pal().coral
+  }
+}
+
+/// The context meter's tooltip.
+fn context_tip(c: &chook_protocol::ContextStatus) -> String {
+  use crate::model::short;
+  let mut tip = match c.window {
+    Some(w) => format!(
+      "The context window: {} of {} tokens used",
+      short(c.used),
+      short(w)
+    ),
+    None => format!(
+      "{} tokens in the next request (the model's window is unknown)",
+      short(c.used)
+    ),
+  };
+  if c.auto_compact {
+    tip.push_str(&format!(
+      "  ·  compacts by itself at {:.0} %",
+      c.threshold * 100.0
+    ));
+  }
+  tip.push_str("  ·  click for what fills it");
+  tip
+}
+
 /// Status pieces in the order they give way when the line does not fit
 /// beside the sidebar: the model, its effort and the mode stay longest.
-const STATUS_DROP_ORDER: [&str; 6] = [
+const STATUS_DROP_ORDER: [&str; 7] = [
   "status:tokens",
   "status:notes",
   "status:helpers",
   "status:cost",
   "status:sandbox",
   "status:budget",
+  "status:context",
 ];
 
 /// Leaves out the least important status pieces until the rest fit in
@@ -1850,7 +1897,107 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       let s = small_md(theme, notice_color(*kind, theme), 12.5);
       indented(ui::markdown(body_id, &format!("{icon} {text}"), s))
     }
+    Entry::Summary {
+      summary,
+      tokens_before,
+      tokens_after,
+      open,
+    } => {
+      use crate::model::short;
+      let rule = || {
+        let mut r = ui::container(
+          Layout::default(),
+          0.0,
+          BoxStyle::fill(with_alpha(p.lavender, 0.35)),
+          Vec::new(),
+        );
+        ui::set_height(&mut r, 1.0);
+        ui::set_flex(&mut r, 1.0);
+        r
+      };
+      let action = format!("summary:{id}");
+      let mut head = Rich::new()
+        .icon(Icon::Layers, p.lavender)
+        .add("conversation summarized here", p.lavender)
+        .add("  ·  ", c.text_disabled)
+        .add(
+          if *open {
+            "hide summary"
+          } else {
+            "show summary"
+          },
+          c.info,
+        )
+        .label(12.5);
+      ui::set_flex(&mut head, 0.0);
+      let w = match &head {
+        Widget::Label { width, .. } => *width,
+        _ => 0.0,
+      };
+      let toggle = ui::clickable_row(
+        w + 16.0,
+        24.0,
+        vec![(8.0, head)],
+        &action,
+        false,
+        theme,
+      );
+      let tokens = ui::label(
+        &format!(
+          "{} → {} tokens",
+          short(*tokens_before),
+          short(*tokens_after)
+        ),
+        11.5,
+        c.text_disabled,
+      );
+      let mut children = vec![ui::row(
+        10.0,
+        24.0,
+        vec![rule(), toggle, sized_flex(tokens), rule()],
+      )];
+      if *open {
+        children.push(card(
+          BoxStyle::fill(mix(c.surface, c.background, 0.5)).with_radius(10.0),
+          vec![ui::markdown(
+            body_id,
+            summary,
+            small_md(theme, c.text_secondary, 13.0),
+          )],
+        ));
+      }
+      margin(ui::column(6.0, children))
+    }
+    Entry::Compacting => indented(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add("compacting the conversation…", c.text_secondary)
+        .label(13.0),
+    ),
+    Entry::Recalled { passages, messages } => {
+      let list: Vec<String> =
+        messages.iter().map(|n| format!("#{n}")).collect();
+      let text = format!(
+        "recalled {passages} passage{} from earlier ({})",
+        if *passages == 1 { "" } else { "s" },
+        list.join(", ")
+      );
+      let mut line = Rich::new()
+        .icon(Icon::History, p.sky)
+        .add(&text, c.text_disabled)
+        .label(11.5);
+      if let Widget::Label { text_align, .. } = &mut line {
+        *text_align = gloomy_core::widget::TextAlign::Right;
+      }
+      margin(line)
+    }
   }
+}
+
+/// A label that keeps its own width in a row.
+fn sized_flex(mut w: Widget) -> Widget {
+  ui::set_flex(&mut w, 0.0);
+  w
 }
 
 pub fn decision_text(d: Decision) -> &'static str {
@@ -2825,12 +2972,176 @@ pub fn popover(app: &App) -> Option<(Widget, f32, Placement)> {
       let w = (size.x - 32.0).clamp(300.0, 520.0);
       Some((sessions_popover(app, w - 20.0), w, Placement::Below))
     }
+    Some(Dialog::Context(_)) => {
+      Some((context_popover(app, 400.0), 420.0, Placement::Above))
+    }
     Some(Dialog::Folders) => {
       let w = (size.x - 32.0).clamp(320.0, 560.0);
       Some((folders_popover(app, w - 20.0), w, Placement::Below))
     }
     _ => None,
   }
+}
+
+/// What fills the context window, part by part, with "Compact now".
+pub fn context_popover(app: &App, inner: f32) -> Widget {
+  use crate::model::short;
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let p = pal();
+  let Some(Dialog::Context(view)) = &app.model.dialog else {
+    return Widget::container();
+  };
+  let mut children = vec![popover_title(
+    Icon::Layers,
+    "Context",
+    &[("Enter", "compact"), ("Esc", "")],
+    theme,
+  )];
+  let Some(r) = &view.report else {
+    children.push(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add("counting…", c.text_secondary)
+        .label(13.0),
+    );
+    return ui::column(8.0, children);
+  };
+  let head = match r.window {
+    Some(w) => {
+      let share = r.used as f64 / w.max(1) as f64;
+      Rich::new()
+        .bold(&r.model, c.text)
+        .add("  ·  ", c.text_disabled)
+        .add(
+          &format!("{} of {} tokens", short(r.used), short(w)),
+          context_color(share, theme),
+        )
+        .add(&format!(" ({:.0} %)", share * 100.0), c.text_secondary)
+    }
+    None => Rich::new()
+      .bold(&r.model, c.text)
+      .add("  ·  ", c.text_disabled)
+      .add(&format!("{} tokens", short(r.used)), c.text_secondary)
+      .add("  ·  window unknown", c.text_disabled),
+  };
+  let head = if r.reported {
+    head
+  } else {
+    head.add("  ·  estimated", c.text_disabled)
+  };
+  children.push(head.label(13.0));
+  // One row per part: its name, its tokens, a bar of its share.
+  let total: u64 = r.parts.iter().map(|p| p.tokens).sum::<u64>().max(1);
+  let bar_room = inner - 190.0;
+  let mut rows = Vec::new();
+  for part in r.parts.iter().filter(|p| p.tokens > 0) {
+    let share = part.tokens as f32 / total as f32;
+    let width = (bar_room * share).max(3.0);
+    let mut bar = ui::container(
+      Layout::default(),
+      0.0,
+      BoxStyle::fill(with_alpha(p.lavender, 0.7)).with_radius(3.0),
+      Vec::new(),
+    );
+    set_bounds(&mut bar, 0.0, 0.0, width, 8.0);
+    let mut bar_box = ui::container(
+      Layout {
+        direction: Direction::None,
+        ..Layout::default()
+      },
+      0.0,
+      BoxStyle::default(),
+      vec![bar],
+    );
+    ui::set_height(&mut bar_box, 8.0);
+    rows.push(ui::row(
+      8.0,
+      18.0,
+      vec![
+        sized(ui::label(&part.name, 12.5, c.text_secondary), 110.0),
+        sized(ui::label(&short(part.tokens), 12.5, c.text), 56.0),
+        bar_box,
+      ],
+    ));
+  }
+  children.push(ui::column(2.0, rows));
+  let mut facts = Vec::new();
+  if r.compactions > 0 {
+    facts.push(format!(
+      "compacted {} time{} · {} earlier messages in the archive ({} \
+       passages, search by {})",
+      r.compactions,
+      if r.compactions == 1 { "" } else { "s" },
+      r.archived_messages,
+      r.archived_passages,
+      if r.meaning {
+        "words and meaning"
+      } else {
+        "words"
+      }
+    ));
+  }
+  facts.push(if r.auto_compact {
+    format!(
+      "compacts by itself at {:.0} % of the window",
+      r.threshold * 100.0
+    )
+  } else {
+    "automatic compaction is off".to_string()
+  });
+  facts.push(format!(
+    "recall of earlier passages {}",
+    if r.auto_recall { "on" } else { "off" }
+  ));
+  if let Some(m) = &r.compact_model {
+    facts.push(format!("summaries by {m}"));
+  }
+  children.push(ui::markdown(
+    Some("context-facts".into()),
+    &facts.join("  \n"),
+    small_md(theme, c.text_disabled, 12.0),
+  ));
+  let button = if view.compacting {
+    ui::button("Compacting…", "compact:busy", Look::Normal, theme)
+  } else {
+    ui::button("Compact now", "compact:now", Look::Primary, theme)
+  };
+  let mut row = vec![button];
+  match &view.result {
+    Some(Ok(line)) => row.push(
+      Rich::new()
+        .icon(Icon::Check, c.success)
+        .add(line, c.text_secondary)
+        .label(12.0),
+    ),
+    Some(Err(e)) => row.push(
+      Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(&first_sentence(e), c.text_secondary)
+        .label(12.0),
+    ),
+    None => {}
+  }
+  children.push(ui::row(10.0, 32.0, row));
+  ui::column(8.0, children)
+}
+
+/// The text up to its first colon or full stop: errors can be long.
+fn first_sentence(text: &str) -> String {
+  match text.find([':', '.']) {
+    Some(i) => text[..i].to_string(),
+    None => text.to_string(),
+  }
+}
+
+/// `w` with a fixed width.
+fn sized(mut w: Widget, width: f32) -> Widget {
+  ui::set_flex(&mut w, 0.0);
+  if let Widget::Label { width: lw, .. } = &mut w {
+    *lw = width;
+  }
+  w
 }
 
 /// A popover's title: an icon and a name, with its keys on the right.
@@ -2938,7 +3249,15 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   let Some(Dialog::Models(picker)) = &m.dialog else {
     return Widget::container();
   };
-  let legend = format!("{} sees images · $ per M tokens in / out", Icon::Eye);
+  let any_context = m.models.iter().any(|i| i.context.is_some());
+  let legend = if any_context {
+    format!(
+      "{} sees images · $ per M tokens in / out · context window",
+      Icon::Eye
+    )
+  } else {
+    format!("{} sees images · $ per M tokens in / out", Icon::Eye)
+  };
   let mut children = vec![popover_title(
     Icon::Cpu,
     "Model",
@@ -3002,6 +3321,12 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
           .label(12.5),
       ));
     }
+    // With windows to show, the levels and the price make room for them.
+    let (levels_x, price_x) = if any_context {
+      (0.54, 0.79)
+    } else {
+      (0.56, 0.84)
+    };
     let levels =
       info
         .levels
@@ -3012,11 +3337,17 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
           r.add(level_short(*l), effort_color(*l))
         });
     if !levels.is_empty() {
-      pieces.push((inner * 0.56, levels.label(12.5)));
+      pieces.push((inner * levels_x, levels.label(12.5)));
+    }
+    if let Some(n) = info.context {
+      pieces.push((
+        inner * 0.93,
+        ui::label(&crate::model::short(n), 12.5, c.text_disabled),
+      ));
     }
     if let Some(price) = info.price {
       pieces.push((
-        inner * 0.84,
+        inner * price_x,
         ui::label(
           &format!("${} / ${}", trim(price.input), trim(price.output)),
           12.5,

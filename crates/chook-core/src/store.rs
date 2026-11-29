@@ -54,6 +54,131 @@ pub struct Entry {
   /// gone.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub attachments: Vec<Attachment>,
+  /// For a question after a compaction: the passages of the summarized
+  /// part that chook found for it and sent in front of it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub recalled: Option<Recall>,
+}
+
+/// Passages of the summarized part of a conversation, sent with a
+/// question (see docs/context.md, automatic recall).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Recall {
+  /// The block as the model gets it.
+  pub text: String,
+  /// The messages the passages come from, numbered from 1.
+  pub messages: Vec<usize>,
+  /// How many passages it holds.
+  #[serde(default)]
+  pub passages: usize,
+}
+
+/// Why a conversation was compacted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactReason {
+  /// `/compact` (or `session/compact`).
+  Manual,
+  /// It filled the window past the threshold.
+  Auto,
+  /// The provider refused a request as too long.
+  Overflow,
+}
+
+impl CompactReason {
+  pub fn name(self) -> &'static str {
+    match self {
+      CompactReason::Manual => "manual",
+      CompactReason::Auto => "auto",
+      CompactReason::Overflow => "overflow",
+    }
+  }
+}
+
+/// A point where the conversation was made smaller for the model. The
+/// messages themselves stay as they were (the saved file keeps the whole
+/// conversation); what changes is what later requests send: the summary
+/// instead of the messages before `upto`, stubs instead of the tool
+/// outputs and files of `elided`. The last compaction is the one in
+/// force; each one carries everything of the ones before it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Compaction {
+  /// The messages before this index are left out of requests; `summary`
+  /// stands for them. 0 with no summary.
+  pub upto: usize,
+  /// How many messages there were then. Their content blocks are no
+  /// longer sent: the Claude API binds thinking blocks to everything
+  /// before them, which has changed.
+  pub at: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub summary: Option<String>,
+  /// Messages (indexes) sent as a stub instead of their tool output or
+  /// files.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub elided: Vec<usize>,
+  pub reason: CompactReason,
+  pub created: DateTime<Local>,
+  /// The model that wrote the summary.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub model: Option<String>,
+  /// What `/compact` was asked to keep in mind.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub focus: Option<String>,
+  /// The prompt's size before and after, as chook estimated it.
+  #[serde(default)]
+  pub tokens_before: u64,
+  #[serde(default)]
+  pub tokens_after: u64,
+  /// The left-out messages are in the conversation's archive, so the
+  /// model can look them up.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub archived: bool,
+}
+
+impl Compaction {
+  /// The index from which content blocks are dropped: the first message
+  /// whose prefix changed.
+  pub fn changed_from(&self) -> usize {
+    if self.summary.is_some() {
+      return 0;
+    }
+    self.elided.iter().copied().min().unwrap_or(self.at)
+  }
+
+  /// The summary as the model gets it, in front of what follows, in a
+  /// request with the tools that look back into the archive.
+  pub fn summary_text(&self) -> Option<String> {
+    self.summary_for(true)
+  }
+
+  /// The summary for a request with the look-back tools (`tools`), or
+  /// without any (a chat: the model is not told of tools it lacks).
+  pub fn summary_for(&self, tools: bool) -> Option<String> {
+    let summary = self.summary.as_deref()?;
+    let n = self.upto;
+    let range = if n == 1 {
+      "message 1".to_string()
+    } else {
+      format!("messages 1-{n}")
+    };
+    let lookup = if self.archived && !tools {
+      " Their full text is kept, and chook adds passages of it that fit a \
+       new question."
+    } else if self.archived {
+      " Their full text is archived: search_conversation finds details \
+       in it (tool outputs, numbers, names and decisions the summary \
+       leaves out) and read_turn shows a message by its number. Before \
+       you say something was not mentioned, or look for it in the \
+       project's files, search the conversation."
+    } else {
+      ""
+    };
+    Some(format!(
+      "[The earlier part of this conversation ({range}) was summarized by \
+       chook to stay within the context window.{lookup}]\n\n{}",
+      summary.trim()
+    ))
+  }
 }
 
 impl Entry {
@@ -68,6 +193,7 @@ impl Entry {
       is_error: false,
       blocks: None,
       attachments: Vec::new(),
+      recalled: None,
     }
   }
 
@@ -119,6 +245,7 @@ impl Entry {
       is_error: false,
       blocks: None,
       attachments: Vec::new(),
+      recalled: None,
     }
   }
 
@@ -148,7 +275,8 @@ impl Entry {
   }
 
   /// The message as sent to the API. A stopped answer carries a marker so
-  /// the model knows it was cut short.
+  /// the model knows it was cut short; a question the archive had
+  /// passages for carries them in front.
   pub fn to_message(&self) -> Message {
     let content = if self.interrupted {
       let sep = if self.content.ends_with('\n') {
@@ -157,6 +285,8 @@ impl Entry {
         "\n\n"
       };
       format!("{}{sep}{STOPPED_MARK}", self.content)
+    } else if let Some(r) = &self.recalled {
+      format!("{}\n\n{}", r.text.trim_end(), self.content)
     } else {
       self.content.clone()
     };
@@ -196,6 +326,10 @@ pub struct Conversation {
   pub system: Option<String>,
   #[serde(default)]
   pub messages: Vec<Entry>,
+  /// Where the conversation was made smaller for the model, oldest
+  /// first; see [`Compaction`].
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub compactions: Vec<Compaction>,
 }
 
 impl Conversation {
@@ -211,7 +345,109 @@ impl Conversation {
       root: None,
       system,
       messages: Vec::new(),
+      compactions: Vec::new(),
     }
+  }
+
+  /// The compaction in force, if any.
+  pub fn compaction(&self) -> Option<&Compaction> {
+    self.compactions.last()
+  }
+
+  /// Drops the compactions that summarized messages that are gone (after
+  /// a retry took an answer back).
+  pub fn fit_compactions(&mut self) {
+    let len = self.messages.len();
+    self.compactions.retain(|c| c.upto <= len);
+    for c in &mut self.compactions {
+      c.at = c.at.min(len);
+      c.elided.retain(|&i| i < len);
+    }
+  }
+
+  /// The messages as later requests send them: the summary (as a
+  /// question) in place of the summarized ones, stubs in place of elided
+  /// outputs and files, and no content blocks where what came before
+  /// them changed.
+  pub fn sent(&self) -> Vec<Entry> {
+    self.sent_for(true)
+  }
+
+  /// [`Conversation::sent`] for a request with tools or without any.
+  fn sent_for(&self, tools: bool) -> Vec<Entry> {
+    let Some(c) = self.compaction() else {
+      return self.messages.clone();
+    };
+    let mut out = Vec::with_capacity(self.messages.len() + 1);
+    if let Some(text) = c.summary_for(tools) {
+      out.push(Entry::user(text));
+    }
+    let from = c.changed_from();
+    for (i, e) in self.messages.iter().enumerate().skip(c.upto) {
+      let mut e = if c.elided.contains(&i) {
+        self.elided(i)
+      } else {
+        e.clone()
+      };
+      if i >= from && i < c.at {
+        e.blocks = None;
+      }
+      out.push(e);
+    }
+    out
+  }
+
+  /// Message `i` with its tool output or files replaced by a stub that
+  /// says where to find them.
+  pub fn elided(&self, i: usize) -> Entry {
+    let e = &self.messages[i];
+    let n = i + 1;
+    let mut out = e.clone();
+    let lookup =
+      format!("read_turn {n} shows it, search_conversation finds it");
+    if e.tool_call_id.is_some() {
+      let what = self
+        .tool_call(e.tool_call_id.as_deref().unwrap_or(""))
+        .map(|c| format!("`{}`", crate::agent::describe(c, None)))
+        .unwrap_or_else(|| "a tool".to_string());
+      let lines = e.content.lines().count();
+      let tokens = crate::context::estimate_text(&e.content);
+      out.content = format!(
+        "[output of {what} ({}, ~{}) elided to save context; {lookup}]",
+        plural(lines, "line"),
+        crate::context::short_tokens(tokens)
+      );
+    }
+    if !e.attachments.is_empty() {
+      let names: Vec<String> = e
+        .attachments
+        .iter()
+        .map(|a| format!("`{}`", a.name))
+        .collect();
+      let note = format!(
+        "[{} {} elided to save context; {lookup}]",
+        if names.len() == 1 { "file" } else { "files" },
+        names.join(", ")
+      );
+      out.attachments.clear();
+      out.content = if out.content.is_empty() {
+        note
+      } else {
+        format!("{}\n{note}", out.content)
+      };
+    }
+    out.blocks = None;
+    out
+  }
+
+  /// The call with the id `id`.
+  pub fn tool_call(&self, id: &str) -> Option<&ToolCall> {
+    self
+      .messages
+      .iter()
+      .filter_map(|e| e.tool_calls.as_ref())
+      .flatten()
+      .find(|c| c.id == id)
   }
 
   /// The name shown in lists: the stored title, else the first question
@@ -243,7 +479,7 @@ impl Conversation {
     if let Some(system) = &self.system {
       out.push(Message::new("system", system.clone()));
     }
-    out.extend(self.messages.iter().map(Entry::to_message));
+    out.extend(self.sent().iter().map(Entry::to_message));
     out
   }
 
@@ -254,11 +490,11 @@ impl Conversation {
   /// are left out everywhere: its thinking blocks are bound to the exact
   /// conversation before them, which has changed.
   pub fn request_without_tools(&self) -> Vec<Message> {
-    let rewritten = self
-      .messages
+    let sent = self.sent_for(false);
+    let rewritten = sent
       .iter()
       .any(|e| e.tool_calls.is_some() || e.tool_call_id.is_some());
-    let mut out = self.flatten_tools();
+    let mut out = self.flatten_tools(&sent);
     if rewritten {
       for m in &mut out {
         m.blocks = None;
@@ -267,12 +503,12 @@ impl Conversation {
     out
   }
 
-  fn flatten_tools(&self) -> Vec<Message> {
-    let mut out: Vec<Message> = Vec::with_capacity(self.messages.len() + 1);
+  fn flatten_tools(&self, sent: &[Entry]) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(sent.len() + 1);
     if let Some(system) = &self.system {
       out.push(Message::new("system", system.clone()));
     }
-    for entry in &self.messages {
+    for entry in sent {
       let (role, text) = match (&entry.tool_calls, &entry.tool_call_id) {
         (Some(calls), _) => {
           let mut text = entry.to_message().content;
@@ -322,13 +558,7 @@ impl Conversation {
 
   /// The name of the tool whose call had the id `id`.
   fn tool_name(&self, id: &str) -> Option<&str> {
-    self
-      .messages
-      .iter()
-      .filter_map(|e| e.tool_calls.as_ref())
-      .flatten()
-      .find(|c| c.id == id)
-      .map(|c| c.name.as_str())
+    self.tool_call(id).map(|c| c.name.as_str())
   }
 
   /// The most recent answer with text, if any.
@@ -388,6 +618,15 @@ impl Conversation {
       }
     }
     md
+  }
+}
+
+/// `1 line`, `12 lines`.
+fn plural(n: usize, what: &str) -> String {
+  if n == 1 {
+    format!("1 {what}")
+  } else {
+    format!("{n} {what}s")
   }
 }
 

@@ -1135,3 +1135,75 @@ fn a_long_pdf_is_indexed_and_searched_a_short_one_read_whole() {
   assert_eq!(blocks[0]["type"], "document", "{c:#}");
   assert!(!tool_names(&c).contains(&"search_document".into()));
 }
+
+/// The Claude API refuses a request that does not fit the window with
+/// `prompt is too long`: chook compacts (the model writes the summary)
+/// and sends the question once more, without the thinking blocks of the
+/// answers before the compaction, which are bound to the old history.
+#[test]
+fn prompt_too_long_is_compacted_and_sent_again() {
+  let summary_system = "You write the working summary";
+  let mock = MockServer::routed(move |req| {
+    let body: Value = serde_json::from_str(&req.body).unwrap();
+    let system = body["system"][0]["text"].as_str().unwrap_or("");
+    if system.starts_with(summary_system) {
+      return Some(text_reply("## Goals\n- CLAUDE-SUMMARY"));
+    }
+    let sent = body["messages"].to_string();
+    if sent.contains("TOO-LONG") && !sent.contains("CLAUDE-SUMMARY") {
+      return Some(Reply::Status(
+        400,
+        error_body(
+          "invalid_request_error",
+          "prompt is too long: 1043211 tokens > 1000000 maximum",
+        ),
+      ));
+    }
+    let mut events = vec![message_start(30, 0, 0)];
+    events.extend(thinking(0, "sig-answer"));
+    events.extend(text(1, "Answer."));
+    events.extend(message_end("end_turn", 5));
+    Some(Reply::Events(events))
+  });
+  let sb = Sandbox::new("too-long");
+  sb.write_config(&preset_config(&mock));
+  let model = ["-p", "anthropic", "-m", "claude-haiku-5-5", "--chat", "-q"];
+  let args = |rest: &[&'static str]| -> Vec<&'static str> {
+    model.iter().chain(rest).copied().collect()
+  };
+  assert_ok(&sb.run(&args(&["first question"]), &[KEY_ENV]));
+  assert_ok(&sb.run(&args(&["-c", "second question"]), &[KEY_ENV]));
+  let out = sb.run(&args(&["-c", "TOO-LONG third"]), &[KEY_ENV]);
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Answer.\n");
+
+  let reqs = mock.messages_requests();
+  let n = reqs.len();
+  // Refused, the summary, then the same question again.
+  assert!(
+    reqs[n - 3].json()["messages"]
+      .to_string()
+      .contains("TOO-LONG")
+  );
+  let summary = reqs[n - 2].json();
+  assert!(
+    summary["system"][0]["text"]
+      .as_str()
+      .unwrap()
+      .starts_with(summary_system)
+  );
+  assert!(summary.get("tools").is_none());
+  let again = reqs[n - 1].json();
+  let messages = again["messages"].as_array().unwrap();
+  assert_eq!(messages[0]["role"], "user");
+  let first = messages[0]["content"][0]["text"].as_str().unwrap();
+  assert!(first.contains("CLAUDE-SUMMARY"), "{first}");
+  assert!(again["messages"].to_string().contains("TOO-LONG third"));
+  // No thinking block from before the compaction goes back.
+  let stale = messages
+    .iter()
+    .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+    .filter(|b| b["type"] == "thinking")
+    .count();
+  assert_eq!(stale, 0, "{again}");
+}

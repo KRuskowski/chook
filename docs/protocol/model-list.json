@@ -14,6 +14,15 @@
     "ModelInfo": {
       "description": "One model the provider offers, with what chook knows about it.",
       "properties": {
+        "context": {
+          "description": "The context window in tokens, when chook knows it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "current": {
           "default": false,
           "description": "The session uses this model.",

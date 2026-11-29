@@ -194,9 +194,7 @@ impl Documents {
       }
     });
     let docs = Arc::new(Documents::open(data_dir, Some(&project)));
-    let shared = memory
-      .embedder()
-      .filter(|e| e.model().is_some_and(|m| m.key.starts_with("local:")));
+    let shared = memory.local_embedder();
     match (shared, embeddings) {
       (_, crate::settings::Embeddings::Off) => {}
       (Some(e), _) => docs.set_embedder(e),
