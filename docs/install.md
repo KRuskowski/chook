@@ -15,6 +15,10 @@ Every version on the [releases page](https://github.com/KRuskowski/chook/release
 | `chook-gui-<version>-x86_64-linux.tar.gz` | the desktop app for other Linux distributions (x86_64, glibc 2.31 or newer) |
 | `SHA256SUMS` | checksums of all of the above |
 
+## New versions
+
+Once a day, chook asks GitHub whether a newer release is out and says so under the banner (the desktop app shows a notice). It sends nothing about you; [updates.md](updates.md) says what exactly is sent and how to switch it off. To update, install the newer file the same way as the first one.
+
 ## Check the download
 
 Download `SHA256SUMS` next to the file and compare the checksum. On Linux:

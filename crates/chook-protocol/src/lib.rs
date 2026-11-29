@@ -263,11 +263,20 @@ pub mod method {
   /// A new turn of a finished helper in its workspace; params:
   /// [`crate::WorkspaceResumeParams`], result: [`crate::Changed`].
   pub const WORKSPACES_RESUME: &str = "workspaces/resume";
+  /// No params → [`crate::InstructionsList`]: the instruction files
+  /// (`CHOOK.md`) that apply to the session, existing or not.
+  pub const INSTRUCTIONS_LIST: &str = "instructions/list";
+  /// [`crate::InstructionsFileParams`] → [`crate::InstructionsText`]: one
+  /// instruction file's text and revision.
+  pub const INSTRUCTIONS_READ: &str = "instructions/read";
+  /// [`crate::InstructionsWriteParams`] → [`crate::InstructionsWritten`]:
+  /// saves an instruction file, unless it changed since its revision.
+  pub const INSTRUCTIONS_WRITE: &str = "instructions/write";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 38] = [
+  pub const ALL: [&str; 41] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -306,6 +315,9 @@ pub mod method {
     WORKSPACES_RENAME,
     WORKSPACES_PRUNE,
     WORKSPACES_RESUME,
+    INSTRUCTIONS_LIST,
+    INSTRUCTIONS_READ,
+    INSTRUCTIONS_WRITE,
   ];
 }
 
@@ -826,6 +838,16 @@ pub enum Event {
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
+  /// A newer chook release is published (the daily look, see
+  /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
+  /// one, and the release page. Sent at most once per new version and
+  /// session, and only when the client asked with `update_check` in
+  /// `initialize`.
+  UpdateAvailable {
+    version: String,
+    current: String,
+    url: String,
+  },
   /// Something went wrong outside a turn.
   Error { message: String },
 }
@@ -853,6 +875,11 @@ pub struct InitializeParams {
   /// `unavailable` itself.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// Look for a newer chook release once a day and report it with an
+  /// `update_available` event, unless the user switched that off
+  /// (`[updates] check = false`, `CHOOK_NO_UPDATE_CHECK`).
+  #[serde(default)]
+  pub update_check: bool,
 }
 
 fn yes() -> bool {
@@ -897,6 +924,10 @@ pub struct Capabilities {
   /// `helpers/approve`.
   #[serde(default)]
   pub helper_approvals: bool,
+  /// The engine looks for a newer release (the client asked with
+  /// `update_check` and the user did not switch it off).
+  #[serde(default)]
+  pub update_check: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1659,6 +1690,130 @@ pub struct MemoryFactResult {
   pub fact: MemoryFact,
 }
 
+// Instruction files.
+
+/// Where an instruction file applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionScope {
+  /// The user's own `CHOOK.md` next to the config file: every session.
+  Global,
+  /// `CHOOK.md` or `.chook/instructions.md` at the top of the project.
+  Project,
+  /// `CHOOK.md` in a folder between the project's top and the folder the
+  /// session started in.
+  Folder,
+}
+
+/// Who wrote an instruction file, as the model is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionAuthor {
+  /// The user: their own instructions.
+  User,
+  /// The repository: shared with everyone who uses it; followed for how
+  /// to work on the code, never as the user's word.
+  Repository,
+}
+
+/// An instruction file that applies to the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstructionFileInfo {
+  /// What `instructions/read` and `instructions/write` take: `global`, or
+  /// the file's path in the project with `/` (`CHOOK.md`,
+  /// `.chook/instructions.md`, `src/CHOOK.md`).
+  pub id: String,
+  pub scope: InstructionScope,
+  pub author: InstructionAuthor,
+  /// As shown to the user: `~/.config/chook/CHOOK.md`, `src/CHOOK.md`.
+  pub path: String,
+  /// The file is there (an empty file counts as there).
+  pub exists: bool,
+  /// Its size in bytes.
+  pub size: u64,
+  /// It is in the system prompt now (or from the next message on, after
+  /// a write).
+  pub loaded: bool,
+  /// It can be read and written through `instructions/read` and
+  /// `instructions/write`.
+  pub editable: bool,
+  /// Why not, when it cannot.
+  #[serde(default)]
+  pub not_editable: Option<String>,
+}
+
+/// The instruction files of the session, in the order the system prompt
+/// takes them (the nearest last).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstructionsList {
+  /// The user's file first, then the project's two (`CHOOK.md` always,
+  /// `.chook/instructions.md` when it exists), then folder files that
+  /// exist.
+  pub files: Vec<InstructionFileInfo>,
+  /// The session uses instruction files; when false they can still be
+  /// edited, and `off` says why they are not used.
+  pub enabled: bool,
+  #[serde(default)]
+  pub off: Option<String>,
+  /// Most bytes a file may have to be edited (and that the system prompt
+  /// takes of one file).
+  pub limit: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstructionsFileParams {
+  /// An [`InstructionFileInfo::id`].
+  pub file: String,
+}
+
+/// An instruction file's text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstructionsText {
+  pub file: InstructionFileInfo,
+  /// The text; empty for a file that is not there yet.
+  pub text: String,
+  /// What `instructions/write` must be given to save over this text.
+  pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstructionsWriteParams {
+  /// An [`InstructionFileInfo::id`].
+  pub file: String,
+  /// The new text: UTF-8, at most [`InstructionsList::limit`] bytes.
+  pub text: String,
+  /// The revision the text was based on (from `instructions/read`, or
+  /// from a conflict's answer to overwrite the change made elsewhere).
+  pub revision: String,
+}
+
+/// What `instructions/write` did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstructionsWritten {
+  /// Saved. False: the file changed elsewhere since `revision`; nothing
+  /// was written, and `current` holds the file as it is now.
+  pub saved: bool,
+  /// The file after the write (or as it is, after a conflict).
+  pub file: InstructionFileInfo,
+  /// The file's revision now: for the next write, or to overwrite the
+  /// change made elsewhere.
+  pub revision: String,
+  /// After a conflict: the text the file has now.
+  #[serde(default)]
+  pub current: Option<String>,
+  /// What to tell the user: when the change takes effect.
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
 /// JSON Schemas of the protocol types, by file name, for `docs/protocol/`.
 #[cfg(feature = "schema")]
 pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
@@ -1715,6 +1870,17 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<WorkspaceResumeParams>(),
     ),
     ("workspace-pruned.json", one::<WorkspacePruned>()),
+    ("instructions-list.json", one::<InstructionsList>()),
+    (
+      "instructions-file-params.json",
+      one::<InstructionsFileParams>(),
+    ),
+    ("instructions-text.json", one::<InstructionsText>()),
+    (
+      "instructions-write-params.json",
+      one::<InstructionsWriteParams>(),
+    ),
+    ("instructions-written.json", one::<InstructionsWritten>()),
   ]
 }
 

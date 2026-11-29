@@ -32,6 +32,7 @@ use crate::motion;
 use crate::transcript::{Entry, Item, ToolState};
 use crate::ui::{self, Icon, Look, Rich};
 
+pub mod instructions;
 pub mod sidebar;
 
 pub const LIST_ID: &str = "transcript";
@@ -1924,6 +1925,18 @@ pub fn splash(app: &App) -> Widget {
           small_md(theme, c.text_secondary, 12.5),
         ));
       }
+      // With file tools: the way to the instruction files.
+      if m.status.as_ref().is_some_and(|s| s.memory.is_some()) {
+        let mut b = ui::icon_button(
+          Icon::NotebookPen,
+          "Tell chook how you like to work",
+          "instructions",
+          Look::Flat,
+          theme,
+        );
+        ui::ease_hover(&mut b, app.hover("instructions"));
+        children.push(ui::row(0.0, 34.0, vec![b]));
+      }
       children.push(ui::markdown(
         None,
         "Type below and press <kbd>Enter</kbd>. <kbd>Shift+Enter</kbd> \
@@ -2987,38 +3000,58 @@ pub fn sidebar_width(app: &App) -> f32 {
 
 /// The width the side panel takes (with its gap), 0 when it is closed.
 pub fn panel_width(app: &App) -> f32 {
-  if !matches!(&app.model.dialog, Some(Dialog::Memory(_))) {
+  if !matches!(
+    &app.model.dialog,
+    Some(Dialog::Memory(_) | Dialog::Instructions(_))
+  ) {
     return 0.0;
   }
   let room = app.size.x - sidebar_width(app);
   (room * 0.46).clamp(340.0, 620.0) + 12.0
 }
 
-/// The side panel beside the transcript: the memory, with a title and a
-/// close button. It slides in from the right.
+/// The side panel beside the transcript: the memory or the instruction
+/// files, with a title and a close button. It slides in from the right.
 fn panel(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let (icon, title) = match &app.model.dialog {
     Some(Dialog::Memory(_)) => (Icon::Brain, "Memory"),
+    Some(Dialog::Instructions(_)) => (Icon::NotebookPen, "Instructions"),
     _ => return None,
   };
   let width = panel_width(app) - 12.0;
   let inner = width - 32.0;
-  let body = memory_dialog(app, inner);
+  let instructions = matches!(app.model.dialog, Some(Dialog::Instructions(_)));
+  let body = if instructions {
+    instructions::instructions_dialog(app, inner)
+  } else {
+    memory_dialog(app, inner)
+  };
   let mut close =
     header_button(app, Icon::PanelRightClose, "", "panel:close", Look::Flat);
   ui::set_flex(&mut close, 0.0);
-  let head = ui::row(
-    8.0,
-    32.0,
-    vec![
-      ui::icon(icon, 18.0, pal().khaki),
-      ui::label_in(title, 16.0, c.text, Some("bold")),
-      ui::spacer(),
-      close,
-    ],
-  );
+  let mut head = vec![
+    ui::icon(icon, 18.0, pal().khaki),
+    ui::label_in(title, 16.0, c.text, Some("bold")),
+  ];
+  // Unsaved changes in the instruction file on show.
+  if app
+    .model
+    .instructions()
+    .is_some_and(|v| v.dirty(&app.instr_text))
+  {
+    head.push(ui::label("•", 18.0, pal().khaki));
+  }
+  head.push(ui::spacer());
+  if !instructions {
+    let mut edit =
+      header_button(app, Icon::NotebookPen, "", "instructions", Look::Flat);
+    ui::set_flex(&mut edit, 0.0);
+    head.push(edit);
+  }
+  head.push(close);
+  let head = ui::row(8.0, 32.0, head);
   let mut p = ui::container(
     Layout {
       direction: Direction::Column,

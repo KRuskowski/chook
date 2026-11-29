@@ -131,6 +131,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "helper agents of this project and their state",
   ),
   (
+    "/orchestrate",
+    "[on|off]",
+    "the model as orchestrator: it plans and hands the work to helpers",
+  ),
+  (
     "/workspaces",
     "",
     "manage helper workspaces: state, changes, size; merge, resume, \
@@ -163,6 +168,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "/memory",
     "[WORDS]",
     "what chook remembers: browse, search, forget (see docs/memory.md)",
+  ),
+  (
+    "/instructions",
+    "[global|project]",
+    "your standing instructions (CHOOK.md): which apply here; with an \
+     argument, edit yours or the project's in your editor",
   ),
   ("/cluck", "", "a chicken fact"),
   ("/exit", "", "leave (also /quit or Ctrl+D)"),
@@ -218,6 +229,7 @@ pub async fn run(
   first: String,
   interactive: bool,
   start: Start,
+  update: Option<chook_core::updates::Check>,
 ) -> Result<ExitCode> {
   let one_shot = !interactive && !first.trim().is_empty();
   let opening = Opening {
@@ -226,6 +238,11 @@ pub async fn run(
     quiet: opts.quiet,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
+  // A release the last look found shows under the banner; a new look
+  // runs in the background.
+  if let Some(check) = update.filter(|_| !one_shot) {
+    chook_core::updates::spawn(check, repl.engine.sink());
+  }
   let code = if one_shot {
     repl.flush_intro();
     match repl.ask_question(first.trim().to_string()).await {
@@ -272,6 +289,8 @@ enum Command {
   Save(Option<String>),
   Copy,
   Agent(Option<bool>),
+  /// `/orchestrate [on|off]`.
+  Orchestrate(Option<bool>),
   Mode(Option<String>),
   Permissions,
   Agents,
@@ -292,6 +311,9 @@ enum Command {
   Nick(String, String),
   /// `/memory [WORDS]`: the memory dialog, or a search in it.
   Memory(Option<String>),
+  /// `/instructions [global|project]`: the instruction files, or one in
+  /// the editor.
+  Instructions(Option<String>),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -420,6 +442,14 @@ fn parse_command(text: &str) -> Input {
       Some(_) => Input::Invalid("use /agent, /agent on or /agent off".into()),
     },
     "/agents" => plain(Command::Agents),
+    "/orchestrate" => match arg.as_deref() {
+      None => Input::Command(Command::Orchestrate(None)),
+      Some("on") => Input::Command(Command::Orchestrate(Some(true))),
+      Some("off") => Input::Command(Command::Orchestrate(Some(false))),
+      Some(_) => Input::Invalid(
+        "use /orchestrate, /orchestrate on or /orchestrate off".into(),
+      ),
+    },
     "/workspaces" => plain(Command::Workspaces),
     "/helpers" => plain(Command::Helpers),
     "/main" => plain(Command::Main),
@@ -446,6 +476,13 @@ fn parse_command(text: &str) -> Input {
     "/mode" => Input::Command(Command::Mode(arg)),
     "/permissions" => plain(Command::Permissions),
     "/memory" => Input::Command(Command::Memory(arg)),
+    "/instructions" => match arg {
+      Some(a) if a.contains(char::is_whitespace) => Input::Invalid(
+        "use /instructions, /instructions global or /instructions project"
+          .into(),
+      ),
+      arg => Input::Command(Command::Instructions(arg)),
+    },
     "/merge" | "/drop" => match arg {
       Some(a) if !a.contains(char::is_whitespace) => {
         Input::Command(if name == "/merge" {
@@ -562,6 +599,11 @@ fn note(text: impl Display) {
 
 fn warn(text: impl Display) {
   styled(YELLOW, text);
+}
+
+/// The note about a newer release, under the banner.
+fn update_line(version: &str, current: &str, url: &str) -> String {
+  format!("chook {version} is out (you have {current}): {url}")
 }
 
 fn print_error(e: &anyhow::Error) {
@@ -723,6 +765,9 @@ struct Repl {
   /// Notes for the start of the session (agent mode, the recap of a
   /// continued conversation), printed under the banner.
   intro: Vec<String>,
+  /// The notes under the banner are out; later ones are printed as they
+  /// come.
+  intro_done: bool,
   /// The session's first `session_started` was seen.
   started: bool,
   /// The approval keys were explained once.
@@ -755,6 +800,7 @@ impl Repl {
       prefill: String::new(),
       tui: None,
       intro: Vec::new(),
+      intro_done: false,
       started: false,
       legend_shown: false,
       request: None,
@@ -771,6 +817,7 @@ impl Repl {
     for line in std::mem::take(&mut self.intro) {
       note(line);
     }
+    self.intro_done = true;
   }
 
   /// Handles the events that are there, without waiting.
@@ -978,6 +1025,19 @@ impl Repl {
       }
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
+        Ok(())
+      }
+      Event::UpdateAvailable {
+        version,
+        current,
+        url,
+      } => {
+        let line = update_line(&version, &current, &url);
+        if self.intro_done {
+          note(line);
+        } else {
+          self.intro.push(line);
+        }
         Ok(())
       }
       Event::Error { message } => {
@@ -1551,6 +1611,10 @@ impl Repl {
         Ok(changed) => print_changed(&changed),
         Err(e) => print_error(&e),
       },
+      Command::Orchestrate(on) => match self.engine.set_orchestrate(on).await {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
       Command::Mode(name) => self.mode(name).await,
       Command::Permissions => self.permissions().await,
       Command::Agents => self.agents(),
@@ -1566,6 +1630,7 @@ impl Repl {
       Command::Cancel(name) => self.cancel_helper(&name),
       Command::Nick(name, new) => self.nick(&name, &new),
       Command::Memory(words) => self.memory(words),
+      Command::Instructions(arg) => self.instructions(arg).await,
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -1846,6 +1911,67 @@ impl Repl {
         .map(|r| r.map_err(anyhow::Error::from))
     };
     crate::memory_dialog::run(&engine, words, Some(&mut pick));
+  }
+
+  /// `/instructions`: the instruction files that apply; with an argument,
+  /// one of them in the editor (see [`crate::instructions_cmd`]).
+  async fn instructions(&mut self, arg: Option<String>) {
+    use crate::instructions_cmd as ic;
+    let engine = self.engine.clone();
+    let Some(arg) = arg else {
+      let list = tokio::task::block_in_place(|| engine.instructions_list());
+      match list {
+        Ok(list) => {
+          let (lines, hint) = ic::list_lines(&list);
+          for line in lines {
+            ui::print_text(&line, "  ");
+          }
+          note(hint);
+        }
+        Err(e) => print_error(&e),
+      }
+      return;
+    };
+    let id = ic::file_id(&arg);
+    let read = tokio::task::block_in_place(|| engine.instructions_read(&id));
+    let read = match read {
+      Ok(r) => r,
+      Err(e) => return print_error(&e),
+    };
+    let start = ic::start_text(&read);
+    let edited = self.open_editor(start.clone()).await;
+    let Some(text) = ic::to_save(&start, &edited) else {
+      note(format!("{} stays as it was", read.file.path));
+      return;
+    };
+    let mut revision = read.revision;
+    loop {
+      let done = tokio::task::block_in_place(|| {
+        engine.instructions_write(&id, &text, &revision)
+      });
+      let done = match done {
+        Ok(d) => d,
+        Err(e) => return print_error(&e),
+      };
+      if done.saved {
+        note(done.note.unwrap_or_default());
+        return;
+      }
+      warn(format!(
+        "{} was changed elsewhere while you edited it",
+        done.file.path
+      ));
+      let question = format!("{}overwrite it with your version?", margin());
+      let yes = tokio::task::block_in_place(|| {
+        crate::approval::chat_confirm(&question, false)
+      });
+      if !yes.unwrap_or(false) {
+        note("not saved; your version was:");
+        ui::print_text(&text, "  ");
+        return;
+      }
+      revision = done.revision;
+    }
   }
 
   /// `/agents`.
@@ -2728,7 +2854,8 @@ fn print_help() {
   };
   let hang = " ".repeat(22);
   for (name, args, what) in COMMANDS.iter().filter(|c| !c.2.is_empty()) {
-    let usage = format!("{name} {args}");
+    // A long usage keeps a space before its text.
+    let usage = format!("{name} {args} ");
     ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
   }
   println!();
@@ -2743,6 +2870,19 @@ mod tests {
 
   fn cmd(c: Command) -> Input {
     Input::Command(c)
+  }
+
+  #[test]
+  fn the_update_note_names_both_versions_and_the_page() {
+    assert_eq!(
+      update_line(
+        "0.2.0",
+        "0.1.0",
+        "https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+      ),
+      "chook 0.2.0 is out (you have 0.1.0): \
+       https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+    );
   }
 
   #[test]
@@ -2818,7 +2958,32 @@ mod tests {
     );
     assert_eq!(parse_input("/copy"), cmd(Command::Copy));
     assert_eq!(parse_input("/agents"), cmd(Command::Agents));
+    assert_eq!(parse_input("/orchestrate"), cmd(Command::Orchestrate(None)));
+    assert_eq!(
+      parse_input("/orchestrate on"),
+      cmd(Command::Orchestrate(Some(true)))
+    );
+    assert_eq!(
+      parse_input("/orchestrate off"),
+      cmd(Command::Orchestrate(Some(false)))
+    );
+    assert!(matches!(
+      parse_input("/orchestrate maybe"),
+      Input::Invalid(_)
+    ));
     assert_eq!(parse_input("/memory"), cmd(Command::Memory(None)));
+    assert_eq!(
+      parse_input("/instructions"),
+      cmd(Command::Instructions(None))
+    );
+    assert_eq!(
+      parse_input("/instructions global"),
+      cmd(Command::Instructions(Some("global".into())))
+    );
+    assert!(matches!(
+      parse_input("/instructions global project"),
+      Input::Invalid(_)
+    ));
     assert_eq!(
       parse_input("/memory landlock rules"),
       cmd(Command::Memory(Some("landlock rules".into())))

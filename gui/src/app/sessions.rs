@@ -30,6 +30,7 @@ pub(crate) struct Parked {
   mem_desc: String,
   mem_body: String,
   ws_text: String,
+  instr_text: String,
   popover_anchor: Option<String>,
   asked: Option<(u64, Option<String>)>,
   active_card: Option<(Tab, u64)>,
@@ -69,6 +70,7 @@ impl Parked {
       mem_desc: String::new(),
       mem_body: String::new(),
       ws_text: String::new(),
+      instr_text: String::new(),
       popover_anchor: None,
       asked: None,
       active_card: None,
@@ -134,6 +136,7 @@ impl App {
     swap(&mut self.mem_desc, &mut p.mem_desc);
     swap(&mut self.mem_body, &mut p.mem_body);
     swap(&mut self.ws_text, &mut p.ws_text);
+    swap(&mut self.instr_text, &mut p.instr_text);
     swap(&mut self.popover_anchor, &mut p.popover_anchor);
     swap(&mut self.asked, &mut p.asked);
     swap(&mut self.active_card, &mut p.active_card);

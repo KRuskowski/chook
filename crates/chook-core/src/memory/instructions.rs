@@ -23,6 +23,8 @@ pub const MAX_FILE: usize = 32 * 1024;
 pub const MAX_TOTAL: usize = 96 * 1024;
 /// The instruction file's name in the config folder, the root and folders.
 pub const FILE_NAME: &str = "CHOOK.md";
+/// The project's second instruction file, below the root.
+pub const EXTRA_FILE: &str = ".chook/instructions.md";
 
 /// Who wrote an instruction file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,35 +65,61 @@ pub fn collect_with(
   root: &Path,
   cwd: &Path,
 ) -> Vec<InstructionFile> {
+  let read = candidates(user_dir, root, cwd)
+    .into_iter()
+    .filter_map(|(path, trust)| {
+      let bytes = std::fs::read(&path).ok()?;
+      Some((path, trust, bytes))
+    })
+    .collect();
+  limit(read)
+}
+
+/// Every file that may hold instructions for a session in `root`,
+/// started in `cwd`, in prompt order, whether it exists or not: the
+/// user's (with `user_dir`), the project's two, then a `CHOOK.md` in each
+/// folder from below the root down to `cwd`.
+pub fn candidates(
+  user_dir: Option<&Path>,
+  root: &Path,
+  cwd: &Path,
+) -> Vec<(PathBuf, Trust)> {
   let mut candidates: Vec<(PathBuf, Trust)> = Vec::new();
   if let Some(dir) = user_dir {
     candidates.push((dir.join(FILE_NAME), Trust::User));
   }
   candidates.push((root.join(FILE_NAME), Trust::Repository));
-  candidates.push((root.join(".chook/instructions.md"), Trust::Repository));
+  candidates.push((root.join(EXTRA_FILE), Trust::Repository));
   let root_canon = crate::paths::canonical(root).unwrap_or(root.to_path_buf());
   let cwd_canon = crate::paths::canonical(cwd).unwrap_or(cwd.to_path_buf());
   if let Ok(rel) = cwd_canon.strip_prefix(&root_canon) {
-    let mut dir = root_canon.clone();
+    let mut dir = root.to_path_buf();
     for part in rel.components() {
       dir.push(part);
       candidates.push((dir.join(FILE_NAME), Trust::Repository));
     }
   }
+  candidates
+}
+
+/// The files' contents as the system prompt takes them, in the order
+/// given: each cut at [`MAX_FILE`], all together at [`MAX_TOTAL`],
+/// without HTML comments (`<!-- ... -->`, notes for people, like the
+/// example a new file starts with) and trimmed; files with nothing left
+/// are left out.
+pub fn limit(read: Vec<(PathBuf, Trust, Vec<u8>)>) -> Vec<InstructionFile> {
   let mut out = Vec::new();
   let mut total = 0;
-  for (path, trust) in candidates {
+  for (path, trust, bytes) in read {
     if total >= MAX_TOTAL {
       break;
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-      continue;
-    };
     let limit = MAX_FILE.min(MAX_TOTAL - total);
     let truncated = bytes.len() > limit;
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]);
     // A cut in the middle of a character leaves a replacement mark.
-    let text = text.trim_end_matches('\u{fffd}').trim().to_string();
+    let text = text.trim_end_matches('\u{fffd}');
+    let text = without_comments(text).trim().to_string();
     if text.is_empty() {
       continue;
     }
@@ -102,6 +130,43 @@ pub fn collect_with(
       trust,
       truncated,
     });
+  }
+  out
+}
+
+/// `text` without its HTML comments; a comment that is not closed stays,
+/// and so do comments inside code (between backticks), which are part of
+/// what they show.
+pub fn without_comments(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut fenced = false;
+  let mut rest = text;
+  while !rest.is_empty() {
+    let line_end = rest.find('\n').map_or(rest.len(), |i| i + 1);
+    let line = &rest[..line_end];
+    if line.trim_start().starts_with("```") {
+      fenced = !fenced;
+    }
+    if fenced || !line.contains("<!--") || line.contains('`') {
+      out.push_str(line);
+      rest = &rest[line_end..];
+      continue;
+    }
+    let start = rest.find("<!--").unwrap_or(0);
+    match rest[start + 4..].find("-->") {
+      Some(end) => {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 4 + end + 3..];
+        // The line break after a comment on lines of its own goes too.
+        if out.ends_with('\n') || out.is_empty() {
+          rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+      }
+      None => {
+        out.push_str(rest);
+        rest = "";
+      }
+    }
   }
   out
 }
@@ -203,5 +268,26 @@ mod tests {
     let other = tempfile::tempdir().unwrap();
     let files = collect_with(None, &root, other.path());
     assert_eq!(files.len(), 1);
+  }
+
+  #[test]
+  fn comments_are_for_people() {
+    assert_eq!(without_comments("<!-- a -->\n\n<!--\nb\n-->  "), "\n  ");
+    assert_eq!(without_comments("<!-- a --> Use tabs."), " Use tabs.");
+    assert_eq!(
+      without_comments("Use tabs.\n<!-- for people -->\nNo emoji.\n"),
+      "Use tabs.\nNo emoji.\n"
+    );
+    assert_eq!(without_comments("<!-- never closed"), "<!-- never closed");
+    let code = "Write `<!-- x -->` as is.\n```html\n<!-- kept -->\n```\n";
+    assert_eq!(without_comments(code), code);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join(FILE_NAME), "<!-- an example -->\n").unwrap();
+    assert!(collect_with(None, root, root).is_empty());
+    std::fs::write(root.join(FILE_NAME), "<!-- x -->\nUse tabs.").unwrap();
+    let files = collect_with(None, root, root);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].text, "Use tabs.");
   }
 }

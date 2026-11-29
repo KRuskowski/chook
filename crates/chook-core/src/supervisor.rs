@@ -28,6 +28,8 @@
 //! {"op":"save_login","provider":"...","url":null,"model":null,
 //!  "key":"...","make_default":false}
 //! {"op":"add_rule","class":"edit","glob":"src/main.rs","policy":"allow"}
+//! {"op":"read_instructions"}
+//! {"op":"write_instructions","text":"...","revision":"..."}
 //! {"op":"shutdown"}
 //! ```
 //!
@@ -45,7 +47,13 @@
 //! when `[sandbox] exec` lists `editor`, with the text in a file. Logins
 //! and rules are checked (provider and model names, URLs, rule syntax, no
 //! `..`) and written only to the user's config file and key store, whose
-//! locations the supervisor finds itself. It exits when the parent's end
+//! locations the supervisor finds itself. The instruction requests read
+//! and write exactly one file, the user's own `CHOOK.md` next to the
+//! config file, which the supervisor finds itself too: they carry no
+//! path, refuse a symbolic link or anything but a plain file there, take
+//! at most 32 KiB of text, write only over the revision the parent saw,
+//! and seal the new file again on Windows (see
+//! [`crate::instruction_files`]). It exits when the parent's end
 //! of the pipe closes, stopping the helpers that still run.
 //!
 //! The helper requests need a project with git repositories (the top of
@@ -252,6 +260,20 @@ pub enum Request {
     glob: Option<String>,
     policy: String,
   },
+  /// The user's own instruction file (`CHOOK.md` next to the config
+  /// file), for the instruction editor. A struct variant, so that an
+  /// unknown field (a path) makes it invalid.
+  ReadInstructions {},
+  /// Saves the user's own instruction file, when it is still at
+  /// `revision` (see [`crate::instruction_files::write_checked`]).
+  WriteInstructions {
+    text: String,
+    revision: String,
+  },
+  /// The daily look for a newer chook release (see [`crate::updates`]),
+  /// which a locked session may not be able to make itself. It carries
+  /// nothing: the supervisor knows its version, the address is fixed.
+  CheckUpdate {},
   Shutdown,
 }
 
@@ -474,6 +496,22 @@ pub enum Reply {
     file: PathBuf,
     /// The rule was there already.
     already: bool,
+  },
+  /// The user's instruction file as it is.
+  Instructions {
+    file: crate::instruction_files::FileState,
+  },
+  /// `write_instructions`: saved, or not because the file changed since
+  /// the revision (`file` is then how it is now).
+  InstructionsWritten {
+    saved: bool,
+    file: crate::instruction_files::FileState,
+  },
+  /// `check_update`: the latest release, when it is newer than this
+  /// chook.
+  Update {
+    #[serde(default)]
+    latest: Option<crate::updates::Release>,
   },
   Bye,
   Error {
@@ -998,6 +1036,11 @@ impl Supervisor {
         glob,
         policy,
       } => add_rule(&class, glob.as_deref(), &policy),
+      Request::ReadInstructions {} => read_instructions(),
+      Request::WriteInstructions { text, revision } => {
+        write_instructions(&text, &revision)
+      }
+      Request::CheckUpdate {} => check_update(),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
@@ -2130,6 +2173,39 @@ fn add_rule(class: &str, glob: Option<&str>, policy: &str) -> Result<Reply> {
   })
 }
 
+/// The user's own instruction file, as the instruction editor reads it.
+fn read_instructions() -> Result<Reply> {
+  let path = crate::instruction_files::global_path()
+    .context("this system has no config folder")?;
+  Ok(Reply::Instructions {
+    file: crate::instruction_files::read_state(&path),
+  })
+}
+
+/// The daily look for a newer release, for a locked session.
+fn check_update() -> Result<Reply> {
+  let data =
+    crate::config::data_dir().context("this system has no data folder")?;
+  let latest = crate::updates::refresh_blocking(
+    &data,
+    crate::updates::current_version(),
+    crate::updates::LATEST_URL,
+  )?;
+  Ok(Reply::Update { latest })
+}
+
+/// Saves the user's own instruction file over `revision`, sealed again.
+fn write_instructions(text: &str, revision: &str) -> Result<Reply> {
+  use crate::instruction_files::{Written, global_path, write_checked};
+  let path = global_path().context("this system has no config folder")?;
+  Ok(match write_checked(&path, text, revision, true)? {
+    Written::Saved(file) => Reply::InstructionsWritten { saved: true, file },
+    Written::Conflict(file) => {
+      Reply::InstructionsWritten { saved: false, file }
+    }
+  })
+}
+
 /// How the helper says it was confined, from its startup line
 /// (`agent mode · root ... · Landlock fully enforced (ABI 7)`, or
 /// `AppContainer fully enforced (...)` on Windows).
@@ -2354,6 +2430,15 @@ impl Client {
     }
   }
 
+  /// The daily look for a newer release (see [`crate::updates`]): the
+  /// newer release, if there is one.
+  pub fn check_update(&mut self) -> Result<Option<crate::updates::Release>> {
+    match self.call(&Request::CheckUpdate {})? {
+      Reply::Update { latest } => Ok(latest),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Keeps a login; the lines say what was done.
   pub fn save_login(
     &mut self,
@@ -2474,6 +2559,12 @@ mod tests {
         glob: Some("src/main.rs".into()),
         policy: "allow".into(),
       },
+      Request::ReadInstructions {},
+      Request::WriteInstructions {
+        text: "Answer in German.\n".into(),
+        revision: "0-cbf29ce484222325".into(),
+      },
+      Request::CheckUpdate {},
       Request::Shutdown,
     ];
     for r in requests {

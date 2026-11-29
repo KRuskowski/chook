@@ -2,15 +2,16 @@
 //! or the Claude Messages API.
 
 use chook_core::{
-  agent, audit, client, config, editor, effort, helpers, keystore, lockdown,
-  login, models, permissions, providers, sandbox, settings, store, supervisor,
-  trace,
+  agent, audit, client, config, editor, effort, helpers, instruction_files,
+  keystore, lockdown, login, models, permissions, providers, sandbox, settings,
+  store, supervisor, trace, updates,
 };
 
 mod anim;
 mod approval;
 mod chat;
 mod fun;
+mod instructions_cmd;
 mod memory_cli;
 mod memory_dialog;
 mod nvim_theme;
@@ -549,11 +550,22 @@ fn start(cli: Cli) -> Result<ExitCode> {
       .and_then(|p| p.effort)
       .or(file_config.effort)
   });
+  // The daily look for a new release: only for a chat on a terminal,
+  // never for piped or redirected output.
+  let terminal = std::io::stdin().is_terminal()
+    && std::io::stdout().is_terminal()
+    && std::io::stderr().is_terminal();
+  let update = if interactive && terminal {
+    updates::Check::for_session(update_setting(&file_config), agent.as_ref())
+  } else {
+    None
+  };
   let opening = Opening {
     prompt,
     interactive,
     start,
     effort,
+    update,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
 }
@@ -584,6 +596,13 @@ struct Opening {
   /// The effort level asked for (flag or config), before it is fitted to
   /// the model.
   effort: Option<effort::Effort>,
+  /// The daily look for a newer release, when it is on.
+  update: Option<updates::Check>,
+}
+
+/// `[updates] check` of the config file.
+pub fn update_setting(file: &FileConfig) -> Option<bool> {
+  file.updates.as_ref().and_then(|u| u.check)
 }
 
 fn dim_note(text: &str) {
@@ -715,6 +734,13 @@ fn start_tools(
   // folder can still be read.
   let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
   let memory = SessionMemory::open(&settings.memory, &root, &cwd, &data);
+  let user_dir = chook_core::memory::instructions::user_dir();
+  let live = instruction_files::Live::load(
+    settings.memory.instructions,
+    user_dir.as_deref(),
+    &root,
+    &cwd,
+  );
   // chook's own files: the config (rules), stored keys, the data folder
   // (audit log, conversations), the memory (which a helper keeps outside
   // its data folder).
@@ -832,6 +858,40 @@ fn start_tools(
         .unwrap_or_else(|| "switched off".into()),
     )
   };
+  // The user's own instruction file: under the lock only the supervisor
+  // can reach it.
+  let global = if helpers::is_helper() {
+    instruction_files::GlobalAccess::Unavailable(
+      "a helper does not change your own instructions".into(),
+    )
+  } else if !lock.active() {
+    instruction_files::GlobalAccess::Direct
+  } else if let Some((client, _)) = &supervisor {
+    instruction_files::GlobalAccess::Supervisor(Arc::clone(client))
+  } else {
+    instruction_files::GlobalAccess::Unavailable(
+      "the sandbox keeps chook from your config folder, and the supervisor \
+       that writes there for it is not running"
+        .into(),
+    )
+  };
+  let off = (!settings.memory.instructions).then(|| {
+    settings.memory.off.clone().unwrap_or_else(|| {
+      "switched off in the config ([memory] instructions = false)".into()
+    })
+  });
+  let editor = instruction_files::Editor::new(
+    live,
+    instruction_files::EditorSetup {
+      root: root.clone(),
+      cwd,
+      user_dir,
+      global,
+      project: None,
+      off,
+      audit: Some(AuditLog::in_dir(&data)),
+    },
+  );
   Ok(
     Agent::new(
       sandbox,
@@ -840,7 +900,8 @@ fn start_tools(
       helpers,
       supervisor.map(|(client, _)| client),
     )
-    .with_memory(memory),
+    .with_memory(memory)
+    .with_instructions(editor),
   )
 }
 
@@ -1067,6 +1128,7 @@ async fn run(
     opening.prompt,
     opening.interactive,
     opening.start,
+    opening.update,
   )
   .await
 }

@@ -169,7 +169,7 @@ chook "remember that this project only builds with a nightly toolchain"
 chook "why does the build fail on stable?"     # a later session knows
 ```
 
-chook keeps two kinds of memory. **Instruction files** are yours to write: `CHOOK.md` next to the config file applies to every session, `CHOOK.md` at the top of a project to that project (marked as coming from the repository, so it cannot override you). **Remembered facts** are saved by the model with a `remember` tool when you state a preference, correct it, or a decision is made, and found again with `recall`; every session starts with a short index of them. Facts are kept per project, globally (only what applies everywhere), per helper workspace and for the current session.
+chook keeps two kinds of memory. **Instruction files** are yours to write: `CHOOK.md` next to the config file applies to every session, `CHOOK.md` at the top of a project to that project (marked as coming from the repository, so it cannot override you). `/instructions` lists them and `/instructions global` or `/instructions project` edits one in your editor; the desktop app has an Instructions panel. **Remembered facts** are saved by the model with a `remember` tool when you state a preference, correct it, or a decision is made, and found again with `recall`; every session starts with a short index of them. Facts are kept per project, globally (only what applies everywhere), per helper workspace and for the current session.
 
 `/memory` in the chat lists the facts by region, searches them, shows one with its links, and forgets it, moves it to the project or to global, or changes its importance. `chook --memory stats|export DIR|import DIR` works from the shell; an export is a folder of Markdown files. `plan` mode and a `deny = ["memory:write"]` rule keep the model from changing the memory, `--no-memory` starts without any of it, and anything that looks like a password, key or token is refused. Everything stays in `memory/` in chook's data folder, on your computer; facts reach your provider only as part of a conversation.
 
@@ -233,6 +233,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `footer = "oneshot"` | the line with tokens, cost and time after an answer: `"oneshot"` (default: after `chook "question"` only; the chat shows it in its status line), `"always"`, or `"never"` |
 | `fun = false` | no hatching chick, chicken fact under the banner, mascot, chicks or idle chicken facts |
 | `effort = "high"` | how hard models that offer it think (`low`, `medium`, `high`, `xhigh`, `max`); also per provider (see [docs/effort.md](effort.md)) |
+| `[updates]` `check = false` | no daily look for a newer release (see [docs/updates.md](updates.md)) |
 
 | Variable | Meaning |
 |---|---|
@@ -247,6 +248,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `CHOOK_DATA_DIR` | use this folder for saved conversations, the audit log and the memory |
 | `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
 | `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
+| `CHOOK_NO_UPDATE_CHECK` | `1`: chook does not look for a newer release (see [docs/updates.md](updates.md)) |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
 
 ## Troubleshooting

@@ -17,6 +17,12 @@ use serde_json::{Value, json};
 
 use crate::transcript::{Entry, Transcript};
 
+mod instructions;
+
+pub use instructions::{
+  InstructionsConflict, InstructionsDoc, InstructionsView,
+};
+
 /// What the reader threads deliver.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
@@ -159,6 +165,8 @@ pub enum Dialog {
   RenameHelper(String),
   /// The memory: facts, the highlighted one and its details.
   Memory(Box<MemoryView>),
+  /// The instruction files (`CHOOK.md`), one of them in the editor.
+  Instructions(Box<InstructionsView>),
 }
 
 /// The memory dialog.
@@ -255,6 +263,11 @@ enum Pending {
   HelperRenamed(String, String),
   /// `memory/forget` or `memory/promote`: a notice, then the list again.
   MemoryChanged(String),
+  InstructionsList,
+  /// `instructions/read` of a file id.
+  InstructionsRead(String),
+  /// `instructions/write` of a file id with the text sent.
+  InstructionsWrite(String, String),
   Plain,
 }
 
@@ -326,6 +339,9 @@ pub struct Model {
   routed: Vec<(u64, String)>,
   /// The project's helper workspaces, for the sidebar.
   pub workspaces: WorkspacesView,
+  /// The Instructions panel as it was closed (with its drafts), for when
+  /// it opens again.
+  instructions_closed: Option<Box<InstructionsView>>,
 }
 
 impl Default for Model {
@@ -358,6 +374,7 @@ impl Model {
       merging: None,
       routed: Vec::new(),
       workspaces: WorkspacesView::default(),
+      instructions_closed: None,
     };
     m.request(
       method::INITIALIZE,
@@ -367,6 +384,9 @@ impl Model {
         "client_version": env!("CARGO_PKG_VERSION"),
         // Helpers' questions come to this window, not `unavailable`.
         "helper_approvals": true,
+        // A newer release shows as a notice (unless switched off in
+        // chook's config).
+        "update_check": true,
       }),
       Pending::Initialize,
     );
@@ -657,6 +677,11 @@ impl Model {
           }
         }
       }
+      Pending::InstructionsList
+      | Pending::InstructionsRead(_)
+      | Pending::InstructionsWrite(..) => {
+        instructions::answered(self, &pending, result)
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -687,6 +712,11 @@ impl Model {
       Pending::Merged => {
         self.merging = None;
         self.notice(NoticeKind::Error, message);
+      }
+      Pending::InstructionsList
+      | Pending::InstructionsRead(_)
+      | Pending::InstructionsWrite(..) => {
+        instructions::failed(self, &pending, message)
       }
       _ => self.notice(NoticeKind::Error, message),
     }
@@ -742,6 +772,14 @@ impl Model {
     match event {
       Event::StatusChanged(s) => self.status = Some(s),
       Event::Notice { kind, text } => self.notice(kind, text),
+      Event::UpdateAvailable {
+        version,
+        current,
+        url,
+      } => self.notice(
+        NoticeKind::Note,
+        format!("chook {version} is out (you have {current}): {url}"),
+      ),
       Event::ApprovalRequested(req) => {
         // A merge asked for from a helper's tab is reviewed there.
         let merged = self
@@ -1377,7 +1415,9 @@ impl Model {
   }
 
   pub fn close_dialog(&mut self) {
-    self.dialog = None;
+    if let Some(Dialog::Instructions(v)) = self.dialog.take() {
+      self.instructions_closed = Some(v);
+    }
   }
 
   /// What the sidebar lists, in order: the session itself, its
@@ -1993,6 +2033,29 @@ mod tests {
     assert_eq!(
       methods(&m.take_outbox()),
       ["helpers/list", "workspaces/list"]
+    );
+  }
+
+  #[test]
+  fn asks_for_the_update_check_and_shows_a_new_release_as_a_notice() {
+    let mut m = Model::new();
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["update_check"], true);
+    m.line(&init_line(false));
+    m.take_outbox();
+    m.line(&event(
+      json!({"type": "update_available", "version": "0.2.0",
+      "current": "0.1.0",
+      "url": "https://github.com/KRuskowski/chook/releases/tag/v0.2.0"}),
+    ));
+    assert_eq!(
+      m.take_notices(),
+      [(
+        NoticeKind::Note,
+        "chook 0.2.0 is out (you have 0.1.0): \
+         https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+          .to_string()
+      )]
     );
   }
 
