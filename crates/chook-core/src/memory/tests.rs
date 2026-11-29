@@ -544,6 +544,35 @@ fn moved_and_second_clones_share_project_memory() {
 }
 
 #[test]
+fn a_named_project_keeps_its_own_layer_apart_from_its_first_folder() {
+  let fx = Fixture::new();
+  let api = fx.project("api");
+  let web = fx.project("web");
+  // A session in the folder alone, before the project existed.
+  put(
+    &mut fx.main(&Context::project(api.clone())),
+    "folder-fact",
+    "api",
+    "",
+  );
+  // The named project, opened from its first folder: a layer of its own,
+  // keyed by its name, without the folder's facts.
+  crate::projects::register_named(&api.root, "shop-mem-test");
+  assert_eq!(super::project::project_key(&api), "project:shop-mem-test");
+  let mut shop = fx.main(&Context::project(api.clone()));
+  assert!(visible(&shop).is_empty(), "{:?}", visible(&shop));
+  put(&mut shop, "project-fact", "the shop", "");
+  drop(shop);
+  assert_eq!(
+    visible(&fx.main(&Context::project(api.clone()))),
+    ["project-fact"]
+  );
+  // A session whose folders were added ad hoc (no project name) keeps
+  // its root folder's key.
+  assert!(super::project::project_key(&web).starts_with("path:"));
+}
+
+#[test]
 fn helper_writes_only_its_workspace() {
   let fx = Fixture::new();
   let p = fx.project("proj");

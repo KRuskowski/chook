@@ -193,7 +193,7 @@ chook memory stats                                # per layer: facts, size, age,
 chook memory export DIR | import DIR | fetch-model
 ```
 
-It works on the memory of the project of the current folder, as a chat started there sees it: the agent's own notes, the workspace (in a helper's workspace), the project and global. `--project DIR` picks another project; `--all-projects` lists, searches and counts every layer there is.
+It works on the memory of the project of the current folder, as a chat started there sees it: the agent's own notes, the workspace (in a helper's workspace), the project and global. `--project DIR` picks another project, `--project NAME` a saved project of several folders (see `chook project`), whose memory is kept under its name; `--all-projects` lists, searches and counts every layer there is.
 
 - `search` takes `--layer global|project|workspace|agent`, `--kind user|feedback|project|reference|note|reminder` and `--limit N` (1 to 50, 10 by default). Each result says how it was found: **matched words** (the words of the query, also in another form: "rotated" finds "rotation", "starten" finds "Neustart"), **similar meaning** (it says the same in other words, or in another language), **about it** (it is about a file the query names) or **linked** (it is linked to a fact that matched). On a terminal the matched words are highlighted. When the local model is there, facts saved since it was last used get their vectors first, so they are found by meaning too.
 - `list` takes `--layer`, `--kind`, `--reminders` and `--superseded` (also facts replaced by newer ones).

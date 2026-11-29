@@ -35,9 +35,10 @@ The colours come from the active theme (`/theme`): psychotropic by default, or o
 |---|---|
 | Enter | send |
 | Alt+Enter, Shift+Enter, Ctrl+J | new line (Shift+Enter where the terminal tells it from Enter) |
-| Tab, Shift+Tab | complete commands and model names; without completions, Shift+Tab switches the mode |
+| Tab, Shift+Tab | complete commands, model names and `@` paths; without completions, Shift+Tab switches the mode |
 | Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
 | Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
+| Backspace in the empty box | remove the last attached file |
 | Ctrl+C | empty the box, or stop an answer |
 | Ctrl+L | clear the screen |
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
@@ -63,6 +64,30 @@ While a row of the panel is highlighted:
 These keys work in xterm, kitty, GNOME Terminal, Konsole, WezTerm, Alacritty, tmux and Windows Terminal, which send Alt+arrow and Ctrl+arrow as their own key codes and Alt+digit as Escape followed by the digit. On macOS, Terminal and iTerm2 need "Use Option as Meta key" (Terminal) or "Esc+" for the Option key (iTerm2) for the Alt keys; Ctrl+Up and Ctrl+Down work there only when Mission Control does not take them. Up and Down without a modifier always stay with the box's history.
 
 The panel keys also work while the main agent is busy, for example while it waits for its helpers: you can watch a helper, talk to it, and come back without stopping the main agent. `c` works at once then; `m`, `d` and `r` are done as soon as the answer is complete.
+
+## Files and images
+
+Files go with the next message: images (PNG, JPEG, WebP, GIF), PDFs and text files. What the model gets of each, what it costs and what is left out for privacy is in [agent.md](agent.md#images-pdfs-and-files).
+
+- `@path` in a message attaches that file (`what is wrong in @src/main.rs?`, `@~/Downloads/plot.png`); Tab completes the path. A word after `@` that is no file stays text (`@alice`).
+- `/attach PATH` attaches a file, `/attach` lists the attached ones, `/detach` removes the last (`/detach 2` the second, `/detach all` all of them); so does Backspace in the empty box.
+- `/screenshot` takes a screenshot and attaches it: your desktop asks what to take (the desktop portal on GNOME, KDE and others; `grim` and `slurp` on wlroots compositors; `maim` on X11; the snipping overlay on Windows). `/screenshot full` takes the whole screen where the desktop allows. Nothing is taken without you: the model cannot ask for a screenshot. `[sandbox] exec` without `"screenshot"` switches this off.
+- On the command line: `chook -a FILE "question"` (repeatable) and images or PDFs piped in (`cat shot.png | chook "what is this?"`), told apart from text by their first bytes.
+
+The attached files wait as chips in the input box, one row each, with what they are and about how many tokens they cost with the model in use:
+
+```
+ ╭──────────────────────────────────────────────────────────╮
+ │ + plot.png · 1280×720 · 412 KB · ~1.2k tokens            │
+ │ + notes.md · 48 lines · 2 KB · ~560 tokens               │
+ │ Backspace in the empty box removes the last              │
+ │ > what is odd here?                                      │
+ ╰──────────────────────────────────────────────────────────╯
+```
+
+A file inside the project is read at once. One outside it is read only after you say yes (`attach ~/Downloads/plot.png from outside the project? [Y/n]`); while chook is locked into the project, chook's supervisor reads it, and refuses files that look like they hold secrets. If the model does not see images, chook asks before it sends the message without them, and keeps the message and its files in the box if you say no.
+
+Pictures of the conversation (yours, and those the model read with `read_file`) are drawn in the conversation where the terminal can show pictures: with the kitty graphics protocol in kitty, WezTerm and Ghostty, as sixels in foot, mlterm and other sixel terminals. Elsewhere, and inside tmux or screen, each is a line: `[image: plot.png, 1280×720, 412 KB]`. Pictures go into the conversation above the box and its scrollback like text; the box stays where it is. `CHOOK_IMAGES=kitty`, `sixel` or `text` chooses when the guess is wrong.
 
 ## Watching a helper
 
@@ -105,6 +130,16 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 | `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
+
+## Folders
+
+| Command | What it does |
+|---|---|
+| `/folders` | the session's folders: name, `rw` or `ro`, path |
+| `/add-dir [--read-only] PATH` | add a folder; chook starts again with it and goes on with the conversation |
+| `/remove-dir NAME` | leave a folder out (the one chook was started in stays) |
+
+With several folders the status line shows the project (`▣ shop`) or `2 folders`, and the startup line lists them: `folders: api (rw) · web (rw) · notes (ro)`. Adding or removing a folder is possible only while chook is idle; it starts the session again because the kernel lock cannot be widened (see [projects.md](projects.md)).
 
 ## Your instructions
 

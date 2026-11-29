@@ -48,14 +48,16 @@ fn init(helpers: bool) -> Incoming {
                      "reasoning": true, "helper_approvals": helpers},
     "models": [
       {"id": "gemini-flash", "tier": "light", "levels": ["low", "high"],
-       "price": {"input": 0.3, "output": 2.5}, "current": false},
+       "price": {"input": 0.3, "output": 2.5}, "vision": true,
+       "current": false},
       {"id": "gpt-oss-120b", "tier": "standard",
        "levels": ["low", "medium", "high"],
-       "price": {"input": 0.15, "output": 0.6}, "current": false},
+       "price": {"input": 0.15, "output": 0.6}, "vision": false,
+       "current": false},
       {"id": "claude-opus", "tier": "frontier",
        "levels": ["low", "medium", "high", "xhigh", "max"],
        "start_level": "high", "price": {"input": 5.0, "output": 25.0},
-       "current": true},
+       "vision": true, "current": true},
       {"id": "local-model", "levels": [], "current": false}
     ],
     "status": {"model": "claude-opus", "effort": "high", "provider": "work",
@@ -305,6 +307,84 @@ fn start_screen() {
     ],
   );
   check("start", &mut app);
+}
+
+/// The start screen with saved projects and a new project being put
+/// together from two folders, one of them read-only.
+#[test]
+fn start_screen_with_projects() {
+  use chook_gui::projects::SavedProject;
+  let folder =
+    |name: &str, path: &str, writable: bool| chook_protocol::FolderInfo {
+      name: name.into(),
+      path: path.into(),
+      writable,
+    };
+  let mut app = App::choose(
+    Vec2::new(W as f32, H as f32),
+    vec![
+      PathBuf::from("/home/me/projects/calc"),
+      PathBuf::from("/home/me/notes"),
+    ],
+  );
+  app.projects = vec![
+    SavedProject {
+      name: "shop".into(),
+      folders: vec![
+        folder("api", "/home/me/dev/api", true),
+        folder("web", "/srv/www/shop", true),
+        folder("notes", "/home/me/notes", false),
+      ],
+    },
+    SavedProject {
+      name: "thesis".into(),
+      folders: vec![
+        folder("text", "/home/me/thesis", true),
+        folder("data", "/mnt/lab/measurements", false),
+      ],
+    },
+  ];
+  app.new_project = vec![
+    (PathBuf::from("/home/me/dev/calc-core"), false),
+    (PathBuf::from("/home/me/specs"), true),
+  ];
+  app.project_name = "calc".into();
+  app.path_input = "/home/me/dev/calc-ui".into();
+  check("start-projects", &mut app);
+}
+
+/// A session of a saved project with its folders popover open.
+#[test]
+fn the_folders_of_a_project() {
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/dev/api"));
+  app.outbox();
+  let mut init = match init(false) {
+    Incoming::Line(l) => serde_json::from_str::<Value>(&l).unwrap(),
+    other => panic!("{other:?}"),
+  };
+  let folders = json!([
+    {"name": "api", "path": "/home/me/dev/api", "writable": true},
+    {"name": "web", "path": "/srv/www/shop", "writable": true},
+    {"name": "notes", "path": "/home/me/notes", "writable": false}
+  ]);
+  let sandbox = &mut init["result"]["sandbox"];
+  sandbox["root"] = json!("/home/me/dev/api");
+  sandbox["project"] = json!("shop");
+  sandbox["folders"] = folders.clone();
+  init["result"]["status"]["project"] = json!("shop");
+  init["result"]["status"]["folders"] = folders;
+  let started = event(json!({
+    "type": "session_started", "resumed": false, "messages": 0,
+    "notes": ["agent mode · project shop · folders: api (rw) · web (rw) · \
+               notes (ro) · ask · Landlock fully enforced (ABI 7)"]}));
+  app.pump([line(init), started]);
+  app.outbox();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("folders"));
+  app.folder_input = "/home/me/dev/shared-ui".into();
+  assert!(app.click("folder-ro"));
+  check("folders", &mut app);
 }
 
 #[test]
@@ -1073,7 +1153,7 @@ fn the_mode_picker() {
 /// What the glue does for session `id` of `app`: chook runs in `dir`
 /// and answered `initialize`.
 fn start_engine(app: &mut App, id: u64, dir: &Path) {
-  app.session_started(id, dir);
+  app.session_started(id, &chook_gui::projects::Launch::folder(dir));
   app.take_outbox_of(id);
   app.pump_session(id, [init(true), started()]);
   app.take_outbox_of(id);
@@ -1189,4 +1269,132 @@ fn icons_sit_in_the_middle_of_their_buttons() {
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
   let img = render("icon-centring", &mut app).unwrap();
   assert_centred("stop", &img, send);
+}
+
+// Attachments.
+
+/// A small picture made in code: a gradient with a circle.
+fn picture_png(w: u32, h: u32) -> Vec<u8> {
+  let img = image::RgbImage::from_fn(w, h, |x, y| {
+    let (cx, cy) = (w as f32 * 0.6, h as f32 * 0.45);
+    let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+    if d < h as f32 * 0.25 {
+      image::Rgb([240, 200, 60])
+    } else {
+      image::Rgb([
+        (40 + x * 120 / w) as u8,
+        (60 + y * 100 / h) as u8,
+        (140 + (x + y) * 60 / (w + h)) as u8,
+      ])
+    }
+  });
+  let mut out = std::io::Cursor::new(Vec::new());
+  image::DynamicImage::ImageRgb8(img)
+    .write_to(&mut out, image::ImageFormat::Png)
+    .unwrap();
+  out.into_inner()
+}
+
+/// A question with a picture and a text file, a `read_file` of an
+/// image, and two files waiting in the composer.
+fn with_attachments() -> App {
+  let mut app = session(true);
+  let thumb = chook_gui::attach::encode(&picture_png(256, 144));
+  let full = chook_gui::attach::encode(&picture_png(1280, 720));
+  let logo = chook_gui::attach::encode(&picture_png(96, 96));
+  app.pump([
+    event(json!({"type": "user_message",
+      "text": "The chart in the screenshot looks wrong; the notes say why.",
+      "attachments": [
+        {"name": "screenshot.png", "kind": "image", "media_type": "image/png",
+         "size": 412000, "width": 1280, "height": 720, "tokens": 1190,
+         "thumbnail": thumb, "data": full},
+        {"name": "notes.md", "kind": "text", "media_type": "text/plain",
+         "size": 2100, "lines": 48, "tokens": 540}]})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 1})),
+    event(json!({"type": "tool_started", "id": "t1", "tool": "read",
+                 "label": "reading assets/logo.png"})),
+    event(
+      json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+                 "title": "read assets/logo.png", "detail": "image 96×96"}),
+    ),
+    event(
+      json!({"type": "tool_attachments", "id": "t1", "attachments": [
+      {"name": "logo.png", "kind": "image", "media_type": "image/png",
+       "size": 5300, "width": 96, "height": 96, "tokens": 16,
+       "thumbnail": logo}]}),
+    ),
+    event(json!({"type": "tools_finished"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "assistant_delta",
+      "text": "The y axis starts at 40, not 0, so the bars look three times \
+               as different as they are."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "claude-opus", "usage": {"prompt_tokens": 2950,
+      "completion_tokens": 31, "attachment_tokens": 1206,
+      "elapsed_ms": 2100}, "interrupted": false, "added": true,
+      "nothing": false, "retry": false, "max_rounds": 30})),
+  ]);
+  app.attach_bytes("pie.png", picture_png(800, 600));
+  app.attach_bytes("report.csv", b"month,sales\njan,10\nfeb,12\n".to_vec());
+  app.composer = "And this one?".into();
+  app
+}
+
+#[test]
+fn attachments_in_the_conversation_and_the_composer() {
+  let mut app = with_attachments();
+  check("attachments", &mut app);
+}
+
+#[test]
+fn a_picture_opened_larger() {
+  let mut app = with_attachments();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let id = app
+    .shown()
+    .items()
+    .iter()
+    .find(|i| matches!(i.entry, chook_gui::transcript::Entry::User { .. }))
+    .map(|i| i.id)
+    .unwrap();
+  assert!(app.click(&format!("picture:{id}:0")));
+  check("lightbox", &mut app);
+}
+
+#[test]
+fn files_dragged_over_the_window() {
+  let mut app = with_attachments();
+  app.file_drop(gloomy_app::FileDrop::Hovered("/tmp/x.png".into()));
+  check("drop", &mut app);
+}
+
+#[test]
+fn the_larger_editor() {
+  let mut app = session(true);
+  app.attach_bytes("pie.png", picture_png(800, 600));
+  app.composer = "# Review\n\nPlease look at:\n\n- the **chart** in the \
+                  screenshot\n- the `sales` column\n\nand tell me what is \
+                  off."
+    .into();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("editor:open"));
+  check("editor", &mut app);
+}
+
+#[test]
+fn a_model_that_does_not_see_images_asks() {
+  let mut app = with_attachments();
+  app.pump([event(
+    json!({"type": "status_changed", "model": "gpt-oss-120b",
+    "effort": "medium", "provider": "work", "mode": "ask", "tools": true,
+    "busy": false, "helpers": []}),
+  )]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("send"));
+  assert!(app.confirm_blind);
+  check("no-vision", &mut app);
 }

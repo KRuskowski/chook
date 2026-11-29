@@ -45,23 +45,29 @@ use gloomy_core::{
 };
 
 use crate::model::{
-  ApprovalStage, Dialog, Incoming, MODES, Model, Tab, WorkspaceStage,
+  ApprovalStage, Dialog, FolderChange, Incoming, MODES, Model, Tab,
+  WorkspaceStage,
 };
 use crate::motion;
+use crate::projects::{self, Launch, SavedProject};
 use crate::start::Settings;
 pub use crate::start::TabsMode;
 use crate::transcript::{Entry, Transcript};
 use crate::view::memory::MEM_SEARCH_ID;
 use crate::view::{
-  self, APPROVAL_ID, COMPOSER_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
-  MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID, STATUS_ID,
-  WS_FIELD_ID,
+  self, APPROVAL_ID, COMPOSER_ID, FOLDER_ID, HELPER_NAME_ID, LIST_ID,
+  MEM_BODY_ID, MEM_DESC_ID, MEM_NAME_ID, PATH_ID, PROJECT_NAME_ID, REASON_ID,
+  RENAME_ID, STATUS_ID, WS_FIELD_ID,
 };
 
+mod attach;
+mod editor;
 mod instructions;
 mod memory;
 mod sessions;
 
+pub use attach::GlueRequest;
+pub use editor::EditorState;
 pub use memory::MemDrag;
 pub use sessions::TabInfo;
 
@@ -141,8 +147,14 @@ pub struct App {
   pub tooltips: Tooltips,
   /// The right-click menu, while open.
   pub menu: Option<ContextMenu>,
-  /// A folder the user chose; the window glue starts chook there.
-  pub open_request: Option<PathBuf>,
+  /// A folder or project the user chose; the window glue starts chook
+  /// so.
+  pub open_request: Option<Launch>,
+  /// How this session's chook was started (for a restart).
+  pub launch: Option<Launch>,
+  /// The folders popover's path field and its read-only switch.
+  pub folder_input: String,
+  pub folder_read_only: bool,
   /// The user went back to the folder choice; the glue stops chook.
   pub close_request: bool,
   /// The animations. Views read them while building, hence the cell.
@@ -197,9 +209,35 @@ pub struct App {
   confirm_close: Option<u64>,
   /// The sidebar's width when a drag of its edge began, and where.
   sidebar_drag: Option<(f32, f32)>,
+  /// The user's saved projects, for the start screen; the glue lists
+  /// them with chook when `projects_stale` is set.
+  pub projects: Vec<SavedProject>,
+  pub projects_stale: bool,
+  /// `chook project ...` commands for the glue to run: the session that
+  /// asked, the arguments, and what to open when it worked.
+  pub project_ops: Vec<(u64, Vec<String>, Option<Launch>)>,
+  /// The folders of a new project being put together on the start
+  /// screen (path, read-only), and its name.
+  pub new_project: Vec<(PathBuf, bool)>,
+  pub project_name: String,
   /// The text the toasts of a parked session start with, while it takes
   /// in lines.
   toast_prefix: Option<String>,
+  /// Files for the next message: the composer's chips.
+  pub drafts: Vec<crate::attach::Draft>,
+  /// What the window glue is asked to do (a file picker, a screenshot).
+  pub glue: Vec<GlueRequest>,
+  /// A file is dragged over the window.
+  pub drop_hover: bool,
+  /// A picture shown larger: its key among gloomy's pictures, and what
+  /// it is.
+  pub lightbox: Option<(String, String)>,
+  /// Ctrl+G: the larger editor of the message, while open.
+  pub editor: Option<EditorState>,
+  /// The editor's text kept by Esc, with the composer's text then.
+  editor_kept: Option<(String, String)>,
+  /// Images wait for a yes: the model does not see them.
+  pub confirm_blind: bool,
 }
 
 impl App {
@@ -243,6 +281,7 @@ impl App {
       ("ctrl+t", "new-tab"),
       ("ctrl+w", "close-tab"),
       ("ctrl+b", "sidebar"),
+      ("ctrl+g", "editor"),
     ] {
       shortcuts.bind(chord, action).expect("valid chord");
     }
@@ -283,6 +322,9 @@ impl App {
       mem_drag: None,
       mem_layout: None,
       mem_arriving: HashSet::new(),
+      launch: None,
+      folder_input: String::new(),
+      folder_read_only: false,
       mem_name: String::new(),
       mem_desc: String::new(),
       mem_body: String::new(),
@@ -316,6 +358,18 @@ impl App {
       confirm_close: None,
       sidebar_drag: None,
       toast_prefix: None,
+      projects: Vec::new(),
+      projects_stale: true,
+      project_ops: Vec::new(),
+      new_project: Vec::new(),
+      project_name: String::new(),
+      drafts: Vec::new(),
+      glue: Vec::new(),
+      drop_hover: false,
+      lightbox: None,
+      editor: None,
+      editor_kept: None,
+      confirm_blind: false,
     }
   }
 
@@ -401,6 +455,11 @@ impl App {
     if let Some(text) = self.model.composer_refill.take() {
       self.composer = text;
     }
+    if let Some((change, changed)) = self.model.restart.take() {
+      self.popover_anchor = None;
+      self.restart_with_folders(change, changed.restart);
+    }
+    self.refill_files();
     self.instructions_fill();
     // The first helper of the session brings the sidebar out.
     if !self.model.helpers.is_empty() && !self.auto_shown {
@@ -778,7 +837,51 @@ impl App {
     let size = self.size;
     let theme = self.theme.clone();
     let mut layers = Vec::new();
-    if let Some(id) = self.confirm_close {
+    let in_session = self.screen == Screen::Session;
+    if in_session && let Some(layer) = view::attach::drop_layer(self) {
+      layers.push(layer);
+    }
+    if in_session && self.confirm_blind {
+      let model = self
+        .model
+        .status
+        .as_ref()
+        .map(|s| s.model.clone())
+        .unwrap_or_default();
+      let n = self.drafts.iter().filter(|d| d.is_image()).count();
+      let what = if n == 1 {
+        "the image".to_string()
+      } else {
+        format!("the {n} images")
+      };
+      let body = view::confirm(
+        &format!("{}  {model} does not see images", ui_icon::EyeOff),
+        &format!(
+          "Send the message without {what}? Or keep editing and pick a \
+           model that sees images (Ctrl+M)."
+        ),
+        &[
+          ("Keep editing", "blind:keep"),
+          ("Send without", "blind:send"),
+        ],
+        &theme,
+      );
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, 460.0),
+      ));
+    } else if in_session && self.editor.is_some() {
+      let body = view::editor::editor(self);
+      let width = view::editor::width(size);
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, width),
+      ));
+    } else if in_session && self.lightbox.is_some() {
+      layers.push(view::attach::lightbox(self));
+    } else if let Some(id) = self.confirm_close {
       let title = self
         .tabs()
         .into_iter()
@@ -813,6 +916,7 @@ impl App {
     } else if let Some((body, width, placement)) = view::popover(self) {
       let fallback = match &self.model.dialog {
         Some(Dialog::Sessions { .. }) => "sessions",
+        Some(Dialog::Folders) => "folders",
         Some(Dialog::Effort) => "status:effort",
         Some(Dialog::Mode { .. }) => "status:mode",
         _ => "status:model",
@@ -976,7 +1080,10 @@ impl App {
   pub fn modal(&self) -> bool {
     self.confirm_close.is_some()
       || (self.screen == Screen::Session
-        && matches!(self.model.dialog, Some(Dialog::ConfirmDrop(_))))
+        && (matches!(self.model.dialog, Some(Dialog::ConfirmDrop(_)))
+          || self.editor.is_some()
+          || self.lightbox.is_some()
+          || self.confirm_blind))
   }
 
   /// A popover is open: the model, effort, mode or conversations.
@@ -989,6 +1096,7 @@ impl App {
             | Dialog::Effort
             | Dialog::Mode { .. }
             | Dialog::Sessions { .. }
+            | Dialog::Folders
         )
       )
   }
@@ -1033,6 +1141,26 @@ impl App {
       }
       return;
     }
+    if self.screen == Screen::Session {
+      if self.editor.is_some() {
+        self.editor_key(ev, clip);
+        return;
+      }
+      if self.lightbox.is_some() {
+        if matches!(key, Some(Key::Escape | Key::Enter | Key::Space)) {
+          self.lightbox = None;
+        }
+        return;
+      }
+      if self.confirm_blind {
+        match key {
+          Some(Key::Escape) => self.blind_answer(false),
+          Some(Key::Enter) => self.blind_answer(true),
+          _ => {}
+        }
+        return;
+      }
+    }
     if let Screen::Choose { .. } = self.screen {
       // The tabs' keys work here too: back to another session.
       if let Some(action) = self.shortcuts.action_for(ev)
@@ -1042,7 +1170,16 @@ impl App {
         self.shortcut(&action);
         return;
       }
-      self.interaction.focused_id = Some(PATH_ID.into());
+      // Tab completes the folder being typed.
+      if key == Some(Key::Tab) && !self.focus_is(PROJECT_NAME_ID) {
+        if let Some(done) = projects::complete_dir(&self.path_input) {
+          self.path_input = done;
+        }
+        return;
+      }
+      if !self.focus_is(PROJECT_NAME_ID) || self.new_project.is_empty() {
+        self.interaction.focused_id = Some(PATH_ID.into());
+      }
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
       self.text_events();
       return;
@@ -1132,6 +1269,13 @@ impl App {
     }
     if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string) {
       self.shortcut(&action);
+      return;
+    }
+    // Ctrl+V with a picture or files on the clipboard attaches them.
+    if paste_chord(ev)
+      && (self.focus_is(COMPOSER_ID) || self.interaction.focused_id.is_none())
+      && self.paste_files(clip)
+    {
       return;
     }
     let used =
@@ -1247,6 +1391,13 @@ impl App {
           _ => {}
         }
       }
+      Some(Dialog::Folders) => {
+        if let Some(o) = self.overlay.as_mut() {
+          self.interaction.focused_id = Some(FOLDER_ID.into());
+          handle_input_event(o, &mut self.interaction, ev, clip);
+          self.text_events();
+        }
+      }
       Some(Dialog::Sessions { .. }) => {
         let renaming = self.focus_is(RENAME_ID);
         match key {
@@ -1322,6 +1473,7 @@ impl App {
         self.model.open_workspaces();
       }
       "sidebar" => self.toggle_sidebar(),
+      "editor" => self.open_editor(),
       "mode" => self.model.cycle_mode(),
       // Several sessions: the tabs; one: its agents.
       "next-tab" if self.sessions.len() > 1 => self.cycle_session(true),
@@ -1456,6 +1608,9 @@ impl App {
     for e in self.interaction.drain_text_events() {
       match e {
         TextEvent::Changed { id, text } => match id.as_str() {
+          // The field empties itself on Enter; while images wait for a
+          // yes, the message stays.
+          COMPOSER_ID if self.confirm_blind => {}
           COMPOSER_ID => self.composer = text,
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
@@ -1465,7 +1620,14 @@ impl App {
           }
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
+          FOLDER_ID => self.folder_input = text,
+          PROJECT_NAME_ID => self.project_name = text,
           view::instructions::INSTR_ID => self.instr_text = text,
+          view::editor::EDITOR_ID => {
+            if let Some(e) = &mut self.editor {
+              e.text = text;
+            }
+          }
           _ => {}
         },
         TextEvent::Submitted { id, text } => match id.as_str() {
@@ -1500,12 +1662,7 @@ impl App {
   }
 
   fn send(&mut self, text: String) {
-    if self.model.submit(&text) {
-      self.composer.clear();
-    } else {
-      // Not sent (empty, or not connected): keep it.
-      self.composer = text;
-    }
+    self.send_with_files(text);
   }
 
   /// What the button of the input row does now: `send`, or `cancel`
@@ -1569,10 +1726,128 @@ impl App {
   pub fn open(&mut self, dir: &Path) {
     let dir = expand_home(dir);
     if dir.is_dir() {
-      self.open_request = Some(dir);
-    } else if let Screen::Choose { error, .. } = &mut self.screen {
-      *error = Some(format!("not a folder: {}", dir.display()));
+      self.open_request = Some(Launch::folder(&dir));
+    } else {
+      self.choose_error(format!("not a folder: {}", dir.display()));
     }
+  }
+
+  /// Shows `why` on the start screen.
+  fn choose_error(&mut self, why: String) {
+    if let Screen::Choose { error, .. } = &mut self.screen {
+      *error = Some(why);
+    }
+  }
+
+  /// Asks the glue to open the saved project at `i` of the list.
+  pub fn open_project(&mut self, i: usize) {
+    let Some(p) = self.projects.get(i) else {
+      return;
+    };
+    match p.first_dir() {
+      Some(dir) => self.open_request = Some(Launch::project(&p.name, &dir)),
+      None => self.choose_error(format!("project {} has no folder", p.name)),
+    }
+  }
+
+  /// The typed path joins the new project's folders.
+  fn pick_for_project(&mut self) {
+    let typed = self.path_input.trim().to_string();
+    if typed.is_empty() {
+      self.choose_error("type a folder first, then add it".into());
+      return;
+    }
+    let dir = expand_home(Path::new(&typed));
+    if !dir.is_dir() {
+      self.choose_error(format!("not a folder: {}", dir.display()));
+      return;
+    }
+    if self.new_project.iter().any(|(d, _)| *d == dir) {
+      self.choose_error(format!("{} is in the list already", dir.display()));
+      return;
+    }
+    self.new_project.push((dir, false));
+    self.path_input.clear();
+    if let Screen::Choose { error, .. } = &mut self.screen {
+      *error = None;
+    }
+  }
+
+  /// Makes the new project with chook and opens it.
+  fn create_project(&mut self) {
+    let name = self.project_name.trim().to_string();
+    if self.new_project.is_empty() {
+      self.choose_error("add a folder to the project first".into());
+      return;
+    }
+    if name.is_empty() {
+      self.choose_error("give the project a name".into());
+      return;
+    }
+    let args = projects::new_project_args(&name, &self.new_project);
+    let first = self.new_project[0].0.clone();
+    let then = Launch::project(&name, &first);
+    self.project_ops.push((self.session_id, args, Some(then)));
+    self.new_project.clear();
+    self.project_name.clear();
+    self.projects_stale = true;
+  }
+
+  /// A `chook project` command of this session failed.
+  pub fn project_failed(&mut self, why: String) {
+    if matches!(self.screen, Screen::Choose { .. }) {
+      self.choose_error(why);
+    } else {
+      self.toasts.push(
+        format!("{}  {why}", ui_icon::TriangleAlert),
+        ToastKind::Warning,
+        8.0,
+      );
+    }
+  }
+
+  /// Adds the folders popover's path to the session.
+  fn add_folder(&mut self) {
+    let typed = self.folder_input.trim().to_string();
+    if typed.is_empty() {
+      return;
+    }
+    let path = expand_home(Path::new(&typed));
+    let path = std::path::absolute(&path).unwrap_or(path);
+    if self
+      .model
+      .folders_add(&path.to_string_lossy(), self.folder_read_only)
+    {
+      self.folder_input.clear();
+      self.folder_read_only = false;
+    }
+  }
+
+  /// The engine accepted a change of folders: save it to the project,
+  /// when the session is one, and start chook again with it.
+  fn restart_with_folders(&mut self, change: FolderChange, restart: String) {
+    let launch = self
+      .launch
+      .clone()
+      .or_else(|| self.dir.as_deref().map(Launch::folder));
+    let Some(launch) = launch else {
+      return;
+    };
+    if let Some(name) = launch.project_name().map(str::to_string) {
+      let args = match change {
+        FolderChange::Add(path, read_only) => {
+          let mut a = vec!["add".to_string(), name, path];
+          if read_only {
+            a.push("--read-only".into());
+          }
+          a
+        }
+        FolderChange::Remove(folder) => vec!["rm".to_string(), name, folder],
+      };
+      self.project_ops.push((self.session_id, args, None));
+      self.projects_stale = true;
+    }
+    self.open_request = Some(launch.restarted(&restart));
   }
 
   /// A click on something that reported `action`. Returns whether it
@@ -1596,10 +1871,29 @@ impl App {
       return true;
     }
     match (verb, arg) {
+      ("modal", "scrim") if self.editor.is_some() => {
+        self.close_editor(false, false)
+      }
+      ("modal", "scrim") if self.lightbox.is_some() => self.lightbox = None,
+      ("modal", "scrim") if self.confirm_blind => self.blind_answer(false),
       ("modal", "scrim") => {
         self.confirm_close = None;
         self.model.close_dialog();
       }
+      ("attach", "pick") => self.glue.push(GlueRequest::PickFiles),
+      ("attach", "screenshot") => {
+        self.glue.push(GlueRequest::Screenshot { area: true })
+      }
+      ("detach", i) => self.detach(arg_index(i)),
+      ("picture", rest) => self.open_picture(rest),
+      ("lightbox", _) => self.lightbox = None,
+      ("blind", "send") => self.blind_answer(true),
+      ("blind", "keep") => self.blind_answer(false),
+      ("editor", "open") => self.open_editor(),
+      ("editor", "apply") => self.close_editor(true, false),
+      ("editor", "send") => self.close_editor(true, true),
+      ("editor", "close") => self.close_editor(false, false),
+      ("editor", "preview") => self.editor_preview(),
       ("modal", "card") => {}
       _ if action == POPOVER_DISMISS_ACTION => self.close_popover(),
       _ if action == POPOVER_CARD_ACTION => {}
@@ -1820,7 +2114,45 @@ impl App {
         }
       }
       ("choose", _) => self.close_request = true,
-      ("reopen", _) => self.open_request = self.dir.clone(),
+      ("reopen", _) => {
+        self.open_request = self
+          .launch
+          .clone()
+          .or_else(|| self.dir.as_deref().map(Launch::folder));
+      }
+      ("project", i) => self.open_project(arg_index(i)),
+      ("project-pick", _) => self.pick_for_project(),
+      ("project-unpick", i) => {
+        let i = arg_index(i);
+        if i < self.new_project.len() {
+          self.new_project.remove(i);
+        }
+      }
+      ("project-ro", i) => {
+        if let Some(f) = self.new_project.get_mut(arg_index(i)) {
+          f.1 = !f.1;
+        }
+      }
+      ("project-create", _) => self.create_project(),
+      ("project-open", _) => {
+        if let Some(l) = Launch::folders(&self.new_project) {
+          self.new_project.clear();
+          self.open_request = Some(l);
+        }
+      }
+      ("folders", _) => self.open_popover("folders", |m| m.open_folders()),
+      ("folder-add", _) => self.add_folder(),
+      ("folder-ro", _) => self.folder_read_only = !self.folder_read_only,
+      ("folder-remove", i) => {
+        let name = self
+          .model
+          .folders()
+          .get(arg_index(i))
+          .map(|f| f.name.clone());
+        if let Some(name) = name {
+          self.model.folders_remove(&name);
+        }
+      }
       ("recent", i) => {
         let dir = match &self.screen {
           Screen::Choose { recent, .. } => recent.get(arg_index(i)).cloned(),
@@ -2030,6 +2362,14 @@ impl App {
 /// The tooltips of the buttons that are always there. Keys show as
 /// keycaps.
 fn static_tooltips() -> Tooltips {
+  let mut t = static_tooltips_base();
+  for (action, tip) in view::attach::tooltips() {
+    t.set(action, tip);
+  }
+  t
+}
+
+fn static_tooltips_base() -> Tooltips {
   let mut t = Tooltips::new();
   for (action, text) in [
     ("send", "Send (<kbd>Enter</kbd>)"),
@@ -2267,6 +2607,20 @@ fn plain_key(ev: &InputEvent) -> Option<Key> {
   }
 }
 
+/// Ctrl+V (Cmd+V on macOS).
+fn paste_chord(ev: &InputEvent) -> bool {
+  match ev {
+    InputEvent::Key {
+      key: Key::Character(c),
+      mods,
+      ..
+    } => {
+      mods.command() && !mods.alt && !mods.shift && c.eq_ignore_ascii_case("v")
+    }
+    _ => false,
+  }
+}
+
 /// True for key presses that type text.
 fn typing(ev: &InputEvent) -> bool {
   match ev {
@@ -2304,3 +2658,5 @@ fn expand_home(p: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_attach;

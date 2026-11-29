@@ -5,8 +5,9 @@
 //! DIR | fetch-model` still work.
 //!
 //! The project is the one of the current folder, as a chat started there
-//! sees it (`--project DIR` picks another; `--all-projects` lists and
-//! searches every layer). Output is plain text, coloured only on a
+//! sees it (`--project DIR` picks another, `--project NAME` a saved
+//! project of several folders; `--all-projects` lists and searches every
+//! layer). Output is plain text, coloured only on a
 //! terminal; without a terminal every fact is one tab-separated line, and
 //! `--json` prints the shapes of the `memory/*` protocol methods.
 //!
@@ -84,8 +85,9 @@ struct MemoryCli {
 
 #[derive(Debug, Clone, Default, Args)]
 struct Scope {
-  /// The project folder whose memory to use (default: this folder).
-  #[arg(long, global = true, value_name = "DIR")]
+  /// The project whose memory to use: a folder, or the name of a saved
+  /// project of several folders (default: this folder).
+  #[arg(long, global = true, value_name = "DIR|NAME")]
   project: Option<PathBuf>,
   /// Every layer of every project (list, search, stats).
   #[arg(long, global = true)]
@@ -435,15 +437,7 @@ fn run_cmd(
   ask: &mut dyn Ask,
 ) -> Result<String> {
   let root = match &scope.project {
-    Some(p) => {
-      let p = if p.is_absolute() {
-        p.clone()
-      } else {
-        cwd.join(p)
-      };
-      chook_core::paths::canonical(&p)
-        .with_context(|| format!("cannot find {}", p.display()))?
-    }
+    Some(p) => project_root(p, cwd)?,
     None => chook_core::paths::canonical(cwd).unwrap_or_else(|_| cwd.into()),
   };
   let t = Target {
@@ -604,6 +598,39 @@ fn run_cmd(
     }
     Cmd::FetchModel => fetch_model(dir),
   }
+}
+
+/// The folder of `--project`: a folder, or the name of a saved project of
+/// several folders (`chook project`), whose memory is kept under its name
+/// (its first folder stands for it, as in its sessions).
+fn project_root(given: &Path, cwd: &Path) -> Result<PathBuf> {
+  let path = if given.is_absolute() {
+    given.to_path_buf()
+  } else {
+    cwd.join(given)
+  };
+  if path.is_dir() {
+    return chook_core::paths::canonical(&path)
+      .with_context(|| format!("cannot find {}", path.display()));
+  }
+  let name = given.to_string_lossy();
+  let dir = chook_core::projects::projects_dir()
+    .context("this system has no config folder")?;
+  let project = chook_core::projects::load(&dir, &name).with_context(|| {
+    format!(
+      "{} is neither a folder nor a saved project",
+      given.display()
+    )
+  })?;
+  let primary = project
+    .folders
+    .primary()
+    .map(|f| f.path.clone())
+    .with_context(|| format!("project `{name}` has no folder"))?;
+  let primary = chook_core::paths::canonical(&primary)
+    .with_context(|| format!("cannot find {}", primary.display()))?;
+  chook_core::projects::register_named(&primary, &name);
+  Ok(primary)
 }
 
 /// Moves facts one layer wider (`promote`) or narrower, or to `to`.

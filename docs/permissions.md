@@ -74,7 +74,7 @@ A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it.
 
 Path globs:
 
-- are relative to the project folder: `src/main.rs`, `src/**`, `docs/*.md`;
+- are relative to the project folder: `src/main.rs`, `src/**`, `docs/*.md`; in a project of several folders they start with the folder's name: `edit:api/**`, `read:notes/private/**` ([projects.md](projects.md#permissions));
 - or absolute, for the extra folders of `[sandbox]`: `/srv/data/**`, or `~/notes/**` below your home folder;
 - `*` and `?` stay within one folder name, `**` spans any number of folders (`docs/**/*.md` also matches `docs/a.md`), and `[abc]` and `{a,b}` work as usual;
 - a glob that matches a folder also covers everything inside it: `read:secrets` keeps the model out of `secrets/` entirely;
@@ -165,13 +165,17 @@ landlock = true            # false: chook's own path checks only (like --no-lock
 appcontainer = true        # the same on Windows
 extra_read = ["~/notes"]   # more folders the model may read
 extra_write = ["~/scratch"] # more folders it may read and change
-exec = ["editor"]          # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces); [] neither
+exec = ["editor", "screenshot"]  # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces), "screenshot" (/screenshot); [] none
 network = "provider"       # or "any"
 ```
 
 ### Path checks (every system)
 
 Every path the model sends is resolved first: relative paths are joined to the project folder, `..` is resolved, symbolic links are followed, and the result must lie inside the project folder or one of the extra folders. Files that look like secrets (`.env`, private keys, credential files) are refused unless you start chook with `--allow-secrets`, and nothing inside `.git` is changed. chook's own files are always out of reach, even when they lie inside the folder (for example when you start chook in your home folder): the config file, the stored keys and chook's data folder with the audit log and the memory.
+
+### Folders of a project
+
+A project of several folders ([projects.md](projects.md)) is checked the same way, folder by folder: a path's first part names the folder, `..` cannot climb above the folders, a link from one folder into another counts as the folder it leads into, and a read-only folder refuses every change. Landlock and the AppContainer grant each folder read-write or read-only, as the project says. The folders come from your own config folder (a saved project) or the command line, never from a project's own config; each folder's `.chook/config.toml` can only tighten, and its path rules apply to that folder. Folders added while chook runs (`/add-dir`) start the session again, since the kernel lock cannot be widened.
 
 ### Extra folders
 
@@ -226,6 +230,8 @@ A locked chook cannot write its config folder or start programs. So that this do
 | `run_editor` | Ctrl+G: writes your text to a temporary file, runs your `$VISUAL` / `$EDITOR` (else `vi`) on your terminal, and returns the edited text. chook gives the terminal free while it runs. | only when `[sandbox] exec` lists `editor`; the editor is your own setting, the text only goes into the file |
 | `save_login` | `/login`: keeps the key in the system keyring or the key file, and writes the provider's address, model and the default to your config file | provider and model names, `http(s)` address, a key without control characters; writes only your config file and key store |
 | `add_rule` | `p` at a prompt: appends the rule to your config file | the class, policy and glob are checked like any rule; no `..`; writes only your config file |
+| `screenshot` | `/screenshot`: a screenshot you take; your desktop asks what (the desktop portal, else `grim`/`slurp` or `maim`; the snipping overlay on Windows) | only when `[sandbox] exec` lists `screenshot`; only ever sent for your `/screenshot`, never for the model, which has no tool for it |
+| `read_file` | a file you attached from outside the project (`@~/Downloads/x.png`, `/attach`, `-a`), after you said yes | an absolute path to a plain file of at most 32 MB that is an image, a PDF or text; never one that looks like it holds secrets (`.env`, keys, the folders of SSH, GnuPG and cloud tools) nor chook's own config, keys and data |
 
 It also runs git and the [helper agents](subagents.md), in a git repository. The supervisor never runs a shell or a command made from the model's text, accepts nothing but these fixed requests, and finds your config file and key store itself; the locked chook cannot point it anywhere else.
 

@@ -12,8 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chook_gui::app::App;
+use chook_gui::app::{App, GlueRequest};
 use chook_gui::hub::Hub;
+use chook_gui::projects::{self, Launch};
 use chook_gui::rpc::{Connection, Wake};
 use chook_gui::start::{self, Args};
 use gloomy_app::GloomyApp;
@@ -26,6 +27,39 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 const WIDTH: u32 = 1100;
 const HEIGHT: u32 = 780;
 
+/// What a job of the glue (a file picker, a screenshot) came to.
+enum Done {
+  Files(Vec<PathBuf>),
+  /// A screenshot: the PNG, None when the user cancelled.
+  Screenshot(Result<Option<Vec<u8>>, String>),
+}
+
+/// Takes a screenshot through `chook __screenshot`, which asks the
+/// desktop (its portal, grim, maim, the snipping overlay).
+fn screenshot(chook: &Path, area: bool) -> Result<Option<Vec<u8>>, String> {
+  let mut cmd = std::process::Command::new(chook);
+  cmd.arg("__screenshot");
+  if area {
+    cmd.arg("--area");
+  }
+  let out = cmd
+    .stdin(std::process::Stdio::null())
+    .output()
+    .map_err(|e| format!("cannot start {}: {e}", chook.display()))?;
+  match out.status.code() {
+    Some(0) if !out.stdout.is_empty() => Ok(Some(out.stdout)),
+    Some(3) => Ok(None),
+    _ => {
+      let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+      Err(if why.is_empty() {
+        "the screenshot failed".to_string()
+      } else {
+        format!("no screenshot: {why}")
+      })
+    }
+  }
+}
+
 /// Everything the window callbacks share.
 struct State {
   app: App,
@@ -37,6 +71,9 @@ struct State {
   mods: winit::keyboard::ModifiersState,
   started: Instant,
   wake: Wake,
+  /// The glue's jobs report here.
+  done_tx: std::sync::mpsc::Sender<Done>,
+  done_rx: std::sync::mpsc::Receiver<Done>,
 }
 
 impl State {
@@ -58,19 +95,31 @@ impl State {
       wake,
       ..
     } = self;
-    let mut spawn = |dir: &Path| -> Result<Connection, String> {
-      let Some(chook) = start::find_chook(args.chook.as_deref()) else {
-        return Err(match &args.chook {
+    let find = || {
+      start::find_chook(args.chook.as_deref()).ok_or_else(|| {
+        match &args.chook {
           Some(p) => format!("no chook program at {}", p.display()),
-          None => "chook was not found next to chook-gui or on PATH; \
-                   pass --chook PATH"
+          None => "chook was not found next to chook-gui or on PATH; pass \
+                 --chook PATH"
             .to_string(),
-        });
-      };
-      Connection::spawn(&chook, dir, &args.serve_args, wake.clone())
+        }
+      })
+    };
+    let mut spawn = |launch: &Launch| -> Result<Connection, String> {
+      let chook = find()?;
+      Connection::spawn(&chook, launch, &args.serve_args, wake.clone())
         .map_err(|e| format!("cannot start {}: {e}", chook.display()))
     };
-    let opened = hub.exchange(app, &mut spawn);
+    let mut project = |a: &[String]| -> Result<String, String> {
+      projects::project_command(&find()?, a)
+    };
+    let opened = hub.exchange(app, &mut spawn, &mut project);
+    // The saved projects, for the start screen: listed by chook itself.
+    if std::mem::take(&mut app.projects_stale)
+      && let Ok(chook) = find()
+    {
+      app.projects = projects::list_projects(&chook);
+    }
     if let Some(file) = &self.recent_file
       && !opened.is_empty()
     {
@@ -85,6 +134,58 @@ impl State {
       && let Some(file) = &self.settings_file
     {
       let _ = start::save_settings(file, &self.app.settings);
+    }
+    self.jobs();
+  }
+
+  /// Starts what the app asked the glue for, each on a thread of its
+  /// own (the dialogs block), and hands back what finished.
+  fn jobs(&mut self) {
+    for req in std::mem::take(&mut self.app.glue) {
+      let tx = self.done_tx.clone();
+      let wake = self.wake.clone();
+      match req {
+        GlueRequest::PickFiles => {
+          std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+              .set_title("Attach files to the message")
+              .pick_files()
+              .unwrap_or_default();
+            let _ = tx.send(Done::Files(files));
+            wake();
+          });
+        }
+        GlueRequest::Screenshot { area } => {
+          let Some(chook) = start::find_chook(self.args.chook.as_deref())
+          else {
+            self
+              .app
+              .glue_failed("chook was not found, so no screenshot");
+            continue;
+          };
+          std::thread::spawn(move || {
+            let _ = tx.send(Done::Screenshot(screenshot(&chook, area)));
+            wake();
+          });
+        }
+      }
+    }
+    while let Ok(done) = self.done_rx.try_recv() {
+      match done {
+        Done::Files(files) => self.app.attach_files(&files),
+        Done::Screenshot(Ok(Some(png))) => {
+          let name = format!(
+            "screenshot-{}.png",
+            std::time::SystemTime::now()
+              .duration_since(std::time::UNIX_EPOCH)
+              .map(|d| d.as_secs())
+              .unwrap_or(0)
+          );
+          self.app.attach_bytes(&name, png);
+        }
+        Done::Screenshot(Ok(None)) => {}
+        Done::Screenshot(Err(why)) => self.app.glue_failed(&why),
+      }
     }
   }
 }
@@ -142,8 +243,9 @@ fn run(args: Args) -> anyhow::Result<()> {
   }
   if let Some(dir) = dir {
     let dir = std::path::absolute(&dir).unwrap_or(dir);
-    app.open_request = Some(dir);
+    app.open_request = Some(Launch::folder(&dir));
   }
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
   let state = Rc::new(RefCell::new(State {
     app,
     hub: Hub::new(),
@@ -154,11 +256,14 @@ fn run(args: Args) -> anyhow::Result<()> {
     mods: Default::default(),
     started: Instant::now(),
     wake,
+    done_tx,
+    done_rx,
   }));
   state.borrow_mut().exchange();
 
   let s = |st: &Rc<RefCell<State>>| st.clone();
-  let (s1, s2, s3, s4, s5, s6, s7) = (
+  let (s1, s2, s3, s4, s5, s6, s7, s8) = (
+    s(&state),
     s(&state),
     s(&state),
     s(&state),
@@ -267,6 +372,12 @@ fn run(args: Args) -> anyhow::Result<()> {
         _ => return,
       }
       st.exchange();
+    })
+    .on_file_drop(move |win, drop| {
+      let mut st = s8.borrow_mut();
+      st.app.file_drop(drop);
+      st.exchange();
+      win.window.request_redraw();
     })
     .on_scroll(move |_, delta, _| {
       let mut st = s7.borrow_mut();

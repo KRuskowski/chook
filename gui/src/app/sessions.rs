@@ -31,6 +31,11 @@ pub(crate) struct Parked {
   mem_body: String,
   ws_text: String,
   instr_text: String,
+  drafts: Vec<crate::attach::Draft>,
+  editor: Option<super::EditorState>,
+  editor_kept: Option<(String, String)>,
+  confirm_blind: bool,
+  lightbox: Option<(String, String)>,
   popover_anchor: Option<String>,
   asked: Option<(u64, Option<String>)>,
   active_card: Option<(Tab, u64)>,
@@ -42,7 +47,10 @@ pub(crate) struct Parked {
   resume_after_start: bool,
   auto_shown: bool,
   alerted: Option<(u64, Option<String>)>,
-  open_request: Option<PathBuf>,
+  open_request: Option<Launch>,
+  launch: Option<Launch>,
+  folder_input: String,
+  folder_read_only: bool,
   close_request: bool,
   focused: Option<String>,
 }
@@ -71,6 +79,11 @@ impl Parked {
       mem_body: String::new(),
       ws_text: String::new(),
       instr_text: String::new(),
+      drafts: Vec::new(),
+      editor: None,
+      editor_kept: None,
+      confirm_blind: false,
+      lightbox: None,
       popover_anchor: None,
       asked: None,
       active_card: None,
@@ -83,6 +96,9 @@ impl Parked {
       auto_shown: false,
       alerted: None,
       open_request: None,
+      launch: None,
+      folder_input: String::new(),
+      folder_read_only: false,
       close_request: false,
       focused: Some(focused.into()),
     }
@@ -137,6 +153,11 @@ impl App {
     swap(&mut self.mem_body, &mut p.mem_body);
     swap(&mut self.ws_text, &mut p.ws_text);
     swap(&mut self.instr_text, &mut p.instr_text);
+    swap(&mut self.drafts, &mut p.drafts);
+    swap(&mut self.editor, &mut p.editor);
+    swap(&mut self.editor_kept, &mut p.editor_kept);
+    swap(&mut self.confirm_blind, &mut p.confirm_blind);
+    swap(&mut self.lightbox, &mut p.lightbox);
     swap(&mut self.popover_anchor, &mut p.popover_anchor);
     swap(&mut self.asked, &mut p.asked);
     swap(&mut self.active_card, &mut p.active_card);
@@ -149,6 +170,9 @@ impl App {
     swap(&mut self.auto_shown, &mut p.auto_shown);
     swap(&mut self.alerted, &mut p.alerted);
     swap(&mut self.open_request, &mut p.open_request);
+    swap(&mut self.launch, &mut p.launch);
+    swap(&mut self.folder_input, &mut p.folder_input);
+    swap(&mut self.folder_read_only, &mut p.folder_read_only);
     swap(&mut self.close_request, &mut p.close_request);
     swap(&mut self.interaction.focused_id, &mut p.focused);
   }
@@ -429,16 +453,22 @@ impl App {
       .unwrap_or_default()
   }
 
-  /// Takes the folders sessions asked to start chook in.
-  pub fn take_open_requests(&mut self) -> Vec<(u64, PathBuf)> {
+  /// Takes the folders and projects sessions asked to start chook in.
+  pub fn take_open_requests(&mut self) -> Vec<(u64, Launch)> {
     let mut out = Vec::new();
     for id in self.session_ids() {
-      if let Some(Some(dir)) = self.with_session(id, |a| a.open_request.take())
-      {
-        out.push((id, dir));
+      if let Some(Some(l)) = self.with_session(id, |a| a.open_request.take()) {
+        out.push((id, l));
       }
     }
     out
+  }
+
+  /// Takes the `chook project` commands the sessions asked for.
+  pub fn take_project_ops(
+    &mut self,
+  ) -> Vec<(u64, Vec<String>, Option<Launch>)> {
+    std::mem::take(&mut self.project_ops)
   }
 
   /// Takes the sessions that went back to the folder choice (their
@@ -462,12 +492,14 @@ impl App {
     std::mem::take(&mut self.closed)
   }
 
-  /// Session `id` runs chook in `dir` now.
-  pub fn session_started(&mut self, id: u64, dir: &Path) {
+  /// Session `id` runs chook as `launch` says now.
+  pub fn session_started(&mut self, id: u64, launch: &Launch) {
     self.with_session(id, |a| {
       let resume = a.resume_after_start;
-      a.start_session(dir);
+      a.start_session(&launch.dir);
       a.resume_after_start = resume;
+      // With a restart's folders: "Restart chook" brings them back.
+      a.launch = Some(launch.clone());
     });
   }
 

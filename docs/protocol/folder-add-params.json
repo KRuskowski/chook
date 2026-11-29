@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Params of `folders/add`.",
+  "properties": {
+    "name": {
+      "default": null,
+      "description": "What the model calls it; default: the folder's own name, made\nunique.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "description": "An absolute path.",
+      "type": "string"
+    },
+    "read_only": {
+      "default": false,
+      "description": "The model may only read it.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "title": "FolderAddParams",
+  "type": "object"
+}

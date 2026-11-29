@@ -1,0 +1,317 @@
+use super::*;
+
+struct Dirs {
+  _tmp: tempfile::TempDir,
+  base: PathBuf,
+  projects: PathBuf,
+  guard: Guard,
+}
+
+/// A home folder with `dev/api`, `dev/web` and `notes`, and chook's
+/// config folder in it.
+fn dirs() -> Dirs {
+  let tmp = tempfile::tempdir().unwrap();
+  let base = crate::paths::canonical(tmp.path()).unwrap();
+  for d in [
+    "home/dev/api/src",
+    "home/dev/web",
+    "home/notes",
+    "home/.cfg/projects",
+  ] {
+    std::fs::create_dir_all(base.join(d)).unwrap();
+  }
+  std::fs::write(base.join("home/.cfg/config.toml"), "").unwrap();
+  let cfg = base.join("home/.cfg");
+  let guard = Guard {
+    home: Some(base.join("home")),
+    own: vec![cfg.join("config.toml"), cfg.join("keys"), cfg.join(DIR)],
+  };
+  Dirs {
+    projects: cfg.join(DIR),
+    base,
+    _tmp: tmp,
+    guard,
+  }
+}
+
+fn folder(name: &str, path: &Path, access: FolderAccess) -> Folder {
+  Folder {
+    name: name.into(),
+    path: path.to_path_buf(),
+    access,
+  }
+}
+
+#[test]
+fn a_project_file_names_its_folders() {
+  let d = dirs();
+  let api = d.base.join("home/dev/api");
+  let notes = d.base.join("home/notes");
+  let text = format!(
+    "folders = [\n  {{ path = \"{}\", name = \"backend\" }},\n  {{ path = \
+     \"{}\", access = \"read\" }},\n]\nmodel = \"m-1\"\nmode = \"ask\"\n\
+     order = [\"backend\"]\n",
+    api.display(),
+    notes.display()
+  );
+  let p = parse("stack", Path::new("stack.toml"), &text).unwrap();
+  assert_eq!(p.folders.project.as_deref(), Some("stack"));
+  assert_eq!(
+    p.folders.list,
+    [
+      folder("backend", &api, FolderAccess::Write),
+      folder("notes", &notes, FolderAccess::Read),
+    ]
+  );
+  assert_eq!(p.model.as_deref(), Some("m-1"));
+  assert_eq!(p.mode, Some(Mode::Ask));
+  assert_eq!(p.order, ["backend"]);
+  assert_eq!(p.folders.summary(), "backend (rw) · notes (ro)");
+  // Also as an array of tables.
+  let text = format!("[[folders]]\npath = \"{}\"\n", api.display());
+  let p = parse("one", Path::new("one.toml"), &text).unwrap();
+  assert_eq!(p.folders.list[0].name, "api");
+}
+
+#[test]
+fn bad_project_files_say_what_is_wrong() {
+  let e = |text: &str| {
+    parse("p", Path::new("p.toml"), text)
+      .unwrap_err()
+      .to_string()
+  };
+  assert!(e("").contains("names no folder"), "{}", e(""));
+  assert!(e("folders = [{ path = \"rel/x\" }]").contains("absolute path"));
+  let two = "folders = [{ path = \"/a/x\" }, { path = \"/b/x\" }]";
+  assert!(e(two).contains("give one a `name`"), "{}", e(two));
+  let named = "folders = [{ path = \"/a/x\", name = \"y\" }, { path = \
+               \"/b/x\", name = \"Y\" }]";
+  assert!(e(named).contains("two folders are called"), "{}", e(named));
+  let slash = "folders = [{ path = \"/a/x\", name = \"a/b\" }]";
+  assert!(e(slash).contains("not a valid folder name"), "{}", e(slash));
+  let dots = "folders = [{ path = \"/a/x\", name = \"..\" }]";
+  assert!(e(dots).contains("not a valid folder name"), "{}", e(dots));
+  let order = "folders = [{ path = \"/a/x\" }]\norder = [\"web\"]";
+  assert!(e(order).contains("not one of the folders"), "{}", e(order));
+  let unknown = "folders = [{ path = \"/a/x\" }]\nextra_write = [\"/\"]";
+  assert!(e(unknown).contains("line 2"), "{}", e(unknown));
+  let access = "folders = [{ path = \"/a/x\", access = \"all\" }]";
+  assert!(e(access).contains("line 1"), "{}", e(access));
+}
+
+#[test]
+fn folders_are_checked_like_extra_folders() {
+  let d = dirs();
+  let home = d.base.join("home");
+  let api = home.join("dev/api");
+  let check = |list: Vec<Folder>| {
+    Folders {
+      project: Some("p".into()),
+      list,
+    }
+    .checked(&d.guard, false)
+  };
+  let err = |list: Vec<Folder>| check(list).unwrap_err().to_string();
+  let w = FolderAccess::Write;
+  assert!(
+    err(vec![folder("x", &home.join("nope"), w)]).contains("cannot be used")
+  );
+  assert!(err(vec![folder("x", Path::new("/"), w)]).contains("file system"));
+  assert!(err(vec![folder("x", &home, w)]).contains("whole home folder"));
+  let e = err(vec![folder("x", &home.join(".cfg"), w)]);
+  assert!(e.contains("chook's own config"), "{e}");
+  let e = err(vec![folder("x", &home.join(".cfg/projects"), w)]);
+  assert!(e.contains("chook's own config"), "{e}");
+  let e = err(vec![folder("a", &api, w), folder("s", &api.join("src"), w)]);
+  assert!(e.contains("overlap"), "{e}");
+  let e = err(vec![folder("a", &api, w), folder("b", &api, w)]);
+  assert!(e.contains("overlap"), "{e}");
+  let e = err(vec![
+    folder("a", &api, w),
+    folder("A", &home.join("dev/web"), w),
+  ]);
+  assert!(e.contains("two folders are called"), "{e}");
+  // A link to a folder counts as that folder.
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(&api, home.join("api-link")).unwrap();
+    let e = err(vec![
+      folder("a", &api, w),
+      folder("b", &home.join("api-link"), w),
+    ]);
+    assert!(e.contains("overlap"), "{e}");
+  }
+  let ok = check(vec![
+    folder("api", &api, w),
+    folder("notes", &home.join("notes"), FolderAccess::Read),
+  ])
+  .unwrap();
+  assert!(ok.multi());
+  // The folder an ad hoc session started in only has to exist, as
+  // without other folders.
+  let adhoc = Folders {
+    project: None,
+    list: vec![
+      folder("home", &home, w),
+      folder("api", &d.base.join("x"), w),
+    ],
+  };
+  assert!(adhoc.checked(&d.guard, true).is_err());
+  let adhoc = Folders::single(&home);
+  assert!(adhoc.checked(&d.guard, true).is_ok());
+  assert!(adhoc.checked(&d.guard, false).is_err());
+}
+
+#[test]
+fn folders_added_for_a_session_get_unique_names() {
+  let d = dirs();
+  let api = d.base.join("home/dev/api");
+  let set = Folders::single(&api);
+  let other_api = d.base.join("home/other/api");
+  let next = set
+    .with_added(&other_api, FolderAccess::Read, None)
+    .unwrap()
+    .with_added(&d.base.join("home/x/../notes"), FolderAccess::Write, None)
+    .unwrap();
+  assert_eq!(next.names(), ["api", "api-2", "notes"]);
+  assert_eq!(next.list[2].path, d.base.join("home/notes"));
+  assert!(next.with_added(&api, FolderAccess::Write, None).is_err());
+  assert!(
+    next
+      .with_added(Path::new("rel"), FolderAccess::Write, None)
+      .is_err()
+  );
+  let e = next
+    .with_added(&d.base.join("q"), FolderAccess::Write, Some("NOTES"))
+    .unwrap_err()
+    .to_string();
+  assert!(e.contains("already"), "{e}");
+  // The folder chook started in stays; the others can go.
+  assert!(next.without("api").is_err());
+  assert_eq!(next.without("api-2").unwrap().names(), ["api", "notes"]);
+  assert!(
+    next
+      .without("nope")
+      .unwrap_err()
+      .to_string()
+      .contains("api-2")
+  );
+  // A named project may leave out any folder but its last.
+  let mut named = next.clone();
+  named.project = Some("p".into());
+  assert_eq!(named.without("api").unwrap().names(), ["api-2", "notes"]);
+}
+
+#[test]
+fn projects_are_created_extended_and_shrunk() {
+  let d = dirs();
+  let home = d.base.join("home");
+  let p = create(
+    &d.projects,
+    "stack",
+    &[
+      (home.join("dev/api"), FolderAccess::Write),
+      (home.join("dev/web"), FolderAccess::Write),
+    ],
+    &d.guard,
+  )
+  .unwrap();
+  assert_eq!(p.folders.names(), ["api", "web"]);
+  assert!(
+    create(
+      &d.projects,
+      "stack",
+      &[(home.join("notes"), FolderAccess::Write)],
+      &d.guard
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("already")
+  );
+  assert!(create(&d.projects, "../x", &[], &d.guard).is_err());
+  // A comment and a setting of the user's stay when folders change.
+  let file = d.projects.join("stack.toml");
+  let text = std::fs::read_to_string(&file).unwrap();
+  std::fs::write(&file, format!("{text}# mine\nmode = \"ask\"\n")).unwrap();
+  let p = add(
+    &d.projects,
+    "stack",
+    &home.join("notes"),
+    FolderAccess::Read,
+    None,
+    &d.guard,
+  )
+  .unwrap();
+  assert_eq!(p.folders.summary(), "api (rw) · web (rw) · notes (ro)");
+  assert_eq!(p.mode, Some(Mode::Ask));
+  assert!(std::fs::read_to_string(&file).unwrap().contains("# mine"));
+  let e = add(
+    &d.projects,
+    "stack",
+    &home,
+    FolderAccess::Write,
+    Some("h"),
+    &d.guard,
+  )
+  .unwrap_err()
+  .to_string();
+  assert!(e.contains("home folder"), "{e}");
+  let e = add(
+    &d.projects,
+    "stack",
+    &home.join("dev/api/src"),
+    FolderAccess::Write,
+    Some("src"),
+    &d.guard,
+  )
+  .unwrap_err()
+  .to_string();
+  assert!(e.contains("overlap"), "{e}");
+  let p = remove(&d.projects, "stack", "web").unwrap();
+  assert_eq!(p.folders.names(), ["api", "notes"]);
+  let p = remove(&d.projects, "stack", &home.join("notes").to_string_lossy())
+    .unwrap();
+  assert_eq!(p.folders.names(), ["api"]);
+  assert!(remove(&d.projects, "stack", "api").is_err());
+  assert_eq!(list(&d.projects).unwrap().len(), 1);
+  let e = load(&d.projects, "nope").unwrap_err().to_string();
+  assert!(e.contains("the projects: stack"), "{e}");
+}
+
+#[test]
+fn a_restart_carries_folders_and_conversation() {
+  let d = dirs();
+  let api = d.base.join("home/dev/api");
+  let r = Restart {
+    resume: Some("2026-01-01-abc".into()),
+    folders: Some(
+      Folders::single(&api)
+        .with_added(&d.base.join("home/notes"), FolderAccess::Read, None)
+        .unwrap(),
+    ),
+  };
+  let back = Restart::from_env(&r.to_env()).unwrap();
+  assert_eq!(back, r);
+  let checked = back.checked(&d.guard).unwrap().unwrap();
+  assert_eq!(checked.names(), ["api", "notes"]);
+  let plain = Restart::from_env("{\"resume\": \"x\"}").unwrap();
+  assert_eq!(plain.checked(&d.guard).unwrap(), None);
+  assert!(Restart::from_env("{").is_err());
+}
+
+#[test]
+fn a_named_project_keys_the_memory() {
+  let d = dirs();
+  let api = d.base.join("home/dev/api");
+  assert_eq!(memory_key(&api), None);
+  register_named(&api, "stack");
+  assert_eq!(memory_key(&api).as_deref(), Some("project:stack"));
+  assert_eq!(named_project(&d.base.join("home/dev/web")), None);
+  // The memory keys the project's region by it, and names it so.
+  use crate::memory::project::{project_key, project_name};
+  use crate::memory::types::ProjectRef;
+  assert_eq!(project_key(&ProjectRef::at(&api)), "project:stack");
+  assert_eq!(project_name(&ProjectRef::at(&api)), "stack");
+  let web = ProjectRef::at(&d.base.join("home/dev/web"));
+  assert!(project_key(&web).starts_with("path:"));
+}

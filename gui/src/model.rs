@@ -170,6 +170,8 @@ pub enum Dialog {
   Memory(Box<MemoryView>),
   /// The instruction files (`CHOOK.md`), one of them in the editor.
   Instructions(Box<InstructionsView>),
+  /// The session's folders, with a field to add one.
+  Folders,
 }
 
 /// Every helper workspace of the project, as the sidebar lists them
@@ -211,7 +213,9 @@ pub enum WorkspaceStage {
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
   Initialize,
-  Send(String),
+  /// `turn/send`: the text and the files, back to the composer if it
+  /// fails.
+  Send(String, Vec<p::AttachmentInput>),
   HelperSend(String),
   Answer,
   Models,
@@ -239,7 +243,18 @@ enum Pending {
   InstructionsRead(String),
   /// `instructions/write` of a file id with the text sent.
   InstructionsWrite(String, String),
+  /// `folders/add` or `folders/remove`: the change, for the app.
+  Folders(FolderChange),
   Plain,
+}
+
+/// A change of the session's folders asked for (see [`Model::restart`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderChange {
+  /// A path, read-only or not.
+  Add(String, bool),
+  /// A folder's name.
+  Remove(String),
 }
 
 /// The modes in the order Shift+Tab goes through them.
@@ -298,6 +313,11 @@ pub struct Model {
   /// Text for the composer: a question the engine handed back, or a
   /// message that could not be sent.
   pub composer_refill: Option<String>,
+  /// Files for the composer's chips: those of a question the engine
+  /// handed back or that could not be sent.
+  pub files_refill: Vec<p::AttachmentInput>,
+  /// The files of the last question sent, until its turn is over.
+  last_files: Vec<p::AttachmentInput>,
   /// Notices for toasts, oldest first; the view takes them.
   notices: Vec<(NoticeKind, String)>,
   /// The server's stderr, newest last.
@@ -313,6 +333,11 @@ pub struct Model {
   /// The Instructions panel as it was closed (with its drafts), for when
   /// it opens again.
   instructions_closed: Option<Box<InstructionsView>>,
+  /// The engine accepted a change of folders: the app starts it again
+  /// with the restart (see docs/protocol.md#folders).
+  pub restart: Option<(FolderChange, p::FoldersChanged)>,
+  /// A change of folders is on its way.
+  pub folders_busy: bool,
 }
 
 impl Default for Model {
@@ -340,6 +365,10 @@ impl Model {
       dialog: None,
       queued: Vec::new(),
       composer_refill: None,
+      restart: None,
+      folders_busy: false,
+      files_refill: Vec::new(),
+      last_files: Vec::new(),
       notices: Vec::new(),
       log: VecDeque::new(),
       merging: None,
@@ -502,7 +531,7 @@ impl Model {
         Ok(init) => self.initialized(init),
         Err(e) => self.phase = Phase::Failed(format!("initialize: {e}")),
       },
-      Pending::Send(text) => {
+      Pending::Send(text, _) => {
         if let Ok(a) = parse::<p::Accepted>(result)
           && !a.queued
         {
@@ -628,6 +657,16 @@ impl Model {
       | Pending::InstructionsWrite(..) => {
         instructions::answered(self, &pending, result)
       }
+      Pending::Folders(change) => {
+        self.folders_busy = false;
+        match parse::<p::FoldersChanged>(result) {
+          Ok(changed) => {
+            self.dialog = None;
+            self.restart = Some((change, changed));
+          }
+          Err(e) => self.notice(NoticeKind::Error, format!("folders: {e}")),
+        }
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -635,7 +674,13 @@ impl Model {
   fn failed(&mut self, pending: Pending, message: String) {
     match pending {
       Pending::Initialize => self.phase = Phase::Failed(message),
-      Pending::Send(text) | Pending::HelperSend(text) => {
+      Pending::Send(text, files) => {
+        self.queued.retain(|q| *q != text);
+        self.composer_refill = Some(text);
+        self.files_refill = files;
+        self.notice(NoticeKind::Error, message);
+      }
+      Pending::HelperSend(text) => {
         self.queued.retain(|q| *q != text);
         self.composer_refill = Some(text);
         self.notice(NoticeKind::Error, message);
@@ -650,6 +695,10 @@ impl Model {
       Pending::Merged => {
         self.merging = None;
         self.notice(NoticeKind::Error, message);
+      }
+      Pending::Folders(_) => {
+        self.folders_busy = false;
+        self.notice(NoticeKind::Warning, message);
       }
       Pending::InstructionsList
       | Pending::InstructionsRead(_)
@@ -754,7 +803,7 @@ impl Model {
           }
         }
       }
-      Event::UserMessage { ref text } => {
+      Event::UserMessage { ref text, .. } => {
         if let Some(i) = self.queued.iter().position(|q| q == text) {
           self.queued.remove(i);
         }
@@ -773,8 +822,10 @@ impl Model {
           }
         }
         self.main.apply(&event);
+        let files = std::mem::take(&mut self.last_files);
         if let Some(text) = self.main.returned.take() {
           self.composer_refill = Some(text);
+          self.files_refill = files;
         }
         // A cancel answers the approvals it stopped.
         if !self.busy() {
@@ -922,8 +973,24 @@ impl Model {
   /// helper in a helper's view, the next task of a finished workspace
   /// in its view. Returns false when nothing was sent.
   pub fn submit(&mut self, text: &str) -> bool {
+    self.submit_with(text, Vec::new())
+  }
+
+  /// [`Model::submit`] with files, which go only to the main session.
+  pub fn submit_with(
+    &mut self,
+    text: &str,
+    files: Vec<p::AttachmentInput>,
+  ) -> bool {
     let text = text.trim_end().to_string();
-    if text.trim().is_empty() || !self.ready() {
+    if (text.trim().is_empty() && files.is_empty()) || !self.ready() {
+      return false;
+    }
+    if !files.is_empty() && self.tab != Tab::Main {
+      self.notice(
+        NoticeKind::Warning,
+        "files go only to the main conversation, not to helpers".to_string(),
+      );
       return false;
     }
     match self.tab.clone() {
@@ -931,11 +998,12 @@ impl Model {
         if self.busy() {
           self.queued.push(text.clone());
         }
-        self.request(
-          method::TURN_SEND,
-          json!({"text": text}),
-          Pending::Send(text),
-        );
+        self.last_files = files.clone();
+        let mut params = json!({"text": text});
+        if !files.is_empty() {
+          params["attachments"] = json!(files);
+        }
+        self.request(method::TURN_SEND, params, Pending::Send(text, files));
       }
       Tab::Helper(name) => {
         self.request(
@@ -956,6 +1024,18 @@ impl Model {
       }
     }
     true
+  }
+
+  /// Whether the model in use sees images: what the model list says,
+  /// none when it does not know.
+  pub fn vision(&self) -> Option<bool> {
+    let model = &self.status.as_ref()?.model;
+    self.model_vision(model)
+  }
+
+  /// Whether `model` sees images, as the model list says.
+  pub fn model_vision(&self, model: &str) -> Option<bool> {
+    self.models.iter().find(|m| m.id == model)?.vision
   }
 
   /// Stops what the running turn waits for. Returns false when no turn
@@ -1296,6 +1376,57 @@ impl Model {
   }
 
   /// Opens the list of saved conversations.
+  /// The session's folders (from the status; empty without file tools).
+  pub fn folders(&self) -> &[p::FolderInfo] {
+    self
+      .status
+      .as_ref()
+      .map(|s| s.folders.as_slice())
+      .unwrap_or_default()
+  }
+
+  /// The saved project the session opened, if any.
+  pub fn project(&self) -> Option<&str> {
+    self.status.as_ref().and_then(|s| s.project.as_deref())
+  }
+
+  /// Opens the folders popover.
+  pub fn open_folders(&mut self) {
+    if self.ready() && !self.folders().is_empty() {
+      self.dialog = Some(Dialog::Folders);
+    }
+  }
+
+  /// Asks the engine to add `path` (absolute) as a folder; its answer
+  /// becomes [`Model::restart`]. False when nothing was sent.
+  pub fn folders_add(&mut self, path: &str, read_only: bool) -> bool {
+    let path = path.trim();
+    if !self.ready() || path.is_empty() || self.folders_busy {
+      return false;
+    }
+    self.folders_busy = true;
+    self.request(
+      method::FOLDERS_ADD,
+      json!({"path": path, "read_only": read_only}),
+      Pending::Folders(FolderChange::Add(path.to_string(), read_only)),
+    );
+    true
+  }
+
+  /// Asks the engine to leave out the folder `name`.
+  pub fn folders_remove(&mut self, name: &str) -> bool {
+    if !self.ready() || self.folders_busy {
+      return false;
+    }
+    self.folders_busy = true;
+    self.request(
+      method::FOLDERS_REMOVE,
+      json!({"name": name}),
+      Pending::Folders(FolderChange::Remove(name.to_string())),
+    );
+    true
+  }
+
   pub fn open_sessions(&mut self) {
     if self.ready() {
       self.dialog = Some(Dialog::Sessions {

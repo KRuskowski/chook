@@ -33,6 +33,28 @@
       ],
       "type": "string"
     },
+    "FolderInfo": {
+      "description": "One folder of a session.",
+      "properties": {
+        "name": {
+          "description": "What the model calls it (the first part of its paths when the\nsession has several folders).",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "writable": {
+          "description": "The model may change files in it (as the permissions allow); false\nfor a read-only folder.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "writable"
+      ],
+      "type": "object"
+    },
     "MemoryStatus": {
       "description": "The memory of a session, for the status line.",
       "properties": {
@@ -102,6 +124,15 @@
     "Usage": {
       "description": "Tokens, cost and time of a turn (all of its requests together).",
       "properties": {
+        "attachment_tokens": {
+          "description": "Of the prompt tokens, about how many the attachments (images, PDFs,\nfiles) of the conversation took: chook's estimate, the provider\ncounts them in `prompt_tokens`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cache_read": {
           "default": null,
           "description": "Prompt tokens that came from the provider's prompt cache.",
@@ -207,6 +238,14 @@
       "default": null,
       "description": "The level asked for (flag or config) before it was fitted."
     },
+    "folders": {
+      "default": [],
+      "description": "The session's folders; the first is the one it started in. With\nseveral, the model's paths start with a folder's name. Empty in a\nchat without file tools.",
+      "items": {
+        "$ref": "#/$defs/FolderInfo"
+      },
+      "type": "array"
+    },
     "helpers": {
       "default": [],
       "description": "Helpers of this session that are queued or running, by name.",
@@ -244,6 +283,14 @@
     },
     "model": {
       "type": "string"
+    },
+    "project": {
+      "default": null,
+      "description": "The named project the session belongs to (`chook -P NAME`).",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "provider": {
       "type": "string"

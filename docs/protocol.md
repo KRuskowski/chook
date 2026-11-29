@@ -10,7 +10,7 @@
 chook serve --stdio [options]
 ```
 
-The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
+The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-P/--project NAME`, `--add-dir DIR`, `--add-dir-read-only DIR`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
 
 Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs, and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
 
@@ -47,7 +47,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
 | `session/rename` | `{name}` | `SessionInfo` |
 | `session/history` | none | `{id?, title?, messages: [HistoryMessage]}`: the current conversation message by message, to show a resumed one in full |
-| `turn/send` | `{text}` | `{queued}`; the turn runs in the background, its events end with `turn_finished` |
+| `turn/send` | `{text, attachments?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
 | `approval/answer` | `{id, decision, reason?}` | `{}`; error `-32000` for an id nobody waits for |
@@ -84,20 +84,40 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
+| `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
 Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too). `approval/answer` also takes `choice`, for a request with `choices` (below).
 
-`ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens.
+`ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, project?, folders: [FolderInfo]}`. `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
 
-`SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?}`.
+`SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
 `HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
 
-`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error}`; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
+`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error, attachments?: [Attachment]}`; `attachments` are the files of a question, or those a tool result gave the model; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
+
+### Attachments
+
+`turn/send` takes `attachments`, a list of `AttachmentInput`, each either
+
+- `{"name": "plot.png", "data": "<base64>"}`: the file itself (standard base64 with padding, at most 32 MB before encoding). A client that runs outside the engine's sandbox, such as a desktop app with files from the user's Downloads folder, sends the bytes: the locked engine could not read them.
+- `{"path": "img/plot.png"}`: a file the engine reads itself, relative to the project or absolute. It has to be inside the project; anything else is refused with `-32602` ("send the file's bytes instead").
+
+At most 20 files go with one message. The engine looks at each file's first bytes: images (PNG, JPEG, WebP, GIF) are turned upright, scaled down to at most 1568 pixels on their long edge and about 1.2 megapixels and written again as PNG or JPEG without their metadata (EXIF, GPS, comments); text files (UTF-8) are kept up to 200 KB; PDFs go as documents to the Claude API and as their text to the other providers; anything else is refused with `-32602` before the turn starts. What was made of them is saved with the conversation.
+
+Events and the history carry `Attachment`s ([attachment.json](protocol/attachment.json)): `{name, kind, media_type, size, width?, height?, pages?, lines?, tokens, truncated, note?, thumbnail?, data?}`. `kind` is `image`, `text` or `pdf`; `size` the bytes of the file as attached; `width` and `height` an image's size as the model gets it; `tokens` chook's estimate of the prompt tokens with the session's model; `note` what the user should know (`scaled down from 4000×2250`, a cut text); `thumbnail` a PNG of an image, at most 256 pixels on its long edge, base64; `data` the image as the model gets it, base64 (`media_type` says PNG or JPEG), for a larger view.
+
+- `user_message` has the question's files in `attachments`.
+- `tool_attachments` `{id, attachments}` follows the line of a tool call that gave the model files (`read_file` of an image), so that a client can show them under that line.
+- `turn_finished`'s `usage.attachment_tokens` is the estimate for the attachments of the last request.
+- `capabilities.attachments` in the result of `initialize` says that `turn/send` takes them.
+
+The estimates follow each provider's rules (the Claude API counts 28 × 28 pixel patches, Gemini 258 tokens per tile of up to 768 pixels, OpenAI-style models 85 plus 170 per tile of 512 pixels); `chook_protocol::attach` has them, with the size an image is scaled to, so a client can show the cost of an image before it sends it.
 
 ### Cancelling
 
@@ -236,6 +256,29 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 < {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
 ```
 
+## Folders
+
+A session may have several folders ([projects.md](projects.md)): a saved project (`-P NAME`), or folders added with `--add-dir`. Then every path in tool lines and approvals starts with the folder's name (`api/src/main.rs`). `initialize` and `status` carry the folders in `folders` (and the project in `project`).
+
+The engine is locked to its folders (Landlock, an AppContainer), and that lock cannot be widened while it runs. So `folders/add` and `folders/remove` change nothing in the running engine; they check what they can, save the conversation and answer what the next engine takes over:
+
+| Type | Fields |
+| --- | --- |
+| `FolderAddParams` | `path` (absolute), `read_only?` (default false), `name?` (default: the folder's name, made unique) |
+| `FolderRemoveParams` | `name`: one of the session's folders; not the first of a session without a saved project |
+| `FoldersChanged` | `project?, folders: [FolderInfo], conversation?, restart` |
+
+The client then starts `chook serve` again, with its other arguments as before and the environment variable `CHOOK_RESTART` set to `restart` (an opaque value; `--continue` and `--resume` are overridden by it), and sends `shutdown` to the old one. The new engine checks the folders itself, as at any start (they must exist, may not be `/` or the home folder, may not hold chook's config, may not overlap); if one cannot be used it does not start, and the client can start it again without `CHOOK_RESTART`. It opens `conversation` (none when the conversation was still empty) with the new folders.
+
+Both are refused (`-32000`) while a turn runs or helpers work (their workspaces stay and are listed by `workspaces/list` after the restart), without file tools, and in a helper. Session rules (answers `s`) do not carry over. The desktop app also saves a change to a saved project with `chook project add` or `rm`; the protocol methods change the session only.
+
+The JSON Schemas are `folder-add-params.json`, `folder-remove-params.json` and `folders-changed.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":8,"method":"folders/add","params":{"path":"/home/me/notes","read_only":true}}
+< {"jsonrpc":"2.0","id":8,"result":{"project":null,"folders":[{"name":"api","path":"/home/me/api","writable":true},{"name":"notes","path":"/home/me/notes","writable":false}],"conversation":"2026-11-29-1412-3f9a","restart":"{...}"}}
+```
+
 ## Events
 
 Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...", ...}}`. Clients ignore types and fields they do not know.
@@ -243,7 +286,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `type` | Fields | When |
 | --- | --- | --- |
 | `session_started` | `id?, title?, resumed, messages, notes` | at the start, after `session/new` and `session/resume`; `notes` are lines for under the banner (agent status, recap) |
-| `user_message` | `text` | the question went into the conversation |
+| `user_message` | `text, attachments?` | the question went into the conversation, with its files |
 | `request_started` | `model` | a request to the model began (show a spinner) |
 | `tool_preparing` | `name` | the model started writing a tool call |
 | `reasoning_delta` | `text` | a piece of the model's reasoning |
@@ -257,6 +300,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `change_shown` | `title, summary, diff` | a change applied without asking |
 | `approval_requested` | see above | the engine waits for `approval/answer` |
 | `approval_resolved` | `id, decision` | answered (by the client, or by a cancel) |
+| `tool_attachments` | `id, attachments` | the files a tool call gave the model (an image `read_file` read), for showing under its line |
 | `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |

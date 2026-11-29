@@ -137,6 +137,9 @@ pub struct Rules {
   pub devices: Vec<PathBuf>,
   /// TCP ports that may be connected to; `None` leaves the network alone.
   pub connect: Option<Vec<u16>>,
+  /// chook's data folder, created before the restriction; `None`: the
+  /// second entry of `read_write`, as [`Rules::for_session`] puts it.
+  pub data: Option<PathBuf>,
 }
 
 impl Rules {
@@ -178,7 +181,34 @@ impl Rules {
         .filter(|p| p.exists())
         .collect(),
       connect: None,
+      data: None,
     }
+  }
+
+  /// The rules for a session with several folders (a multi-root
+  /// project): [`Rules::for_session`] for the first one, with each folder
+  /// read-write or read-only as the session may use it.
+  pub fn for_folders(
+    folders: &[crate::projects::Folder],
+    data_dir: &Path,
+  ) -> Rules {
+    let Some(first) = folders.first() else {
+      return Rules::for_session(data_dir, data_dir);
+    };
+    let mut rules = Rules::for_session(&first.path, data_dir);
+    if !first.writable() {
+      rules.read_write.retain(|p| p != &first.path);
+      rules.read_only.push(first.path.clone());
+    }
+    for f in &folders[1..] {
+      if f.writable() {
+        rules.read_write.push(f.path.clone());
+      } else {
+        rules.read_only.push(f.path.clone());
+      }
+    }
+    rules.data = Some(data_dir.to_path_buf());
+    rules
   }
 
   /// Adds the extra folders of `[sandbox]`.
@@ -335,10 +365,10 @@ pub fn restrict_session(root: &Path, data_dir: &Path) -> Result<Report> {
   restrict(&Rules::for_session(root, data_dir))
 }
 
-/// Creates the data folder in `rules` (its second read-write entry) and
-/// restricts the process.
+/// Creates the data folder in `rules` ([`Rules::data`], else its second
+/// read-write entry) and restricts the process.
 pub fn restrict_with(rules: &Rules) -> Result<Report> {
-  if let Some(data_dir) = rules.read_write.get(1) {
+  if let Some(data_dir) = rules.data.as_ref().or(rules.read_write.get(1)) {
     std::fs::create_dir_all(data_dir)
       .with_context(|| format!("cannot create {}", data_dir.display()))?;
   }
@@ -555,6 +585,28 @@ mod tests {
     assert_eq!(rules.read_write, [PathBuf::from("/r"), PathBuf::from("/d")]);
     assert!(rules.read_only.iter().all(|p| p.exists()));
     assert!(!rules.read_only.iter().any(|p| p == Path::new("/home")));
+  }
+
+  #[test]
+  fn folder_rules_follow_each_folders_access() {
+    use crate::projects::{Folder, FolderAccess};
+    let f = |name: &str, access| Folder {
+      name: name.into(),
+      path: PathBuf::from(format!("/p/{name}")),
+      access,
+    };
+    let rules = Rules::for_folders(
+      &[
+        f("notes", FolderAccess::Read),
+        f("api", FolderAccess::Write),
+        f("docs", FolderAccess::Read),
+      ],
+      Path::new("/d"),
+    );
+    assert_eq!(rules.read_write, [PathBuf::from("/d"), "/p/api".into()]);
+    assert!(rules.read_only.contains(&"/p/notes".into()));
+    assert!(rules.read_only.contains(&"/p/docs".into()));
+    assert_eq!(rules.data.as_deref(), Some(Path::new("/d")));
   }
 
   #[test]

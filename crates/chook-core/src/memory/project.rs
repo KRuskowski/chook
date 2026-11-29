@@ -90,6 +90,11 @@ pub fn normalize_remote(url: &str) -> String {
 /// it (the agent layers' keys build on it too), so another notion of a
 /// project's identity is changed here alone.
 pub fn project_key(project: &ProjectRef) -> String {
+  // A named multi-root project keeps one region under its name, whichever
+  // of its folders it is detected from (see crate::projects).
+  if let Some(key) = crate::projects::memory_key(&project.root) {
+    return key;
+  }
   match &project.remote {
     Some(remote) => format!("git:{}", normalize_remote(remote)),
     None => format!("path:{}", canonical(&project.root).to_string_lossy()),
@@ -100,6 +105,9 @@ pub fn project_key(project: &ProjectRef) -> String {
 pub fn project_name(project: &ProjectRef) -> String {
   if let Some(name) = &project.name {
     return name.clone();
+  }
+  if let Some(name) = crate::projects::named_project(&project.root) {
+    return name;
   }
   let from_remote = project.remote.as_deref().and_then(|r| {
     let norm = normalize_remote(r);

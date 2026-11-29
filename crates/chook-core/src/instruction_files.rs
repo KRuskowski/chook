@@ -279,7 +279,93 @@ pub fn write_checked(
 pub struct Live {
   enabled: bool,
   root: PathBuf,
+  layout: Layout,
   state: Mutex<LiveState>,
+}
+
+/// Where a session's instruction files lie: the root, or each folder of
+/// a session with several (a multi-root project), whose files are named
+/// after their folder (`api/CHOOK.md`).
+#[derive(Debug, Clone)]
+struct Layout {
+  root: PathBuf,
+  /// Name, folder (canonical), writable; empty with one folder.
+  members: Vec<(String, PathBuf, bool)>,
+}
+
+impl Layout {
+  /// Every candidate file (see [`sources::candidates`]) with the folder
+  /// it belongs to: the user's, then each folder's, each with the
+  /// folders down to `cwd` when the session started inside it.
+  fn candidates(
+    &self,
+    user_dir: Option<&Path>,
+    sources: &Sources,
+    cwd: &Path,
+  ) -> Vec<(sources::Candidate, PathBuf)> {
+    if self.members.is_empty() {
+      return sources::candidates(user_dir, sources, &self.root, cwd)
+        .into_iter()
+        .map(|c| (c, self.root.clone()))
+        .collect();
+    }
+    let mut out = Vec::new();
+    for (i, (_, path, _)) in self.members.iter().enumerate() {
+      let (user, own) = if i == 0 {
+        (user_dir, sources.clone())
+      } else {
+        // The user's files come once, with the first folder.
+        let mut s = sources.clone();
+        s.user_files.clear();
+        (None, s)
+      };
+      for c in sources::candidates(user, &own, path, cwd) {
+        if i > 0 && c.trust == Trust::User {
+          continue;
+        }
+        out.push((c, path.clone()));
+      }
+    }
+    out
+  }
+
+  /// The folder of a session with several that `path` lies in.
+  fn member_of(&self, path: &Path) -> Option<&(String, PathBuf, bool)> {
+    self.members.iter().find(|(_, p, _)| path.starts_with(p))
+  }
+
+  /// The folder a repository file belongs to: its member, or the root.
+  fn base_of(&self, path: &Path) -> &Path {
+    self.member_of(path).map_or(&self.root, |(_, p, _)| p)
+  }
+
+  /// A file as the user and the model see it: a repository's relative to
+  /// its folder (with `/`), behind the folder's name in a session with
+  /// several; the user's with the home folder as `~`.
+  fn shown(&self, path: &Path, trust: Trust) -> String {
+    if trust == Trust::Repository
+      && let Some((name, base, _)) = self.member_of(path)
+      && let Ok(rel) = path.strip_prefix(base)
+    {
+      return format!("{name}/{}", slashed(rel));
+    }
+    shown(path, trust, &self.root)
+  }
+
+  /// The files for the system prompt, those of several folders named
+  /// after their folder.
+  fn render(&self, c: &Collected) -> String {
+    if self.members.is_empty() {
+      return instructions::render(c, &self.root);
+    }
+    let mut named = c.clone();
+    for f in &mut named.files {
+      if f.trust == Trust::Repository {
+        f.path = PathBuf::from(self.shown(&f.path, f.trust));
+      }
+    }
+    instructions::render(&named, Path::new(""))
+  }
 }
 
 struct LiveState {
@@ -300,15 +386,57 @@ impl Live {
     root: &Path,
     cwd: &Path,
   ) -> Live {
+    let layout = Layout {
+      root: root.to_path_buf(),
+      members: Vec::new(),
+    };
+    Live::load_in(enabled, user_dir, sources, layout, cwd)
+  }
+
+  /// [`Live::load`] for a session with the folders `folders` (canonical,
+  /// the first being the root): with several, each folder's files count
+  /// and are named after it.
+  pub fn load_folders(
+    enabled: bool,
+    user_dir: Option<&Path>,
+    sources: &Sources,
+    folders: &[crate::projects::Folder],
+    cwd: &Path,
+  ) -> Live {
+    let root = folders.first().map(|f| f.path.clone()).unwrap_or_default();
+    let members = if folders.len() > 1 {
+      folders
+        .iter()
+        .map(|f| (f.name.clone(), f.path.clone(), f.writable()))
+        .collect()
+    } else {
+      Vec::new()
+    };
+    let layout = Layout { root, members };
+    Live::load_in(enabled, user_dir, sources, layout, cwd)
+  }
+
+  fn load_in(
+    enabled: bool,
+    user_dir: Option<&Path>,
+    sources: &Sources,
+    layout: Layout,
+    cwd: &Path,
+  ) -> Live {
     let found = if enabled {
-      sources::read_all(user_dir, sources, root, cwd)
+      layout
+        .candidates(user_dir, sources, cwd)
+        .iter()
+        .map(|(c, base)| sources::read(c, base))
+        .collect()
     } else {
       Vec::new()
     };
     let current = sources::limit(&found);
     Live {
       enabled,
-      root: root.to_path_buf(),
+      root: layout.root.clone(),
+      layout,
       state: Mutex::new(LiveState {
         sources: found,
         current,
@@ -323,7 +451,7 @@ impl Live {
 
   /// The files as one block for the system prompt (empty without any).
   pub fn prompt(&self) -> String {
-    instructions::render(&self.lock().current, &self.root)
+    self.layout.render(&self.lock().current)
   }
 
   /// The files in the system prompt, as shown to the user.
@@ -333,7 +461,7 @@ impl Live {
       .current
       .files
       .iter()
-      .map(|f| shown(&f.path, f.trust, &self.root))
+      .map(|f| self.layout.shown(&f.path, f.trust))
       .collect()
   }
 
@@ -495,42 +623,50 @@ impl Editor {
     &self.setup.root
   }
 
+  fn layout(&self) -> &Layout {
+    &self.live.layout
+  }
+
   fn candidates(&self) -> Vec<Candidate> {
-    let root = self.root();
-    sources::candidates(
-      self.setup.user_dir.as_deref(),
-      &self.setup.sources,
-      root,
-      &self.setup.cwd,
-    )
-    .into_iter()
-    .map(|c| {
-      let (id, scope) = match (c.trust, c.tool) {
-        (Trust::User, Tool::Chook) => {
-          (GLOBAL.to_string(), p::InstructionScope::Global)
+    let layout = self.layout();
+    layout
+      .candidates(
+        self.setup.user_dir.as_deref(),
+        &self.setup.sources,
+        &self.setup.cwd,
+      )
+      .into_iter()
+      .map(|(c, root)| {
+        let (id, scope) = match (c.trust, c.tool) {
+          (Trust::User, Tool::Chook) => {
+            (GLOBAL.to_string(), p::InstructionScope::Global)
+          }
+          (Trust::User, _) => {
+            (crate::config::tilde(&c.path), p::InstructionScope::Global)
+          }
+          (Trust::Repository, _) => {
+            let rel = if layout.members.is_empty() {
+              c.path.strip_prefix(&root).map(slashed).unwrap_or_default()
+            } else {
+              layout.shown(&c.path, c.trust)
+            };
+            let scope = if c.in_folder {
+              p::InstructionScope::Folder
+            } else {
+              p::InstructionScope::Project
+            };
+            (rel, scope)
+          }
+        };
+        Candidate {
+          id,
+          path: c.path,
+          trust: c.trust,
+          tool: c.tool,
+          scope,
         }
-        (Trust::User, _) => {
-          (crate::config::tilde(&c.path), p::InstructionScope::Global)
-        }
-        (Trust::Repository, _) => {
-          let rel = c.path.strip_prefix(root).map(slashed).unwrap_or_default();
-          let scope = if c.in_folder {
-            p::InstructionScope::Folder
-          } else {
-            p::InstructionScope::Project
-          };
-          (rel, scope)
-        }
-      };
-      Candidate {
-        id,
-        path: c.path,
-        trust: c.trust,
-        tool: c.tool,
-        scope,
-      }
-    })
-    .collect()
+      })
+      .collect()
   }
 
   fn find(&self, id: &str) -> Result<Candidate> {
@@ -579,7 +715,7 @@ impl Editor {
   /// link leads to, which must lie in the project; for a missing file,
   /// its place below the nearest folder that exists.
   fn project_target(&self, path: &Path) -> Result<PathBuf> {
-    let root = self.root();
+    let root = self.layout().base_of(path);
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     while std::fs::symlink_metadata(&existing).is_err() {
@@ -600,6 +736,16 @@ impl Editor {
       target.push(name);
     }
     Ok(target)
+  }
+
+  /// Why a repository file cannot be written: its folder is read-only.
+  fn read_only(&self, path: &Path) -> Option<String> {
+    match self.layout().member_of(path) {
+      Some((name, _, false)) => Some(format!(
+        "the folder `{name}` may only be read in this session"
+      )),
+      _ => None,
+    }
   }
 
   /// A candidate's state, and why it cannot be edited.
@@ -624,7 +770,11 @@ impl Editor {
     match self.project_target(&c.path) {
       Ok(target) => {
         let state = read_state(&target);
-        let why = state.problem.clone().or(self.setup.project.clone());
+        let why = state
+          .problem
+          .clone()
+          .or(self.setup.project.clone())
+          .or_else(|| self.read_only(&c.path));
         (state, why)
       }
       Err(e) => (FileState::refused(0, ""), Some(format!("{e:#}"))),
@@ -645,7 +795,7 @@ impl Editor {
         Trust::Repository => p::InstructionAuthor::Repository,
       },
       tool: c.tool.protocol(),
-      path: shown(&c.path, c.trust, self.root()),
+      path: self.layout().shown(&c.path, c.trust),
       exists: state.exists,
       size: state.size,
       loaded: self.live.loaded(&c.path),
@@ -659,14 +809,23 @@ impl Editor {
   /// (also when they are not there yet, so that they can be written),
   /// and the other files where they exist, those of other tools too.
   pub fn list(&self) -> p::InstructionsList {
-    let root_file = self.root().join(FILE_NAME);
+    let layout = self.layout();
+    let root_files: Vec<PathBuf> = if layout.members.is_empty() {
+      vec![self.root().join(FILE_NAME)]
+    } else {
+      layout
+        .members
+        .iter()
+        .map(|(_, p, _)| p.join(FILE_NAME))
+        .collect()
+    };
     let files = self
       .candidates()
       .iter()
       .filter_map(|c| {
         let (state, why) = self.state_of(c);
         let always = (c.trust == Trust::User && c.tool == Tool::Chook)
-          || c.path == root_file;
+          || root_files.contains(&c.path);
         (always || state.exists).then(|| self.info(c, &state, why))
       })
       .collect();
@@ -682,7 +841,7 @@ impl Editor {
   pub fn read(&self, id: &str) -> Result<p::InstructionsText> {
     let c = self.find(id)?;
     let (state, why) = self.state_of(&c);
-    let shown_path = shown(&c.path, c.trust, self.root());
+    let shown_path = self.layout().shown(&c.path, c.trust);
     if let Some(why) = &why {
       bail!("{shown_path} cannot be edited here: {why}");
     }
@@ -703,7 +862,7 @@ impl Editor {
     revision: &str,
   ) -> Result<p::InstructionsWritten> {
     let c = self.find(id)?;
-    let shown_path = shown(&c.path, c.trust, self.root());
+    let shown_path = self.layout().shown(&c.path, c.trust);
     check_text(text)?;
     let result = self.write_candidate(&c, text, revision);
     let written = match result {
@@ -779,6 +938,9 @@ impl Editor {
       };
     }
     if let Some(why) = &self.setup.project {
+      bail!("{why}");
+    }
+    if let Some(why) = self.read_only(&c.path) {
       bail!("{why}");
     }
     let target = self.project_target(&c.path)?;

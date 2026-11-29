@@ -1,7 +1,49 @@
 {
+  "$defs": {
+    "AttachmentInput": {
+      "additionalProperties": false,
+      "description": "A file for `turn/send`. Either `data`, the file itself in base64 (at\nmost [`attach::MAX_FILE_BYTES`] bytes before encoding), with `name`;\nor `path`, a file the engine reads itself, which works only inside\nwhat the engine's sandbox may read (the project). A client outside\nthe sandbox (a desktop app) sends the bytes.",
+      "properties": {
+        "data": {
+          "default": null,
+          "description": "The file's bytes, base64 (standard alphabet, with padding).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "default": null,
+          "description": "The file name shown to the user and the model, e.g. `plot.png`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "default": null,
+          "description": "A path, relative to the project or absolute.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "attachments": {
+      "default": [],
+      "description": "Files for the model, at most [`attach::MAX_FILES`].",
+      "items": {
+        "$ref": "#/$defs/AttachmentInput"
+      },
+      "type": "array"
+    },
     "text": {
+      "description": "The question; may be empty when there are attachments.",
       "type": "string"
     }
   },

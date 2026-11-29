@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use chook_gui::app::App;
 use chook_gui::hub::Hub;
 use chook_gui::model::{Dialog, Phase};
+use chook_gui::projects::Launch;
 use chook_gui::rpc::{self, Connection};
 use chook_gui::transcript::{Entry, ToolState};
 use chook_protocol::Decision;
@@ -153,11 +154,17 @@ fn serve_command(
   cmd
     .args(["serve", "--stdio", "--url", url, "-m", "mock-a"])
     .args(["--mode", "ask"])
-    .env_clear()
     .current_dir(project)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+  with_home(&mut cmd, home);
+  cmd
+}
+
+/// Nothing of the user's: a home, config and data folders in `home`.
+fn with_home(cmd: &mut Command, home: &Path) {
+  cmd.env_clear();
   for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
     if let Some(v) = std::env::var_os(var) {
       cmd.env(var, v);
@@ -171,7 +178,6 @@ fn serve_command(
     .env("XDG_DATA_HOME", home.join("xdg-data"))
     .env("CHOOK_CONFIG", home.join("config.toml"))
     .env("CHOOK_API_KEY", "sk-test");
-  cmd
 }
 
 /// Sends what the app wants sent and takes in what arrived, until
@@ -307,11 +313,9 @@ fn a_turn_with_an_approval_through_the_app() {
   let entries: Vec<&Entry> =
     app.model.main.items().iter().map(|i| &i.entry).collect();
   assert!(matches!(entries[0], Entry::Session { resumed: true, .. }));
-  assert!(
-    entries
-      .iter()
-      .any(|e| matches!(e, Entry::User { text } if text == "write the notes"))
-  );
+  assert!(entries.iter().any(
+    |e| matches!(e, Entry::User { text, .. } if text == "write the notes")
+  ));
   assert!(entries.iter().any(|e| matches!(
     e,
     Entry::Tool { title: Some(t), .. } if t.contains("notes.txt")
@@ -344,13 +348,14 @@ fn a_turn_with_an_approval_through_the_app() {
 fn hub_until(
   app: &mut App,
   hub: &mut Hub,
-  spawn: &mut dyn FnMut(&Path) -> Result<Connection, String>,
+  spawn: &mut dyn FnMut(&Launch) -> Result<Connection, String>,
   what: &str,
   mut done: impl FnMut(&mut App) -> bool,
 ) {
   let deadline = Instant::now() + STEP;
+  let mut no_projects = |_: &[String]| Err("no projects here".to_string());
   loop {
-    hub.exchange(app, spawn);
+    hub.exchange(app, spawn, &mut no_projects);
     app.frame(Vec2::new(1000.0, 700.0), 0.016);
     if done(app) {
       return;
@@ -387,14 +392,14 @@ fn two_sessions_in_tabs_and_a_question_from_the_one_not_on_show() {
   let dir = scratch("tabs");
   let (a_dir, b_dir) = (dir.join("project"), dir.join("other"));
   std::fs::create_dir_all(&b_dir).unwrap();
-  let mut spawn = |project: &Path| {
-    let cmd = serve_command(&chook, &url, project, &dir);
+  let mut spawn = |launch: &Launch| {
+    let cmd = serve_command(&chook, &url, &launch.dir, &dir);
     Connection::spawn_command(cmd, rpc::no_wake()).map_err(|e| e.to_string())
   };
   let mut hub = Hub::new();
   let mut clip = MemoryClipboard::new();
   let mut app = App::choose(Vec2::new(1000.0, 700.0), Vec::new());
-  app.open_request = Some(a_dir.clone());
+  app.open_request = Some(Launch::folder(&a_dir));
   hub_until(&mut app, &mut hub, &mut spawn, "the first session", |a| {
     a.model.ready() && !a.model.main.is_empty()
   });
@@ -470,7 +475,7 @@ fn two_sessions_in_tabs_and_a_question_from_the_one_not_on_show() {
   press(&mut app, "ctrl+w", &mut clip);
   assert!(app.close_asked().is_none(), "nothing runs: no question");
   assert_eq!(app.session_id(), first);
-  hub.exchange(&mut app, &mut spawn);
+  hub.exchange(&mut app, &mut spawn, &mut |_| Ok(String::new()));
   assert_eq!(hub.len(), 1);
   assert!(hub.has(first) && !hub.has(second));
   assert!(!app.tab_bar_shown());
@@ -478,5 +483,143 @@ fn two_sessions_in_tabs_and_a_question_from_the_one_not_on_show() {
 
   hub.shutdown(&mut app, Duration::from_secs(10));
   assert!(hub.is_empty());
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `chook project ARGS` with the home of `serve_command`.
+fn project_command(
+  chook: &Path,
+  home: &Path,
+  args: &[String],
+) -> Result<String, String> {
+  let mut cmd = Command::new(chook);
+  cmd.arg("project").args(args).current_dir(home);
+  with_home(&mut cmd, home);
+  let out = cmd.output().map_err(|e| e.to_string())?;
+  if out.status.success() {
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+  } else {
+    Err(String::from_utf8_lossy(&out.stderr).into_owned())
+  }
+}
+
+#[test]
+fn folders_added_in_the_app_restart_chook_in_the_same_conversation() {
+  let chook = chook_bin();
+  let url = mock_provider();
+  let dir = scratch("folders");
+  let project = dir.join("project");
+  let notes = dir.join("notes");
+  let web = dir.join("web");
+  std::fs::create_dir_all(&notes).unwrap();
+  std::fs::create_dir_all(&web).unwrap();
+  let mut spawn = |launch: &Launch| {
+    let mut cmd = serve_command(&chook, &url, &launch.dir, &dir);
+    cmd.args(&launch.args);
+    for (k, v) in &launch.env {
+      cmd.env(k, v);
+    }
+    Connection::spawn_command(cmd, rpc::no_wake()).map_err(|e| e.to_string())
+  };
+  let mut projects = |args: &[String]| project_command(&chook, &dir, args);
+  let mut hub = Hub::new();
+  let mut clip = MemoryClipboard::new();
+  let size = Vec2::new(1000.0, 700.0);
+  let mut app = App::choose(size, Vec::new());
+  app.open_request = Some(Launch::folder(&project));
+  let mut run =
+    |app: &mut App, hub: &mut Hub, what: &str, done: &dyn Fn(&App) -> bool| {
+      let deadline = Instant::now() + STEP;
+      loop {
+        hub.exchange(app, &mut spawn, &mut projects);
+        app.frame(size, 0.016);
+        if done(app) {
+          return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+      }
+    };
+  run(&mut app, &mut hub, "the session", &|a| a.model.ready());
+  assert_eq!(app.model.folders().len(), 1);
+  for c in "write the notes".chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  press(&mut app, "enter", &mut clip);
+  run(&mut app, &mut hub, "the question", &|a| {
+    a.model.approval().is_some()
+  });
+  app.input(&InputEvent::typed('y'), &mut clip);
+  let answered = |a: &App| {
+    a.model.main.items().iter().any(|i| {
+      matches!(&i.entry, Entry::Assistant { text, .. }
+               if text == "Wrote the file.")
+    })
+  };
+  run(&mut app, &mut hub, "the answer", &|a| {
+    !a.model.busy() && answered(a)
+  });
+  let conversation = app.model.status.as_ref().unwrap().conversation.clone();
+  assert!(conversation.is_some());
+
+  // The folders popover adds a read-only folder: chook starts again with
+  // it, and the conversation is back.
+  assert!(app.click("folders"));
+  assert!(matches!(app.model.dialog, Some(Dialog::Folders)));
+  app.folder_input = notes.to_string_lossy().into_owned();
+  assert!(app.click("folder-ro"));
+  assert!(app.click("folder-add"));
+  run(&mut app, &mut hub, "the restart", &|a| {
+    a.model.ready() && a.model.folders().len() == 2 && answered(a)
+  });
+  let status = app.model.status.clone().unwrap();
+  assert_eq!(status.conversation, conversation);
+  let folders: Vec<(String, bool)> = status
+    .folders
+    .iter()
+    .map(|f| (f.name.clone(), f.writable))
+    .collect();
+  assert_eq!(
+    folders,
+    [("project".to_string(), true), ("notes".to_string(), false)]
+  );
+  assert!(
+    app
+      .launch
+      .as_ref()
+      .unwrap()
+      .env
+      .iter()
+      .any(|(k, _)| k == chook_gui::projects::RESTART_ENV)
+  );
+  assert_eq!(hub.len(), 1, "the old chook is gone");
+
+  // A new tab makes a project of two folders and opens it.
+  press(&mut app, "ctrl+t", &mut clip);
+  app.frame(size, 0.016);
+  for d in [&web, &notes] {
+    app.path_input = d.to_string_lossy().into_owned();
+    assert!(app.click("project-pick"));
+  }
+  assert!(app.click("project-ro:1"));
+  app.project_name = "site".into();
+  assert!(app.click("project-create"));
+  run(&mut app, &mut hub, "the project", &|a| {
+    a.model.ready() && a.model.project() == Some("site")
+  });
+  let folders: Vec<(String, bool)> = app
+    .model
+    .folders()
+    .iter()
+    .map(|f| (f.name.clone(), f.writable))
+    .collect();
+  assert_eq!(
+    folders,
+    [("web".to_string(), true), ("notes".to_string(), false)]
+  );
+  let listed = project_command(&chook, &dir, &["list".into()]).unwrap();
+  assert!(listed.contains("site"), "{listed}");
+
+  hub.shutdown(&mut app, Duration::from_secs(10));
   let _ = std::fs::remove_dir_all(&dir);
 }

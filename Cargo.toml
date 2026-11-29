@@ -19,6 +19,9 @@ chook-core = { path = "crates/chook-core" }
 chook-protocol = { path = "crates/chook-protocol" }
 anstyle = "1.0.14"
 anyhow = "1.0.105"
+# Attachments: base64 for images and PDFs in requests and saved
+# conversations.
+base64 = "0.23.1"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 bytes = "1.12.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
@@ -30,6 +33,9 @@ dirs = "7.0.0"
 futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
+# Attachments: decoding PNG, JPEG, WebP and GIF, scaling them down and
+# writing them again without their metadata. Pure Rust.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 indicatif = "0.18.6"
 # The system credential store: Secret Service (Linux, through libdbus,
 # built from source so release builds stay static), Windows Credential
@@ -60,6 +66,9 @@ toml = "1.2.3"
 toml_edit = "0.25.21"
 unicode-width = "0.2"
 libc = "0.2.191"
+# Attachments: the text of PDFs for providers without PDF input. Pure
+# Rust (lopdf).
+pdf-extract = "0.12.1"
 # Asks the session bus whether a Secret Service is running, without
 # starting one (see keystore.rs). Same libdbus as keyring's.
 dbus = { version = "0.9.12", features = ["vendored"] }

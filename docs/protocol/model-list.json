@@ -75,6 +75,13 @@
             }
           ],
           "default": null
+        },
+        "vision": {
+          "description": "The model sees images: true, false, or none when chook does not\nknow.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

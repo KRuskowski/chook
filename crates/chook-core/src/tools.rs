@@ -251,9 +251,10 @@ pub fn definitions(access: Access) -> Value {
     ),
     function(
       "read_file",
-      "Read a text file from the project folder. Returns at most 256 KiB; \
-       use start_line and end_line to read large files in parts. Binary \
-       files are refused.",
+      "Read a file from the project folder. Text comes back as text, at \
+       most 256 KiB; use start_line and end_line to read large files in \
+       parts. Images (PNG, JPEG, WebP, GIF) come back as an image you can \
+       look at, PDFs as their text. Other binary files are refused.",
       json!({
         "path": {
           "type": "string",
@@ -582,14 +583,34 @@ fn list_files(
   let mut lines = Vec::new();
   let mut total = 0usize;
   let mut hidden = 0usize;
-  for entry in walk(&sb.base_of(&target.abs), &target.abs, recursive) {
+  let entries = if target.top {
+    // The folders of the project, each followed by its content.
+    let mut all = Vec::new();
+    for m in sb.members() {
+      all.push(WalkEntry {
+        path: m.path.clone(),
+        kind: Kind::Dir,
+      });
+      if recursive {
+        all.extend(walk(&m.path, &m.path, true));
+      }
+    }
+    all
+  } else {
+    walk(&sb.base_of(&target.abs), &target.abs, recursive)
+  };
+  for entry in entries {
     let rel = sb.display_of(&entry.path);
     if sb.visible(&entry.path, &rel) == Visibility::Hidden {
       hidden += 1;
       continue;
     }
     if let Some(glob) = &glob {
-      let below = rel_of(&target.abs, &entry.path);
+      let below = if target.top {
+        rel.clone()
+      } else {
+        rel_of(&target.abs, &entry.path)
+      };
       if entry.kind == Kind::Dir || !glob_matches(glob, &below) {
         continue;
       }
@@ -627,6 +648,20 @@ fn list_files(
       "\n[{hidden} entries are not shown: the user's permission rules keep \
        them from you.]"
     ));
+  }
+  if target.top && glob.is_none() {
+    let read_only: Vec<&str> = sb
+      .members()
+      .iter()
+      .filter(|m| !m.writable)
+      .map(|m| m.name.as_str())
+      .collect();
+    if !read_only.is_empty() {
+      text.push_str(&format!(
+        "\n[Read-only folders (no changes possible): {}]",
+        read_only.join(", ")
+      ));
+    }
   }
   Ok((target.rel, text))
 }
@@ -695,9 +730,20 @@ fn read_file(
     |e: io::Error| ToolError::new(format!("Cannot read `{rel}`: {e}"));
   let file = open_for_read(&target.abs).map_err(io_error)?;
   let mut reader = BufReader::with_capacity(64 * 1024, file);
-  if looks_binary(reader.fill_buf().map_err(io_error)?) {
+  let head = reader.fill_buf().map_err(io_error)?;
+  match crate::attach::sniff(head) {
+    crate::attach::Sniffed::Image(_) => {
+      return read_image(sb, &rel, reader);
+    }
+    crate::attach::Sniffed::Pdf => {
+      return read_pdf(&rel, reader, start, args.end_line);
+    }
+    _ => {}
+  }
+  if looks_binary(head) {
     return Err(ToolError::new(format!(
-      "`{rel}` looks like a binary file; read_file only returns text."
+      "`{rel}` looks like a binary file; read_file returns text, images \
+       (PNG, JPEG, WebP, GIF) and the text of PDFs."
     )));
   }
 
@@ -765,6 +811,111 @@ fn read_file(
   Ok((rel, text))
 }
 
+/// Reads a whole file of at most [`crate::attach::MAX_FILE_BYTES`].
+fn read_all(rel: &str, mut reader: impl Read) -> Result<Vec<u8>, ToolError> {
+  let limit = crate::attach::MAX_FILE_BYTES as u64;
+  let mut bytes = Vec::new();
+  reader
+    .by_ref()
+    .take(limit + 1)
+    .read_to_end(&mut bytes)
+    .map_err(|e| ToolError::new(format!("Cannot read `{rel}`: {e}")))?;
+  if bytes.len() as u64 > limit {
+    return Err(ToolError::new(format!(
+      "`{rel}` is larger than {}; read_file does not read files that \
+       large.",
+      crate::attach::size_label(limit)
+    )));
+  }
+  Ok(bytes)
+}
+
+/// `read_file` of an image: the image goes to the model with the result
+/// (see [`Sandbox::take_attachments`]), the text describes it.
+fn read_image(
+  sb: &Sandbox,
+  rel: &str,
+  reader: impl Read,
+) -> Result<(String, String), ToolError> {
+  let bytes = read_all(rel, reader)?;
+  let a = crate::attach::from_bytes(rel, &bytes)
+    .map_err(|e| ToolError::new(format!("{e:#}")))?;
+  let crate::attach::Content::Image {
+    width,
+    height,
+    ref media_type,
+    ..
+  } = a.content
+  else {
+    return Err(ToolError::new(format!("`{rel}` is not an image.")));
+  };
+  let kind = media_type.trim_start_matches("image/").to_uppercase();
+  let scaled = a
+    .note
+    .as_deref()
+    .map(|n| format!(", {n}"))
+    .unwrap_or_default();
+  let text = format!(
+    "`{rel}` is an image ({}, {width}×{height} as sent as {kind}{scaled}); \
+     it is attached to this result.",
+    crate::attach::size_label(a.size)
+  );
+  sb.stash_attachment(a);
+  Ok((rel.to_string(), text))
+}
+
+/// `read_file` of a PDF: its text, by lines like a text file.
+fn read_pdf(
+  rel: &str,
+  reader: impl Read,
+  start: u64,
+  end: Option<u64>,
+) -> Result<(String, String), ToolError> {
+  let bytes = read_all(rel, reader)?;
+  let pages = crate::attach::pdf_text(&bytes)
+    .map_err(|e| ToolError::new(format!("Cannot read the PDF `{rel}`: {e}")))?;
+  let all = crate::attach::join_pages(&pages);
+  let n = pages.len();
+  let s = if n == 1 { "" } else { "s" };
+  if all.trim().is_empty() {
+    return Ok((
+      rel.to_string(),
+      format!(
+        "`{rel}` is a PDF of {n} page{s} without text (perhaps scanned \
+         pages); read_file cannot show its pictures."
+      ),
+    ));
+  }
+  let lines: Vec<&str> = all.lines().collect();
+  let total = lines.len() as u64;
+  if start > total {
+    return Err(ToolError::new(format!(
+      "start_line {start} is past the end of the text of `{rel}`, which \
+       has {total} lines."
+    )));
+  }
+  let last = end.unwrap_or(total).min(total);
+  let mut out = format!(
+    "[`{rel}`: the text of a PDF of {n} page{s}, lines {start}-{last} of \
+     {total}; its layout, pictures and charts are lost]\n"
+  );
+  let mut shown = start - 1;
+  for line in &lines[(start - 1) as usize..last as usize] {
+    if out.len() + line.len() + 1 > READ_LIMIT {
+      out.push_str(&format!(
+        "[Truncated: read_file returns at most 256 KiB at a time. Continue \
+         with start_line={}.]",
+        shown + 1
+      ));
+      return Ok((rel.to_string(), out));
+    }
+    out.push_str(line);
+    out.push('\n');
+    shown += 1;
+  }
+  Ok((rel.to_string(), out))
+}
+
 fn search(
   sb: &Sandbox,
   args: SearchArgs,
@@ -776,8 +927,14 @@ fn search(
     .map_err(|e| ToolError::new(format!("Invalid regular expression: {e}")))?;
   let glob = args.glob.as_deref().map(compile_glob).transpose()?;
   let target = sb.resolve(args.path.as_deref().unwrap_or("."), Intent::List)?;
-  let files: Vec<PathBuf> = if target.meta.as_ref().is_some_and(|m| m.is_file())
-  {
+  let files: Vec<PathBuf> = if target.top {
+    sb.members()
+      .iter()
+      .flat_map(|m| walk(&m.path, &m.path, true))
+      .filter(|e| e.kind == Kind::File)
+      .map(|e| e.path)
+      .collect()
+  } else if target.meta.as_ref().is_some_and(|m| m.is_file()) {
     // A single file named explicitly gets the full read checks.
     let checked = sb.resolve(&target.rel, Intent::Read)?;
     vec![checked.abs]
@@ -798,8 +955,13 @@ fn search(
   let mut truncated = false;
   'files: for path in &files {
     let rel = sb.display_of(path);
+    let below = if target.top {
+      rel.clone()
+    } else {
+      rel_of(&target.abs, path)
+    };
     if let Some(glob) = &glob
-      && !glob_matches(glob, &rel_of(&target.abs, path))
+      && !glob_matches(glob, &below)
     {
       continue;
     }

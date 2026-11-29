@@ -126,6 +126,8 @@ pub struct Ran {
   /// Ids of the calls that failed (refused by the sandbox or an error
   /// while running), for providers that mark failed results.
   pub failed: Vec<String>,
+  /// Files calls gave the model (`read_file` of an image), by call id.
+  pub attachments: Vec<(String, Vec<crate::attach::Attachment>)>,
 }
 
 /// What the user decided about a call shown to them.
@@ -204,6 +206,9 @@ pub struct Agent {
   /// The instruction files for the system prompt and their editor; when
   /// set, the system prompt takes the instruction files from here.
   pub instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// The session's folders: the root, or the folders of a multi-root
+  /// project (see [`crate::projects`]).
+  pub folders: crate::projects::Folders,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -229,12 +234,13 @@ impl Agent {
       orchestrate: settings.helpers.orchestrate,
     }));
     let shared = Arc::clone(&state);
+    let inside = sandbox.project_paths();
     let root = sandbox.root().to_path_buf();
     let visibility: VisibilityFn = Arc::new(move |abs: &Path, shown: &str| {
       let Ok(s) = shared.lock() else {
         return Visibility::Hidden;
       };
-      let rel = abs.starts_with(&root).then_some(shown);
+      let rel = inside.iter().any(|r| abs.starts_with(r)).then_some(shown);
       let subject = Subject::Path { rel, abs };
       match s
         .perms
@@ -257,9 +263,16 @@ impl Agent {
       home: dirs::home_dir(),
       memory: None,
       instructions: None,
+      folders: crate::projects::Folders::single(&root),
       events: SharedSink::default(),
       approver: nobody(),
     }
+  }
+
+  /// The session's folders, as the sandbox got them.
+  pub fn with_folders(mut self, folders: crate::projects::Folders) -> Agent {
+    self.folders = folders;
+    self
   }
 
   /// The session's memory and instruction files.
@@ -528,16 +541,24 @@ impl Agent {
   /// fully enforced (ABI 7) · network: TCP only to ports 443, 53`.
   pub fn status(&self) -> String {
     let mode = self.mode();
-    let mut parts = vec![
-      "agent mode".to_string(),
-      format!("root {}", crate::config::tilde(self.sandbox.root())),
+    let place = if self.folders.multi() {
+      format!("folders: {}", self.folders.summary())
+    } else {
+      format!("root {}", crate::config::tilde(self.sandbox.root()))
+    };
+    let mut parts = vec!["agent mode".to_string()];
+    if let Some(name) = &self.folders.project {
+      parts.push(format!("project {name}"));
+    }
+    parts.extend([
+      place,
       if mode == Mode::Chat {
         "chat (no tools offered; Shift+Tab or /mode switches)".to_string()
       } else {
         mode.name().to_string()
       },
       self.lock.describe(),
-    ];
+    ]);
     if let Lock::Applied(report) = &self.lock
       && report.level != Level::NotEnforced
     {
@@ -568,13 +589,23 @@ impl Agent {
       .file_name()
       .map(|n| n.to_string_lossy().into_owned())
       .unwrap_or_else(|| "/".to_string());
-    let mut text = format!(
-      "You can work with the files of one project folder (named `{name}`) \
-       through the tools you have been given. All paths are relative to \
-       that folder; nothing outside it can be reached, and there is no tool \
-       that runs commands. Look at the files (list_files, search, \
-       read_file) before answering questions about them."
-    );
+    let mut text = if self.sandbox.multi() {
+      self.folders_prompt()
+    } else {
+      format!(
+        "You can work with the files of one project folder (named \
+         `{name}`) through the tools you have been given. All paths are \
+         relative to that folder; nothing outside it can be reached, and \
+         there is no tool that runs commands. Look at the files \
+         (list_files, search, read_file) before answering questions about \
+         them."
+      )
+    };
+    if !self.sandbox.multi() && self.sandbox.root_read_only() {
+      text.push_str(
+        " The folder may only be read: you cannot change files in it.",
+      );
+    }
     let extra = self.sandbox.extra();
     if !extra.is_empty() {
       let list = |w: bool| {
@@ -651,6 +682,42 @@ impl Agent {
     text
   }
 
+  /// The start of the system prompt for a session with several folders.
+  fn folders_prompt(&self) -> String {
+    let project = match &self.folders.project {
+      Some(name) => format!("the project `{name}`, which is made of "),
+      None => String::new(),
+    };
+    let list: Vec<String> = self
+      .sandbox
+      .members()
+      .iter()
+      .map(|m| {
+        format!(
+          "`{}` ({})",
+          m.name,
+          if m.writable {
+            "read and write"
+          } else {
+            "read only: you cannot change files in it"
+          }
+        )
+      })
+      .collect();
+    let first = &self.sandbox.members()[0].name;
+    format!(
+      "You can work with the files of {project}several folders through the \
+       tools you have been given: {}. Each folder appears under its name: \
+       every path starts with the folder's name (`{first}/README.md`), and \
+       `.` lists the folders; list_files and search without a path cover \
+       all of them. The folders may lie in different places on disk; \
+       nothing outside them can be reached, and there is no tool that runs \
+       commands. Look at the files (list_files, search, read_file) before \
+       answering questions about them.",
+      list.join(", ")
+    )
+  }
+
   /// Runs one round of tool calls and returns one result per call. Blocks
   /// while waiting for the user's approval.
   pub fn run_calls(&mut self, calls: &[ToolCall]) -> Ran {
@@ -678,9 +745,14 @@ impl Agent {
         continue;
       }
       self.sandbox.take_last_outcome();
+      self.sandbox.take_attachments();
       let result = self.run_call(call, &mut ran.stopped);
       if self.sandbox.take_last_outcome() == Some(audit::Outcome::Error) {
         ran.failed.push(call.id.clone());
+      }
+      let files = self.sandbox.take_attachments();
+      if !files.is_empty() {
+        ran.attachments.push((call.id.clone(), files));
       }
       self.sandbox.set_decision(None);
       if let Some(e) = self.sandbox.take_audit_error() {
@@ -1226,6 +1298,52 @@ impl Agent {
       .lock()
       .map_err(|_| anyhow!("the supervisor is not available"))?
       .run_editor(text)
+  }
+
+  /// `/screenshot`, only ever on the user's word: through the supervisor
+  /// while the lock is on (the locked session cannot reach the display).
+  /// None when the user cancelled.
+  pub fn screenshot(&self, area: bool) -> Result<Option<Vec<u8>>> {
+    if !self.exec.iter().any(|p| p == "screenshot") {
+      anyhow::bail!(
+        "screenshots are switched off: [sandbox] exec does not list \
+         \"screenshot\""
+      );
+    }
+    let verdict = self.decide(Class::Exec, &Subject::Name("screenshot"));
+    if verdict.policy == Policy::Deny {
+      anyhow::bail!("taking a screenshot is not allowed: {}", verdict.why());
+    }
+    if !self.lock.active() {
+      return Ok(match crate::capture::screenshot(area)? {
+        crate::capture::Shot::Image(b) => Some(b),
+        crate::capture::Shot::Cancelled => None,
+      });
+    }
+    let sup = self
+      .supervisor
+      .as_ref()
+      .context("the supervisor is not running, so no screenshot")?;
+    sup
+      .lock()
+      .map_err(|_| anyhow!("the supervisor is not available"))?
+      .screenshot(area)
+  }
+
+  /// A file the user attached from outside what the session may read:
+  /// through the supervisor while the lock is on. Its name and bytes.
+  pub fn read_outside(&self, path: &Path) -> Result<(String, Vec<u8>)> {
+    if !self.lock.active() {
+      return supervisor::read_outside(path);
+    }
+    let sup = self.supervisor.as_ref().context(
+      "the supervisor is not running, so files outside the \
+                project cannot be read",
+    )?;
+    sup
+      .lock()
+      .map_err(|_| anyhow!("the supervisor is not available"))?
+      .read_file(path)
   }
 
   /// The saver `/login` uses while the lock is on.
@@ -2026,6 +2144,19 @@ pub fn result_summary(tool: &str, result: &str) -> Option<String> {
   let notes = |l: &&str| l.starts_with('[') && l.ends_with(']');
   match tool {
     "read_file" => {
+      // `x.png` is an image (1.2 MB, 1280×720 as sent ...
+      if let Some(rest) = first.split_once("` is an image (").map(|(_, r)| r) {
+        let size = rest
+          .split(", ")
+          .nth(1)
+          .and_then(|s| s.split_whitespace().next())
+          .unwrap_or("");
+        return Some(format!("image {size}").trim_end().to_string());
+      }
+      if let Some(rest) = first.split_once(": the text of a PDF of ") {
+        let pages = rest.1.split(',').next().unwrap_or("");
+        return Some(format!("text of a PDF, {pages}"));
+      }
       if let Some(range) = first
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
@@ -2154,6 +2285,82 @@ mod tests {
       name: name.into(),
       arguments: args.into(),
     }
+  }
+
+  #[test]
+  fn rules_and_listings_follow_the_folders_of_a_project() {
+    use crate::projects::{Folder, FolderAccess, Folders};
+    use crate::sandbox::Access;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
+    std::fs::create_dir_all(base.join("api")).unwrap();
+    std::fs::create_dir_all(base.join("notes/private")).unwrap();
+    std::fs::write(base.join("api/x.rs"), "needle\n").unwrap();
+    std::fs::write(base.join("notes/a.md"), "needle\n").unwrap();
+    std::fs::write(base.join("notes/private/pin.md"), "needle\n").unwrap();
+    let folder = |name: &str, access| Folder {
+      name: name.into(),
+      path: base.join(name),
+      access,
+    };
+    let folders = vec![
+      folder("api", FolderAccess::Write),
+      folder("notes", FolderAccess::Read),
+    ];
+    let cfg = base.join("config.toml");
+    let text = "[permissions]\nmode = \"ask\"\n\
+                deny = [\"read:notes/private/**\"]\n\
+                allow = [\"write:api/**\"]\n";
+    std::fs::write(&cfg, text).unwrap();
+    let file = crate::config::parse_file_config(text).unwrap();
+    let settings = crate::settings::resolve_folders(
+      &file,
+      Some(&cfg),
+      &folders,
+      &crate::settings::Flags::default(),
+    )
+    .unwrap();
+    let sb = Sandbox::new(base.join("api"), Access::ReadWrite)
+      .unwrap()
+      .with_folders(&folders)
+      .unwrap();
+    let mut agent = Agent::new(
+      sb,
+      &settings,
+      Lock::Skipped("test".into()),
+      Err(Unavailable("test".into())),
+      None,
+    )
+    .with_folders(Folders {
+      project: Some("shop".into()),
+      list: folders.clone(),
+    });
+    let ran = agent.run_calls(&[
+      call("search", r#"{"pattern":"needle"}"#),
+      call("write_file", r#"{"path":"api/new.rs","content":"x"}"#),
+      call("write_file", r#"{"path":"notes/n.md","content":"x"}"#),
+    ]);
+    let found = &ran.results[0].1;
+    assert!(found.contains("api/x.rs:1:"), "{found}");
+    assert!(found.contains("notes/a.md:1:"), "{found}");
+    assert!(!found.contains("pin.md"), "{found}");
+    assert!(found.contains("permission rules keep them"), "{found}");
+    // `write:api/**` allows without asking in ask mode; nobody could be
+    // asked here.
+    assert!(
+      ran.results[1].1.starts_with("Created `api/new.rs`"),
+      "{ran:?}"
+    );
+    assert!(ran.results[2].1.contains("may only read"), "{ran:?}");
+    assert!(!base.join("notes/n.md").exists());
+    let status = agent.status();
+    assert!(
+      status.contains("project shop · folders: api (rw) · notes (ro)"),
+      "{status}"
+    );
+    let prompt = agent.system_prompt();
+    assert!(prompt.contains("`notes` (read only"), "{prompt}");
+    assert!(prompt.contains("`api/README.md`"), "{prompt}");
   }
 
   #[test]

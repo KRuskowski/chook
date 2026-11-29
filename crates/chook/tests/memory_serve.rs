@@ -1069,6 +1069,45 @@ fn chook_memory_from_the_shell() {
   let (out, _, _) =
     chook_cli(&home, &home, &["memory", "list", "--project", &dir]);
   assert!(out.contains("uses-tabs"));
+  // A saved project of several folders keeps its memory under its name;
+  // --project NAME finds it.
+  let api = home.join("api");
+  std::fs::create_dir_all(&api).unwrap();
+  std::fs::create_dir_all(home.join("projects")).unwrap();
+  std::fs::write(
+    home.join("projects").join("shop.toml"),
+    format!(
+      "folders = [{{ path = {:?}, name = \"api\" }}]\n",
+      api.display().to_string()
+    ),
+  )
+  .unwrap();
+  chook_core::projects::register_named(&api, "shop");
+  let ctx = chook_core::memory::session::context_for(&api);
+  let mut shop = Memory::open(
+    &home.join("data/memory"),
+    &ctx,
+    chook_core::memory::MemoryAccess::main(),
+    "main",
+  )
+  .unwrap();
+  shop
+    .remember(chook_core::memory::RememberInput {
+      name: "shop-uses-postgres".into(),
+      description: "The shop keeps its orders in PostgreSQL".into(),
+      ..Default::default()
+    })
+    .unwrap();
+  drop(shop);
+  let (out, err, ok) =
+    chook_cli(&home, &home, &["memory", "list", "--project", "shop"]);
+  assert!(ok, "{err}");
+  assert!(out.contains("project shop\tshop-uses-postgres"), "{out}");
+  let (out, _, _) = chook_cli(&home, &api, &["memory", "list"]);
+  assert!(
+    !out.contains("shop-uses-postgres"),
+    "the folder alone: {out}"
+  );
   // Forgetting without a terminal needs --yes.
   let (_, err, ok) =
     chook_cli(&home, &project, &["memory", "forget", "uses-tabs"]);

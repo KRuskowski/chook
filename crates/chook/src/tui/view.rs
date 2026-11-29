@@ -179,6 +179,7 @@ pub fn input(
   history: &History,
   status_line: Option<String>,
   to: Option<&str>,
+  chips: &[String],
 ) -> View {
   let t = theme::current();
   let text_w = look.inner() - PROMPT_W;
@@ -195,6 +196,10 @@ pub fn input(
   });
   let title = title.or_else(|| to.map(|name| format!("→ {name}")));
   lines.push(look.top(title.as_deref()));
+  // The files that go with the message, one row each, above the text.
+  let chip_rows = chip_rows(look, chips);
+  let chip_count = chip_rows.len();
+  lines.extend(chip_rows);
 
   let shown = crate::tui::textbox::TextBox::new(input.shown(history));
   let (text, (cur_row, cur_col)) = if searching.is_some() {
@@ -208,8 +213,8 @@ pub fn input(
     c.candidates.len().min(MAX_CANDIDATES)
       + usize::from(c.candidates.len() > MAX_CANDIDATES)
   });
-  // Borders, status line, and a row to spare.
-  let room = look.rows.saturating_sub(4 + candidates).max(1);
+  // Borders, status line, chips, and a row to spare.
+  let room = look.rows.saturating_sub(4 + candidates + chip_count).max(1);
   let visible = rows.len().min(MAX_TEXT_ROWS).min(room);
   let top = cur_row
     .saturating_sub(visible - 1)
@@ -245,7 +250,10 @@ pub fn input(
       let title = format!("search history: {}", s.query);
       (0, 1 + 2 + 1 + wrap::width(&title).min(look.box_width() - 6))
     }
-    None => (1 + cur_row - top, 1 + 2 + PROMPT_W + cur_col.min(text_w)),
+    None => (
+      1 + chip_count + cur_row - top,
+      1 + 2 + PROMPT_W + cur_col.min(text_w),
+    ),
   };
   if let Some(c) = &input.completion {
     for (i, cand) in c.candidates.iter().enumerate().take(MAX_CANDIDATES) {
@@ -270,6 +278,39 @@ pub fn input(
     lines,
     cursor: Some(cursor),
   }
+}
+
+/// Most chip rows in the box; more files are counted on the last.
+const MAX_CHIPS: usize = 4;
+
+/// `│ 📎 plot.png · 1280×720 · 1.2 MB · ~1.6k tokens   │`, dim, and the
+/// hint how to remove them on the last.
+fn chip_rows(look: &Look, chips: &[String]) -> Vec<String> {
+  if chips.is_empty() {
+    return Vec::new();
+  }
+  let t = theme::current();
+  let inner = look.inner();
+  let shown = if chips.len() > MAX_CHIPS {
+    MAX_CHIPS - 1
+  } else {
+    chips.len()
+  };
+  let mut rows = Vec::new();
+  for chip in &chips[..shown] {
+    let text = truncate(&format!("+ {chip}"), inner);
+    let w = wrap::width(&text);
+    rows.push(look.row(&look.paint(t.inline_code, &text), w));
+  }
+  if chips.len() > shown {
+    let text = format!("+ {} more files", chips.len() - shown);
+    let w = wrap::width(&text);
+    rows.push(look.row(&look.paint(t.inline_code, &text), w));
+  }
+  let hint = truncate("Backspace in the empty box removes the last", inner);
+  let w = wrap::width(&hint);
+  rows.push(look.row(&look.paint(t.dim, &hint), w));
+  rows
 }
 
 /// The box while chook prints: inactive, with a dim `…`.
@@ -485,6 +526,48 @@ mod tests {
   }
 
   #[test]
+  fn chips_sit_above_the_text_and_the_cursor_follows() {
+    let mut input = Input::new("hi");
+    let chips = vec![
+      "plot.png · 64×32 · 2 KB · ~6 tokens".to_string(),
+      "notes.md · 3 lines · 40 B · ~30 tokens".to_string(),
+    ];
+    let v = super::input(
+      &look(50),
+      &mut input,
+      &History::default(),
+      None,
+      None,
+      &chips,
+    );
+    let plain: Vec<String> =
+      v.lines.iter().map(|l| crate::wrap::strip_ansi(l)).collect();
+    assert!(plain[1].contains("+ plot.png · 64×32"), "{plain:#?}");
+    assert!(plain[2].contains("+ notes.md · 3 lines"), "{plain:#?}");
+    assert!(
+      plain[3].contains("Backspace in the empty box"),
+      "{plain:#?}"
+    );
+    assert!(plain[4].contains("> hi"), "{plain:#?}");
+    // The cursor is on the text row, after the chips.
+    assert_eq!(v.cursor.unwrap().0, 4);
+    // Many files: the last chip row counts the rest.
+    let many: Vec<String> = (0..7).map(|i| format!("f{i}.txt")).collect();
+    let v = super::input(
+      &look(50),
+      &mut Input::new(""),
+      &History::default(),
+      None,
+      None,
+      &many,
+    );
+    let plain: Vec<String> =
+      v.lines.iter().map(|l| crate::wrap::strip_ansi(l)).collect();
+    assert!(plain[4].contains("+ 4 more files"), "{plain:#?}");
+    assert!(plain.iter().all(|l| !l.contains("f3.txt")));
+  }
+
+  #[test]
   fn empty_box_shows_the_placeholder() {
     let mut input = Input::new("");
     let chat = Status {
@@ -498,6 +581,7 @@ mod tests {
       &History::default(),
       Some(status),
       None,
+      &[],
     );
     assert_eq!(
       v.lines,
@@ -521,6 +605,7 @@ mod tests {
       &History::default(),
       Some("  ".into()),
       None,
+      &[],
     );
     assert_eq!(
       v.lines[1..4],
@@ -543,6 +628,7 @@ mod tests {
       &History::default(),
       None,
       Some("login"),
+      &[],
     );
     assert_eq!(
       v.lines,
@@ -567,6 +653,7 @@ mod tests {
       &History::default(),
       None,
       Some("login"),
+      &[],
     );
     assert!(v.lines[0].contains("search history"), "{:?}", v.lines[0]);
   }

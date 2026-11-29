@@ -110,6 +110,7 @@ pub fn model_info(id: &str, current: bool) -> p::ModelInfo {
     default_level: info.default.map(Into::into),
     start_level: info.start_level().map(Into::into),
     price: info.price.map(Into::into),
+    vision: info.vision,
     current,
   }
 }
@@ -154,6 +155,7 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
     } else {
       e.content.clone()
     };
+    let vision = crate::models::info(&conv.model).vision != Some(false);
     messages.push(p::HistoryMessage {
       role,
       text,
@@ -162,6 +164,11 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
       tool_calls: calls,
       tool_call_id: e.tool_call_id.clone(),
       is_error: e.is_error,
+      attachments: e
+        .attachments
+        .iter()
+        .map(|a| a.info(&conv.model, vision, true))
+        .collect(),
     });
   }
   p::History {
@@ -506,6 +513,37 @@ mod tests {
         serde_json::json!(m.name())
       );
     }
+  }
+
+  #[test]
+  fn history_carries_the_attachments() {
+    use crate::store::{Conversation, Entry};
+    let mut conv = Conversation::new("acme", "claude-opus-5-5", None);
+    let image = crate::attach::from_bytes(
+      "shot.png",
+      &crate::attach::samples::png(300, 150),
+    )
+    .unwrap();
+    conv
+      .messages
+      .push(Entry::user_with("what is this?", vec![image.clone()]));
+    conv.messages.push(Entry::assistant(
+      "a gradient",
+      "claude-opus-5-5",
+      false,
+    ));
+    let h = history(&conv);
+    assert_eq!(h.messages.len(), 2);
+    let a = &h.messages[0].attachments[0];
+    assert_eq!(a.name, "shot.png");
+    assert_eq!(a.kind, p::AttachmentKind::Image);
+    assert_eq!((a.width, a.height), (Some(300), Some(150)));
+    assert_eq!(a.tokens, 11 * 6);
+    assert!(a.thumbnail.is_some() && a.data.is_some());
+    assert!(h.messages[1].attachments.is_empty());
+    // On the wire, messages without files carry no `attachments`.
+    let v = serde_json::to_value(&h.messages[1]).unwrap();
+    assert!(v.get("attachments").is_none(), "{v}");
   }
 
   #[test]

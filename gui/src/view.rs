@@ -31,6 +31,8 @@ use crate::motion;
 use crate::transcript::{Entry, Item, ToolState};
 use crate::ui::{self, Icon, Look, Rich};
 
+pub mod attach;
+pub mod editor;
 pub mod instructions;
 pub mod memory;
 pub mod sidebar;
@@ -56,6 +58,10 @@ pub const BODY_ID: &str = "transcript-body";
 pub const REASON_ID: &str = "reason";
 pub const RENAME_ID: &str = "session-name";
 pub const PATH_ID: &str = "path";
+/// The folders popover's path field.
+pub const FOLDER_ID: &str = "folder-path";
+/// The start screen's field for a new project's name.
+pub const PROJECT_NAME_ID: &str = "project-name";
 pub const HELPER_NAME_ID: &str = "helper-name";
 pub const MEM_NAME_ID: &str = "mem-name";
 pub const WS_FIELD_ID: &str = "ws-field";
@@ -214,6 +220,9 @@ pub fn usage_text(u: &Usage) -> Option<String> {
   let mut s = format!("{}→{} tok", tokens(p), tokens(c));
   if let Some(cached) = u.cache_read.filter(|c| *c > 0) {
     s.push_str(&format!(" ({} cached)", tokens(cached)));
+  }
+  if let Some(files) = u.attachment_tokens.filter(|n| *n > 0) {
+    s.push_str(&format!(" · ~{} for files", tokens(files)));
   }
   Some(s)
 }
@@ -510,19 +519,47 @@ fn header(app: &App) -> Widget {
   let mut children = Vec::new();
   match &m.tab {
     Tab::Main => {
-      let name = app
+      let folder = app
         .dir
         .as_ref()
         .and_then(|d| d.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "chook".into());
-      children.push(ui::icon(Icon::FolderOpen, 16.0, pal().khaki));
-      children.push(ui::label_in(&name, 15.0, c.text, Some("bold")));
-      if let Some(d) = &app.dir {
+      let folders = m.folders();
+      match m.project() {
+        Some(project) => {
+          children.push(ui::icon(Icon::Layers, 16.0, pal().khaki));
+          children.push(ui::label_in(project, 15.0, c.text, Some("bold")));
+        }
+        None => {
+          children.push(ui::icon(Icon::FolderOpen, 16.0, pal().khaki));
+          children.push(ui::label_in(&folder, 15.0, c.text, Some("bold")));
+        }
+      }
+      if folders.len() > 1 {
+        let names: Vec<&str> =
+          folders.iter().map(|f| f.name.as_str()).collect();
+        let text = ui::fit(&names.join(" · "), FontFace::Sans, 12.0, 360.0);
+        children.push(ui::label(&text, 12.0, c.text_disabled));
+      } else if let Some(d) = &app.dir {
         let path = ui::fit(&d.to_string_lossy(), FontFace::Sans, 12.0, 360.0);
         children.push(ui::label(&path, 12.0, c.text_disabled));
       }
       children.push(ui::spacer());
+      if m.ready() && !folders.is_empty() {
+        let count = if folders.len() > 1 {
+          format!("{}", folders.len())
+        } else {
+          String::new()
+        };
+        children.push(header_button(
+          app,
+          Icon::Folder,
+          &count,
+          "folders",
+          Look::Flat,
+        ));
+      }
       if matches!(m.phase, Phase::Failed(_) | Phase::Exited(_)) {
         children.push(header_button(
           app,
@@ -1236,17 +1273,24 @@ fn composer(app: &App) -> Widget {
     *flex = 1.0;
     *value = app.composer.clone();
   }
-  ui::container(
+  let mut row_children = attach::composer_tools(app);
+  row_children.push(area);
+  row_children.push(send_stop(app));
+  let row = ui::container(
     Layout {
       direction: Direction::Row,
-      spacing: 10.0,
+      spacing: 6.0,
       align_items: Align::End,
       ..Layout::default()
     },
     0.0,
     BoxStyle::default(),
-    vec![area, send_stop(app)],
-  )
+    row_children,
+  );
+  match attach::chips(app) {
+    Some(chips) => ui::column(8.0, vec![chips, row]),
+    None => row,
+  }
 }
 
 fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
@@ -1578,7 +1622,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       card(BoxStyle::default(), children)
     }
-    Entry::User { text } => {
+    Entry::User { text, attachments } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
       let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
@@ -1606,6 +1650,13 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       if let Widget::Label { text_align, .. } = &mut who {
         *text_align = gloomy_core::widget::TextAlign::Right;
       }
+      let mut children = vec![who];
+      if let Some(files) = attach::card_files(id, attachments, false, theme) {
+        children.push(files);
+      }
+      if !text.trim().is_empty() || attachments.is_empty() {
+        children.push(bubble);
+      }
       margin(ui::container(
         Layout {
           direction: Direction::Column,
@@ -1615,7 +1666,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         },
         0.0,
         BoxStyle::default(),
-        vec![who, bubble],
+        children,
       ))
     }
     Entry::Assistant {
@@ -1663,6 +1714,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       title,
       detail,
       tool,
+      attachments,
       ..
     } => {
       // The tool's own icon once done; how it stands before and if not.
@@ -1689,7 +1741,11 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         // A step under the call before it.
         text = format!("{} {text}", Icon::CornerDownRight);
       }
-      indented(ui::markdown(body_id, &text, s))
+      let line = ui::markdown(body_id, &text, s);
+      match attach::card_files(id, attachments, true, theme) {
+        Some(files) => indented(ui::column(6.0, vec![line, files])),
+        None => indented(line),
+      }
     }
     Entry::Change {
       title,
@@ -1970,7 +2026,17 @@ fn sandbox_card(m: &Model, theme: &Theme) -> Widget {
       }
       ui::row(0.0, 20.0, vec![key, ui::label(v, 13.0, color)])
     };
-    if let Some(root) = &sb.root {
+    if let Some(project) = &sb.project {
+      lines.push(row(Icon::Layers, "project", project, c.text));
+    }
+    if sb.folders.len() > 1 {
+      for (i, f) in sb.folders.iter().enumerate() {
+        let access = if f.writable { "" } else { "  (read only)" };
+        let text = format!("{}  {}{access}", f.name, f.path);
+        let key = if i == 0 { "folders" } else { "" };
+        lines.push(row(Icon::Folder, key, &text, c.text));
+      }
+    } else if let Some(root) = &sb.root {
       lines.push(row(Icon::Folder, "folder", root, c.text));
     } else {
       lines.push(row(
@@ -2046,8 +2112,8 @@ pub fn chooser(app: &App) -> Widget {
   ));
   children.push(ui::markdown(
     None,
-    "chook works in one folder at a time and cannot reach anything \
-     outside it.",
+    "chook works in the folders you open and cannot reach anything \
+     outside them. Open one, or add several to a new project.",
     small_md(theme, c.text_secondary, 13.5),
   ));
   let mut path = Widget::text_area(PATH_ID);
@@ -2086,10 +2152,21 @@ pub fn chooser(app: &App) -> Widget {
         96.0,
         37.0,
       ),
+      ui::button_sized(
+        &ui::with_icon(Icon::Plus, "Add to project"),
+        "project-pick",
+        Look::Normal,
+        theme,
+        150.0,
+        37.0,
+      ),
     ],
   ));
   if let Some(e) = error {
     children.push(ui::label(e, 13.0, c.error));
+  }
+  if !app.new_project.is_empty() {
+    children.push(new_project_card(app, width));
   }
   if let Some(dir) = here {
     // A new tab: the folder of the tab it came from, again.
@@ -2130,6 +2207,33 @@ pub fn chooser(app: &App) -> Widget {
       )
       .label(12.0),
     );
+  }
+  if !app.projects.is_empty() {
+    children.push(ui::spacer_fixed(8.0));
+    children.push(
+      Rich::new()
+        .icon(Icon::Layers, c.text_secondary)
+        .bold("Projects", c.text_secondary)
+        .label(13.0),
+    );
+    for (i, p) in app.projects.iter().enumerate() {
+      let folders = ui::fit(&p.summary(), FontFace::Sans, 12.5, width - 200.0);
+      let action = format!("project:{i}");
+      let mut row = ui::clickable_row(
+        width,
+        34.0,
+        vec![
+          (12.0, ui::icon(Icon::Layers, 15.0, pal().lavender)),
+          (38.0, ui::label_in(&p.name, 14.0, c.text, Some("bold"))),
+          (180.0, ui::label(&folders, 12.5, c.text_disabled)),
+        ],
+        &action,
+        false,
+        theme,
+      );
+      ui::ease_hover_row(&mut row, app.hover(&action));
+      children.push(row);
+    }
   }
   if !recent.is_empty() {
     children.push(ui::spacer_fixed(8.0));
@@ -2178,6 +2282,112 @@ pub fn chooser(app: &App) -> Widget {
   );
   size_root(&mut root, app.size);
   root
+}
+
+/// The start screen's card of a new project: its folders so far (each
+/// read-write or read-only, and a button to take it out), a field for
+/// its name, and the buttons that make it or open the folders once.
+fn new_project_card(app: &App, width: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let inner = width - 28.0;
+  let mut lines = vec![
+    Rich::new()
+      .icon(Icon::Layers, pal().lavender)
+      .bold("A new project", c.text)
+      .add(
+        "  ·  add more folders with the field above (Tab completes)",
+        c.text_secondary,
+      )
+      .label(13.5),
+  ];
+  for (i, (dir, read_only)) in app.new_project.iter().enumerate() {
+    let name = dir
+      .file_name()
+      .map(|n| n.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    let path =
+      ui::fit(&dir.to_string_lossy(), FontFace::Sans, 12.0, inner * 0.45);
+    let (look, text) = if *read_only {
+      (Look::Selected, "Read only")
+    } else {
+      (Look::Normal, "Read & write")
+    };
+    lines.push(ui::row(
+      8.0,
+      32.0,
+      vec![
+        ui::icon(Icon::Folder, 15.0, pal().khaki),
+        ui::label_in(&name, 14.0, c.text, Some("bold")),
+        ui::label(&path, 12.0, c.text_disabled),
+        ui::spacer(),
+        ui::icon_button(
+          Icon::Lock,
+          text,
+          &format!("project-ro:{i}"),
+          look,
+          theme,
+        ),
+        ui::icon_button(
+          Icon::X,
+          "",
+          &format!("project-unpick:{i}"),
+          Look::Flat,
+          theme,
+        ),
+      ],
+    ));
+  }
+  let mut name = Widget::text_area(PROJECT_NAME_ID);
+  if let Widget::TextArea {
+    placeholder,
+    max_lines,
+    style,
+    flex,
+    value,
+    ..
+  } = &mut name
+  {
+    *placeholder = "A name for the project, e.g. shop".into();
+    *max_lines = 1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 8.0;
+    *flex = 1.0;
+    *value = app.project_name.clone();
+  }
+  lines.push(ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 8.0,
+      align_items: Align::End,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![
+      name,
+      ui::icon_button(
+        Icon::FolderOpen,
+        "Open without saving",
+        "project-open",
+        Look::Normal,
+        theme,
+      ),
+      ui::icon_button(
+        Icon::Check,
+        "Create",
+        "project-create",
+        Look::Primary,
+        theme,
+      ),
+    ],
+  ));
+  card(
+    BoxStyle::fill(c.surface)
+      .with_radius(10.0)
+      .with_border(c.border, 1.0),
+    lines,
+  )
 }
 
 // The overlay.
@@ -2599,6 +2809,10 @@ pub fn popover(app: &App) -> Option<(Widget, f32, Placement)> {
       let w = (size.x - 32.0).clamp(300.0, 520.0);
       Some((sessions_popover(app, w - 20.0), w, Placement::Below))
     }
+    Some(Dialog::Folders) => {
+      let w = (size.x - 32.0).clamp(320.0, 560.0);
+      Some((folders_popover(app, w - 20.0), w, Placement::Below))
+    }
     _ => None,
   }
 }
@@ -2708,6 +2922,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   let Some(Dialog::Models(picker)) = &m.dialog else {
     return Widget::container();
   };
+  let legend = format!("{} sees images · $ per M tokens in / out", Icon::Eye);
   let mut children = vec![popover_title(
     Icon::Cpu,
     "Model",
@@ -2715,7 +2930,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
       ("↑↓", "model"),
       ("←→", "effort"),
       ("Enter", ""),
-      ("", "$ per M tokens in / out"),
+      ("", legend.as_str()),
     ],
     theme,
   )];
@@ -2744,13 +2959,24 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
       (
         28.0,
         ui::label_in(
-          &ui::fit(&info.id, FontFace::SansBold, 14.0, inner * 0.36),
+          &ui::fit(&info.id, FontFace::SansBold, 14.0, inner * 0.36 - 22.0),
           14.0,
           c.text,
           Some("bold"),
         ),
       ),
     ];
+    // Whether it sees images.
+    match info.vision {
+      Some(true) => {
+        pieces.push((inner * 0.40 - 24.0, ui::icon(Icon::Eye, 14.0, p_lav())))
+      }
+      Some(false) => pieces.push((
+        inner * 0.40 - 24.0,
+        ui::icon(Icon::EyeOff, 14.0, c.text_disabled),
+      )),
+      None => {}
+    }
     if info.tier.is_some() {
       pieces.push((
         inner * 0.40,
@@ -2988,6 +3214,108 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
       ui::icon_button(Icon::SquarePen, "New", "new", Look::Normal, theme),
       ui::icon_button(Icon::Play, "Resume", "resume", Look::Primary, theme),
     ],
+  ));
+  ui::column(6.0, children)
+}
+
+/// The session's folders: name, access and path of each, a button to
+/// leave one out, and a field to add one. A change starts chook again
+/// with the new folders (the conversation goes on).
+pub fn folders_popover(app: &App, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let title = match m.project() {
+    Some(p) => format!("Folders of {p}"),
+    None => "Folders".to_string(),
+  };
+  let mut children = vec![popover_title(
+    Icon::Folder,
+    &title,
+    &[("Enter", "adds"), ("Esc", "")],
+    theme,
+  )];
+  let folders = m.folders();
+  for (i, f) in folders.iter().enumerate() {
+    let (icon, access, color) = if f.writable {
+      (Icon::Folder, "read & write", pal().khaki)
+    } else {
+      (Icon::Lock, "read only", c.text_secondary)
+    };
+    let path = ui::fit(&f.path, FontFace::Sans, 12.0, inner * 0.5);
+    let mut pieces = vec![
+      ui::icon(icon, 15.0, color),
+      ui::label_in(&f.name, 14.0, c.text, Some("bold")),
+      ui::label(access, 12.0, c.text_secondary),
+      ui::label(&path, 12.0, c.text_disabled),
+      ui::spacer(),
+    ];
+    // The folder an ad hoc session started in stays.
+    let removable = folders.len() > 1 && (i > 0 || m.project().is_some());
+    if removable {
+      pieces.push(ui::icon_button(
+        Icon::X,
+        "",
+        &format!("folder-remove:{i}"),
+        Look::Flat,
+        theme,
+      ));
+    }
+    children.push(ui::row(8.0, 32.0, pieces));
+  }
+  let mut field = Widget::text_area(FOLDER_ID);
+  if let Widget::TextArea {
+    placeholder,
+    max_lines,
+    style,
+    flex,
+    value,
+    ..
+  } = &mut field
+  {
+    *placeholder = "/path/to/another/folder".into();
+    *max_lines = 1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 8.0;
+    *flex = 1.0;
+    *value = app.folder_input.clone();
+  }
+  let ro_look = if app.folder_read_only {
+    Look::Selected
+  } else {
+    Look::Normal
+  };
+  children.push(ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 8.0,
+      align_items: Align::End,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![
+      field,
+      ui::icon_button(Icon::Lock, "Read only", "folder-ro", ro_look, theme),
+      ui::icon_button(Icon::Plus, "Add", "folder-add", Look::Primary, theme),
+    ],
+  ));
+  let note = if m.folders_busy {
+    "starting chook again with the new folders…".to_string()
+  } else {
+    let saved = match m.project() {
+      Some(p) => format!(" Changes are saved to the project {p}."),
+      None => String::new(),
+    };
+    format!(
+      "chook starts again with the new folders and goes on with this \
+       conversation; only while it is not working.{saved}"
+    )
+  };
+  children.push(ui::markdown(
+    None,
+    &note,
+    small_md(theme, c.text_secondary, 12.5),
   ));
   ui::column(6.0, children)
 }

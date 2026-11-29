@@ -83,6 +83,122 @@
       ],
       "type": "object"
     },
+    "Attachment": {
+      "description": "A file attached to a message, as events and the history carry it:\nwhat chook made of it (an image scaled down and without its metadata,\na text cut to the limit, a PDF's text).",
+      "properties": {
+        "data": {
+          "description": "An image as the model gets it (PNG or JPEG, `media_type`), base64,\nfor a larger view.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind"
+        },
+        "lines": {
+          "description": "A text file's lines (of what is sent).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_type": {
+          "description": "e.g. `image/png`, `text/plain`, `application/pdf`.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "note": {
+          "description": "What the user should know, e.g. that a PDF's layout is lost.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pages": {
+          "description": "A PDF's pages.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Bytes of the file as it was attached.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thumbnail": {
+          "description": "A small PNG of an image (at most [`attach::THUMBNAIL_EDGE`] pixels\non its long edge), base64.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "default": 0,
+          "description": "About how many prompt tokens it takes with the session's model.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "Only the start of the text is sent (see `note`).",
+          "type": "boolean"
+        },
+        "width": {
+          "description": "An image's size in pixels as the model gets it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "media_type",
+        "size"
+      ],
+      "type": "object"
+    },
+    "AttachmentKind": {
+      "description": "What kind of file an attachment is.",
+      "oneOf": [
+        {
+          "const": "image",
+          "description": "PNG, JPEG, WebP or GIF, sent to the model as an image.",
+          "type": "string"
+        },
+        {
+          "const": "text",
+          "description": "A UTF-8 text file (code, a log, CSV, Markdown), sent as text.",
+          "type": "string"
+        },
+        {
+          "const": "pdf",
+          "description": "A PDF: a document for the Claude API, its text for the others.",
+          "type": "string"
+        }
+      ]
+    },
     "Budget": {
       "description": "Spend and limit of the key, when the provider reports them.",
       "properties": {
@@ -173,6 +289,28 @@
         "max"
       ],
       "type": "string"
+    },
+    "FolderInfo": {
+      "description": "One folder of a session.",
+      "properties": {
+        "name": {
+          "description": "What the model calls it (the first part of its paths when the\nsession has several folders).",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "writable": {
+          "description": "The model may change files in it (as the permissions allow); false\nfor a read-only folder.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "writable"
+      ],
+      "type": "object"
     },
     "HelperState": {
       "description": "The state of a helper agent.",
@@ -351,6 +489,14 @@
           "default": null,
           "description": "The level asked for (flag or config) before it was fitted."
         },
+        "folders": {
+          "default": [],
+          "description": "The session's folders; the first is the one it started in. With\nseveral, the model's paths start with a folder's name. Empty in a\nchat without file tools.",
+          "items": {
+            "$ref": "#/$defs/FolderInfo"
+          },
+          "type": "array"
+        },
         "helpers": {
           "default": [],
           "description": "Helpers of this session that are queued or running, by name.",
@@ -388,6 +534,14 @@
         },
         "model": {
           "type": "string"
+        },
+        "project": {
+          "default": null,
+          "description": "The named project the session belongs to (`chook -P NAME`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "provider": {
           "type": "string"
@@ -525,6 +679,15 @@
     "Usage": {
       "description": "Tokens, cost and time of a turn (all of its requests together).",
       "properties": {
+        "attachment_tokens": {
+          "description": "Of the prompt tokens, about how many the attachments (images, PDFs,\nfiles) of the conversation took: chook's estimate, the provider\ncounts them in `prompt_tokens`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cache_read": {
           "default": null,
           "description": "Prompt tokens that came from the provider's prompt cache.",
@@ -632,8 +795,14 @@
       "type": "object"
     },
     {
-      "description": "The user's message, as it went into the conversation.",
+      "description": "The user's message, as it went into the conversation, with the\nfiles attached to it.",
       "properties": {
+        "attachments": {
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "type": "array"
+        },
         "text": {
           "type": "string"
         },
@@ -850,6 +1019,30 @@
       "required": [
         "type",
         "id"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The tool call `id` gave the model files to look at (`read_file` of\nan image): what the model got, for showing next to its line.",
+      "properties": {
+        "attachments": {
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_attachments",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "attachments"
       ],
       "type": "object"
     },

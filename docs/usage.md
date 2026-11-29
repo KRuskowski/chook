@@ -123,7 +123,7 @@ chook --mode ask "tidy up the README"
 chook --chat "just a question"
 ```
 
-The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
+The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`, or the folders of a project: `-P NAME`, `--add-dir DIR`, see [projects.md](projects.md)). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
 
 | Mode | What the model may do |
 |------|-----------------------|
@@ -138,6 +138,16 @@ Rules win over the mode, for example `deny = ["edit:Cargo.lock"]` or `ask = ["wr
 On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock) and, on Linux 6.7 and later, every network connection except to your provider, so even a bug in chook could not escape; on Windows and macOS chook's own checks apply. Every tool call is recorded, with the rule that decided it, in `audit.log` next to the saved conversations. chook has no tool for running commands, on purpose.
 
 Details: [docs/agent.md](agent.md) and [docs/permissions.md](permissions.md).
+
+### Pictures, PDFs and other files
+
+```sh
+chook -a screenshot.png "why does this dialog look broken?"
+chook -a report.pdf -a notes.md "summarize both"
+grim - | chook "what is on my screen?"
+```
+
+In the chat, `@path` in a message, `/attach PATH` and `/screenshot` do the same. Images are scaled down and sent without their metadata; PDFs go to Claude as documents and to other models as text. What it costs and which models see images: [docs/agent.md](agent.md#images-pdfs-and-files).
 
 ## Helper agents and workspaces
 
