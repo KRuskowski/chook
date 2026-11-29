@@ -243,8 +243,8 @@ fn a_streaming_answer_updates_its_card_in_place() {
     Some(Widget::VirtualList { items, .. }) => items.len(),
     _ => 0,
   };
-  // The cards, and the chick's row while the turn runs.
-  assert_eq!(n, app.shown().len() + 1);
+  // Only the cards: the chick works in its own line above the field.
+  assert_eq!(n, app.shown().len());
 }
 
 #[test]
@@ -490,6 +490,40 @@ fn the_status_line_gives_way_beside_the_sidebar() {
   assert!(!kept.contains(&"status:helpers"), "{kept:?}");
   assert!(kept.contains(&"status:model"), "{kept:?}");
   assert!(kept.contains(&"status:mode"), "{kept:?}");
+}
+
+#[test]
+fn the_conversation_stays_put_when_chook_stops_working() {
+  let mut app = with_messages();
+  let status = |busy: bool| {
+    event(
+      json!({"type": "status_changed", "model": "a", "provider": "p",
+                 "mode": "ask", "tools": true, "busy": busy,
+                 "helpers": []}),
+    )
+  };
+  let list = |app: &App| {
+    let b = absolute_bounds(&app.ui, &app.interaction, LIST_ID)
+      .expect("no transcript");
+    (b.y, b.height)
+  };
+  app.pump([status(true)]);
+  app.frame(size(), 0.0);
+  assert!(app.verb_shown());
+  let working = list(&app);
+  app.pump([status(false)]);
+  app.frame(size(), 0.0);
+  assert!(!app.verb_shown());
+  assert_eq!(list(&app), working);
+  // The transcript holds only the conversation, never the chick's row.
+  let n = |app: &mut App| match find_list_mut(&mut app.ui, LIST_ID) {
+    Some(Widget::VirtualList { items, .. }) => items.len(),
+    _ => 0,
+  };
+  let idle = n(&mut app);
+  app.pump([status(true)]);
+  app.frame(size(), 0.0);
+  assert_eq!(n(&mut app), idle);
 }
 
 #[test]
