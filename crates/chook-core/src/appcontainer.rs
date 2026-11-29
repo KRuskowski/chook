@@ -1363,6 +1363,38 @@ pub fn job_with(processes: u32) -> Result<OwnedHandle> {
   Ok(job)
 }
 
+/// A job for one command inside the runner's job (nested): it only
+/// kills what is in it when it is ended or closed. The runner's job
+/// around it keeps its limits (no breaking away, the most processes, the
+/// UI restrictions) for everything in it; Windows refuses to nest a job
+/// with UI restrictions of its own.
+pub fn command_job() -> Result<OwnedHandle> {
+  // SAFETY: an anonymous job; the handle is owned from here on.
+  let job = unsafe { CreateJobObjectW(null(), null()) };
+  if job.is_null() {
+    return Err(last_error("cannot create a job object"));
+  }
+  // SAFETY: a handle we just created.
+  let job = unsafe { OwnedHandle::from_raw_handle(job) };
+  // SAFETY: zeroed is a valid empty limit structure.
+  let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+    unsafe { std::mem::zeroed() };
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  // SAFETY: valid job handle and a structure of the stated size.
+  if unsafe {
+    SetInformationJobObject(
+      job.as_raw_handle(),
+      JobObjectExtendedLimitInformation,
+      &limits as *const _ as *const c_void,
+      std::mem::size_of_val(&limits) as u32,
+    )
+  } == 0
+  {
+    return Err(last_error("cannot set the job's limits"));
+  }
+  Ok(job)
+}
+
 /// The standard handles of this process.
 fn std_handles() -> [RawHandle; 3] {
   [
@@ -1720,10 +1752,36 @@ pub fn start_runner(
     .write(true)
     .open("NUL")
     .context("cannot open NUL")?;
-  let mut env: Vec<(OsString, OsString)> = ["SystemRoot", "windir"]
-    .iter()
-    .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
-    .collect();
+  // Only the system's own variables: the runner needs nothing of the
+  // session's (keys included), and commands get theirs from the setup.
+  // Windows itself needs the profile folders to start a process in an
+  // AppContainer (it moves them into the container's folder).
+  let mut env: Vec<(OsString, OsString)> = [
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "PATH",
+    "PATHEXT",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+  ]
+  .iter()
+  .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
+  .collect();
   env.push((RUN_PROFILE_ENV.into(), session.profile().into()));
   let options = SpawnOptions {
     stdio: Some([

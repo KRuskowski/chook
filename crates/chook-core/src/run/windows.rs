@@ -116,7 +116,7 @@ impl Confined {
     };
     let (reader, writer) = std::io::pipe().context("cannot make a pipe")?;
     let nul = File::open("NUL").context("cannot open NUL")?;
-    let job = appcontainer::job_with(appcontainer::TREE_PROCESSES)?;
+    let job = appcontainer::command_job()?;
     let env: Vec<(OsString, OsString)> = setup
       .env
       .iter()
