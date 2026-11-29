@@ -26,7 +26,7 @@ Switch with **Shift+Tab** in the chat (the status line under the input box shows
 
 When chook starts in your home folder or in `/`, it says so in a dim line: the model could then reach far more than one project. It is allowed, but you may prefer `--root`.
 
-`--chat` (or `agent = false` in the config file) starts a plain chat without the tools and without the sandbox; `-a` is still accepted (it overrides `agent = false`).
+`--chat` (or `agent = false` in the config file) starts a plain chat without the tools and without the sandbox; `--agent` is still accepted (it overrides `agent = false`).
 
 ## What the model can do
 

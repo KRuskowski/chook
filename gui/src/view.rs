@@ -217,6 +217,9 @@ pub fn usage_text(u: &Usage) -> Option<String> {
   if let Some(cached) = u.cache_read.filter(|c| *c > 0) {
     s.push_str(&format!(" ({} cached)", tokens(cached)));
   }
+  if let Some(files) = u.attachment_tokens.filter(|n| *n > 0) {
+    s.push_str(&format!(" · ~{} for files", tokens(files)));
+  }
   Some(s)
 }
 

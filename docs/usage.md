@@ -139,6 +139,16 @@ On Linux chook additionally asks the kernel to block all file access outside the
 
 Details: [docs/agent.md](agent.md) and [docs/permissions.md](permissions.md).
 
+### Pictures, PDFs and other files
+
+```sh
+chook -a screenshot.png "why does this dialog look broken?"
+chook -a report.pdf -a notes.md "summarize both"
+grim - | chook "what is on my screen?"
+```
+
+In the chat, `@path` in a message, `/attach PATH` and `/screenshot` do the same. Images are scaled down and sent without their metadata; PDFs go to Claude as documents and to other models as text. What it costs and which models see images: [docs/agent.md](agent.md#images-pdfs-and-files).
+
 ## Helper agents and workspaces
 
 ```sh

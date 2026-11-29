@@ -1146,11 +1146,16 @@ impl Repl {
       let cwd = std::env::current_dir().unwrap_or_default();
       let home = dirs::home_dir();
       let path = crate::attachments::resolve(&word, &cwd, home.as_deref());
-      // `@alice` is a name, not a file.
-      if !path.is_file() && !self.engine.readable_inside(&path) {
+      // `@alice` is a name, not a file. A sandbox may not even look at a
+      // file outside the project (Windows): such a file is tried too.
+      let candidate = match std::fs::metadata(&path) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+      };
+      if !candidate {
         continue;
       }
-      match self.attach_path(&word, false).await {
+      match self.attach_path(&word).await {
         Some(a) => files.push(a),
         None => {
           self.pending.restore(files);
@@ -1728,7 +1733,7 @@ impl Repl {
       Command::Attach(None) => self.list_pending(),
       Command::Attach(Some(path)) => {
         let path = path.trim().trim_matches(['"', '\'']).to_string();
-        if let Some(a) = self.attach_path(&path, true).await {
+        if let Some(a) = self.attach_path(&path).await {
           note(format!("attached {}", a.describe()));
           self.pending.push(a);
         }
@@ -2768,13 +2773,12 @@ impl Repl {
   }
 
   /// Reads a file to attach. A file the session may read is read at
-  /// once; one outside the project only after the user said yes
-  /// (`ask`), through the supervisor while the lock is on. None after a
-  /// problem, which is printed.
+  /// once; one outside the project only after the user said yes,
+  /// through the supervisor while the lock is on. None after a problem,
+  /// which is printed.
   async fn attach_path(
     &mut self,
     word: &str,
-    ask: bool,
   ) -> Option<chook_core::attach::Attachment> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let home = dirs::home_dir();
@@ -2786,7 +2790,6 @@ impl Repl {
       ));
       return None;
     }
-    let _ = ask;
     if !self.engine.readable_inside(&path) {
       let question = format!(
         "{}attach {} from outside the project?",
@@ -3058,8 +3061,8 @@ fn margin() -> &'static str {
   if ui::stderr_layout() { " " } else { "" }
 }
 
-/// Rows of the `/model` list: tier, effort levels and price of each
-/// model. The current model shows the effort in use; the others the
+/// Rows of the `/model` list: tier, effort levels, price and whether it
+/// sees images. The current model shows the effort in use; the others the
 /// configured level, else their own starting level.
 fn model_items(
   names: &[String],
@@ -3076,8 +3079,21 @@ fn model_items(
       } else {
         wanted.or(info.start_level())
       };
-      let price = info.price.map(|p| p.short()).unwrap_or_default();
-      Item::new(name, &price).with_model(info.tier, info.levels, shown)
+      let price = info.price.map(|p| p.short());
+      let vision = match info.vision {
+        Some(true) => Some("sees images"),
+        Some(false) => Some("text only"),
+        None => None,
+      };
+      let about: Vec<String> = price
+        .into_iter()
+        .chain(vision.map(str::to_string))
+        .collect();
+      Item::new(name, &about.join(" · ")).with_model(
+        info.tier,
+        info.levels,
+        shown,
+      )
     })
     .collect()
 }
@@ -3351,10 +3367,12 @@ mod tests {
     let items = model_items(&names, "gemini-pro", Some(Effort::High), None);
     assert_eq!(items[0].effort(), Some(Effort::High));
     assert_eq!(items[0].tier, Some(crate::models::Tier::Frontier));
-    assert_eq!(items[0].about, "", "no price unless certain");
+    assert_eq!(items[0].about, "sees images", "no price unless certain");
     // Others start at their own level, or the configured one.
     assert_eq!(items[1].effort(), Some(Effort::Medium));
-    assert_eq!(items[1].about, "$4/$20");
+    assert_eq!(items[1].about, "$4/$20 · sees images");
+    assert_eq!(items[2].about, "text only");
+    assert_eq!(items[3].about, "", "not known either way");
     assert_eq!(items[2].effort(), None);
     assert!(items[2].levels.is_empty());
     assert_eq!(items[3].tier, None);

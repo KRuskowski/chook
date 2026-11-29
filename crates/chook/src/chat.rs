@@ -289,6 +289,10 @@ pub fn footer_text(
   if let Some(n) = usage.cache_read.filter(|n| *n > 0) {
     parts.push(format!("{n} cached"));
   }
+  // chook's estimate of what the pictures and files took of the prompt.
+  if let Some(n) = usage.attachment_tokens.filter(|n| *n > 0) {
+    parts.push(format!("~{n} for files"));
+  }
   if let Some(cost) = usage.cost {
     parts.push(format_cost(cost));
   }
@@ -363,6 +367,18 @@ mod tests {
       elapsed_ms: ms,
       ..Usage::default()
     }
+  }
+
+  #[test]
+  fn footer_counts_the_files() {
+    let u = Usage {
+      attachment_tokens: Some(1206),
+      ..usage(Some(2950), Some(31), 2100)
+    };
+    assert_eq!(
+      footer_text("claude-opus-5-5", &u, &Budget::default(), false),
+      "claude-opus-5-5 · 2950→31 tokens · ~1206 for files · 2.1s"
+    );
   }
 
   #[test]
