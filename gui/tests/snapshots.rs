@@ -403,71 +403,312 @@ fn approval_with_choices() {
   check("approval-choices", &mut app);
 }
 
-#[test]
-fn memory() {
+/// Answers the app's latest request of `method` with `result`.
+fn answer(
+  app: &mut App,
+  out: &[chook_protocol::Request],
+  method: &str,
+  result: Value,
+) {
+  let req = out
+    .iter()
+    .rev()
+    .find(|r| r.method == method)
+    .unwrap_or_else(|| panic!("no {method} request"));
+  let id = serde_json::to_value(&req.id).unwrap();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": result}))]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn note(
+  name: &str,
+  kind: &str,
+  region: &str,
+  label: &str,
+  layer: &str,
+  imp: u8,
+  desc: &str,
+  updated: &str,
+) -> Value {
+  json!({"name": name, "kind": kind, "region": region,
+         "region_label": label, "layer": layer, "description": desc,
+         "importance": imp, "source": "main",
+         "created": "2026-11-02T09:00:00Z", "updated": updated,
+         "use_count": 3, "superseded": false})
+}
+
+/// A memory with the main agent's layer, the project (and a helper's
+/// notes under it), global and an open reminder; its view open.
+fn memory_view() -> App {
   let mut app = session(true);
+  app.now_override = Some(1_795_856_400);
   app.model.open_memory();
-  app.outbox();
-  let fact =
-    |name: &str, kind: &str, region: &str, label: &str, imp: u8, desc: &str| {
-      json!({"name": name, "kind": kind, "region": region,
-           "region_label": label, "description": desc, "importance": imp,
-           "source": "main", "created": "2026-11-20T09:00:00Z",
-           "updated": "2026-11-27T09:00:00Z", "use_count": 3,
-           "superseded": false})
-    };
+  let out = app.outbox();
+  let mut reminder = note(
+    "update-screenshots",
+    "reminder",
+    "project",
+    "project calc",
+    "p",
+    1,
+    "Update the screenshots before the next release",
+    "2026-11-27T09:00:00Z",
+  );
+  reminder["reminder"] = json!({"trigger": "session", "when": "next session"});
   let facts = vec![
-    fact(
-      "short-answers",
-      "user",
-      "global",
-      "global",
-      3,
-      "The user wants short answers without preamble",
+    note(
+      "run-tests-first",
+      "feedback",
+      "agent",
+      "agent main",
+      "a",
+      2,
+      "Run the tests before saying something works",
+      "2026-11-26T09:00:00Z",
     ),
-    fact(
+    reminder.clone(),
+    note(
       "uses-tokio",
       "project",
       "project",
       "project calc",
+      "p",
       2,
       "The async runtime is tokio; no async-std",
+      "2026-11-20T09:00:00Z",
     ),
-    fact(
-      "docs-style",
-      "feedback",
-      "project",
-      "project calc",
-      1,
-      "Doc comments say what a function does, not how",
-    ),
-    fact(
+    note(
       "bench-folder",
       "reference",
       "project",
       "project calc",
+      "p",
       1,
       "Benchmarks live in benches/, run with cargo bench",
+      "2026-10-01T09:00:00Z",
+    ),
+    note(
+      "docs-style",
+      "feedback",
+      "agent",
+      "agent docs",
+      "d",
+      1,
+      "Doc comments say what a function does, not how",
+      "2026-11-27T09:00:00Z",
+    ),
+    note(
+      "short-answers",
+      "user",
+      "global",
+      "global",
+      "g",
+      3,
+      "The user wants short answers without preamble",
+      "2026-11-15T09:00:00Z",
+    ),
+    note(
+      "never-reboot",
+      "feedback",
+      "global",
+      "global",
+      "g",
+      3,
+      "Never reboot the shared workstation",
+      "2026-11-25T09:00:00Z",
     ),
   ];
-  let first = facts[1].clone();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
-    "facts": facts,
+  answer(
+    &mut app,
+    &out,
+    "memory/list",
+    json!({
+    "facts": facts, "reminders": [reminder],
     "regions": [
+      {"kind": "agent", "label": "agent main", "facts": 1,
+       "writable": true, "id": "a"},
       {"kind": "project", "label": "project calc", "facts": 3,
-       "writable": true},
-      {"kind": "global", "label": "global", "facts": 1, "writable": true}],
-    "enabled": true}}))]);
-  app.model.memory_select(1);
-  app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 6, "result": {
-    "fact": first,
-    "body": "Every async function runs on **tokio** (multi-thread \
-             runtime). Do not add `async-std`.",
-    "about": ["file:Cargo.toml", "tool:cargo"]}}))]);
+       "writable": true, "id": "p"},
+      {"kind": "global", "label": "global", "facts": 2, "writable": true,
+       "id": "g"},
+      {"kind": "agent", "label": "agent docs", "facts": 1,
+       "writable": false, "id": "d", "helper": true}],
+    "enabled": true}),
+  );
+  let layer = |id: &str, kind: &str, label: &str, facts: u64, bytes: u64| {
+    json!({"id": id, "kind": kind, "label": label, "facts": facts,
+           "bytes": bytes, "newest": "2026-11-27T09:00:00Z",
+           "vectors": facts, "missing_vectors": 0, "writable": id != "d",
+           "helper": id == "d"})
+  };
+  answer(
+    &mut app,
+    &out,
+    "memory/layers",
+    json!({
+    "layers": [layer("a", "agent", "agent main", 1, 9216),
+               layer("p", "project", "project calc", 3, 41_984),
+               layer("g", "global", "global", 2, 23_552),
+               layer("d", "agent", "agent docs", 1, 8192)],
+    "meaning": {"mode": "local", "ready": true}}),
+  );
+  app
+}
+
+#[test]
+fn memory() {
+  let mut app = memory_view();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // A search: hits highlighted, one found by meaning.
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  for c in "restart machine".chars() {
+    app.input(&gloomy_core::input::InputEvent::typed(c), &mut clip);
+  }
+  let out = app.outbox();
+  let hit = |f: Value, via: &str, matched: Value, why: &str| {
+    json!({"fact": f, "score": 1.0, "via": via, "reasons": [why],
+           "matched": matched})
+  };
+  answer(
+    &mut app,
+    &out,
+    "memory/recall",
+    json!({"results": [
+      hit(note("never-reboot", "feedback", "global", "global", "g", 3,
+               "Never reboot the shared workstation", "2026-11-25T09:00:00Z"),
+          "meaning", json!([]), "similar in meaning"),
+      hit(note("run-tests-first", "feedback", "agent", "agent main", "a", 2,
+               "Run the tests before saying something works",
+               "2026-11-26T09:00:00Z"),
+          "text", json!(["works"]), "matches \"works\" in description"),
+    ]}),
+  );
+  assert!(app.click("memcard:@g/never-reboot"));
+  let out = app.outbox();
+  answer(
+    &mut app,
+    &out,
+    "memory/get",
+    json!({
+    "fact": note("never-reboot", "feedback", "global", "global", "g", 3,
+                 "Never reboot the shared workstation",
+                 "2026-11-25T09:00:00Z"),
+    "body": "Other agents run VMs and builds on it; a reboot kills their \
+             work. **Ask** instead.",
+    "about": ["topic:workstation"]}),
+  );
   check("memory", &mut app);
 }
 
+#[test]
+fn memory_layers_and_a_drag() {
+  let mut app = memory_view();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  // Tick one, then drag another: both go.
+  assert!(app.click("memcheck:@p/bench-folder"));
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  let from = card_center(&app, "memcard:@p/uses-tokio");
+  let to = card_center(&app, "memcol:g");
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  app.pointer_move(from);
+  app.pointer_down(from, Default::default(), 0, &mut clip);
+  app.pointer_move(Vec2::new(from.x + 30.0, from.y + 10.0));
+  app.pointer_move(to);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert_eq!(app.mem_drag().unwrap().over.as_deref(), Some("g"));
+  check("memory-drag", &mut app);
+  app.pointer_up(to);
+  let out = app.outbox();
+  let mv = out.iter().find(|r| r.method == "memory/move").unwrap();
+  assert_eq!(
+    mv.params,
+    json!({"names": ["@p/uses-tokio"], "layer": "g"}),
+    "the dragged card was not ticked: it goes alone"
+  );
+}
+
+/// The middle of the widget `id` on screen.
+fn card_center(app: &App, id: &str) -> Vec2 {
+  let b =
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .unwrap_or_else(|| panic!("no {id}"));
+  Vec2::new(b.x + b.width / 2.0, b.y + b.height / 2.0)
+}
+
+#[test]
+fn memory_graph() {
+  let mut app = memory_view();
+  assert!(app.click("mem-mode:graph"));
+  let out = app.outbox();
+  let n = |k: &str, l: &str, f: Option<Value>| match f {
+    Some(f) => json!({"key": k, "label": l, "fact": f}),
+    None => json!({"key": k, "label": l}),
+  };
+  let f = |name: &str, region: &str, label: &str, layer: &str, imp: u8| {
+    note(
+      name,
+      "feedback",
+      region,
+      label,
+      layer,
+      imp,
+      "d",
+      "2026-11-25T09:00:00Z",
+    )
+  };
+  answer(
+    &mut app,
+    &out,
+    "memory/graph",
+    json!({
+    "nodes": [
+      n("@a/run-tests-first", "run-tests-first",
+        Some(f("run-tests-first", "agent", "agent main", "a", 2))),
+      n("@p/uses-tokio", "uses-tokio",
+        Some(f("uses-tokio", "project", "project calc", "p", 2))),
+      n("@p/bench-folder", "bench-folder",
+        Some(f("bench-folder", "project", "project calc", "p", 1))),
+      n("@p/update-screenshots", "update-screenshots",
+        Some(f("update-screenshots", "project", "project calc", "p", 1))),
+      n("@g/short-answers", "short-answers",
+        Some(f("short-answers", "global", "global", "g", 3))),
+      n("@g/never-reboot", "never-reboot",
+        Some(f("never-reboot", "global", "global", "g", 3))),
+      n("file:Cargo.toml", "Cargo.toml", None),
+      n("file:benches/", "benches/", None)],
+    "edges": [
+      {"from": 1, "to": 6, "rel": "about"},
+      {"from": 2, "to": 6, "rel": "about"},
+      {"from": 2, "to": 7, "rel": "about"},
+      {"from": 0, "to": 5, "rel": "relates"},
+      {"from": 3, "to": 1, "rel": "relates"},
+      {"from": 4, "to": 5, "rel": "contradicts"}],
+    "left_out": 0}),
+  );
+  check("memory-graph", &mut app);
+}
+
+#[test]
+fn a_note_being_edited() {
+  let mut app = memory_view();
+  assert!(app.click("memcard:@p/uses-tokio"));
+  let out = app.outbox();
+  answer(
+    &mut app,
+    &out,
+    "memory/get",
+    json!({
+    "fact": note("uses-tokio", "project", "project", "project calc", "p", 2,
+                 "The async runtime is tokio; no async-std",
+                 "2026-11-20T09:00:00Z"),
+    "body": "Every async function runs on **tokio** (multi-thread \
+             runtime). Do not add `async-std`."}),
+  );
+  assert!(app.click("mem-edit"));
+  check("memory-edit", &mut app);
+}
 #[test]
 fn a_helpers_question() {
   let mut app = session(true);
@@ -552,30 +793,6 @@ fn a_context_menu_on_a_code_block() {
       .contains(gloomy_core::text_area::COPY_CODE_ACTION)
   );
   check("menu", &mut app);
-}
-
-#[test]
-fn a_note_being_edited() {
-  let mut app = session(true);
-  app.model.open_memory();
-  app.outbox();
-  let fact = json!({"name": "uses-tokio", "kind": "project",
-    "region": "project", "region_label": "project calc",
-    "description": "The async runtime is tokio; no async-std",
-    "importance": 2, "source": "main", "created": "2026-11-20T09:00:00Z",
-    "updated": "2026-11-27T09:00:00Z", "use_count": 3, "superseded": false});
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
-    "facts": [fact.clone()],
-    "regions": [{"kind": "project", "label": "project calc", "facts": 1,
-                 "writable": true}],
-    "enabled": true}}))]);
-  app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
-    "fact": fact,
-    "body": "Every async function runs on **tokio** (multi-thread \
-             runtime). Do not add `async-std`."}}))]);
-  assert!(app.click("mem-edit"));
-  check("memory-edit", &mut app);
 }
 
 /// The status of a session with file tools, whose memory and

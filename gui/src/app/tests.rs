@@ -526,16 +526,149 @@ fn the_conversation_stays_put_when_chook_stops_working() {
   assert_eq!(n(&mut app), idle);
 }
 
+/// The memory view with a note in the agent layer and two in the
+/// project, one of them an open reminder.
+fn memory_app() -> (App, MemoryClipboard) {
+  let mut app = ready();
+  let clip = MemoryClipboard::new();
+  app.click("memory");
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/list", "memory/layers"]);
+  let id = |m: &str| {
+    serde_json::to_value(&out.iter().find(|r| r.method == m).unwrap().id)
+      .unwrap()
+  };
+  let fact = |name: &str, layer: &str, region: &str| {
+    json!({"name": name, "kind": "note", "region": region,
+           "region_label": format!("{region} p"), "layer": layer,
+           "description": format!("about {name}"), "importance": 1,
+           "source": "main", "created": "2026-11-28T09:00:00Z",
+           "updated": "2026-11-28T09:00:00Z", "use_count": 0,
+           "superseded": false})
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id("memory/list"),
+    "result": {
+      "facts": [fact("tabs", "a", "agent"), fact("short", "p", "project"),
+                fact("bench", "p", "project")],
+      "regions": [
+        {"kind": "agent", "label": "agent main", "facts": 1,
+         "writable": true, "id": "a"},
+        {"kind": "project", "label": "project p", "facts": 2,
+         "writable": true, "id": "p"},
+        {"kind": "global", "label": "global", "facts": 0,
+         "writable": true, "id": "g"}],
+      "enabled": true}}))]);
+  app.frame(size(), 0.0);
+  (app, clip)
+}
+
+#[test]
+fn the_memory_view_takes_the_conversations_place() {
+  let (mut app, mut clip) = memory_app();
+  // No composer while it is open; the search box has the keys.
+  assert!(app.model.memory().is_some());
+  typed(&mut app, "tabs", &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out).last().unwrap(), "memory/recall");
+  assert_eq!(out.last().unwrap().params["query"], "tabs");
+  // Esc steps back: the search first, then the view.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.mem_search.is_empty());
+  assert!(app.model.memory().is_some());
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.model.memory().is_none());
+  // Ctrl+Shift+M opens it again, and closes it.
+  app.input(
+    &InputEvent::key(Key::Character("m".into()), Modifiers::CTRL_SHIFT),
+    &mut clip,
+  );
+  assert!(app.model.memory().is_some());
+}
+
+#[test]
+fn memory_cards_click_tick_and_move_in_bulk() {
+  let (mut app, mut clip) = memory_app();
+  // A press without a move is a click: the note in full.
+  let pos = center(&app, "memcard:@p/short");
+  app.pointer_down(pos, Modifiers::default(), 0, &mut clip);
+  app.pointer_up(pos);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/get"]);
+  assert_eq!(
+    app.model.memory().unwrap().selected.as_deref(),
+    Some("@p/short")
+  );
+  // Shift-click ticks a range in the order on show; Ctrl one.
+  app.frame(size(), 0.0);
+  app.pointer_down(
+    center(&app, "memcard:@a/tabs"),
+    Modifiers::CTRL,
+    0,
+    &mut clip,
+  );
+  app.pointer_up(center(&app, "memcard:@a/tabs"));
+  app.frame(size(), 0.0);
+  app.pointer_down(
+    center(&app, "memcard:@p/bench"),
+    Modifiers::SHIFT,
+    0,
+    &mut clip,
+  );
+  app.pointer_up(center(&app, "memcard:@p/bench"));
+  assert_eq!(app.model.memory().unwrap().checked.len(), 3);
+  app.frame(size(), 0.0);
+  // The bulk bar moves them to global.
+  assert!(app.click("mem-move:g"));
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/move"]);
+  assert_eq!(out[0].params["layer"], "g");
+  assert_eq!(out[0].params["names"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_dragged_card_lands_in_another_column_and_slides_in() {
+  let (mut app, mut clip) = memory_app();
+  let from = center(&app, "memcard:@a/tabs");
+  let to = center(&app, "memcol:p");
+  app.pointer_move(from);
+  app.pointer_down(from, Modifiers::default(), 0, &mut clip);
+  // A small wobble is no drag yet.
+  app.pointer_move(Vec2::new(from.x + 2.0, from.y));
+  assert!(app.mem_drag().is_none());
+  app.pointer_move(to);
+  app.frame(size(), 0.0);
+  let d = app.mem_drag().unwrap();
+  assert_eq!((d.from.as_str(), d.over.as_deref()), ("a", Some("p")));
+  assert!(app.overlay.is_some(), "the ghost follows the pointer");
+  // Dropped back on its own column: nothing moves.
+  let own = center(&app, "memcol:a");
+  app.pointer_move(own);
+  app.pointer_up(own);
+  assert!(app.outbox().is_empty());
+  // Onto the project's column: it moves there.
+  app.frame(size(), 0.0);
+  app.pointer_move(from);
+  app.pointer_down(from, Modifiers::default(), 0, &mut clip);
+  app.pointer_move(to);
+  app.pointer_up(to);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/move"]);
+  assert_eq!(out[0].params, json!({"names": ["@a/tabs"], "layer": "p"}));
+  let id = serde_json::to_value(&out[0].id).unwrap();
+  let moved = json!({"name": "tabs", "kind": "note", "region": "project",
+    "region_label": "project p", "layer": "p", "description": "d",
+    "importance": 1, "source": "main", "created": "2026-11-28T09:00:00Z",
+    "updated": "2026-11-28T09:00:00Z", "use_count": 0, "superseded": false});
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id,
+    "result": {"done": [moved], "failed": []}}))]);
+  app.frame(size(), 0.0);
+  assert!(app.mem_arriving("@p/tabs"), "it slides into its new column");
+}
+
 #[test]
 fn the_note_form_works_with_the_keyboard() {
-  let mut app = ready();
-  let mut clip = MemoryClipboard::new();
-  app.model.open_memory();
+  let (mut app, mut clip) = memory_app();
   app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 2, "result": {
-    "facts": [], "regions": [{"kind": "project", "label": "project p",
-    "facts": 0, "writable": true}], "enabled": true}}))]);
-  app.frame(size(), 0.0);
   assert!(app.click("mem-new"));
   app.frame(size(), 0.0);
   typed(&mut app, "short", &mut clip);
@@ -554,12 +687,42 @@ fn the_note_form_works_with_the_keyboard() {
     json!({"name": "short", "description": "short answers",
            "body": "No preamble.", "kind": "note", "importance": 2})
   );
-  // Esc leaves a form, not the dialog.
+  // Esc leaves a form, not the view.
   assert!(app.click("mem-new"));
   app.input(&key(Key::Escape), &mut clip);
   assert!(app.model.memory_form().is_none());
-  assert!(app.panel_open());
+  assert!(app.model.memory().is_some());
   assert!(!app.modal());
+}
+
+#[test]
+fn narrow_windows_fold_the_columns_that_do_not_fit() {
+  let (mut app, _clip) = memory_app();
+  app.frame(Vec2::new(620.0, 700.0), 0.0);
+  let width = |id: &str| {
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .map(|b| b.width)
+      .unwrap_or(0.0)
+  };
+  assert!(width("memcol:a") >= crate::view::memory::COL_MIN - 1.0);
+  assert_eq!(width("memcol:g"), crate::view::memory::STRIP_W);
+  // A click on a strip unfolds it.
+  assert!(app.click("mem-focus:g"));
+  app.frame(Vec2::new(620.0, 700.0), 0.0);
+  let width = |id: &str| {
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .map(|b| b.width)
+      .unwrap_or(0.0)
+  };
+  assert!(width("memcol:g") >= crate::view::memory::COL_MIN - 1.0);
+}
+
+/// The middle of the widget `id` on screen.
+fn center(app: &App, id: &str) -> Vec2 {
+  let b =
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .unwrap_or_else(|| panic!("no {id}"));
+  Vec2::new(b.x + b.width / 2.0, b.y + b.height / 2.0)
 }
 
 #[test]
@@ -1563,4 +1726,33 @@ fn switching_scope_in_the_instructions_panel_reads_the_other_file() {
   assert!(app.model.instructions().unwrap().preview);
   chord(&mut app, "ctrl+p", &mut clip);
   assert!(!app.model.instructions().unwrap().preview);
+}
+
+#[test]
+fn the_memory_opens_from_the_header_the_menu_and_the_sidebar() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "status_changed", "model": "a",
+    "provider": "p", "mode": "ask", "tools": true, "busy": false,
+    "helpers": [], "memory": {"enabled": true, "facts": 2,
+    "instructions": []}}))]);
+  app.click("sidebar:toggle");
+  settled(&mut app);
+  let mut buttons = 0;
+  walk(&app.ui, &mut |w| {
+    if let Widget::Button { action, .. } = w
+      && action == "memory"
+    {
+      buttons += 1;
+    }
+  });
+  assert_eq!(buttons, 2, "the header's and the sidebar's");
+  click_at(&mut app, "memory", &mut clip);
+  assert!(app.model.memory().is_some());
+  // The same button closes it again.
+  settled(&mut app);
+  click_at(&mut app, "memory", &mut clip);
+  assert!(app.model.memory().is_none());
+  app.click("app-menu");
+  assert!(app.menu.as_ref().unwrap().contains("memory"));
 }

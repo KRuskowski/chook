@@ -21,6 +21,7 @@
 pub mod app;
 pub mod highlight;
 pub mod hub;
+pub mod memgraph;
 pub mod model;
 pub mod motion;
 pub mod rpc;

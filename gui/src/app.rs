@@ -51,6 +51,7 @@ use crate::motion;
 use crate::start::Settings;
 pub use crate::start::TabsMode;
 use crate::transcript::{Entry, Transcript};
+use crate::view::memory::MEM_SEARCH_ID;
 use crate::view::{
   self, APPROVAL_ID, COMPOSER_ID, HELPER_NAME_ID, LIST_ID, MEM_BODY_ID,
   MEM_DESC_ID, MEM_NAME_ID, PATH_ID, REASON_ID, RENAME_ID, STATUS_ID,
@@ -58,8 +59,10 @@ use crate::view::{
 };
 
 mod instructions;
+mod memory;
 mod sessions;
 
+pub use memory::MemDrag;
 pub use sessions::TabInfo;
 
 /// Which screen is up.
@@ -112,7 +115,18 @@ pub struct App {
   pub rename: String,
   pub helper_name: String,
   pub path_input: String,
-  /// The note form's fields in the memory panel.
+  /// The memory view's search box.
+  pub mem_search: String,
+  /// A card pressed in the memory view: its note, where, with which
+  /// modifiers (a click or the start of a drag).
+  mem_press: Option<(String, Vec2, Modifiers)>,
+  /// A card being dragged to another layer.
+  mem_drag: Option<MemDrag>,
+  /// The memory graph's layout, settling.
+  mem_layout: Option<crate::memgraph::Layout>,
+  /// Notes that just moved, sliding into their column.
+  mem_arriving: HashSet<String>,
+  /// The note form's fields in the memory view.
   pub mem_name: String,
   pub mem_desc: String,
   pub mem_body: String,
@@ -264,6 +278,11 @@ impl App {
       helper_name: String::new(),
       path_input: String::new(),
       open_request: None,
+      mem_search: String::new(),
+      mem_press: None,
+      mem_drag: None,
+      mem_layout: None,
+      mem_arriving: HashSet::new(),
       mem_name: String::new(),
       mem_desc: String::new(),
       mem_body: String::new(),
@@ -430,6 +449,7 @@ impl App {
     if let Some(o) = &mut self.overlay {
       moving |= gloomy_core::tick(o, dt);
     }
+    moving |= self.memory_frame();
     self.rebuild();
     moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
   }
@@ -439,6 +459,7 @@ impl App {
   pub fn settle(&mut self) {
     self.anim.get_mut().settle();
     self.toasts.settle();
+    self.memory_settle();
     self.rebuild();
   }
 
@@ -529,6 +550,7 @@ impl App {
   pub fn rebuild(&mut self) {
     self.harvest();
     self.track_motion();
+    self.memory_track();
     self.effects.get_mut().clear();
     for piece in view::status_pieces(&self.model, &self.theme) {
       if let (Some(action), Some(tip)) = (piece.action, piece.tip) {
@@ -653,6 +675,11 @@ impl App {
   /// card of the approval on show and the "working" row.
   fn transcript(&mut self) -> Widget {
     let tab = self.model.tab.clone();
+    if self.model.memory().is_some() {
+      // The memory view takes the conversation's place.
+      self.list_tab = None;
+      return view::memory::memory_page(self);
+    }
     if let Tab::Workspace(_) = tab {
       // A workspace has no conversation: its view.
       self.list_tab = None;
@@ -825,6 +852,9 @@ impl App {
     if let Some(menu) = &self.menu {
       layers.push(menu.layer(size, &theme));
     }
+    if let Some(ghost) = view::memory::drag_ghost(self) {
+      layers.push(ghost);
+    }
     view::stack(layers, size)
   }
 
@@ -850,6 +880,10 @@ impl App {
       );
     }
     if self.screen == Screen::Session && self.model.ready() {
+      items.push(
+        MenuItem::new(format!("{}  Memory", ui_icon::Brain), "memory")
+          .with_keys("Ctrl+Shift+M"),
+      );
       items.push(
         MenuItem::new(
           format!("{}  Instructions", ui_icon::NotebookPen),
@@ -1035,6 +1069,18 @@ impl App {
       self.interaction.focused_id = Some(HELPER_NAME_ID.into());
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
       self.text_events();
+      return;
+    }
+    if self.model.memory().is_some() {
+      // The app's own keys still work (but Esc is the view's).
+      if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string)
+        && action != "escape"
+        && !action.starts_with("instructions-")
+      {
+        self.shortcut(&action);
+        return;
+      }
+      self.memory_key(ev, clip);
       return;
     }
     if self.panel_open() && !self.focus_is(COMPOSER_ID) {
@@ -1238,25 +1284,8 @@ impl App {
     }
     let key = plain_key(ev);
     if key == Some(Key::Escape) {
-      if self.model.memory_form().is_some() {
-        // Out of the note form, back to the list.
-        self.model.memory_cancel_edit();
-        return;
-      }
       self.model.close_dialog();
       self.interaction.focused_id = Some(COMPOSER_ID.into());
-      return;
-    }
-    match &self.model.dialog {
-      Some(Dialog::Memory(_)) if self.model.memory_form().is_some() => {
-        self.memory_form_key(ev, clip)
-      }
-      Some(Dialog::Memory(_)) => match key {
-        Some(Key::Up) => self.model.memory_move(-1),
-        Some(Key::Down) => self.model.memory_move(1),
-        _ => {}
-      },
-      _ => {}
     }
   }
 
@@ -1278,10 +1307,7 @@ impl App {
         self.open_popover("sessions", |m| m.open_sessions());
       }
       "new" => self.model.new_session(),
-      "memory" => {
-        self.interaction.focused_id = None;
-        self.model.open_memory();
-      }
+      "memory" => self.toggle_memory(),
       "instructions" => self.open_instructions(),
       "instructions-save" | "instructions-preview" => {
         let verb = action.replace("instructions-", "instr-");
@@ -1322,6 +1348,9 @@ impl App {
 
   /// Shows `tab` in the main view.
   pub fn select_target(&mut self, tab: Tab) {
+    if self.model.memory().is_some() {
+      self.model.close_dialog();
+    }
     self.model.select(tab);
     if self.popover_open() {
       self.close_popover();
@@ -1430,10 +1459,10 @@ impl App {
           COMPOSER_ID => self.composer = text,
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
-          MEM_NAME_ID => self.mem_name = text,
           WS_FIELD_ID => self.ws_text = text,
-          MEM_DESC_ID => self.mem_desc = text,
-          MEM_BODY_ID => self.mem_body = text,
+          MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
+            self.memory_text(&id, text, false)
+          }
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           view::instructions::INSTR_ID => self.instr_text = text,
@@ -1460,17 +1489,8 @@ impl App {
               self.ws_text.clear();
             }
           }
-          MEM_NAME_ID => {
-            self.mem_name = text;
-            self.interaction.focused_id = Some(MEM_DESC_ID.into());
-          }
-          MEM_DESC_ID => {
-            self.mem_desc = text;
-            self.interaction.focused_id = Some(MEM_BODY_ID.into());
-          }
-          MEM_BODY_ID => {
-            self.mem_body = text;
-            self.save_note();
+          MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
+            self.memory_text(&id, text, true)
           }
           PATH_ID => self.open(Path::new(text.trim())),
           _ => {}
@@ -1503,41 +1523,6 @@ impl App {
       Tab::Helper(name) => self.model.helper_cancel(&name),
       Tab::Workspace(_) => {}
     }
-  }
-
-  /// Keys of the memory panel's note form: Tab moves between the
-  /// fields, the rest goes to the focused one.
-  fn memory_form_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
-    let fields: &[&str] =
-      if self.model.memory_form().is_some_and(|e| e.name.is_none()) {
-        &[MEM_NAME_ID, MEM_DESC_ID, MEM_BODY_ID]
-      } else {
-        &[MEM_DESC_ID, MEM_BODY_ID]
-      };
-    let at = fields
-      .iter()
-      .position(|f| self.interaction.focused_id.as_deref() == Some(*f));
-    if let InputEvent::Key {
-      key: Key::Tab,
-      mods,
-      ..
-    } = ev
-    {
-      let n = fields.len();
-      let i = at.unwrap_or(0);
-      let next = if mods.shift {
-        (i + n - 1) % n
-      } else {
-        (i + 1) % n
-      };
-      self.interaction.focused_id = Some(fields[next].into());
-      return;
-    }
-    if at.is_none() {
-      self.interaction.focused_id = Some(fields[0].into());
-    }
-    handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
-    self.text_events();
   }
 
   /// Asks before an action on the workspace on show: a confirmation
@@ -1580,19 +1565,6 @@ impl App {
     })
   }
 
-  fn save_note(&mut self) {
-    let (name, desc, body) = (
-      self.mem_name.clone(),
-      self.mem_desc.clone(),
-      self.mem_body.clone(),
-    );
-    if self.model.memory_save(&name, &desc, &body) {
-      self.mem_name.clear();
-      self.mem_desc.clear();
-      self.mem_body.clear();
-    }
-  }
-
   /// Asks the glue to start chook in `dir`, if it is a folder.
   pub fn open(&mut self, dir: &Path) {
     let dir = expand_home(dir);
@@ -1620,6 +1592,9 @@ impl App {
       Tab::Main | Tab::Workspace(_) => None,
     };
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+    if verb.starts_with("mem") && self.memory_click(verb, arg) {
+      return true;
+    }
     match (verb, arg) {
       ("modal", "scrim") => {
         self.confirm_close = None;
@@ -1716,39 +1691,8 @@ impl App {
           self.ws_text.clear();
         }
       }
-      ("mem", i) => {
-        self.interaction.focused_id = None;
-        self.model.memory_select(arg_index(i));
-      }
       (verb, arg) if verb.starts_with("instr-") => {
         self.instructions_click(verb, arg)
-      }
-      ("mem-forget", _) => self.model.memory_forget(),
-      ("mem-new", _) => {
-        self.mem_name.clear();
-        self.mem_desc.clear();
-        self.mem_body.clear();
-        self.model.memory_new();
-        self.interaction.focused_id = Some(MEM_NAME_ID.into());
-      }
-      ("mem-edit", _) => {
-        if let Some((desc, body)) = self.model.memory_edit() {
-          self.mem_desc = desc;
-          self.mem_body = body;
-          self.interaction.focused_id = Some(MEM_DESC_ID.into());
-        }
-      }
-      ("mem-save", _) => self.save_note(),
-      ("mem-cancel", _) => self.model.memory_cancel_edit(),
-      ("mem-imp", n) => {
-        if let Ok(n) = n.parse() {
-          self.model.memory_set_importance(n);
-        }
-      }
-      ("mem-kind", k) => {
-        if let Ok(k) = serde_json::from_value(serde_json::json!(k)) {
-          self.model.memory_set_kind(k);
-        }
       }
       ("status", what) => match what {
         "model" => self.open_popover(action, |m| m.open_models()),
@@ -1758,14 +1702,6 @@ impl App {
         // The others only explain themselves in a tooltip.
         _ => {}
       },
-      ("mem-done", _) => self.model.memory_done(true),
-      ("mem-reopen", _) => self.model.memory_done(false),
-      ("mem-project", _) => self
-        .model
-        .memory_promote(chook_protocol::MemoryRegionKind::Project),
-      ("mem-global", _) => self
-        .model
-        .memory_promote(chook_protocol::MemoryRegionKind::Global),
       ("choice", i) => {
         self.model.approval_pick(arg_index(i));
       }
@@ -1971,6 +1907,9 @@ impl App {
       self.settings.sidebar_width = w.round();
       return;
     }
+    if self.memory_drag_move(pos) {
+      return;
+    }
     let hit = self.hit(pos);
     self.tooltips.hover(hit.as_deref(), pos, Instant::now());
     // Dragging along the effort meter sets the effort under the pointer.
@@ -2022,6 +1961,11 @@ impl App {
       );
       return;
     }
+    if let Some(action) = self.hit(pos)
+      && self.memory_press(&action, pos, mods)
+    {
+      return;
+    }
     if self.hit(pos).as_deref() == Some("sidebar:resize") {
       // Dragging the sidebar's edge changes its width.
       self.sidebar_drag = Some((pos.x, self.settings.sidebar_width));
@@ -2055,6 +1999,10 @@ impl App {
     self.interaction.set_pressed(false);
     if self.sidebar_drag.take().is_some() {
       self.settings_changed = true;
+      return;
+    }
+    if self.memory_release(pos) {
+      self.sync_asked();
       return;
     }
     let mut interaction = std::mem::take(&mut self.interaction);
@@ -2168,11 +2116,18 @@ fn static_tooltips() -> Tooltips {
     ("ws-confirm", "Go ahead <kbd>Enter</kbd>"),
     ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),
-    ("mem-forget", "Delete this note"),
-    ("mem-done", "Mark this reminder done"),
-    ("mem-reopen", "This reminder is not done after all"),
-    ("mem-project", "Keep this note for the whole project"),
-    ("mem-global", "Keep this note for every project"),
+    ("mem-forget", "Forget: delete for good <kbd>Del</kbd>"),
+    (
+      "mem-mode:layers",
+      "The layers side by side; drag a note to another one",
+    ),
+    (
+      "mem-mode:graph",
+      "How the notes link to each other and to files",
+    ),
+    ("memory-close", "Back to the conversation <kbd>Esc</kbd>"),
+    ("mem-untick", "Untick every note"),
+    ("mem-unselect", "Close the note <kbd>Esc</kbd>"),
     ("rename-helper", "Rename <kbd>Enter</kbd>"),
     ("rename-helper:cancel", "Keep the name <kbd>Esc</kbd>"),
   ] {

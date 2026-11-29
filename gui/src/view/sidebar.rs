@@ -32,21 +32,24 @@ pub fn sidebar(app: &App) -> Option<Widget> {
     .and_then(|d| d.file_name())
     .map(|n| n.to_string_lossy().into_owned())
     .unwrap_or_else(|| "chook".into());
-  let head = ui::row(
-    6.0,
-    32.0,
-    vec![
-      ui::icon(Icon::Users, 15.0, pal().khaki),
-      ui::label_in(
-        &ui::fit(&title, FontFace::SansBold, 14.0, inner - 70.0),
-        14.0,
-        c.text,
-        Some("bold"),
-      ),
-      ui::spacer(),
-      close,
-    ],
-  );
+  let mut head = vec![
+    ui::icon(Icon::Users, 15.0, pal().khaki),
+    ui::label_in(
+      &ui::fit(&title, FontFace::SansBold, 14.0, inner - 100.0),
+      14.0,
+      c.text,
+      Some("bold"),
+    ),
+    ui::spacer(),
+  ];
+  // What the agents remember, from here too.
+  if m.status.as_ref().and_then(|s| s.memory.as_ref()).is_some() {
+    let mut memory = header_button(app, Icon::Brain, "", "memory", Look::Flat);
+    ui::set_flex(&mut memory, 0.0);
+    head.push(memory);
+  }
+  head.push(close);
+  let head = ui::row(6.0, 32.0, head);
   let targets = m.targets();
   let hovered = hovered_entry(app);
   let mut list = vec![section("Agents", None, theme)];
