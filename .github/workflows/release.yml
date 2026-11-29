@@ -3,12 +3,21 @@
 # publishes by hand.
 #
 # The build runs the same scripts as a local release build:
-#   scripts/install-release-tools.sh   pinned cargo-zigbuild, cargo-deb, zig
+#   scripts/install-release-tools.sh   pinned cargo-zigbuild, cargo-deb, zig,
+#                                      AppImage runtimes
 #   scripts/release.sh                 everything in dist/, SHA256SUMS,
 #                                      chook and the desktop app (gui/)
 #   scripts/test-deb.sh                apt install/remove in containers
+#   scripts/test-appimage.sh           the AppImages in containers
 #   scripts/test-msi.ps1               silent install/upgrade/uninstall
 #   scripts/release-notes.sh           the CHANGELOG.md section
+#
+# The release job signs SHA256SUMS with the release key (secrets
+# CHOOK_SIGNING_KEY and CHOOK_SIGNING_PASSWORD, see docs/updates.md) into
+# SHA256SUMS.minisig, which chook checks before it installs an update. A
+# tag build without the key fails; it never publishes unsigned files.
+# Publishing the draft starts .github/workflows/publish.yml (the apt
+# repository and winget).
 name: Release
 
 on:
@@ -48,6 +57,20 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      # chook checks updates with the public half of the signing key,
+      # built in from this file (crates/chook-core/build.rs).
+      - name: Check that the release key is in the repository
+        run: |
+          if [[ ! -s packaging/chook-release.pub ]]; then
+            echo "::error::packaging/chook-release.pub is missing: the" \
+              "release would build a chook that cannot check updates." \
+              "See 'Setting up the keys' in docs/updates.md."
+            exit 1
+          fi
+      - name: Install squashfs-tools (AppImages)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends squashfs-tools
       - run: scripts/install-release-tools.sh
       - run: scripts/release.sh
       # chook-gui's package is installed together with chook's.
@@ -55,6 +78,8 @@ jobs:
         run: >-
           scripts/test-deb.sh dist/chook_*_amd64.deb
           dist/chook-gui_*_amd64.deb
+      - name: Test the x86_64 AppImage
+        run: scripts/test-appimage.sh dist/chook-*-x86_64.AppImage
       - name: Build an older MSI for the upgrade test
         env:
           CHOOK_MSI_VERSION: "0.0.1"
@@ -90,6 +115,7 @@ jobs:
           name: dist
           path: dist/
       - run: scripts/test-deb.sh dist/chook_*_arm64.deb
+      - run: scripts/test-appimage.sh dist/chook-*-aarch64.AppImage
 
   test-msi:
     name: test Windows installer
@@ -137,6 +163,21 @@ jobs:
         with:
           name: extras
           path: extras/
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+      - name: Sign SHA256SUMS
+        env:
+          CHOOK_SIGNING_KEY: ${{ secrets.CHOOK_SIGNING_KEY }}
+          CHOOK_SIGNING_PASSWORD: ${{ secrets.CHOOK_SIGNING_PASSWORD }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends minisign
+          src/scripts/sign-release.sh dist "${VERSION}" \
+            src/packaging/chook-release.pub
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,6 +185,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           (cd dist && sha256sum --check SHA256SUMS)
+          test -s dist/SHA256SUMS.minisig
           prerelease=()
           if [[ "${VERSION}" == *-* ]]; then
             prerelease=(--prerelease)

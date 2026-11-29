@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chook apt repository</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; }
+</style>
+</head>
+<body>
+<h1>chook apt repository</h1>
+<p>Debian and Ubuntu packages of <a href="https://github.com/KRuskowski/chook">chook</a> (amd64 and arm64) and its desktop app (amd64). Set it up once:</p>
+<pre>sudo install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://kruskowski.github.io/chook/apt/chook.gpg | sudo tee /etc/apt/keyrings/chook.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/chook.gpg] https://kruskowski.github.io/chook/apt stable main" | sudo tee /etc/apt/sources.list.d/chook.list
+sudo apt update
+sudo apt install chook chook-gui</pre>
+<p>From then on, <code>sudo apt upgrade</code> keeps chook up to date. See the <a href="https://github.com/KRuskowski/chook/blob/main/docs/install.md">install guide</a>.</p>
+</body>
+</html>

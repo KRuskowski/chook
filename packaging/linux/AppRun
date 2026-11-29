@@ -1,0 +1,37 @@
+#!/bin/sh
+#
+# The AppImage's entry point (scripts/package-appimage.sh). The runtime
+# sets APPDIR (where the image is mounted), APPIMAGE (the file) and ARGV0
+# (the name it was started as).
+#
+#   chook.AppImage [ARGS]         chook, as from a terminal
+#   chook.AppImage --gui [ARGS]   the desktop app
+#   chook-gui [ARGS]              the same, through a link of that name
+#   (no terminal, no arguments,   the desktop app: a double click in a
+#    nothing piped in)            file manager
+
+here="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+
+gui() {
+  if [ -x "${here}/usr/bin/chook-gui" ]; then
+    exec "${here}/usr/bin/chook-gui" "$@"
+  fi
+  echo "chook: this AppImage has no desktop app" \
+    "(not built for $(uname -m) yet)" >&2
+  exit 1
+}
+
+case "${ARGV0##*/}" in
+  chook-gui*) gui "$@" ;;
+esac
+if [ "$1" = "--gui" ]; then
+  shift
+  gui "$@"
+fi
+# Started by a file manager or a menu: no arguments, nothing typed or
+# piped in, no terminal.
+if [ "$#" -eq 0 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ ! -p /dev/stdin ] \
+  && [ ! -f /dev/stdin ] && [ -x "${here}/usr/bin/chook-gui" ]; then
+  gui
+fi
+exec "${here}/usr/bin/chook" "$@"

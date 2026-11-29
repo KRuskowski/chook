@@ -12,6 +12,9 @@
 #                   makes the desktop app's d3dcompiler import library
 #   Rust targets    the two musl targets, Windows (MinGW, UCRT) and glibc
 #                   x86_64 Linux for the desktop app
+#   AppImage        the AppImage project's static runtime (type2-runtime,
+#   runtimes        MIT) for x86_64 and aarch64, checked against pinned
+#                   SHA-256s, into target/tools/appimage/
 #
 # With passwordless sudo on Debian or Ubuntu, it also installs llvm and
 # clang through apt when no resource compiler for the Windows icon is found
@@ -19,8 +22,8 @@
 #
 # Not installed here: Docker (scripts/package-msi.sh runs wixl in a
 # debian:trixie container unless `wixl` is on PATH), tar, gzip, zip,
-# sha256sum, curl, and for the desktop app's packages dpkg-deb, readelf
-# and objdump (binutils).
+# sha256sum, curl, for the desktop app's packages dpkg-deb, readelf and
+# objdump (binutils), and for the AppImages mksquashfs (squashfs-tools).
 #
 # Usage: scripts/install-release-tools.sh
 
@@ -33,6 +36,10 @@ readonly CARGO_ZIGBUILD_VERSION="0.24.1"
 readonly CARGO_DEB_VERSION="3.8.0"
 readonly ZIG_VERSION="0.14.1"
 readonly ZIG_SHA256="24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+# https://github.com/AppImage/type2-runtime/releases/tag/20251108
+readonly APPIMAGE_RUNTIME_VERSION="20251108"
+readonly APPIMAGE_RUNTIME_X86_64_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+readonly APPIMAGE_RUNTIME_AARCH64_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
 
 # Installs crate $1 in version $2 unless that version is there already.
 install_crate() {
@@ -67,6 +74,28 @@ install_zig() {
   tar -C target/tools -xJf "${tarball}"
 }
 
+# Downloads the AppImage runtime for architecture $1 and checks it
+# against $2.
+install_appimage_runtime() {
+  local arch="$1"
+  local sha256="$2"
+  local file="target/tools/appimage/runtime-${arch}"
+  if [[ -f "${file}" ]] \
+    && echo "${sha256}  ${file}" | sha256sum --check --quiet; then
+    echo "AppImage runtime ${arch}: already installed"
+    return
+  fi
+  mkdir -p target/tools/appimage
+  local base="https://github.com/AppImage/type2-runtime/releases/download"
+  curl --fail --location --retry 3 --output "${file}.part" \
+    "${base}/${APPIMAGE_RUNTIME_VERSION}/runtime-${arch}"
+  if ! echo "${sha256}  ${file}.part" | sha256sum --check --quiet; then
+    rm -f "${file}.part"
+    die "checksum mismatch for the AppImage runtime ${arch}; removed it"
+  fi
+  mv "${file}.part" "${file}"
+}
+
 # Makes sure a resource compiler for chook.exe's icon is there.
 install_windres() {
   if (find_windres > /dev/null 2>&1) && command -v clang > /dev/null; then
@@ -95,6 +124,8 @@ main() {
   install_crate cargo-zigbuild "${CARGO_ZIGBUILD_VERSION}"
   install_crate cargo-deb "${CARGO_DEB_VERSION}"
   install_zig
+  install_appimage_runtime x86_64 "${APPIMAGE_RUNTIME_X86_64_SHA256}"
+  install_appimage_runtime aarch64 "${APPIMAGE_RUNTIME_AARCH64_SHA256}"
   install_windres
 }
 
