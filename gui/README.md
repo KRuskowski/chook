@@ -27,7 +27,7 @@ The session on show lives in the app's fields; the others are parked (`src/app/s
 | Path | What it holds |
 | --- | --- |
 | `src/model.rs` | The state machine: protocol lines in, state and requests out. No window, no process, tested with scripted lines. |
-| `src/transcript.rs` | A conversation as cards (user, answer, reasoning, tool lines, changes, approvals), built from events. |
+| `src/transcript.rs` | A conversation as cards (user, answer, reasoning, tool lines, changes, approvals), built from events; a web call's line keeps what `web_fetched` or `web_searched` reported. |
 | `src/app.rs` | Widget trees, keyboard, mouse and actions on top of the model, still without a window. |
 | `src/app/sessions.rs` | Several sessions in one window: parking the ones not on show, their tabs, closing, announcing their questions. |
 | `src/view.rs`, `src/ui.rs` | The screens, popovers, cards, panels and a workspace's view, and the gloomy widgets. |
@@ -44,6 +44,8 @@ The session on show lives in the app's fields; the others are parked (`src/app/s
 | `src/start.rs` | Command line, finding `chook`, recent folders, the settings file. |
 | `src/projects.rs` | How a session's chook starts (folder, `-P`, `--add-dir`, a restart), the saved projects from `chook project list --json`, the `chook project` commands, path completion. |
 | `src/main.rs` | The window. |
+
+**Web pages** ([docs/web.md](../docs/web.md)): a `web_fetch` line shows the page's domain as a chip (its name only: chook-gui fetches nothing from the site, no icon either), what was kept of the page, whether it was indexed or came from the cache, and the page's title as a link; a search shows its results as links with their domains. A link opens in the browser only when it is clicked, and only `http` and `https` (`gloomy_core::links::open_url`, run by the glue in `main.rs`). A new site asks with the usual approval card, `fetch?`.
 
 The reader thread calls a `Wake` callback after every line, which `main.rs` wires to gloomy's `GloomyApp::waker`: the window redraws only when something happens (a line from chook, input, an animation, the caret blinking) and sleeps otherwise. Animations ask for frames only while they move; the chick and the shimmer step a dozen times a second, so a running turn does not redraw at the display's full rate.
 
@@ -161,4 +163,4 @@ No test opens a window.
 | ![Editing a note](docs/memory-edit.png) | ![Merging two repositories, reviewed in the helper's view](docs/merge-repos.png) |
 | ![A conversation while the chick pecks](docs/transcript.png) | ![Your instructions, with an unsaved line](docs/instructions.png) |
 | ![The instructions as they read](docs/instructions-preview.png) | ![The project's instructions, changed elsewhere meanwhile](docs/instructions-conflict.png) |
-| ![A large PDF, indexed: the model searches it, and the Documents panel](docs/documents.png) | |
+| ![A large PDF, indexed: the model searches it, and the Documents panel](docs/documents.png) | ![The web: a search's results, pages with their domain and link, a new site asking](docs/web.png) |

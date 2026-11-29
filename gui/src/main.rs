@@ -155,6 +155,13 @@ impl State {
             wake();
           });
         }
+        GlueRequest::OpenUrl(url) => {
+          if let Err(e) =
+            gloomy_core::links::open_url_with_schemes(&url, &["http", "https"])
+          {
+            self.app.glue_failed(&format!("{e}"));
+          }
+        }
         GlueRequest::Screenshot { area } => {
           let Some(chook) = start::find_chook(self.args.chook.as_deref())
           else {

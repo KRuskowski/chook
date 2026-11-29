@@ -1890,6 +1890,16 @@ impl App {
       Tab::Helper(n) => Some(n.clone()),
       Tab::Main | Tab::Workspace(_) => None,
     };
+    // A link on a web card: only on the user's click, only the web.
+    if let Some((widget, url)) =
+      gloomy_core::markdown::parse_link_action(action)
+      && widget.starts_with("web")
+    {
+      if url.starts_with("https://") || url.starts_with("http://") {
+        self.glue.push(GlueRequest::OpenUrl(url.to_string()));
+      }
+      return true;
+    }
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
     if verb.starts_with("mem") && self.memory_click(verb, arg) {
       return true;
