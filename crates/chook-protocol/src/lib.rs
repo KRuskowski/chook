@@ -272,11 +272,21 @@ pub mod method {
   /// [`crate::InstructionsWriteParams`] → [`crate::InstructionsWritten`]:
   /// saves an instruction file, unless it changed since its revision.
   pub const INSTRUCTIONS_WRITE: &str = "instructions/write";
+  /// No params → [`crate::DocumentList`]: the indexed documents the
+  /// session can search (this conversation's, the project's, global).
+  pub const DOCUMENTS_LIST: &str = "documents/list";
+  /// [`crate::DocumentKeepParams`] → [`crate::DocumentResult`]: keeps a
+  /// document of this conversation for the project (or for every
+  /// project), so later conversations can search it too.
+  pub const DOCUMENTS_KEEP: &str = "documents/keep";
+  /// [`crate::DocumentParams`] → [`crate::DocumentResult`]: deletes a
+  /// document with its index.
+  pub const DOCUMENTS_FORGET: &str = "documents/forget";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 41] = [
+  pub const ALL: [&str; 44] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -318,6 +328,9 @@ pub mod method {
     INSTRUCTIONS_LIST,
     INSTRUCTIONS_READ,
     INSTRUCTIONS_WRITE,
+    DOCUMENTS_LIST,
+    DOCUMENTS_KEEP,
+    DOCUMENTS_FORGET,
   ];
 }
 
@@ -868,6 +881,18 @@ pub enum Event {
     current: String,
     url: String,
   },
+  /// A large file is being indexed instead of sent whole: `stage` is
+  /// `reading`, `chunking`, `indexing` or `vectors`, `done` of `total`
+  /// (pages of a PDF, else passages).
+  DocumentIndexing {
+    name: String,
+    stage: String,
+    done: u64,
+    total: u64,
+  },
+  /// A document is indexed and searchable (or its vectors for meaning
+  /// search were filled in later).
+  DocumentIndexed { document: DocumentInfo },
   /// Something went wrong outside a turn.
   Error { message: String },
 }
@@ -951,6 +976,10 @@ pub struct Capabilities {
   /// `update_check` and the user did not switch it off).
   #[serde(default)]
   pub update_check: bool,
+  /// Large text files and PDFs are indexed instead of sent whole, and the
+  /// `documents/*` methods work (a session with the file tools).
+  #[serde(default)]
+  pub documents: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1142,6 +1171,23 @@ pub struct Attachment {
   /// for a larger view.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub data: Option<String>,
+  /// A large text file or PDF that was indexed instead of sent whole:
+  /// the model gets its outline and searches it (see docs/documents.md).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub document: Option<DocumentRef>,
+}
+
+/// An attachment that became an indexed document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DocumentRef {
+  /// The document's id, for `documents/keep` and `documents/forget`.
+  pub id: String,
+  /// Passages it was cut into.
+  pub chunks: u32,
+  /// About how many tokens the whole text is (what sending it whole
+  /// would have cost).
+  pub text_tokens: u64,
 }
 
 /// Limits and estimates shared by the engine and its clients, so that a
@@ -1160,6 +1206,39 @@ pub mod attach {
   pub const MAX_PATCHES: u64 = 1568;
   /// Long edge of the thumbnails in events and the history.
   pub const THUMBNAIL_EDGE: u32 = 256;
+  /// Text of up to about this many tokens goes to the model whole. A
+  /// longer text file, or the text of a PDF for a provider that does not
+  /// read PDFs, is indexed instead: the model gets an outline and
+  /// searches it (see docs/documents.md).
+  pub const INLINE_TOKENS: u64 = 20_000;
+  /// PDFs of up to this many pages go to the Claude API as they are,
+  /// pictures and tables included; longer ones are indexed.
+  pub const NATIVE_PDF_PAGES: u32 = 100;
+  /// ... and of up to this many bytes (a request may be 32 MB, and
+  /// base64 makes the file a third larger).
+  pub const NATIVE_PDF_BYTES: u64 = 24 * 1024 * 1024;
+
+  /// Whether a text of `bytes` bytes is indexed instead of sent whole.
+  pub fn indexes_text(bytes: u64) -> bool {
+    bytes.div_ceil(4) > INLINE_TOKENS
+  }
+
+  /// Whether a PDF of `pages` pages and `bytes` bytes, whose text is
+  /// `text_bytes` long, is indexed: for a provider that reads PDFs
+  /// (`native`, the Claude API) when it is over its limits, for the
+  /// others when its text is over [`INLINE_TOKENS`].
+  pub fn indexes_pdf(
+    pages: u32,
+    bytes: u64,
+    text_bytes: u64,
+    native: bool,
+  ) -> bool {
+    if native {
+      pages > NATIVE_PDF_PAGES || bytes > NATIVE_PDF_BYTES
+    } else {
+      indexes_text(text_bytes)
+    }
+  }
 
   /// The size an image of `width` x `height` is sent at: scaled down,
   /// keeping its aspect ratio, until it fits [`MAX_EDGE`] and
@@ -1948,6 +2027,113 @@ pub struct MemoryFactResult {
   pub fact: MemoryFact,
 }
 
+// Documents.
+
+/// Who can search a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentScope {
+  /// The conversation it was attached to (deleted with it).
+  Conversation,
+  /// Every conversation in the project.
+  Project,
+  /// Every conversation.
+  Global,
+}
+
+/// What kind of text a document is, which decides how it is cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentFormat {
+  /// Cut by page and paragraph.
+  Pdf,
+  /// Cut by heading and paragraph.
+  Markdown,
+  /// Cut by top-level item (function, class) or by lines.
+  Code,
+  /// Cut by paragraph.
+  Text,
+}
+
+/// An indexed document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DocumentInfo {
+  pub id: String,
+  pub name: String,
+  pub format: DocumentFormat,
+  /// Bytes of the file as it was attached.
+  pub size: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pages: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub lines: Option<u64>,
+  /// Passages it was cut into.
+  pub chunks: u32,
+  /// About how many tokens the whole text is.
+  pub text_tokens: u64,
+  /// Headings found (a PDF's bookmarks, Markdown headings).
+  #[serde(default)]
+  pub headings: u32,
+  pub scope: DocumentScope,
+  /// The project's name for `project`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub scope_label: Option<String>,
+  /// Every passage has its vector for meaning search; until then search
+  /// matches words only.
+  pub vectors: bool,
+  /// When it was indexed (RFC 3339).
+  pub added: String,
+  /// It was attached in the current conversation.
+  #[serde(default)]
+  pub in_conversation: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DocumentList {
+  /// This conversation's first, then the project's, then global ones;
+  /// newest first within each.
+  pub documents: Vec<DocumentInfo>,
+  /// Documents can be indexed in this session (it has the file tools and
+  /// a data folder); when false, `off` says why and large files are cut
+  /// as before.
+  pub enabled: bool,
+  #[serde(default)]
+  pub off: Option<String>,
+  /// The local model for meaning search is loaded.
+  #[serde(default)]
+  pub meaning: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DocumentParams {
+  /// The document's id or name.
+  pub document: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DocumentKeepParams {
+  /// The document's id or name.
+  pub document: String,
+  /// `project` (the default) or `global`; `conversation` gives a kept
+  /// document back to this conversation alone.
+  #[serde(default)]
+  pub to: Option<DocumentScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DocumentResult {
+  pub document: DocumentInfo,
+}
+
 // Instruction files.
 
 /// Where an instruction file applies.
@@ -2193,6 +2379,10 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<InstructionsWriteParams>(),
     ),
     ("instructions-written.json", one::<InstructionsWritten>()),
+    ("document-list.json", one::<DocumentList>()),
+    ("document-params.json", one::<DocumentParams>()),
+    ("document-keep-params.json", one::<DocumentKeepParams>()),
+    ("document-result.json", one::<DocumentResult>()),
   ]
 }
 

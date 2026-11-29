@@ -19,6 +19,33 @@
           "type": "string"
         }
       ]
+    },
+    "DocumentRef": {
+      "description": "An attachment that became an indexed document.",
+      "properties": {
+        "chunks": {
+          "description": "Passages it was cut into.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "The document's id, for `documents/keep` and `documents/forget`.",
+          "type": "string"
+        },
+        "text_tokens": {
+          "description": "About how many tokens the whole text is (what sending it whole\nwould have cost).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "chunks",
+        "text_tokens"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -30,6 +57,17 @@
         "string",
         "null"
       ]
+    },
+    "document": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DocumentRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A large text file or PDF that was indexed instead of sent whole:\nthe model gets its outline and searches it (see docs/documents.md)."
     },
     "height": {
       "format": "uint32",

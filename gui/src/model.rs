@@ -17,8 +17,10 @@ use serde_json::{Value, json};
 
 use crate::transcript::{Entry, Transcript};
 
+mod documents;
 mod instructions;
 
+pub use documents::{DocumentsView, Indexing, extent, scope_label};
 pub use instructions::{
   InstructionsConflict, InstructionsDoc, InstructionsView,
 };
@@ -167,6 +169,8 @@ pub enum Dialog {
   Memory(Box<MemoryView>),
   /// The instruction files (`CHOOK.md`), one of them in the editor.
   Instructions(Box<InstructionsView>),
+  /// The indexed documents the model searches.
+  Documents(Box<DocumentsView>),
 }
 
 /// The memory dialog.
@@ -270,6 +274,10 @@ enum Pending {
   InstructionsRead(String),
   /// `instructions/write` of a file id with the text sent.
   InstructionsWrite(String, String),
+  DocumentsList,
+  /// `documents/keep` (empty: say where it went) or `documents/forget`
+  /// (what to say): a notice, then the list again.
+  DocumentsChanged(String),
   Plain,
 }
 
@@ -349,6 +357,10 @@ pub struct Model {
   /// The Instructions panel as it was closed (with its drafts), for when
   /// it opens again.
   instructions_closed: Option<Box<InstructionsView>>,
+  /// A large file being indexed, for the line above the composer.
+  pub indexing: Option<Indexing>,
+  /// The document the Documents panel highlights once its list is there.
+  documents_wanted: Option<String>,
 }
 
 impl Default for Model {
@@ -384,6 +396,8 @@ impl Model {
       routed: Vec::new(),
       workspaces: WorkspacesView::default(),
       instructions_closed: None,
+      indexing: None,
+      documents_wanted: None,
     };
     m.request(
       method::INITIALIZE,
@@ -691,6 +705,9 @@ impl Model {
       | Pending::InstructionsWrite(..) => {
         instructions::answered(self, &pending, result)
       }
+      Pending::DocumentsList | Pending::DocumentsChanged(_) => {
+        documents::answered(self, &pending, result)
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -732,6 +749,9 @@ impl Model {
       | Pending::InstructionsRead(_)
       | Pending::InstructionsWrite(..) => {
         instructions::failed(self, &pending, message)
+      }
+      Pending::DocumentsList | Pending::DocumentsChanged(_) => {
+        documents::failed(self, &pending, message)
       }
       _ => self.notice(NoticeKind::Error, message),
     }
@@ -835,8 +855,17 @@ impl Model {
         if let Some(i) = self.queued.iter().position(|q| q == text) {
           self.queued.remove(i);
         }
+        // An indexing that did not finish said why in a notice.
+        self.indexing = None;
         self.main.apply(&event);
       }
+      Event::DocumentIndexing {
+        ref name,
+        ref stage,
+        done,
+        total,
+      } => self.indexing(name, stage, done, total),
+      Event::DocumentIndexed { ref document } => self.indexed(document),
       Event::TurnFinished(ref summary) => {
         // The turn is over even if no status_changed follows; its tokens
         // and the key's budget are the newest there are.

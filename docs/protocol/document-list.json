@@ -1,0 +1,171 @@
+{
+  "$defs": {
+    "DocumentFormat": {
+      "description": "What kind of text a document is, which decides how it is cut.",
+      "oneOf": [
+        {
+          "const": "pdf",
+          "description": "Cut by page and paragraph.",
+          "type": "string"
+        },
+        {
+          "const": "markdown",
+          "description": "Cut by heading and paragraph.",
+          "type": "string"
+        },
+        {
+          "const": "code",
+          "description": "Cut by top-level item (function, class) or by lines.",
+          "type": "string"
+        },
+        {
+          "const": "text",
+          "description": "Cut by paragraph.",
+          "type": "string"
+        }
+      ]
+    },
+    "DocumentInfo": {
+      "description": "An indexed document.",
+      "properties": {
+        "added": {
+          "description": "When it was indexed (RFC 3339).",
+          "type": "string"
+        },
+        "chunks": {
+          "description": "Passages it was cut into.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "format": {
+          "$ref": "#/$defs/DocumentFormat"
+        },
+        "headings": {
+          "default": 0,
+          "description": "Headings found (a PDF's bookmarks, Markdown headings).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "in_conversation": {
+          "default": false,
+          "description": "It was attached in the current conversation.",
+          "type": "boolean"
+        },
+        "lines": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "pages": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/DocumentScope"
+        },
+        "scope_label": {
+          "description": "The project's name for `project`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Bytes of the file as it was attached.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text_tokens": {
+          "description": "About how many tokens the whole text is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vectors": {
+          "description": "Every passage has its vector for meaning search; until then search\nmatches words only.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "format",
+        "size",
+        "chunks",
+        "text_tokens",
+        "scope",
+        "vectors",
+        "added"
+      ],
+      "type": "object"
+    },
+    "DocumentScope": {
+      "description": "Who can search a document.",
+      "oneOf": [
+        {
+          "const": "conversation",
+          "description": "The conversation it was attached to (deleted with it).",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "Every conversation in the project.",
+          "type": "string"
+        },
+        {
+          "const": "global",
+          "description": "Every conversation.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "documents": {
+      "description": "This conversation's first, then the project's, then global ones;\nnewest first within each.",
+      "items": {
+        "$ref": "#/$defs/DocumentInfo"
+      },
+      "type": "array"
+    },
+    "enabled": {
+      "description": "Documents can be indexed in this session (it has the file tools and\na data folder); when false, `off` says why and large files are cut\nas before.",
+      "type": "boolean"
+    },
+    "meaning": {
+      "default": false,
+      "description": "The local model for meaning search is loaded.",
+      "type": "boolean"
+    },
+    "off": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "documents",
+    "enabled"
+  ],
+  "title": "DocumentList",
+  "type": "object"
+}

@@ -206,6 +206,8 @@ pub struct Agent {
   /// The instruction files for the system prompt and their editor; when
   /// set, the system prompt takes the instruction files from here.
   pub instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// Large files indexed for search (see [`crate::documents`]).
+  pub documents: Option<Arc<crate::documents::Documents>>,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -259,6 +261,7 @@ impl Agent {
       home: dirs::home_dir(),
       memory: None,
       instructions: None,
+      documents: None,
       events: SharedSink::default(),
       approver: nobody(),
     }
@@ -268,6 +271,24 @@ impl Agent {
   pub fn with_memory(mut self, memory: SessionMemory) -> Agent {
     self.memory = Some(Arc::new(memory));
     self
+  }
+
+  /// The session's document store.
+  pub fn with_documents(
+    mut self,
+    docs: Option<Arc<crate::documents::Documents>>,
+  ) -> Agent {
+    self.documents = docs;
+    self
+  }
+
+  /// The document store, when documents can be indexed and searched now
+  /// (the mode is not `chat`).
+  pub fn documents_on(&self) -> Option<&Arc<crate::documents::Documents>> {
+    self
+      .documents
+      .as_ref()
+      .filter(|_| self.mode() != Mode::Chat)
   }
 
   /// The instruction files' editor, whose set the system prompt takes
@@ -497,6 +518,12 @@ impl Agent {
     {
       list.extend(m.definitions(self.memory_writable()));
     }
+    // Only while there is something to search.
+    if let Some(d) = self.documents_on()
+      && d.any()
+    {
+      list.extend(crate::documents::tools::definitions());
+    }
     Some(Value::Array(list))
   }
 
@@ -650,6 +677,13 @@ impl Agent {
       text.push_str("\n\n");
       text.push_str(m.prompt(self.memory_writable()).trim_end());
     }
+    if let Some(d) = self.documents_on() {
+      let docs = d.prompt();
+      if !docs.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(docs.trim_end());
+      }
+    }
     text
   }
 
@@ -777,6 +811,9 @@ impl Agent {
     }
     if memory::tools::is_memory_tool(&call.name) {
       return self.run_memory_call(call, stopped);
+    }
+    if crate::documents::tools::is_tool(&call.name) {
+      return self.run_document_call(call);
     }
     let tc = tools::ToolCall {
       id: call.id.clone(),
@@ -1519,6 +1556,41 @@ impl Agent {
       failed.then_some(result.as_str()),
     );
     let summary = first_line(result.trim_start_matches("Error: "));
+    task.finish(
+      if failed {
+        Outcome::Failed
+      } else {
+        Outcome::Done
+      },
+      Some(&title),
+      Some(&summary),
+    );
+    result
+  }
+
+  /// A document tool: it only reads documents the user gave, so it needs
+  /// no permission, but it is recorded like any call.
+  fn run_document_call(&mut self, call: &ToolCall) -> String {
+    let title = crate::documents::tools::title(&call.name, &call.arguments);
+    let Some(docs) = self.documents_on().cloned() else {
+      self.skipped(&call.name, &format!("{title}: no documents here"));
+      return "Not run: this session has no documents to search.".to_string();
+    };
+    let task = Task::start(&self.events, &call.name, &title);
+    let result =
+      crate::documents::tools::call(&docs, &call.name, &call.arguments);
+    let failed = result.starts_with("Error:");
+    self.sandbox.record(
+      &call.name,
+      Vec::new(),
+      if failed {
+        audit::Outcome::Error
+      } else {
+        audit::Outcome::Approved
+      },
+      failed.then_some(result.as_str()),
+    );
+    let summary = crate::documents::tools::summary(&result);
     task.finish(
       if failed {
         Outcome::Failed

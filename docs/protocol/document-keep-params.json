@@ -1,0 +1,49 @@
+{
+  "$defs": {
+    "DocumentScope": {
+      "description": "Who can search a document.",
+      "oneOf": [
+        {
+          "const": "conversation",
+          "description": "The conversation it was attached to (deleted with it).",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "Every conversation in the project.",
+          "type": "string"
+        },
+        {
+          "const": "global",
+          "description": "Every conversation.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "document": {
+      "description": "The document's id or name.",
+      "type": "string"
+    },
+    "to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DocumentScope"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "`project` (the default) or `global`; `conversation` gives a kept\ndocument back to this conversation alone."
+    }
+  },
+  "required": [
+    "document"
+  ],
+  "title": "DocumentKeepParams",
+  "type": "object"
+}

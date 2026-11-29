@@ -395,6 +395,7 @@ async fn serve(
       reasoning,
       helper_approvals,
       update_check: update.is_some(),
+      documents: engine.documents_list().is_ok_and(|l| l.enabled),
     },
     models,
     models_error,
@@ -641,6 +642,20 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     }),
     method::MEMORY_UPDATE => with_params!(p::MemoryUpdateParams, |p| {
       ready(engine.memory_update(p).map_err(failed).and_then(value))
+    }),
+    method::DOCUMENTS_LIST => {
+      ready(engine.documents_list().map_err(failed).and_then(value))
+    }
+    method::DOCUMENTS_KEEP => with_params!(p::DocumentKeepParams, |p| {
+      let to = p.to.unwrap_or(p::DocumentScope::Project);
+      off_thread(engine, move |e| {
+        e.documents_keep(&p.document, to).map_err(failed)
+      })
+    }),
+    method::DOCUMENTS_FORGET => with_params!(p::DocumentParams, |p| {
+      off_thread(engine, move |e| {
+        e.documents_forget(&p.document).map_err(failed)
+      })
     }),
     method::HELPERS_EVENTS => with_params!(p::HelperEventsParams, |p| {
       let limit = p.limit.unwrap_or(50) as usize;

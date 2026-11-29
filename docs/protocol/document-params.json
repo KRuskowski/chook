@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "document": {
+      "description": "The document's id or name.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "document"
+  ],
+  "title": "DocumentParams",
+  "type": "object"
+}

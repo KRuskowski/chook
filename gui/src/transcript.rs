@@ -567,7 +567,9 @@ impl Transcript {
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
       | Event::Notice { .. }
-      | Event::UpdateAvailable { .. } => return false,
+      | Event::UpdateAvailable { .. }
+      | Event::DocumentIndexing { .. }
+      | Event::DocumentIndexed { .. } => return false,
     }
     true
   }

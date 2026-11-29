@@ -83,6 +83,18 @@ fn file_line(a: &Attachment, theme: &Theme) -> Widget {
   let mut r = Rich::new()
     .icon(icon, c.text_secondary)
     .add(&attach::describe(a), c.text_secondary);
+  if let Some(d) = &a.document {
+    // An indexed document: its line opens the Documents panel on it.
+    let line = r.label(12.5);
+    let open = ui::icon_button(
+      Icon::BookOpen,
+      "Documents",
+      &format!("doc-open:{}", d.id),
+      Look::Flat,
+      theme,
+    );
+    return ui::row(8.0, 26.0, vec![line, open]);
+  }
   if let Some(note) = &a.note {
     r = r.add(&format!("  ·  {note}"), c.text_disabled);
   }
@@ -186,14 +198,23 @@ fn chip(app: &App, i: usize, d: &Draft, model: &str) -> Widget {
       children.push(ui::icon(icon, 18.0, c.text_secondary));
     }
   }
+  let documents = app
+    .model
+    .server
+    .as_ref()
+    .is_some_and(|s| s.capabilities.documents);
+  let cost = if d.indexed(model, documents) {
+    "will be indexed".to_string()
+  } else {
+    tokens_label(d.tokens(model, vision))
+  };
   let mut text = Rich::new()
     .bold(&ui::fit(&d.name, FontFace::SansBold, 13.0, 220.0), c.text)
     .add(
       &format!(
-        "  {}  ·  {}  ·  {}",
+        "  {}  ·  {}  ·  {cost}",
         d.what(),
         chook_protocol::attach::size_label(d.bytes.len() as u64),
-        tokens_label(d.tokens(model, vision))
       ),
       c.text_secondary,
     );

@@ -11,6 +11,7 @@ mod anim;
 mod approval;
 mod attachments;
 mod chat;
+mod documents_cmd;
 mod fun;
 mod instructions_cmd;
 mod memory_cli;
@@ -910,6 +911,9 @@ fn start_tools(
   // Meaning search with a provider's embeddings (opt-in): its key is
   // fetched now, before the lock.
   let (embedder, embed_url) = provider_embedder(&settings, provider, file);
+  // Large files, indexed for search; started after the lock, like the
+  // memory's meaning search.
+  let documents;
   let lock = if settings.kernel_sandbox() {
     let ports = (settings.network == Network::Provider).then(|| {
       let mut ports =
@@ -963,9 +967,23 @@ fn start_tools(
     // lets connections to its server through (HTTPS, port 443).
     let download = ports.as_ref().is_none_or(|p| p.contains(&443));
     memory.start(download, embedder);
+    documents = chook_core::documents::Documents::for_session(
+      &data,
+      &root,
+      &memory,
+      &settings.memory.embeddings,
+      download,
+    );
     Lock::Applied(report)
   } else {
     memory.start(true, embedder);
+    documents = chook_core::documents::Documents::for_session(
+      &data,
+      &root,
+      &memory,
+      &settings.memory.embeddings,
+      true,
+    );
     Lock::Skipped(
       settings
         .kernel_sandbox_off()
@@ -1017,7 +1035,8 @@ fn start_tools(
       supervisor.map(|(client, _)| client),
     )
     .with_memory(memory)
-    .with_instructions(editor),
+    .with_instructions(editor)
+    .with_documents(documents),
   )
 }
 

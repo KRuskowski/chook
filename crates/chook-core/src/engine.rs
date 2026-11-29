@@ -113,6 +113,13 @@ struct Shared {
   memory: Option<Arc<SessionMemory>>,
   /// The instruction files' editor, with the file tools.
   instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// Large files indexed for search, with the file tools.
+  documents: Option<Arc<crate::documents::Documents>>,
+  /// The provider reads PDFs (the Claude API), so short ones go as they
+  /// are.
+  native_pdf: AtomicBool,
+  /// Documents can be indexed now (file tools, not in chat mode).
+  indexing: AtomicBool,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -163,6 +170,9 @@ impl Engine {
       helper_asks: Mutex::new(std::collections::HashSet::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       instructions: session.agent.as_ref().and_then(|a| a.instructions.clone()),
+      documents: session.agent.as_ref().and_then(|a| a.documents.clone()),
+      native_pdf: AtomicBool::new(false),
+      indexing: AtomicBool::new(false),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -278,6 +288,23 @@ impl Engine {
       Box::new(move |st| Box::pin(st.turn(Some((text, attachments)))));
     let _ = self.tx.send(job);
     Accepted { queued }
+  }
+
+  /// What sending `a` now would do: index it as a document, or send it
+  /// as it is (for the chips of files waiting for the next message).
+  pub fn document_plan(
+    &self,
+    a: &crate::attach::Attachment,
+  ) -> crate::documents::Plan {
+    let native = self.shared.native_pdf.load(Ordering::SeqCst);
+    match crate::documents::plan(a, native) {
+      crate::documents::Plan::Index
+        if self.shared.indexing.load(Ordering::SeqCst) =>
+      {
+        crate::documents::Plan::Index
+      }
+      _ => crate::documents::Plan::Send,
+    }
   }
 
   /// Whether the model in use sees images: true, false, or None when
@@ -1203,6 +1230,59 @@ impl Engine {
     })
   }
 
+  /// The session's documents; an error in a chat without file tools.
+  fn documents(&self) -> Result<&Arc<crate::documents::Documents>> {
+    self.shared.documents.as_ref().ok_or_else(|| {
+      anyhow!("this chat has no documents (it was started without file tools)")
+    })
+  }
+
+  /// The documents the session can search (`documents/list`,
+  /// `/documents`). Never waits for a turn.
+  pub fn documents_list(&self) -> Result<p::DocumentList> {
+    let Some(d) = &self.shared.documents else {
+      return Ok(p::DocumentList {
+        enabled: false,
+        off: Some(
+          "this chat has no file tools, so large files are cut instead of \
+           indexed"
+            .into(),
+        ),
+        ..p::DocumentList::default()
+      });
+    };
+    Ok(p::DocumentList {
+      documents: d.list()?.iter().map(|l| l.info()).collect(),
+      enabled: true,
+      off: None,
+      meaning: d.meaning(),
+    })
+  }
+
+  /// Keeps a document for the project or globally (`documents/keep`,
+  /// `/documents keep`).
+  pub fn documents_keep(
+    &self,
+    name: &str,
+    to: p::DocumentScope,
+  ) -> Result<p::DocumentResult> {
+    let d = self.documents()?;
+    let kept = d.keep(name, to)?;
+    Ok(p::DocumentResult {
+      document: kept.info(),
+    })
+  }
+
+  /// Deletes a document with its index (`documents/forget`,
+  /// `/documents forget`). The client asks first.
+  pub fn documents_forget(&self, name: &str) -> Result<p::DocumentResult> {
+    let d = self.documents()?;
+    let gone = d.forget(name)?;
+    Ok(p::DocumentResult {
+      document: gone.info(),
+    })
+  }
+
   /// The session's instruction files' editor; an error in a chat without
   /// file tools.
   fn instructions(&self) -> Result<&Arc<crate::instruction_files::Editor>> {
@@ -1536,6 +1616,16 @@ impl State {
 
   /// Stores the status for [`Engine::status`] and reports a change.
   fn publish_status(&self) {
+    self.shared.native_pdf.store(
+      self.session.provider.protocol == config::Protocol::Anthropic,
+      Ordering::SeqCst,
+    );
+    let indexing = self
+      .session
+      .agent
+      .as_ref()
+      .is_some_and(|a| a.documents_on().is_some());
+    self.shared.indexing.store(indexing, Ordering::SeqCst);
     let status = self.status();
     let changed = {
       let mut stored = self.shared.status.lock().expect("status");
@@ -1577,10 +1667,14 @@ impl State {
     }
   }
 
-  /// Tells the helpers which conversation they come from.
+  /// Tells the helpers which conversation they come from, and the
+  /// documents which conversation they belong to.
   fn note_session(&self) {
     if let Some(h) = &self.shared.helpers {
       h.set_session(self.conv.id.clone());
+    }
+    if let Some(d) = &self.shared.documents {
+      d.set_conversation(self.conv.id.clone());
     }
   }
 
@@ -1904,6 +1998,7 @@ impl State {
       };
       self.conv.title = Some(crate::store::title_from(&name));
     }
+    let files = self.prepare_files(files);
     let infos = self.attachment_infos(&files);
     self
       .conv
@@ -1930,6 +2025,67 @@ impl State {
     let mut summary = self.summary(&asked, stopped_early, false);
     summary.returned = returned;
     summary
+  }
+
+  /// The files of a question as they go into the conversation: a large
+  /// text or PDF is indexed as a document when the session can (it has
+  /// the file tools, not in chat mode, and a data folder), with progress
+  /// events; the rest as they are (see [`crate::documents::prepare`]).
+  fn prepare_files(
+    &mut self,
+    files: Vec<crate::attach::Attachment>,
+  ) -> Vec<crate::attach::Attachment> {
+    let native = self.session.provider.protocol == config::Protocol::Anthropic;
+    let docs = self
+      .session
+      .agent
+      .as_ref()
+      .and_then(|a| a.documents_on().cloned());
+    let wanted = files.iter().any(|f| {
+      crate::documents::plan(f, native) == crate::documents::Plan::Index
+    });
+    let conversation = match (&docs, &self.store, wanted) {
+      (Some(_), Some(store), true) => match store.reserve(&mut self.conv) {
+        Ok(id) => Some(id),
+        Err(e) => {
+          self.notice(
+            NoticeKind::Warning,
+            format!("cannot index documents: {e:#}"),
+          );
+          None
+        }
+      },
+      _ => None,
+    };
+    self.note_session();
+    let sink = self.shared.sink.clone();
+    let progress = |name: &str, stage: &str, done: u64, total: u64| {
+      sink.emit(Event::DocumentIndexing {
+        name: name.to_string(),
+        stage: stage.to_string(),
+        done,
+        total,
+      });
+    };
+    let target = docs.as_deref().zip(conversation.as_deref());
+    let prepared = tokio::task::block_in_place(|| {
+      crate::documents::prepare(files, target, native, &progress)
+    });
+    for w in prepared.warnings {
+      self.notice(NoticeKind::Warning, w);
+    }
+    if let Some(d) = &docs {
+      for f in prepared.files.iter().filter(|f| f.is_document()) {
+        if let crate::attach::Content::Document { id, .. } = &f.content
+          && let Ok(found) = d.find(id)
+        {
+          self.shared.sink.emit(Event::DocumentIndexed {
+            document: found.info(),
+          });
+        }
+      }
+    }
+    prepared.files
   }
 
   /// Drops everything after the last question and asks it again. Files

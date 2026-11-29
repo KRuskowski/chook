@@ -45,7 +45,8 @@ fn init(helpers: bool) -> Incoming {
   line(json!({"jsonrpc": "2.0", "id": 1, "result": {
     "protocol_version": 1, "server_version": "0.1.0",
     "capabilities": {"approvals": true, "helpers": helpers,
-                     "reasoning": true, "helper_approvals": helpers},
+                     "reasoning": true, "helper_approvals": helpers,
+                     "documents": true},
     "models": [
       {"id": "gemini-flash", "tier": "light", "levels": ["low", "high"],
        "price": {"input": 0.3, "output": 2.5}, "vision": true,
@@ -1102,4 +1103,89 @@ fn a_model_that_does_not_see_images_asks() {
   assert!(app.click("send"));
   assert!(app.confirm_blind);
   check("no-vision", &mut app);
+}
+
+fn document(
+  id: &str,
+  name: &str,
+  scope: &str,
+  pages: u32,
+  vectors: bool,
+) -> Value {
+  json!({"id": id, "name": name, "format": "pdf", "size": 6073678,
+         "pages": pages, "chunks": 795, "text_tokens": 418110,
+         "headings": 357, "scope": scope, "scope_label": "calc",
+         "vectors": vectors, "added": "2026-11-29T17:10:00+01:00",
+         "in_conversation": scope == "conversation"})
+}
+
+/// A question about an indexed PDF, the model's searches with the pages
+/// they found, a large file waiting in the composer, and the Documents
+/// panel.
+#[test]
+fn documents() {
+  let mut app = session(true);
+  app.pump([
+    event(json!({"type": "document_indexed",
+      "document": document("d3fa2c1b0", "security-controls.pdf",
+                           "conversation", 492, true)})),
+    event(json!({"type": "user_message",
+      "text": "After how many failed logons is an account locked?",
+      "attachments": [
+        {"name": "security-controls.pdf", "kind": "pdf",
+         "media_type": "application/pdf", "size": 6073678, "pages": 492,
+         "tokens": 660, "truncated": false,
+         "document": {"id": "d3fa2c1b0", "chunks": 795,
+                      "text_tokens": 418110}}]})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 2})),
+    event(json!({"type": "tool_started", "id": "t1",
+                 "tool": "search_document",
+                 "label": "search_document \"failed logon attempts\""})),
+    event(
+      json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+                 "title": "search_document \"failed logon attempts\"",
+                 "detail": "5 passages: p. 66, p. 67, p. 68"}),
+    ),
+    event(json!({"type": "tool_started", "id": "t2",
+                 "tool": "read_document",
+                 "label": "read_document security-controls.pdf p. 66"})),
+    event(
+      json!({"type": "tool_finished", "id": "t2", "outcome": "done",
+                 "title": "read_document security-controls.pdf p. 66",
+                 "detail": "security-controls.pdf, passages 111-112 of 795"}),
+    ),
+    event(json!({"type": "tools_finished"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "assistant_delta",
+      "text": "The document leaves the number to you: AC-7 asks to enforce \
+               *a limit of [an organization-defined number] consecutive \
+               invalid logon attempts* and then to lock the account or \
+               delay the next prompt (p. 66, § AC-7)."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "claude-opus", "usage": {"prompt_tokens": 4120,
+      "completion_tokens": 64, "elapsed_ms": 3100}, "interrupted": false,
+      "added": true, "nothing": false, "retry": false, "max_rounds": 30})),
+  ]);
+  app.attach_bytes(
+    "handbook.md",
+    "# Handbook\n\nA long paragraph of text.\n"
+      .repeat(4000)
+      .into_bytes(),
+  );
+  app.model.open_documents(Some("d3fa2c1b0"));
+  let id = match app.outbox().pop().map(|r| r.id) {
+    Some(chook_protocol::Id::Number(n)) => n,
+    other => panic!("{other:?}"),
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "documents": [
+      document("d3fa2c1b0", "security-controls.pdf", "conversation", 492,
+               true),
+      document("d10ab22c3", "release-checklist.pdf", "project", 38, false),
+      document("d77aa0f19", "style-guide.pdf", "global", 120, true)],
+    "enabled": true, "meaning": true}}))]);
+  check("documents", &mut app);
 }

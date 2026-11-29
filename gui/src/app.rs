@@ -1039,7 +1039,9 @@ impl App {
     self.screen == Screen::Session
       && matches!(
         self.model.dialog,
-        Some(Dialog::Memory(_) | Dialog::Instructions(_))
+        Some(
+          Dialog::Memory(_) | Dialog::Instructions(_) | Dialog::Documents(_)
+        )
       )
   }
 
@@ -1358,6 +1360,11 @@ impl App {
         Some(Key::Down) => self.model.memory_move(1),
         _ => {}
       },
+      Some(Dialog::Documents(_)) => match key {
+        Some(Key::Up) => self.model.documents_move(-1),
+        Some(Key::Down) => self.model.documents_move(1),
+        _ => {}
+      },
       _ => {}
     }
   }
@@ -1385,6 +1392,10 @@ impl App {
         self.model.open_memory();
       }
       "instructions" => self.open_instructions(),
+      "documents" => {
+        self.interaction.focused_id = None;
+        self.model.open_documents(None);
+      }
       "instructions-save" | "instructions-preview" => {
         let verb = action.replace("instructions-", "instr-");
         self.instructions_click(&verb, "");
@@ -1762,9 +1773,11 @@ impl App {
         self.open_popover("models", |m| m.open_models());
       }
       ("sessions", _) => self.shortcut("sessions"),
-      ("new", _) | ("memory", _) | ("workspaces", _) | ("instructions", _) => {
-        self.shortcut(verb)
-      }
+      ("new", _)
+      | ("memory", _)
+      | ("workspaces", _)
+      | ("instructions", _)
+      | ("documents", _) => self.shortcut(verb),
       ("sidebar", "toggle") => self.toggle_sidebar(),
       ("sidebar", "resize") => {}
       ("side", i) => self.select_entry(arg_index(i)),
@@ -1849,6 +1862,22 @@ impl App {
         self.instructions_click(verb, arg)
       }
       ("mem-forget", _) => self.model.memory_forget(),
+      ("doc", i) => {
+        self.interaction.focused_id = None;
+        self.model.documents_select(arg_index(i));
+      }
+      ("doc-open", id) => {
+        self.interaction.focused_id = None;
+        self.model.open_documents(Some(id));
+      }
+      ("doc-project", _) => self
+        .model
+        .documents_keep(chook_protocol::DocumentScope::Project),
+      ("doc-global", _) => self
+        .model
+        .documents_keep(chook_protocol::DocumentScope::Global),
+      ("doc-forget", _) => self.model.documents_forget(),
+      ("doc-cancel", _) => self.model.documents_cancel(),
       ("mem-new", _) => {
         self.mem_name.clear();
         self.mem_desc.clear();
@@ -2302,6 +2331,20 @@ fn static_tooltips_base() -> Tooltips {
     ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),
     ("mem-forget", "Delete this note"),
+    (
+      "documents",
+      "Large files the model searches instead of reading whole",
+    ),
+    (
+      "doc-project",
+      "Let later conversations in this project search it",
+    ),
+    ("doc-global", "Let every later conversation search it"),
+    (
+      "doc-forget",
+      "Delete this document and its index (asks first)",
+    ),
+    ("doc-cancel", "Keep it <kbd>Esc</kbd>"),
     ("mem-done", "Mark this reminder done"),
     ("mem-reopen", "This reminder is not done after all"),
     ("mem-project", "Keep this note for the whole project"),

@@ -451,6 +451,14 @@ impl Task {
     }
   }
 
+  /// Changes the animated line's text.
+  pub fn set_label(&self, label: &str) {
+    if let Some(pb) = &self.pb {
+      let room = ui::columns().saturating_sub(8);
+      pb.set_message(wrap::truncate(label, room));
+    }
+  }
+
   /// Replaces the animated line with its final form: `title`, and
   /// `detail` below it on a terminal (after a colon otherwise, unless the
   /// work succeeded).

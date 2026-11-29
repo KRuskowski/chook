@@ -33,6 +33,11 @@
           "description": "`turn/send` takes `attachments` (images, PDFs, text files).",
           "type": "boolean"
         },
+        "documents": {
+          "default": false,
+          "description": "Large text files and PDFs are indexed instead of sent whole, and the\n`documents/*` methods work (a session with the file tools).",
+          "type": "boolean"
+        },
         "helper_approvals": {
           "default": false,
           "description": "Helpers' approval requests go to this client (it asked for them\nwith `helper_approvals` in `initialize`) and are answered with\n`helpers/approve`.",

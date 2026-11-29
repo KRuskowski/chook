@@ -981,3 +981,155 @@ fn effort_goes_into_output_config_for_models_that_take_it() {
     .collect();
   assert_eq!(sent, [json!("xhigh"), json!("high"), Value::Null]);
 }
+
+/// A PDF with one line of text per page.
+fn pdf(pages: &[String]) -> Vec<u8> {
+  let n = pages.len();
+  let mut objects: Vec<String> = vec![
+    "<< /Type /Catalog /Pages 2 0 R >>".into(),
+    format!(
+      "<< /Type /Pages /Kids [{}] /Count {n} >>",
+      (0..n)
+        .map(|i| format!("{} 0 R", 4 + 2 * i))
+        .collect::<Vec<_>>()
+        .join(" ")
+    ),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+  ];
+  for (i, text) in pages.iter().enumerate() {
+    let content = format!("BT /F1 12 Tf 72 712 Td ({text}) Tj ET");
+    objects.push(format!(
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 \
+       R /Resources << /Font << /F1 3 0 R >> >> >>",
+      5 + 2 * i
+    ));
+    objects.push(format!(
+      "<< /Length {} >>\nstream\n{content}\nendstream",
+      content.len()
+    ));
+  }
+  let mut out = b"%PDF-1.4\n".to_vec();
+  let mut offsets = Vec::new();
+  for (i, body) in objects.iter().enumerate() {
+    offsets.push(out.len());
+    out.extend_from_slice(
+      format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes(),
+    );
+  }
+  let xref = out.len();
+  out.extend_from_slice(
+    format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+  );
+  for o in offsets {
+    out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+  }
+  out.extend_from_slice(
+    format!(
+      "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+      objects.len() + 1
+    )
+    .as_bytes(),
+  );
+  out
+}
+
+fn tool_names(req: &Value) -> Vec<String> {
+  req["tools"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|t| t["name"].as_str().map(str::to_string))
+    .collect()
+}
+
+#[test]
+fn a_long_pdf_is_indexed_and_searched_a_short_one_read_whole() {
+  let pages: Vec<String> = (1..=120)
+    .map(|i| {
+      if i == 77 {
+        "The secret fruit of the orchard is the pineapple.".to_string()
+      } else {
+        format!("Page {i} is about apple tree number {i} and its care.")
+      }
+    })
+    .collect();
+  let mut first = vec![message_start(900, 0, 0)];
+  first.extend(tool_use(
+    0,
+    "toolu_d1",
+    "search_document",
+    json!({"query": "secret fruit"}),
+  ));
+  first.extend(message_end("tool_use", 20));
+  let mock = MockServer::scripted(vec![
+    Reply::Events(first),
+    text_reply("The pineapple (p. 77)."),
+    text_reply("Three pages."),
+  ]);
+  let sb = Sandbox::new("documents");
+  sb.write_config(&preset_config(&mock));
+  let project = sb.project(&[]);
+  std::fs::write(project.join("orchard.pdf"), pdf(&pages)).unwrap();
+  let out = sb.run_detached(
+    &project,
+    &[
+      "-p",
+      "anthropic",
+      "-q",
+      "-a",
+      "orchard.pdf",
+      "what is the secret fruit?",
+    ],
+    &[KEY_ENV],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "The pineapple (p. 77).\n");
+  let reqs = mock.messages_requests();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  let (a, b) = (reqs[0].json(), reqs[1].json());
+  // Over 100 pages: the outline as text, and the tools; no document
+  // block.
+  let names = tool_names(&a);
+  assert!(names.contains(&"search_document".into()), "{names:?}");
+  assert!(names.contains(&"read_document".into()), "{names:?}");
+  let blocks = a["messages"][0]["content"].as_array().unwrap();
+  assert!(blocks.iter().all(|b| b["type"] != "document"), "{a:#}");
+  assert_eq!(blocks[0]["type"], "text");
+  let outline = blocks[0]["text"].as_str().unwrap();
+  assert!(
+    outline.starts_with("<document name=\"orchard.pdf\""),
+    "{outline}"
+  );
+  assert!(outline.contains("PDF, 120 pages"), "{outline}");
+  assert!(!outline.contains("pineapple"), "{outline}");
+  let result = &b["messages"][2]["content"][0];
+  assert_eq!(result["type"], "tool_result");
+  let found = result["content"].as_str().unwrap();
+  assert!(found.contains("pineapple"), "{found}");
+  // Short pages share a passage, which marks where each starts.
+  assert!(found.contains("[orchard.pdf · pp. "), "{found}");
+  assert!(
+    found.contains("[p. 77] The secret fruit of the orchard"),
+    "{found}"
+  );
+  // A short PDF goes as it is, and there is nothing to search.
+  std::fs::write(project.join("short.pdf"), pdf(&pages[..3])).unwrap();
+  let out = sb.run_detached(
+    &project,
+    &[
+      "-p",
+      "anthropic",
+      "-q",
+      "-a",
+      "short.pdf",
+      "how long is it?",
+    ],
+    &[KEY_ENV],
+  );
+  assert_ok(&out);
+  let reqs = mock.messages_requests();
+  let c = reqs[2].json();
+  let blocks = c["messages"][0]["content"].as_array().unwrap();
+  assert_eq!(blocks[0]["type"], "document", "{c:#}");
+  assert!(!tool_names(&c).contains(&"search_document".into()));
+}

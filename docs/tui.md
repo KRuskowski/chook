@@ -85,6 +85,18 @@ The attached files wait as chips in the input box, one row each, with what they 
  ╰──────────────────────────────────────────────────────────╯
 ```
 
+A text file or PDF too large to send whole says so on its chip, and is indexed when you send the message: the model gets an outline and searches it ([documents.md](documents.md)):
+
+```
+ │ + NIST.SP.800-53r5.pdf · PDF, 492 pages · 6.1 MB · will be indexed: the model searches it instead of reading ~418k tokens │
+```
+
+While it is indexed, a line shows how far it is (`indexing NIST.SP.800-53r5.pdf · cutting into passages · 120/492`), and then what came of it (`indexed NIST.SP.800-53r5.pdf` · `492 pages · 795 passages · searched by words and meaning`). In the conversation it is a line `[document: NIST.SP.800-53r5.pdf, 492 pages, 6.1 MB · indexed in 795 passages, searched by the model]`, and the model's searches are lines like any tool call (`search_document "failed logons"` → `5 passages: p. 66, p. 67`).
+
+- `/documents` lists the documents the model can search here: this conversation's, the project's and the global ones, with their size, passages, whether search by meaning is ready for them, and where they are kept.
+- `/documents keep NAME` keeps one for the project, so later conversations in the project can search it too; `/documents keep NAME global` for every project.
+- `/documents forget NAME` deletes one with its index (it asks first).
+
 A file inside the project is read at once. One outside it is read only after you say yes (`attach ~/Downloads/plot.png from outside the project? [Y/n]`); while chook is locked into the project, chook's supervisor reads it, and refuses files that look like they hold secrets. If the model does not see images, chook asks before it sends the message without them, and keeps the message and its files in the box if you say no.
 
 Pictures of the conversation (yours, and those the model read with `read_file`) are drawn in the conversation where the terminal can show pictures: with the kitty graphics protocol in kitty, WezTerm and Ghostty, as sixels in foot, mlterm and other sixel terminals. Elsewhere, and inside tmux or screen, each is a line: `[image: plot.png, 1280×720, 412 KB]`. Pictures go into the conversation above the box and its scrollback like text; the box stays where it is. `CHOOK_IMAGES=kitty`, `sixel` or `text` chooses when the guess is wrong.

@@ -93,6 +93,17 @@
             "null"
           ]
         },
+        "document": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A large text file or PDF that was indexed instead of sent whole:\nthe model gets its outline and searches it (see docs/documents.md)."
+        },
         "height": {
           "format": "uint32",
           "minimum": 0,
@@ -275,6 +286,168 @@
         {
           "const": "unavailable",
           "description": "Nobody can be asked (no terminal, no user at the client). The model\nis told that the user has to allow such changes beforehand.",
+          "type": "string"
+        }
+      ]
+    },
+    "DocumentFormat": {
+      "description": "What kind of text a document is, which decides how it is cut.",
+      "oneOf": [
+        {
+          "const": "pdf",
+          "description": "Cut by page and paragraph.",
+          "type": "string"
+        },
+        {
+          "const": "markdown",
+          "description": "Cut by heading and paragraph.",
+          "type": "string"
+        },
+        {
+          "const": "code",
+          "description": "Cut by top-level item (function, class) or by lines.",
+          "type": "string"
+        },
+        {
+          "const": "text",
+          "description": "Cut by paragraph.",
+          "type": "string"
+        }
+      ]
+    },
+    "DocumentInfo": {
+      "description": "An indexed document.",
+      "properties": {
+        "added": {
+          "description": "When it was indexed (RFC 3339).",
+          "type": "string"
+        },
+        "chunks": {
+          "description": "Passages it was cut into.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "format": {
+          "$ref": "#/$defs/DocumentFormat"
+        },
+        "headings": {
+          "default": 0,
+          "description": "Headings found (a PDF's bookmarks, Markdown headings).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "in_conversation": {
+          "default": false,
+          "description": "It was attached in the current conversation.",
+          "type": "boolean"
+        },
+        "lines": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "pages": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/DocumentScope"
+        },
+        "scope_label": {
+          "description": "The project's name for `project`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Bytes of the file as it was attached.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text_tokens": {
+          "description": "About how many tokens the whole text is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vectors": {
+          "description": "Every passage has its vector for meaning search; until then search\nmatches words only.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "format",
+        "size",
+        "chunks",
+        "text_tokens",
+        "scope",
+        "vectors",
+        "added"
+      ],
+      "type": "object"
+    },
+    "DocumentRef": {
+      "description": "An attachment that became an indexed document.",
+      "properties": {
+        "chunks": {
+          "description": "Passages it was cut into.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "The document's id, for `documents/keep` and `documents/forget`.",
+          "type": "string"
+        },
+        "text_tokens": {
+          "description": "About how many tokens the whole text is (what sending it whole\nwould have cost).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "chunks",
+        "text_tokens"
+      ],
+      "type": "object"
+    },
+    "DocumentScope": {
+      "description": "Who can search a document.",
+      "oneOf": [
+        {
+          "const": "conversation",
+          "description": "The conversation it was attached to (deleted with it).",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "Every conversation in the project.",
+          "type": "string"
+        },
+        {
+          "const": "global",
+          "description": "Every conversation.",
           "type": "string"
         }
       ]
@@ -798,6 +971,56 @@
             "version",
             "current",
             "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A large file is being indexed instead of sent whole: `stage` is\n`reading`, `chunking`, `indexing` or `vectors`, `done` of `total`\n(pages of a PDF, else passages).",
+          "properties": {
+            "done": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "stage": {
+              "type": "string"
+            },
+            "total": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "document_indexing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "stage",
+            "done",
+            "total"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A document is indexed and searchable (or its vectors for meaning\nsearch were filled in later).",
+          "properties": {
+            "document": {
+              "$ref": "#/$defs/DocumentInfo"
+            },
+            "type": {
+              "const": "document_indexed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "document"
           ],
           "type": "object"
         },
