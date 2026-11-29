@@ -117,7 +117,7 @@ dashboard-grafana	reference	1	Service metrics are on the Grafana dashboard	The d
 wiki-runbooks	reference	1	Runbooks for incidents are in the team wiki	Each service has a page with how to restart it and whom to call.
 ticket-tracker	reference	1	Bugs are tracked in the issue tracker of the repository	Feature requests too; label them enhancement.
 jenkins-credentials	reference	1	The CI server's API token is stored in the user's opt folder	The user name is the user's login; never paste the token anywhere.
-llm-gateway	reference	1	Colleagues get model access through the internal LLM gateway	It runs on Cloud Run and hands out keys per person.
+model-proxy	reference	1	The team reaches language models through a shared proxy	It hands out one key per person, each with a monthly budget.
 handbuch-ablage	reference	1	Das Benutzerhandbuch liegt im Dokumentenarchiv der Abteilung	Die aktuelle Version ist immer die mit dem höchsten Datum im Dateinamen.
 profiling-perf	project	1	Profile with perf and flamegraphs before optimising	Guessing at hot spots wasted a week once.
 benchmark-baseline	note	1	Keep the benchmark baseline from the last release	Compare new numbers against it, not against yesterday's run.
