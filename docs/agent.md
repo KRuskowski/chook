@@ -10,7 +10,11 @@ chook --mode ask "tidy up the README"  # ask before every change
 chook --mode plan "explain how the config is loaded"   # read-only
 chook --root ~/notes "summarise what I wrote about the move"
 chook --chat "why is the sky blue?"    # a plain chat, no file tools
+chook --add-dir ../web                 # two folders: paths start with a name
+chook -P shop                          # a saved project of several folders
 ```
+
+A session can also have several folders, a *project*: saved once with `chook project new` and opened with `-P NAME`, or added for one session with `--add-dir` and `/add-dir`. Then every path starts with the folder's name (`api/src/main.rs`), folders can be read-only, and each folder's instruction files, rules and git repository count. With one folder nothing changes. See [projects.md](projects.md).
 
 ## Modes at a glance
 
@@ -162,6 +166,8 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 | `--read-only` | Same as `--mode plan`. |
 | `-y`, `--yes` | Same as `--mode yolo`. |
 | `--root DIR` | Work in `DIR` instead of the current folder. |
+| `-P NAME`, `--project NAME` | Open the saved project `NAME`, made of several folders ([projects.md](projects.md)). |
+| `--add-dir DIR`, `--add-dir-read-only DIR` | Add a folder for this session, read-write or read-only (repeatable). |
 | `--allow RULE`, `--ask RULE`, `--deny RULE` | Rules for this run, e.g. `--deny edit:Cargo.lock` (repeatable). |
 | `--permissions` | Print the effective permissions and sandbox settings for the folder and exit. |
 | `--allow-secrets` | Let the model read files that look like secrets. |

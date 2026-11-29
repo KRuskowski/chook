@@ -37,6 +37,8 @@ What the sandboxed chook can reach:
 | The project folder | read and change |
 | chook's data folder (conversations, audit log, input history, memory, helper workspaces) | read and change |
 | The extra folders of `[sandbox]` | `extra_read` read only, `extra_write` read and change |
+| The folders of a project ([projects.md](projects.md)) | read and change, or read only for a read-only folder |
+| Your project definitions (`projects\`) | read only |
 | Your themes and your global `CHOOK.md` | read only |
 | chook's program | read and run |
 | Windows' own system files | read only, as for every AppContainer program |
@@ -46,8 +48,9 @@ It cannot start any program either: it runs in a *job object* that allows only o
 
 Details:
 
-- **Your settings and keys.** On Windows chook's config file and key folder lie in its data folder (`%APPDATA%\chook`). So that the sandbox can neither read nor change them, chook makes them stop inheriting access from that folder (they keep exactly the access they had); the same goes for `CHOOK.md`, the `themes` folder and the `sandbox` folder. If one of them does not exist yet, chook creates it (an empty `config.toml` or `CHOOK.md`), so that the sandboxed chook cannot create it instead. `chook --init-config` still fills an empty `config.toml`.
+- **Your settings and keys.** On Windows chook's config file and key folder lie in its data folder (`%APPDATA%\chook`). So that the sandbox can neither read nor change them, chook makes them stop inheriting access from that folder (they keep exactly the access they had); the same goes for `CHOOK.md`, the `themes` folder, the `projects` folder (your project definitions, readable but not writable for the sandbox, so that a session cannot widen its own next start) and the `sandbox` folder. If one of them does not exist yet, chook creates it (an empty `config.toml` or `CHOOK.md`), so that the sandboxed chook cannot create it instead. `chook --init-config` still fills an empty `config.toml`.
 - **How the access is given.** chook adds an entry for the session's AppContainer to the access list of each folder above, which Windows passes on to every file inside, and removes it again when the session ends. This takes about a second per 20 000 files, at the start and at the end. The startup line mentions it when it took longer than a second. Starting chook in your whole home folder or a whole drive is refused for this reason (the session then runs without the sandbox, and says so).
+- **Folders added while chook runs.** `/add-dir`, `/remove-dir` and the desktop app's folder list start the session again with the new set: the outer chook takes the old grants back and gives the new ones, and the conversation goes on (see [projects.md](projects.md#why-chook-starts-again-and-what-happens-to-the-conversation)).
 - **One AppContainer per session.** Each session and each helper gets its own AppContainer profile (`chook.session.…`, `chook.engine.…`, `chook.helper.…`), so sessions and helpers cannot reach each other's folders. chook deletes the profile when the session ends.
 - **After a crash.** chook writes down what it opened before it opens anything, in the `sandbox` folder next to the config file. When chook is killed or the computer crashes, the next chook that starts removes what is left over. Closing the terminal window is handled right away.
 - **Under ssh.** Over an ssh login the sandboxed chook also needs to use the window station and desktop of that login; chook allows it for the session and removes it again.

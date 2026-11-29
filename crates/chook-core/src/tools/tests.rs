@@ -930,3 +930,284 @@ fn audit_failures_do_not_break_tool_calls() {
   );
   assert!(sb.take_audit_error().is_none());
 }
+
+// Sessions with several folders (multi-root projects).
+
+/// `api` (read-write), `web` (read-write) and `notes` (read-only) next to
+/// a folder outside of them.
+struct Multi {
+  _dir: TempDir,
+  base: PathBuf,
+  sb: Sandbox,
+}
+
+fn multi_with(names: &[(&str, &str, bool)]) -> Multi {
+  use crate::projects::{Folder, FolderAccess};
+  let dir = tempfile::tempdir().unwrap();
+  let base = crate::paths::canonical(dir.path()).unwrap();
+  let mut folders = Vec::new();
+  for (name, rel, writable) in names {
+    let path = base.join(rel);
+    fs::create_dir_all(&path).unwrap();
+    folders.push(Folder {
+      name: name.to_string(),
+      path,
+      access: if *writable {
+        FolderAccess::Write
+      } else {
+        FolderAccess::Read
+      },
+    });
+  }
+  fs::create_dir_all(base.join("outside")).unwrap();
+  fs::write(base.join("outside/secret.txt"), "outside\n").unwrap();
+  let sb = Sandbox::new(&folders[0].path, Access::ReadWrite)
+    .unwrap()
+    .with_folders(&folders)
+    .unwrap();
+  Multi {
+    _dir: dir,
+    base,
+    sb,
+  }
+}
+
+fn multi() -> Multi {
+  let m = multi_with(&[
+    ("api", "api", true),
+    ("web", "web", true),
+    ("notes", "notes", false),
+  ]);
+  fs::create_dir_all(m.base.join("api/src")).unwrap();
+  fs::write(m.base.join("api/src/main.rs"), "fn main() {}\n").unwrap();
+  fs::write(m.base.join("web/index.html"), "<p>hi</p>\n").unwrap();
+  fs::write(m.base.join("notes/todo.md"), "- ship\n").unwrap();
+  m
+}
+
+#[test]
+fn multi_root_paths_start_with_the_folder_name() {
+  let m = multi();
+  let sb = &m.sb;
+  let top = run(sb, "list_files", json!({})).unwrap();
+  assert_eq!(
+    top,
+    "api/\nweb/\nnotes/\n[Read-only folders (no changes possible): notes]"
+  );
+  assert_eq!(run(sb, "list_files", json!({"path": "."})).unwrap(), top);
+  assert_eq!(read(sb, "api/src/main.rs").unwrap(), "fn main() {}\n");
+  assert_eq!(read(sb, "./web/index.html").unwrap(), "<p>hi</p>\n");
+  assert_eq!(
+    run(sb, "list_files", json!({"path": "api"})).unwrap(),
+    "api/src/"
+  );
+  // Without a folder name there is no such path.
+  let e = read(sb, "src/main.rs").unwrap_err();
+  assert!(e.contains("api, web, notes"), "{e}");
+  let e = read(sb, ".").unwrap_err();
+  assert!(e.contains("stands for the project's folders"), "{e}");
+  // Absolute paths are shown under their folder's name.
+  let abs = m.base.join("web/index.html");
+  let p = plan(sb, "read_file", json!({"path": abs})).unwrap();
+  assert_eq!(p.paths(), ["web/index.html"]);
+  // Changes in a writable folder land there.
+  let out = run(
+    sb,
+    "write_file",
+    json!({"path": "api/src/lib.rs", "content": "x\n"}),
+  )
+  .unwrap();
+  assert!(out.contains("`api/src/lib.rs`"), "{out}");
+  assert_eq!(
+    fs::read_to_string(m.base.join("api/src/lib.rs")).unwrap(),
+    "x\n"
+  );
+  for path in [".", "", "api", "notes"] {
+    let e =
+      run(sb, "write_file", json!({"path": path, "content": "x"})).unwrap_err();
+    let refused = ["not a file", "empty", "may only read"];
+    assert!(refused.iter().any(|r| e.contains(r)), "{path}: {e}");
+  }
+}
+
+#[test]
+fn multi_root_read_only_folders_refuse_changes() {
+  let m = multi();
+  let sb = &m.sb;
+  assert_eq!(read(sb, "notes/todo.md").unwrap(), "- ship\n");
+  let e = run(
+    sb,
+    "write_file",
+    json!({"path": "notes/new.md", "content": "x"}),
+  )
+  .unwrap_err();
+  assert!(
+    e.contains("the folder `notes`, which this session may"),
+    "{e}"
+  );
+  let e = run(
+    sb,
+    "edit_file",
+    json!({"path": "notes/todo.md", "old_text": "ship", "new_text": "x"}),
+  )
+  .unwrap_err();
+  assert!(e.contains("may only read"), "{e}");
+  // Not through `..` either.
+  let e = run(
+    sb,
+    "write_file",
+    json!({"path": "api/../notes/new.md", "content": "x"}),
+  )
+  .unwrap_err();
+  assert!(e.contains("may only read"), "{e}");
+  assert!(!m.base.join("notes/new.md").exists());
+  assert_eq!(sb.locate("notes/x", false).unwrap().shown, "notes/x");
+  assert!(sb.locate("notes/x", true).is_err());
+}
+
+#[test]
+fn multi_root_dot_dot_stays_inside_the_folders() {
+  let m = multi();
+  let sb = &m.sb;
+  // `..` moves between the folders by name ...
+  assert_eq!(read(sb, "api/../web/index.html").unwrap(), "<p>hi</p>\n");
+  let p = plan(
+    sb,
+    "read_file",
+    json!({"path": "api/src/../../web/index.html"}),
+  )
+  .unwrap();
+  assert_eq!(p.paths(), ["web/index.html"]);
+  // ... but never above them, to the folders' real parent.
+  for path in [
+    "..",
+    "../outside/secret.txt",
+    "api/../../outside/secret.txt",
+  ] {
+    let e = read(sb, path).unwrap_err();
+    assert!(
+      e.contains("leads above the project's folders"),
+      "{path}: {e}"
+    );
+  }
+  let abs = m.base.join("outside/secret.txt");
+  let e = read(sb, &abs.to_string_lossy()).unwrap_err();
+  assert!(e.contains("outside the project folder"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_root_links_across_folders_take_the_target_folders_access() {
+  let m = multi();
+  symlink(&m.base.join("notes"), &m.base.join("api/notes-link"));
+  symlink(&m.base.join("web"), &m.base.join("api/web-link"));
+  symlink(&m.base.join("outside"), &m.base.join("api/out"));
+  let sb = &m.sb;
+  // Through a link into another folder: shown and decided as that folder.
+  let p =
+    plan(sb, "read_file", json!({"path": "api/notes-link/todo.md"})).unwrap();
+  assert_eq!(p.paths(), ["notes/todo.md"]);
+  let e = run(
+    sb,
+    "write_file",
+    json!({"path": "api/notes-link/planted.md", "content": "x"}),
+  )
+  .unwrap_err();
+  assert!(e.contains("may only read"), "{e}");
+  assert!(!m.base.join("notes/planted.md").exists());
+  let out = run(
+    sb,
+    "write_file",
+    json!({"path": "api/web-link/new.html", "content": "x"}),
+  )
+  .unwrap();
+  assert!(out.contains("`web/new.html`"), "{out}");
+  let e = read(sb, "api/out/secret.txt").unwrap_err();
+  assert!(e.contains("symbolic link"), "{e}");
+}
+
+#[test]
+fn multi_root_folder_names_are_not_subpaths() {
+  // A folder called `src` next to `api`, which has a `src` of its own.
+  let m = multi_with(&[("api", "api", true), ("src", "other/src", true)]);
+  fs::create_dir_all(m.base.join("api/src")).unwrap();
+  fs::write(m.base.join("api/src/main.rs"), "api\n").unwrap();
+  fs::write(m.base.join("other/src/main.rs"), "other\n").unwrap();
+  assert_eq!(read(&m.sb, "api/src/main.rs").unwrap(), "api\n");
+  assert_eq!(read(&m.sb, "src/main.rs").unwrap(), "other\n");
+  let p = plan(&m.sb, "read_file", json!({"path": "src/main.rs"})).unwrap();
+  assert_eq!(p.paths(), ["src/main.rs"]);
+  // The folder's real parent is not reachable through its name.
+  let e = read(&m.sb, "src/../../api/src/main.rs").unwrap_err();
+  assert!(e.contains("above the project's folders"), "{e}");
+}
+
+#[test]
+fn multi_root_search_spans_the_folders_with_their_own_ignore_files() {
+  let m = multi();
+  fs::write(m.base.join("api/.gitignore"), "*.log\n").unwrap();
+  fs::write(m.base.join("api/debug.log"), "needle\n").unwrap();
+  fs::write(m.base.join("api/src/lib.rs"), "// needle\n").unwrap();
+  fs::write(m.base.join("web/debug.log"), "needle\n").unwrap();
+  fs::write(m.base.join("notes/needle.md"), "a needle\n").unwrap();
+  let out = run(&m.sb, "search", json!({"pattern": "needle"})).unwrap();
+  let lines: Vec<&str> = out.lines().collect();
+  assert_eq!(
+    lines,
+    [
+      "api/src/lib.rs:1: // needle",
+      "web/debug.log:1: needle",
+      "notes/needle.md:1: a needle",
+      "[3 matching lines in 3 files]",
+    ],
+    "{out}"
+  );
+  let out =
+    run(&m.sb, "search", json!({"pattern": "needle", "path": "web"})).unwrap();
+  assert!(out.starts_with("web/debug.log:1:"), "{out}");
+  let out = run(
+    &m.sb,
+    "search",
+    json!({"pattern": "needle", "glob": "*.md"}),
+  )
+  .unwrap();
+  assert!(out.starts_with("notes/needle.md:1:"), "{out}");
+  let all = run(&m.sb, "list_files", json!({"recursive": true})).unwrap();
+  assert!(all.contains("api/src/lib.rs"), "{all}");
+  assert!(!all.contains("api/debug.log"), "{all}");
+  assert!(all.contains("web/debug.log"), "{all}");
+  let rs = run(&m.sb, "list_files", json!({"glob": "api/**/*.rs"})).unwrap();
+  assert_eq!(rs, "api/src/lib.rs\napi/src/main.rs");
+}
+
+#[test]
+fn one_folder_keeps_paths_relative_to_it() {
+  use crate::projects::{Folder, FolderAccess};
+  let f = fixture(Access::ReadWrite);
+  fs::write(f.root.join("a.txt"), "a\n").unwrap();
+  let folders = [Folder {
+    name: "root".into(),
+    path: f.root.clone(),
+    access: FolderAccess::Write,
+  }];
+  let sb = Sandbox::new(&f.root, Access::ReadWrite)
+    .unwrap()
+    .with_folders(&folders)
+    .unwrap();
+  assert!(!sb.multi());
+  assert_eq!(read(&sb, "a.txt").unwrap(), "a\n");
+  assert_eq!(run(&sb, "list_files", json!({})).unwrap(), "a.txt");
+  // A project of one read-only folder.
+  let ro = [Folder {
+    access: FolderAccess::Read,
+    ..folders[0].clone()
+  }];
+  let sb = Sandbox::new(&f.root, Access::ReadWrite)
+    .unwrap()
+    .with_folders(&ro)
+    .unwrap();
+  assert_eq!(read(&sb, "a.txt").unwrap(), "a\n");
+  let e = run(&sb, "write_file", json!({"path": "b.txt", "content": "x"}))
+    .unwrap_err();
+  assert!(e.contains("may only read"), "{e}");
+}

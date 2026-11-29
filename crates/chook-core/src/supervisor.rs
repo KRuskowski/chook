@@ -158,6 +158,13 @@ pub struct HelperSetup {
   /// a git repository.
   #[serde(default)]
   pub repos: Vec<workspace::RepoSpec>,
+  /// A folder per repository in each workspace, also for one: the
+  /// project has several folders (see [`workspace::folder_repos`]).
+  #[serde(default)]
+  pub per_repo: bool,
+  /// The named project the session belongs to, for the helpers' memory.
+  #[serde(default)]
+  pub project: Option<String>,
 }
 
 /// A request from the parent. Fields it does not know make a request
@@ -945,11 +952,14 @@ impl Supervisor {
           workspace::is_repo_top(&setup.root)?;
           Some(Workspaces::open(&setup.root, &h.workspaces_dir)?)
         } else {
-          Some(Workspaces::open_with(
-            &setup.root,
-            &h.workspaces_dir,
-            h.repos.clone(),
-          )?)
+          Some(
+            Workspaces::open_with(
+              &setup.root,
+              &h.workspaces_dir,
+              h.repos.clone(),
+            )?
+            .with_folder_per_repo(h.per_repo),
+          )
         }
       }
     };
@@ -1824,6 +1834,11 @@ impl Supervisor {
           crate::memory::session::PROJECT_ENV.into(),
           self.ws().root.clone().into(),
         ));
+        // A named project keeps its memory under its name.
+        if let Some(name) = &self.hs().project {
+          crate::projects::validate_project_name(name)?;
+          env.push((crate::projects::PROJECT_ENV.into(), name.into()));
+        }
         // Its agent layer: kept across its runs under its name (the short
         // name when it has one, so `docs` stays `docs` across workspaces).
         env.push((

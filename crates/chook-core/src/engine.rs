@@ -83,6 +83,32 @@ pub struct EditorAccess {
   pub locked: bool,
 }
 
+/// A change of a session's folders (see [`Engine::change_folders`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderChange {
+  /// Adds an absolute path, read-only or not, optionally named.
+  Add {
+    path: PathBuf,
+    read_only: bool,
+    name: Option<String>,
+  },
+  /// Leaves out the folder of this name.
+  Remove(String),
+}
+
+/// The protocol's view of a session's folders.
+pub fn folder_infos(folders: &crate::projects::Folders) -> Vec<p::FolderInfo> {
+  folders
+    .list
+    .iter()
+    .map(|f| p::FolderInfo {
+      name: f.name.clone(),
+      path: f.path.display().to_string(),
+      writable: f.writable(),
+    })
+    .collect()
+}
+
 /// The `/permissions` dialog's content.
 #[derive(Debug, Clone)]
 pub struct PermissionsView {
@@ -364,15 +390,27 @@ impl Engine {
       );
     };
     let p = std::path::Path::new(path);
+    let folders = self.project_folders();
+    // With several folders a relative path starts with a folder's name.
+    let named = (folders.len() > 1)
+      .then(|| {
+        let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+        let (_, base) = folders.iter().find(|(n, _)| n == first)?;
+        Some(if rest.is_empty() {
+          base.clone()
+        } else {
+          base.join(rest)
+        })
+      })
+      .flatten();
     let abs = if p.is_absolute() {
       p.to_path_buf()
     } else {
-      root.join(p)
+      named.unwrap_or_else(|| root.join(p))
     };
     let abs = crate::paths::canonical(&abs)
       .with_context(|| format!("cannot find `{path}`"))?;
-    let root = crate::paths::canonical(&root).unwrap_or(root);
-    if !abs.starts_with(&root) {
+    if !self.readable_inside(&abs) {
       bail!(
         "`{path}` is outside the project, which the engine cannot read; \
          send the file's bytes instead"
@@ -469,6 +507,44 @@ impl Engine {
     name: String,
   ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
     self.call_sync(move |st| st.rename(&name))
+  }
+
+  /// Plans a change of the session's folders: adds or leaves out one.
+  /// The kernel sandbox cannot be widened in a running process, so
+  /// nothing changes here: the answer carries what the restarted session
+  /// takes over ([`crate::projects::RESTART_ENV`]), and the client
+  /// restarts the engine with it. Only while nothing runs: no turn, no
+  /// helper (their workspaces stay and can be resumed afterwards). Saves
+  /// the conversation first.
+  pub fn change_folders(
+    &self,
+    change: FolderChange,
+  ) -> impl Future<Output = Result<p::FoldersChanged>> + Send + 'static {
+    let busy = self.shared.turns.load(Ordering::SeqCst) > 0
+      || self.shared.busy.load(Ordering::SeqCst);
+    let helpers = self
+      .shared
+      .helpers
+      .as_ref()
+      .map(|h| h.busy())
+      .unwrap_or_default();
+    let job = self.call_sync(move |st| st.change_folders(change));
+    async move {
+      if busy {
+        bail!(
+          "chook is working on an answer; folders can be changed when it \
+           is done (or stopped)"
+        );
+      }
+      if !helpers.is_empty() {
+        bail!(
+          "helpers are working ({}); folders can be changed when they are \
+           done or cancelled (their workspaces stay)",
+          helpers.join(", ")
+        );
+      }
+      job.await?
+    }
   }
 
   /// Switches the model and sets the effort (`effort`, else the level in
@@ -740,13 +816,27 @@ impl Engine {
   /// Whether `path` is inside what the session's file tools may read
   /// (no question is needed to attach it).
   pub fn readable_inside(&self, path: &std::path::Path) -> bool {
-    match self.root() {
-      Some(root) => {
-        let root = crate::paths::canonical(&root).unwrap_or(root);
-        crate::paths::canonical(path).is_ok_and(|p| p.starts_with(&root))
-      }
-      None => false,
-    }
+    let Ok(real) = crate::paths::canonical(path) else {
+      return false;
+    };
+    let mut places: Vec<PathBuf> =
+      self.project_folders().into_iter().map(|(_, p)| p).collect();
+    places.extend(self.root());
+    places.into_iter().any(|place| {
+      let place = crate::paths::canonical(&place).unwrap_or(place);
+      real.starts_with(&place)
+    })
+  }
+
+  /// The session's folders by name (none without file tools).
+  fn project_folders(&self) -> Vec<(String, PathBuf)> {
+    self
+      .shared
+      .sandbox
+      .folders
+      .iter()
+      .map(|f| (f.name.clone(), PathBuf::from(&f.path)))
+      .collect()
   }
 
   /// How `/login` keeps a key while the kernel lock is on.
@@ -1431,6 +1521,8 @@ fn sandbox_report(
       status_line: None,
       helpers: false,
       helpers_note: helpers_error.map(str::to_string),
+      project: None,
+      folders: Vec::new(),
     },
     Some(a) => p::SandboxReport {
       root: Some(a.sandbox.root().display().to_string()),
@@ -1443,6 +1535,8 @@ fn sandbox_report(
       status_line: Some(a.status()),
       helpers: helpers_error.is_none(),
       helpers_note: helpers_error.map(str::to_string),
+      project: a.folders.project.clone(),
+      folders: folder_infos(&a.folders),
     },
   }
 }
@@ -1463,6 +1557,8 @@ fn placeholder_status(session: &Session) -> Status {
     conversation: None,
     title: None,
     memory: None,
+    project: None,
+    folders: Vec::new(),
   }
 }
 
@@ -1611,6 +1707,17 @@ impl State {
         },
         off: m.off.clone(),
       }),
+      project: self
+        .session
+        .agent
+        .as_ref()
+        .and_then(|a| a.folders.project.clone()),
+      folders: self
+        .session
+        .agent
+        .as_ref()
+        .map(|a| folder_infos(&a.folders))
+        .unwrap_or_default(),
     }
   }
 
@@ -2428,6 +2535,53 @@ impl State {
     );
     self.publish_status();
     Ok(changed)
+  }
+
+  /// See [`Engine::change_folders`].
+  fn change_folders(
+    &mut self,
+    change: FolderChange,
+  ) -> Result<p::FoldersChanged> {
+    use crate::projects::{FolderAccess, Restart};
+    let Some(agent) = &self.session.agent else {
+      bail!("this chat has no file tools, so it has no folders");
+    };
+    if helpers::is_helper() {
+      bail!("a helper works in its own workspace; its folders stay");
+    }
+    let folders = match &change {
+      FolderChange::Add {
+        path,
+        read_only,
+        name,
+      } => {
+        let access = if *read_only {
+          FolderAccess::Read
+        } else {
+          FolderAccess::Write
+        };
+        agent.folders.with_added(path, access, name.as_deref())?
+      }
+      FolderChange::Remove(name) => agent.folders.without(name)?,
+    };
+    if !self.conv.messages.is_empty() {
+      self.save();
+    }
+    let resume = self
+      .conv
+      .id
+      .clone()
+      .filter(|_| !self.conv.messages.is_empty());
+    let restart = Restart {
+      resume: resume.clone(),
+      folders: Some(folders.clone()),
+    };
+    Ok(p::FoldersChanged {
+      project: folders.project.clone(),
+      folders: folder_infos(&folders),
+      conversation: resume,
+      restart: restart.to_env(),
+    })
   }
 
   /// Stops the helpers and the supervisor, and ends the memory's session

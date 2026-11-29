@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Params of `folders/remove`.",
+  "properties": {
+    "name": {
+      "description": "The folder's name (see [`FolderInfo::name`]).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "FolderRemoveParams",
+  "type": "object"
+}

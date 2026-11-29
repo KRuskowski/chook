@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use chook_gui::app::{App, GlueRequest};
 use chook_gui::hub::Hub;
+use chook_gui::projects::{self, Launch};
 use chook_gui::rpc::{Connection, Wake};
 use chook_gui::start::{self, Args};
 use gloomy_app::GloomyApp;
@@ -94,19 +95,31 @@ impl State {
       wake,
       ..
     } = self;
-    let mut spawn = |dir: &Path| -> Result<Connection, String> {
-      let Some(chook) = start::find_chook(args.chook.as_deref()) else {
-        return Err(match &args.chook {
+    let find = || {
+      start::find_chook(args.chook.as_deref()).ok_or_else(|| {
+        match &args.chook {
           Some(p) => format!("no chook program at {}", p.display()),
-          None => "chook was not found next to chook-gui or on PATH; \
-                   pass --chook PATH"
+          None => "chook was not found next to chook-gui or on PATH; pass \
+                 --chook PATH"
             .to_string(),
-        });
-      };
-      Connection::spawn(&chook, dir, &args.serve_args, wake.clone())
+        }
+      })
+    };
+    let mut spawn = |launch: &Launch| -> Result<Connection, String> {
+      let chook = find()?;
+      Connection::spawn(&chook, launch, &args.serve_args, wake.clone())
         .map_err(|e| format!("cannot start {}: {e}", chook.display()))
     };
-    let opened = hub.exchange(app, &mut spawn);
+    let mut project = |a: &[String]| -> Result<String, String> {
+      projects::project_command(&find()?, a)
+    };
+    let opened = hub.exchange(app, &mut spawn, &mut project);
+    // The saved projects, for the start screen: listed by chook itself.
+    if std::mem::take(&mut app.projects_stale)
+      && let Ok(chook) = find()
+    {
+      app.projects = projects::list_projects(&chook);
+    }
     if let Some(file) = &self.recent_file
       && !opened.is_empty()
     {
@@ -230,7 +243,7 @@ fn run(args: Args) -> anyhow::Result<()> {
   }
   if let Some(dir) = dir {
     let dir = std::path::absolute(&dir).unwrap_or(dir);
-    app.open_request = Some(dir);
+    app.open_request = Some(Launch::folder(&dir));
   }
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let state = Rc::new(RefCell::new(State {
