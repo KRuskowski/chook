@@ -1670,8 +1670,19 @@ unsafe extern "system" fn on_console_event(kind: u32) -> i32 {
   if kind <= 1 {
     return 1;
   }
+  end_scratch();
   finish_warden();
   0
+}
+
+/// Removes this process's temporary folder and what the confined copy
+/// left of its own (see [`crate::scratch`]); before the grants go, so
+/// that taking them back has fewer files to visit.
+fn end_scratch() {
+  crate::scratch::cleanup();
+  if let Some(data) = crate::config::data_dir() {
+    crate::scratch::sweep(&data);
+  }
 }
 
 /// Ends the confined copy if it still runs and takes everything back.
@@ -1818,6 +1829,7 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
   {
     c.wait_exit(SUPERVISOR_WAIT);
   }
+  end_scratch();
   finish_warden();
   std::process::exit(code as i32);
 }
