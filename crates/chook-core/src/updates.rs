@@ -104,13 +104,9 @@ impl Cache {
     std::fs::create_dir_all(data_dir)
       .with_context(|| format!("cannot create {}", data_dir.display()))?;
     let path = Cache::path(data_dir);
-    let tmp = data_dir.join(format!(".{CACHE_FILE}.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(self)?)
-      .with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| {
-      let _ = std::fs::remove_file(&tmp);
-      format!("cannot write {}", path.display())
-    })
+    let text = serde_json::to_string_pretty(self)?;
+    crate::scratch::atomic_write(&path, text.as_bytes())
+      .with_context(|| format!("cannot write {}", path.display()))
   }
 
   /// True when the last attempt is a day old, or there was none, or it

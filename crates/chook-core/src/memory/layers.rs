@@ -174,12 +174,9 @@ fn read_info(dir: &Path) -> Result<Option<LayerInfo>> {
 /// Writes `layer.json` atomically.
 pub fn write_meta(dir: &Path, meta: &LayerMeta) -> Result<()> {
   let text = serde_json::to_string_pretty(meta)? + "\n";
-  let tmp = dir.join(format!("{LAYER_FILE}.tmp"));
-  std::fs::write(&tmp, text)
-    .with_context(|| format!("cannot write {}", tmp.display()))?;
-  std::fs::rename(&tmp, dir.join(LAYER_FILE))
-    .with_context(|| format!("cannot write {}", dir.display()))?;
-  Ok(())
+  let path = dir.join(LAYER_FILE);
+  crate::scratch::atomic_write(&path, text.as_bytes())
+    .with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// A folder name: the layer's name made safe, and its id.

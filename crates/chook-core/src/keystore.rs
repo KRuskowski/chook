@@ -355,36 +355,15 @@ impl Store {
 pub fn write_private(path: &Path, key: &str) -> Result<()> {
   let dir = path.parent().context("key file has no folder")?;
   create_private_dir(dir)?;
-  let tmp = dir.join(format!(
+  // The temporary file of earlier versions, which had a fixed name.
+  let _ = std::fs::remove_file(dir.join(format!(
     ".{}.tmp",
     path.file_name().unwrap_or_default().to_string_lossy()
-  ));
-  let mut options = std::fs::OpenOptions::new();
-  options.write(true).create(true).truncate(true);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-  }
-  let written = (|| -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = options.open(&tmp)?;
-    // The mode only applies to new files; a leftover temp file keeps its
-    // own, so set it explicitly.
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(key.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
-  })();
-  if written.is_err() {
-    let _ = std::fs::remove_file(&tmp);
-  }
-  written.with_context(|| format!("cannot write {}", path.display()))
+  )));
+  crate::scratch::AtomicWrite::new(path)
+    .private()
+    .write(format!("{key}\n").as_bytes())
+    .with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
