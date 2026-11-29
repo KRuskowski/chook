@@ -167,6 +167,8 @@ pub enum Dialog {
   Memory(Box<MemoryView>),
   /// The instruction files (`CHOOK.md`), one of them in the editor.
   Instructions(Box<InstructionsView>),
+  /// Ask before `mcp/approve`: a server of the project's `.mcp.json`.
+  ConfirmMcp(String),
 }
 
 /// The memory dialog.
@@ -270,6 +272,8 @@ enum Pending {
   InstructionsRead(String),
   /// `instructions/write` of a file id with the text sent.
   InstructionsWrite(String, String),
+  /// `mcp/list`.
+  McpList,
   Plain,
 }
 
@@ -349,6 +353,9 @@ pub struct Model {
   /// The Instructions panel as it was closed (with its drafts), for when
   /// it opens again.
   instructions_closed: Option<Box<InstructionsView>>,
+  /// The session's MCP servers, as `mcp/list` and `mcp_server` events
+  /// tell.
+  pub mcp: Vec<p::McpServerInfo>,
 }
 
 impl Default for Model {
@@ -384,6 +391,7 @@ impl Model {
       routed: Vec::new(),
       workspaces: WorkspacesView::default(),
       instructions_closed: None,
+      mcp: Vec::new(),
     };
     m.request(
       method::INITIALIZE,
@@ -584,6 +592,25 @@ impl Model {
           *l = Some(list.sessions);
         }
       }
+      Pending::McpList => {
+        if let Ok(list) = parse::<p::McpList>(result) {
+          self.mcp = list.servers;
+          let waiting: Vec<&str> = self
+            .mcp
+            .iter()
+            .filter(|s| s.state == p::McpState::NeedsApproval)
+            .map(|s| s.name.as_str())
+            .collect();
+          if !waiting.is_empty() {
+            let text = format!(
+              "The project's .mcp.json has MCP servers that wait for your \
+               approval: {}. The menu (≡) shows them.",
+              waiting.join(", ")
+            );
+            self.notice(NoticeKind::Note, text);
+          }
+        }
+      }
       Pending::Helpers => {
         if let Ok(list) = parse::<p::HelperList>(result) {
           for info in list.helpers {
@@ -755,6 +782,45 @@ impl Model {
     }
   }
 
+  /// An MCP server's new state.
+  fn mcp_server(&mut self, info: p::McpServerInfo) {
+    match self.mcp.iter_mut().find(|s| s.name == info.name) {
+      Some(s) => *s = info,
+      None => self.mcp.push(info),
+    }
+  }
+
+  /// An action of the app menu on an MCP server: `approve` (asks first),
+  /// `on`, `off`, `restart`.
+  pub fn mcp_action(&mut self, action: &str, server: &str) {
+    match action {
+      "approve" => self.dialog = Some(Dialog::ConfirmMcp(server.to_string())),
+      "on" | "off" => self.request(
+        method::MCP_ENABLE,
+        json!({"server": server, "enabled": action == "on"}),
+        Pending::Changed,
+      ),
+      "restart" => self.request(
+        method::MCP_RESTART,
+        json!({ "server": server }),
+        Pending::Changed,
+      ),
+      _ => {}
+    }
+  }
+
+  /// Approves the server the confirmation was about.
+  pub fn mcp_approve_confirmed(&mut self) {
+    let Some(Dialog::ConfirmMcp(name)) = self.dialog.take() else {
+      return;
+    };
+    self.request(
+      method::MCP_APPROVE,
+      json!({ "server": name }),
+      Pending::Changed,
+    );
+  }
+
   /// A helper from `helpers/list`: a tab for those of this session.
   fn helper_listed(&mut self, info: &HelperInfo) {
     if !info.this_session {
@@ -861,8 +927,16 @@ impl Model {
         }
       }
       Event::SessionStarted {
-        resumed, messages, ..
+        resumed,
+        messages,
+        ref notes,
+        ..
       } => {
+        // Servers that wait for approval send no event of their own; the
+        // notes say there are some.
+        if notes.iter().any(|n| n.contains("MCP server")) {
+          self.request(method::MCP_LIST, Value::Null, Pending::McpList);
+        }
         self.queued.clear();
         self.approvals.retain(|a| a.helper.is_some());
         self.main.apply(&event);
@@ -884,6 +958,7 @@ impl Model {
         workspace,
         event,
       } => self.helper_event(&name, &workspace, *event),
+      Event::McpServer(info) => self.mcp_server(info),
       other => {
         self.main.apply(&other);
       }
@@ -3047,5 +3122,64 @@ mod tests {
       "workspace": "p-login", "state": "dropped"})));
     assert_eq!(m.helpers[0].state, HelperState::Dropped);
     assert!(!m.helpers[0].active());
+  }
+
+  fn mcp_info(name: &str, state: &str) -> Value {
+    json!({"name": name, "origin": "project", "transport": "stdio",
+      "command": "srv", "approval": "runs: srv", "state": state,
+      "enabled": state != "off", "approved": state != "needs_approval",
+      "tools": [], "resources": 0, "prompts": []})
+  }
+
+  #[test]
+  fn mcp_servers_are_listed_kept_up_to_date_and_acted_on() {
+    let mut m = ready(false);
+    // No list without MCP servers in the session's notes.
+    m.line(&event(json!({"type": "session_started", "resumed": false,
+      "messages": 0, "notes": ["agent mode"]})));
+    assert!(m.take_outbox().is_empty());
+    m.line(&event(json!({"type": "session_started", "resumed": false,
+      "messages": 0, "notes": ["the project's .mcp.json has 1 MCP server \
+        that does not run until you approve it: db (/mcp)"]})));
+    let out = m.take_outbox();
+    let list = out.iter().find(|r| r.method == method::MCP_LIST).unwrap();
+    let id = match list.id {
+      Id::Number(n) => n,
+      _ => unreachable!(),
+    };
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id, "result": {
+        "servers": [mcp_info("db", "needs_approval")]}})
+      .to_string(),
+    );
+    assert_eq!(m.mcp.len(), 1);
+    assert!(
+      m.take_notices()
+        .iter()
+        .any(|(_, t)| t.contains("wait for your approval")),
+      "a notice about the server that waits"
+    );
+    // Approving asks first.
+    m.mcp_action("approve", "db");
+    assert!(matches!(m.dialog, Some(Dialog::ConfirmMcp(_))));
+    assert!(m.take_outbox().is_empty());
+    m.mcp_approve_confirmed();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::MCP_APPROVE]);
+    // The events bring the new state.
+    m.line(&event(json!({"type": "mcp_server", "name": "db",
+      "origin": "project", "transport": "stdio", "command": "srv",
+      "state": "ready", "enabled": true, "approved": true,
+      "tools": [], "resources": 0, "prompts": []})));
+    assert_eq!(m.mcp[0].state, p::McpState::Ready);
+    let mut other = mcp_info("other", "off");
+    other["type"] = json!("mcp_server");
+    m.line(&event(other));
+    assert_eq!(m.mcp.len(), 2);
+    m.mcp_action("on", "other");
+    m.mcp_action("restart", "db");
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::MCP_ENABLE, method::MCP_RESTART]);
+    assert_eq!(out[0].params["enabled"], true);
   }
 }

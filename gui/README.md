@@ -68,6 +68,10 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 
 **A larger editor.** <kbd>Ctrl+G</kbd> (or the arrows button next to the message field) opens the message in a large editor, the Instructions panel's kind: a monospace field, <kbd>Ctrl+P</kbd> for how it reads as formatted text. <kbd>Ctrl+S</kbd> puts the text back into the message field, <kbd>Ctrl+Enter</kbd> puts it back and sends it, <kbd>Esc</kbd> closes it and keeps what you wrote there for the next <kbd>Ctrl+G</kbd> (as long as the message field is unchanged).
 
+**MCP servers** ([docs/mcp.md](../docs/mcp.md)) are listed in the app's menu (≡) with what can be done with each: a server of the project's `.mcp.json` that waits for your approval shows "Approve MCP NAME…", which opens a dialog with exactly what it would run and get (the command line, the folder, your environment variables it would receive) before anything starts; a running one can be switched off for the project, an off one on, a failed one restarted. When the session starts with servers waiting for approval, a notification says so. Calls of their tools show as tool cards with a server icon and `server · tool {arguments}`; their questions come on the approval card like every other call. The app keeps the list from `mcp/list` and the `mcp_server` events.
+
+<p align="center"><img src="docs/mcp-approve.png" alt="The app asking whether to run a project's MCP server, with its command line, the environment variable it gets and its access to the project; an MCP tool call in the conversation behind it" width="720"></p>
+
 **Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
 
 ## Packaging
