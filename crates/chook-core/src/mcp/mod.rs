@@ -373,6 +373,7 @@ impl Mcp {
       root: self.root.clone(),
       servers: self.defs.servers.clone(),
       protected,
+      folders: Vec::new(),
     }
   }
 

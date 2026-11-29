@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "MemoryLayer": {
+      "description": "A layer with its numbers.",
+      "properties": {
+        "bytes": {
+          "default": 0,
+          "description": "Bytes on disk.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "facts": {
+          "description": "Current facts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "helper": {
+          "default": false,
+          "description": "A helper's agent layer (see [`MemoryRegion::helper`]).",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "As in [`MemoryRegion::id`].",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        "label": {
+          "description": "`global`, `project chook`, `agent docs`.",
+          "type": "string"
+        },
+        "missing_vectors": {
+          "default": 0,
+          "description": "Current facts still without one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "newest": {
+          "default": null,
+          "description": "RFC 3339: when a fact was last changed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oldest": {
+          "default": null,
+          "description": "RFC 3339: when the oldest fact was saved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open_reminders": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "default": null,
+          "description": "The project's or workspace's folder.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "superseded": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vectors": {
+          "default": 0,
+          "description": "Current facts with a vector for meaning search.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "writable": {
+          "description": "The session may save to it and move facts into it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "facts",
+        "writable"
+      ],
+      "type": "object"
+    },
+    "MemoryMeaning": {
+      "description": "Whether recall also finds facts by meaning.",
+      "properties": {
+        "mode": {
+          "description": "`local` (the model on this computer), `provider` or `off`.",
+          "type": "string"
+        },
+        "note": {
+          "default": null,
+          "description": "What is going on, for people: `the local model is not downloaded\nyet`, `loading`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ready": {
+          "default": false,
+          "description": "The model is loaded and answering.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "MemoryRegionKind": {
+      "description": "The knowledge layer a fact lives in, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "One agent of the project (the main agent, or a named helper), kept\nacross its runs. Replaces `session` (still accepted when sent).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "layers": {
+      "description": "In the order of [`MemoryList::regions`].",
+      "items": {
+        "$ref": "#/$defs/MemoryLayer"
+      },
+      "type": "array"
+    },
+    "meaning": {
+      "$ref": "#/$defs/MemoryMeaning"
+    }
+  },
+  "required": [
+    "layers",
+    "meaning"
+  ],
+  "title": "MemoryLayers",
+  "type": "object"
+}

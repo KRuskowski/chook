@@ -59,6 +59,11 @@ pub struct Setup {
   /// chook's own files: a fence never reaches them.
   #[serde(default)]
   pub protected: Vec<PathBuf>,
+  /// The session's folders (a project of several; empty: the root
+  /// alone), with whether they may be changed: `project = "read"` or
+  /// `"write"` covers all of them.
+  #[serde(default)]
+  pub folders: Vec<(PathBuf, bool)>,
 }
 
 /// A request to the host.
@@ -552,6 +557,7 @@ impl Core {
       home: dirs::home_dir(),
       protected: self.setup.protected.clone(),
       temp: temp.clone(),
+      folders: self.setup.folders.clone(),
     };
     let confinement = self.fence(def, &mut cmd, &input);
     let mut child = cmd

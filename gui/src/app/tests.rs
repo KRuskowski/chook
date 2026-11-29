@@ -273,7 +273,10 @@ fn a_failed_start_offers_a_restart() {
   ]);
   app.frame(size(), 0.0);
   assert!(app.click("reopen"));
-  assert_eq!(app.open_request.as_deref(), Some(Path::new("/p")));
+  assert_eq!(
+    app.open_request.as_ref().map(|l| l.dir.as_path()),
+    Some(Path::new("/p"))
+  );
   assert!(app.click("choose"));
   assert!(app.close_request);
 }
@@ -290,7 +293,7 @@ fn the_start_screen_opens_typed_folders_only() {
   let here = std::env::current_dir().unwrap();
   app.path_input = here.to_string_lossy().into_owned();
   assert!(app.click("open-path"));
-  assert_eq!(app.open_request, Some(here));
+  assert_eq!(app.open_request, Some(Launch::folder(&here)));
 }
 
 #[test]
@@ -526,16 +529,149 @@ fn the_conversation_stays_put_when_chook_stops_working() {
   assert_eq!(n(&mut app), idle);
 }
 
+/// The memory view with a note in the agent layer and two in the
+/// project, one of them an open reminder.
+fn memory_app() -> (App, MemoryClipboard) {
+  let mut app = ready();
+  let clip = MemoryClipboard::new();
+  app.click("memory");
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/list", "memory/layers"]);
+  let id = |m: &str| {
+    serde_json::to_value(&out.iter().find(|r| r.method == m).unwrap().id)
+      .unwrap()
+  };
+  let fact = |name: &str, layer: &str, region: &str| {
+    json!({"name": name, "kind": "note", "region": region,
+           "region_label": format!("{region} p"), "layer": layer,
+           "description": format!("about {name}"), "importance": 1,
+           "source": "main", "created": "2026-11-28T09:00:00Z",
+           "updated": "2026-11-28T09:00:00Z", "use_count": 0,
+           "superseded": false})
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id("memory/list"),
+    "result": {
+      "facts": [fact("tabs", "a", "agent"), fact("short", "p", "project"),
+                fact("bench", "p", "project")],
+      "regions": [
+        {"kind": "agent", "label": "agent main", "facts": 1,
+         "writable": true, "id": "a"},
+        {"kind": "project", "label": "project p", "facts": 2,
+         "writable": true, "id": "p"},
+        {"kind": "global", "label": "global", "facts": 0,
+         "writable": true, "id": "g"}],
+      "enabled": true}}))]);
+  app.frame(size(), 0.0);
+  (app, clip)
+}
+
+#[test]
+fn the_memory_view_takes_the_conversations_place() {
+  let (mut app, mut clip) = memory_app();
+  // No composer while it is open; the search box has the keys.
+  assert!(app.model.memory().is_some());
+  typed(&mut app, "tabs", &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out).last().unwrap(), "memory/recall");
+  assert_eq!(out.last().unwrap().params["query"], "tabs");
+  // Esc steps back: the search first, then the view.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.mem_search.is_empty());
+  assert!(app.model.memory().is_some());
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.model.memory().is_none());
+  // Ctrl+Shift+M opens it again, and closes it.
+  app.input(
+    &InputEvent::key(Key::Character("m".into()), Modifiers::CTRL_SHIFT),
+    &mut clip,
+  );
+  assert!(app.model.memory().is_some());
+}
+
+#[test]
+fn memory_cards_click_tick_and_move_in_bulk() {
+  let (mut app, mut clip) = memory_app();
+  // A press without a move is a click: the note in full.
+  let pos = center(&app, "memcard:@p/short");
+  app.pointer_down(pos, Modifiers::default(), 0, &mut clip);
+  app.pointer_up(pos);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/get"]);
+  assert_eq!(
+    app.model.memory().unwrap().selected.as_deref(),
+    Some("@p/short")
+  );
+  // Shift-click ticks a range in the order on show; Ctrl one.
+  app.frame(size(), 0.0);
+  app.pointer_down(
+    center(&app, "memcard:@a/tabs"),
+    Modifiers::CTRL,
+    0,
+    &mut clip,
+  );
+  app.pointer_up(center(&app, "memcard:@a/tabs"));
+  app.frame(size(), 0.0);
+  app.pointer_down(
+    center(&app, "memcard:@p/bench"),
+    Modifiers::SHIFT,
+    0,
+    &mut clip,
+  );
+  app.pointer_up(center(&app, "memcard:@p/bench"));
+  assert_eq!(app.model.memory().unwrap().checked.len(), 3);
+  app.frame(size(), 0.0);
+  // The bulk bar moves them to global.
+  assert!(app.click("mem-move:g"));
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/move"]);
+  assert_eq!(out[0].params["layer"], "g");
+  assert_eq!(out[0].params["names"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_dragged_card_lands_in_another_column_and_slides_in() {
+  let (mut app, mut clip) = memory_app();
+  let from = center(&app, "memcard:@a/tabs");
+  let to = center(&app, "memcol:p");
+  app.pointer_move(from);
+  app.pointer_down(from, Modifiers::default(), 0, &mut clip);
+  // A small wobble is no drag yet.
+  app.pointer_move(Vec2::new(from.x + 2.0, from.y));
+  assert!(app.mem_drag().is_none());
+  app.pointer_move(to);
+  app.frame(size(), 0.0);
+  let d = app.mem_drag().unwrap();
+  assert_eq!((d.from.as_str(), d.over.as_deref()), ("a", Some("p")));
+  assert!(app.overlay.is_some(), "the ghost follows the pointer");
+  // Dropped back on its own column: nothing moves.
+  let own = center(&app, "memcol:a");
+  app.pointer_move(own);
+  app.pointer_up(own);
+  assert!(app.outbox().is_empty());
+  // Onto the project's column: it moves there.
+  app.frame(size(), 0.0);
+  app.pointer_move(from);
+  app.pointer_down(from, Modifiers::default(), 0, &mut clip);
+  app.pointer_move(to);
+  app.pointer_up(to);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/move"]);
+  assert_eq!(out[0].params, json!({"names": ["@a/tabs"], "layer": "p"}));
+  let id = serde_json::to_value(&out[0].id).unwrap();
+  let moved = json!({"name": "tabs", "kind": "note", "region": "project",
+    "region_label": "project p", "layer": "p", "description": "d",
+    "importance": 1, "source": "main", "created": "2026-11-28T09:00:00Z",
+    "updated": "2026-11-28T09:00:00Z", "use_count": 0, "superseded": false});
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id,
+    "result": {"done": [moved], "failed": []}}))]);
+  app.frame(size(), 0.0);
+  assert!(app.mem_arriving("@p/tabs"), "it slides into its new column");
+}
+
 #[test]
 fn the_note_form_works_with_the_keyboard() {
-  let mut app = ready();
-  let mut clip = MemoryClipboard::new();
-  app.model.open_memory();
+  let (mut app, mut clip) = memory_app();
   app.outbox();
-  app.pump([line(json!({"jsonrpc": "2.0", "id": 2, "result": {
-    "facts": [], "regions": [{"kind": "project", "label": "project p",
-    "facts": 0, "writable": true}], "enabled": true}}))]);
-  app.frame(size(), 0.0);
   assert!(app.click("mem-new"));
   app.frame(size(), 0.0);
   typed(&mut app, "short", &mut clip);
@@ -554,12 +690,42 @@ fn the_note_form_works_with_the_keyboard() {
     json!({"name": "short", "description": "short answers",
            "body": "No preamble.", "kind": "note", "importance": 2})
   );
-  // Esc leaves a form, not the dialog.
+  // Esc leaves a form, not the view.
   assert!(app.click("mem-new"));
   app.input(&key(Key::Escape), &mut clip);
   assert!(app.model.memory_form().is_none());
-  assert!(app.panel_open());
+  assert!(app.model.memory().is_some());
   assert!(!app.modal());
+}
+
+#[test]
+fn narrow_windows_fold_the_columns_that_do_not_fit() {
+  let (mut app, _clip) = memory_app();
+  app.frame(Vec2::new(620.0, 700.0), 0.0);
+  let width = |id: &str| {
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .map(|b| b.width)
+      .unwrap_or(0.0)
+  };
+  assert!(width("memcol:a") >= crate::view::memory::COL_MIN - 1.0);
+  assert_eq!(width("memcol:g"), crate::view::memory::STRIP_W);
+  // A click on a strip unfolds it.
+  assert!(app.click("mem-focus:g"));
+  app.frame(Vec2::new(620.0, 700.0), 0.0);
+  let width = |id: &str| {
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .map(|b| b.width)
+      .unwrap_or(0.0)
+  };
+  assert!(width("memcol:g") >= crate::view::memory::COL_MIN - 1.0);
+}
+
+/// The middle of the widget `id` on screen.
+fn center(app: &App, id: &str) -> Vec2 {
+  let b =
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .unwrap_or_else(|| panic!("no {id}"));
+  Vec2::new(b.x + b.width / 2.0, b.y + b.height / 2.0)
 }
 
 #[test]
@@ -1177,7 +1343,7 @@ fn the_sidebar_hides_remembers_and_its_edge_drags() {
 /// What the glue does for session `id`: it runs chook now, and chook
 /// answered `initialize`.
 fn start_engine(app: &mut App, id: u64, dir: &Path) {
-  app.session_started(id, dir);
+  app.session_started(id, &Launch::folder(dir));
   app.take_outbox_of(id);
   app.pump_session(
     id,
@@ -1208,7 +1374,10 @@ fn tabs_are_sessions_and_a_question_in_another_one_is_announced() {
   };
   assert_eq!(here.as_deref(), Some(Path::new("/")));
   assert!(app.click("here:open"));
-  assert_eq!(app.take_open_requests(), [(second, PathBuf::from("/"))]);
+  assert_eq!(
+    app.take_open_requests(),
+    [(second, Launch::folder(Path::new("/")))]
+  );
   start_engine(&mut app, second, Path::new("/"));
   assert!(app.model.ready());
   // Back to the first: its conversation is as it was.
@@ -1563,4 +1732,213 @@ fn switching_scope_in_the_instructions_panel_reads_the_other_file() {
   assert!(app.model.instructions().unwrap().preview);
   chord(&mut app, "ctrl+p", &mut clip);
   assert!(!app.model.instructions().unwrap().preview);
+}
+
+#[test]
+fn the_memory_opens_from_the_header_the_menu_and_the_sidebar() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "status_changed", "model": "a",
+    "provider": "p", "mode": "ask", "tools": true, "busy": false,
+    "helpers": [], "memory": {"enabled": true, "facts": 2,
+    "instructions": []}}))]);
+  app.click("sidebar:toggle");
+  settled(&mut app);
+  let mut buttons = 0;
+  walk(&app.ui, &mut |w| {
+    if let Widget::Button { action, .. } = w
+      && action == "memory"
+    {
+      buttons += 1;
+    }
+  });
+  assert_eq!(buttons, 2, "the header's and the sidebar's");
+  click_at(&mut app, "memory", &mut clip);
+  assert!(app.model.memory().is_some());
+  // The same button closes it again.
+  settled(&mut app);
+  click_at(&mut app, "memory", &mut clip);
+  assert!(app.model.memory().is_none());
+  app.click("app-menu");
+  assert!(app.menu.as_ref().unwrap().contains("memory"));
+}
+
+/// A session of the saved project `shop` (api, notes read-only), as
+/// the glue starts it.
+fn project_session() -> App {
+  let mut app = App::choose(size(), vec![]);
+  app.projects = vec![crate::projects::SavedProject {
+    name: "shop".into(),
+    folders: vec![chook_protocol::FolderInfo {
+      name: "api".into(),
+      path: "/w/api".into(),
+      writable: true,
+    }],
+  }];
+  app.frame(size(), 0.0);
+  assert!(app.click("project:0"));
+  let id = app.session_id();
+  let opened = app.take_open_requests();
+  assert_eq!(opened, [(id, Launch::project("shop", Path::new("/w/api")))]);
+  app.session_started(id, &opened[0].1);
+  app.outbox();
+  app.pump([
+    line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": false,
+                       "reasoning": false},
+      "models": [],
+      "status": {"model": "a", "provider": "p", "mode": "ask",
+                 "tools": true, "busy": false, "helpers": [],
+                 "project": "shop",
+                 "folders": [
+                   {"name": "api", "path": "/w/api", "writable": true},
+                   {"name": "notes", "path": "/n", "writable": false}]},
+      "sandbox": {"root": "/w/api", "locked": true, "lock": "Landlock",
+                  "helpers": false}}})),
+    event(json!({"type": "session_started", "resumed": false,
+                 "messages": 0})),
+  ]);
+  app.outbox();
+  app.frame(size(), 0.0);
+  app
+}
+
+#[test]
+fn a_folder_added_in_the_popover_restarts_chook_and_saves_the_project() {
+  let mut app = project_session();
+  assert_eq!(app.model.project(), Some("shop"));
+  assert!(app.click("folders"));
+  assert!(matches!(app.model.dialog, Some(Dialog::Folders)));
+  app.folder_input = "/w/web".into();
+  assert!(app.click("folder-ro"));
+  assert!(app.click("folder-add"));
+  let sent = app.outbox();
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].method, "folders/add");
+  assert_eq!(sent[0].params["path"], "/w/web");
+  assert_eq!(sent[0].params["read_only"], true);
+  // While it is on its way, nothing else goes out.
+  assert!(!app.model.folders_add("/w/x", false));
+  let id = sent[0].id.clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "project": "shop", "conversation": "c-1", "restart": "{\"r\":1}",
+    "folders": [{"name": "api", "path": "/w/api", "writable": true},
+                {"name": "notes", "path": "/n", "writable": false},
+                {"name": "web", "path": "/w/web", "writable": false}]}}))]);
+  // The change goes into the project, and chook starts again with it.
+  let session = app.session_id();
+  assert_eq!(
+    app.take_project_ops(),
+    [(
+      session,
+      vec![
+        "add".into(),
+        "shop".into(),
+        "/w/web".into(),
+        "--read-only".into()
+      ],
+      None
+    )]
+  );
+  let restart = app.open_request.clone().expect("a restart");
+  assert_eq!(restart.args, ["-P", "shop"]);
+  assert_eq!(
+    restart.env,
+    [(crate::projects::RESTART_ENV.into(), "{\"r\":1}".into())]
+  );
+  assert!(app.model.dialog.is_none());
+  // A refused change is a warning; nothing restarts.
+  let mut app = project_session();
+  assert!(app.click("folders"));
+  assert!(app.click("folder-remove:1"));
+  let sent = app.outbox();
+  assert_eq!(sent[0].method, "folders/remove");
+  assert_eq!(sent[0].params["name"], "notes");
+  let id = sent[0].id.clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "error": {
+    "code": -32000, "message": "helpers are working"}}))]);
+  assert!(app.open_request.is_none());
+  assert!(app.take_project_ops().is_empty());
+  assert!(
+    app
+      .toasts
+      .toasts()
+      .iter()
+      .any(|t| t.text.contains("helpers"))
+  );
+}
+
+#[test]
+fn the_start_screen_puts_a_project_together() {
+  let mut app = App::choose(size(), vec![]);
+  let mut clip = MemoryClipboard::new();
+  app.frame(size(), 0.0);
+  let here = std::env::current_dir().unwrap();
+  let parent = here.parent().unwrap().to_path_buf();
+  // Nothing typed, or no folder: refused with a word.
+  assert!(app.click("project-pick"));
+  assert!(app.new_project.is_empty());
+  app.path_input = "/no/such/place".into();
+  assert!(app.click("project-pick"));
+  assert!(matches!(&app.screen, Screen::Choose { error: Some(_), .. }));
+  for d in [&here, &parent] {
+    app.path_input = d.to_string_lossy().into_owned();
+    assert!(app.click("project-pick"));
+  }
+  assert!(app.path_input.is_empty());
+  app.path_input = here.to_string_lossy().into_owned();
+  assert!(app.click("project-pick"));
+  assert_eq!(app.new_project.len(), 2, "no folder twice");
+  assert!(app.click("project-ro:1"));
+  assert_eq!(app.new_project[1], (parent.clone(), true));
+  // A name is needed.
+  assert!(app.click("project-create"));
+  assert!(app.project_ops.is_empty());
+  app.project_name = "duo".into();
+  assert!(app.click("project-create"));
+  let id = app.session_id();
+  let ops = app.take_project_ops();
+  assert_eq!(ops.len(), 1);
+  let (session, args, then) = &ops[0];
+  assert_eq!(*session, id);
+  assert_eq!(
+    args,
+    &[
+      "new".to_string(),
+      "duo".into(),
+      here.to_string_lossy().into_owned(),
+      "--read-only".into(),
+      parent.to_string_lossy().into_owned(),
+    ]
+  );
+  assert_eq!(then, &Some(Launch::project("duo", &here)));
+  assert!(app.new_project.is_empty() && app.projects_stale);
+  // Or the folders once, without saving.
+  app.new_project = vec![(here.clone(), false), (parent.clone(), true)];
+  assert!(app.click("project-open"));
+  let open = app.open_request.clone().unwrap();
+  assert_eq!(open.dir, here);
+  assert_eq!(
+    open.args,
+    [
+      "--add-dir-read-only".to_string(),
+      parent.to_string_lossy().into()
+    ]
+  );
+  // A failed command says why on the start screen.
+  app.project_failed("there is a project `duo` already".into());
+  assert!(matches!(&app.screen,
+    Screen::Choose { error: Some(e), .. } if e.contains("already")));
+  // Tab completes the typed folder.
+  let base = parent.to_string_lossy().into_owned();
+  let name = here.file_name().unwrap().to_string_lossy().into_owned();
+  app.path_input.clear();
+  typed(&mut app, &format!("{base}/{}", &name[..1]), &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  assert!(
+    app.path_input.len() > base.len() + 2,
+    "completed: {}",
+    app.path_input
+  );
 }

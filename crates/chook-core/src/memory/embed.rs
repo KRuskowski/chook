@@ -112,6 +112,9 @@ pub const LOCAL_MODEL: ModelSpec = ModelSpec {
   min_similarity: 0.25,
 };
 
+/// How long a session waits for a model downloaded elsewhere.
+const VIA_WAIT: Duration = Duration::from_secs(20 * 60);
+
 /// Where models are downloaded from.
 pub const MODEL_HOST: &str = "https://huggingface.co";
 
@@ -205,17 +208,38 @@ enum LocalState {
   Idle,
   Loading,
   Ready(Arc<model2vec_rs::model::StaticModel>),
-  /// Not downloaded, and this session may not download it.
+  /// Not downloaded, and this session cannot get it.
   Missing,
   Failed(String),
+}
+
+/// How a session gets the local model when it is missing.
+#[derive(Clone, Default)]
+pub enum Fetch {
+  /// It may not: recall matches words until `chook memory fetch-model`.
+  #[default]
+  Never,
+  /// It downloads the model itself (its sandbox lets it through).
+  Direct,
+  /// Something else downloads it into the memory folder: chook's
+  /// supervisor, outside the sandbox, when the sandbox keeps the session
+  /// from the download's server.
+  Via(Arc<dyn Fn() -> Result<()> + Send + Sync>),
+}
+
+impl Fetch {
+  /// Whether the model can be had at all.
+  pub fn possible(&self) -> bool {
+    !matches!(self, Fetch::Never)
+  }
 }
 
 /// The local model; see the module docs.
 pub struct LocalEmbedder {
   memory: PathBuf,
   spec: ModelSpec,
-  /// Whether this session may download the model when it is missing.
-  download: bool,
+  /// How this session gets the model when it is missing.
+  fetch: Fetch,
   state: Arc<Mutex<LocalState>>,
   started: AtomicBool,
   noted: Once,
@@ -223,10 +247,20 @@ pub struct LocalEmbedder {
 
 impl LocalEmbedder {
   pub fn new(memory: &Path, spec: ModelSpec, download: bool) -> LocalEmbedder {
+    let fetch = if download {
+      Fetch::Direct
+    } else {
+      Fetch::Never
+    };
+    LocalEmbedder::with_fetch(memory, spec, fetch)
+  }
+
+  /// [`LocalEmbedder::new`], getting a missing model by `fetch`.
+  pub fn with_fetch(memory: &Path, spec: ModelSpec, fetch: Fetch) -> Self {
     LocalEmbedder {
       memory: memory.to_path_buf(),
       spec,
-      download,
+      fetch,
       state: Arc::new(Mutex::new(LocalState::Idle)),
       started: AtomicBool::new(false),
       noted: Once::default(),
@@ -244,11 +278,11 @@ impl LocalEmbedder {
     let state = Arc::clone(&self.state);
     let memory = self.memory.clone();
     let spec = self.spec;
-    let download = self.download;
+    let fetch = self.fetch.clone();
     let spawned = std::thread::Builder::new()
       .name("chook-embed".into())
       .spawn(move || {
-        let next = match load_local(&memory, &spec, download) {
+        let next = match load_local(&memory, &spec, &fetch) {
           Ok(Some(model)) => LocalState::Ready(Arc::new(model)),
           Ok(None) => LocalState::Missing,
           Err(e) => LocalState::Failed(format!("{e:#}")),
@@ -267,7 +301,7 @@ impl LocalEmbedder {
 
   /// Loads the model now, in this thread (tests, `--memory`).
   pub fn load_now(&self) -> Result<()> {
-    let model = load_local(&self.memory, &self.spec, self.download)?
+    let model = load_local(&self.memory, &self.spec, &self.fetch)?
       .ok_or_else(|| anyhow!("{}", missing_note()))?;
     self.started.store(true, Ordering::SeqCst);
     *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -286,7 +320,7 @@ impl LocalEmbedder {
 fn missing_note() -> String {
   format!(
     "the local model for meaning search is not downloaded yet ({} MB); run \
-     `chook --memory fetch-model` once; until then recall matches words",
+     `chook memory fetch-model` once; until then recall matches words",
     LOCAL_MODEL.total_bytes().div_ceil(1_000_000)
   )
 }
@@ -331,18 +365,35 @@ impl Embedder for LocalEmbedder {
   }
 }
 
-/// Loads the local model, downloading it first if allowed. `None`: it is
+/// Loads the local model, getting it first by `fetch`. `None`: it is
 /// missing and may not be downloaded.
 fn load_local(
   memory: &Path,
   spec: &ModelSpec,
-  download: bool,
+  fetch: &Fetch,
 ) -> Result<Option<model2vec_rs::model::StaticModel>> {
   if !model_present(memory, spec) {
-    if !download {
-      return Ok(None);
+    match fetch {
+      Fetch::Never => return Ok(None),
+      Fetch::Direct => {
+        fetch_model(memory, spec, &mut |_, _| {})?;
+      }
+      Fetch::Via(get) => {
+        get()?;
+        // It is downloaded elsewhere: wait for it to appear (in place
+        // at once, see fetch_model_from).
+        let deadline = std::time::Instant::now() + VIA_WAIT;
+        while !model_present(memory, spec) {
+          if std::time::Instant::now() > deadline {
+            bail!(
+              "the local model did not arrive; try chook memory \
+                   fetch-model"
+            );
+          }
+          std::thread::sleep(Duration::from_millis(500));
+        }
+      }
     }
-    fetch_model(memory, spec, &mut |_, _| {})?;
   }
   let dir = model_dir(memory, spec);
   let model =
@@ -759,6 +810,61 @@ mod tests {
   }
 
   #[test]
+  fn a_model_fetched_elsewhere_is_waited_for() {
+    let good = b"model bytes".to_vec();
+    let sum: String = Sha256::digest(&good)
+      .iter()
+      .map(|b| format!("{b:02x}"))
+      .collect();
+    let sum: &'static str = Box::leak(sum.into_boxed_str());
+    let files: &'static [ModelFile] = Box::leak(Box::new([ModelFile {
+      name: "model.bin",
+      bytes: good.len() as u64,
+      sha256: sum,
+    }]));
+    let spec = ModelSpec {
+      dir: "test-model",
+      repo: "me/test",
+      revision: "0123456789abcdef",
+      dims: 2,
+      files,
+      licence: "MIT",
+      min_similarity: 0.0,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+      load_local(tmp.path(), &spec, &Fetch::Never)
+        .unwrap()
+        .is_none()
+    );
+    // Another process (the supervisor) puts the files in place after a
+    // while; the session waits for them, then loads them.
+    let (url, server) = serve(vec![(200, vec![], good)]);
+    let dir = tmp.path().to_path_buf();
+    let called = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&called);
+    let fetch = Fetch::Via(Arc::new(move || {
+      seen.store(true, Ordering::SeqCst);
+      let (dir, url) = (dir.clone(), url.clone());
+      std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        fetch_model_from(&dir, &spec, &url, &mut |_, _| {}).unwrap();
+      });
+      Ok(())
+    }));
+    let err = load_local(tmp.path(), &spec, &fetch).unwrap_err();
+    server.join().unwrap();
+    assert!(called.load(Ordering::SeqCst));
+    assert!(model_present(tmp.path(), &spec));
+    // The files arrived; they are just no real model.
+    assert!(
+      format!("{err:#}").contains("cannot load the model"),
+      "{err:#}"
+    );
+    assert!(Fetch::Direct.possible() && !Fetch::Never.possible());
+  }
+
+  #[test]
   fn a_missing_local_model_says_how_to_get_it_once() {
     let tmp = tempfile::tempdir().unwrap();
     let e = LocalEmbedder::new(tmp.path(), LOCAL_MODEL, false);
@@ -776,7 +882,7 @@ mod tests {
     }
     let first = e.query("x");
     assert!(first.vector.is_none());
-    assert!(first.note.unwrap().contains("chook --memory fetch-model"));
+    assert!(first.note.unwrap().contains("chook memory fetch-model"));
     assert!(e.query("y").note.is_none());
     assert!(!e.ready());
   }

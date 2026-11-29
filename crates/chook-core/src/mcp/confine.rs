@@ -148,6 +148,9 @@ pub struct Input {
   pub protected: Vec<PathBuf>,
   /// The server's own temporary folder (its `TMPDIR`).
   pub temp: Option<PathBuf>,
+  /// The session's folders (empty: the root alone), and whether each
+  /// may be changed.
+  pub folders: Vec<(PathBuf, bool)>,
 }
 
 /// The paths of the fence.
@@ -392,10 +395,21 @@ pub fn plan(input: &Input) -> Plan {
   {
     add(&mut read, refused, cwd.clone(), true);
   }
-  match input.project {
-    ProjectAccess::None => {}
-    ProjectAccess::Read => add(&mut read, refused, input.root.clone(), true),
-    ProjectAccess::Write => add(&mut write, refused, input.root.clone(), true),
+  let folders = if input.folders.is_empty() {
+    vec![(input.root.clone(), true)]
+  } else {
+    input.folders.clone()
+  };
+  for (folder, writable) in folders {
+    match input.project {
+      ProjectAccess::None => {}
+      ProjectAccess::Write if writable => {
+        add(&mut write, refused, folder, true)
+      }
+      ProjectAccess::Read | ProjectAccess::Write => {
+        add(&mut read, refused, folder, true)
+      }
+    }
   }
   for p in &input.read {
     add(&mut read, refused, p.clone(), true);
@@ -558,6 +572,7 @@ mod tests {
       home: Some(home.clone()),
       protected: vec![home.join("data/chook")],
       temp: None,
+      folders: Vec::new(),
     };
     let plan = plan(&input);
     let all: Vec<&PathBuf> = plan.read.iter().chain(&plan.write).collect();
@@ -610,5 +625,32 @@ mod tests {
       assert!(plan.read.contains(&base.join("node/lib")), "{plan:?}");
       assert!(!plan.read.contains(&base.join("proj")));
     }
+  }
+
+  #[test]
+  fn project_access_covers_every_folder_of_the_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
+    for d in ["api", "notes", "home"] {
+      std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let input = |project| Input {
+      project,
+      root: base.join("api"),
+      folders: vec![(base.join("api"), true), (base.join("notes"), false)],
+      home: Some(base.join("home")),
+      ..Input::default()
+    };
+    let plan = plan(&input(ProjectAccess::Write));
+    assert!(plan.write.contains(&base.join("api")), "{plan:?}");
+    assert!(plan.read.contains(&base.join("notes")), "{plan:?}");
+    assert!(!plan.write.contains(&base.join("notes")));
+    let plan = plan_of(ProjectAccess::None, &input);
+    assert!(!plan.read.contains(&base.join("api")));
+    assert!(!plan.read.contains(&base.join("notes")));
+  }
+
+  fn plan_of(p: ProjectAccess, input: &dyn Fn(ProjectAccess) -> Input) -> Plan {
+    plan(&input(p))
   }
 }

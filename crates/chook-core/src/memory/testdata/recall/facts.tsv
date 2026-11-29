@@ -1,0 +1,201 @@
+# name	kind	importance	description	body
+never-reboot-workstation	feedback	3	Never reboot or shut down the shared workstation	Other agents run VMs and builds on it; a reboot kills their work and empties the key cache. Ask the user instead.
+no-restart-system-services	feedback	3	Do not restart system-wide services such as the network or the display manager	Every other session on the machine depends on them and cannot see who restarted what.
+gpg-check-before-commit	feedback	2	Check that the signing key is unlocked before committing	Run the readiness check first; if the key is locked, tell the user once and keep working on things that need no commit.
+signed-commits-only	project	2	Every commit must be GPG-signed	Unsigned commits are rejected by the server hook. Never retry a failed signature.
+ssh-key-unlock	reference	1	The SSH admin key is unlocked with the unlock-keys helper	unlock-keys asks for the SSH passphrase; the signing key has a separate passphrase and its own helper.
+two-passphrases	note	1	The SSH key and the signing key have different passphrases	Answering the second prompt with the first passphrase caches nothing and signing keeps asking.
+kein-neustart-ohne-frage	feedback	2	Dienste auf dem Testserver nur nach Rückfrage neu starten	Auf dem Testserver laufen Langzeitmessungen; ein Neustart verfälscht die Ergebnisse.
+build-host-not-vm	feedback	2	Build on the workstation, not in a virtual machine	The workstation compiles in minutes; spinning up a VM just to compile wastes an hour.
+two-space-indent	user	2	Code uses two-space indentation	Google style: 2 spaces, never tabs, also in Python.
+comments-above-code	user	2	Comments go above the code they explain, never at the end of a line	Trailing comments make diffs noisy and lines too long.
+no-column-alignment	user	1	Never align assignments in columns	Aligning creates diff noise whenever one name changes length.
+line-limit-80-code	user	2	Code lines stay within 80 columns	Only code: Markdown and other documentation are not wrapped at 80 columns.
+markdown-no-hard-wrap	user	1	Do not hard-wrap Markdown files	One paragraph per line; editors wrap it softly.
+python-no-double-blank	user	1	No double blank lines between top-level definitions in Python	The user dislikes the PEP 8 double newline; one blank line is enough.
+google-style-guide	user	1	Follow the Google style guide for every language	For C++ the repository's clang-format file wins over the guide.
+einrueckung-cpp	project	1	C++-Code wird mit clang-format formatiert	Die Datei .clang-format im Repository ist maßgeblich; nie von Hand ausrichten.
+branch-per-task	project	2	Work happens on a branch named after the task	Never commit directly to main; the branch name is the workspace name.
+no-force-push	feedback	3	Never force-push to a shared branch	Force-pushing rewrote history other people had pulled; merge instead of rebasing published work.
+merge-main-before-finish	project	1	Merge origin/main into the branch before finishing	Resolve conflicts keeping both sides, then run all checks again.
+push-only-to-origin	project	2	Push only to origin, never to the public hosting service	The operator pushes to GitHub after review.
+commit-message-style	user	1	Commit subjects are short and in plain English	Subject under 60 characters, imperative or descriptive, no trailing period.
+keine-coautoren	feedback	2	Commits ohne Co-Autor-Zeilen	Der Nutzer möchte keine Co-Authored-By-Zeilen und keine Generated-with-Hinweise in Commits oder Pull Requests.
+pr-no-task-lists	user	1	Pull request descriptions have no task lists	Checkbox lists in PR bodies are noise; write prose.
+test-must-fail-first	feedback	3	A test only counts as evidence if it was seen failing without the fix	Revert the change, watch the test go red, put the change back.
+run-tests-before-claiming	feedback	2	Run the tests before saying something works	Claims without a test run cost a review round.
+flaky-backup-test	note	1	The backup flush-and-merge test is flaky under load	It fails about three runs in five when other builds load the machine; not caused by our changes.
+snapshot-tests-one-at-a-time	project	1	GUI snapshot tests render one at a time	Software renderers crashed when many headless renderers ran in parallel; a mutex serialises them.
+schnappschuesse-pruefen	feedback	2	Schnappschüsse ansehen, bevor sie übernommen werden	Neue Referenzbilder nie blind segnen: erst das Bild öffnen und prüfen, dann übernehmen.
+hermetic-tests	project	2	Tests never touch the real config or data folders	Every test uses a temporary folder; the user's own settings stay untouched.
+windows-test-failures-known	note	1	Some Windows test failures are known environment issues	Git's system config sets autocrlf; three merge tests pass with GIT_CONFIG_NOSYSTEM=1.
+cargo-incremental-off	project	2	Build with incremental compilation switched off and six jobs	CARGO_INCREMENTAL=0 and -j6 keep the shared machine from running out of memory and disk.
+windows-cross-build	reference	1	Windows binaries are cross-built with cargo zigbuild	The zig toolchain and cargo-zigbuild live in the tools folder of the main checkout.
+msrv-1-91	project	2	The minimum supported Rust version is 1.91	Never run rustup update; new dependencies must build on 1.91.
+release-profile-lto	project	1	Release builds use fat LTO and one codegen unit	Small, fast binaries; strip is on.
+cargo-clean-at-end	note	1	Delete large build folders when a task is done	The disk is shared and was full before; cargo clean the workspace target at the end.
+speicher-knapp	note	2	Arbeitsspeicher auf der Workstation ist oft knapp	Wenn der Speicher knapp wird, warten statt weitere Builds zu starten.
+clippy-deny-warnings	project	2	Clippy runs with warnings as errors	cargo clippy --workspace --all-targets --locked -- -D warnings must be clean.
+answer-in-german	user	2	Antworten auf Deutsch, Code-Kommentare auf Englisch	Der Nutzer liest lieber Deutsch, Code und Kommentare bleiben englisch.
+short-answers	user	2	Keep answers short; no summary at the end	The user reads the diff; a recap of what was just said wastes time.
+no-emojis	user	1	Do not use emojis in messages or code	Plain text only, also in commit messages.
+plain-language-changelog	user	2	The changelog is written for customers in plain language	No jargon: a non-programmer must understand every entry.
+no-sense-of-time	feedback	1	Do not pretend to know how much time has passed	Never decide that it is enough work for today.
+ask-once-plainly	user	1	Ask a genuine question once, plainly	Do not repeat questions or hide them in long text.
+direkte-sprache	user	1	Direkte, sachliche Sprache ohne Floskeln	Keine Entschuldigungen und kein Lob, einfach das Ergebnis.
+async-runtime-tokio	project	2	The async runtime is tokio; no async-std	Every async function runs on the multi-thread tokio runtime.
+errors-anyhow-binaries	project	1	Binaries use anyhow for errors, libraries thiserror	Library errors are typed so callers can match on them.
+serde-for-config	project	1	Configuration is parsed with serde and toml	Unknown keys are reported with file, line and section.
+no-unsafe-without-comment	project	2	Every unsafe block needs a SAFETY comment	Reviewers reject unsafe code without a comment explaining why it is sound.
+public-repo-no-internals	feedback	3	The public repositories must not contain company names or internal URLs	No personal paths, no internal hostnames, no key file names in committed content.
+mit-licence	project	1	The project is MIT licensed	New dependencies need permissive licences: MIT, Apache-2.0, BSD, ISC, Zlib.
+dependency-licence-list	feedback	1	List every new dependency with version and licence	The report names each added crate, its version and its licence.
+memory-store-muninn	project	2	The memory is stored in muninn, one database per layer	Vector search and BM25 full-text search, embedded, pure Rust.
+fehlerbehandlung-kontext	project	1	Fehlermeldungen nennen immer die Datei und was zu tun ist	Jede Fehlermeldung sagt, welche Datei betroffen ist und wie man das Problem behebt.
+postgres-version	project	2	Production runs PostgreSQL 16	Do not use features newer than 16; the managed service upgrades once a year.
+migrations-forward-only	project	2	Database migrations are forward-only	Never edit an applied migration; write a new one that changes what is needed.
+backup-retention	project	3	Backups are kept ten years for the tax authority	Daily, weekly and monthly rotation, with a ten-year archive lock on the cloud bucket.
+backup-sync-not-copy	note	1	The home backup uses rclone sync, not copy	copy kept every deleted junk file and filled the backup volume.
+db-connection-pool	project	1	The connection pool holds at most twenty connections	The managed database allows 25; five stay free for migrations and admin.
+datenbank-zugang	reference	1	Zugangsdaten der Datenbank liegen im Passwort-Tresor des Teams	Nie Passwörter in Notizen oder Code; der Tresor-Eintrag heißt nach der Umgebung.
+nightly-dump	note	1	A database dump runs every night at two	The dump goes to the backup bucket and is checked by restoring it weekly.
+staging-server	reference	2	The staging server is deployed from the staging branch	Every merge to staging deploys automatically; production is deployed by hand.
+docker-images-small	project	1	Container images are based on distroless	Smaller images, fewer vulnerabilities; debug with an ephemeral debug container.
+k8s-autopilot-storage	note	1	Autopilot pods get only 10 GiB of ephemeral storage	Large builds in the cluster fail with eviction; put caches on a volume.
+rollback-procedure	reference	2	A failed deployment is rolled back with the previous image tag	Set the image tag of the last good release and wait for the health checks.
+deploy-friday	feedback	2	No production deployments on Fridays	A Friday deploy broke the weekend once; deploy Monday to Thursday.
+bereitstellung-freigabe	project	1	Produktion wird erst nach Freigabe durch die Fachabteilung ausgerollt	Die Freigabe kommt per Ticket; ohne Ticket kein Rollout.
+health-check-endpoint	project	1	Every service exposes /healthz for the load balancer	It answers 200 only when the database is reachable.
+react-function-components	project	1	The web frontend uses React function components and hooks	No class components in new code.
+css-dark-theme	user	2	The user prefers dark themes everywhere	Dark editor, dark terminal, dark desktop app; light only on request.
+psychotropic-theme	project	1	The desktop app uses the psychotropic colour theme	Khaki highlights, lime, orchid and turquoise accents on a near-black background.
+design-colours-decided	feedback	1	Colours are chosen by the design lead, not by developers	Ask before introducing a new colour in the interface.
+farben-kontrast	feedback	1	Texte brauchen ausreichend Kontrast zum Hintergrund	Grauer Text auf dunklem Grund war schlecht lesbar; mindestens 4,5 zu 1.
+reduced-motion	project	1	Animations stop when reduced motion is asked for	A command line flag and an environment variable keep everything still.
+icons-lucide	project	1	The interface uses Lucide icons	Icons come through the UI toolkit; no other icon sets.
+gui-headless-only	feedback	3	Never open a window on the user's display	The user works on that screen; GUI work is tested headless only.
+changelog-unreleased	project	2	New changes go under Unreleased in the changelog	The section is renamed when the release is cut.
+docs-no-80-wrap	user	1	Documentation is not wrapped at 80 columns	The 80 column limit is for code only.
+readme-short	project	1	The README stays short; the full guide lives in docs	Two animations at the top, then links into docs.
+doku-sprache-englisch	project	1	Die Dokumentation im Repository ist auf Englisch	Auch wenn der Nutzer Deutsch spricht, bleiben README und docs englisch.
+screenshots-in-docs	project	1	Screenshots of the desktop app live in gui/docs	They double as snapshot test references.
+api-docs-examples	feedback	1	Every public function in the docs gets an example	Examples that compile are better than prose.
+keys-in-keyring	project	3	API keys are kept in the system keyring, never in files	The config file only names the provider; the key is stored by the login command.
+no-secrets-in-memory	project	3	Secrets never go into the memory	Record where a secret is kept, never its value.
+never-print-keys	feedback	3	Never print API keys or tokens in output or logs	Mask them; a key in a log had to be rotated once.
+landlock-sandbox	project	2	Sessions are locked into the project folder with Landlock	On Linux the kernel enforces it; on Windows an AppContainer does.
+appcontainer-sealing	note	1	On Windows protected files are sealed by disabling inheritance	Deny entries for the package SID are ignored by the AppContainer access check.
+schluessel-rotation	project	2	API-Schlüssel werden alle neunzig Tage erneuert	Die Rotation ist im Kalender eingetragen; alte Schlüssel werden sofort widerrufen.
+no-password-sudo	feedback	2	Never propose sudo that needs a password	Passwords do not work with command line agents; use password-free enforcement.
+guest-wifi-isolation	note	1	The guest wifi does not isolate clients	The file server is reachable from the guest network; reported, not fixed yet.
+vpn-required	reference	2	The office network is reachable only through the VPN	Connect with the WireGuard profile; split tunnel only for the office range.
+proxy-settings	reference	1	Outbound HTTP goes through the company proxy on port 3128	Set HTTPS_PROXY; the proxy does not need authentication inside the office.
+dns-local-domain	note	1	The local domain does not resolve outside the office	The backup broke for ten days because of it; a hosts entry is the stopgap.
+ports-provider-only	project	1	A locked session may only connect to the provider's port	The model download needs port 443 and runs outside the sandbox when needed.
+netzwerk-flach	note	1	Das Büronetz ist ein einziges großes Layer-2-Netz	Etwa 300 Geräte in einer Broadcast-Domäne; Spanning Tree ist am Limit.
+reverse-tunnel	reference	1	The workstation is reachable from outside through a reverse tunnel	The gateway forwards port 2223; the gateway itself holds no keys.
+camera-test-vlan	reference	1	The long-term camera test runs on VLAN 410	The Raspberry Pi controller is at the .100 address of that VLAN.
+pi-worker-gpio	note	1	The supply board has SDA and SCL swapped on connector X7	Use GPIO3 for SDA and GPIO2 for SCL.
+kamera-firmware-flash	reference	1	Kamera-Firmware wird unter Linux mit dfu-util geflasht	Die Kalibrierdaten bleiben erhalten, wenn nur die Anwendung überschrieben wird.
+camera-never-touch	feedback	3	Never touch the cameras attached to the Windows test machine	They belong to long-running measurements of another team.
+jetson-sd-image	note	1	Jetson images need the DSA key fix to build on Debian 13	Also the missing resize script breaks the build.
+usb-hid-flag-interval	note	1	The flag interval is set through USB HID, not the SDK call	The SDK setter has no effect; the HID tool persists it.
+team-reviewer-rotation	project	1	Code review rotates weekly among the team	The reviewer of the week is named in the team channel.
+release-manager	project	1	The operator cuts releases and pushes to GitHub	Agents never publish packages themselves.
+issue-claim-first	feedback	2	Claim an issue in the ledger before starting work on it	Check the list first so two agents do not work on the same issue.
+issue-comment-on-start	feedback	1	Comment on an issue when work starts	Say which branch, what was confirmed about the diagnosis, and any surprise.
+issue-close-evidence	feedback	2	Close an issue only with a comment naming the tests and commits	Test names, counts observed, work commit, merge commit and date.
+zustaendigkeit-design	project	1	Für Fragen zum Design ist die Designabteilung zuständig	Entscheidungen über Layout und Farben trifft nicht das Entwicklerteam.
+update-screenshots-release	reminder	2	Update the screenshots before the next release	The memory view changed; gui/docs screenshots are out of date.
+renew-tls-certificate	reminder	2	Renew the TLS certificate of the download server in March	It expires at the end of March; the renewal needs DNS access.
+release-notes-draft	reminder	1	Draft the release notes once the branch is merged	Collect the Unreleased section and write a short summary.
+check-flaky-test-again	reminder	1	Look at the flaky merge-wait test again after the muninn update	It failed three of three runs before the update.
+remove-sqlite-migration	reminder	1	Remove the SQLite migration in a later release	Users must have started a version with it once before it goes.
+erinnerung-lizenzen	reminder	1	Lizenzliste vor dem nächsten Release prüfen	Neue Abhängigkeiten seit dem letzten Release in die Liste der Drittanbieter eintragen.
+backup-restore-test	reminder	2	Test restoring a backup every quarter	A backup that was never restored is not a backup.
+dashboard-grafana	reference	1	Service metrics are on the Grafana dashboard	The dashboard is linked from the team wiki's operations page.
+wiki-runbooks	reference	1	Runbooks for incidents are in the team wiki	Each service has a page with how to restart it and whom to call.
+ticket-tracker	reference	1	Bugs are tracked in the issue tracker of the repository	Feature requests too; label them enhancement.
+jenkins-credentials	reference	1	The CI server's API token is stored in the user's opt folder	The user name is the user's login; never paste the token anywhere.
+model-proxy	reference	1	The team reaches language models through a shared proxy	It hands out one key per person, each with a monthly budget.
+handbuch-ablage	reference	1	Das Benutzerhandbuch liegt im Dokumentenarchiv der Abteilung	Die aktuelle Version ist immer die mit dem höchsten Datum im Dateinamen.
+profiling-perf	project	1	Profile with perf and flamegraphs before optimising	Guessing at hot spots wasted a week once.
+benchmark-baseline	note	1	Keep the benchmark baseline from the last release	Compare new numbers against it, not against yesterday's run.
+vector-scan-small-memory	project	1	The memory uses exact vector scans, no index	A memory is small enough that a scan beats any index.
+render-on-demand	project	1	The desktop app redraws only when something happens	Animations ask for frames only while they move.
+startup-under-second	project	2	The model for meaning search loads in under a second	It loads in the background so it never makes the user wait.
+leistung-messung	feedback	1	Leistungsangaben immer mit gemessenen Zahlen belegen	Keine Schätzungen in Berichten; Messung, Maschine und Datum nennen.
+windows-paths-verbatim	note	1	Git cannot clone into verbatim Windows paths	Paths starting with \\?\ must be turned into normal paths first.
+windows-line-endings	note	1	Git for Windows converts line endings by default	autocrlf in the system config changes checkouts; tests set GIT_CONFIG_NOSYSTEM.
+windows-config-access	note	2	On Windows config.toml could not be read when config and data folder are the same	Found when chook serve started without a config file; cause unknown.
+msvc-build-ci	project	1	CI also builds the desktop app with MSVC on Windows	The release itself is cross-built with the GNU target.
+windows-temp-own-folder	feedback	2	Use your own temporary folder on the Windows test machine and clean up	Other agents use the same machine; leave nothing behind.
+copy-keeps-mtime	note	1	copy /y on Windows keeps the source file's time	A build tool then does not rebuild a swapped source; touch the file after copying.
+windows-pfade	note	1	Unter Windows liegen die Daten in AppData Roaming	Konfiguration und Daten teilen sich dort denselben Ordner.
+audit-log	project	2	Every file change by the model is recorded in the audit log	The log lives in the data folder; the file tools cannot reach it.
+log-level-debug	reference	1	Debug logging is switched on with CHOOK_LOG=debug	Logs go to a file in the data folder, not to the terminal.
+journal-boots	feedback	2	Check the boot list before concluding something is broken	A reboot between a working and a failing operation explains the failure completely.
+netwatch-recorder	reference	1	Network problems are recorded by the netwatch services	The always-on monitor runs on a small board in the office.
+fehlerprotokoll	project	1	Fehler werden mit Zeitstempel und Sitzungskennung protokolliert	So lassen sich Meldungen von Nutzern einer Sitzung zuordnen.
+crash-reports-off	user	1	Never draft feedback or bug reports to the tool vendor	The user does not want automatic reports.
+no-new-deps-casually	feedback	2	Do not add dependencies for small things	Twenty lines of code beat a new crate with its own dependency tree.
+deps-msrv-check	project	1	Every new dependency must build on the minimum Rust version	Check with the pinned toolchain before adding it.
+model2vec-local	project	1	Meaning search uses a static model2vec model on the computer	A 76 MB multilingual model, MIT licence, downloaded once and checked by hash.
+gloomy-toolkit	project	2	The desktop app is built on the gloomy UI toolkit	gloomy is published on crates.io; changes go on a branch and the operator releases them.
+abhaengigkeiten-pruefen	feedback	1	Neue Abhängigkeiten vorher auf Wartung und Lizenz prüfen	Ein verlassenes Paket mit unklarer Lizenz kommt nicht ins Projekt.
+editor-neovim	user	1	The user edits in Neovim	The editor is started for Ctrl+G and for editing instruction files.
+terminal-zellij	user	1	The user's terminal multiplexer is zellij	Never kill or attach to zellij sessions from scripts.
+desktop-wayfire	user	1	The desktop session is Wayfire on Wayland	Do not infer KDE from installed packages.
+keyboard-german	user	1	The user types on a German keyboard layout	Shortcuts with brackets are awkward; prefer letters.
+tastatur-kuerzel	user	1	Tastenkürzel sollen in der Oberfläche als Tastenkappen angezeigt werden	Der Nutzer findet Kürzel schneller, wenn sie wie Tasten aussehen.
+webcam-busy	note	1	Meeting camera failures mean the device is busy	The hardware is fine; another program holds the camera.
+fonts-liberation	project	1	Snapshots use the built-in Liberation fonts	System fonts are switched off in tests so images match on every machine.
+memory-layers	project	2	The memory has four layers: global, project, workspace and agent	Closer layers rank first when facts match equally well.
+helper-notes-merge	project	1	After a merge chook asks whether to keep a helper's notes	Kept for the project or globally; the rest goes with the workspace.
+reminder-triggers	project	1	Reminders come up at the next session, on a file, before a merge or on a date	Each comes up once per session as a note next to a tool result.
+recall-explains	project	1	Recall says why each fact was found	Matched words, similar meaning, the file it is about, or a linked fact.
+index-budget	project	1	The memory index in the system prompt is limited to 8000 characters	Open reminders first, then the most important and recent facts.
+erinnerungen-erledigt	project	1	Erledigte Erinnerungen bleiben im Gedächtnis, kommen aber nicht mehr hoch	Sie bleiben zur Nachverfolgung erhalten, bis man sie vergisst.
+embeddings-provider-privacy	project	2	Provider embeddings send every fact's text to the provider	They are off unless the user switches them on in the config.
+supervisor-saves-own-file	project	1	Under the sandbox the supervisor writes the user's own instruction file	It takes no path, refuses symbolic links and seals the file again on Windows.
+first-start-download	note	1	The local model is downloaded at the first start unless meaning search is off	The download sends nothing; it only fetches the model files.
+approval-keys	project	1	Approvals are answered with y, s, p, n and d	Yes, yes for the session, always, no, deny with a reason.
+plan-mode-readonly	project	1	Plan mode may read but not change anything	Memory can be read in plan mode but not written.
+yolo-mode	project	1	In yolo mode nothing asks before changes	Helper notes are kept for the project without asking.
+modus-wechsel	project	1	Mit Umschalt+Tab wechselt man den Modus	Die Reihenfolge ist chat, plan, ask, auto-edit, yolo.
+helpers-stable-names	project	1	Helpers get stable short names per area of work	A helper started again under the same name finds what it learned before.
+helpers-landlock	project	1	A helper is locked into its copy of the project	It reads the global and project layers and writes only its own two.
+workspace-prefix-name	user	2	Workspace names start with the project name	For example relay-appliance-cli, not appliance-cli.
+retention-gobd	project	1	Business records are archived for ten years by law	The archive is locked; deletions before the end are refused.
+invoice-numbers	project	1	Invoice numbers are sequential without gaps	A cancelled invoice keeps its number and gets a credit note.
+rechnungsformat	project	1	Rechnungen werden als PDF/A erzeugt	Das Format ist für die Langzeitarchivierung vorgeschrieben.
+time-tracking-server	reference	1	Working hours are recorded on the time tracking server	The punch clock app talks to it over the office network.
+office-hours-meetings	user	1	No meetings before ten in the morning	The user does focused work early.
+lunch-break	user	0	The user takes lunch at half past twelve	Messages then wait for an hour.
+coffee-machine	note	0	The coffee machine on the second floor is broken	Use the one in the kitchen.
+mittagessen-kantine	note	0	Die Kantine hat freitags geschlossen	Freitags gibt es nur den Automaten im Erdgeschoss.
+vacation-december	note	1	The user is on holiday in the last week of December	Releases planned for that week move to January.
+parking-permit	note	0	Visitors need a parking permit from reception	The permit goes behind the windscreen.
+printer-third-floor	reference	0	The colour printer is on the third floor	Its queue name starts with color.
+birthday-team	note	0	The team celebrates birthdays on the first Monday of the month	Cake is ordered by whoever's turn it is.
+sport-donnerstag	note	0	Donnerstags spielt das Team nach der Arbeit Fußball	Treffpunkt ist der Parkplatz um halb sechs.
+pdf-reports	project	1	Measurement reports are exported as PDF	Charts are rendered as vectors so they print sharply.
+csv-semicolon	project	1	CSV exports use semicolons and a decimal comma	German spreadsheet programs expect it.
+units-celsius	project	1	Temperatures are shown in degrees Celsius only	Fahrenheit was removed from the documentation.
+zeitzone-utc	project	2	Zeitstempel werden immer in UTC gespeichert	Die Anzeige rechnet in die lokale Zeitzone um.
+date-format-iso	user	1	Dates are written as YYYY-MM-DD	ISO 8601 in logs, files and messages.
+translation-strings	project	1	User-facing strings are kept in one file per language	English is the source; German is translated from it.
+accessibility-keyboard	project	1	Every action in the desktop app works from the keyboard	Mouse-only features are not accepted.
+cli-pipe-friendly	project	2	Command line output is plain when it is not a terminal	No colours or spinners in pipes; a JSON option for scripts.
+cli-json-output	project	1	Commands meant for scripts offer --json	The JSON shape is documented and stable.
+exit-codes	project	1	The command line program exits with 1 on errors	Errors go to standard error with the word error first.
+config-toml-location	reference	1	The config file is config.toml in the config folder	On Linux that is under .config; on Windows in AppData Roaming.
+init-config	reference	1	chook --init-config writes an example configuration	It never overwrites an existing file.
+themes-folder	reference	0	Colour themes for the terminal are in the themes folder	They can be imported from Neovim colour schemes.
+completions-shell	reference	0	Shell completions are generated with --completions	Bash, zsh, fish and PowerShell are supported.
+man-page	reference	0	The manual page is generated with --generate-man	Packaging scripts install it.
+restart-dev-server	note	0	The local dev server restarts by itself when files change	It watches the src folder; no need to restart it by hand.
+indent-yaml	project	0	YAML files in the deploy folder use two spaces too	The linter in CI checks it.
+rotate-logs	project	1	Log files are rotated daily and kept for two weeks	Older logs are compressed and then deleted.
+proxy-cache-npm	note	0	The npm cache goes through the proxy as well	Set the proxy in .npmrc when installing outside the office.
+git-lfs-assets	project	1	Large binary assets are stored with Git LFS	Images over one megabyte go to LFS, not into the repository.

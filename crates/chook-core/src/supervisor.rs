@@ -158,6 +158,13 @@ pub struct HelperSetup {
   /// a git repository.
   #[serde(default)]
   pub repos: Vec<workspace::RepoSpec>,
+  /// A folder per repository in each workspace, also for one: the
+  /// project has several folders (see [`workspace::folder_repos`]).
+  #[serde(default)]
+  pub per_repo: bool,
+  /// The named project the session belongs to, for the helpers' memory.
+  #[serde(default)]
+  pub project: Option<String>,
 }
 
 /// A request from the parent. Fields it does not know make a request
@@ -293,6 +300,13 @@ pub enum Request {
   /// which a locked session may not be able to make itself. It carries
   /// nothing: the supervisor knows its version, the address is fixed.
   CheckUpdate {},
+  /// Starts downloading the local model for meaning search into the
+  /// memory folder (see [`crate::memory::embed::fetch_model`]), in the
+  /// background, for a session whose sandbox keeps it from the
+  /// download's server; the session sees the model appear. It carries
+  /// nothing: the address, the files, their checksums and the folder
+  /// are fixed.
+  FetchModel {},
   Shutdown,
 }
 
@@ -542,6 +556,8 @@ pub enum Reply {
     #[serde(default)]
     latest: Option<crate::updates::Release>,
   },
+  /// `fetch_model`: the download runs (or the model is there).
+  ModelFetching {},
   Bye,
   Error {
     message: String,
@@ -945,11 +961,14 @@ impl Supervisor {
           workspace::is_repo_top(&setup.root)?;
           Some(Workspaces::open(&setup.root, &h.workspaces_dir)?)
         } else {
-          Some(Workspaces::open_with(
-            &setup.root,
-            &h.workspaces_dir,
-            h.repos.clone(),
-          )?)
+          Some(
+            Workspaces::open_with(
+              &setup.root,
+              &h.workspaces_dir,
+              h.repos.clone(),
+            )?
+            .with_folder_per_repo(h.per_repo),
+          )
         }
       }
     };
@@ -1072,6 +1091,7 @@ impl Supervisor {
         write_instructions(&text, &revision)
       }
       Request::CheckUpdate {} => check_update(),
+      Request::FetchModel {} => fetch_model(),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
@@ -1824,6 +1844,11 @@ impl Supervisor {
           crate::memory::session::PROJECT_ENV.into(),
           self.ws().root.clone().into(),
         ));
+        // A named project keeps its memory under its name.
+        if let Some(name) = &self.hs().project {
+          crate::projects::validate_project_name(name)?;
+          env.push((crate::projects::PROJECT_ENV.into(), name.into()));
+        }
         // Its agent layer: kept across its runs under its name (the short
         // name when it has one, so `docs` stays `docs` across workspaces).
         env.push((
@@ -2226,6 +2251,34 @@ fn read_instructions() -> Result<Reply> {
   })
 }
 
+/// The local model for meaning search, for a locked session: downloaded
+/// in a thread of its own (once per supervisor), so the other requests
+/// do not wait for it.
+fn fetch_model() -> Result<Reply> {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  static STARTED: AtomicBool = AtomicBool::new(false);
+  let data =
+    crate::config::data_dir().context("this system has no data folder")?;
+  let dir = crate::memory::dir(&data);
+  let spec = crate::memory::embed::LOCAL_MODEL;
+  if crate::memory::embed::model_present(&dir, &spec)
+    || STARTED.swap(true, Ordering::SeqCst)
+  {
+    return Ok(Reply::ModelFetching {});
+  }
+  std::thread::Builder::new()
+    .name("chook-fetch-model".into())
+    .spawn(move || {
+      if let Err(e) =
+        crate::memory::embed::fetch_model(&dir, &spec, &mut |_, _| {})
+      {
+        crate::trace::event(|| format!("fetching the local model: {e:#}"));
+        STARTED.store(false, Ordering::SeqCst);
+      }
+    })?;
+  Ok(Reply::ModelFetching {})
+}
+
 /// The daily look for a newer release, for a locked session.
 fn check_update() -> Result<Reply> {
   let data =
@@ -2588,6 +2641,15 @@ impl Client {
     }
   }
 
+  /// Has the local model downloaded, in the background (see
+  /// [`Request::FetchModel`]).
+  pub fn fetch_model(&mut self) -> Result<()> {
+    match self.call(&Request::FetchModel {})? {
+      Reply::ModelFetching {} => Ok(()),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Keeps a login; the lines say what was done.
   pub fn save_login(
     &mut self,
@@ -2718,6 +2780,7 @@ mod tests {
         revision: "0-cbf29ce484222325".into(),
       },
       Request::CheckUpdate {},
+      Request::FetchModel {},
       Request::Shutdown,
     ];
     for r in requests {

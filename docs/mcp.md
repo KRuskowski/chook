@@ -26,7 +26,7 @@ bearer_env = "DOCS_TOKEN"          # Authorization: Bearer $DOCS_TOKEN
 | `command`, `args` | stdio | The program and its arguments. The program is looked up on the `PATH`. |
 | `env` | stdio | Environment variables for it. |
 | `cwd` | stdio | Its working folder (default: the project folder). |
-| `project` | stdio | `"none"` (default), `"read"` or `"write"`: what it may do with the project folder (see [The sandbox](#the-sandbox)). |
+| `project` | stdio | `"none"` (default), `"read"` or `"write"`: what it may do with the project folder, or with every folder of a [project of several](projects.md) (`"write"` only where chook may change it; see [The sandbox](#the-sandbox)). |
 | `read`, `write` | stdio | More folders it may read, or read and change (absolute or `~/...`). |
 | `sandbox` | stdio | `false` runs it without its fence (default `true`). |
 | `url` | http | The server's MCP endpoint. |
