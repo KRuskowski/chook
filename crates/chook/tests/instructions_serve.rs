@@ -579,3 +579,91 @@ fn instructions_can_be_edited_when_the_session_does_not_use_them() {
   let next = turn(&mut server, &seen, "hi");
   assert!(!next.contains("Use tabs."), "{next}");
 }
+
+#[test]
+fn files_of_other_tools_are_read_once_and_marked_as_theirs() {
+  let home = tempfile::tempdir().unwrap();
+  let project = home.path().join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  std::fs::write(project.join("AGENTS.md"), "Run make test.\n").unwrap();
+  std::fs::write(
+    project.join("CLAUDE.md"),
+    "@AGENTS.md\n\nUse the Bash tool for make lint.\n",
+  )
+  .unwrap();
+  // A copy of AGENTS.md: read once.
+  std::fs::write(project.join("GEMINI.md"), "Run make test.\n").unwrap();
+  // The user's file for Claude Code: only because the config names it,
+  // and read before the sandbox lock hides the home folder.
+  let claude = home.path().join(".claude/CLAUDE.md");
+  std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+  std::fs::write(&claude, "Answer in German.\n").unwrap();
+  std::fs::write(
+    home.path().join("config.toml"),
+    "[memory]\nuser_instruction_files = [\"~/.claude/CLAUDE.md\"]\n",
+  )
+  .unwrap();
+  let (url, seen) = provider(|_| text("ok"));
+  let mut server = Server::start(home.path(), &project, &url, &[]);
+
+  let first = turn(&mut server, &seen, "hello");
+  assert_eq!(first.matches("Run make test.").count(), 1, "{first}");
+  assert!(first.contains("# Instructions from the repository (AGENTS.md)\n"));
+  assert!(first.contains(
+    "# Instructions from the repository (CLAUDE.md), written for Claude Code"
+  ));
+  assert!(first.contains("refer to Claude Code, not to your tools"));
+  assert!(first.contains("Use the Bash tool for make lint."));
+  assert!(!first.contains("@AGENTS.md"), "{first}");
+  let sep = std::path::MAIN_SEPARATOR;
+  let users = format!(
+    "# Instructions from the user (~{sep}.claude{sep}CLAUDE.md), written \
+     for Claude Code"
+  );
+  assert!(first.contains(&users), "{first}");
+  assert!(first.contains("Answer in German."));
+
+  let list = server.ok("instructions/list", json!({}));
+  fits("instructions-list.json", &list);
+  let rows: Vec<(String, String, bool)> = list["files"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|f| {
+      (
+        f["path"].as_str().unwrap().to_string(),
+        f["tool"].as_str().unwrap().to_string(),
+        f["loaded"].as_bool().unwrap(),
+      )
+    })
+    .collect();
+  let sep = std::path::MAIN_SEPARATOR;
+  let claude_shown = format!("~{sep}.claude{sep}CLAUDE.md");
+  // The user's CHOOK.md lies next to the config file.
+  let global = format!("~{sep}CHOOK.md");
+  let want: Vec<(String, String, bool)> = [
+    (global.as_str(), "chook", false),
+    ("CHOOK.md", "chook", false),
+    (claude_shown.as_str(), "claude_code", true),
+    ("AGENTS.md", "agents", true),
+    ("CLAUDE.md", "claude_code", true),
+    ("GEMINI.md", "gemini", false),
+  ]
+  .iter()
+  .map(|(p, t, l)| (p.to_string(), t.to_string(), *l))
+  .collect();
+  assert_eq!(rows, want, "{list}");
+  let files = list["files"].as_array().unwrap();
+  assert_eq!(
+    files[5]["not_loaded"],
+    "it holds the same as AGENTS.md, which is in use"
+  );
+  assert_eq!(files[2]["editable"], false);
+  assert_eq!(files[3]["editable"], true);
+  let status = server.ok("status", json!({}));
+  let shown = status["memory"]["instructions"].as_array().unwrap();
+  assert_eq!(
+    shown,
+    &[json!(claude_shown), json!("AGENTS.md"), json!("CLAUDE.md")]
+  );
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory::instructions::EXTRA_FILE;
 
 /// A user folder, a project with a folder below it, and an editor for a
 /// session started in that folder.
@@ -8,6 +9,7 @@ struct Fixture {
   user: PathBuf,
   root: PathBuf,
   cwd: PathBuf,
+  sources: Sources,
 }
 
 fn fixture() -> Fixture {
@@ -23,6 +25,7 @@ fn fixture() -> Fixture {
     user,
     root,
     cwd,
+    sources: Sources::default(),
   }
 }
 
@@ -32,13 +35,15 @@ impl Fixture {
   }
 
   fn editor_with(&self, global: GlobalAccess, project: Option<&str>) -> Editor {
-    let live = Live::load(true, Some(&self.user), &self.root, &self.cwd);
+    let live =
+      Live::load(true, Some(&self.user), &self.sources, &self.root, &self.cwd);
     Editor::new(
       live,
       EditorSetup {
         root: self.root.clone(),
         cwd: self.cwd.clone(),
         user_dir: Some(self.user.clone()),
+        sources: self.sources.clone(),
         global,
         project: project.map(str::to_string),
         off: None,
@@ -191,7 +196,7 @@ fn a_write_reaches_the_system_prompt_at_the_next_turn() {
     template(p::InstructionScope::Project),
   )
   .unwrap();
-  let live = Live::load(true, Some(&f.user), &f.root, &f.cwd);
+  let live = Live::load(true, Some(&f.user), &f.sources, &f.root, &f.cwd);
   assert!(live.prompt().contains("Answer in German."));
   assert!(!live.prompt().contains("Standing instructions"));
   assert!(!live.loaded(&f.root.join(FILE_NAME)));
@@ -206,7 +211,7 @@ fn a_write_reaches_the_system_prompt_at_the_next_turn() {
   assert_eq!(live.shown().last().map(String::as_str), Some("CHOOK.md"));
   assert!(!live.begin_turn());
   // Off: nothing is loaded, and writes change nothing.
-  let off = Live::load(false, Some(&f.user), &f.root, &f.cwd);
+  let off = Live::load(false, Some(&f.user), &f.sources, &f.root, &f.cwd);
   off.update(&f.root.join(FILE_NAME), "Use tabs.");
   assert!(!off.begin_turn() && off.prompt().is_empty());
 }
@@ -400,4 +405,121 @@ fn a_session_that_may_not_write_the_project_says_why() {
   let e = editor.write("CHOOK.md", "x", &revision(b"")).unwrap_err();
   assert!(format!("{e:#}").contains("read-only session"));
   assert!(!f.root.join(FILE_NAME).exists());
+}
+
+#[test]
+fn files_of_other_tools_are_listed_with_their_tool_and_why_unused() {
+  let f = fixture();
+  std::fs::write(f.root.join("AGENTS.md"), "Run make test.\n").unwrap();
+  std::fs::write(f.root.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+  std::fs::write(f.cwd.join("GEMINI.md"), "Gemini rules.").unwrap();
+  let claude = f.base.join("home/.claude/CLAUDE.md");
+  std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+  std::fs::write(&claude, "Answer in German.").unwrap();
+  let mut f = f;
+  f.sources.user_files = vec![claude.clone()];
+  let editor = f.editor(GlobalAccess::Direct);
+  let list = editor.list();
+  let rows: Vec<_> = list
+    .files
+    .iter()
+    .map(|i| (i.id.clone(), i.scope, i.author, i.tool, i.loaded))
+    .collect();
+  use p::InstructionAuthor::{Repository, User};
+  use p::InstructionScope::{Folder, Global, Project};
+  use p::InstructionTool::{Agents, Chook, ClaudeCode, Gemini};
+  let claude_id = crate::config::tilde(&claude);
+  assert_eq!(
+    rows,
+    [
+      (GLOBAL.to_string(), Global, User, Chook, false),
+      ("CHOOK.md".to_string(), Project, Repository, Chook, false),
+      (claude_id.clone(), Global, User, ClaudeCode, true),
+      ("AGENTS.md".to_string(), Project, Repository, Agents, true),
+      (
+        "CLAUDE.md".to_string(),
+        Project,
+        Repository,
+        ClaudeCode,
+        false
+      ),
+      (
+        "src/GEMINI.md".to_string(),
+        Folder,
+        Repository,
+        Gemini,
+        true
+      ),
+    ]
+  );
+  assert_eq!(
+    list.files[4].not_loaded.as_deref(),
+    Some("it only imports files that are in use anyway")
+  );
+  assert!(list.files[3].not_loaded.is_none());
+  // The project's files of other tools are project files: editable.
+  assert!(list.files[3].editable && list.files[4].editable);
+  // The user's file for another tool is read, not edited here.
+  let theirs = &list.files[2];
+  assert!(theirs.exists && !theirs.editable);
+  assert_eq!(theirs.size, 17);
+  assert!(
+    theirs
+      .not_editable
+      .as_deref()
+      .unwrap()
+      .contains("another tool")
+  );
+  assert!(editor.read(&claude_id).is_err());
+  let e = editor.write(&claude_id, "x", &revision(b"")).unwrap_err();
+  assert!(format!("{e:#}").contains("another tool"), "{e:#}");
+  assert!(!f.user.join(FILE_NAME).exists());
+  assert_eq!(
+    std::fs::read_to_string(&claude).unwrap(),
+    "Answer in German."
+  );
+  assert!(editor.live.prompt().contains("written for Claude Code"));
+  assert_eq!(
+    editor.live.shown(),
+    [claude_id.as_str(), "AGENTS.md", "src/GEMINI.md"]
+  );
+
+  // AGENTS.md, written through the editor: in the next turn.
+  let read = editor.read("AGENTS.md").unwrap();
+  let done = editor
+    .write("AGENTS.md", "Run make check.\n", &read.revision)
+    .unwrap();
+  assert!(done.saved && done.file.loaded);
+  assert_eq!(done.file.tool, Agents);
+  assert!(editor.live.begin_turn());
+  assert!(editor.live.prompt().contains("Run make check."));
+  assert!(!editor.live.prompt().contains("Run make test."));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_through_a_link_reaches_the_file_it_leads_to_once() {
+  let f = fixture();
+  std::fs::write(f.root.join("AGENTS.md"), "Run make test.\n").unwrap();
+  std::os::unix::fs::symlink("AGENTS.md", f.root.join("CLAUDE.md")).unwrap();
+  let editor = f.editor(GlobalAccess::Direct);
+  let list = editor.list();
+  let claude = list.files.iter().find(|i| i.id == "CLAUDE.md").unwrap();
+  assert!(!claude.loaded && claude.editable);
+  assert_eq!(
+    claude.not_loaded.as_deref(),
+    Some("it holds the same as AGENTS.md, which is in use")
+  );
+  let read = editor.read("CLAUDE.md").unwrap();
+  assert!(
+    editor
+      .write("CLAUDE.md", "Run make check.\n", &read.revision)
+      .unwrap()
+      .saved
+  );
+  assert!(editor.live.begin_turn());
+  let prompt = editor.live.prompt();
+  assert!(prompt.contains("Run make check."), "{prompt}");
+  assert!(!prompt.contains("Run make test."), "{prompt}");
+  assert_eq!(prompt.matches("Run make check.").count(), 1);
 }

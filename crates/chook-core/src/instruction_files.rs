@@ -1,5 +1,6 @@
 //! Editing the instruction files (`CHOOK.md`, see
-//! [`crate::memory::instructions`]): which of them apply to a session,
+//! [`crate::memory::instructions`], and the files of other tools, see
+//! [`crate::instruction_sources`]): which of them apply to a session,
 //! reading and writing them for the desktop app's editor and
 //! `/instructions`, and the set the system prompt is built from, which a
 //! write changes from the next turn on.
@@ -15,9 +16,14 @@
 //!   Without the lock the engine does the same itself.
 //! - The project's files and the folders' lie in the project, which the
 //!   engine may write. It writes them itself, only at the places
-//!   [`instructions::candidates`] names and only when they resolve to a
+//!   [`sources::candidates`] names and only when they resolve to a
 //!   place inside the project, and records each write in the audit log
 //!   as the user's own action. No approval is asked: the user typed it.
+//!   The files of other tools in the project (`AGENTS.md`, `CLAUDE.md`)
+//!   are project files like these.
+//! - The user's own files for other tools (`~/.claude/CLAUDE.md`, only
+//!   when the config names them) are read at the start and listed, but
+//!   not edited here: they belong to that tool, outside the project.
 //!
 //! Every write names the revision it was based on ([`revision`]); when
 //! the file changed elsewhere meanwhile, nothing is written and the
@@ -32,9 +38,9 @@ use chook_protocol as p;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, Decision, Entry, Outcome};
-use crate::memory::instructions::{
-  self, EXTRA_FILE, FILE_NAME, InstructionFile, MAX_FILE, Trust,
-};
+use crate::instruction_sources::{self as sources, Collected, Content, Found};
+use crate::instruction_sources::{Sources, Tool};
+use crate::memory::instructions::{self, FILE_NAME, MAX_FILE, Trust};
 use crate::supervisor;
 
 /// The id of the user's own file in the protocol.
@@ -277,39 +283,34 @@ pub struct Live {
 }
 
 struct LiveState {
-  /// Every candidate with its content, if it exists.
-  sources: Vec<(PathBuf, Trust, Option<Vec<u8>>)>,
-  current: Vec<InstructionFile>,
+  /// Every candidate, read.
+  sources: Vec<Found>,
+  current: Collected,
   /// The set after a write, for the next turn.
-  pending: Option<Vec<InstructionFile>>,
+  pending: Option<Collected>,
 }
 
 impl Live {
-  /// Reads the files for a session in `root` (canonical), started in
-  /// `cwd`; none when `enabled` is false.
+  /// Reads chook's own files and those `sources` names for a session in
+  /// `root` (canonical), started in `cwd`; none when `enabled` is false.
   pub fn load(
     enabled: bool,
     user_dir: Option<&Path>,
+    sources: &Sources,
     root: &Path,
     cwd: &Path,
   ) -> Live {
-    let sources: Vec<_> = if enabled {
-      instructions::candidates(user_dir, root, cwd)
-        .into_iter()
-        .map(|(path, trust)| {
-          let bytes = std::fs::read(&path).ok();
-          (path, trust, bytes)
-        })
-        .collect()
+    let found = if enabled {
+      sources::read_all(user_dir, sources, root, cwd)
     } else {
       Vec::new()
     };
-    let current = limited(&sources);
+    let current = sources::limit(&found);
     Live {
       enabled,
       root: root.to_path_buf(),
       state: Mutex::new(LiveState {
-        sources,
+        sources: found,
         current,
         pending: None,
       }),
@@ -330,6 +331,7 @@ impl Live {
     self
       .lock()
       .current
+      .files
       .iter()
       .map(|f| shown(&f.path, f.trust, &self.root))
       .collect()
@@ -342,22 +344,53 @@ impl Live {
     st.pending
       .as_ref()
       .unwrap_or(&st.current)
+      .files
       .iter()
       .any(|f| f.path == path)
   }
 
+  /// Why the file at `path` is there but not in the system prompt (now,
+  /// or from the next turn on).
+  pub fn not_loaded(&self, path: &Path) -> Option<String> {
+    let st = self.lock();
+    let set = st.pending.as_ref().unwrap_or(&st.current);
+    set.skip_of(path).map(|why| why.describe(&self.root))
+  }
+
+  /// The size of the file at `path` as read at the start, when it was
+  /// there.
+  pub fn size_at_start(&self, path: &Path) -> Option<u64> {
+    self.lock().sources.iter().find_map(|f| match &f.content {
+      Content::Bytes(b) if f.candidate.path == path => Some(b.len() as u64),
+      _ => None,
+    })
+  }
+
   /// The file at `path` now holds `text`: from the next turn on, the
-  /// system prompt takes it.
+  /// system prompt takes it, also where another name leads to the same
+  /// file (a symbolic link).
   pub fn update(&self, path: &Path, text: &str) {
     if !self.enabled {
       return;
     }
+    let real = crate::paths::canonical(path).ok();
     let mut st = self.lock();
-    let Some(source) = st.sources.iter_mut().find(|(p, ..)| p == path) else {
+    let mut any = false;
+    for f in st.sources.iter_mut() {
+      let same = f.candidate.path == path || (real.is_some() && f.real == real);
+      if !same || f.content == Content::Outside {
+        continue;
+      }
+      f.content = Content::Bytes(text.as_bytes().to_vec());
+      if f.real.is_none() {
+        f.real.clone_from(&real);
+      }
+      any = true;
+    }
+    if !any {
       return;
-    };
-    source.2 = Some(text.as_bytes().to_vec());
-    let next = limited(&st.sources);
+    }
+    let next = sources::limit(&st.sources);
     st.pending = Some(next);
   }
 
@@ -374,17 +407,6 @@ impl Live {
       None => false,
     }
   }
-}
-
-fn limited(
-  sources: &[(PathBuf, Trust, Option<Vec<u8>>)],
-) -> Vec<InstructionFile> {
-  instructions::limit(
-    sources
-      .iter()
-      .filter_map(|(p, t, b)| Some((p.clone(), *t, b.clone()?)))
-      .collect(),
-  )
 }
 
 /// A file as the user sees it: a repository's relative to the project
@@ -424,6 +446,8 @@ pub struct EditorSetup {
   pub cwd: PathBuf,
   /// chook's config folder, where the user's file lies.
   pub user_dir: Option<PathBuf>,
+  /// Which files of other tools the session reads.
+  pub sources: Sources,
   pub global: GlobalAccess,
   /// Why the project's files cannot be written, if they cannot.
   pub project: Option<String>,
@@ -446,8 +470,21 @@ struct Candidate {
   id: String,
   path: PathBuf,
   trust: Trust,
+  tool: Tool,
   scope: p::InstructionScope,
 }
+
+impl Candidate {
+  /// The user's own file for another tool: read, not edited here.
+  fn users_other(&self) -> bool {
+    self.trust == Trust::User && self.tool != Tool::Chook
+  }
+}
+
+/// Why the user's files for other tools are not edited here.
+const USERS_OTHER: &str = "it is your file for another tool, outside the \
+                           project: chook reads it at the start but does \
+                           not change it; open it in your editor";
 
 impl Editor {
   pub fn new(live: Live, setup: EditorSetup) -> Editor {
@@ -460,29 +497,36 @@ impl Editor {
 
   fn candidates(&self) -> Vec<Candidate> {
     let root = self.root();
-    let project = [root.join(FILE_NAME), root.join(EXTRA_FILE)];
-    instructions::candidates(
+    sources::candidates(
       self.setup.user_dir.as_deref(),
+      &self.setup.sources,
       root,
       &self.setup.cwd,
     )
     .into_iter()
-    .map(|(path, trust)| {
-      let (id, scope) = if trust == Trust::User {
-        (GLOBAL.to_string(), p::InstructionScope::Global)
-      } else {
-        let rel = path.strip_prefix(root).map(slashed).unwrap_or_default();
-        let scope = if project.contains(&path) {
-          p::InstructionScope::Project
-        } else {
-          p::InstructionScope::Folder
-        };
-        (rel, scope)
+    .map(|c| {
+      let (id, scope) = match (c.trust, c.tool) {
+        (Trust::User, Tool::Chook) => {
+          (GLOBAL.to_string(), p::InstructionScope::Global)
+        }
+        (Trust::User, _) => {
+          (crate::config::tilde(&c.path), p::InstructionScope::Global)
+        }
+        (Trust::Repository, _) => {
+          let rel = c.path.strip_prefix(root).map(slashed).unwrap_or_default();
+          let scope = if c.in_folder {
+            p::InstructionScope::Folder
+          } else {
+            p::InstructionScope::Project
+          };
+          (rel, scope)
+        }
       };
       Candidate {
         id,
-        path,
-        trust,
+        path: c.path,
+        trust: c.trust,
+        tool: c.tool,
         scope,
       }
     })
@@ -560,6 +604,14 @@ impl Editor {
 
   /// A candidate's state, and why it cannot be edited.
   fn state_of(&self, c: &Candidate) -> (FileState, Option<String>) {
+    if c.users_other() {
+      // Read at the start; under the lock it cannot be reached now.
+      let state = match self.live.size_at_start(&c.path) {
+        Some(size) => FileState::refused(size, USERS_OTHER),
+        None => FileState::missing(),
+      };
+      return (state, Some(USERS_OTHER.to_string()));
+    }
     if c.trust == Trust::User {
       return match self.global_state() {
         Ok(state) => {
@@ -592,10 +644,12 @@ impl Editor {
         Trust::User => p::InstructionAuthor::User,
         Trust::Repository => p::InstructionAuthor::Repository,
       },
+      tool: c.tool.protocol(),
       path: shown(&c.path, c.trust, self.root()),
       exists: state.exists,
       size: state.size,
       loaded: self.live.loaded(&c.path),
+      not_loaded: self.live.not_loaded(&c.path),
       editable: why.is_none(),
       not_editable: why,
     }
@@ -603,7 +657,7 @@ impl Editor {
 
   /// `instructions/list`: the user's file, the project's `CHOOK.md`
   /// (also when they are not there yet, so that they can be written),
-  /// and the other files where they exist.
+  /// and the other files where they exist, those of other tools too.
   pub fn list(&self) -> p::InstructionsList {
     let root_file = self.root().join(FILE_NAME);
     let files = self
@@ -611,7 +665,8 @@ impl Editor {
       .iter()
       .filter_map(|c| {
         let (state, why) = self.state_of(c);
-        let always = c.trust == Trust::User || c.path == root_file;
+        let always = (c.trust == Trust::User && c.tool == Tool::Chook)
+          || c.path == root_file;
         (always || state.exists).then(|| self.info(c, &state, why))
       })
       .collect();
@@ -693,6 +748,9 @@ impl Editor {
     text: &str,
     revision: &str,
   ) -> Result<Written> {
+    if c.users_other() {
+      bail!("{USERS_OTHER}");
+    }
     if c.trust == Trust::User {
       return match &self.setup.global {
         GlobalAccess::Direct => {

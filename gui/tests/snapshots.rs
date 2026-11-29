@@ -654,6 +654,61 @@ fn the_instructions_preview() {
   check("instructions-preview", &mut app);
 }
 
+/// A file of another tool, in the list (see `instruction_file`).
+fn other_tool_file(id: &str, tool: &str, author: &str, loaded: bool) -> Value {
+  let scope = match (author, id.contains('/')) {
+    ("user", _) => "global",
+    (_, true) => "folder",
+    _ => "project",
+  };
+  json!({"id": id, "scope": scope, "author": author, "tool": tool,
+         "path": id, "exists": true, "size": 120, "loaded": loaded,
+         "not_loaded": if loaded { Value::Null } else {
+           json!("it holds the same as AGENTS.md, which is in use")
+         },
+         "editable": author != "user",
+         "not_editable": if author == "user" {
+           json!("it is your file for another tool, outside the project: \
+                  chook reads it at the start but does not change it; open \
+                  it in your editor")
+         } else { Value::Null }})
+}
+
+/// The Instructions panel in a project that also has files for other
+/// tools, open on its `CLAUDE.md`: the scope switch takes two rows.
+#[test]
+fn the_instructions_of_other_tools() {
+  let mut app = session(true);
+  app.pump([with_memory()]);
+  app.click("instructions");
+  app.outbox();
+  let claude = other_tool_file("CLAUDE.md", "claude_code", "repository", true);
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "files": [
+      instruction_file("global", true, 312),
+      instruction_file("CHOOK.md", true, 64),
+      other_tool_file("~/.claude/CLAUDE.md", "claude_code", "user", true),
+      other_tool_file("AGENTS.md", "agents", "repository", true),
+      claude.clone(),
+      other_tool_file("GEMINI.md", "gemini", "repository", false),
+      other_tool_file(".github/copilot-instructions.md", "copilot",
+                      "repository", true),
+    ],
+    "enabled": true, "limit": 32768}}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+    "file": instruction_file("global", true, 312),
+    "text": MY_INSTRUCTIONS, "revision": "312-a"}}))]);
+  assert!(app.click("instr-scope:CLAUDE.md"));
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 6, "result": {
+    "file": claude,
+    "text": "@AGENTS.md\n\n## Claude Code\n\n- Use the Bash tool for \
+             `make lint`.\n- Run /review before a commit.\n",
+    "revision": "r1"}}))]);
+  check("instructions-other-tools", &mut app);
+}
+
 #[test]
 fn a_project_file_changed_elsewhere() {
   let project = "Use tabs in Python.\nThe build is `make all`.\n";

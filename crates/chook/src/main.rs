@@ -738,6 +738,7 @@ fn start_tools(
   let live = instruction_files::Live::load(
     settings.memory.instructions,
     user_dir.as_deref(),
+    &settings.memory.sources,
     &root,
     &cwd,
   );
@@ -836,8 +837,14 @@ fn start_tools(
     let report = {
       std::fs::create_dir_all(&data)
         .with_context(|| format!("cannot create {}", data.display()))?;
-      let carry =
-        carry(file, provider, piped, supervisor.as_ref(), carried_error);
+      let carry = carry(
+        file,
+        provider,
+        piped,
+        supervisor.as_ref(),
+        carried_error,
+        &settings.memory.sources.user_files,
+      );
       lockdown::confine(&rules, carry)?
     };
     if warden && let Some(warning) = settings.ignored_warning() {
@@ -886,6 +893,7 @@ fn start_tools(
       root: root.clone(),
       cwd,
       user_dir,
+      sources: settings.memory.sources.clone(),
       global,
       project: None,
       off,
@@ -928,6 +936,7 @@ fn carry(
     supervisor::Confinement,
   )>,
   helpers_error: Option<String>,
+  user_instruction_files: &[PathBuf],
 ) -> chook_core::appcontainer::Carry {
   let kind = if helpers::is_helper() {
     "helper"
@@ -957,6 +966,10 @@ fn carry(
     seal.push(Seal::file(path));
   }
   seal.extend(keystore::default_dir().map(Seal::folder));
+  // The user's files for other tools that the config names
+  // (`~/.claude/CLAUDE.md`): readable inside, since the sandboxed copy
+  // reads the instruction files again.
+  read_only.extend(user_instruction_files.iter().cloned());
   chook_core::appcontainer::Carry {
     kind,
     config: config_path.zip(file.text.as_deref().map(str::to_string)),

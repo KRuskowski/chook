@@ -1,6 +1,8 @@
 //! The Instructions panel beside the transcript: the user's standing
 //! instructions (`CHOOK.md`) for every session, the project's and the
-//! folders', each in a monospace text field with a Markdown preview,
+//! folders', and the files of other AI tools chook reads too
+//! (`AGENTS.md`, `CLAUDE.md`, ...), each in a monospace text field with a
+//! Markdown preview,
 //! saved with Ctrl+S. A save over a change made elsewhere is refused by
 //! chook; the panel then offers to reload the other version or to
 //! overwrite it.
@@ -8,7 +10,7 @@
 use super::*;
 use crate::model::InstructionsView;
 use chook_protocol::{
-  InstructionAuthor, InstructionFileInfo, InstructionScope,
+  InstructionAuthor, InstructionFileInfo, InstructionScope, InstructionTool,
 };
 
 /// The text field of the Instructions panel.
@@ -16,6 +18,14 @@ pub const INSTR_ID: &str = "instructions";
 
 /// What a file's button in the scope switch says.
 fn scope_label(f: &InstructionFileInfo) -> (Icon, String) {
+  if f.tool != InstructionTool::Chook {
+    return match f.scope {
+      InstructionScope::Global => {
+        (Icon::User, format!("{} (you)", f.tool.label()))
+      }
+      _ => (Icon::Bot, f.id.clone()),
+    };
+  }
   match f.scope {
     InstructionScope::Global => (Icon::User, "Everywhere (you)".into()),
     InstructionScope::Project if f.id == "CHOOK.md" => {
@@ -72,7 +82,8 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
     ));
     return ui::column(8.0, children);
   }
-  children.push(scope_switch(app, view));
+  let (switch, switch_rows) = scope_switch(app, view, inner);
+  children.push(switch);
   if let Some(why) = &list.off {
     children.push(
       Rich::new()
@@ -103,14 +114,67 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
   about = about
     .add("  ·  ", c.text_disabled)
     .add(who, c.text_disabled);
+  if file.tool != InstructionTool::Chook {
+    about = about
+      .add("  ·  ", c.text_disabled)
+      .add(&format!("for {}", file.tool.label()), c.text_disabled);
+  }
   if !file.exists {
     about = about
       .add("  ·  ", c.text_disabled)
       .add("not there yet", c.text_disabled);
   } else if file.loaded {
     about = about.add("  ·  ", c.text_disabled).add("in use", p.green);
+  } else {
+    about = about
+      .add("  ·  ", c.text_disabled)
+      .add("not in use", c.text_disabled);
   }
   children.push(about.label(12.5));
+  let mut notes = 0.0;
+  let unused = file.exists && !file.loaded;
+  if let Some(why) = file.not_loaded.as_ref().filter(|_| unused) {
+    notes += 22.0;
+    children.push(
+      Rich::new()
+        .icon(Icon::Info, c.text_disabled)
+        .add(
+          &ui::fit(
+            &format!("Not in use: {why}"),
+            FontFace::Sans,
+            12.5,
+            inner - 20.0,
+          ),
+          c.text_disabled,
+        )
+        .label(12.5),
+    );
+  }
+  let foreign = !matches!(
+    file.tool,
+    InstructionTool::Chook | InstructionTool::Agents | InstructionTool::Other
+  );
+  if foreign {
+    notes += 22.0;
+    let name = file.tool.label();
+    children.push(
+      Rich::new()
+        .icon(Icon::Bot, c.text_disabled)
+        .add(
+          &ui::fit(
+            &format!(
+              "Written for {name}: the tools it names are {name}'s, not \
+               chook's."
+            ),
+            FontFace::Sans,
+            12.5,
+            inner - 20.0,
+          ),
+          c.text_disabled,
+        )
+        .label(12.5),
+    );
+  }
   if file.author == InstructionAuthor::Repository {
     let mut s = small_md(theme, p.sand, 12.5);
     s.emphasis = Some(p.sand);
@@ -146,7 +210,7 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
     children.push(conflict_card(app, &conflict.current, inner));
   }
   // The field takes the room the notes above it leave.
-  let mut room = app.size.y - 400.0;
+  let mut room = app.size.y - 400.0 - notes - 40.0 * (switch_rows - 1) as f32;
   if list.off.is_some() {
     room -= 22.0;
   }
@@ -222,10 +286,16 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
 }
 
 /// One button per file, the one on show selected; a dot marks unsaved
-/// changes.
-fn scope_switch(app: &App, view: &InstructionsView) -> Widget {
+/// changes. As many rows as `inner` needs; returns how many.
+fn scope_switch(
+  app: &App,
+  view: &InstructionsView,
+  inner: f32,
+) -> (Widget, usize) {
   let theme = &app.theme;
+  let mut rows: Vec<Vec<Widget>> = Vec::new();
   let mut buttons = Vec::new();
+  let mut used = 0.0;
   for f in view.list.iter().flat_map(|l| &l.files) {
     let (icon, mut text) = scope_label(f);
     let unsaved = if f.id == view.selected {
@@ -242,13 +312,25 @@ fn scope_switch(app: &App, view: &InstructionsView) -> Widget {
       Look::Flat
     };
     let action = format!("instr-scope:{}", f.id);
+    let width = ui::button_width(&ui::with_icon(icon, &text)) + 6.0;
+    if used + width > inner && !buttons.is_empty() {
+      rows.push(std::mem::take(&mut buttons));
+      used = 0.0;
+    }
+    used += width;
     let mut b = ui::icon_button(icon, &text, &action, look, theme);
     if look == Look::Flat {
       ui::ease_hover(&mut b, app.hover(&action));
     }
     buttons.push(b);
   }
-  ui::row(6.0, 34.0, buttons)
+  rows.push(buttons);
+  let count = rows.len();
+  if count == 1 {
+    return (ui::row(6.0, 34.0, rows.remove(0)), 1);
+  }
+  let rows = rows.into_iter().map(|r| ui::row(6.0, 34.0, r)).collect();
+  (ui::column(6.0, rows), count)
 }
 
 /// The file changed elsewhere: reload it, or save over it.

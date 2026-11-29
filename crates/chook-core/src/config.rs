@@ -230,6 +230,12 @@ pub struct MemoryConfig {
   /// Characters of the memory index in the system prompt (default
   /// [`DEFAULT_MEMORY_BUDGET`]).
   pub budget: Option<usize>,
+  /// The files of other AI tools read besides `CHOOK.md`, in the
+  /// project (default [`crate::instruction_sources::default_names`]).
+  pub instruction_files: Option<Vec<String>>,
+  /// The user's own files for other tools (`~/.claude/CLAUDE.md`);
+  /// none by default.
+  pub user_instruction_files: Option<Vec<String>>,
   /// Meaning search: `"local"` (default), `"off"`, or a table naming a
   /// provider whose embeddings to use.
   pub embeddings: Option<EmbeddingsConfig>,
