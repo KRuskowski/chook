@@ -16,6 +16,11 @@
 //! - **PDFs** keep the file (a document block for the Claude Messages
 //!   API) and its text (for the others, which then lose the layout and
 //!   the pictures).
+//! - A text or PDF too large to send whole becomes a **document**
+//!   ([`Content::Document`]) when the session can index it: the model
+//!   gets an outline and searches the text with tools (see
+//!   [`crate::documents`]). Until then [`Attachment::full`] holds the
+//!   whole text, which is never saved.
 //! - Anything else is refused with a message saying what can be attached.
 //!
 //! The functions at the end turn attachments into request content for
@@ -52,7 +57,9 @@ const DECODE_EDGE: u32 = 24_000;
 const DECODE_ALLOC: u64 = 1024 * 1024 * 1024;
 
 /// A file as it is kept with the conversation and sent to the model.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Two attachments are equal when what is kept of them is: their
+/// [`Attachment::full`] text does not count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
   /// The file name, e.g. `plot.png`.
   pub name: String,
@@ -63,6 +70,30 @@ pub struct Attachment {
   /// What the user should know about it (a cut text, a GIF's frames).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub note: Option<String>,
+  /// The whole text of a text file or PDF, for indexing it as a document
+  /// ([`crate::documents::prepare`]): a text cut to [`TEXT_LIMIT`] (or
+  /// shorter) has it all here. Only while the file is on its way; never
+  /// saved.
+  #[serde(skip)]
+  pub full: Option<std::sync::Arc<Full>>,
+}
+
+impl PartialEq for Attachment {
+  fn eq(&self, other: &Attachment) -> bool {
+    self.name == other.name
+      && self.size == other.size
+      && self.content == other.content
+      && self.note == other.note
+  }
+}
+
+/// The whole text of a file, as [`Attachment::full`] holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Full {
+  /// A text file, without its byte order mark.
+  Text(String),
+  /// A PDF's text, page by page.
+  Pages(Vec<String>),
 }
 
 /// What an attachment holds.
@@ -89,6 +120,24 @@ pub enum Content {
     pages: u32,
     #[serde(default)]
     truncated: bool,
+  },
+  /// A text or PDF too large to send whole, indexed in the document
+  /// store ([`crate::documents`]): the model gets `outline` and finds
+  /// passages with `search_document` and `read_document`.
+  Document {
+    /// The document's id in the store.
+    id: String,
+    format: p::DocumentFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<u64>,
+    /// Passages it was cut into.
+    chunks: u32,
+    /// About how many tokens the whole text is.
+    text_tokens: u64,
+    /// What the model gets instead of the text.
+    outline: String,
   },
 }
 
@@ -207,6 +256,7 @@ fn image(name: &str, bytes: &[u8], format: ImageFormat) -> Result<Attachment> {
       height: img.height(),
     },
     note: (!notes.is_empty()).then(|| notes.join("; ")),
+    full: None,
   })
 }
 
@@ -304,6 +354,7 @@ fn text(name: &str, bytes: &[u8]) -> Attachment {
       size_label(body.len() as u64)
     )
   });
+  let full = Full::Text(all.to_string());
   Attachment {
     name: name.to_string(),
     size: bytes.len() as u64,
@@ -312,6 +363,7 @@ fn text(name: &str, bytes: &[u8]) -> Attachment {
       truncated,
     },
     note,
+    full: Some(std::sync::Arc::new(full)),
   }
 }
 
@@ -352,6 +404,7 @@ fn pdf(name: &str, bytes: &[u8]) -> Result<Attachment> {
   let count = u32::try_from(pages.len()).unwrap_or(u32::MAX);
   let all = join_pages(&pages);
   let (text, truncated) = cut(&all, TEXT_LIMIT);
+  let text = text.to_string();
   let mut notes = Vec::new();
   if all.trim().is_empty() {
     notes.push("no text found (a scan?)".to_string());
@@ -367,11 +420,12 @@ fn pdf(name: &str, bytes: &[u8]) -> Result<Attachment> {
     size: bytes.len() as u64,
     content: Content::Pdf {
       data: STANDARD.encode(bytes),
-      text: text.to_string(),
+      text,
       pages: count,
       truncated,
     },
     note: (!notes.is_empty()).then(|| notes.join("; ")),
+    full: Some(std::sync::Arc::new(Full::Pages(pages))),
   })
 }
 
@@ -397,7 +451,16 @@ impl Attachment {
       Content::Image { .. } => p::AttachmentKind::Image,
       Content::Text { .. } => p::AttachmentKind::Text,
       Content::Pdf { .. } => p::AttachmentKind::Pdf,
+      Content::Document { format, .. } => match format {
+        p::DocumentFormat::Pdf => p::AttachmentKind::Pdf,
+        _ => p::AttachmentKind::Text,
+      },
     }
+  }
+
+  /// Whether this is an indexed document (see [`Content::Document`]).
+  pub fn is_document(&self) -> bool {
+    matches!(self.content, Content::Document { .. })
   }
 
   pub fn is_image(&self) -> bool {
@@ -409,6 +472,10 @@ impl Attachment {
       Content::Image { media_type, .. } => media_type,
       Content::Text { .. } => "text/plain",
       Content::Pdf { .. } => "application/pdf",
+      Content::Document { format, .. } => match format {
+        p::DocumentFormat::Pdf => "application/pdf",
+        _ => "text/plain",
+      },
     }
   }
 
@@ -428,6 +495,7 @@ impl Attachment {
           text_tokens(text) + 40
         }
       }
+      Content::Document { outline, .. } => text_tokens(outline) + 60,
     }
   }
 
@@ -447,6 +515,24 @@ impl Attachment {
       Content::Pdf { pages, .. } => {
         let s = if *pages == 1 { "" } else { "s" };
         format!("{}, {pages} page{s}, {size}", self.name)
+      }
+      Content::Document {
+        pages,
+        lines,
+        chunks,
+        ..
+      } => {
+        let what = match (pages, lines) {
+          (Some(1), _) => "1 page".to_string(),
+          (Some(n), _) => format!("{n} pages"),
+          (None, Some(1)) => "1 line".to_string(),
+          (None, Some(n)) => format!("{n} lines"),
+          (None, None) => "text".to_string(),
+        };
+        format!(
+          "{}, {what}, {size}, indexed in {chunks} passages",
+          self.name
+        )
       }
     }
   }
@@ -491,6 +577,22 @@ impl Attachment {
       Content::Pdf {
         pages, truncated, ..
       } => (None, None, Some(*pages), None, *truncated),
+      Content::Document { pages, lines, .. } => {
+        (None, None, *pages, *lines, false)
+      }
+    };
+    let document = match &self.content {
+      Content::Document {
+        id,
+        chunks,
+        text_tokens,
+        ..
+      } => Some(p::DocumentRef {
+        id: id.clone(),
+        chunks: *chunks,
+        text_tokens: *text_tokens,
+      }),
+      _ => None,
     };
     let thumbnail = self
       .thumbnail(THUMBNAIL_EDGE)
@@ -513,6 +615,7 @@ impl Attachment {
       note: self.note.clone(),
       thumbnail,
       data,
+      document,
     }
   }
 
@@ -563,6 +666,28 @@ impl Attachment {
           ));
         }
         out.push_str("</file>");
+        out
+      }
+      Content::Document {
+        id,
+        pages,
+        chunks,
+        outline,
+        ..
+      } => {
+        let pages =
+          pages.map(|n| format!(" pages=\"{n}\"")).unwrap_or_default();
+        let mut out = format!(
+          "<document name=\"{}\" id=\"{id}\"{pages} passages=\"{chunks}\">\n\
+           [too large to include: indexed instead; find what you need with \
+           search_document and read it with read_document, and cite the \
+           pages or sections you use]\n{outline}",
+          self.name
+        );
+        if !out.ends_with('\n') {
+          out.push('\n');
+        }
+        out.push_str("</document>");
         out
       }
     }

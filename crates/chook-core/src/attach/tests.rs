@@ -206,6 +206,7 @@ fn request_parts_for_both_protocols() {
       height: 1,
     },
     note: None,
+    full: None,
   };
   assert_eq!(
     img.openai_part(true),
@@ -231,6 +232,7 @@ fn request_parts_for_both_protocols() {
       truncated: false,
     },
     note: None,
+    full: None,
   };
   assert_eq!(
     doc.anthropic_block(true),
@@ -292,6 +294,7 @@ fn conversation() -> Vec<crate::client::Message> {
       height: 480,
     },
     note: None,
+    full: None,
   };
   let text = Attachment {
     name: "notes.md".into(),
@@ -301,6 +304,7 @@ fn conversation() -> Vec<crate::client::Message> {
       truncated: false,
     },
     note: None,
+    full: None,
   };
   let pdf = Attachment {
     name: "paper.pdf".into(),
@@ -312,6 +316,7 @@ fn conversation() -> Vec<crate::client::Message> {
       truncated: false,
     },
     note: None,
+    full: None,
   };
   let mut question = Message::new("user", "What do these show?");
   question.attachments = vec![image("plot.png"), text, pdf];

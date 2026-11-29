@@ -32,6 +32,7 @@ use crate::transcript::{Entry, Item, ToolState};
 use crate::ui::{self, Icon, Look, Rich};
 
 pub mod attach;
+pub mod documents;
 pub mod editor;
 pub mod instructions;
 pub mod memory;
@@ -1293,6 +1294,18 @@ fn composer(app: &App) -> Widget {
   }
 }
 
+/// The line while a large file is indexed: its name and how far it is.
+fn indexing(m: &Model, theme: &Theme) -> Option<Widget> {
+  let ix = m.indexing.as_ref().filter(|_| m.tab == Tab::Main)?;
+  let c = &theme.colors;
+  Some(
+    Rich::new()
+      .icon(Icon::BookOpen, c.info)
+      .add(&ix.label(), c.text_secondary)
+      .label(12.5),
+  )
+}
+
 fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
   if m.queued.is_empty() || m.tab != Tab::Main {
     return None;
@@ -1412,6 +1425,9 @@ pub fn session(app: &App, list: Widget) -> Widget {
   );
   ui::set_flex(&mut middle, 1.0);
   let mut body_children = vec![header(app), middle];
+  if let Some(ix) = indexing(&app.model, theme) {
+    body_children.push(ix);
+  }
   if let Some(q) = queued(&app.model, theme) {
     body_children.push(q);
   }
@@ -3331,25 +3347,33 @@ pub fn sidebar_width(app: &App) -> f32 {
 
 /// The width the side panel takes (with its gap), 0 when it is closed.
 pub fn panel_width(app: &App) -> f32 {
-  if !matches!(&app.model.dialog, Some(Dialog::Instructions(_))) {
+  if !matches!(
+    &app.model.dialog,
+    Some(Dialog::Instructions(_) | Dialog::Documents(_))
+  ) {
     return 0.0;
   }
   let room = app.size.x - sidebar_width(app);
   (room * 0.46).clamp(340.0, 620.0) + 12.0
 }
 
-/// The side panel beside the transcript: the instruction files, with a
-/// title and a close button. It slides in from the right.
+/// The side panel beside the transcript: the instruction files or the
+/// documents, with a title and a close button. It slides in from the right.
 fn panel(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let (icon, title) = match &app.model.dialog {
     Some(Dialog::Instructions(_)) => (Icon::NotebookPen, "Instructions"),
+    Some(Dialog::Documents(_)) => (Icon::BookOpen, "Documents"),
     _ => return None,
   };
   let width = panel_width(app) - 12.0;
   let inner = width - 32.0;
-  let body = instructions::instructions_dialog(app, inner);
+  let body = if matches!(app.model.dialog, Some(Dialog::Instructions(_))) {
+    instructions::instructions_dialog(app, inner)
+  } else {
+    documents::documents_dialog(app, inner)
+  };
   let mut close =
     header_button(app, Icon::PanelRightClose, "", "panel:close", Look::Flat);
   ui::set_flex(&mut close, 0.0);

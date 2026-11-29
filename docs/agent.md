@@ -46,6 +46,8 @@ The model gets five tools, all working inside the folder (the *root*):
 
 In `plan` mode only the first three are offered. In a git repository the model can also start [helper agents](subagents.md) that work in parallel, each in its own copy of the project; their changes reach your project only through a merge.
 
+When the conversation (or the project) has large documents, it also gets `search_document` and `read_document` to search them ([documents.md](documents.md)); they only read, so they work in `plan` mode too and need no permission.
+
 The model also gets the [memory](memory.md) tools (`remember`, `recall` and others) for facts that last between conversations, and the system prompt carries your `CHOOK.md` instruction files and an index of what is remembered. In `plan` mode the memory can be read but not changed.
 
 There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook. It reads, changes files and explains; you run what needs running.
@@ -74,11 +76,15 @@ You can give the model files along with a question, and it can look at the pictu
 | Kind | What the model gets |
 |------|---------------------|
 | Images: PNG, JPEG, WebP, GIF | The picture, turned upright, scaled down to at most 1568 pixels on its long edge and about 1.2 megapixels, as PNG (drawings, screenshots) or JPEG (photos). Of an animated GIF the first frame. |
-| Text files (UTF-8): code, logs, CSV, Markdown | The text with the file's name, up to 200 KB; a longer file is cut at a line and the model is told so. |
-| PDFs | For Claude (`protocol = "anthropic"`), the PDF itself: Claude reads the pages, pictures and tables included. For the other providers, its text only, with a note that the layout and pictures are lost. |
+| Text files (UTF-8): code, logs, CSV, Markdown | The text with the file's name, up to about 20,000 tokens (some 80 KB). A longer one is indexed: the model gets an outline and searches it (see [Large documents](#large-documents)). |
+| PDFs | For Claude (`protocol = "anthropic"`), the PDF itself, up to 100 pages: Claude reads the pages, pictures and tables included. For the other providers, its text only, up to about 20,000 tokens, with a note that the layout and pictures are lost. A longer one is indexed. |
 | Anything else | Refused, with a message saying what can be attached. |
 
 A file can be up to 32 MB; a message takes up to 20 files.
+
+### Large documents
+
+A text file or PDF too large to send whole is cut into passages, indexed on your computer, and searched by the model as it needs: it gets an outline (the table of contents with pages or lines, and the first lines) and two tools, `search_document` (the best passages, with their page, section, score and why they were found) and `read_document` (a page, a section or a passage with its neighbours). It cites the pages or sections it uses. Search matches words and, with the memory's local model, meaning. The documents belong to the conversation (they come back with `chook -c`) and can be kept for the project or for every project. In a plain chat, without tools, a large file is cut to 200 KB as before. [documents.md](documents.md) has the details and measurements.
 
 **Privacy.** Images are written anew from their pixels, so nothing else from the file goes along: no EXIF data, no GPS position, no camera details, no comments, no colour profile. A file you attach from outside the project is read only after you said yes (in the terminal), and chook never reads files that look like they hold secrets (keys, `.env`, the folders of SSH, GnuPG and cloud tools, chook's own config) that way. Screenshots are taken only when you ask for one; the model has no tool for them.
 
@@ -91,7 +97,7 @@ A file can be up to 32 MB; a message takes up to 20 files.
 vision = true
 ```
 
-**Saved with the conversation.** The files go into the saved conversation as they were sent (the scaled-down image, the cut text, the PDF), not as a path, so `chook -c` and `--resume` still have them after the original files are gone. Saved conversations with many pictures get larger accordingly.
+**Saved with the conversation.** The files go into the saved conversation as they were sent (the scaled-down image, the text, the PDF; for an indexed document its outline, with the passages in chook's data folder), not as a path, so `chook -c` and `--resume` still have them after the original files are gone. Saved conversations with many pictures get larger accordingly.
 
 **The model reading images.** When the model reads an image with `read_file`, Claude gets it inside the tool's result. Chat completions APIs (OpenAI and compatible ones, Gemini's, LiteLLM) take only text in a tool's result, so the result says that the image follows, and the image comes right after it as a message of its own. This stays within the project folder, like every read.
 

@@ -226,6 +226,27 @@ impl Draft {
     matches!(self.kind, Kind::Image { .. })
   }
 
+  /// Whether chook indexes it instead of sending it whole, by the limits
+  /// it uses (`chook_protocol::attach`), as far as the app can tell: a
+  /// PDF's text is guessed at 2,000 bytes a page, and the Claude API (the
+  /// one that reads PDFs) is told by the model's name. `documents`: the
+  /// session indexes files at all.
+  pub fn indexed(&self, model: &str, documents: bool) -> bool {
+    if !documents {
+      return false;
+    }
+    match self.kind {
+      Kind::Image { .. } => false,
+      Kind::Text { chars, .. } => attach::indexes_text(chars as u64),
+      Kind::Pdf { pages } => attach::indexes_pdf(
+        pages,
+        self.bytes.len() as u64,
+        pages as u64 * 2000,
+        model.to_lowercase().contains("claude"),
+      ),
+    }
+  }
+
   /// `1280×720`, `12 lines`, `PDF, 3 pages`.
   pub fn what(&self) -> String {
     let s = |n: u64| if n == 1 { "" } else { "s" };
@@ -349,6 +370,19 @@ pub fn full_key(a: &Attachment) -> Option<(String, (u32, u32))> {
 /// `plot.png · 1280×720 · 1.2 MB`, for a file of the conversation that
 /// is not shown as a picture.
 pub fn describe(a: &Attachment) -> String {
+  if let Some(d) = &a.document {
+    let what = match (a.pages, a.lines) {
+      (Some(p), _) => format!("{p} page{}", if p == 1 { "" } else { "s" }),
+      (None, Some(l)) => format!("{l} line{}", if l == 1 { "" } else { "s" }),
+      _ => "text".into(),
+    };
+    return format!(
+      "{} · indexed · {what} · {} · {} passages",
+      a.name,
+      attach::size_label(a.size),
+      d.chunks
+    );
+  }
   let what = match a.kind {
     AttachmentKind::Image => {
       format!("{}×{}", a.width.unwrap_or(0), a.height.unwrap_or(0))

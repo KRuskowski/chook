@@ -1106,7 +1106,9 @@ impl App {
     self.screen == Screen::Session
       && matches!(
         self.model.dialog,
-        Some(Dialog::Memory(_) | Dialog::Instructions(_))
+        Some(
+          Dialog::Memory(_) | Dialog::Instructions(_) | Dialog::Documents(_)
+        )
       )
   }
 
@@ -1437,6 +1439,14 @@ impl App {
     if key == Some(Key::Escape) {
       self.model.close_dialog();
       self.interaction.focused_id = Some(COMPOSER_ID.into());
+      return;
+    }
+    if matches!(self.model.dialog, Some(Dialog::Documents(_))) {
+      match key {
+        Some(Key::Up) => self.model.documents_move(-1),
+        Some(Key::Down) => self.model.documents_move(1),
+        _ => {}
+      }
     }
   }
 
@@ -1460,6 +1470,10 @@ impl App {
       "new" => self.model.new_session(),
       "memory" => self.toggle_memory(),
       "instructions" => self.open_instructions(),
+      "documents" => {
+        self.interaction.focused_id = None;
+        self.model.open_documents(None);
+      }
       "instructions-save" | "instructions-preview" => {
         let verb = action.replace("instructions-", "instr-");
         self.instructions_click(&verb, "");
@@ -1906,9 +1920,11 @@ impl App {
         self.open_popover("models", |m| m.open_models());
       }
       ("sessions", _) => self.shortcut("sessions"),
-      ("new", _) | ("memory", _) | ("workspaces", _) | ("instructions", _) => {
-        self.shortcut(verb)
-      }
+      ("new", _)
+      | ("memory", _)
+      | ("workspaces", _)
+      | ("instructions", _)
+      | ("documents", _) => self.shortcut(verb),
       ("sidebar", "toggle") => self.toggle_sidebar(),
       ("sidebar", "resize") => {}
       ("side", i) => self.select_entry(arg_index(i)),
@@ -1988,6 +2004,22 @@ impl App {
       (verb, arg) if verb.starts_with("instr-") => {
         self.instructions_click(verb, arg)
       }
+      ("doc", i) => {
+        self.interaction.focused_id = None;
+        self.model.documents_select(arg_index(i));
+      }
+      ("doc-open", id) => {
+        self.interaction.focused_id = None;
+        self.model.open_documents(Some(id));
+      }
+      ("doc-project", _) => self
+        .model
+        .documents_keep(chook_protocol::DocumentScope::Project),
+      ("doc-global", _) => self
+        .model
+        .documents_keep(chook_protocol::DocumentScope::Global),
+      ("doc-forget", _) => self.model.documents_forget(),
+      ("doc-cancel", _) => self.model.documents_cancel(),
       ("status", what) => match what {
         "model" => self.open_popover(action, |m| m.open_models()),
         "effort" => self.open_popover(action, |m| m.open_effort()),
@@ -2468,6 +2500,20 @@ fn static_tooltips_base() -> Tooltips {
     ("memory-close", "Back to the conversation <kbd>Esc</kbd>"),
     ("mem-untick", "Untick every note"),
     ("mem-unselect", "Close the note <kbd>Esc</kbd>"),
+    (
+      "documents",
+      "Large files the model searches instead of reading whole",
+    ),
+    (
+      "doc-project",
+      "Let later conversations in this project search it",
+    ),
+    ("doc-global", "Let every later conversation search it"),
+    (
+      "doc-forget",
+      "Delete this document and its index (asks first)",
+    ),
+    ("doc-cancel", "Keep it <kbd>Esc</kbd>"),
     ("rename-helper", "Rename <kbd>Enter</kbd>"),
     ("rename-helper:cancel", "Keep the name <kbd>Esc</kbd>"),
   ] {

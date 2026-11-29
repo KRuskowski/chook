@@ -188,6 +188,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
      docs/memory.md)",
   ),
   (
+    "/documents",
+    "[keep NAME [project|global]|forget NAME]",
+    "large files the model searches instead of reading whole: list them, \
+     keep one for the project, forget one",
+  ),
+  (
     "/instructions",
     "[global|project]",
     "your standing instructions (CHOOK.md): which apply here; with an \
@@ -397,6 +403,8 @@ enum Command {
   Nick(String, String),
   /// `/memory [WORDS]`: the memory dialog, or a search in it.
   Memory(Option<String>),
+  /// `/documents [keep NAME [project|global]|forget NAME]`.
+  Documents(crate::documents_cmd::Arg),
   /// `/instructions [global|project]`: the instruction files, or one in
   /// the editor.
   Instructions(Option<String>),
@@ -575,6 +583,10 @@ fn parse_command(text: &str) -> Input {
     "/mode" => Input::Command(Command::Mode(arg)),
     "/permissions" => plain(Command::Permissions),
     "/memory" => Input::Command(Command::Memory(arg)),
+    "/documents" => match crate::documents_cmd::parse(arg.as_deref()) {
+      Ok(a) => Input::Command(Command::Documents(a)),
+      Err(e) => Input::Invalid(e),
+    },
     "/instructions" => match arg {
       Some(a) if a.contains(char::is_whitespace) => Input::Invalid(
         "use /instructions, /instructions global or /instructions project"
@@ -1200,7 +1212,44 @@ impl Repl {
         Ok(())
       }
       Event::UserMessage { attachments, .. } => {
+        // An indexing that did not finish said why in a notice.
+        let left: Vec<String> = self
+          .tasks
+          .keys()
+          .filter(|k| k.starts_with("doc:"))
+          .cloned()
+          .collect();
+        for key in left {
+          // Dropped, the line goes away.
+          drop(self.tasks.remove(&key));
+        }
         self.show_files(&attachments);
+        Ok(())
+      }
+      Event::DocumentIndexing {
+        name,
+        stage,
+        done,
+        total,
+      } => {
+        let label =
+          crate::documents_cmd::indexing_label(&name, &stage, done, total);
+        let key = format!("doc:{name}");
+        match self.tasks.get(&key) {
+          Some(task) => task.set_label(&label),
+          None => {
+            self.tasks.insert(key, crate::anim::Task::start(&label));
+          }
+        }
+        Ok(())
+      }
+      Event::DocumentIndexed { document } => {
+        let (title, detail) = crate::documents_cmd::indexed_lines(&document);
+        let task = self
+          .tasks
+          .remove(&format!("doc:{}", document.name))
+          .unwrap_or_else(|| crate::anim::Task::start(""));
+        task.finish(crate::anim::Outcome::Done, Some(&title), Some(&detail));
         Ok(())
       }
       Event::ToolAttachments { attachments, .. } => {
@@ -1585,7 +1634,11 @@ impl Repl {
         files
           .list()
           .iter()
-          .map(|a| crate::attachments::chip(a, &model, vision))
+          .map(|a| {
+            let index =
+              engine.document_plan(a) == chook_core::documents::Plan::Index;
+            crate::attachments::chip(a, &model, vision, index)
+          })
           .collect()
       };
       let files = self.pending.clone();
@@ -1869,6 +1922,7 @@ impl Repl {
       Command::Cancel(name) => self.cancel_helper(&name),
       Command::Nick(name, new) => self.nick(&name, &new),
       Command::Memory(words) => self.memory(words),
+      Command::Documents(arg) => self.documents(arg),
       Command::Instructions(arg) => self.instructions(arg).await,
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
@@ -2553,6 +2607,51 @@ impl Repl {
         }
         Err(e) => warn(format!("{e:#}")),
       },
+    }
+  }
+
+  /// `/documents`: lists, keeps or forgets documents (forgetting asks
+  /// first).
+  fn documents(&mut self, arg: crate::documents_cmd::Arg) {
+    use crate::documents_cmd::{self as d, Arg};
+    match arg {
+      Arg::List => match self.engine.documents_list() {
+        Ok(list) => {
+          for line in d::list_lines(&list) {
+            note(line);
+          }
+        }
+        Err(e) => warn(format!("{e:#}")),
+      },
+      Arg::Keep(name, to) => match self.engine.documents_keep(&name, to) {
+        Ok(r) => note(d::kept_line(&r.document)),
+        Err(e) => warn(format!("{e:#}")),
+      },
+      Arg::Forget(name) => {
+        let list = match self.engine.documents_list() {
+          Ok(l) => l,
+          Err(e) => return warn(format!("{e:#}")),
+        };
+        let shown = list
+          .documents
+          .iter()
+          .find(|x| x.id == name || x.name == name)
+          .map(|x| x.name.clone())
+          .unwrap_or_else(|| name.clone());
+        let prompt = format!(
+          "delete {shown} and its index (the model cannot search it \
+           then)? [y/N]: "
+        );
+        match tokio::task::block_in_place(|| crate::approval::confirm(&prompt))
+        {
+          None => warn("there is no terminal to confirm on"),
+          Some(false) => note(format!("kept {shown}")),
+          Some(true) => match self.engine.documents_forget(&name) {
+            Ok(r) => note(format!("deleted {} and its index", r.document.name)),
+            Err(e) => warn(format!("{e:#}")),
+          },
+        }
+      }
     }
   }
 
@@ -3464,6 +3563,21 @@ mod tests {
       Input::Invalid(_)
     ));
     assert_eq!(parse_input("/memory"), cmd(Command::Memory(None)));
+    assert_eq!(
+      parse_input("/documents"),
+      cmd(Command::Documents(crate::documents_cmd::Arg::List))
+    );
+    assert_eq!(
+      parse_input("/documents keep big.pdf global"),
+      cmd(Command::Documents(crate::documents_cmd::Arg::Keep(
+        "big.pdf".into(),
+        chook_protocol::DocumentScope::Global
+      )))
+    );
+    assert!(matches!(
+      parse_input("/documents shred x"),
+      Input::Invalid(_)
+    ));
     assert_eq!(
       parse_input("/instructions"),
       cmd(Command::Instructions(None))

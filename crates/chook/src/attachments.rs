@@ -70,9 +70,42 @@ fn tokens_label(n: u64) -> String {
 
 /// A chip for the input box: `plot.png · 1280×720 · 1.2 MB · ~1.6k
 /// tokens`, with a warning when the model does not see images.
-pub fn chip(a: &Attachment, model: &str, vision: Option<bool>) -> String {
+pub fn chip(
+  a: &Attachment,
+  model: &str,
+  vision: Option<bool>,
+  index: bool,
+) -> String {
   let sees = vision != Some(false);
   let tokens = tokens_label(a.tokens(model, sees));
+  if index {
+    let what = match &a.content {
+      Content::Pdf { pages, .. } => {
+        format!("PDF, {pages} page{}", if *pages == 1 { "" } else { "s" })
+      }
+      _ => {
+        let n = match a.full.as_deref() {
+          Some(attach::Full::Text(t)) => t.lines().count(),
+          _ => 0,
+        };
+        format!("{n} line{}", if n == 1 { "" } else { "s" })
+      }
+    };
+    let whole: u64 = match a.full.as_deref() {
+      Some(attach::Full::Text(t)) => attach::text_tokens(t),
+      Some(attach::Full::Pages(p)) => {
+        p.iter().map(|s| attach::text_tokens(s)).sum()
+      }
+      None => a.tokens(model, sees),
+    };
+    return format!(
+      "{} · {what} · {} · will be indexed: the model searches it instead \
+       of reading ~{} tokens",
+      a.name,
+      attach::size_label(a.size),
+      crate::documents_cmd::tokens_label(whole)
+    );
+  }
   let what = match &a.content {
     Content::Image { width, height, .. } => format!("{width}×{height}"),
     Content::Text { text, .. } => {
@@ -82,6 +115,11 @@ pub fn chip(a: &Attachment, model: &str, vision: Option<bool>) -> String {
     Content::Pdf { pages, .. } => {
       format!("PDF, {pages} page{}", if *pages == 1 { "" } else { "s" })
     }
+    Content::Document { pages, lines, .. } => match (pages, lines) {
+      (Some(p), _) => format!("indexed, {p} pages"),
+      (None, Some(l)) => format!("indexed, {l} lines"),
+      _ => "indexed".to_string(),
+    },
   };
   let mut chip = format!(
     "{} · {what} · {} · ~{tokens} tokens",
@@ -282,6 +320,13 @@ pub fn text_line(a: &p::Attachment) -> String {
       ("pdf", plural(a.pages.unwrap_or(0) as u64, "page"))
     }
   };
+  if let Some(d) = &a.document {
+    return format!(
+      "[document: {}, {what}, {size} · indexed in {} passages, searched by \
+       the model]",
+      a.name, d.chunks
+    );
+  }
   format!("[{kind}: {}, {what}, {size}]", a.name)
 }
 
@@ -605,11 +650,35 @@ mod tests {
         attach::size_label(a.size)
       )
     );
-    let chip = chip(&a, "claude-opus-5-5", Some(true));
+    let chip = chip(&a, "claude-opus-5-5", Some(true), false);
     assert!(chip.starts_with("plot.png · 64×32 · "), "{chip}");
     assert!(chip.ends_with("· ~6 tokens"), "{chip}");
-    let blind = super::chip(&a, "gpt-oss", Some(false));
+    let blind = super::chip(&a, "gpt-oss", Some(false), false);
     assert!(blind.ends_with("this model does not see images"), "{blind}");
+  }
+
+  #[test]
+  fn a_large_file_says_it_will_be_indexed_and_then_that_it_was() {
+    let text = "a line of the handbook\n".repeat(5000);
+    let a = attach::from_bytes("handbook.md", text.as_bytes()).unwrap();
+    let chip = chip(&a, "m", None, true);
+    assert_eq!(
+      chip,
+      "handbook.md · 5000 lines · 115 KB · will be indexed: the model \
+       searches it instead of reading ~28k tokens"
+    );
+    let mut info = a.info("m", true, false);
+    info.document = Some(p::DocumentRef {
+      id: "d1".into(),
+      chunks: 41,
+      text_tokens: 28_750,
+    });
+    info.lines = Some(5000);
+    assert_eq!(
+      text_line(&info),
+      "[document: handbook.md, 5000 lines, 115 KB · indexed in 41 passages, \
+       searched by the model]"
+    );
   }
 
   #[test]

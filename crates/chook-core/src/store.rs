@@ -561,6 +561,20 @@ impl Store {
     anyhow::bail!("too many conversations started at {base}")
   }
 
+  /// Gives a conversation that has none its id now, before its first
+  /// save (its documents are stored under it), without writing it.
+  pub fn reserve(&self, conv: &mut Conversation) -> Result<String> {
+    if let Some(id) = &conv.id {
+      return Ok(id.clone());
+    }
+    let dir = self.conversations();
+    fs::create_dir_all(&dir)
+      .with_context(|| format!("cannot create {}", dir.display()))?;
+    let id = self.reserve_id(&conv.created)?;
+    conv.id = Some(id.clone());
+    Ok(id)
+  }
+
   /// Writes the conversation and makes it the latest one. Assigns an id on
   /// the first save. Returns the file written.
   pub fn save(&self, conv: &mut Conversation) -> Result<PathBuf> {

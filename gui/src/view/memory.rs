@@ -299,6 +299,11 @@ fn top_bar(app: &App, v: &MemoryView, room: f32) -> Widget {
     ui::icon_button(Icon::Plus, new_label, "mem-new", Look::Normal, theme);
   ui::ease_hover(&mut new, app.hover("mem-new"));
   children.push(new);
+  // The large files the model searches, beside the notes.
+  let mut docs =
+    super::header_button(app, Icon::BookOpen, "", "documents", Look::Flat);
+  ui::set_flex(&mut docs, 0.0);
+  children.push(docs);
   let mut instr = super::header_button(
     app,
     Icon::NotebookPen,

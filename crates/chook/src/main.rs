@@ -11,6 +11,7 @@ mod anim;
 mod approval;
 mod attachments;
 mod chat;
+mod documents_cmd;
 mod fun;
 mod instructions_cmd;
 mod memory_cli;
@@ -1063,6 +1064,9 @@ fn start_tools(
   // Meaning search with a provider's embeddings (opt-in): its key is
   // fetched now, before the lock.
   let (embedder, embed_url) = provider_embedder(&settings, provider, file);
+  // Large files, indexed for search; started after the lock, like the
+  // memory's meaning search.
+  let documents;
   let lock = if settings.kernel_sandbox() {
     let ports = (settings.network == Network::Provider).then(|| {
       let mut ports =
@@ -1128,10 +1132,29 @@ fn start_tools(
       }
       (None, false) => chook_core::memory::embed::Fetch::Never,
     };
-    memory.start_with(fetch, embedder);
+    memory.start_with(fetch.clone(), embedder);
+    documents = chook_core::documents::Documents::for_session(
+      &data,
+      &root,
+      &memory,
+      &settings.memory.embeddings,
+      fetch,
+    );
     Lock::Applied(report)
   } else {
-    memory.start(!model_downloads_off(), embedder);
+    let fetch = if model_downloads_off() {
+      chook_core::memory::embed::Fetch::Never
+    } else {
+      chook_core::memory::embed::Fetch::Direct
+    };
+    memory.start_with(fetch.clone(), embedder);
+    documents = chook_core::documents::Documents::for_session(
+      &data,
+      &root,
+      &memory,
+      &settings.memory.embeddings,
+      fetch,
+    );
     Lock::Skipped(
       settings
         .kernel_sandbox_off()
@@ -1184,6 +1207,7 @@ fn start_tools(
     )
     .with_memory(memory)
     .with_instructions(editor)
+    .with_documents(documents)
     .with_folders(folders),
   )
 }

@@ -39,7 +39,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check, documents}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
@@ -84,6 +84,9 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `documents/list` | none | `DocumentList`: the indexed documents the session can search: the conversation's, the project's, global ones (see [Documents](#documents)) |
+| `documents/keep` | `{document, to?}` | `{document: DocumentInfo}`: keeps a document for `project` (the default) or `global`, or gives it back to the `conversation` |
+| `documents/forget` | `{document}` | `{document: DocumentInfo}`: deletes a document with its index (ask the user first); `document` is how it was |
 | `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
 | `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
 
@@ -108,9 +111,9 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 - `{"name": "plot.png", "data": "<base64>"}`: the file itself (standard base64 with padding, at most 32 MB before encoding). A client that runs outside the engine's sandbox, such as a desktop app with files from the user's Downloads folder, sends the bytes: the locked engine could not read them.
 - `{"path": "img/plot.png"}`: a file the engine reads itself, relative to the project or absolute. It has to be inside the project; anything else is refused with `-32602` ("send the file's bytes instead").
 
-At most 20 files go with one message. The engine looks at each file's first bytes: images (PNG, JPEG, WebP, GIF) are turned upright, scaled down to at most 1568 pixels on their long edge and about 1.2 megapixels and written again as PNG or JPEG without their metadata (EXIF, GPS, comments); text files (UTF-8) are kept up to 200 KB; PDFs go as documents to the Claude API and as their text to the other providers; anything else is refused with `-32602` before the turn starts. What was made of them is saved with the conversation.
+At most 20 files go with one message. The engine looks at each file's first bytes: images (PNG, JPEG, WebP, GIF) are turned upright, scaled down to at most 1568 pixels on their long edge and about 1.2 megapixels and written again as PNG or JPEG without their metadata (EXIF, GPS, comments); text files (UTF-8) of up to about 20,000 tokens are sent whole; PDFs go as documents to the Claude API (up to 100 pages) and as their text to the other providers (up to about 20,000 tokens); a larger text or PDF is indexed instead (see [Documents](#documents)), or, in a session without the file tools, cut to 200 KB; anything else is refused with `-32602` before the turn starts. What was made of them is saved with the conversation.
 
-Events and the history carry `Attachment`s ([attachment.json](protocol/attachment.json)): `{name, kind, media_type, size, width?, height?, pages?, lines?, tokens, truncated, note?, thumbnail?, data?}`. `kind` is `image`, `text` or `pdf`; `size` the bytes of the file as attached; `width` and `height` an image's size as the model gets it; `tokens` chook's estimate of the prompt tokens with the session's model; `note` what the user should know (`scaled down from 4000×2250`, a cut text); `thumbnail` a PNG of an image, at most 256 pixels on its long edge, base64; `data` the image as the model gets it, base64 (`media_type` says PNG or JPEG), for a larger view.
+Events and the history carry `Attachment`s ([attachment.json](protocol/attachment.json)): `{name, kind, media_type, size, width?, height?, pages?, lines?, tokens, truncated, note?, thumbnail?, data?, document?}`. `kind` is `image`, `text` or `pdf`; `size` the bytes of the file as attached; `width` and `height` an image's size as the model gets it; `tokens` chook's estimate of the prompt tokens with the session's model; `note` what the user should know (`scaled down from 4000×2250`, a cut text); `thumbnail` a PNG of an image, at most 256 pixels on its long edge, base64; `data` the image as the model gets it, base64 (`media_type` says PNG or JPEG), for a larger view; `document` `{id, chunks, text_tokens}` marks a file that was indexed: the model got its outline (`tokens` is the outline's) and searches it.
 
 - `user_message` has the question's files in `attachments`.
 - `tool_attachments` `{id, attachments}` follows the line of a tool call that gave the model files (`read_file` of an image), so that a client can show them under that line.
@@ -184,6 +187,19 @@ The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-par
 > {"jsonrpc":"2.0","id":10,"method":"memory/move","params":{"names":["@3f2a9c/uses-tokio","@3f2a9c/old"],"layer":"1"}}
 < {"jsonrpc":"2.0","id":10,"result":{"done":[{"name":"uses-tokio","region":"global","layer":"1",...}],"failed":[{"name":"@3f2a9c/old","error":"global already has a memory named `old`; forget or rename one first"}]}}
 ```
+
+## Documents
+
+A large text file or PDF attached to a question is indexed instead of sent whole ([documents.md](documents.md)): the attachment in `user_message` and in the history carries `document`, and the model searches it with the `search_document` and `read_document` tools, whose lines come as `tool_started`/`tool_finished` like any call (`search_document "failed logons"` → `5 passages: p. 66, p. 67`). While it is indexed, `document_indexing` events report the progress (`stage` `reading`, `chunking`, `vectors`, `indexing`; `done` of `total`), and `document_indexed` follows once it is searchable, before the `user_message`. `capabilities.documents` says the session indexes files (it has the file tools); without, large files are cut as before and the methods fail with `-32000`.
+
+`DocumentInfo` ([document-result.json](protocol/document-result.json)) is `{id, name, format, size, pages?, lines?, chunks, text_tokens, headings, scope, scope_label?, vectors, added, in_conversation}`: `format` is `pdf`, `markdown`, `code` or `text`; `chunks` the passages it was cut into; `text_tokens` about what the whole text would cost; `scope` where it is kept: `conversation` (deleted with it), `project` (`scope_label` names the project) or `global`; `vectors` that meaning search is ready for it (until then search matches words); `added` RFC 3339. `DocumentList` is `{documents, enabled, off?, meaning}`: this conversation's first, then the project's and global ones, newest first within each; `meaning` that the local model is loaded. `document` in the params is a document's id or name. The methods act as the user, never wait for a turn, and need no approval.
+
+```text
+> {"jsonrpc":"2.0","id":11,"method":"documents/keep","params":{"document":"NIST.SP.800-53r5.pdf","to":"project"}}
+< {"jsonrpc":"2.0","id":11,"result":{"document":{"id":"d3fa2c1b0","name":"NIST.SP.800-53r5.pdf","format":"pdf","size":6073678,"pages":492,"chunks":795,"text_tokens":418110,"headings":357,"scope":"project","scope_label":"app","vectors":true,"added":"2026-11-29T17:10:00+01:00","in_conversation":false}}}
+```
+
+The JSON Schemas are `document-*.json` in [protocol/](protocol/): `document-list`, `document-params` (`documents/forget`), `document-keep-params` and `document-result`.
 
 ## Workspaces
 
@@ -307,6 +323,8 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
+| `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |
+| `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message` |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).

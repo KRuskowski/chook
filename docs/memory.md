@@ -7,6 +7,8 @@ chook remembers things between conversations in two ways:
 
 The memory stays on your computer: the facts are kept in chook's data folder, and finding them by meaning works with a small model that runs on your computer too (see [Finding facts by meaning](#finding-facts-by-meaning)). Facts reach your provider only as part of a conversation, like everything else the model reads.
 
+Large text files and PDFs you attach are kept apart from the memory, in a document store of their own that uses the same local model for search by meaning: see [documents.md](documents.md).
+
 Both are on by default whenever chook works with your files (not in a plain `--chat`). `/memory` in the chat shows what is kept; `--no-memory` starts a session without either.
 
 ## Instruction files

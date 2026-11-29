@@ -2077,7 +2077,7 @@ pub(super) fn write_raw(
 /// meaning 0.7 and words 0.3 (on a German and English fixture this beat
 /// reciprocal-rank fusion and other weights; see docs/memory.md). Best
 /// first, at most `limit`.
-pub(super) fn fuse(
+pub(crate) fn fuse(
   vector: &[SearchHit],
   text: &[SearchHit],
   limit: usize,
