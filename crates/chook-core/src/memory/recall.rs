@@ -80,12 +80,19 @@ pub struct Recalled {
   pub via: Via,
   /// Why it was included, for the model and the user.
   pub reasons: Vec<String>,
+  /// The words of the fact (lower case, as they appear in its name,
+  /// description or body) that matched the query's words, so a client
+  /// can highlight them; empty for a fact found otherwise.
+  pub matched: Vec<String>,
 }
 
 const STOP_WORDS: &[&str] = &[
   "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from",
   "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to",
   "was", "we", "what", "when", "where", "which", "who", "why", "with", "you",
+  "can", "could", "may", "might", "should", "would", "will", "shall", "must",
+  "my", "me", "your", "our", "us", "its", "into", "there", "these", "those",
+  "have", "has", "had", "been", "did", "am", "if", "so", "any", "some",
   // German.
   "der", "die", "das", "und", "ist", "ein", "eine", "einen", "einem", "einer",
   "eines", "den", "dem", "des", "für", "mit", "von", "zu", "zum", "zur", "im",
@@ -93,13 +100,46 @@ const STOP_WORDS: &[&str] = &[
   "ich", "du", "sie", "er", "es", "wer", "wo", "wann", "warum", "oder", "aber",
   "auch", "noch", "nur", "so", "dass", "als", "am", "bis", "nach", "über",
   "um", "sind", "hat", "haben", "kann", "soll", "darf", "muss", "man", "sich",
-  "mich", "mir", "mein", "meine", "welche",
+  "mich", "mir", "mein", "meine", "welche", "dürfen", "können", "sollen",
+  "müssen", "sein", "ihr", "uns", "dies", "diese", "dieser", "wenn", "was",
 ];
 
-/// The words of a query, lower case, without stop words and repeats; words
-/// of three or more letters also match longer words (`land` → `landlock`).
-pub fn query_terms(query: &str) -> Vec<Term> {
-  let mut out: Vec<Term> = Vec::new();
+/// Endings stripped from a word to find its stem, English and German,
+/// longest first. A stem keeps at least [`MIN_STEM`] letters.
+const ENDINGS: &[&str] = &[
+  "ationen", "ations", "ungen", "heiten", "keiten", "ation", "ingen", "ings",
+  "lich", "heit", "keit", "ung", "ing", "ies", "ers", "ern", "est", "ed", "es",
+  "en", "er", "em", "ly", "e", "s", "n",
+];
+const MIN_STEM: usize = 4;
+
+/// A word's stem: the word without a common English or German ending
+/// (`rotated` → `rotat`, `starten` → `start`, `sicherungen` → `sicher`).
+/// Short words stay as they are.
+pub fn stem(word: &str) -> String {
+  let n = word.chars().count();
+  for ending in ENDINGS {
+    if let Some(base) = word.strip_suffix(ending)
+      && base.chars().count() >= MIN_STEM
+      && n > MIN_STEM + 1
+    {
+      return base.to_string();
+    }
+  }
+  word.to_string()
+}
+
+/// A word of a query: as typed (lower case) and its stem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryWord {
+  pub text: String,
+  pub stem: String,
+}
+
+/// The words of a query, lower case, without stop words and repeats, at
+/// most 16.
+pub fn query_words(query: &str) -> Vec<QueryWord> {
+  let mut out: Vec<QueryWord> = Vec::new();
   for word in query
     .split(|c: char| !c.is_alphanumeric())
     .filter(|w| !w.is_empty())
@@ -109,10 +149,35 @@ pub fn query_terms(query: &str) -> Vec<Term> {
     {
       continue;
     }
-    let prefix = word.chars().count() >= 3;
-    out.push(Term { text: word, prefix });
+    let stem = stem(&word);
+    out.push(QueryWord { text: word, stem });
     if out.len() == 16 {
       break;
+    }
+  }
+  out
+}
+
+/// The search terms of a query: every word (words of three or more
+/// letters also match longer words, `land` → `landlock`), its stem when
+/// that is shorter (`rotated` → `rotat`, matching `rotation`), and for
+/// words of five or more letters the compounds that end with them
+/// (`start` → `neustart`).
+pub fn query_terms(query: &str) -> Vec<Term> {
+  let mut out: Vec<Term> = Vec::new();
+  for w in query_words(query) {
+    let n = w.text.chars().count();
+    out.push(Term {
+      text: w.text.clone(),
+      prefix: n >= 3,
+      suffix: n >= 5,
+    });
+    if w.stem != w.text && !out.iter().any(|t| t.text == w.stem) {
+      out.push(Term {
+        text: w.stem.clone(),
+        prefix: true,
+        suffix: w.stem.chars().count() >= 5,
+      });
     }
   }
   out
@@ -264,6 +329,7 @@ impl Memory {
       })
       .collect();
     let terms = query_terms(&words.join(" "));
+    let qwords = query_words(&words.join(" "));
 
     let mut found: HashMap<FactId, Candidate> = HashMap::new();
     let mut rows: HashMap<FactId, FactRow> = HashMap::new();
@@ -307,6 +373,7 @@ impl Memory {
             score,
             via: Via::Top,
             reasons,
+            matched: Vec::new(),
           })
         })
         .collect();
@@ -315,6 +382,7 @@ impl Memory {
     // 1. Full-text hits, fused with the facts closest in meaning when
     // there are vectors.
     let hits = self.store.search(&terms, &ids, false, CANDIDATES)?;
+    let (hits, lexical) = self.rerank(hits, &qwords)?;
     let close = self.meaning_hits(query, &ids)?;
     let text_ids: std::collections::HashSet<FactId> =
       hits.iter().map(|h| h.id).collect();
@@ -332,7 +400,7 @@ impl Memory {
       }
       let mut reasons = Vec::new();
       if text_ids.contains(&hit.id) {
-        reasons.push(match_reason(&rows[&hit.id], &terms));
+        reasons.push(match_reason(lexical.get(&hit.id)));
       }
       if close_ids.contains(&hit.id) {
         reasons.push("similar in meaning".to_string());
@@ -444,11 +512,16 @@ impl Memory {
       if let Some(q) = quality_reason(&row, now) {
         c.reasons.push(q);
       }
+      let matched = lexical
+        .get(&id)
+        .map(|l| l.tokens.clone())
+        .unwrap_or_default();
       out.push(Recalled {
         fact: self.to_fact(row)?,
         score,
         via: c.via,
         reasons: c.reasons,
+        matched,
       });
     }
     Ok(out)
@@ -486,38 +559,166 @@ impl Memory {
   }
 }
 
-/// `matches "landlock" in name, body`.
-fn match_reason(row: &FactRow, terms: &[Term]) -> String {
+/// How well a fact's words match the query's words (see
+/// [`Memory::rerank`]).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Lexical {
+  /// The share of the query's words found, each counted 1 for the word
+  /// itself, less for its stem or a longer word (see [`word_match`]).
+  pub coverage: f64,
+  /// The same for the name alone.
+  pub name: f64,
+  /// The share of neighbouring query words that stand next to each other
+  /// in the fact too.
+  pub phrase: f64,
+  /// The fact's words that matched, in order of the query's words.
+  pub tokens: Vec<String>,
+  /// The query words found, with the fields they were found in.
+  pub found: Vec<(String, Vec<&'static str>)>,
+}
+
+/// How well `token`, a word of a fact, matches the query word `w`: 1 for
+/// the word itself, 0.8 for its stem or a word up to three letters
+/// longer that begins with the word or its stem (`rotated` and
+/// `rotation`), 0.5 for a still longer one (`work` and `workstation`),
+/// 0.6 for a compound that ends with it (`start` and `neustart`), else
+/// 0.
+pub(super) fn word_match(w: &QueryWord, token: &str) -> f64 {
+  if token == w.text {
+    return 1.0;
+  }
+  let n = w.text.chars().count();
+  let stem_n = w.stem.chars().count();
+  if token == w.stem {
+    return 0.8;
+  }
+  if (n >= 3 && token.starts_with(&w.text))
+    || (stem_n >= MIN_STEM && token.starts_with(&w.stem))
+  {
+    // A much longer word says less: `work` in `workstation`.
+    let extra = token.chars().count().saturating_sub(n.max(stem_n));
+    return if extra <= 3 { 0.8 } else { 0.5 };
+  }
+  let tail = |t: &str, len: usize| {
+    len >= 5 && token.len() >= t.len() + 3 && token.ends_with(t)
+  };
+  if tail(&w.text, n) || tail(&w.stem, stem_n) {
+    return 0.6;
+  }
+  0.0
+}
+
+fn tokens(text: &str) -> Vec<String> {
+  text
+    .split(|c: char| !c.is_alphanumeric())
+    .filter(|w| !w.is_empty())
+    .map(str::to_lowercase)
+    .collect()
+}
+
+/// Matches the query's words against a fact's name, description and
+/// body.
+pub(super) fn lexical(row: &FactRow, words: &[QueryWord]) -> Lexical {
   let fields = [
-    ("name", row.name.replace('-', " ").to_lowercase()),
-    ("description", row.description.to_lowercase()),
-    ("body", row.body.to_lowercase()),
+    ("name", tokens(&row.name)),
+    ("description", tokens(&row.description)),
+    ("body", tokens(&row.body)),
   ];
-  let mut parts = Vec::new();
-  for term in terms {
-    let found: Vec<&str> = fields
-      .iter()
-      .filter(|(_, text)| contains_word(text, &term.text, term.prefix))
-      .map(|(name, _)| *name)
-      .collect();
-    if !found.is_empty() {
-      parts.push(format!("\"{}\" in {}", term.text, found.join(", ")));
+  let mut out = Lexical::default();
+  if words.is_empty() {
+    return out;
+  }
+  // Per query word: the best match and where (field, position).
+  let mut at: Vec<Vec<(usize, usize)>> = vec![Vec::new(); words.len()];
+  let (mut total, mut name) = (0.0, 0.0);
+  for (i, w) in words.iter().enumerate() {
+    let mut best = 0.0f64;
+    let mut in_fields = Vec::new();
+    for (f, (field, toks)) in fields.iter().enumerate() {
+      let mut here = 0.0f64;
+      for (p, t) in toks.iter().enumerate() {
+        let m = word_match(w, t);
+        if m > 0.0 {
+          here = here.max(m);
+          at[i].push((f, p));
+          if !out.tokens.contains(t) {
+            out.tokens.push(t.clone());
+          }
+        }
+      }
+      if here > 0.0 {
+        in_fields.push(*field);
+        if f == 0 {
+          name += here;
+        }
+      }
+      best = best.max(here);
     }
-    if parts.len() == 3 {
-      break;
+    total += best;
+    if !in_fields.is_empty() {
+      out.found.push((w.text.clone(), in_fields));
     }
   }
+  let n = words.len() as f64;
+  out.coverage = total / n;
+  out.name = name / n;
+  if words.len() > 1 {
+    let pairs = (0..words.len() - 1)
+      .filter(|&i| at[i].iter().any(|&(f, p)| at[i + 1].contains(&(f, p + 1))))
+      .count();
+    out.phrase = pairs as f64 / (n - 1.0);
+  }
+  out
+}
+
+impl Memory {
+  /// Orders the full-text hits by how well they match: the BM25 score
+  /// (relative to the best hit) weighed with how many of the query's
+  /// words the fact has ([`Lexical::coverage`]: a fact with every word
+  /// beats one with a single rare word), lifted when the words are in
+  /// its name or stand together as in the query. Returns the hits, best
+  /// first, with the match of each.
+  pub(super) fn rerank(
+    &self,
+    hits: Vec<SearchHit>,
+    words: &[QueryWord],
+  ) -> Result<(Vec<SearchHit>, HashMap<FactId, Lexical>)> {
+    let best = hits.first().map_or(1.0, |h| h.score).max(f64::EPSILON);
+    let mut out = Vec::with_capacity(hits.len());
+    let mut matches = HashMap::new();
+    for h in hits {
+      let Some(row) = self.store.fact(h.id)? else {
+        continue;
+      };
+      let l = lexical(&row, words);
+      let score = (h.score / best)
+        * (0.3 + 0.7 * l.coverage)
+        * (1.0 + 0.3 * l.name)
+        * (1.0 + 0.2 * l.phrase);
+      out.push(SearchHit { id: h.id, score });
+      matches.insert(h.id, l);
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+    Ok((out, matches))
+  }
+}
+
+/// `matches "landlock" in name, body`.
+fn match_reason(l: Option<&Lexical>) -> String {
+  let parts: Vec<String> = l
+    .map(|l| {
+      l.found
+        .iter()
+        .take(3)
+        .map(|(w, fields)| format!("\"{w}\" in {}", fields.join(", ")))
+        .collect()
+    })
+    .unwrap_or_default();
   if parts.is_empty() {
     "matches the query".to_string()
   } else {
     format!("matches {}", parts.join("; "))
   }
-}
-
-fn contains_word(text: &str, word: &str, prefix: bool) -> bool {
-  text
-    .split(|c: char| !c.is_alphanumeric())
-    .any(|w| w == word || (prefix && w.starts_with(word)))
 }
 
 /// Importance, freshness or frequent use, when they lifted the score.
@@ -545,6 +746,63 @@ mod tests {
     let words: Vec<&str> = t.iter().map(|t| t.text.as_str()).collect();
     assert_eq!(words, ["landlock", "lock", "down", "work"]);
     assert!(t[0].prefix);
+  }
+
+  #[test]
+  fn stems_and_compounds() {
+    assert_eq!(stem("rotated"), "rotat");
+    assert_eq!(stem("starten"), "start");
+    assert_eq!(stem("sicherungen"), "sicher");
+    assert_eq!(stem("keys"), "keys");
+    assert_eq!(stem("work"), "work");
+    let t = query_terms("rotated keys");
+    let words: Vec<(&str, bool, bool)> = t
+      .iter()
+      .map(|t| (t.text.as_str(), t.prefix, t.suffix))
+      .collect();
+    assert_eq!(
+      words,
+      [
+        ("rotated", true, true),
+        ("rotat", true, true),
+        ("keys", true, false)
+      ]
+    );
+    let w = &query_words("starten work")[..];
+    assert_eq!(word_match(&w[0], "starten"), 1.0);
+    assert_eq!(word_match(&w[0], "start"), 0.8);
+    assert_eq!(word_match(&w[0], "neustart"), 0.6);
+    assert_eq!(word_match(&w[1], "workflow"), 0.5);
+    assert_eq!(word_match(&w[1], "works"), 0.8);
+    assert_eq!(word_match(&w[1], "network"), 0.0);
+  }
+
+  #[test]
+  fn coverage_names_and_phrases() {
+    let row = FactRow {
+      id: 1,
+      region: 1,
+      kind: super::super::types::Kind::Note,
+      name: "push-only-to-origin".into(),
+      description: "Push only to origin".into(),
+      body: "Never to the public hosting service".into(),
+      source: "main".into(),
+      importance: 1,
+      created_at: 0,
+      updated_at: 0,
+      last_used_at: None,
+      use_count: 0,
+      superseded_by: None,
+      reminder: None,
+    };
+    let l = lexical(&row, &query_words("push origin hosting nothing"));
+    assert_eq!(l.coverage, 0.75);
+    assert_eq!(l.name, 0.5);
+    assert_eq!(l.phrase, 0.0);
+    assert_eq!(l.tokens, ["push", "origin", "hosting"]);
+    assert_eq!(l.found[2], ("hosting".into(), vec!["body"]));
+    let l = lexical(&row, &query_words("public hosting"));
+    assert_eq!(l.phrase, 1.0);
   }
 
   #[test]

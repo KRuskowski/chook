@@ -247,6 +247,19 @@ pub mod method {
   /// [`crate::MemoryUpdateParams`] → [`crate::MemoryFactResult`]: changes
   /// some fields of a fact (its importance, say).
   pub const MEMORY_UPDATE: &str = "memory/update";
+  /// No params → [`crate::MemoryLayers`]: every layer the session sees
+  /// with its numbers (facts, size, age, vectors), and the state of
+  /// meaning search.
+  pub const MEMORY_LAYERS: &str = "memory/layers";
+  /// [`crate::MemoryMoveParams`] → [`crate::MemoryBulkResult`]: moves one
+  /// or several facts to a layer (dragged to another column, say).
+  pub const MEMORY_MOVE: &str = "memory/move";
+  /// [`crate::MemoryNamesParams`] → [`crate::MemoryBulkResult`]: deletes
+  /// several facts with their links.
+  pub const MEMORY_FORGET_MANY: &str = "memory/forget_many";
+  /// [`crate::MemoryGraphParams`] → [`crate::MemoryGraph`]: how the facts
+  /// link to each other and to the files they are about.
+  pub const MEMORY_GRAPH: &str = "memory/graph";
   /// Every helper workspace of the project, also from earlier sessions
   /// and dropped ones; result: [`crate::WorkspaceList`].
   pub const WORKSPACES_LIST: &str = "workspaces/list";
@@ -1954,6 +1967,10 @@ pub struct MemoryFact {
   pub name: String,
   pub kind: MemoryKind,
   pub region: MemoryRegionKind,
+  /// The id of its layer (see [`MemoryRegion::id`]); `@<layer>/<name>`
+  /// names this fact exactly, wherever a name is taken.
+  #[serde(default)]
+  pub layer: String,
   /// `global`, `project chook`, `workspace chook-fix-readme`, `agent
   /// main`.
   pub region_label: String,
@@ -2028,6 +2045,14 @@ pub struct MemoryRegion {
   pub facts: u64,
   /// The session may save to it.
   pub writable: bool,
+  /// Its id: several layers of a kind may be visible (the projects of a
+  /// workspace, the helpers' agent layers).
+  #[serde(default)]
+  pub id: String,
+  /// A helper's agent layer: the main agent may look at it and move
+  /// notes out of it, not into it.
+  #[serde(default)]
+  pub helper: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2036,6 +2061,9 @@ pub struct MemoryListParams {
   /// Only this region.
   #[serde(default)]
   pub region: Option<MemoryRegionKind>,
+  /// Only this layer (its [`MemoryRegion::id`]).
+  #[serde(default)]
+  pub layer: Option<String>,
   /// Include superseded facts.
   #[serde(default)]
   pub superseded: bool,
@@ -2074,6 +2102,9 @@ pub struct MemoryRecallParams {
   /// At most this many (1 to 50, default 10).
   #[serde(default)]
   pub limit: Option<u32>,
+  /// Only facts of this kind.
+  #[serde(default)]
+  pub kind: Option<MemoryKind>,
 }
 
 /// How a recalled fact was found.
@@ -2102,6 +2133,10 @@ pub struct MemoryRecalled {
   pub via: MemoryVia,
   /// Why it was included, e.g. `matched: landlock`.
   pub reasons: Vec<String>,
+  /// The words of the fact (lower case) that matched the query, to
+  /// highlight; empty for a fact found by meaning or a link alone.
+  #[serde(default)]
+  pub matched: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2189,6 +2224,155 @@ pub struct MemoryUpdateParams {
   /// For a reminder: true marks it done, false opens it again.
   #[serde(default)]
   pub done: Option<bool>,
+}
+
+/// A layer with its numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryLayer {
+  /// As in [`MemoryRegion::id`].
+  pub id: String,
+  pub kind: MemoryRegionKind,
+  /// `global`, `project chook`, `agent docs`.
+  pub label: String,
+  /// The project's or workspace's folder.
+  #[serde(default)]
+  pub path: Option<String>,
+  /// Current facts.
+  pub facts: u64,
+  #[serde(default)]
+  pub superseded: u64,
+  #[serde(default)]
+  pub open_reminders: u64,
+  /// Bytes on disk.
+  #[serde(default)]
+  pub bytes: u64,
+  /// RFC 3339: when the oldest fact was saved.
+  #[serde(default)]
+  pub oldest: Option<String>,
+  /// RFC 3339: when a fact was last changed.
+  #[serde(default)]
+  pub newest: Option<String>,
+  /// Current facts with a vector for meaning search.
+  #[serde(default)]
+  pub vectors: u64,
+  /// Current facts still without one.
+  #[serde(default)]
+  pub missing_vectors: u64,
+  /// The session may save to it and move facts into it.
+  pub writable: bool,
+  /// A helper's agent layer (see [`MemoryRegion::helper`]).
+  #[serde(default)]
+  pub helper: bool,
+}
+
+/// Whether recall also finds facts by meaning.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryMeaning {
+  /// `local` (the model on this computer), `provider` or `off`.
+  pub mode: String,
+  /// The model is loaded and answering.
+  #[serde(default)]
+  pub ready: bool,
+  /// What is going on, for people: `the local model is not downloaded
+  /// yet`, `loading`.
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryLayers {
+  /// In the order of [`MemoryList::regions`].
+  pub layers: Vec<MemoryLayer>,
+  pub meaning: MemoryMeaning,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryMoveParams {
+  /// The facts: `name`, `region/name` or `@<layer>/name`.
+  pub names: Vec<String>,
+  /// The layer to move them to (its [`MemoryRegion::id`]).
+  #[serde(default)]
+  pub layer: Option<String>,
+  /// Or the session's layer of this kind (when `layer` is not given).
+  #[serde(default)]
+  pub to: Option<MemoryRegionKind>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryNamesParams {
+  /// `name`, `region/name` or `@<layer>/name`.
+  pub names: Vec<String>,
+}
+
+/// A fact a bulk operation could not handle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryFailure {
+  pub name: String,
+  pub error: String,
+}
+
+/// What `memory/move` and `memory/forget_many` did; each fact is handled
+/// on its own, so some may fail while the others go through.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryBulkResult {
+  /// The facts as they are now (moved), or as they were (forgotten).
+  pub done: Vec<MemoryFact>,
+  #[serde(default)]
+  pub failed: Vec<MemoryFailure>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryGraphParams {
+  /// Only this region.
+  #[serde(default)]
+  pub region: Option<MemoryRegionKind>,
+  /// At most this many facts (default 200, at most 1000); the most
+  /// connected and important stay.
+  #[serde(default)]
+  pub limit: Option<u32>,
+}
+
+/// A node of the graph: a fact, or a file, tool or topic facts are about.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryGraphNode {
+  /// `@<layer>/<name>` for a fact; the thing itself otherwise
+  /// (`file:src/agent.rs`, `tool:cargo`).
+  pub key: String,
+  /// The fact's name, or the file's path, the tool's name.
+  pub label: String,
+  /// For a fact.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub fact: Option<MemoryFact>,
+}
+
+/// An edge between two nodes, by their place in [`MemoryGraph::nodes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryGraphEdge {
+  pub from: u32,
+  pub to: u32,
+  /// `relates`, `contradicts`, `part_of`, `supersedes` or `about` (a
+  /// fact to what it is about).
+  pub rel: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryGraph {
+  pub nodes: Vec<MemoryGraphNode>,
+  pub edges: Vec<MemoryGraphEdge>,
+  /// Facts left out to stay within the limit.
+  #[serde(default)]
+  pub left_out: u64,
 }
 
 /// The fact as it is after `memory/promote` or `memory/update`, or as it
@@ -2424,6 +2608,12 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("memory-promote-params.json", one::<MemoryPromoteParams>()),
     ("memory-update-params.json", one::<MemoryUpdateParams>()),
     ("memory-fact-result.json", one::<MemoryFactResult>()),
+    ("memory-layers.json", one::<MemoryLayers>()),
+    ("memory-move-params.json", one::<MemoryMoveParams>()),
+    ("memory-names-params.json", one::<MemoryNamesParams>()),
+    ("memory-bulk-result.json", one::<MemoryBulkResult>()),
+    ("memory-graph-params.json", one::<MemoryGraphParams>()),
+    ("memory-graph.json", one::<MemoryGraph>()),
     ("workspace-list.json", one::<WorkspaceList>()),
     ("workspace-info.json", one::<WorkspaceInfo>()),
     ("workspace-params.json", one::<WorkspaceParams>()),

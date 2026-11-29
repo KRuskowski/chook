@@ -1,16 +1,20 @@
 //! `/memory`: what chook remembers, in the footer's list like `/model`
 //! and `/permissions`. Open reminders come first; then browse the facts
-//! by layer, search them (recall, with the reasons each fact was found),
-//! look at one fact with its links, and forget it, move it to the project
-//! or to global, change its importance, or mark a reminder done. Everything goes through the engine's `memory_*` methods, the
-//! same ones `chook serve` offers as `memory/*`.
+//! by layer (the agent's own, the workspace, the projects, global, and
+//! the helpers' agent layers, each on its own), search them (recall,
+//! with the reasons each fact was found), look at one fact with its
+//! links, and forget it, move it to another layer, change its
+//! importance, or mark a reminder done. `/memory search WORDS` and
+//! `/memory reminders` go straight there. Everything goes through the
+//! engine's `memory_*` methods, the same ones `chook serve` offers as
+//! `memory/*`.
 
 use anstyle::{Effects, Style};
 use anyhow::Result;
 use chook_core::engine::Engine;
 use chook_protocol::{
-  MemoryFact, MemoryFactDetails, MemoryListParams, MemoryRecallParams,
-  MemoryRegion, MemoryRegionKind, MemoryUpdateParams,
+  MemoryFact, MemoryFactDetails, MemoryListParams, MemoryMoveParams,
+  MemoryRecallParams, MemoryRegion, MemoryRegionKind, MemoryUpdateParams,
 };
 
 use crate::chat::stdout_colors;
@@ -32,7 +36,10 @@ pub type Pick<'a> = dyn FnMut(Picker) -> Option<Result<Option<String>>> + 'a;
 enum View {
   Regions,
   Reminders,
-  Region(MemoryRegionKind),
+  /// One layer, by its id.
+  Region(String),
+  /// Asks for the words to search.
+  Ask,
   Search(String),
   Fact {
     name: String,
@@ -48,10 +55,7 @@ pub fn run(engine: &Engine, words: Option<String>, pick: Option<&mut Pick>) {
   let Some(pick) = pick else {
     return print_plain(engine, words.as_deref());
   };
-  let mut view = match words {
-    Some(w) => View::Search(w),
-    None => View::Regions,
-  };
+  let mut view = start_view(words);
   loop {
     let next = match step(engine, view, pick) {
       Ok(Some(next)) => next,
@@ -65,12 +69,30 @@ pub fn run(engine: &Engine, words: Option<String>, pick: Option<&mut Pick>) {
   }
 }
 
+/// Where `/memory [WORDS]` starts: `search WORDS` (or just `search`)
+/// and `reminders` are shortcuts, other words a search.
+fn start_view(words: Option<String>) -> View {
+  let Some(words) = words.filter(|w| !w.trim().is_empty()) else {
+    return View::Regions;
+  };
+  let words = words.trim();
+  if words == "reminders" {
+    return View::Reminders;
+  }
+  match words.strip_prefix("search") {
+    Some("") => View::Ask,
+    Some(rest) if rest.starts_with(' ') => View::Search(rest.trim().into()),
+    _ => View::Search(words.into()),
+  }
+}
+
 /// One screen of the dialog; the next one, or `None` to close.
 fn step(engine: &Engine, view: View, pick: &mut Pick) -> Result<Option<View>> {
   match view {
     View::Regions => regions(engine, pick),
     View::Reminders => reminders(engine, pick),
-    View::Region(kind) => region(engine, kind, pick),
+    View::Region(id) => region(engine, &id, pick),
+    View::Ask => ask_search(pick),
     View::Search(query) => search(engine, query, pick),
     View::Fact {
       name,
@@ -142,12 +164,12 @@ fn regions(engine: &Engine, pick: &mut Pick) -> Result<Option<View>> {
       .regions
       .iter()
       .find(|r| region_id(r) == id)
-      .map(|r| View::Region(r.kind)),
+      .map(|r| View::Region(r.id.clone())),
   )
 }
 
 fn region_id(r: &MemoryRegion) -> String {
-  format!("region:{}", r.label)
+  format!("region:{}", r.id)
 }
 
 fn region_item(r: &MemoryRegion) -> Item {
@@ -155,7 +177,13 @@ fn region_item(r: &MemoryRegion) -> Item {
     "{} fact{}{}",
     r.facts,
     if r.facts == 1 { "" } else { "s" },
-    if r.writable { "" } else { " · read-only here" }
+    if r.helper {
+      " · a helper's own notes: look, move them out"
+    } else if r.writable {
+      ""
+    } else {
+      " · read-only here"
+    }
   );
   Item::new(&r.label, &about).with_id(&region_id(r))
 }
@@ -222,28 +250,29 @@ fn fact_item(f: &MemoryFact, region: bool) -> Item {
     .with_search(&f.description)
 }
 
-/// `region/name`: unique even when a name is in several regions.
+/// `@<layer>/name`: unique even when a name is in several layers of a
+/// kind (`region/name` from older engines).
 fn fact_ref(f: &MemoryFact) -> String {
+  if !f.layer.is_empty() {
+    return format!("@{}/{}", f.layer, f.name);
+  }
   let kind = format!("{:?}", f.region).to_lowercase();
   format!("{kind}/{}", f.name)
 }
 
-/// The facts of one region.
-fn region(
-  engine: &Engine,
-  kind: MemoryRegionKind,
-  pick: &mut Pick,
-) -> Result<Option<View>> {
+/// The facts of one layer.
+fn region(engine: &Engine, id: &str, pick: &mut Pick) -> Result<Option<View>> {
   let list = engine.memory_list(MemoryListParams {
-    region: Some(kind),
+    region: None,
+    layer: Some(id.to_string()),
     superseded: true,
   })?;
   let label = list
     .regions
     .iter()
-    .find(|r| r.kind == kind)
+    .find(|r| r.id == id)
     .map(|r| r.label.clone())
-    .unwrap_or_else(|| format!("{kind:?}").to_lowercase());
+    .unwrap_or_else(|| "this layer".into());
   if list.facts.is_empty() {
     note(&format!("nothing remembered in {label} yet"));
     return Ok(Some(View::Regions));
@@ -256,10 +285,10 @@ fn region(
   picker.set_items(items);
   picker.current = None;
   Ok(Some(match chosen(pick(picker))? {
-    Some(id) => View::Fact {
-      name: id,
+    Some(fact) => View::Fact {
+      name: fact,
       reasons: Vec::new(),
-      back: Box::new(View::Region(kind)),
+      back: Box::new(View::Region(id.to_string())),
     },
     None => View::Regions,
   }))
@@ -275,6 +304,7 @@ fn search(
     query: query.clone(),
     region: None,
     limit: Some(RECALL_LIMIT),
+    kind: None,
   })?;
   if found.results.is_empty() {
     note(&format!("nothing in the memory matches “{query}”"));
@@ -321,15 +351,31 @@ fn fact(
   print_details(&d, reasons);
   let list = engine.memory_list(MemoryListParams {
     region: Some(MemoryRegionKind::Agent),
+    layer: None,
     superseded: false,
   })?;
-  let writable = |kind: MemoryRegionKind| {
-    list.regions.iter().any(|r| r.kind == kind && r.writable)
-  };
   let f = &d.fact;
+  // A helper's notes can be moved out and forgotten, not changed.
+  let own = list.regions.iter().find(|r| r.id == f.layer);
+  let changeable = own.is_none_or(|r| r.writable || r.helper);
+  let helper = own.is_some_and(|r| r.helper);
+  // The layers it can move to: writable, the first of each kind (the
+  // session's own), not the one it is in.
+  let mut targets: Vec<&MemoryRegion> = Vec::new();
+  for r in &list.regions {
+    if r.writable
+      && !r.helper
+      && r.id != f.layer
+      && !targets.iter().any(|t| t.kind == r.kind)
+    {
+      targets.push(r);
+    }
+  }
   let mut items = Vec::new();
-  if writable(f.region) {
-    if let Some(r) = &f.reminder {
+  if changeable {
+    if let Some(r) = &f.reminder
+      && !helper
+    {
       if r.done.is_none() {
         items.push(Item::new("done", "mark it done").with_id("done:true"));
       } else {
@@ -340,22 +386,29 @@ fn fact(
     }
     items
       .push(Item::new("forget", "delete it with its links").with_id("forget"));
-    for (to, about) in [
-      (MemoryRegionKind::Project, "keep it for this project"),
-      (MemoryRegionKind::Global, "keep it for every project"),
-    ] {
-      if to != f.region && writable(to) {
-        let id = format!("promote:{to:?}").to_lowercase();
-        let name = format!("move to {to:?}").to_lowercase();
-        items.push(Item::new(&name, about).with_id(&id));
-      }
+    for t in &targets {
+      let about = match t.kind {
+        MemoryRegionKind::Global => "keep it for every project",
+        MemoryRegionKind::Project => "keep it for this project",
+        MemoryRegionKind::Workspace => "keep it for this workspace",
+        MemoryRegionKind::Agent => "keep it for this agent only",
+      };
+      items.push(
+        Item::new(&format!("move to {}", t.label), about)
+          .with_id(&format!("move:{}", t.id)),
+      );
     }
-    for (level, about) in [
-      (0, "trivia"),
-      (1, "normal"),
-      (2, "important"),
-      (3, "must never be forgotten"),
-    ] {
+    let levels: &[(u8, &str)] = if helper {
+      &[]
+    } else {
+      &[
+        (0, "trivia"),
+        (1, "normal"),
+        (2, "important"),
+        (3, "must never be forgotten"),
+      ]
+    };
+    for &(level, about) in levels {
       let mark = if level == f.importance { " (now)" } else { "" };
       items.push(
         Item::new(&format!("importance {level}"), &format!("{about}{mark}"))
@@ -397,19 +450,23 @@ fn fact(
         }
       }
     }
-    promote if promote.starts_with("promote:") => {
-      let to = if promote.ends_with("global") {
-        MemoryRegionKind::Global
-      } else {
-        MemoryRegionKind::Project
+    to if to.starts_with("move:") => {
+      let moved = engine.memory_move(MemoryMoveParams {
+        names: vec![reference.clone()],
+        layer: Some(to.trim_start_matches("move:").to_string()),
+        to: None,
+      })?;
+      if let Some((_, why)) = moved.failed.first().map(|e| (&e.name, &e.error))
+      {
+        warn(why);
+        return Ok(Some(again(back)));
+      }
+      let Some(moved) = moved.done.first() else {
+        return Ok(Some(back));
       };
-      let moved = engine.memory_promote(&reference, to)?;
-      note(&format!(
-        "moved [{}] to {}",
-        f.name, moved.fact.region_label
-      ));
+      note(&format!("moved [{}] to {}", f.name, moved.region_label));
       Ok(Some(View::Fact {
-        name: fact_ref(&moved.fact),
+        name: fact_ref(moved),
         reasons: reasons.to_vec(),
         back: Box::new(back),
       }))
@@ -534,12 +591,28 @@ fn print_details(d: &MemoryFactDetails, reasons: &[String]) {
 /// plain lines.
 fn print_plain(engine: &Engine, words: Option<&str>) {
   let result: Result<()> = (|| {
-    match words {
+    let words = match start_view(words.map(str::to_string)) {
+      View::Search(query) => Some(query),
+      View::Reminders => {
+        let list = engine.memory_list(MemoryListParams::default())?;
+        if list.reminders.is_empty() {
+          note("no open reminders");
+        }
+        for f in &list.reminders {
+          let item = fact_item(f, true);
+          ui::print_text(&format!("{}  {}", item.name, item.about), "    ");
+        }
+        return Ok(());
+      }
+      _ => None,
+    };
+    match words.as_deref() {
       Some(query) => {
         let found = engine.memory_recall(MemoryRecallParams {
           query: query.to_string(),
           region: None,
           limit: Some(RECALL_LIMIT),
+          kind: None,
         })?;
         if found.results.is_empty() {
           note(&format!("nothing in the memory matches “{query}”"));
@@ -578,7 +651,14 @@ fn print_plain(engine: &Engine, words: Option<&str>) {
             &format!("{} · {}", r.label, region_item(r).about),
             "",
           );
-          for f in list.facts.iter().filter(|f| f.region == r.kind) {
+          let mine = |f: &&MemoryFact| {
+            if f.layer.is_empty() {
+              f.region == r.kind
+            } else {
+              f.layer == r.id
+            }
+          };
+          for f in list.facts.iter().filter(mine) {
             let item = fact_item(f, false);
             ui::print_text(&format!("  {}  {}", item.name, item.about), "    ");
           }
@@ -601,4 +681,40 @@ fn note(text: &str) {
 
 fn warn(text: &str) {
   ui::eline(crate::theme::current().diff_removed, text);
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn shortcuts_after_memory() {
+    let search = |w: &str| match start_view(Some(w.into())) {
+      View::Search(q) => q,
+      _ => "<not a search>".into(),
+    };
+    assert_eq!(search("search landlock rules"), "landlock rules");
+    assert_eq!(search("landlock rules"), "landlock rules");
+    assert_eq!(search("searching"), "searching");
+    assert!(matches!(start_view(Some("search".into())), View::Ask));
+    assert!(matches!(
+      start_view(Some("reminders".into())),
+      View::Reminders
+    ));
+    assert!(matches!(start_view(Some("  ".into())), View::Regions));
+    assert!(matches!(start_view(None), View::Regions));
+  }
+
+  #[test]
+  fn facts_are_named_by_their_layer() {
+    let mut f: MemoryFact = serde_json::from_value(serde_json::json!({
+      "name": "x", "kind": "note", "region": "agent", "region_label":
+      "agent docs", "description": "d", "importance": 1, "source": "docs",
+      "created": "", "updated": "", "layer": "2a"
+    }))
+    .unwrap();
+    assert_eq!(fact_ref(&f), "@2a/x");
+    f.layer.clear();
+    assert_eq!(fact_ref(&f), "agent/x");
+  }
 }

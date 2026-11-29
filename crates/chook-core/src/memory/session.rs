@@ -103,6 +103,9 @@ pub struct SessionMemory {
   wake: Arc<(Mutex<bool>, Condvar)>,
   /// Reminders that came up in this session already.
   fired: Fired,
+  /// The local model is being downloaded for this session (said once,
+  /// under the banner).
+  fetching: Mutex<bool>,
 }
 
 impl SessionMemory {
@@ -126,6 +129,7 @@ impl SessionMemory {
       embedder: Mutex::new(None),
       wake: Arc::new((Mutex::new(false), Condvar::new())),
       fired: Fired::default(),
+      fetching: Mutex::new(false),
     }
   }
 
@@ -231,6 +235,21 @@ impl SessionMemory {
   /// missing), or uses `provider` for `embeddings = { provider = .. }`,
   /// and starts the thread that gives facts without a vector one.
   pub fn start(&self, download: bool, provider: Option<Arc<dyn Embedder>>) {
+    let fetch = if download {
+      embed::Fetch::Direct
+    } else {
+      embed::Fetch::Never
+    };
+    self.start_with(fetch, provider);
+  }
+
+  /// [`SessionMemory::start`], getting a missing local model by `fetch`
+  /// (in the background: the session never waits for it).
+  pub fn start_with(
+    &self,
+    fetch: embed::Fetch,
+    provider: Option<Arc<dyn Embedder>>,
+  ) {
     let (Some(memory), Some(dir)) = (&self.memory, &self.dir) else {
       return;
     };
@@ -239,10 +258,13 @@ impl SessionMemory {
       (Embeddings::Provider { .. }, Some(p)) => p,
       (Embeddings::Provider { .. }, None) => return,
       (Embeddings::Local, _) => {
-        let local = Arc::new(embed::LocalEmbedder::new(
+        if !embed::model_present(dir, &embed::LOCAL_MODEL) && fetch.possible() {
+          *self.fetching.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+        let local = Arc::new(embed::LocalEmbedder::with_fetch(
           dir,
           embed::LOCAL_MODEL,
-          download,
+          fetch,
         ));
         let wake = Arc::clone(&self.wake);
         local.start(move || wake_up(&wake));
@@ -287,6 +309,36 @@ impl SessionMemory {
       .as_ref()
       .map(|e| e.take_usage())
       .unwrap_or_default()
+  }
+
+  /// Whether recall finds facts by meaning too: the mode (`local`,
+  /// `provider`, `off`), whether the model answers now, and a note for
+  /// people when it does not.
+  pub fn meaning(&self) -> (&'static str, bool, Option<String>) {
+    let ready = self
+      .embedder
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .as_ref()
+      .is_some_and(|e| e.ready());
+    match &self.embeddings {
+      Embeddings::Off => (
+        "off",
+        false,
+        Some("switched off ([memory] embeddings = \"off\")".into()),
+      ),
+      Embeddings::Provider { .. } => ("provider", ready, None),
+      Embeddings::Local => {
+        let note = match &self.dir {
+          _ if ready => None,
+          Some(dir) if !embed::model_present(dir, &embed::LOCAL_MODEL) => {
+            Some("the local model is not downloaded yet".into())
+          }
+          _ => Some("the local model is loading".into()),
+        };
+        ("local", ready, note)
+      }
+    }
   }
 
   /// Tells the background thread that facts changed.
@@ -424,6 +476,11 @@ impl SessionMemory {
         self.instruction_files.join(", ")
       ));
     }
+    if std::mem::take(
+      &mut *self.fetching.lock().unwrap_or_else(|e| e.into_inner()),
+    ) {
+      parts.push(fetch_notice());
+    }
     (!parts.is_empty()).then(|| parts.join(" · "))
   }
 
@@ -448,6 +505,16 @@ impl SessionMemory {
       self.project.iter().cloned().collect(),
     )
   }
+}
+
+/// Said once, the first time a session gets the local model.
+pub fn fetch_notice() -> String {
+  format!(
+    "meaning search: getting the local model once ({} MB, in the \
+     background; nothing is sent; [memory] embeddings = \"off\" declines \
+     it)",
+    embed::LOCAL_MODEL.total_bytes().div_ceil(1_000_000)
+  )
 }
 
 fn wake_up(wake: &(Mutex<bool>, Condvar)) {
@@ -504,6 +571,12 @@ fn fill_forever(
 
 /// The context of a session in `root`, and the source its writes are
 /// recorded under.
+/// The context a session started in `root` (canonical) opens the memory
+/// in: what `chook memory` uses to show the same layers as a chat there.
+pub fn context_for(root: &Path) -> Context {
+  context(root).0
+}
+
 fn context(root: &Path) -> (Context, String) {
   let helper = crate::helpers::is_helper();
   let named = std::env::var(WORKSPACE_ENV)
@@ -705,5 +778,39 @@ mod tests {
     assert!(m.prompt(true).is_empty() && m.definitions(true).is_empty());
     assert_eq!(m.off.as_deref(), Some("--no-memory"));
     assert_eq!(m.note(), None);
+  }
+
+  #[test]
+  fn getting_the_model_is_said_once_and_only_when_it_can_be_had() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = canonical(tmp.path());
+    let root = base.join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let data = base.join("data");
+    let local = MemorySettings {
+      embeddings: Embeddings::Local,
+      ..settings()
+    };
+    let open =
+      || SessionMemory::open_in(&local, Some(&base), &root, &root, &data);
+    // It cannot be had: nothing said.
+    let m = open();
+    m.start_with(embed::Fetch::Never, None);
+    assert!(m.note().is_none_or(|n| !n.contains("meaning search")));
+    // Fetched elsewhere (here: never arrives, as no one fetches it).
+    let m = open();
+    m.start_with(embed::Fetch::Via(Arc::new(|| Ok(()))), None);
+    let note = m.note().unwrap();
+    assert!(note.contains("getting the local model once"), "{note}");
+    assert!(note.contains("embeddings = \"off\" declines it"), "{note}");
+    assert!(m.note().is_none_or(|n| !n.contains("meaning search")));
+    // Switched off: no download at all.
+    let off = MemorySettings {
+      embeddings: Embeddings::Off,
+      ..settings()
+    };
+    let m = SessionMemory::open_in(&off, Some(&base), &root, &root, &data);
+    m.start_with(embed::Fetch::Direct, None);
+    assert!(m.note().is_none_or(|n| !n.contains("meaning search")));
   }
 }

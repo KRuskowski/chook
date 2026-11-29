@@ -676,6 +676,18 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::MEMORY_UPDATE => with_params!(p::MemoryUpdateParams, |p| {
       ready(engine.memory_update(p).map_err(failed).and_then(value))
     }),
+    method::MEMORY_LAYERS => {
+      ready(engine.memory_layers().map_err(failed).and_then(value))
+    }
+    method::MEMORY_MOVE => with_params!(p::MemoryMoveParams, |p| {
+      ready(engine.memory_move(p).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_FORGET_MANY => with_params!(p::MemoryNamesParams, |p| {
+      ready(engine.memory_forget_many(p).map_err(failed).and_then(value))
+    }),
+    method::MEMORY_GRAPH => with_params!(p::MemoryGraphParams, |p| {
+      ready(engine.memory_graph(p).map_err(failed).and_then(value))
+    }),
     method::HELPERS_EVENTS => with_params!(p::HelperEventsParams, |p| {
       let limit = p.limit.unwrap_or(50) as usize;
       ready(
