@@ -404,6 +404,8 @@ pub struct FileConfig {
   pub helpers: Option<HelpersConfig>,
   pub updates: Option<UpdatesConfig>,
   pub context: Option<ContextConfig>,
+  /// `[mcp]`: MCP servers (see docs/mcp.md).
+  pub mcp: Option<crate::mcp::config::McpConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -793,6 +795,9 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
     }
   }
   validate_permissions(text, file.permissions.as_ref())?;
+  if let Some(mcp) = &file.mcp {
+    crate::mcp::config::validate(mcp)?;
+  }
   if let Some(budget) = file.memory.as_ref().and_then(|m| m.budget)
     && !(1..=MAX_MEMORY_BUDGET).contains(&budget)
   {
@@ -2391,7 +2396,7 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, spawn, merge, exec, memory, net"
+       edit, spawn, merge, exec, memory, mcp, net"
     );
     let e = err("[memory]\nbudget = 0\n");
     assert!(

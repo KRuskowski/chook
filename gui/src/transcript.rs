@@ -782,7 +782,8 @@ impl Transcript {
       | Event::Notice { .. }
       | Event::UpdateAvailable { .. }
       | Event::DocumentIndexing { .. }
-      | Event::DocumentIndexed { .. } => return false,
+      | Event::DocumentIndexed { .. }
+      | Event::McpServer(_) => return false,
     }
     true
   }

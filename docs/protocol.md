@@ -94,6 +94,11 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `documents/list` | none | `DocumentList`: the indexed documents the session can search: the conversation's, the project's, global ones (see [Documents](#documents)) |
 | `documents/keep` | `{document, to?}` | `{document: DocumentInfo}`: keeps a document for `project` (the default) or `global`, or gives it back to the `conversation` |
 | `documents/forget` | `{document}` | `{document: DocumentInfo}`: deletes a document with its index (ask the user first); `document` is how it was |
+| `mcp/list` | none | `McpList`: the session's MCP servers with their state, tools and prompts (see [MCP servers](#mcp-servers)) |
+| `mcp/approve` | `{server}` | Changed; the user approves a server of the project's `.mcp.json` for this project, and it starts. Only on the user's word, after showing its `approval` |
+| `mcp/enable` | `{server, enabled}` | Changed; switches a server off or on in this project (kept for later sessions) |
+| `mcp/restart` | `{server}` | Changed; starts a server again (after a crash, say) |
+| `mcp/prompt` | `{server, prompt, arguments?}` | `{text}`: a server's prompt with its arguments (`{name: value}`), as the text of a message to send; waits for the server |
 | `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
 | `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
 
@@ -300,6 +305,35 @@ How chook keeps a conversation inside the model's window is in [context.md](cont
 - `HistoryCompaction` (in `session/history`) is `{at, summary?, reason, created, tokens_before, tokens_after}`, oldest first; the last one is in force. `messages` always holds the whole conversation.
 - Once a conversation was compacted, the model has two more tools, `search_conversation` and `read_turn`; their lines come as `tool_started` and `tool_finished` like any other.
 
+## MCP servers
+
+The `mcp/*` methods are the terminal's `/mcp` ([mcp.md](mcp.md)): they show the servers and act on them as the user. Without file tools, or without any server configured, `mcp/list` answers with no servers and `unavailable` says why; the other methods fail with `-32000`. Changes of a server's state come as `mcp_server` events with the whole `McpServerInfo`.
+
+| Type | Fields |
+| --- | --- |
+| `McpList` | `servers: [McpServerInfo], problems: [string], unavailable?` |
+| `McpServerInfo` | `name, origin, transport, command, approval?, state, detail?, confinement?, protocol?, enabled, approved, tools: [McpToolInfo], resources, prompts: [McpPromptInfo]` |
+| `McpToolInfo` | `name, model_name, title?, description, read_only` |
+| `McpPromptInfo` | `name, description, arguments: [{name, description, required}]` |
+
+- `origin` is `user` (the user's config) or `project` (the project's `.mcp.json`); `transport` is `stdio` or `http`; `command` the exact command line or the address.
+- `state` is `needs_approval` (a project server not approved for this definition: it does not run), `off` (switched off; `detail` says where), `starting`, `ready` (its tools are offered; `detail` is its name and version) or `failed` (`detail` says why, with its last stderr line).
+- `approval`, for project servers: what approving lets it do (the command, the folder, the environment variables it would get from the user's), for a dialog. A changed `.mcp.json` makes a server `needs_approval` again.
+- `confinement` says how a running server is fenced in (`Landlock (ABI 7): ...`, `not confined (...)`); `protocol` the MCP version it speaks.
+- `model_name` is the name the model calls a tool by, and so the `tool` of its `tool_started` and `tool_finished` events (`mcp__github__get_issue`); the title of a finished line is `<server> · <tool> {arguments}`. `read_only` is the server's mark when chook believes it (see [mcp.md](mcp.md#permissions)).
+- Calls of MCP tools that need a yes come as `approval_requested` with `class` `mcp`, `title` `<server> · <tool> {arguments}` and the arguments as `diff`; `session_rule` is `allow mcp:<server>:<tool>`.
+
+The JSON Schemas are `mcp-list.json`, `mcp-server-params.json` (`mcp/approve`, `mcp/restart`), `mcp-enable-params.json`, `mcp-prompt-params.json` and `mcp-prompt-text.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":9,"method":"mcp/list"}
+< {"jsonrpc":"2.0","id":9,"result":{"servers":[{"name":"db","origin":"project","transport":"stdio","command":"uvx mcp-server-sqlite --db-path data/app.db","approval":"runs: uvx mcp-server-sqlite --db-path data/app.db\nproject folder: read","state":"needs_approval","detail":null,"confinement":null,"protocol":null,"enabled":true,"approved":false,"tools":[],"resources":0,"prompts":[]}],"problems":[],"unavailable":null}}
+> {"jsonrpc":"2.0","id":10,"method":"mcp/approve","params":{"server":"db"}}
+< {"jsonrpc":"2.0","id":10,"result":{"notices":[{"kind":"note","text":"approved db for this project; it starts"}]}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"mcp_server","name":"db","state":"starting",...}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"mcp_server","name":"db","state":"ready","detail":"sqlite 0.6.2","protocol":"2025-06-18","tools":[{"name":"read_query","model_name":"mcp__db__read_query",...}],...}}
+```
+
 ## Folders
 
 A session may have several folders ([projects.md](projects.md)): a saved project (`-P NAME`), or folders added with `--add-dir`. Then every path in tool lines and approvals starts with the folder's name (`api/src/main.rs`). `initialize` and `status` carry the folders in `folders` (and the project in `project`).
@@ -361,6 +395,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `update_available` | `version, current, url, note?` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page, `note` a sentence on what happens next, e.g. that it is downloaded and installed at the next start); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |
 | `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message` |
+| `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 
 `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).

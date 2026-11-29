@@ -168,6 +168,21 @@ When the conversation fills the model's context window, chook compacts it: a lin
 
 See [context.md](context.md) for how it works and the settings.
 
+## MCP servers
+
+`/mcp` lists the [MCP servers](mcp.md) of the session in the footer's list: each with its state (ready with its tools, starting, waiting for your approval, off, failed with why), its transport and where it comes from (your config or the project's `.mcp.json`).
+
+```
+ MCP servers · servers
+ › github    ready · 26 tools · stdio · your config
+   tracker   ready · 4 tools · 2 prompts · http · your config
+   db        waits for your approval (Enter) · stdio · project .mcp.json
+```
+
+Enter on a server shows what can be done with it, with its command line (for a project's server, exactly what approving it lets it do) and its fence: `approve`, `off` or `on` for this project, `restart`, and `tools`, which lists its tools by the names the model and the permission rules use (`mcp__github__get_issue`, `mcp:github:get_issue`) and its prompts as the commands that send them: `/mcp:SERVER:PROMPT ARGUMENTS`. `/mcp NAME` goes straight to one server. Without a terminal, `/mcp` prints the list.
+
+A call of an MCP tool shows as a line with the server, the tool and its arguments, then the first line of the result; Ctrl+C stops a call that takes too long and tells the server.
+
 ## Folders
 
 | Command | What it does |

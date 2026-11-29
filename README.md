@@ -16,6 +16,7 @@ An AI assistant that works on your files, in a window or in the terminal, with a
 - **Helper agents.** The model acts as an orchestrator: it plans, hands the work to helpers, each in its own copy of the project (also across several repositories), and reviews what they did. Watch them live, talk to them, then merge or drop their work. See [docs/subagents.md](docs/subagents.md) and [docs/workspaces.md](docs/workspaces.md).
 - **Memory.** `CHOOK.md` instruction files (and the `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Copilot files a project may already have) plus facts the model remembers between conversations, all kept on your computer. See [docs/memory.md](docs/memory.md).
 - **Long sessions.** A meter shows how full the model's context window is. When it fills up, chook cuts old tool outputs down to a line and has the model summarize the older part, and keeps everything it took out searchable on your computer: the model looks details up again, and chook brings back what fits a new question by itself. See [docs/context.md](docs/context.md).
+- **MCP servers.** Plug in Model Context Protocol tool servers (GitHub, an issue tracker, a database, your own) in your config, or from a project's `.mcp.json`, which runs only after you approve it. Their tools are decided by the same permission rules, and on Linux each server runs in a sandbox of its own. See [docs/mcp.md](docs/mcp.md).
 - **Images, PDFs and files.** Attach screenshots, photos, PDFs and text files (`-a`, `@path`, `/screenshot`, or drop and paste them in the desktop app); the model also looks at the images in your project. Images are scaled down and sent without their metadata. See [docs/agent.md](docs/agent.md#images-pdfs-and-files).
 - **A desktop app and a terminal app.** The same engine behind both: saved conversations to resume, `/model` with effort levels and prices, Ctrl+G for your editor, colour themes, and a chicken fact at every start.
 - **Scriptable.** `git diff | chook "review this"` works from the shell. `chook serve --stdio` lets other programs drive it ([docs/protocol.md](docs/protocol.md)).
@@ -57,6 +58,7 @@ chook-gui starts chook in the project folder you choose and talks to it in the b
 - [docs/usage.md](docs/usage.md): the full guide, covering the chat and its keys, working with files, helpers, memory, settings, environment variables and troubleshooting
 - [docs/tui.md](docs/tui.md): the terminal screen and all its keys
 - [docs/context.md](docs/context.md): long conversations: the context meter, compaction and the conversation's archive
+- [docs/mcp.md](docs/mcp.md): MCP servers, their approval and their sandbox
 - [docs/windows.md](docs/windows.md): what differs on Windows
 - [docs/updates.md](docs/updates.md): how chook tells you about new versions, what it sends, and the plans for updating
 - [docs/themes.md](docs/themes.md), [docs/effort.md](docs/effort.md), [docs/architecture.md](docs/architecture.md)

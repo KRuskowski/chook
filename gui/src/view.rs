@@ -117,7 +117,11 @@ pub fn mode_blurb(mode: chook_protocol::Mode) -> &'static str {
 pub fn tool_icon(tool: &str) -> Icon {
   let t = tool.to_ascii_lowercase();
   let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
-  if has(&["read", "view", "cat"]) {
+  // An MCP server's tool (`mcp__<server>__<tool>`), or reading its
+  // resources.
+  if t.starts_with("mcp__") || t.starts_with("mcp_") {
+    Icon::Cpu
+  } else if has(&["read", "view", "cat"]) {
     Icon::FileText
   } else if has(&["write", "edit", "patch", "replace"]) {
     Icon::FilePen

@@ -1,7 +1,7 @@
 //! chook's engine: providers and their clients (OpenAI-compatible and the
 //! Claude Messages API), configuration, the file tools with their
 //! permissions and sandbox, the Landlock lockdown, saved conversations and
-//! the helper-agent supervisor.
+//! the helper-agent supervisor, and the client of MCP servers.
 //!
 //! [`engine::Engine`] runs a session and reports everything it does as
 //! [`chook_protocol::Event`]s. The terminal UI (the `chook` binary) and
@@ -31,6 +31,7 @@ pub mod instruction_sources;
 pub mod keystore;
 pub mod lockdown;
 pub mod login;
+pub mod mcp;
 pub mod memory;
 pub mod models;
 pub mod paths;

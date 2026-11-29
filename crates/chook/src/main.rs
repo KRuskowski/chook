@@ -15,6 +15,7 @@ mod chat;
 mod documents_cmd;
 mod fun;
 mod instructions_cmd;
+mod mcp_dialog;
 mod memory_cli;
 mod memory_dialog;
 mod nvim_theme;
@@ -370,6 +371,13 @@ fn main() -> ExitCode {
   {
     mark_running();
     return supervisor::main();
+  }
+  // The MCP host (see chook_core::mcp::host), also started by chook.
+  if std::env::args_os()
+    .nth(1)
+    .is_some_and(|a| a == chook_core::mcp::host::ARG)
+  {
+    return chook_core::mcp::host::main();
   }
   // `chook __screenshot [--area]`: the desktop app's screenshot button.
   if std::env::args_os()
@@ -1123,6 +1131,37 @@ fn start_tools(
   {
     dim_note("helpers are not kernel-sandboxed on this system");
   }
+  // MCP servers: their host is started now, before the lock (which
+  // forbids starting programs), or runs in this process without one.
+  let mcp = settings
+    .mcp
+    .then(|| {
+      chook_core::mcp::session(file.mcp.as_ref(), &root, Some(&data), true)
+    })
+    .flatten();
+  let mcp_plan = mcp.as_ref().map(|m| {
+    let mut setup = m.host_setup(protected.clone());
+    setup.folders = folders
+      .list
+      .iter()
+      .map(|f| (f.path.clone(), f.writable()))
+      .collect();
+    mcp_plan(setup, lock_planned, warden)
+  });
+  #[cfg(windows)]
+  let mcp_pipes = match &mcp_plan {
+    Some(chook_core::mcp::Plan::Process(p)) if warden => p.pipes(),
+    _ => None,
+  };
+  let configured = file.mcp.as_ref().is_some_and(|m| !m.servers.is_empty())
+    || root.join(chook_core::mcp::config::MCP_JSON).is_file();
+  if !warden
+    && configured
+    && !helpers::is_helper()
+    && let Some(why) = &settings.mcp_off
+  {
+    dim_note(&format!("MCP servers off: {why}"));
+  }
   // Meaning search with a provider's embeddings (opt-in): its key is
   // fetched now, before the lock.
   let (embedder, embed_url) = provider_embedder(&settings, provider, file);
@@ -1164,7 +1203,7 @@ fn start_tools(
     let report = {
       std::fs::create_dir_all(&data)
         .with_context(|| format!("cannot create {}", data.display()))?;
-      let carry = carry(
+      let mut carry = carry(
         file,
         provider,
         piped,
@@ -1172,6 +1211,7 @@ fn start_tools(
         carried_error,
         &settings.memory.sources.user_files,
       );
+      carry.mcp_host = mcp_pipes;
       lockdown::confine(&rules, carry)?
     };
     if warden && let Some(warning) = settings.ignored_warning() {
@@ -1259,19 +1299,52 @@ fn start_tools(
       audit: Some(AuditLog::in_dir(&data)),
     },
   );
-  Ok(
-    Agent::new(
-      sandbox,
-      &settings,
-      lock,
-      helpers,
-      supervisor.map(|(client, _)| client),
-    )
-    .with_memory(memory)
-    .with_instructions(editor)
-    .with_documents(documents)
-    .with_folders(folders),
+  let mut agent = Agent::new(
+    sandbox,
+    &settings,
+    lock,
+    helpers,
+    supervisor.map(|(client, _)| client),
   )
+  .with_memory(memory)
+  .with_instructions(editor)
+  .with_documents(documents)
+  .with_folders(folders);
+  if let (Some(m), Some(plan)) = (mcp, mcp_plan) {
+    // Inside the Windows sandbox: the host the unconfined chook started.
+    #[cfg(windows)]
+    let plan = match chook_core::appcontainer::take_mcp_host() {
+      Some(p) => chook_core::mcp::Plan::Process(p),
+      None => plan,
+    };
+    agent = agent.with_mcp(m, plan);
+  }
+  Ok(agent)
+}
+
+/// How the session's MCP servers are reached: a host process when the
+/// lock goes on (started now, before it), else a host in this process.
+fn mcp_plan(
+  setup: chook_core::mcp::host::Setup,
+  lock_planned: bool,
+  warden: bool,
+) -> chook_core::mcp::Plan {
+  use chook_core::mcp::{Plan, host};
+  // The sandboxed copy on Windows gets the warden's host instead.
+  #[cfg(windows)]
+  if chook_core::appcontainer::inside() {
+    return Plan::None;
+  }
+  if !lock_planned && !warden {
+    return Plan::InProcess(setup);
+  }
+  match host::Process::spawn(&setup) {
+    Ok(p) => Plan::Process(p),
+    Err(e) => {
+      dim_note(&format!("MCP servers cannot start: {e:#}"));
+      Plan::None
+    }
+  }
 }
 
 /// True when the kernel sandbox means starting a sandboxed copy of this
@@ -1349,6 +1422,7 @@ fn carry(
     stdin: piped.map(str::to_string),
     supervisor: supervisor.map(|(client, _)| Arc::clone(client)),
     confinement: supervisor.map(|(_, conf)| *conf),
+    mcp_host: None,
     helpers_error,
     seal,
     read_only,

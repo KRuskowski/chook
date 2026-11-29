@@ -83,6 +83,10 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 
 <p align="center"><img src="docs/context.png" alt="The context popover above the status line: 712k of 1M tokens used, the parts that fill the window with bars, the archive's passages, and Compact now with the line of what it did" width="720"></p>
 
+**MCP servers** ([docs/mcp.md](../docs/mcp.md)) are listed in the app's menu (≡) with what can be done with each: a server of the project's `.mcp.json` that waits for your approval shows "Approve MCP NAME…", which opens a dialog with exactly what it would run and get (the command line, the folder, your environment variables it would receive) before anything starts; a running one can be switched off for the project, an off one on, a failed one restarted. When the session starts with servers waiting for approval, a notification says so. Calls of their tools show as tool cards with a server icon and `server · tool {arguments}`; their questions come on the approval card like every other call. The app keeps the list from `mcp/list` and the `mcp_server` events.
+
+<p align="center"><img src="docs/mcp-approve.png" alt="The app asking whether to run a project's MCP server, with its command line, the environment variable it gets and its access to the project; an MCP tool call in the conversation behind it" width="720"></p>
+
 **Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
 
 ## Packaging
