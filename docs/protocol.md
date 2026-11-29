@@ -47,7 +47,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
 | `session/rename` | `{name}` | `SessionInfo` |
 | `session/history` | none | `{id?, title?, messages: [HistoryMessage]}`: the current conversation message by message, to show a resumed one in full |
-| `turn/send` | `{text}` | `{queued}`; the turn runs in the background, its events end with `turn_finished` |
+| `turn/send` | `{text, attachments?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
 | `approval/answer` | `{id, decision, reason?}` | `{}`; error `-32000` for an id nobody waits for |
@@ -85,7 +85,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too). `approval/answer` also takes `choice`, for a request with `choices` (below).
 
-`ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens.
+`ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know).
 
 `Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the `CHOOK.md` files it got (as shown to the user), `off` why the memory is off.
 
@@ -93,7 +93,25 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
 
-`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error}`; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
+`HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error, attachments?: [Attachment]}`; `attachments` are the files of a question, or those a tool result gave the model; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
+
+### Attachments
+
+`turn/send` takes `attachments`, a list of `AttachmentInput`, each either
+
+- `{"name": "plot.png", "data": "<base64>"}`: the file itself (standard base64 with padding, at most 32 MB before encoding). A client that runs outside the engine's sandbox, such as a desktop app with files from the user's Downloads folder, sends the bytes: the locked engine could not read them.
+- `{"path": "img/plot.png"}`: a file the engine reads itself, relative to the project or absolute. It has to be inside the project; anything else is refused with `-32602` ("send the file's bytes instead").
+
+At most 20 files go with one message. The engine looks at each file's first bytes: images (PNG, JPEG, WebP, GIF) are turned upright, scaled down to at most 1568 pixels on their long edge and about 1.2 megapixels and written again as PNG or JPEG without their metadata (EXIF, GPS, comments); text files (UTF-8) are kept up to 200 KB; PDFs go as documents to the Claude API and as their text to the other providers; anything else is refused with `-32602` before the turn starts. What was made of them is saved with the conversation.
+
+Events and the history carry `Attachment`s ([attachment.json](protocol/attachment.json)): `{name, kind, media_type, size, width?, height?, pages?, lines?, tokens, truncated, note?, thumbnail?, data?}`. `kind` is `image`, `text` or `pdf`; `size` the bytes of the file as attached; `width` and `height` an image's size as the model gets it; `tokens` chook's estimate of the prompt tokens with the session's model; `note` what the user should know (`scaled down from 4000×2250`, a cut text); `thumbnail` a PNG of an image, at most 256 pixels on its long edge, base64; `data` the image as the model gets it, base64 (`media_type` says PNG or JPEG), for a larger view.
+
+- `user_message` has the question's files in `attachments`.
+- `tool_attachments` `{id, attachments}` follows the line of a tool call that gave the model files (`read_file` of an image), so that a client can show them under that line.
+- `turn_finished`'s `usage.attachment_tokens` is the estimate for the attachments of the last request.
+- `capabilities.attachments` in the result of `initialize` says that `turn/send` takes them.
+
+The estimates follow each provider's rules (the Claude API counts 28 × 28 pixel patches, Gemini 258 tokens per tile of up to 768 pixels, OpenAI-style models 85 plus 170 per tile of 512 pixels); `chook_protocol::attach` has them, with the size an image is scaled to, so a client can show the cost of an image before it sends it.
 
 ### Cancelling
 
@@ -226,7 +244,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `type` | Fields | When |
 | --- | --- | --- |
 | `session_started` | `id?, title?, resumed, messages, notes` | at the start, after `session/new` and `session/resume`; `notes` are lines for under the banner (agent status, recap) |
-| `user_message` | `text` | the question went into the conversation |
+| `user_message` | `text, attachments?` | the question went into the conversation, with its files |
 | `request_started` | `model` | a request to the model began (show a spinner) |
 | `tool_preparing` | `name` | the model started writing a tool call |
 | `reasoning_delta` | `text` | a piece of the model's reasoning |
@@ -240,6 +258,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `change_shown` | `title, summary, diff` | a change applied without asking |
 | `approval_requested` | see above | the engine waits for `approval/answer` |
 | `approval_resolved` | `id, decision` | answered (by the client, or by a cancel) |
+| `tool_attachments` | `id, attachments` | the files a tool call gave the model (an image `read_file` read), for showing under its line |
 | `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |

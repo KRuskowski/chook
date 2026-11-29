@@ -35,7 +35,7 @@ The model gets five tools, all working inside the folder (the *root*):
 | Tool | What it does |
 |------|--------------|
 | `list_files` | List files and folders, optionally recursive or filtered by a glob. Honors `.gitignore`; skips `.git`, `target`, `node_modules`. |
-| `read_file` | Read a text file (up to 256 KiB per call, or a range of lines). Binary files are refused. |
+| `read_file` | Read a text file (up to 256 KiB per call, or a range of lines). An image (PNG, JPEG, WebP, GIF) comes back as an image the model looks at, a PDF as its text; other binary files are refused. |
 | `search` | Search file contents with a regular expression. |
 | `write_file` | Create a file or replace its whole content. |
 | `edit_file` | Replace one exact piece of text in a file. |
@@ -60,6 +60,36 @@ Each call shows up as a line that is animated while it runs and then says how it
 ```
 
 When chook's error output is not a terminal (redirected to a file, say), the same calls are logged as plain one-liners instead: `✓ read src/main.rs (lines 1-120)`, `✗ read /etc/passwd: Access denied: …`, `– src/lib.rs: not applied, declined`.
+
+## Images, PDFs and files
+
+You can give the model files along with a question, and it can look at the pictures in the project.
+
+**Attaching.** In the terminal: `chook -a plot.png "what is odd here?"` (repeat `-a` for more files), an image piped in (`grim - | chook "what is this?"`), `@path` in a message (`look at @shot.png and @notes.md`; Tab completes the path), `/attach PATH`, and `/screenshot` (see [tui.md](tui.md#files-and-images)). In the desktop app: the paperclip, dropping files on the window, pasting a picture or copied files with Ctrl+V, and the screenshot button ([gui/README.md](../gui/README.md)).
+
+| Kind | What the model gets |
+|------|---------------------|
+| Images: PNG, JPEG, WebP, GIF | The picture, turned upright, scaled down to at most 1568 pixels on its long edge and about 1.2 megapixels, as PNG (drawings, screenshots) or JPEG (photos). Of an animated GIF the first frame. |
+| Text files (UTF-8): code, logs, CSV, Markdown | The text with the file's name, up to 200 KB; a longer file is cut at a line and the model is told so. |
+| PDFs | For Claude (`protocol = "anthropic"`), the PDF itself: Claude reads the pages, pictures and tables included. For the other providers, its text only, with a note that the layout and pictures are lost. |
+| Anything else | Refused, with a message saying what can be attached. |
+
+A file can be up to 32 MB; a message takes up to 20 files.
+
+**Privacy.** Images are written anew from their pixels, so nothing else from the file goes along: no EXIF data, no GPS position, no camera details, no comments, no colour profile. A file you attach from outside the project is read only after you said yes (in the terminal), and chook never reads files that look like they hold secrets (keys, `.env`, the folders of SSH, GnuPG and cloud tools, chook's own config) that way. Screenshots are taken only when you ask for one; the model has no tool for them.
+
+**Cost.** Pictures cost prompt tokens like text, and they go to the model again with every later question of the conversation. A picture at the full size costs about 1,600 tokens with Claude, 258 to about 1,000 with Gemini, and 85 to about 1,000 with OpenAI-style models; a PDF for Claude about 1,500 to 3,000 tokens a page. The terminal shows the estimate on the file's chip before you send, the desktop app on the chip, and the footer and `turn_finished` count them as `attachment_tokens` (chook's estimate; the provider counts them in the prompt tokens).
+
+**Models that do not see images.** chook knows which models see images (Claude, Gemini, GPT-4o/4.1/5, o3, o4-mini, Pixtral, Llama 4 and others) and which do not (gpt-oss, Llama 3, DeepSeek); `/model` and the desktop app's model list show it. Attaching an image for a model known not to see images asks whether to send without it; earlier pictures of the conversation then go as a line each (`[image `shot.png` (1280×720) left out: ...]`), and chook says so. For a model chook does not know, set it in the config:
+
+```toml
+[models."my-local-llava"]
+vision = true
+```
+
+**Saved with the conversation.** The files go into the saved conversation as they were sent (the scaled-down image, the cut text, the PDF), not as a path, so `chook -c` and `--resume` still have them after the original files are gone. Saved conversations with many pictures get larger accordingly.
+
+**The model reading images.** When the model reads an image with `read_file`, Claude gets it inside the tool's result. Chat completions APIs (OpenAI and compatible ones, Gemini's, LiteLLM) take only text in a tool's result, so the result says that the image follows, and the image comes right after it as a message of its own. This stays within the project folder, like every read.
 
 ## Changes
 
@@ -115,6 +145,7 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 - `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md); `/workspaces` manages all their workspaces ([workspaces.md](workspaces.md)).
 - `/memory` shows what chook remembers: browse by region, search, look at a fact, forget it, move it or change its importance ([memory.md](memory.md)).
 - Ctrl+G opens what you are typing in your text editor (`$VISUAL`, else `$EDITOR`, else `vi`; `notepad` on Windows). Save and close it, check the text, then press Enter to send. `[sandbox] exec = []` switches this off.
+- `/attach`, `/detach`, `@path` and `/screenshot` attach files and screenshots to the next message (see [Images, PDFs and files](#images-pdfs-and-files)).
 
 ## Options
 
@@ -131,7 +162,8 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 | `--no-lockdown` | Skip the Landlock lock (path checks, modes and rules still apply). |
 | `--workspaces` | List the workspaces of helper agents and exit (see [subagents.md](subagents.md)). |
 | `--no-memory` | No memory and no instruction files for this run (see [memory.md](memory.md)). |
-| `-a`, `--agent` | Accepted for compatibility; the tools are on by default. |
+| `-a FILE`, `--attach FILE` | Attach a file to the question (repeatable): an image, a PDF or a text file. |
+| `--agent` | Accepted for compatibility; the tools are on by default. (`-a` attached nothing before and meant this; it now attaches a file.) |
 
 With `--chat`, the options that need the tools are refused.
 

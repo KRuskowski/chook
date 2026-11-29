@@ -285,7 +285,9 @@ pub async fn run(
         } else {
           " (-a attaches a file; the file tools are on without it)".into()
         };
-        return Err(e.context(format!("cannot attach {}{hint}", path.display())));
+        return Err(
+          e.context(format!("cannot attach {}{hint}", path.display())),
+        );
       }
     }
   }

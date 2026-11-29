@@ -20,12 +20,18 @@ path = "src/main.rs"
 
 [dependencies]
 chook-protocol = { path = "../crates/chook-protocol" }
-# gloomy from crates.io (https://github.com/KRuskowski/gloomy).
-gloomy-core = { version = "0.1.0", features = ["clipboard"] }
-gloomy-app = { version = "0.1.0" }
+# gloomy, INTERIM: a git revision of gloomy's `chook-attachments` branch
+# (pictures from memory, clipboard pictures and files, dropped files)
+# until that release is on crates.io; then back to `version = "..."`
+# for all three (here and gloomy-driver below).
+gloomy-core = { git = "https://github.com/KRuskowski/gloomy", rev = "ec8abdca84500ef57b712ad2a86dc7a78f243170", features = ["clipboard"] }
+gloomy-app = { git = "https://github.com/KRuskowski/gloomy", rev = "ec8abdca84500ef57b712ad2a86dc7a78f243170" }
 # The versions gloomy builds on.
 winit = "0.29"
-image = { version = "0.25.9", default-features = false, features = ["png"] }
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# The file picker: the desktop portal on Linux (libdbus, opened at run
+# time), the system's dialog on Windows and macOS.
+rfd = "0.17.2"
 anyhow = "1.0.105"
 dirs = "7.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -37,7 +43,8 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-fa
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-gloomy-driver = { version = "0.1.0" }
+tempfile = "3.27.0"
+gloomy-driver = { git = "https://github.com/KRuskowski/gloomy", rev = "ec8abdca84500ef57b712ad2a86dc7a78f243170" }
 
 [profile.release]
 lto = "thin"

@@ -20,7 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 /// How long the user has to take the screenshot.
 pub const WAIT: Duration = Duration::from_secs(180);
@@ -67,7 +67,7 @@ fn platform(area: bool) -> Result<Shot> {
   } else {
     "maim is not installed".to_string()
   });
-  bail!(
+  anyhow::bail!(
     "no way to take a screenshot here ({}); install xdg-desktop-portal \
      with a backend for your desktop, or grim and slurp (Wayland), or maim \
      (X11)",
@@ -100,7 +100,7 @@ fn platform(_area: bool) -> Result<Shot> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn platform(_area: bool) -> Result<Shot> {
-  bail!("chook cannot take screenshots on this system")
+  anyhow::bail!("chook cannot take screenshots on this system")
 }
 
 /// Whether `program` is on `PATH`.
@@ -129,7 +129,7 @@ fn grim(area: bool) -> Result<Shot> {
     }
     let geometry = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !valid_geometry(&geometry) {
-      bail!("slurp gave no region");
+      anyhow::bail!("slurp gave no region");
     }
     cmd.arg("-g").arg(geometry);
   }
@@ -297,13 +297,13 @@ pub fn portal_screenshot(
           })?;
           Ok(Shot::Image(bytes))
         }
-        (0, None) => bail!("the portal answered without an image"),
+        (0, None) => anyhow::bail!("the portal answered without an image"),
         (1, _) => Ok(Shot::Cancelled),
-        _ => bail!("the portal could not take the screenshot"),
+        _ => anyhow::bail!("the portal could not take the screenshot"),
       };
     }
     if Instant::now() >= deadline {
-      bail!("no screenshot within {} s", wait.as_secs());
+      anyhow::bail!("no screenshot within {} s", wait.as_secs());
     }
     conn
       .process(Duration::from_millis(200))

@@ -32,6 +32,8 @@ use crate::motion;
 use crate::transcript::{Entry, Item, ToolState};
 use crate::ui::{self, Icon, Look, Rich};
 
+pub mod attach;
+pub mod editor;
 pub mod instructions;
 pub mod sidebar;
 
@@ -1236,17 +1238,24 @@ fn composer(app: &App) -> Widget {
     *flex = 1.0;
     *value = app.composer.clone();
   }
-  ui::container(
+  let mut row_children = attach::composer_tools(app);
+  row_children.push(area);
+  row_children.push(send_stop(app));
+  let row = ui::container(
     Layout {
       direction: Direction::Row,
-      spacing: 10.0,
+      spacing: 6.0,
       align_items: Align::End,
       ..Layout::default()
     },
     0.0,
     BoxStyle::default(),
-    vec![area, send_stop(app)],
-  )
+    row_children,
+  );
+  match attach::chips(app) {
+    Some(chips) => ui::column(8.0, vec![chips, row]),
+    None => row,
+  }
 }
 
 fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
@@ -1575,7 +1584,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       card(BoxStyle::default(), children)
     }
-    Entry::User { text } => {
+    Entry::User { text, attachments } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
       let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
@@ -1603,6 +1612,13 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       if let Widget::Label { text_align, .. } = &mut who {
         *text_align = gloomy_core::widget::TextAlign::Right;
       }
+      let mut children = vec![who];
+      if let Some(files) = attach::card_files(id, attachments, false, theme) {
+        children.push(files);
+      }
+      if !text.trim().is_empty() || attachments.is_empty() {
+        children.push(bubble);
+      }
       margin(ui::container(
         Layout {
           direction: Direction::Column,
@@ -1612,7 +1628,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         },
         0.0,
         BoxStyle::default(),
-        vec![who, bubble],
+        children,
       ))
     }
     Entry::Assistant {
@@ -1660,6 +1676,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       title,
       detail,
       tool,
+      attachments,
       ..
     } => {
       // The tool's own icon once done; how it stands before and if not.
@@ -1686,7 +1703,11 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         // A step under the call before it.
         text = format!("{} {text}", Icon::CornerDownRight);
       }
-      indented(ui::markdown(body_id, &text, s))
+      let line = ui::markdown(body_id, &text, s);
+      match attach::card_files(id, attachments, true, theme) {
+        Some(files) => indented(ui::column(6.0, vec![line, files])),
+        None => indented(line),
+      }
     }
     Entry::Change {
       title,
@@ -2705,6 +2726,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   let Some(Dialog::Models(picker)) = &m.dialog else {
     return Widget::container();
   };
+  let legend = format!("{} sees images · $ per M tokens in / out", Icon::Eye);
   let mut children = vec![popover_title(
     Icon::Cpu,
     "Model",
@@ -2712,7 +2734,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
       ("↑↓", "model"),
       ("←→", "effort"),
       ("Enter", ""),
-      ("", "$ per M tokens in / out"),
+      ("", legend.as_str()),
     ],
     theme,
   )];
@@ -2741,13 +2763,24 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
       (
         28.0,
         ui::label_in(
-          &ui::fit(&info.id, FontFace::SansBold, 14.0, inner * 0.36),
+          &ui::fit(&info.id, FontFace::SansBold, 14.0, inner * 0.36 - 22.0),
           14.0,
           c.text,
           Some("bold"),
         ),
       ),
     ];
+    // Whether it sees images.
+    match info.vision {
+      Some(true) => {
+        pieces.push((inner * 0.40 - 24.0, ui::icon(Icon::Eye, 14.0, p_lav())))
+      }
+      Some(false) => pieces.push((
+        inner * 0.40 - 24.0,
+        ui::icon(Icon::EyeOff, 14.0, c.text_disabled),
+      )),
+      None => {}
+    }
     if info.tier.is_some() {
       pieces.push((
         inner * 0.40,

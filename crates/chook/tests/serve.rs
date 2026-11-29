@@ -199,8 +199,11 @@ impl Server {
     extra: &[&str],
   ) -> Server {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    cmd.args(["serve", "--stdio", "--url", url]);
+    if !extra.contains(&"-m") {
+      cmd.args(["-m", "mock-a"]);
+    }
     cmd
-      .args(["serve", "--stdio", "--url", url, "-m", "mock-a"])
       .args(["--mode", "ask"])
       .args(extra)
       .env_clear()
@@ -985,5 +988,44 @@ fn attachments_go_to_the_model_and_come_back_on_resume() {
   assert_eq!(first[1]["name"], "notes.md");
   let bye = again.send("shutdown", json!({}));
   again.response(bye, &mut events);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_model_that_does_not_see_images_gets_a_line_and_the_user_a_warning() {
+  let (url, seen) = image_provider();
+  let dir = scratch("blind");
+  let project = dir.join("project");
+  let mut server =
+    Server::start_with(&dir, &project, &url, &["-m", "gpt-oss-120b"]);
+  let mut events = Vec::new();
+  let init = server.send(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  server.response(init, &mut events);
+  let send = server.send(
+    "turn/send",
+    json!({"text": "describe", "attachments": [
+      {"name": "shot.png", "data": b64(&png(64, 32))}]}),
+  );
+  server.response(send, &mut events);
+  finish_turn(&server, &mut events);
+  let warned = events.iter().any(|e| {
+    e["type"] == "notice"
+      && e["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("gpt-oss-120b does not see images"))
+  });
+  assert!(warned, "{events:#?}");
+  let req = seen.lock().unwrap()[0].clone();
+  let all = req["messages"].to_string();
+  assert!(!all.contains("image_url"), "{all}");
+  assert!(
+    all.contains("left out: this model does not see images"),
+    "{all}"
+  );
+  let bye = server.send("shutdown", json!({}));
+  server.response(bye, &mut events);
   let _ = std::fs::remove_dir_all(&dir);
 }
