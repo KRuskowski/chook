@@ -211,6 +211,10 @@ impl Server {
       .env("XDG_DATA_HOME", home.join("xdg-data"))
       .env("CHOOK_CONFIG", home.join("config.toml"))
       .env("CHOOK_API_KEY", "sk-test");
+    // Windows finds its data folder through the shell, not APPDATA: name
+    // it, where the tests look for it there.
+    #[cfg(windows)]
+    cmd.env("CHOOK_DATA_DIR", home.join("appdata").join("chook"));
     let mut child = cmd.spawn().expect("start chook serve");
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = channel();
@@ -859,4 +863,90 @@ fn no_release_news_unless_asked_for_and_switched_on() {
   );
   assert_eq!(result["capabilities"]["update_check"], true, "{result}");
   assert!(update_events(&events).is_empty(), "{events:#?}");
+}
+
+/// Windows' default: the config folder is the data folder
+/// (`%APPDATA%\chook`), and without a config file the sandbox's warden
+/// seals an empty one there. The sandboxed engine must start anyway, as
+/// with no config file at all (it once failed with "cannot read
+/// config.toml: Access is denied").
+#[cfg(windows)]
+#[test]
+fn a_locked_engine_starts_without_a_config_file_in_the_data_folder() {
+  let dir = scratch("no-config");
+  let project = dir.join("project");
+  let appdata = dir.join("appdata");
+  std::fs::create_dir_all(&appdata).unwrap();
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+  // A provider elsewhere than on this computer, so the lock goes on (a
+  // local one keeps the session out of the AppContainer); it is never
+  // asked anything here.
+  cmd
+    .args(["serve", "--stdio", "--url", "https://provider.invalid/v1"])
+    .args(["-m", "mock-a"])
+    .env_clear()
+    .current_dir(&project)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  // What Windows needs to set up an AppContainer for the user (its
+  // profile, its folder); chook's own folders are set below.
+  for var in [
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "SYSTEMDRIVE",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+  ] {
+    if let Some(v) = std::env::var_os(var) {
+      cmd.env(var, v);
+    }
+  }
+  // The config folder is the data folder, as by default on Windows.
+  let data = appdata.join("chook");
+  cmd
+    .env("HOME", &dir)
+    .env("APPDATA", &appdata)
+    .env("CHOOK_DATA_DIR", &data)
+    .env("CHOOK_CONFIG", data.join("config.toml"))
+    .env("CHOOK_API_KEY", "sk-test");
+  let mut child = cmd.spawn().expect("start chook serve");
+  let mut stdin = child.stdin.take().unwrap();
+  let stdout = child.stdout.take().unwrap();
+  writeln!(
+    stdin,
+    "{}",
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+           "params": {"protocol_version": 1, "list_models": false}})
+  )
+  .unwrap();
+  stdin.flush().unwrap();
+  let mut line = String::new();
+  let read = BufReader::new(stdout).read_line(&mut line).unwrap_or(0);
+  let mut err = String::new();
+  if read == 0 {
+    let _ = child.wait();
+    let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+  } else {
+    let _ = child.kill();
+    let _ = child.wait();
+  }
+  assert!(read > 0, "the engine stopped: {err}");
+  let answer: Value = serde_json::from_str(&line).unwrap();
+  assert_eq!(answer["id"], 1, "{answer}");
+  assert!(answer["result"].is_object(), "{answer}");
+  assert_eq!(answer["result"]["sandbox"]["locked"], true, "{answer}");
+  // The warden sealed an empty config file in place of the missing one.
+  assert!(data.join("config.toml").exists());
+  let _ = std::fs::remove_dir_all(&dir);
 }

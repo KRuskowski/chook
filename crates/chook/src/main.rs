@@ -989,7 +989,11 @@ fn carry(
   read_only.extend(user_instruction_files.iter().cloned());
   chook_core::appcontainer::Carry {
     kind,
-    config: config_path.zip(file.text.as_deref().map(str::to_string)),
+    // Without a config file the warden hands over an empty one: the
+    // sandboxed copy cannot tell a missing file from the sealed, empty
+    // one the warden made in its place (and may not read that).
+    config: config_path
+      .map(|p| (p, file.text.as_deref().unwrap_or_default().to_string())),
     provider: provider.name.clone(),
     key: provider.key.clone(),
     provider_url: provider.url.clone(),

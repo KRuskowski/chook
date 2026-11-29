@@ -867,16 +867,15 @@ fn concurrent_reader_while_writer_writes() {
 }
 
 /// The SQLite memory the previous version made (`testdata/sqlite-v2`,
-/// written by its SQLite backend), copied into `dir`.
+/// written by its SQLite backend), written into `dir`. Built into the
+/// test binary, so the tests also run where the source is not (a test
+/// binary copied to a Windows machine).
 fn old_memory(dir: &Path) -> serde_json::Value {
-  let src =
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/memory/testdata/sqlite-v2");
+  const DB: &[u8] = include_bytes!("testdata/sqlite-v2/memory.db");
+  const EXPECTED: &str = include_str!("testdata/sqlite-v2/expected.json");
   std::fs::create_dir_all(dir).unwrap();
-  std::fs::copy(src.join("memory.db"), dir.join("memory.db")).unwrap();
-  serde_json::from_str(
-    &std::fs::read_to_string(src.join("expected.json")).unwrap(),
-  )
-  .unwrap()
+  std::fs::write(dir.join("memory.db"), DB).unwrap();
+  serde_json::from_str(EXPECTED).unwrap()
 }
 
 /// Everything about a fact, as the old database had it, from the store.

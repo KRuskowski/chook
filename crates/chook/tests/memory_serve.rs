@@ -810,7 +810,10 @@ fn helper_lock(home: &Path, workspace: &str) -> String {
   log
     .lines()
     .find(|l| l.starts_with("agent mode"))
-    .and_then(|l| l.split(" · ").find(|p| p.starts_with("Landlock")))
+    .and_then(|l| {
+      l.split(" · ")
+        .find(|p| p.starts_with("Landlock") || p.starts_with("AppContainer"))
+    })
     .unwrap_or("")
     .to_string()
 }
@@ -880,7 +883,14 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
     tool_result(&helper_reqs, "h_edit")
   );
   let lock = helper_lock(&home, "project-fix-add");
-  assert!(lock.starts_with("Landlock"), "{lock:?}");
+  // The helper says how it is locked in: Landlock on Linux, an
+  // AppContainer on Windows.
+  let kind = if cfg!(windows) {
+    "AppContainer"
+  } else {
+    "Landlock"
+  };
+  assert!(lock.starts_with(kind), "{lock:?}");
   if landlock_available() {
     assert!(lock.contains("fully enforced"), "{lock}");
   }
@@ -943,8 +953,11 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
     notes.contains("Kept 1 memory note of `project-fix-add` for every project"),
     "{merged}"
   );
+  // (Git for Windows checks files out with CRLF by default.)
   assert_eq!(
-    std::fs::read_to_string(project.join("calc.py")).unwrap(),
+    std::fs::read_to_string(project.join("calc.py"))
+      .unwrap()
+      .replace("\r\n", "\n"),
     "def add(a, b):\n  return a + b\n"
   );
   let list = server.ok("memory/list", json!({}));
