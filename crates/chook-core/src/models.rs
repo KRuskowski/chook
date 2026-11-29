@@ -10,6 +10,7 @@
 //! tier = "frontier"
 //! effort = ["low", "medium", "high", "xhigh"]
 //! price = { input = 5.0, output = 25.0 }
+//! vision = true
 //! ```
 //!
 //! A model that matches nothing has no tier, no effort and no price:
@@ -72,6 +73,8 @@ pub struct ModelConfig {
   /// The effort levels the model takes; `[]` for none.
   pub effort: Option<Vec<Effort>>,
   pub price: Option<Price>,
+  /// The model sees images.
+  pub vision: Option<bool>,
 }
 
 /// What is known about one model.
@@ -83,6 +86,8 @@ pub struct Info {
   /// The level the model uses when none is sent, where documented.
   pub default: Option<Effort>,
   pub price: Option<Price>,
+  /// The model sees images; None when chook does not know.
+  pub vision: Option<bool>,
 }
 
 impl Info {
@@ -105,6 +110,29 @@ struct Known {
   /// Input and output dollars per million tokens.
   price: Option<(f64, f64)>,
 }
+
+/// Which models see images, after any `vendor/` prefix, lower case; the
+/// first match wins. Models that match nothing are not known either way.
+const VISION: &[(&str, bool)] = &[
+  // Every current Claude model takes images.
+  ("claude-*", true),
+  ("gemini*", true),
+  ("gemma-3*", true),
+  ("gpt-oss*", false),
+  ("gpt-4o*", true),
+  ("gpt-4.1*", true),
+  ("gpt-5*", true),
+  ("o3*", true),
+  ("o4-mini*", true),
+  ("pixtral*", true),
+  ("mistral-small*", true),
+  ("mistral-medium*", true),
+  ("llama-4*", true),
+  ("llama*vision*", true),
+  ("llama*", false),
+  ("deepseek*", false),
+  ("qwen*vl*", true),
+];
 
 use Effort::{High, Low, Max, Medium, XHigh};
 
@@ -312,7 +340,7 @@ fn base_name(model: &str) -> &str {
 
 fn builtin(model: &str) -> Info {
   let base = base_name(model);
-  KNOWN
+  let mut info = KNOWN
     .iter()
     .find(|k| glob(k.pattern, base))
     .map(|k| Info {
@@ -320,8 +348,14 @@ fn builtin(model: &str) -> Info {
       levels: k.levels.to_vec(),
       default: k.default,
       price: k.price.map(|(input, output)| Price { input, output }),
+      vision: None,
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+  info.vision = VISION
+    .iter()
+    .find(|(pattern, _)| glob(pattern, base))
+    .map(|(_, v)| *v);
+  info
 }
 
 /// What is known about `model`, with `configured` sections (sorted, see
@@ -345,6 +379,9 @@ fn lookup(model: &str, configured: &[(String, ModelConfig)]) -> Info {
     }
     if let Some(price) = c.price {
       info.price = Some(price);
+    }
+    if let Some(vision) = c.vision {
+      info.vision = Some(vision);
     }
   }
   info
@@ -409,6 +446,43 @@ mod tests {
   }
 
   #[test]
+  fn which_models_see_images() {
+    for yes in [
+      "claude-opus-5-5",
+      "anthropic/claude-haiku-4-5",
+      "gemini",
+      "gemini-2.5-flash",
+      "gpt-5-mini",
+      "pixtral-large",
+      "llama-4-maverick",
+    ] {
+      assert_eq!(info(yes).vision, Some(true), "{yes}");
+    }
+    for no in ["gpt-oss-120b", "llama-3.3-70b", "deepseek-flash"] {
+      assert_eq!(info(no).vision, Some(false), "{no}");
+    }
+    assert_eq!(info("my-local-model").vision, None);
+    let mut map = BTreeMap::new();
+    map.insert(
+      "my-local-*".to_string(),
+      ModelConfig {
+        vision: Some(true),
+        ..ModelConfig::default()
+      },
+    );
+    map.insert(
+      "gemini".to_string(),
+      ModelConfig {
+        vision: Some(false),
+        ..ModelConfig::default()
+      },
+    );
+    let configured = sorted(&map);
+    assert_eq!(lookup("my-local-model", &configured).vision, Some(true));
+    assert_eq!(lookup("gemini", &configured).vision, Some(false));
+  }
+
+  #[test]
   fn start_levels() {
     // Only low and high: medium is not on offer, low is the nearest below.
     assert_eq!(info("gemini").start_level(), Some(Low));
@@ -429,6 +503,7 @@ mod tests {
           input: 5.0,
           output: 25.0,
         }),
+        vision: None,
       },
     );
     map.insert(
@@ -496,9 +571,11 @@ mod tests {
       tier = "frontier"
       effort = ["low", "medium", "high", "xhigh"]
       price = { input = 5.0, output = 25.0 }
+      vision = false
     "#;
     let f: File = toml::from_str(text).unwrap();
     let c = &f.models["my-frontier"];
+    assert_eq!(c.vision, Some(false));
     assert_eq!(c.tier, Some(Tier::Frontier));
     assert_eq!(c.effort.as_ref().unwrap().len(), 4);
     let bad = r#"

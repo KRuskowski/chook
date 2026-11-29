@@ -382,6 +382,7 @@ async fn serve(
     protocol_version: PROTOCOL_VERSION,
     server_version: env!("CARGO_PKG_VERSION").to_string(),
     capabilities: p::Capabilities {
+      attachments: true,
       approvals: true,
       helpers: sandbox.helpers,
       reasoning,
@@ -529,13 +530,17 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     }
     method::SESSION_HISTORY => later!(engine.history()),
     method::TURN_SEND => with_params!(p::SendParams, |p| {
-      if p.text.trim().is_empty() {
-        ready(Err(rpc_error(
+      if p.text.trim().is_empty() && p.attachments.is_empty() {
+        return ready(Err(rpc_error(
           error_code::INVALID_PARAMS,
           "the text is empty",
-        )))
-      } else {
-        ready(value(engine.send_message(p.text)))
+        )));
+      }
+      match engine.attachments_of(&p.attachments) {
+        Ok(files) => ready(value(engine.send_with(p.text, files))),
+        Err(e) => {
+          ready(Err(rpc_error(error_code::INVALID_PARAMS, format!("{e:#}"))))
+        }
       }
     }),
     method::TURN_RETRY => ready(value(engine.retry())),

@@ -126,6 +126,8 @@ pub struct Ran {
   /// Ids of the calls that failed (refused by the sandbox or an error
   /// while running), for providers that mark failed results.
   pub failed: Vec<String>,
+  /// Files calls gave the model (`read_file` of an image), by call id.
+  pub attachments: Vec<(String, Vec<crate::attach::Attachment>)>,
 }
 
 /// What the user decided about a call shown to them.
@@ -653,9 +655,14 @@ impl Agent {
         continue;
       }
       self.sandbox.take_last_outcome();
+      self.sandbox.take_attachments();
       let result = self.run_call(call, &mut ran.stopped);
       if self.sandbox.take_last_outcome() == Some(audit::Outcome::Error) {
         ran.failed.push(call.id.clone());
+      }
+      let files = self.sandbox.take_attachments();
+      if !files.is_empty() {
+        ran.attachments.push((call.id.clone(), files));
       }
       self.sandbox.set_decision(None);
       if let Some(e) = self.sandbox.take_audit_error() {
@@ -1168,6 +1175,52 @@ impl Agent {
       .lock()
       .map_err(|_| anyhow!("the supervisor is not available"))?
       .run_editor(text)
+  }
+
+  /// `/screenshot`, only ever on the user's word: through the supervisor
+  /// while the lock is on (the locked session cannot reach the display).
+  /// None when the user cancelled.
+  pub fn screenshot(&self, area: bool) -> Result<Option<Vec<u8>>> {
+    if !self.exec.iter().any(|p| p == "screenshot") {
+      anyhow::bail!(
+        "screenshots are switched off: [sandbox] exec does not list \
+         \"screenshot\""
+      );
+    }
+    let verdict = self.decide(Class::Exec, &Subject::Name("screenshot"));
+    if verdict.policy == Policy::Deny {
+      anyhow::bail!("taking a screenshot is not allowed: {}", verdict.why());
+    }
+    if !self.lock.active() {
+      return Ok(match crate::capture::screenshot(area)? {
+        crate::capture::Shot::Image(b) => Some(b),
+        crate::capture::Shot::Cancelled => None,
+      });
+    }
+    let sup = self
+      .supervisor
+      .as_ref()
+      .context("the supervisor is not running, so no screenshot")?;
+    sup
+      .lock()
+      .map_err(|_| anyhow!("the supervisor is not available"))?
+      .screenshot(area)
+  }
+
+  /// A file the user attached from outside what the session may read:
+  /// through the supervisor while the lock is on. Its name and bytes.
+  pub fn read_outside(&self, path: &Path) -> Result<(String, Vec<u8>)> {
+    if !self.lock.active() {
+      return supervisor::read_outside(path);
+    }
+    let sup = self.supervisor.as_ref().context(
+      "the supervisor is not running, so files outside the \
+                project cannot be read",
+    )?;
+    sup
+      .lock()
+      .map_err(|_| anyhow!("the supervisor is not available"))?
+      .read_file(path)
   }
 
   /// The saver `/login` uses while the lock is on.
@@ -1956,6 +2009,19 @@ pub fn result_summary(tool: &str, result: &str) -> Option<String> {
   let notes = |l: &&str| l.starts_with('[') && l.ends_with(']');
   match tool {
     "read_file" => {
+      // `x.png` is an image (1.2 MB, 1280×720 as sent ...
+      if let Some(rest) = first.split_once("` is an image (").map(|(_, r)| r) {
+        let size = rest
+          .split(", ")
+          .nth(1)
+          .and_then(|s| s.split_whitespace().next())
+          .unwrap_or("");
+        return Some(format!("image {size}").trim_end().to_string());
+      }
+      if let Some(rest) = first.split_once(": the text of a PDF of ") {
+        let pages = rest.1.split(',').next().unwrap_or("");
+        return Some(format!("text of a PDF, {pages}"));
+      }
       if let Some(range) = first
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))

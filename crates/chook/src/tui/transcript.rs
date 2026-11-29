@@ -115,12 +115,23 @@ impl Transcript {
     let columns = self.columns;
     let mut out = String::new();
     match event {
-      Event::UserMessage { text } => {
+      Event::UserMessage { text, attachments } => {
         self.block(&mut out);
         let marker = paint(t.dim, &format!("{} ", ui::PROMPT), colors);
         let text = paint(t.dim, text, colors);
         let laid = wrap::block(&text, &marker, "  ", columns, colors);
         self.line(&mut out, &laid);
+        // A helper's view shows its files as lines: no pictures there.
+        for a in attachments {
+          let line = paint(t.dim, &crate::attachments::text_line(a), colors);
+          self.line(&mut out, &format!("  {line}\n"));
+        }
+      }
+      Event::ToolAttachments { attachments, .. } => {
+        for a in attachments {
+          let line = paint(t.dim, &crate::attachments::text_line(a), colors);
+          self.line(&mut out, &format!("  {line}\n"));
+        }
       }
       Event::AssistantDelta { text } => {
         if self.answer.is_none() {
@@ -289,6 +300,7 @@ mod tests {
       &[
         Event::UserMessage {
           text: "fix the login".into(),
+          attachments: Vec::new(),
         },
         Event::RequestStarted { model: "m".into() },
         Event::AssistantDelta {

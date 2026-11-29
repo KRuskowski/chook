@@ -9,6 +9,7 @@ use chook_core::{
 
 mod anim;
 mod approval;
+mod attachments;
 mod chat;
 mod fun;
 mod instructions_cmd;
@@ -53,6 +54,8 @@ Examples:
   chook -m mistral-medium \"hi\"       pick a model
   chook -p openai \"hi\"               pick a provider
   git diff | chook \"review this\"     piped input is added to the question
+  chook -a plot.png \"what is odd?\"   attach an image, a PDF or a text file
+  grim - | chook \"what is this?\"     a piped image goes along as an image
   chook -c \"and in German?\"          continue the last conversation
   chook \"fix the failing test\"       the model reads and edits files here
   chook --mode ask \"tidy up\"         ... asking before every change
@@ -172,8 +175,14 @@ pub struct Cli {
 
   /// File tools; the default, kept for compatibility (it overrides
   /// `agent = false` in the config).
-  #[arg(short, long, help_heading = "Files and permissions")]
+  #[arg(long, help_heading = "Files and permissions")]
   pub agent: bool,
+
+  /// Attach a file to the question: an image (PNG, JPEG, WebP, GIF), a
+  /// PDF or a text file (repeatable). Images are scaled down and sent
+  /// without their metadata.
+  #[arg(short = 'a', long = "attach", value_name = "FILE")]
+  pub attach: Vec<PathBuf>,
 
   /// What the model may do without asking: chat, plan, ask, auto-edit
   /// (the default) or yolo. Shift+Tab switches it in the chat.
@@ -318,6 +327,14 @@ fn main() -> ExitCode {
   {
     return supervisor::main();
   }
+  // `chook __screenshot [--area]`: the desktop app's screenshot button.
+  if std::env::args_os()
+    .nth(1)
+    .is_some_and(|a| a == chook_core::capture::ARG)
+  {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    return chook_core::capture::main(&args);
+  }
   // `chook serve --stdio`: the engine for other programs (see `serve`).
   let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
   if serve::wanted(&args) {
@@ -364,22 +381,87 @@ fn stdin_has_input() -> bool {
   !std::io::stdin().is_terminal()
 }
 
-/// Reads piped stdin, if any.
-fn read_stdin() -> Result<Option<String>> {
+/// What came in on stdin.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Piped {
+  /// Text for the question.
+  Text(String),
+  /// An image or a PDF: an attachment.
+  File(Vec<u8>),
+}
+
+/// How a piped file travels to the Windows sandbox, which takes stdin as
+/// text: this mark, then the bytes in base64.
+const PIPED_FILE: &str = "\u{0}chook-piped-file:";
+
+impl Piped {
+  /// The form handed to the Windows sandbox.
+  fn carried(&self) -> String {
+    match self {
+      Piped::Text(t) => t.clone(),
+      Piped::File(b) => {
+        format!("{PIPED_FILE}{}", chook_core::attach::encode_base64(b))
+      }
+    }
+  }
+
+  #[cfg(windows)]
+  fn from_carried(text: String) -> Piped {
+    match text.strip_prefix(PIPED_FILE) {
+      Some(b64) => chook_core::attach::decode_base64(b64)
+        .map(Piped::File)
+        .unwrap_or(Piped::Text(String::new())),
+      None => Piped::Text(text),
+    }
+  }
+
+  fn text(&self) -> Option<&str> {
+    match self {
+      Piped::Text(t) => Some(t),
+      Piped::File(_) => None,
+    }
+  }
+}
+
+/// Reads piped stdin, if any: an image or a PDF (told by its first
+/// bytes) as a file, anything else as text.
+fn read_stdin() -> Result<Option<Piped>> {
   // In the Windows sandbox the unconfined chook has read it already.
   #[cfg(windows)]
   if let Some(text) = chook_core::appcontainer::handed_stdin() {
-    return Ok(text);
+    return Ok(text.map(Piped::from_carried));
   }
   let mut stdin = std::io::stdin();
   if !stdin_has_input() {
     return Ok(None);
   }
-  let mut text = String::new();
-  stdin
-    .read_to_string(&mut text)
+  let limit = chook_core::attach::MAX_FILE_BYTES as u64;
+  let mut bytes = Vec::new();
+  (&mut stdin)
+    .take(limit + 1)
+    .read_to_end(&mut bytes)
     .context("cannot read stdin")?;
-  Ok(Some(text).filter(|t| !t.trim().is_empty()))
+  piped_of(bytes)
+}
+
+/// Sorts piped bytes into a file or text.
+pub fn piped_of(bytes: Vec<u8>) -> Result<Option<Piped>> {
+  use chook_core::attach::{Sniffed, sniff};
+  match sniff(&bytes) {
+    Sniffed::Image(_) | Sniffed::Pdf => Ok(Some(Piped::File(bytes))),
+    _ => {
+      let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+          "stdin is neither text (UTF-8) nor an image or a PDF; attach \
+           files with -a"
+        )
+      })?;
+      Ok(Some(Piped::Text(text)).filter(|t| match t {
+        Piped::Text(t) => !t.trim().is_empty(),
+        Piped::File(_) => true,
+      }))
+    }
+  }
 }
 
 /// Joins the question from the arguments with piped input.
@@ -524,13 +606,36 @@ fn start(cli: Cli) -> Result<ExitCode> {
       provider.name
     );
   };
-  let stdin = read_stdin()?;
+  let piped = read_stdin()?;
+  let stdin = piped.as_ref().and_then(Piped::text).map(str::to_string);
   let prompt = compose_prompt(&cli.prompt, stdin.as_deref());
+  let mut files = Vec::new();
+  if let Some(Piped::File(bytes)) = &piped {
+    let ext = match chook_core::attach::sniff(bytes) {
+      chook_core::attach::Sniffed::Pdf => "pdf",
+      chook_core::attach::Sniffed::Image(f) => {
+        f.extensions_str().first().copied().unwrap_or("png")
+      }
+      _ => "bin",
+    };
+    files.push(chook_core::attach::from_bytes(
+      &format!("stdin.{ext}"),
+      bytes,
+    )?);
+  }
   let interactive = cli.interactive
-    || (prompt.trim().is_empty() && std::io::stdin().is_terminal());
-  if !interactive && matches!(start, Start::New) && prompt.trim().is_empty() {
+    || (prompt.trim().is_empty()
+      && std::io::stdin().is_terminal()
+      && files.is_empty());
+  if !interactive
+    && matches!(start, Start::New)
+    && prompt.trim().is_empty()
+    && files.is_empty()
+    && cli.attach.is_empty()
+  {
     bail!("nothing to ask: give a question or pipe some text in");
   }
+  let carried = piped.as_ref().map(Piped::carried);
   let agent = if cli.chat_only(&file_config) {
     None
   } else {
@@ -539,7 +644,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
       &provider,
       &model,
       &file_config,
-      stdin.as_deref(),
+      carried.as_deref(),
     )?)
   };
   let effort = cli.effort.or_else(|| {
@@ -554,6 +659,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
     interactive,
     start,
     effort,
+    files,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
 }
@@ -584,6 +690,8 @@ struct Opening {
   /// The effort level asked for (flag or config), before it is fitted to
   /// the model.
   effort: Option<effort::Effort>,
+  /// A file piped on stdin, for the first question.
+  files: Vec<chook_core::attach::Attachment>,
 }
 
 fn dim_note(text: &str) {
@@ -1029,14 +1137,12 @@ async fn run(
   };
   // One-shot questions go through the chat loop too, so they are saved and
   // `chook -c` can continue them.
-  repl::run(
-    session,
-    opts,
-    opening.prompt,
-    opening.interactive,
-    opening.start,
-  )
-  .await
+  let first = repl::First {
+    text: opening.prompt,
+    files: opening.files,
+    paths: cli.attach.clone(),
+  };
+  repl::run(session, opts, first, opening.interactive, opening.start).await
 }
 
 #[cfg(test)]

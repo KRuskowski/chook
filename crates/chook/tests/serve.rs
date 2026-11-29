@@ -189,10 +189,20 @@ struct Server {
 
 impl Server {
   fn start(home: &Path, project: &Path, url: &str) -> Server {
+    Server::start_with(home, project, url, &[])
+  }
+
+  fn start_with(
+    home: &Path,
+    project: &Path,
+    url: &str,
+    extra: &[&str],
+  ) -> Server {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd
       .args(["serve", "--stdio", "--url", url, "-m", "mock-a"])
       .args(["--mode", "ask"])
+      .args(extra)
       .env_clear()
       .current_dir(project)
       .stdin(Stdio::piped())
@@ -723,5 +733,257 @@ fn without_helper_approvals_the_engine_answers_unavailable() {
   });
   let bye = server.send("shutdown", json!({}));
   server.response(bye, &mut events);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mock whose first answer reads an image of the project; once a tool
+/// result is in the conversation it answers with text.
+fn image_provider() -> (String, Seen) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+  let log = Arc::clone(&seen);
+  thread::spawn(move || {
+    for mut stream in listener.incoming().flatten() {
+      let log = Arc::clone(&log);
+      thread::spawn(move || {
+        let Some(req) = read_request(&mut stream) else {
+          return;
+        };
+        log.lock().unwrap().push(req.clone());
+        let after_tool = req["messages"]
+          .as_array()
+          .unwrap()
+          .iter()
+          .any(|m| m["role"] == "tool");
+        let deltas = if after_tool {
+          vec![json!({"content": "A chicken and a chart."})]
+        } else {
+          tool_call("read_file", json!({"path": "logo.png"}))
+        };
+        stream_deltas(&mut stream, deltas);
+      });
+    }
+  });
+  (url, seen)
+}
+
+/// A small PNG made in code (a gradient).
+fn png(w: u32, h: u32) -> Vec<u8> {
+  // Uncompressed PNG: zlib stored blocks, one row filter byte per row.
+  fn crc(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+      c ^= b as u32;
+      for _ in 0..8 {
+        c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+      }
+    }
+    !c
+  }
+  fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut typed = kind.to_vec();
+    typed.extend_from_slice(data);
+    out.extend_from_slice(&typed);
+    out.extend_from_slice(&crc(&typed).to_be_bytes());
+  }
+  let mut raw = Vec::new();
+  for y in 0..h {
+    raw.push(0);
+    for x in 0..w {
+      raw.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 90]);
+    }
+  }
+  let mut z = vec![0x78, 0x01];
+  for (i, block) in raw.chunks(65535).enumerate() {
+    let last = (i + 1) * 65535 >= raw.len();
+    z.push(u8::from(last));
+    z.extend_from_slice(&(block.len() as u16).to_le_bytes());
+    z.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+    z.extend_from_slice(block);
+  }
+  let (mut a, mut b) = (1u32, 0u32);
+  for &byte in &raw {
+    a = (a + byte as u32) % 65521;
+    b = (b + a) % 65521;
+  }
+  z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+  let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+  let mut ihdr = w.to_be_bytes().to_vec();
+  ihdr.extend_from_slice(&h.to_be_bytes());
+  ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+  chunk(&mut out, b"IHDR", &ihdr);
+  chunk(&mut out, b"IDAT", &z);
+  chunk(&mut out, b"IEND", &[]);
+  out
+}
+
+fn b64(bytes: &[u8]) -> String {
+  const T: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::new();
+  for c in bytes.chunks(3) {
+    let n = (c[0] as u32) << 16
+      | (*c.get(1).unwrap_or(&0) as u32) << 8
+      | *c.get(2).unwrap_or(&0) as u32;
+    for i in 0..4 {
+      if i <= c.len() {
+        out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+      } else {
+        out.push('=');
+      }
+    }
+  }
+  out
+}
+
+/// Runs one turn to its end, answering nothing (yolo).
+fn finish_turn(server: &Server, events: &mut Vec<Value>) -> Value {
+  let deadline = Instant::now() + STEP;
+  loop {
+    assert!(Instant::now() < deadline, "the turn never finished");
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    events.push(event.clone());
+    if event["type"] == "turn_finished" {
+      return event;
+    }
+  }
+}
+
+#[test]
+fn attachments_go_to_the_model_and_come_back_on_resume() {
+  let (url, seen) = image_provider();
+  let dir = scratch("attach");
+  let project = dir.join("project");
+  std::fs::write(project.join("logo.png"), png(40, 20)).unwrap();
+  std::fs::write(project.join("notes.md"), "# Notes\nfine\n").unwrap();
+  std::fs::write(dir.join("outside.txt"), "not for the engine\n").unwrap();
+  let mut server = Server::start(&dir, &project, &url);
+  let mut events = Vec::new();
+  let init = server.send(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  let init = server.response(init, &mut events);
+  assert_eq!(
+    init["result"]["capabilities"]["attachments"], true,
+    "{init}"
+  );
+  let yolo = server.send("mode/set", json!({"mode": "yolo"}));
+  server.response(yolo, &mut events);
+
+  // A path outside the project is refused before the turn: the client
+  // has to send the bytes.
+  let refused = server.send(
+    "turn/send",
+    json!({"text": "q", "attachments": [{"path": "../outside.txt"}]}),
+  );
+  let refused = server.response(refused, &mut events);
+  assert_eq!(refused["error"]["code"], -32602, "{refused}");
+  assert!(
+    refused["error"]["message"]
+      .as_str()
+      .unwrap()
+      .contains("outside the project"),
+    "{refused}"
+  );
+  // Neither text nor files: nothing to send.
+  let empty = server.send("turn/send", json!({"text": " "}));
+  assert_eq!(server.response(empty, &mut events)["error"]["code"], -32602);
+
+  // Bytes from the client, a path inside the project.
+  let shot = png(300, 150);
+  let send = server.send(
+    "turn/send",
+    json!({"text": "what is this?", "attachments": [
+      {"name": "/home/me/Downloads/shot.png", "data": b64(&shot)},
+      {"path": "notes.md"},
+    ]}),
+  );
+  let accepted = server.response(send, &mut events);
+  assert_eq!(accepted["result"]["queued"], false, "{accepted}");
+  let summary = finish_turn(&server, &mut events);
+  assert_eq!(summary["outcome"], "answer", "{summary}");
+  assert!(
+    summary["usage"]["attachment_tokens"].as_u64().unwrap() > 0,
+    "{summary}"
+  );
+
+  let user = events
+    .iter()
+    .find(|e| e["type"] == "user_message")
+    .expect("user_message")
+    .clone();
+  let files = user["attachments"].as_array().unwrap().clone();
+  assert_eq!(files.len(), 2, "{user}");
+  assert_eq!(files[0]["name"], "shot.png", "only the file name: {user}");
+  assert_eq!(files[0]["kind"], "image");
+  assert_eq!(files[0]["width"], 300);
+  assert!(files[0]["thumbnail"].is_string() && files[0]["data"].is_string());
+  assert_eq!(files[1]["kind"], "text");
+  assert_eq!(files[1]["lines"], 2);
+  let tool = events
+    .iter()
+    .find(|e| e["type"] == "tool_attachments")
+    .expect("tool_attachments")
+    .clone();
+  assert_eq!(tool["attachments"][0]["name"], "logo.png", "{tool}");
+
+  // What the model got: the question with an image and the text file,
+  // then the tool's image in a user message after the tool result.
+  let reqs = seen.lock().unwrap().clone();
+  assert_eq!(reqs.len(), 2);
+  let question =
+    &reqs[0]["messages"].as_array().unwrap().last().unwrap()["content"];
+  assert_eq!(question[0]["type"], "image_url", "{question}");
+  let url0 = question[0]["image_url"]["url"].as_str().unwrap();
+  assert!(url0.starts_with("data:image/png;base64,"));
+  assert_eq!(question[1]["type"], "text");
+  assert!(question[1]["text"].as_str().unwrap().contains("# Notes"));
+  assert_eq!(question[2]["text"], "what is this?");
+  let second = reqs[1]["messages"].as_array().unwrap();
+  let roles: Vec<&str> =
+    second.iter().map(|m| m["role"].as_str().unwrap()).collect();
+  assert_eq!(roles[roles.len() - 2..], ["tool", "user"], "{roles:?}");
+  assert_eq!(
+    second.last().unwrap()["content"][1]["type"],
+    "image_url",
+    "{second:?}"
+  );
+
+  // The history has them.
+  let history = server.send("session/history", json!(null));
+  let history = server.response(history, &mut events);
+  let messages = history["result"]["messages"].as_array().unwrap().clone();
+  assert_eq!(messages[0]["attachments"].as_array().unwrap().len(), 2);
+  assert_eq!(messages[2]["attachments"][0]["name"], "logo.png");
+  let bye = server.send("shutdown", json!({}));
+  server.response(bye, &mut events);
+  drop(server);
+
+  // A new process continues the conversation: the files came back from
+  // the saved conversation, even though they are gone from the disk.
+  std::fs::remove_file(project.join("logo.png")).unwrap();
+  std::fs::remove_file(project.join("notes.md")).unwrap();
+  let mut again = Server::start_with(&dir, &project, &url, &["-c"]);
+  let init = again.send(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  again.response(init, &mut events);
+  let history = again.send("session/history", json!(null));
+  let history = again.response(history, &mut events);
+  let messages = history["result"]["messages"].as_array().unwrap().clone();
+  let first = &messages[0]["attachments"];
+  assert_eq!(first[0]["name"], "shot.png", "{history}");
+  assert_eq!(first[0]["data"], files[0]["data"], "the same image");
+  assert_eq!(first[1]["name"], "notes.md");
+  let bye = again.send("shutdown", json!({}));
+  again.response(bye, &mut events);
   let _ = std::fs::remove_dir_all(&dir);
 }

@@ -618,7 +618,7 @@ fn tool_use_round_trip_replays_the_turn_and_keeps_the_prefix() {
   let project = sb.project(&[("notes.txt", "hello from the notes\n")]);
   let out = sb.run_detached(
     &project,
-    &["-p", "anthropic", "-q", "-a", "what is in notes.txt?"],
+    &["-p", "anthropic", "-q", "--agent", "what is in notes.txt?"],
     &[KEY_ENV],
   );
   assert_ok(&out);
@@ -720,7 +720,7 @@ fn parallel_calls_get_their_results_in_one_message_with_is_error() {
   let project = sb.project(&[("a.txt", "alpha\n")]);
   let out = sb.run_detached(
     &project,
-    &["-p", "anthropic", "-q", "-a", "read both"],
+    &["-p", "anthropic", "-q", "--agent", "read both"],
     &[KEY_ENV],
   );
   assert_ok(&out);

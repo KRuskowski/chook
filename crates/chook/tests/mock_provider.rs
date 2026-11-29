@@ -658,7 +658,7 @@ fn agent_reads_a_file_and_sends_the_result_back() {
   let project = sb.project("notes.txt", "hello from the notes\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "what is in notes.txt?"]),
+    &agent_args(&mock.url, &["--agent", "what is in notes.txt?"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -730,7 +730,10 @@ fn agent_refuses_paths_outside_the_folder() {
   let project = sb.project("a.txt", "a\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "read /etc/passwd and ../config.toml"]),
+    &agent_args(
+      &mock.url,
+      &["--agent", "read /etc/passwd and ../config.toml"],
+    ),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -768,7 +771,7 @@ fn agent_applies_a_change_with_yes() {
   let project = sb.project("calc.py", "def add(a, b):\n  return a - b\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "--yes", "fix add"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "fix add"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -873,7 +876,7 @@ fn agent_conversation_continues_without_agent_mode() {
   let env = [("CHOOK_API_KEY", "sk-x")];
   assert_ok(&sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "read notes.txt"]),
+    &agent_args(&mock.url, &["--agent", "read notes.txt"]),
     &env,
   ));
   let out = sb.run_detached(
@@ -1162,7 +1165,7 @@ fn empty_streamed_answer_is_asked_again_without_streaming() {
   let project = sb.project("notes.txt", "hello\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "read notes.txt"]),
+    &agent_args(&mock.url, &["--agent", "read notes.txt"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1304,7 +1307,7 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
     MockServer::routed(helper_router(project.clone(), Arc::clone(&seen)));
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "--yes", "fix add with a helper"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "fix add with a helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1461,7 +1464,7 @@ fn helpers_have_short_names_the_tools_accept() {
   });
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "--yes", "use a helper"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "use a helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1562,7 +1565,7 @@ fn helpers_are_absent_outside_a_git_repository() {
   let project = sb.project("a.txt", "a\n");
   let out = sb.run_detached(
     &project,
-    &agent_args(&mock.url, &["-a", "hi"]),
+    &agent_args(&mock.url, &["--agent", "hi"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   assert_ok(&out);
@@ -1609,7 +1612,7 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
     })
   });
   let mut cmd = sb.command(
-    &agent_args(&mock.url, &["-a", "--yes", "use a slow helper"]),
+    &agent_args(&mock.url, &["--agent", "--yes", "use a slow helper"]),
     &[("CHOOK_API_KEY", "sk-x")],
   );
   cmd
