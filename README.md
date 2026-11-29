@@ -13,7 +13,7 @@ An AI assistant that works on your files, in a window or in the terminal, with a
 - **Any provider.** OpenAI, Mistral, Gemini, DeepSeek, Groq, xAI, OpenRouter, Ollama, a LiteLLM gateway or your own server, and Claude through Anthropic's own API with prompt caching. See [docs/providers.md](docs/providers.md).
 - **Works on your files, safely.** It reads, searches and edits the folder you start it in and shows every diff. Five modes, from read-only `plan` to `yolo`, plus rules per path decide what needs your yes. The operating system locks it into the folder: Landlock on Linux, an AppContainer on Windows. See [docs/agent.md](docs/agent.md) and [docs/permissions.md](docs/permissions.md).
 - **Helper agents.** The model hands work to helpers, each in its own copy of the project, also across several repositories. Watch them live, talk to them, then merge or drop their work. See [docs/subagents.md](docs/subagents.md) and [docs/workspaces.md](docs/workspaces.md).
-- **Memory.** `CHOOK.md` instruction files plus facts the model remembers between conversations, all kept on your computer. See [docs/memory.md](docs/memory.md).
+- **Memory.** `CHOOK.md` instruction files (and the `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Copilot files a project may already have) plus facts the model remembers between conversations, all kept on your computer. See [docs/memory.md](docs/memory.md).
 - **A desktop app and a terminal app.** The same engine behind both: saved conversations to resume, `/model` with effort levels and prices, Ctrl+G for your editor, colour themes, and a chicken fact at every start.
 - **Scriptable.** `git diff | chook "review this"` works from the shell. `chook serve --stdio` lets other programs drive it ([docs/protocol.md](docs/protocol.md)).
 

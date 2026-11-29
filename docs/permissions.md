@@ -115,9 +115,10 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `deny` and `ask` rules;
 - a `mode` stricter than the one you set (for example `plan`);
 - `[sandbox] exec` with fewer programs, and `network = "provider"`;
-- `[memory] enabled = false`.
+- `[memory] enabled = false`;
+- `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings)).
 
-Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
+Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `landlock = false`, `appcontainer = false`, `network = "any"`, names in `instruction_files` that your list does not have, `user_instruction_files`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
 ```
 ignored in /home/me/src/app/.chook/config.toml (a project file can only tighten): permissions.allow, permissions.mode = "yolo" (looser than auto-edit)

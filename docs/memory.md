@@ -2,7 +2,7 @@
 
 chook remembers things between conversations in two ways:
 
-- **Instruction files** you write yourself: `CHOOK.md` files with standing instructions ("answer in German", "this project uses tabs"), read at the start of every session.
+- **Instruction files** you write yourself: `CHOOK.md` files with standing instructions ("answer in German", "this project uses tabs"), read at the start of every session. The instruction files other AI tools use (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, ...) are read too, so a project that already has them needs no `CHOOK.md`.
 - **Remembered facts** the model saves as it works: a preference you stated, a correction you made, a decision about the project that the code does not show, where something lives. A later session finds them again.
 
 Both are on by default whenever chook works with your files (not in a plain `--chat`). `/memory` in the chat shows what is kept; `--no-memory` starts a session without either.
@@ -18,6 +18,43 @@ Both are on by default whenever chook works with your files (not in a plain `--c
 They go into the system prompt in that order, so the nearest file comes last. Files from the repository are marked as such: the model is told to follow them for how to work on the code, but that they come from the repository rather than from you, cannot grant permissions and cannot override you. Each file is read up to 32 KiB, all together up to 96 KiB. HTML comments (`<!-- ... -->`) are notes for people and are not sent to the model, except inside code (between backticks or in a fenced block); a file with nothing but comments counts as empty.
 
 The files are also sent in `chat` mode. `[memory] instructions = false` switches them off.
+
+### Files of other AI tools
+
+Many projects already have instructions for another AI tool. chook reads these files too, after its own, as files from the repository:
+
+| File | Written for | Read |
+|------|-------------|------|
+| `AGENTS.md` | AI agents in general | at the top of the project and in every folder down to where you started chook |
+| `CLAUDE.md` | Claude Code | at the top and in every folder down to where you started chook |
+| `.claude/CLAUDE.md` | Claude Code | at the top of the project |
+| `GEMINI.md` | Gemini CLI | at the top and in every folder down to where you started chook |
+| `.github/copilot-instructions.md` | GitHub Copilot | at the top of the project |
+| `CONVENTIONS.md` | any tool (aider's convention) | at the top of the project |
+
+Only when you name them (see [Settings](#settings)):
+
+| File | Written for | Why not by default |
+|------|-------------|--------------------|
+| `.cursor/rules/*.mdc`, `.cursorrules` | Cursor | Cursor's rules are often many files, each for some part of the code; all of them at once would fill the prompt with rules that do not apply |
+| `.windsurfrules`, `.windsurf/rules/*.md` | Windsurf | the same |
+| `CLAUDE.local.md` | Claude Code | the personal file of whoever uses Claude Code in that checkout, usually not committed; chook cannot tell it from a committed one, and Claude Code itself is moving away from it |
+
+The order in the system prompt is: chook's own files (your `CHOOK.md`, the project's, the folders'), then your own files for other tools if you named any, then the project's files for other tools in the order of the list above (`AGENTS.md` first). The model is told that earlier files weigh more: where they disagree, your own files win over the repository's, and chook's own over the others.
+
+A file written for one other program (`CLAUDE.md`, `GEMINI.md`, Copilot's, Cursor's, Windsurf's) is marked as such: the model follows what it says about the code and the project, but is told that the tool names and commands in it (such as Bash, TaskCreate or slash commands in a `CLAUDE.md`) belong to that program, not to chook, and to use its own tools for the same purpose. `AGENTS.md` and `CONVENTIONS.md` are not written for one program and get no such note.
+
+Each file goes in once:
+
+- A file that several names lead to (`CLAUDE.md` as a symbolic link to `AGENTS.md`) is read once, under the first name.
+- A file with the same text as an earlier one (a copy) is left out.
+- A line that only imports another file that is in the prompt anyway (`@AGENTS.md` in a `CLAUDE.md`, as Claude Code and Gemini CLI write it) is dropped; a `CLAUDE.md` with nothing else is left out. Other import lines stay as they are: chook does not read the files they name, but the model can read them with its file tools.
+
+A file in the project that is a symbolic link leading out of the project (or lies in a folder that does) is not read, whatever its name; this also holds for chook's own `CHOOK.md` files. Your own files may lead anywhere.
+
+When the files together are over 96 KiB, the last ones in the order are cut first: a file that does not fit whole is cut where the room ends, the files after it are left out, and the model is told which files were cut or left out (and that it can read them with its file tools).
+
+`/instructions` and the desktop app's Instructions panel list these files with who they were written for and, when one is there but not used, why (the same as another file, nothing but comments, leads out of the project, did not fit). The project's files of other tools can be edited there like the project's `CHOOK.md`. The line under the banner names them too: `instructions: CHOOK.md, AGENTS.md`.
 
 ### Editing them
 
@@ -150,9 +187,20 @@ A project's `.chook/config.toml` may add such `deny` and `ask` rules, and may sw
 ```toml
 [memory]
 enabled = true       # the remembered facts and the memory tools
-instructions = true  # the CHOOK.md files
+instructions = true  # the instruction files (CHOOK.md and those of other tools)
 budget = 8000        # characters of the index in the system prompt
+# The files of other AI tools read in the project, in this order (this is
+# the default list); [] reads only the CHOOK.md files.
+instruction_files = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md",
+                     "GEMINI.md", ".github/copilot-instructions.md",
+                     "CONVENTIONS.md"]
+# Your own files for other tools; none by default.
+user_instruction_files = ["~/.claude/CLAUDE.md"]
 ```
+
+`instruction_files` replaces the default list: to add Cursor's rules, write the whole list with `".cursor/rules/*.mdc"` in it. A name is a path in the project with `/`; a `*` in the file name matches any name (`.cursor/rules/*.mdc`). Any other name works as well (`CONTRIBUTING.md`), read at the top of the project and marked as from the repository. A project's `.chook/config.toml` may give a shorter `instruction_files` list, to read fewer of them (`instruction_files = []` for none); it cannot add names, and names it adds are ignored with a warning.
+
+`user_instruction_files` names your own instruction files for other tools, such as Claude Code's `~/.claude/CLAUDE.md` or Gemini CLI's `~/.gemini/GEMINI.md`. They are never read unless you name them here (only in your own config file; a project cannot name them). chook reads them at the start, before the sandbox lock (on Windows the sandbox gets read access to just these files), marks them as yours and as written for that tool, and puts them after chook's own files. They are listed in `/instructions` but not edited there: they belong to the other tool.
 
 `--no-memory` (also for `chook serve`) switches off both for one run: no memory tools, no index, no instruction files. `chook --permissions` shows whether the memory is on and why.
 

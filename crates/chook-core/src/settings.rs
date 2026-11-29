@@ -5,8 +5,9 @@
 //! Precedence, lowest first: built-in defaults, the user config, the
 //! project config, decisions made in the session, flags. The project
 //! config may only tighten: its `deny` and `ask` rules count, and so do a
-//! stricter mode, a shorter `exec` list, `network = "provider"` and
-//! `[memory] enabled = false`. Its `[workspace]` section, which names
+//! stricter mode, a shorter `exec` list, `network = "provider"`,
+//! `[memory] enabled = false` and a shorter `[memory] instruction_files`
+//! list. Its `[workspace]` section, which names
 //! the repositories helpers get a copy of (see docs/workspaces.md),
 //! describes the project rather than loosening anything, and is read too.
 //! Anything else in it (`allow` rules, a looser mode, extra folders,
@@ -51,6 +52,8 @@ pub struct MemorySettings {
   pub budget: usize,
   /// Why the memory is off, when it is.
   pub off: Option<String>,
+  /// Which instruction files of other tools are read.
+  pub sources: crate::instruction_sources::Sources,
 }
 
 /// The effective settings of a session.
@@ -154,6 +157,7 @@ struct ProjectWorkspace {
 #[derive(Debug, Default, Deserialize)]
 struct ProjectMemory {
   enabled: Option<bool>,
+  instruction_files: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -177,7 +181,7 @@ struct ProjectSandbox {
 const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("permissions", &["mode", "ask", "deny"]),
   ("sandbox", &["landlock", "appcontainer", "exec", "network"]),
-  ("memory", &["enabled"]),
+  ("memory", &["enabled", "instruction_files"]),
   ("workspace", &["repos", "order"]),
 ];
 
@@ -195,6 +199,7 @@ struct Project {
   exec: Option<Vec<String>>,
   network: Option<Network>,
   memory: Option<bool>,
+  instruction_files: Option<Vec<String>>,
   workspace: ProjectWorkspace,
   ignored: Vec<String>,
 }
@@ -288,6 +293,7 @@ fn parse_project(
     exec: typed.sandbox.exec,
     network: typed.sandbox.network,
     memory: typed.memory.enabled,
+    instruction_files: typed.memory.instruction_files,
     workspace: typed.workspace,
     ignored,
   })
@@ -353,6 +359,7 @@ pub fn resolve(
       .budget
       .unwrap_or(config::DEFAULT_MEMORY_BUDGET),
     off: None,
+    sources: instruction_sources(&memory_config)?,
   };
   if !memory.enabled {
     memory.off = Some("[memory] enabled = false".to_string());
@@ -423,6 +430,27 @@ pub fn resolve(
       }
       _ => {}
     }
+    // Only names the user's list has: a project may read fewer files of
+    // other tools, never more.
+    if let Some(list) = project.instruction_files {
+      let mut names = Vec::new();
+      for name in &list {
+        let checked =
+          crate::instruction_sources::check_name(name).map_err(|e| {
+            anyhow!(
+              "{}, in [memory]: instruction_files: {e}",
+              project.file.display()
+            )
+          })?;
+        names.push(checked);
+      }
+      for name in &names {
+        if !memory.sources.names.contains(name) {
+          ignored.push(format!("memory.instruction_files \"{name}\""));
+        }
+      }
+      memory.sources.names.retain(|n| names.contains(n));
+    }
   }
 
   // Flags: the user's own choice, so they may loosen.
@@ -469,6 +497,38 @@ pub fn resolve(
     memory,
     workspace,
   })
+}
+
+/// `[memory] instruction_files` and `user_instruction_files` of the
+/// user config.
+fn instruction_sources(
+  m: &config::MemoryConfig,
+) -> Result<crate::instruction_sources::Sources> {
+  use crate::instruction_sources::{Sources, check_name};
+  let mut sources = Sources::default();
+  if let Some(list) = &m.instruction_files {
+    sources.names.clear();
+    for name in list {
+      let name = check_name(name)
+        .map_err(|e| anyhow!("in [memory]: instruction_files: {e}"))?;
+      if !sources.names.contains(&name) {
+        sources.names.push(name);
+      }
+    }
+  }
+  for file in m.user_instruction_files.iter().flatten() {
+    let path = config::expand_tilde(file.trim());
+    if !path.is_absolute() {
+      bail!(
+        "in [memory]: user_instruction_files: `{file}` must be a full \
+         path or start with ~/, like ~/.claude/CLAUDE.md"
+      );
+    }
+    if !sources.user_files.contains(&path) {
+      sources.user_files.push(path);
+    }
+  }
+  Ok(sources)
 }
 
 /// Checks and canonicalizes `[sandbox] extra_read` or `extra_write`.
@@ -697,6 +757,18 @@ pub fn report(
     "instructions (CHOOK.md): {}",
     if m.instructions { "on" } else { "off" }
   ));
+  if m.instructions {
+    let mut other = m.sources.names.clone();
+    other.extend(m.sources.user_files.iter().map(|f| config::tilde(f)));
+    line(format!(
+      "instructions of other tools: {}",
+      if other.is_empty() {
+        "none".to_string()
+      } else {
+        other.join(", ")
+      }
+    ));
+  }
   out
 }
 
@@ -804,6 +876,71 @@ mod tests {
     let s = resolve(&user(""), Some(&d.config), &d.root, &flags).unwrap();
     assert!(!s.memory.enabled && !s.memory.instructions);
     assert_eq!(s.memory.off.as_deref(), Some("--no-memory"));
+  }
+
+  #[test]
+  fn instruction_files_of_other_tools_a_project_can_only_cut() {
+    use crate::instruction_sources::default_names;
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert_eq!(s.memory.sources.names, default_names());
+    assert!(s.memory.sources.user_files.is_empty());
+    // The user's list replaces the default one, in its order.
+    let s = resolve_in(
+      &d,
+      "[memory]\ninstruction_files = [\".cursorrules\", \"AGENTS.md\", \
+       \"AGENTS.md\"]\n",
+      None,
+    );
+    assert_eq!(s.memory.sources.names, [".cursorrules", "AGENTS.md"]);
+    let s = resolve_in(&d, "[memory]\ninstruction_files = []\n", None);
+    assert!(s.memory.sources.names.is_empty());
+    // The user's own file for another tool: only when named.
+    let s = resolve_in(
+      &d,
+      "[memory]\nuser_instruction_files = [\"~/.claude/CLAUDE.md\"]\n",
+      None,
+    );
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(
+      s.memory.sources.user_files,
+      [home.join(".claude").join("CLAUDE.md")]
+    );
+    // A project may remove names, never add any, and never name files of
+    // the user.
+    let s = resolve_in(
+      &d,
+      "",
+      Some(
+        "[memory]\ninstruction_files = [\"AGENTS.md\", \".cursorrules\"]\n\
+         user_instruction_files = [\"~/.ssh/id_ed25519\"]\n",
+      ),
+    );
+    assert_eq!(s.memory.sources.names, ["AGENTS.md"]);
+    assert!(s.memory.sources.user_files.is_empty());
+    assert_eq!(
+      s.ignored,
+      [
+        "memory.user_instruction_files",
+        "memory.instruction_files \".cursorrules\"",
+      ]
+    );
+    let s = resolve_in(&d, "", Some("[memory]\ninstruction_files = []\n"));
+    assert!(s.memory.sources.names.is_empty());
+    // Names outside the project are refused, in either file.
+    let bad = user("[memory]\ninstruction_files = [\"../x.md\"]\n");
+    let e = resolve(&bad, Some(&d.config), &d.root, &Flags::default());
+    assert!(format!("{:#}", e.unwrap_err()).contains("without `..`"));
+    let bad = user("[memory]\nuser_instruction_files = [\"CLAUDE.md\"]\n");
+    let e = resolve(&bad, Some(&d.config), &d.root, &Flags::default());
+    assert!(format!("{:#}", e.unwrap_err()).contains("~/.claude/CLAUDE.md"));
+    std::fs::write(
+      d.root.join(PROJECT_FILE),
+      "[memory]\ninstruction_files = [\"/etc/passwd\"]\n",
+    )
+    .unwrap();
+    let e = resolve(&user(""), Some(&d.config), &d.root, &Flags::default());
+    assert!(format!("{:#}", e.unwrap_err()).contains("instruction_files"));
   }
 
   #[test]

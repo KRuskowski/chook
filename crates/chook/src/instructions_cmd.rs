@@ -1,6 +1,7 @@
-//! `/instructions`: the instruction files (`CHOOK.md`) that apply to the
-//! session, listed; `/instructions global` or `/instructions project`
-//! opens one in the user's editor (through the supervisor while the
+//! `/instructions`: the instruction files (`CHOOK.md`, and the files of
+//! other AI tools such as `AGENTS.md`) that apply to the session, listed
+//! with who they were written for; `/instructions global` or
+//! `/instructions project` opens one in the user's editor (through the supervisor while the
 //! sandbox lock is on, like Ctrl+G) and saves it through the engine,
 //! which writes the user's own file through the supervisor too. A file
 //! that is not there yet starts with a short commented example.
@@ -10,8 +11,8 @@
 
 use chook_core::instruction_files;
 use chook_protocol::{
-  InstructionAuthor, InstructionFileInfo, InstructionScope, InstructionsList,
-  InstructionsText,
+  InstructionAuthor, InstructionFileInfo, InstructionScope, InstructionTool,
+  InstructionsList, InstructionsText,
 };
 
 /// The file id for an argument of `/instructions`: `global` (also `user`,
@@ -50,7 +51,14 @@ pub fn row(f: &InstructionFileInfo) -> String {
     state.push("not there yet".to_string());
   } else {
     state.push(size(f.size));
-    state.push(if f.loaded { "in use" } else { "not in use" }.into());
+    state.push(match (&f.not_loaded, f.loaded) {
+      (_, true) => "in use".to_string(),
+      (Some(why), false) => format!("not in use: {why}"),
+      (None, false) => "not in use".to_string(),
+    });
+  }
+  if f.tool != InstructionTool::Chook {
+    state.push(format!("written for {}", f.tool.label()));
   }
   if f.author == InstructionAuthor::Repository {
     state.push("shared through the repository".into());
@@ -114,10 +122,12 @@ mod tests {
       } else {
         InstructionAuthor::Repository
       },
+      tool: InstructionTool::Chook,
       path: "CHOOK.md".into(),
       exists,
       size: if exists { 1300 } else { 0 },
       loaded: exists,
+      not_loaded: None,
       editable: true,
       not_editable: None,
     }
@@ -143,6 +153,25 @@ mod tests {
     let mut locked = info(InstructionScope::Global, true);
     locked.not_editable = Some("the supervisor is not running".into());
     assert!(row(&locked).contains("cannot be edited here: the supervisor"));
+    // Files of other tools say who they were written for, and why one
+    // that is there is not used.
+    let mut claude = info(InstructionScope::Project, true);
+    claude.path = "CLAUDE.md".into();
+    claude.tool = InstructionTool::ClaudeCode;
+    claude.loaded = false;
+    claude.not_loaded = Some("it holds the same as AGENTS.md".into());
+    let r = row(&claude);
+    assert!(
+      r.contains(
+        "CLAUDE.md                    1.3 KiB · not in use: it holds the \
+         same as AGENTS.md · written for Claude Code · shared through the \
+         repository"
+      ),
+      "{r}"
+    );
+    let mut agents = info(InstructionScope::Folder, true);
+    agents.tool = InstructionTool::Agents;
+    assert!(row(&agents).contains("in use · written for AI agents in general"));
     let list = InstructionsList {
       files: vec![info(InstructionScope::Global, true)],
       enabled: false,

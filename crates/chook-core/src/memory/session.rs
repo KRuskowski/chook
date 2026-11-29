@@ -103,9 +103,10 @@ impl SessionMemory {
     out.budget = settings.budget;
     out.session = session_id();
     if settings.instructions {
-      let files = instructions::collect(root, cwd);
+      let files = instructions::collect(&settings.sources, root, cwd);
       out.instructions = instructions::render(&files, root);
       out.instruction_files = files
+        .files
         .iter()
         .map(|f| shown_path(&f.path, f.trust, root))
         .collect();
@@ -386,6 +387,7 @@ mod tests {
       instructions: true,
       budget: 4_000,
       off: None,
+      sources: Default::default(),
     }
   }
 
