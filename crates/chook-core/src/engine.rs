@@ -1049,6 +1049,7 @@ impl Engine {
         body: params.body,
         kind: params.kind.map(Into::into),
         importance: params.importance,
+        trigger: None,
       },
     )?;
     Ok(p::MemoryFactResult {

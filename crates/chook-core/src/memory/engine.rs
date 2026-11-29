@@ -154,6 +154,9 @@ pub struct FactEdit {
   pub importance: Option<u8>,
   /// For a reminder: done (`true`) or open again (`false`).
   pub done: Option<bool>,
+  /// A new trigger (which makes the fact a reminder), or `Some(None)` to
+  /// take a reminder's trigger away.
+  pub trigger: Option<Option<Trigger>>,
 }
 
 /// Where `promote` moves workspace facts.
@@ -1546,15 +1549,22 @@ impl Memory {
       kind: Some(kind),
       importance: Some(change.importance.unwrap_or(fact.importance)),
       source: Some(fact.source.clone()),
+      trigger: change.trigger.clone().flatten(),
       ..RememberInput::default()
     };
     let done = change.done;
+    let clear_trigger = matches!(change.trigger, Some(None));
     let now = self.now();
     self.batch(|m| {
       let mut fact = m.remember_in(&region, input)?.fact;
-      if let Some(done) = done {
+      if done.is_some() || (clear_trigger && fact.row.reminder.is_some()) {
         let mut rem = fact.row.reminder.clone().unwrap_or_default();
-        rem.done_at = done.then_some(now);
+        if let Some(done) = done {
+          rem.done_at = done.then_some(now);
+        }
+        if clear_trigger {
+          rem.trigger = None;
+        }
         fact.row.reminder = Some(rem);
         m.store.update_fact(&fact.row)?;
       }

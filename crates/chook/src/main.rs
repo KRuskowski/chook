@@ -59,6 +59,7 @@ Examples:
   chook --chat \"hi\"                  a plain chat without file tools
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
+  chook memory search \"tabs\"         what chook remembers (chook memory --help)
   chook --login                      enter an API key and keep it";
 
 #[derive(Debug, Parser)]
@@ -248,7 +249,8 @@ pub struct Cli {
 
   /// The memory from the shell: `stats`, `export DIR` (a folder of
   /// Markdown files), `import DIR`, or `fetch-model` (downloads the local
-  /// model for meaning search once).
+  /// model for meaning search once). `chook memory --help` has more:
+  /// search, list, show, forget, promote, edit, reminders.
   #[arg(
     long,
     value_name = "CMD",
@@ -292,7 +294,7 @@ impl Cli {
   }
 }
 
-fn error_style() -> Style {
+pub(crate) fn error_style() -> Style {
   if stderr_colors() {
     Style::new()
       .fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)))
@@ -323,6 +325,10 @@ fn main() -> ExitCode {
   let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
   if serve::wanted(&args) {
     return serve::main(args[2..].to_vec());
+  }
+  // `chook memory ...`: the memory from the shell (see `memory_cli`).
+  if memory_cli::wanted(&args) {
+    return memory_cli::main(args[2..].to_vec());
   }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain

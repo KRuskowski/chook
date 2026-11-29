@@ -987,3 +987,85 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
     )]
   );
 }
+
+/// `chook ARGS` in `project` with the scratch home; stdout, stderr and
+/// whether it succeeded.
+fn chook_cli(
+  home: &Path,
+  project: &Path,
+  args: &[&str],
+) -> (String, String, bool) {
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+  cmd.args(args).env_clear().current_dir(project);
+  for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+    if let Some(v) = std::env::var_os(var) {
+      cmd.env(var, v);
+    }
+  }
+  let out = cmd
+    .env("HOME", home)
+    .env("USERPROFILE", home)
+    .env("APPDATA", home.join("appdata"))
+    .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+    .env("XDG_DATA_HOME", home.join("xdg-data"))
+    .env("CHOOK_DATA_DIR", home.join("data"))
+    .env("CHOOK_CONFIG", home.join("config.toml"))
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+  (
+    String::from_utf8_lossy(&out.stdout).into_owned(),
+    String::from_utf8_lossy(&out.stderr).into_owned(),
+    out.status.success(),
+  )
+}
+
+#[test]
+fn chook_memory_from_the_shell() {
+  let (url, _seen) = provider(|_| text("hi"));
+  let (_tmp, home, project) = scratch("cli", false);
+  let mut server = Server::start(&home, &project, &url, &[]);
+  server.ok(
+    "memory/remember",
+    json!({"name": "uses-tabs", "description": "Python is indented with \
+           tabs here", "kind": "project", "importance": 2}),
+  );
+  drop(server);
+
+  // Piped: one tab-separated line per fact, no colours.
+  let (out, err, ok) = chook_cli(&home, &project, &["memory", "list"]);
+  assert!(ok, "{err}");
+  assert_eq!(
+    out,
+    "project project\tuses-tabs\tproject\t2\tPython is indented with tabs \
+     here\n"
+  );
+  assert!(!out.contains('\u{1b}'));
+  let (out, _, ok) =
+    chook_cli(&home, &project, &["memory", "search", "indent", "python"]);
+  assert!(ok);
+  assert!(out.contains("\tuses-tabs\tmatched words\t"), "{out}");
+  let (out, _, ok) = chook_cli(&home, &project, &["memory", "stats", "--json"]);
+  assert!(ok);
+  let v: Value = serde_json::from_str(&out).unwrap();
+  fits("memory-layers.json", &v);
+  // Elsewhere, this project's facts are not listed; --project finds them.
+  let (out, _, _) = chook_cli(&home, &home, &["memory", "list"]);
+  assert_eq!(out, "");
+  let dir = project.display().to_string();
+  let (out, _, _) =
+    chook_cli(&home, &home, &["memory", "list", "--project", &dir]);
+  assert!(out.contains("uses-tabs"));
+  // Forgetting without a terminal needs --yes.
+  let (_, err, ok) =
+    chook_cli(&home, &project, &["memory", "forget", "uses-tabs"]);
+  assert!(!ok && err.contains("--yes"), "{err}");
+  // The old form still works.
+  let (out, err, ok) = chook_cli(&home, &project, &["--memory", "stats"]);
+  assert!(ok, "{err}");
+  assert!(out.contains("project project\t1\t"), "{out}");
+  let (out, _, ok) =
+    chook_cli(&home, &project, &["memory", "forget", "--yes", "uses-tabs"]);
+  assert!(ok);
+  assert_eq!(out, "forgot [uses-tabs] (project project)\n");
+}

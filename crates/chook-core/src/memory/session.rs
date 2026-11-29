@@ -522,6 +522,12 @@ fn fill_forever(
 
 /// The context of a session in `root`, and the source its writes are
 /// recorded under.
+/// The context a session started in `root` (canonical) opens the memory
+/// in: what `chook memory` uses to show the same layers as a chat there.
+pub fn context_for(root: &Path) -> Context {
+  context(root).0
+}
+
 fn context(root: &Path) -> (Context, String) {
   let helper = crate::helpers::is_helper();
   let named = std::env::var(WORKSPACE_ENV)
