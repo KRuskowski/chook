@@ -813,6 +813,84 @@ fn a_helpers_question() {
   check("approval-helper", &mut app);
 }
 
+/// Two helpers at work: api asks a question the orchestrator passed on
+/// to the user, web reported a warning; four entries on the board.
+fn team() -> App {
+  let mut app = session(true);
+  // Ages on the board are counted from here.
+  let now: i64 = 1_795_856_400;
+  app.now_override = Some(now);
+  app.pump([
+    event(json!({"type": "user_message",
+                 "text": "Show prices in cents, with the currency."})),
+    event(json!({"type": "helper_update", "name": "api",
+      "workspace": "calc-api", "state": "running", "model": "gpt-oss-120b"})),
+    event(json!({"type": "helper_update", "name": "web",
+      "workspace": "calc-web", "state": "running", "model": "gpt-oss-120b"})),
+  ]);
+  for e in [
+    json!({"type": "session_started", "resumed": false, "messages": 0}),
+    json!({"type": "user_message",
+           "text": "Make price() in src/lib.rs return cents."}),
+    json!({"type": "request_started", "model": "gpt-oss-120b"}),
+    json!({"type": "tool_started", "id": "a1", "tool": "board_post",
+           "label": "posting a claim on the board"}),
+    json!({"type": "tool_finished", "id": "a1", "outcome": "done",
+           "title": "posted #2 [claim] changing price()"}),
+    json!({"type": "tool_started", "id": "a2", "tool": "ask_orchestrator",
+           "label": "asking the orchestrator"}),
+  ] {
+    app.pump([event(json!({"type": "helper", "name": "api",
+                           "workspace": "calc-api", "event": e}))]);
+  }
+  let entries = [
+    json!({"id": 1, "author": "orchestrator", "kind": "decision",
+           "text": "Prices are integer cents everywhere.",
+           "at": now - 900}),
+    json!({"id": 2, "author": "api", "workspace": "calc-api",
+           "kind": "claim", "text": "changing price()",
+           "paths": ["src/lib.rs"], "at": now - 600}),
+    json!({"id": 3, "author": "api", "workspace": "calc-api",
+           "kind": "interface", "text": "`price() -> u32` returns cents",
+           "paths": ["src/lib.rs"], "at": now - 420}),
+    json!({"id": 4, "author": "web", "workspace": "calc-web",
+           "kind": "claim", "text": "adding the currency",
+           "paths": ["src/lib.rs", "web/index.html"], "at": now - 30}),
+  ];
+  for e in entries {
+    app.pump([event(json!({"type": "board_posted", "entry": e}))]);
+  }
+  app.pump([
+    event(json!({"type": "helper_report", "name": "web",
+      "workspace": "calc-web", "report": {"kind": "warning",
+      "text": "claims overlap on src/lib.rs", "at": 4}})),
+    event(json!({"type": "helper_question", "name": "api",
+      "workspace": "calc-api", "question": {"id": 1,
+      "question": "Should prices below one euro show as `0.99 €` or \
+                   `99 ct`?",
+      "options": ["0.99 €", "99 ct"], "escalated": true,
+      "note": "A question of how the shop looks: yours to decide."}})),
+  ]);
+  // The pop-ups of the question and the warning would cover the view.
+  app.model.take_notices();
+  app
+}
+
+#[test]
+fn a_question_passed_on_to_the_user() {
+  let mut app = team();
+  app.model.select_tab(1);
+  check("question", &mut app);
+}
+
+#[test]
+fn the_team_board() {
+  let mut app = team();
+  app.model.open_board();
+  app.outbox();
+  check("board", &mut app);
+}
+
 #[test]
 fn a_resumed_conversation() {
   let mut app = session(true);

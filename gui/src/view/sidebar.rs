@@ -2,9 +2,11 @@
 //! helpers) and the project's other workspaces, as in Claude Code. Each
 //! entry shows its state (pulsing while it works), its short name, what
 //! it does now, its tokens, cost and time, and a marker when it waits
-//! for an answer. A click shows it in the main view; the pointer on it
-//! brings out its actions, a right click lists them. The left edge is
-//! dragged to change the width.
+//! for an answer (an approval, or the answer to its question) or carries
+//! a warning it reported. A click shows it in the main view; the pointer
+//! on it brings out its actions, a right click lists them. Under the
+//! agents, the newest entries of the team board, which the board panel
+//! shows in full. The left edge is dragged to change the width.
 
 use super::*;
 
@@ -56,6 +58,7 @@ pub fn sidebar(app: &App) -> Option<Widget> {
   let agents = 1 + m.helpers.len();
   for (i, tab) in targets.iter().enumerate() {
     if i == agents {
+      list.extend(board_section(app, inner));
       let prune = (!m.listed_workspaces().is_empty()).then(|| {
         let mut b =
           ui::icon_button(Icon::Eraser, "", "prune", Look::Flat, theme);
@@ -68,6 +71,7 @@ pub fn sidebar(app: &App) -> Option<Widget> {
     list.push(entry(app, i, tab, inner, hovered == Some(i)));
   }
   if targets.len() == agents {
+    list.extend(board_section(app, inner));
     list.push(ui::spacer_fixed(6.0));
     list.push(section("Workspaces", None, theme));
     list.push(no_workspaces(app, inner));
@@ -115,6 +119,58 @@ pub fn sidebar(app: &App) -> Option<Widget> {
     Effect::fade(shown).shifted((1.0 - shown) * 30.0, 0.0),
   );
   Some(root)
+}
+
+/// Entries of the board the sidebar shows.
+const BOARD_ROWS: usize = 3;
+
+/// The board's section: its newest entries, one line each, and a button
+/// that opens the board panel. Nothing while the board is empty and no
+/// helper works.
+fn board_section(app: &App, inner: f32) -> Vec<Widget> {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  if m.board.entries.is_empty() && m.helpers.is_empty() {
+    return Vec::new();
+  }
+  let mut open =
+    ui::icon_button(Icon::StickyNote, "", "board:open", Look::Flat, theme);
+  small(&mut open, 24.0);
+  let mut out =
+    vec![ui::spacer_fixed(6.0), section("Board", Some(open), theme)];
+  if m.board.entries.is_empty() {
+    out.push(ui::label(
+      &ui::fit(
+        "Decisions, interfaces and claims of the helpers show here.",
+        FontFace::Sans,
+        12.0,
+        inner - 8.0,
+      ),
+      12.0,
+      c.text_disabled,
+    ));
+    return out;
+  }
+  for e in m.board.entries.iter().rev().take(BOARD_ROWS) {
+    let (icon, color) = super::board_kind_look(e.kind);
+    let text = format!("{}: {}", e.author, e.text);
+    let line = Rich::new().icon(icon, color).add(
+      &ui::fit(&text, FontFace::Sans, 12.0, inner - 30.0),
+      c.text_secondary,
+    );
+    let mut row = ui::clickable_row(
+      inner,
+      22.0,
+      vec![(6.0, line.label(12.0))],
+      "board:open",
+      false,
+      theme,
+    );
+    ui::ease_hover_row(&mut row, app.hover("board:open"));
+    out.push(row);
+  }
+  out
 }
 
 /// The sidebar's fill, a little lighter than the window's.
@@ -231,6 +287,8 @@ struct EntryLook {
   meta: Rich,
   working: bool,
   waiting: bool,
+  /// It reported a warning or a blocker the user has not looked at.
+  warned: bool,
 }
 
 fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
@@ -278,14 +336,27 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
         meta: meta(t.totals.tokens(), cost.or(t.totals.cost), secs, theme),
         working: busy,
         waiting,
+        warned: false,
       })
     }
     Tab::Helper(name) => {
       let h = m.helper(name)?;
-      let waiting = waits(tab);
+      let approval = waits(tab);
+      let waiting = approval || h.question.is_some();
       let working = h.state == HelperState::Running;
-      let line = if waiting {
+      let line = if approval {
         waiting_line()
+      } else if let Some(q) = &h.question {
+        let to = if q.escalated { "asks you: " } else { "asks: " };
+        Rich::new()
+          .icon(Icon::CircleHelp, c.warning)
+          .add(to, c.warning)
+          .add(&q.question, c.text_secondary)
+      } else if let Some(r) = &h.warning {
+        Rich::new()
+          .icon(Icon::TriangleAlert, c.error)
+          .add(&format!("{}: ", r.kind.name()), c.error)
+          .add(&r.text, c.text_secondary)
       } else if let Some(a) = h.transcript.activity().filter(|_| h.active()) {
         Rich::new().add(&a, c.text_secondary)
       } else if h.active() {
@@ -306,6 +377,7 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
         meta: meta(t.tokens(), t.cost, secs, theme),
         working,
         waiting,
+        warned: h.warning.is_some(),
       })
     }
     Tab::Workspace(name) => {
@@ -328,6 +400,7 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
         meta,
         working: w.live,
         waiting: false,
+        warned: false,
       })
     }
   }
@@ -401,12 +474,14 @@ fn entry(app: &App, i: usize, tab: &Tab, inner: f32, hovered: bool) -> Widget {
     *y = 9.0;
   }
   children.push(icon);
-  if look.waiting {
-    // The marker: a dot in the warning colour on the icon's corner.
+  if look.waiting || look.warned {
+    // The marker: a dot on the icon's corner, in the warning colour for
+    // a question, in the error colour for a warning it reported.
+    let color = if look.waiting { c.warning } else { c.error };
     let mut dot = ui::container(
       Layout::default(),
       0.0,
-      BoxStyle::fill(c.warning).with_radius(4.0),
+      BoxStyle::fill(color).with_radius(4.0),
       Vec::new(),
     );
     set_bounds(&mut dot, 23.0, 5.0, 8.0, 8.0);

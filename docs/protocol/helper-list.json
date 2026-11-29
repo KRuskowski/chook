@@ -42,6 +42,24 @@
             "null"
           ]
         },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HelperQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The question it waits to have answered, if any."
+        },
+        "reports": {
+          "description": "Its latest reports, oldest first (at most five).",
+          "items": {
+            "$ref": "#/$defs/HelperReport"
+          },
+          "type": "array"
+        },
         "short_name": {
           "default": null,
           "description": "The short name the model gave it (`login`), if any.",
@@ -81,6 +99,66 @@
       ],
       "type": "object"
     },
+    "HelperQuestion": {
+      "description": "A question a helper put to its orchestrator (`ask_orchestrator`). The\nhelper waits for the answer, up to `question_timeout`.",
+      "properties": {
+        "escalated": {
+          "default": false,
+          "description": "The orchestrator passed it on to the user.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "What `helpers/answer` refers to.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "description": "The orchestrator's note for the user, when it passed the question\non.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "Answers the helper suggests; any text is a valid answer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "question"
+      ],
+      "type": "object"
+    },
+    "HelperReport": {
+      "description": "A short message of a helper to its orchestrator (`report`).",
+      "properties": {
+        "at": {
+          "description": "Unix seconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/ReportKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text",
+        "at"
+      ],
+      "type": "object"
+    },
     "HelperState": {
       "description": "The state of a helper agent.",
       "oneOf": [
@@ -100,6 +178,31 @@
         {
           "const": "dropped",
           "description": "Its folder was deleted; only `workspaces/*` show it, until it is\npruned.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReportKind": {
+      "description": "What a helper's report is about.",
+      "oneOf": [
+        {
+          "const": "progress",
+          "description": "How far it got; never wakes the orchestrator.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something the orchestrator should know, e.g. a surprise that\naffects other helpers.",
+          "type": "string"
+        },
+        {
+          "const": "blocker",
+          "description": "It cannot go on without help.",
+          "type": "string"
+        },
+        {
+          "const": "done_early",
+          "description": "A part others wait for is done before the whole task is.",
           "type": "string"
         }
       ]

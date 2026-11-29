@@ -16,6 +16,8 @@
 //! {"op":"resume","workspace":"...","text":"...","model":null,
 //!  "short_name":null}
 //! {"op":"helper_message","workspace":"...","text":"..."}
+//! {"op":"helper_reply","workspace":"...","id":3,"text":"..."}
+//! {"op":"helper_notice","workspace":"...","text":"..."}
 //! {"op":"cancel_helper","workspace":"..."}
 //! {"op":"status","workspace":null}
 //! {"op":"inspect","workspace":null,"files":false}
@@ -76,7 +78,11 @@
 //! Helpers run as `chook serve --stdio` (see docs/protocol.md): the
 //! supervisor initializes each, sends the task as its first message,
 //! forwards `helper_message` requests as further messages, and asks it to
-//! shut down once its last turn is over. A helper runs with `--yes`, so
+//! shut down once its last turn is over. `helper_reply` and
+//! `helper_notice` pass the orchestrator's answers to a helper's team
+//! calls on (`team/reply`, `team/notice`; see [`crate::team`]); without
+//! `events` nobody gets those calls, and the supervisor answers them
+//! itself that nobody can be asked. A helper runs with `--yes`, so
 //! it only asks where an `ask` rule says so. Without `events` in the
 //! setup nobody watches its prompts and the supervisor answers them
 //! `unavailable`; with `events` the request is relayed like every other
@@ -158,6 +164,9 @@ pub struct HelperSetup {
   /// a git repository.
   #[serde(default)]
   pub repos: Vec<workspace::RepoSpec>,
+  /// Seconds a helper's question waits for an answer (0: the default).
+  #[serde(default)]
+  pub question_timeout_secs: u64,
   /// A folder per repository in each workspace, also for one: the
   /// project has several folders (see [`workspace::folder_repos`]).
   #[serde(default)]
@@ -239,6 +248,17 @@ pub enum Request {
   /// Stops a queued or running helper.
   CancelHelper {
     workspace: String,
+  },
+  /// The orchestrator's answer to a helper's team call (`team/reply`).
+  HelperReply {
+    workspace: String,
+    id: u64,
+    text: String,
+  },
+  /// News for a running helper's model (`team/notice`).
+  HelperNotice {
+    workspace: String,
+    text: String,
   },
   /// The answer to a helper's approval request, which the supervisor
   /// relayed (with `events` in the setup) instead of answering it.
@@ -323,6 +343,8 @@ impl Request {
         | Request::Delete { .. }
         | Request::HelperMessage { .. }
         | Request::CancelHelper { .. }
+        | Request::HelperReply { .. }
+        | Request::HelperNotice { .. }
         | Request::HelperApproval { .. }
         | Request::RenameHelper { .. }
         | Request::Resume { .. }
@@ -802,6 +824,22 @@ fn follow(
           serde_json::json!({"id": r.id, "decision": "unavailable"}),
         );
       }
+      // Likewise a team call: nobody runs the board or answers.
+      p::Event::TeamCall { id, tool, .. }
+        if relay.is_none()
+          && !matches!(tool.as_str(), "report" | "withdraw") =>
+      {
+        let text = if tool == "ask_orchestrator" {
+          "Nobody can answer questions in this session. Decide yourself as \
+           you think best, go on, and name the decision in your summary."
+        } else {
+          "Error: there is no team board in this session."
+        };
+        let _ = link.lock().unwrap().request(
+          p::method::TEAM_REPLY,
+          serde_json::json!({"id": id, "text": text}),
+        );
+      }
       p::Event::TurnFinished(t) => {
         if let Some(e) = &t.error {
           out.error = Some(e.clone());
@@ -1055,6 +1093,22 @@ impl Supervisor {
         self.message(&workspace, &text)
       }
       Request::CancelHelper { workspace } => self.cancel(&workspace),
+      Request::HelperReply {
+        workspace,
+        id,
+        text,
+      } => self.team(
+        &workspace,
+        p::method::TEAM_REPLY,
+        serde_json::json!({"id": id, "text": text}),
+        &text,
+      ),
+      Request::HelperNotice { workspace, text } => self.team(
+        &workspace,
+        p::method::TEAM_NOTICE,
+        serde_json::json!({"text": text}),
+        &text,
+      ),
       Request::HelperApproval {
         workspace,
         id,
@@ -1215,6 +1269,26 @@ impl Supervisor {
         format!("the helper in `{name}` is queued and has not started yet")
       }),
     }
+  }
+
+  /// Passes the orchestrator's answer to a team call, or news, on to the
+  /// running helper in workspace `name`.
+  fn team(
+    &self,
+    name: &str,
+    method: &str,
+    params: serde_json::Value,
+    text: &str,
+  ) -> Result<Reply> {
+    workspace::validate_name(name)?;
+    if text.len() > EDIT_LIMIT {
+      bail!("the text is too long");
+    }
+    let link = self.link(name)?;
+    link.lock().unwrap().request(method, params)?;
+    Ok(Reply::Sent {
+      workspace: name.to_string(),
+    })
   }
 
   /// Passes the parent's answer to a helper's approval request on.
@@ -1829,6 +1903,12 @@ impl Supervisor {
       ("CHOOK_ANIMATIONS".into(), "off".into()),
       ("NO_COLOR".into(), "1".into()),
     ];
+    if self.hs().question_timeout_secs > 0 {
+      env.push((
+        crate::team::QUESTION_ENV.into(),
+        self.hs().question_timeout_secs.to_string().into(),
+      ));
+    }
     let memory_dir = self.hs().memory_dir.clone();
     match &memory_dir {
       // The helper opens the parent's memory in its workspace's region.
@@ -2739,6 +2819,15 @@ mod tests {
       },
       Request::CancelHelper {
         workspace: "p-fix".into(),
+      },
+      Request::HelperReply {
+        workspace: "p-fix".into(),
+        id: 3,
+        text: "Answer from the orchestrator: cents".into(),
+      },
+      Request::HelperNotice {
+        workspace: "p-fix".into(),
+        text: "web claims lib.rs too".into(),
       },
       Request::StartAgent {
         workspace: "p-fix".into(),

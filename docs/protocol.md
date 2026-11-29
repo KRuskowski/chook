@@ -65,6 +65,11 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `helpers/events` | `{name, limit?}` | `{events: [Event]}`: the newest events of a helper of this session (default 50) |
 | `helpers/approve` | `{name, id, decision, reason?}` | `{}`: answers a helper's approval request (see [Helpers' approvals](#helpers-approvals)) |
 | `helpers/rename` | `{name, new_name}` | Changed; a new short name for a helper of this session (the old one keeps working) |
+| `helpers/answer` | `{name, id, text}` | `{}`: the user answers a helper's question (`helper_question`) directly (see [Helpers' questions, reports and the board](#helpers-questions-reports-and-the-board)) |
+| `board/list` | `{since?, kind?, query?}` | `{entries: [BoardEntry], unavailable?}`: the team board of the conversation; `since` only entries with a higher id, `query` a search by words and meaning (best first; without one, oldest first) |
+| `board/promote` | `{ids}` | Changed; keeps decisions and interfaces of the board as notes in the project's memory |
+| `team/reply` | `{id, text}` | `{}`: only for a helper engine: the answer to its `team_call` (the supervisor sends it) |
+| `team/notice` | `{text}` | `{}`: only for a helper engine: news for its model, added to its next tool result (the supervisor sends it) |
 | `memory/list` | `{region?, layer?, superseded?}` | `MemoryList`: the facts the session sees, with its knowledge layers and its open reminders (see [Memory](#memory)) |
 | `memory/recall` | `{query?, region?, limit?, kind?}` | `{results: [MemoryRecalled]}`: the facts that matter for a query, best first, each with why and the words that matched |
 | `memory/get` | `{name}` | `MemoryFactDetails`: one fact with its body and links |
@@ -102,7 +107,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
-`HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?}`; states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
+`HelperInfo` is `{workspace, short_name?, state, model?, task, elapsed_secs?, files_changed?, error?, summary?, this_session, path?, question?, reports?}` (`question`: the `HelperQuestion` it waits on; `reports`: its latest `HelperReport`s, at most five); states are `created`, `queued`, `running`, `done`, `failed`, `timeout`, `interrupted`, `merged`, and `dropped` (only in `workspaces/*`: `helpers/list` leaves dropped workspaces out). `path` is the helper's folder: its clone, or with several repositories the folder of its clones.
 
 `HistoryMessage` is `{role, text, model?, interrupted, tool_calls: [{id, name, title}], tool_call_id?, is_error, attachments?: [Attachment], elided?, recalled?: [n]}`; `elided` says the model gets a stub in place of this tool output or these files, `recalled` the messages (numbered from 1) automatic recall sent passages of with this question; `attachments` are the files of a question, or those a tool result gave the model; `role` is `user`, `assistant` or `tool`. An answer that called tools lists them with the title of the terminal's line (`read src/main.rs`); a `tool` message is the result of the call `tool_call_id` names, and its `text` is the one-line summary the terminal shows (`120 lines`), not the full output. `session/history` runs on the engine like the other `session/*` methods, so during a turn it waits for the turn.
 
@@ -142,6 +147,17 @@ A helper agent runs with `--yes`, so it asks only where an `ask` rule says so. I
 - Without it, the engine answers every helper request `unavailable` at once, as chook always did; the helper then skips that call and says so.
 
 Either way the helper's `approval_resolved` follows, also inside a `helper` event. The terminal chat asks for them; its helper panel shows who waits.
+
+### Helpers' questions, reports and the board
+
+Helpers talk to their orchestrator (the main session's model) while they work; [subagents.md](subagents.md#questions-reports-and-the-team-board) describes how. A client sees it as top-level events of the main session, with the helper's `name` and `workspace`:
+
+- `helper_question` `{name, workspace, question: HelperQuestion}`: the helper waits for an answer. `HelperQuestion` is `{id, question, options?, escalated, note?}`; `options` are answers the helper suggests (any text is a valid answer). It comes again with `escalated: true` and the orchestrator's `note` when the orchestrator passes the question on to the user: show it to them then. The user may answer at any time with `helpers/answer {name, id, text}`; an `id` the helper does not wait for any more is an error.
+- `helper_question_resolved` `{name, workspace, id, by, answer?}`: settled, `by` the `orchestrator`, the `user`, `timeout` (nobody answered within `question_timeout`; the helper decides itself) or `gone` (the helper stopped waiting).
+- `helper_report` `{name, workspace, report: HelperReport}`: `HelperReport` is `{kind, text, at}`, `kind` one of `progress`, `warning`, `blocker`, `done_early`, `at` Unix seconds. chook itself reports overlapping claims on the board this way, as a `warning` of the helper that made the second claim (with `name: "orchestrator"` and an empty `workspace` when that was the orchestrator).
+- `board_posted` `{entry: BoardEntry}`: an entry went up on the team board. `BoardEntry` is `{id, author, workspace?, kind, text, paths?, at, promoted?}`; `kind` is `decision`, `interface`, `claim`, `question` or `note`, `author` the helper's name or `orchestrator`, `promoted` the name of the project memory note it was kept as (`board/promote`).
+
+Inside a helper's own engine the same tools are `team_call` events `{id, tool, arguments}`, answered with `team/reply`; the supervisor carries them between helper and orchestrator, and the orchestrator's clients never see them. A program that runs a helper engine itself (without chook's supervisor) answers them, or the helper's calls time out.
 
 ## Memory
 
@@ -336,6 +352,11 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `compaction_started` | `reason` | the model is asked for a summary of the older part (`manual`, `auto` or `overflow`), which may take a moment; cutting outputs down needs none and sends no `compaction_started`. It ends with `context_compacted`, or (when the summary failed) with the next `request_started` or `turn_finished`, or the error of `session/compact` |
 | `context_compacted` | `Compacted` | the conversation was made smaller for the model; the prompt cache starts over once |
 | `context_recalled` | `passages, messages` | automatic recall sent passages of the summarized part with the question: how many, and the messages (numbered from 1) they come from |
+| `helper_question` | `name, workspace, question` | a helper waits for an answer; again with `escalated` when passed on to the user (see [Helpers' questions, reports and the board](#helpers-questions-reports-and-the-board)) |
+| `helper_question_resolved` | `name, workspace, id, by, answer?` | a helper's question was settled: by the `orchestrator`, the `user`, `timeout` or `gone` |
+| `helper_report` | `name, workspace, report` | a helper's progress, warning, blocker or part done early; also overlapping claims |
+| `board_posted` | `entry` | an entry went up on the team board |
+| `team_call` | `id, tool, arguments` | only from a helper engine: a team tool its orchestrator runs (answered with `team/reply`) |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |

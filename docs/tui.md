@@ -115,7 +115,7 @@ Esc on an empty box, Alt+0, Ctrl+D or `/main` go back. The window then shows the
 
 What a helper's view shows is kept in the chat for its last 3000 events (answers are joined into whole texts when it gets full, so long answers stay complete). It is gone when chook ends; the helper's own conversation and log stay in its workspace (see [subagents.md](subagents.md#workspaces)).
 
-In a helper's view these commands work: `/main`, `/watch NAME`, `/helpers`, `/cancel NAME`, `/nick NAME NEW`, `/merge NAME` and `/drop NAME` (these two go back to the main conversation first, so their question and outcome stay in it; while the main agent is busy they have to wait for its answer), `/help`. Other commands answer that they belong to the main conversation. Ctrl+G works as usual, except while the main agent is busy: the editor belongs to the session the main agent is using, so the status line says to try again once its answer is done, and your text stays in the box.
+In a helper's view these commands work: `/main`, `/watch NAME`, `/helpers`, `/answer NAME TEXT`, `/board`, `/cancel NAME`, `/nick NAME NEW`, `/merge NAME` and `/drop NAME` (these two go back to the main conversation first, so their question and outcome stay in it; while the main agent is busy they have to wait for its answer), `/help`. Other commands answer that they belong to the main conversation. Ctrl+G works as usual, except while the main agent is busy: the editor belongs to the session the main agent is using, so the status line says to try again once its answer is done, and your text stays in the box.
 
 ## Helpers that ask
 
@@ -125,6 +125,20 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 - While the main agent works, the question waits until you open the helper's view (Alt+1), or until the answer is complete.
 
 `y`, `s`, `n`, `d` and `q` mean what they always mean, for that helper's session. `p` would write a rule into your settings file on behalf of a helper; chook does not do that, and allows the change for the rest of the helper's session instead. A helper waits for your answer until its time limit (`subagent_timeout`).
+
+## Questions, warnings and the board
+
+Helpers can also put questions to the main agent, the orchestrator, and report warnings while they work (see [subagents.md](subagents.md#questions-reports-and-the-team-board)). The panel shows them:
+
+```text
+   1 ? api   asks the orchestrator: cents or euros?            2.3k tok  41s
+   2 ! web   warning: claims overlap on src/lib.rs             1.8k tok  38s
+```
+
+- `?`: the helper waits for an answer. Usually the orchestrator answers; when it passes the question on to you, the row says `asks you: … · /answer api …`, the status line `api asks you · /answer api …`, and the conversation gets a line `api asks you: cents or euros? (cents, euros) · the orchestrator: … · answer with /answer api TEXT`. Answer with `/answer api TEXT`, or open the helper's view (Alt+1): there, what you type answers its question instead of going to it as a message. You may answer any question yourself, also before the orchestrator does.
+- `!`: the helper reported a warning or a blocker (the conversation says `web warns: …`). Opening its view marks it as seen.
+
+The helper's view shows its questions, the answers and its reports as lines in its output. `/board` lists the team board: every entry with its id, kind, author, the files it is about and the time (`/board claim` only claims, `/board price cents` a search, `/board keep 3` keeps entry 3, a decision or an interface, as a note in the project's memory).
 
 ## Commands for helpers
 
@@ -137,6 +151,8 @@ A helper works with `--yes`, so it asks only where an `ask` rule in your setting
 | `/nick NAME NEW` | give a helper a new short name (the model may keep using the old one) |
 | `/merge NAME` | review a helper's changes and merge them |
 | `/drop NAME` | delete a helper's workspace (asks first) |
+| `/answer NAME TEXT` | answer a helper's open question yourself |
+| `/board [KIND\|WORDS\|keep ID…]` | the team board: all, one kind, a search, or keep entries as project notes |
 | `/agents` | all helper workspaces of the project, also from earlier sessions |
 | `/orchestrate [on\|off]` | whether the model plans and hands the work to helpers (the orchestrator) or does most of it itself, for this session |
 | `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |

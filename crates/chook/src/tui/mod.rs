@@ -715,13 +715,21 @@ impl Tui {
     status.badge = if book.main_asking && self.view.is_some() {
       Some("main asks · Alt+0".into())
     } else {
-      book.asking().map(|(i, h)| {
-        if i < 9 {
-          format!("{} asks · Alt+{}", h.name, i + 1)
-        } else {
-          format!("{} asks", h.name)
-        }
-      })
+      book
+        .asking()
+        .map(|(i, h)| {
+          if i < 9 {
+            format!("{} asks · Alt+{}", h.name, i + 1)
+          } else {
+            format!("{} asks", h.name)
+          }
+        })
+        // A question the orchestrator passed on to the user.
+        .or_else(|| {
+          book
+            .asks_user()
+            .map(|h| format!("{} asks you · /answer {} …", h.name, h.name))
+        })
     };
     status
   }
@@ -1143,7 +1151,9 @@ impl Tui {
 
   fn start_view(&mut self, workspace: &str) {
     let (name, model) = {
-      let book = self.book.lock().expect("book");
+      let mut book = self.book.lock().expect("book");
+      // Its warning is seen now.
+      book.seen(workspace);
       match book.get(workspace) {
         Some(h) => (h.name.clone(), h.model.clone()),
         None => (workspace.to_string(), None),

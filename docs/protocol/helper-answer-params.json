@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The user's answer to a helper's question.",
+  "properties": {
+    "id": {
+      "description": "The `id` of its `helper_question`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "name": {
+      "description": "Short name or workspace name of the helper that asks.",
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "id",
+    "text"
+  ],
+  "title": "HelperAnswerParams",
+  "type": "object"
+}

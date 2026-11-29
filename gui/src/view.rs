@@ -7,6 +7,7 @@
 //! pieces that must survive a rebuild (the lists' scroll state and
 //! cards, the text fields' values, the animations).
 
+use chook_protocol::BoardKind;
 use chook_protocol::{
   Decision, HelperState, NoticeKind, Tier, TurnOutcome, Usage,
 };
@@ -1991,6 +1992,14 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       margin(line)
     }
+    Entry::Question {
+      id: qid,
+      question,
+      options,
+      escalated,
+      note,
+      end,
+    } => question_card(*qid, question, options, *escalated, note, end, theme),
   }
 }
 
@@ -1998,6 +2007,101 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
 fn sized_flex(mut w: Widget) -> Widget {
   ui::set_flex(&mut w, 0.0);
   w
+}
+
+/// A helper's question to its orchestrator: what it asks, the
+/// orchestrator's note when it passed the question on to the user, and,
+/// while it waits, its options as buttons (the message field answers
+/// too); once settled, who answered what.
+fn question_card(
+  qid: u64,
+  question: &str,
+  options: &[String],
+  escalated: bool,
+  note: &Option<String>,
+  end: &Option<(chook_protocol::QuestionEnd, Option<String>)>,
+  theme: &Theme,
+) -> Widget {
+  use chook_protocol::QuestionEnd;
+  let c = &theme.colors;
+  let p = pal();
+  let open = end.is_none();
+  let to = if escalated {
+    "asks you"
+  } else {
+    "asks the orchestrator"
+  };
+  let color = if open { c.warning } else { c.text_secondary };
+  let head = Rich::new()
+    .icon(Icon::CircleHelp, color)
+    .bold(to, color)
+    .label(12.5);
+  let mut children = vec![
+    head,
+    ui::markdown(
+      Some(format!("q{qid}")),
+      question,
+      small_md(theme, c.text, 14.0),
+    ),
+  ];
+  if let Some(n) = note {
+    children.push(
+      Rich::new()
+        .icon(Icon::Bird, p.lavender)
+        .add("the orchestrator: ", c.text_secondary)
+        .add(n, c.text)
+        .label(12.5),
+    );
+  }
+  match end {
+    None => {
+      if !options.is_empty() {
+        let buttons: Vec<Widget> = options
+          .iter()
+          .enumerate()
+          .take(6)
+          .map(|(i, o)| {
+            ui::button(
+              &ui::plain(o),
+              &format!("question:{qid}:{i}"),
+              Look::Normal,
+              theme,
+            )
+          })
+          .collect();
+        children.push(ui::row(6.0, 30.0, buttons));
+      }
+      children.push(
+        Rich::new()
+          .add(
+            "Type an answer below to answer it yourself.",
+            c.text_disabled,
+          )
+          .label(12.0),
+      );
+    }
+    Some((by, answer)) => {
+      let (who, icon) = match by {
+        QuestionEnd::Orchestrator => ("the orchestrator answered", Icon::Bird),
+        QuestionEnd::User => ("you answered", Icon::User),
+        QuestionEnd::Timeout => ("no answer in time; it decides", Icon::Clock),
+        QuestionEnd::Gone => ("it stopped waiting", Icon::CircleSlash),
+      };
+      let mut r = Rich::new()
+        .icon(icon, c.text_secondary)
+        .add(who, c.text_secondary);
+      if let Some(a) = answer {
+        r = r.add(": ", c.text_secondary).add(a, c.text);
+      }
+      children.push(r.label(12.5));
+    }
+  }
+  let fill = if open {
+    mix(c.warning, c.background, 0.975)
+  } else {
+    mix(c.surface, c.background, 0.5)
+  };
+  card(BoxStyle::fill(fill).with_radius(10.0), children)
 }
 
 pub fn decision_text(d: Decision) -> &'static str {
@@ -3680,7 +3784,7 @@ pub fn sidebar_width(app: &App) -> f32 {
 pub fn panel_width(app: &App) -> f32 {
   if !matches!(
     &app.model.dialog,
-    Some(Dialog::Instructions(_) | Dialog::Documents(_))
+    Some(Dialog::Instructions(_) | Dialog::Documents(_) | Dialog::Board)
   ) {
     return 0.0;
   }
@@ -3688,22 +3792,23 @@ pub fn panel_width(app: &App) -> f32 {
   (room * 0.46).clamp(340.0, 620.0) + 12.0
 }
 
-/// The side panel beside the transcript: the instruction files or the
-/// documents, with a title and a close button. It slides in from the right.
+/// The side panel beside the transcript: the instruction files, the
+/// documents or the team board, with a title and a close button. It slides in from the right.
 fn panel(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let (icon, title) = match &app.model.dialog {
     Some(Dialog::Instructions(_)) => (Icon::NotebookPen, "Instructions"),
     Some(Dialog::Documents(_)) => (Icon::BookOpen, "Documents"),
+    Some(Dialog::Board) => (Icon::StickyNote, "Team board"),
     _ => return None,
   };
   let width = panel_width(app) - 12.0;
   let inner = width - 32.0;
-  let body = if matches!(app.model.dialog, Some(Dialog::Instructions(_))) {
-    instructions::instructions_dialog(app, inner)
-  } else {
-    documents::documents_dialog(app, inner)
+  let body = match app.model.dialog {
+    Some(Dialog::Board) => board_dialog(app, inner),
+    Some(Dialog::Documents(_)) => documents::documents_dialog(app, inner),
+    _ => instructions::instructions_dialog(app, inner),
   };
   let mut close =
     header_button(app, Icon::PanelRightClose, "", "panel:close", Look::Flat);
@@ -3747,6 +3852,112 @@ fn panel(app: &App) -> Option<Widget> {
     Effect::fade(shown).shifted((1.0 - shown) * 40.0, 0.0),
   );
   Some(p)
+}
+
+/// The icon and colour of a board entry's kind.
+pub fn board_kind_look(k: BoardKind) -> (Icon, Color) {
+  let p = pal();
+  match k {
+    BoardKind::Decision => (Icon::CheckCheck, p.lime),
+    BoardKind::Interface => (Icon::Layers, p.turquoise),
+    BoardKind::Claim => (Icon::Lock, p.orange),
+    BoardKind::Question => (Icon::CircleHelp, p.khaki),
+    BoardKind::Note => (Icon::StickyNote, p.grey70),
+  }
+}
+
+/// The team board in the side panel: every entry, newest first, with
+/// its kind, author, time, the files it is about, and for decisions and
+/// interfaces a button that keeps it as a project note.
+pub fn board_dialog(app: &App, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let board = &app.model.board;
+  let mut children = Vec::new();
+  if let Some(why) = &board.unavailable {
+    children.push(ui::markdown(
+      Some("board-off".into()),
+      &format!("{} {why}", Icon::ShieldOff),
+      small_md(theme, c.text_secondary, 13.5),
+    ));
+    return ui::column(8.0, children);
+  }
+  children.push(ui::markdown(
+    Some("board-about".into()),
+    "What the orchestrator and its helpers tell each other while they \
+     work. Claims of the same files are reported to both.",
+    small_md(theme, c.text_disabled, 12.5),
+  ));
+  if board.entries.is_empty() {
+    children.push(ui::label(
+      "Nothing on the board yet.",
+      13.0,
+      c.text_secondary,
+    ));
+    return ui::column(8.0, children);
+  }
+  for e in board.entries.iter().rev() {
+    let (icon, color) = board_kind_look(e.kind);
+    let mut head = Rich::new()
+      .icon(icon, color)
+      .bold(e.kind.name(), color)
+      .add(&format!("  #{}  ", e.id), c.text_disabled)
+      .bold(&e.author, c.text);
+    if let Some(t) = chrono_like_time(e.at, app.now_secs()) {
+      head = head.add(&format!("  ·  {t}"), c.text_disabled);
+    }
+    let mut card_children = vec![
+      head.label(12.5),
+      ui::markdown(
+        Some(format!("board-{}", e.id)),
+        &e.text,
+        small_md(theme, c.text, 13.5),
+      ),
+    ];
+    if !e.paths.is_empty() {
+      card_children.push(ui::label(
+        &ui::fit(&e.paths.join(", "), FontFace::Mono, 12.0, inner - 24.0),
+        12.0,
+        c.text_secondary,
+      ));
+    }
+    match &e.promoted {
+      Some(note) => card_children.push(
+        Rich::new()
+          .icon(Icon::Brain, c.success)
+          .add(
+            &format!("kept as the project note [{note}]"),
+            c.text_secondary,
+          )
+          .label(12.0),
+      ),
+      None if matches!(e.kind, BoardKind::Decision | BoardKind::Interface) => {
+        let action = format!("board-keep:{}", e.id);
+        let mut keep = ui::button(
+          &ui::with_icon(Icon::Brain, "Keep as project note"),
+          &action,
+          Look::Normal,
+          theme,
+        );
+        ui::ease_hover(&mut keep, app.hover(&action));
+        card_children.push(ui::row(6.0, 30.0, vec![keep]));
+      }
+      None => {}
+    }
+    children.push(card(
+      BoxStyle::fill(mix(c.surface, c.background, 0.4)).with_radius(10.0),
+      card_children,
+    ));
+  }
+  ui::column(8.0, children)
+}
+
+/// How long ago `at` (Unix seconds) was, shortly: `just now`, `3 min`.
+fn chrono_like_time(at: i64, now: i64) -> Option<String> {
+  (at > 0).then(|| match now - at {
+    s if s < 60 => "just now".to_string(),
+    s => format!("{} ago", age(s)),
+  })
 }
 
 /// A workspace's view, in place of a transcript: what it was asked to

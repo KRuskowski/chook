@@ -729,6 +729,37 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
           .and_then(value),
       )
     }),
+    method::HELPERS_ANSWER => with_params!(p::HelperAnswerParams, |p| {
+      ready(
+        engine
+          .answer_helper_question(&p.name, p.id, &p.text)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
+    // The board is a database the engine opens; off the reader's way.
+    method::BOARD_LIST => with_params!(p::BoardListParams, |p| {
+      off_thread(engine, move |e| Ok(e.board_list(p)))
+    }),
+    method::BOARD_PROMOTE => with_params!(p::BoardPromoteParams, |p| {
+      off_thread(engine, move |e| e.board_promote(&p.ids).map_err(failed))
+    }),
+    method::TEAM_REPLY => with_params!(p::TeamReplyParams, |p| {
+      ready(
+        engine
+          .team_reply(p.id, &p.text)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
+    method::TEAM_NOTICE => with_params!(p::TeamNoticeParams, |p| {
+      ready(
+        engine
+          .team_notice(&p.text)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
     method::WORKSPACES_LIST => {
       off_thread(engine, |e| e.list_workspaces().map_err(failed))
     }

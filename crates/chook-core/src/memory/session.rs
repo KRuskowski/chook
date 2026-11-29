@@ -288,16 +288,23 @@ impl SessionMemory {
     *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedder);
   }
 
+  /// The model for meaning search, once set (for other stores of the
+  /// session that search by meaning too, such as the team board).
+  pub fn embedder(&self) -> Option<Arc<dyn Embedder>> {
+    self
+      .embedder
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
   /// The local embedding model, when meaning search uses it: the
   /// conversation archive takes only a local one, so its text stays on
   /// this computer (see crate::context::archive), and the document store
   /// shares it.
   pub fn local_embedder(&self) -> Option<Arc<dyn Embedder>> {
     self
-      .embedder
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .clone()
+      .embedder()
       .filter(|e| e.model().is_some_and(|m| m.key.starts_with("local:")))
   }
 

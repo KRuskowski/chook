@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to a helper engine's `team_call`.",
+  "properties": {
+    "id": {
+      "description": "The `id` of the `team_call`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "text": {
+      "description": "What the tool call returns to the helper's model.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "text"
+  ],
+  "title": "TeamReplyParams",
+  "type": "object"
+}

@@ -188,6 +188,17 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ),
   ("/nick", "NAME NEW", "give a helper a new short name"),
   (
+    "/answer",
+    "NAME TEXT",
+    "answer a helper's question yourself (the panel shows ? at it)",
+  ),
+  (
+    "/board",
+    "[KIND|WORDS|keep ID…]",
+    "the team board of helpers and orchestrator: all, one kind, a \
+     search, or keep entries as project notes",
+  ),
+  (
     "/memory",
     "[search WORDS|reminders]",
     "what chook remembers: browse the layers, search, move, forget (see \
@@ -411,6 +422,10 @@ enum Command {
   Cancel(String),
   /// `/nick NAME NEW`.
   Nick(String, String),
+  /// `/answer NAME TEXT`: the user answers a helper's question.
+  Answer(String, String),
+  /// `/board [KIND|WORDS|keep ID…]`.
+  Board(Option<String>),
   /// `/memory [WORDS]`: the memory dialog, or a search in it.
   Memory(Option<String>),
   /// `/documents [keep NAME [project|global]|forget NAME]`.
@@ -592,6 +607,18 @@ fn parse_command(text: &str) -> Input {
         ),
       }
     }
+    "/answer" => match arg.as_deref().and_then(|a| {
+      a.split_once(char::is_whitespace)
+        .map(|(n, t)| (n.to_string(), t.trim().to_string()))
+    }) {
+      Some((name, text)) if !text.is_empty() => {
+        Input::Command(Command::Answer(name, text))
+      }
+      _ => Input::Invalid(
+        "use /answer NAME TEXT, e.g. /answer api use cents".into(),
+      ),
+    },
+    "/board" => Input::Command(Command::Board(arg)),
     "/mode" => Input::Command(Command::Mode(arg)),
     "/permissions" => plain(Command::Permissions),
     "/memory" => Input::Command(Command::Memory(arg)),
@@ -844,6 +871,48 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
       workspace,
       event,
     } => book.lock().expect("book").event(&name, &workspace, *event),
+    // The panel and the helper's view show these; the chat prints a line
+    // for some of them.
+    Event::HelperQuestion {
+      ref name,
+      ref workspace,
+      ref question,
+    } => {
+      book
+        .lock()
+        .expect("book")
+        .question(name, workspace, question.clone());
+      let _ = tx.send(event);
+    }
+    Event::HelperQuestionResolved {
+      ref name,
+      ref workspace,
+      id,
+      by,
+      ref answer,
+    } => {
+      book.lock().expect("book").question_resolved(
+        name,
+        workspace,
+        id,
+        by,
+        answer.as_deref(),
+      );
+      let _ = tx.send(event);
+    }
+    Event::HelperReport {
+      ref name,
+      ref workspace,
+      ref report,
+    } => {
+      if !workspace.is_empty() {
+        book
+          .lock()
+          .expect("book")
+          .report(name, workspace, report.clone());
+      }
+      let _ = tx.send(event);
+    }
     other => {
       match &other {
         Event::ApprovalRequested(_) => {
@@ -896,6 +965,38 @@ fn helper_line(
       crate::anim::background_set(workspace, &label);
     }
   }
+}
+
+/// One board entry for `/board`: `#3 [claim] api: text (lib.rs) · 14:02`.
+fn board_line(e: &chook_protocol::BoardEntry) -> String {
+  let colors = stderr_colors();
+  let t = crate::theme::current();
+  let mut line = format!(
+    "{} {} {}: {}",
+    ui::paint(t.dim, &format!("#{}", e.id), colors),
+    ui::paint(t.heading, &format!("[{}]", e.kind.name()), colors),
+    e.author,
+    e.text
+  );
+  let mut meta = Vec::new();
+  if !e.paths.is_empty() {
+    meta.push(e.paths.join(", "));
+  }
+  if let Some(at) = chrono::DateTime::from_timestamp(e.at, 0) {
+    let local: chrono::DateTime<chrono::Local> = at.into();
+    meta.push(local.format("%H:%M").to_string());
+  }
+  if let Some(note) = &e.promoted {
+    meta.push(format!("kept as [{note}]"));
+  }
+  if !meta.is_empty() {
+    line.push_str(&ui::paint(
+      t.dim,
+      &format!(" · {}", meta.join(" · ")),
+      colors,
+    ));
+  }
+  line
 }
 
 fn anim_outcome(o: Outcome) -> crate::anim::Outcome {
@@ -1304,6 +1405,59 @@ impl Repl {
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. } => Ok(()),
+      Event::HelperQuestion { name, question, .. } => {
+        let options = if question.options.is_empty() {
+          String::new()
+        } else {
+          format!(" ({})", question.options.join(", "))
+        };
+        if question.escalated {
+          let from = question
+            .note
+            .map(|n| format!(" · the orchestrator: {n}"))
+            .unwrap_or_default();
+          warn(format!(
+            "{name} asks you: {}{options}{from} · answer with /answer \
+             {name} TEXT",
+            question.question
+          ));
+        } else {
+          note(format!(
+            "{name} asks the orchestrator: {}{options}",
+            question.question
+          ));
+        }
+        Ok(())
+      }
+      Event::HelperQuestionResolved {
+        name, by, answer, ..
+      } => {
+        match (by, answer) {
+          (chook_protocol::QuestionEnd::User, Some(a)) => {
+            note(format!("{name} has your answer: {a}"))
+          }
+          (chook_protocol::QuestionEnd::Timeout, _) => {
+            note(format!("{name} got no answer in time and decides itself"))
+          }
+          _ => {}
+        }
+        Ok(())
+      }
+      Event::HelperReport { name, report, .. } => {
+        use chook_protocol::ReportKind;
+        match report.kind {
+          ReportKind::Warning => warn(format!("{name} warns: {}", report.text)),
+          ReportKind::Blocker => {
+            warn(format!("{name} is blocked: {}", report.text))
+          }
+          ReportKind::DoneEarly => {
+            note(format!("{name}: done early: {}", report.text))
+          }
+          ReportKind::Progress => {}
+        }
+        Ok(())
+      }
+      Event::TeamCall { .. } | Event::BoardPosted { .. } => Ok(()),
     };
     if let Err(e) = result {
       print_error(&e);
@@ -1966,6 +2120,8 @@ impl Repl {
       Command::Helpers => self.list_session_helpers(),
       Command::Cancel(name) => self.cancel_helper(&name),
       Command::Nick(name, new) => self.nick(&name, &new),
+      Command::Answer(name, text) => self.answer_question(&name, &text),
+      Command::Board(arg) => self.board(arg.as_deref()),
       Command::Memory(words) => self.memory(words),
       Command::Documents(arg) => self.documents(arg),
       Command::Instructions(arg) => self.instructions(arg).await,
@@ -2827,8 +2983,37 @@ impl Repl {
         let _ = t.view_note(text);
       }
     };
+    // A helper that waits on its question gets the text as the answer.
+    let question = {
+      let book = self.book.lock().expect("book");
+      book
+        .get(workspace)
+        .and_then(|h| h.question.as_ref())
+        .map(|q| q.id)
+    };
     match parse_input(line) {
       Input::Empty => {}
+      Input::Text(text) if question.is_some() => {
+        let id = question.unwrap_or_default();
+        match self.engine.answer_helper_question(workspace, id, &text) {
+          Ok(()) => {
+            let name = self.helper_name(workspace);
+            if let Some(t) = &mut self.tui {
+              t.hint(format!("answered {name}'s question"));
+            }
+          }
+          Err(e) => say(&mut self.tui, &format!("not answered: {e:#}")),
+        }
+      }
+      Input::Command(Command::Answer(name, text)) => {
+        let said = self.answered(&name, &text);
+        say(&mut self.tui, &said);
+      }
+      Input::Command(Command::Board(arg)) => {
+        for line in self.board_lines(arg.as_deref()) {
+          say(&mut self.tui, &line);
+        }
+      }
       Input::Text(text) => match self.engine.send_to_helper(workspace, &text) {
         Ok(()) => {
           let name = self.helper_name(workspace);
@@ -3047,6 +3232,82 @@ impl Repl {
     note(
       "Alt+Down selects one in the panel, Alt+1 … Alt+9 or /watch NAME watch it",
     );
+  }
+
+  /// `/answer NAME TEXT`: the open question of a helper, answered by the
+  /// user.
+  fn answer_question(&mut self, name: &str, text: &str) {
+    note(self.answered(name, text));
+  }
+
+  /// Answers helper `name`'s open question; what happened.
+  fn answered(&mut self, name: &str, text: &str) -> String {
+    let found = {
+      let book = self.book.lock().expect("book");
+      book
+        .position(name)
+        .map(|i| &book.helpers()[i])
+        .map(|h| (h.name.clone(), h.question.as_ref().map(|q| q.id)))
+    };
+    match found {
+      None => format!("there is no helper named {name} (see /helpers)"),
+      Some((shown, None)) => format!("{shown} has no open question"),
+      Some((shown, Some(id))) => {
+        match self.engine.answer_helper_question(name, id, text) {
+          Ok(()) => format!("answered {shown}'s question"),
+          Err(e) => format!("not answered: {e:#}"),
+        }
+      }
+    }
+  }
+
+  /// `/board`: the team board, all of it, one kind, a search, or `keep
+  /// ID…` to keep entries as project notes.
+  fn board(&mut self, arg: Option<&str>) {
+    for line in self.board_lines(arg) {
+      ui::print_text(&line, "");
+    }
+  }
+
+  /// The lines `/board` prints.
+  fn board_lines(&mut self, arg: Option<&str>) -> Vec<String> {
+    let arg = arg.map(str::trim).unwrap_or("");
+    if let Some(ids) = arg.strip_prefix("keep") {
+      let ids: Result<Vec<u64>, _> = ids
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.trim_start_matches('#').parse::<u64>())
+        .collect();
+      return match ids {
+        Ok(ids) if !ids.is_empty() => match self.engine.board_promote(&ids) {
+          Ok(changed) => changed.notices.into_iter().map(|n| n.text).collect(),
+          Err(e) => vec![format!("error: {e:#}")],
+        },
+        _ => vec!["use /board keep ID [ID…], e.g. /board keep 3 7".into()],
+      };
+    }
+    let mut params = chook_protocol::BoardListParams::default();
+    if let Some(kind) = chook_protocol::BoardKind::parse(arg) {
+      params.kind = Some(kind);
+    } else if !arg.is_empty() {
+      params.query = Some(arg.to_string());
+    }
+    let list = self.engine.board_list(params);
+    if let Some(why) = list.unavailable {
+      return vec![why];
+    }
+    if list.entries.is_empty() {
+      return vec![if arg.is_empty() {
+        "the team board is empty".to_string()
+      } else {
+        format!("nothing on the team board for `{arg}`")
+      }];
+    }
+    let mut lines: Vec<String> = list.entries.iter().map(board_line).collect();
+    lines.push(
+      "/board keep ID keeps a decision or interface as a project note".into(),
+    );
+    lines
   }
 
   /// Ctrl+G: edits `text` in the external editor and returns the text to
@@ -3746,6 +4007,16 @@ mod tests {
     );
     assert_eq!(parse_input("/copy"), cmd(Command::Copy));
     assert_eq!(parse_input("/agents"), cmd(Command::Agents));
+    assert_eq!(
+      parse_input("/answer api use cents, please"),
+      cmd(Command::Answer("api".into(), "use cents, please".into()))
+    );
+    assert!(matches!(parse_input("/answer api"), Input::Invalid(_)));
+    assert_eq!(parse_input("/board"), cmd(Command::Board(None)));
+    assert_eq!(
+      parse_input("/board keep 3 7"),
+      cmd(Command::Board(Some("keep 3 7".into())))
+    );
     assert_eq!(parse_input("/orchestrate"), cmd(Command::Orchestrate(None)));
     assert_eq!(
       parse_input("/orchestrate on"),

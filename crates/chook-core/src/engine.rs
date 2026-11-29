@@ -148,6 +148,8 @@ struct Shared {
   native_pdf: AtomicBool,
   /// Documents can be indexed now (file tools, not in chat mode).
   indexing: AtomicBool,
+  /// A helper's way to its orchestrator.
+  team: Option<Arc<crate::team::Link>>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -201,6 +203,7 @@ impl Engine {
       documents: session.agent.as_ref().and_then(|a| a.documents.clone()),
       native_pdf: AtomicBool::new(false),
       indexing: AtomicBool::new(false),
+      team: session.agent.as_ref().and_then(|a| a.team.clone()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -438,6 +441,9 @@ impl Engine {
   /// `wait_agents` (the wait ends, the model goes on).
   pub fn cancel(&self) {
     self.shared.interrupt.fire();
+    if let Some(link) = &self.shared.team {
+      link.cancel();
+    }
     let pending: Vec<_> = self
       .shared
       .approvals
@@ -908,6 +914,8 @@ impl Engine {
           summary: m.summary.clone(),
           this_session: mine.contains(&m.name),
           path: Some(info.path.display().to_string()),
+          question: h.team().question_for(&m.name),
+          reports: h.team().reports_for(&m.name),
         }
       })
       .collect();
@@ -965,6 +973,68 @@ impl Engine {
       bail!("helper `{name}` is not waiting for approval request {id}");
     }
     helpers.answer_approval(&workspace, id, decision, reason)
+  }
+
+  /// `team/reply`: the orchestrator's answer to a team call of this
+  /// engine's model (it is a helper).
+  pub fn team_reply(&self, id: u64, text: &str) -> Result<()> {
+    match &self.shared.team {
+      Some(link) => link.reply(id, text),
+      None => bail!("this session is not a helper; it makes no team calls"),
+    }
+  }
+
+  /// `team/notice`: news for this helper's model, added to its next tool
+  /// result (and shown to whoever watches the helper).
+  pub fn team_notice(&self, text: &str) -> Result<()> {
+    let Some(link) = &self.shared.team else {
+      bail!("this session is not a helper");
+    };
+    link.notice(text);
+    self.shared.sink.notice(NoticeKind::Warning, text.trim());
+    Ok(())
+  }
+
+  /// The user answers question `id` of helper `name` directly.
+  pub fn answer_helper_question(
+    &self,
+    name: &str,
+    id: u64,
+    text: &str,
+  ) -> Result<()> {
+    self.helpers()?.answer_question(name, id, text)
+  }
+
+  /// The session's team board (`board/list`, `/board`).
+  pub fn board_list(&self, params: p::BoardListParams) -> p::BoardList {
+    match &self.shared.helpers {
+      Some(h) => {
+        h.team()
+          .list(params.since, params.kind, params.query.as_deref())
+      }
+      None => p::BoardList {
+        entries: Vec::new(),
+        unavailable: Some(format!(
+          "there is no team board without helpers: {}",
+          self.shared.helpers_error.as_deref().unwrap_or("unknown")
+        )),
+      },
+    }
+  }
+
+  /// Keeps board entries as project notes in the memory.
+  pub fn board_promote(&self, ids: &[u64]) -> Result<Changed> {
+    let lines = self.helpers()?.team().promote(ids)?;
+    let mut changed = Changed::default();
+    for line in lines {
+      let kind = if line.starts_with("Kept") {
+        NoticeKind::Note
+      } else {
+        NoticeKind::Warning
+      };
+      changed = changed.and(kind, line);
+    }
+    Ok(changed)
   }
 
   /// Gives a helper of this session a new short name; the old one keeps
