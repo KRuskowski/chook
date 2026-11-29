@@ -1,0 +1,160 @@
+# Runs when a maintainer publishes a release (the draft that release.yml
+# made): checks its signature, then
+#
+#   apt      builds chook's apt repository from the release's Debian
+#            packages, signed with the repository key (secrets
+#            CHOOK_APT_KEY, CHOOK_APT_KEY_PASSWORD), and publishes it on
+#            GitHub Pages under /apt (scripts/apt-repo.sh);
+#   winget   writes the winget manifests for the MSI
+#            (scripts/winget-manifests.sh), keeps them as an artefact and,
+#            when the secret WINGET_TOKEN is set, submits them to
+#            microsoft/winget-pkgs as a pull request.
+#
+# Pre-releases are left out of both. The one-time setup (keys, secrets,
+# Pages) is in docs/updates.md, "Setting up the keys".
+name: Publish
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+env:
+  TAG: ${{ github.event.release.tag_name }}
+
+jobs:
+  check:
+    name: check the release signature
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release download "${TAG}" --dir dist \
+            --pattern 'SHA256SUMS*' --pattern '*.deb' --pattern '*.msi'
+      - name: Check the signature and the checksums
+        id: version
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends minisign
+          version="${TAG#v}"
+          out="$(minisign -V -p packaging/chook-release.pub \
+            -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig)"
+          grep -qx "Trusted comment: chook ${version}" <<< "${out}"
+          (cd dist && sha256sum --check --ignore-missing SHA256SUMS)
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published
+          path: dist/
+          if-no-files-found: error
+
+  apt:
+    name: apt repository on GitHub Pages
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published
+          path: dist/
+      - name: Build and sign the repository
+        env:
+          CHOOK_APT_KEY: ${{ secrets.CHOOK_APT_KEY }}
+          CHOOK_APT_KEY_PASSWORD: ${{ secrets.CHOOK_APT_KEY_PASSWORD }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils
+          scripts/apt-repo.sh dist site/apt
+          cp packaging/apt/index.html site/index.html
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  winget:
+    name: winget manifests
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published
+          path: dist/
+      - name: Write the manifests
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends msitools
+          scripts/winget-manifests.sh "${VERSION}" \
+            "dist/chook-${VERSION}-x86_64.msi" winget
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget
+          path: winget/
+          if-no-files-found: error
+
+  winget-submit:
+    name: submit to winget-pkgs
+    needs: [check, winget]
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: winget
+          path: winget/
+      - name: Validate and submit
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        shell: pwsh
+        run: |
+          $dir = "winget/manifests/k/KRuskowski/chook/$env:VERSION"
+          # Not every runner image has winget; wingetcreate checks the
+          # manifests again when it submits them.
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $dir
+            if ($LASTEXITCODE -ne 0) { throw "winget validate failed" }
+          }
+          if (-not $env:WINGET_TOKEN) {
+            Write-Output "::notice::WINGET_TOKEN is not set: the manifests are in the 'winget' artefact; submit them by hand (docs/updates.md)."
+            exit 0
+          }
+          # wingetcreate 1.28.1.0, checked against its published SHA-256.
+          $exe = "$env:RUNNER_TEMP\wingetcreate.exe"
+          Invoke-WebRequest -Uri https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe -OutFile $exe
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($sha -ne '63D980BA79E97042395BD6EB5992C2DB9E01E9E7A8A22958A95C288F27310413') {
+            throw "wingetcreate.exe has an unexpected SHA-256: $sha"
+          }
+          & $exe submit --token $env:WINGET_TOKEN --prtitle "New version: KRuskowski.chook $env:VERSION" $dir
+          if ($LASTEXITCODE -ne 0) { throw "wingetcreate submit failed" }

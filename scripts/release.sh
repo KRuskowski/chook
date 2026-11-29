@@ -14,13 +14,20 @@
 #   chook-gui-<version>-x86_64-linux.tar.gz
 #                                          desktop app (glibc) and chook
 #   chook-gui-<version>-x86_64-windows.zip desktop app and chook.exe
+#   chook-<version>-x86_64.AppImage        chook and the desktop app, in
+#                                          one file that updates itself
+#   chook-<version>-aarch64.AppImage       chook (arm64)
 #   SHA256SUMS
+#
+# The release workflow then signs SHA256SUMS (SHA256SUMS.minisig, see
+# docs/updates.md); a local build is not signed.
 #
 # Each chook archive also carries the man page, shell completions (bash,
 # zsh, fish, PowerShell), README.md, CHANGELOG.md and LICENSE. The
-# packages are built by scripts/package-deb.sh, scripts/package-msi.sh and
+# packages are built by scripts/package-deb.sh, scripts/package-msi.sh,
 # scripts/package-gui.sh (the desktop app in gui/, whose version must be
-# chook's); the GitHub release workflow runs this same script.
+# chook's) and scripts/package-appimage.sh; the GitHub release workflow
+# runs this same script.
 #
 # All targets are cross-compiled with cargo-zigbuild, which uses Zig as the
 # C compiler and linker, so no musl or MinGW toolchain has to be installed.
@@ -29,7 +36,7 @@
 #   scripts/install-release-tools.sh
 #
 # The MSI also needs Docker, or wixl (msitools) on PATH; the desktop app's
-# packages need dpkg-deb, readelf and objdump.
+# packages need dpkg-deb, readelf and objdump; the AppImages mksquashfs.
 #
 # Usage: scripts/release.sh
 
@@ -67,7 +74,7 @@ windows_archive() {
 main() {
   enter_repo
   require cargo cargo-zigbuild cargo-deb zig tar gzip zip sha256sum \
-    dpkg-deb readelf objdump
+    dpkg-deb readelf objdump mksquashfs
 
   local version
   version="$(crate_version)"
@@ -91,6 +98,7 @@ main() {
   scripts/package-deb.sh "${LINUX_TARGET}" "${LINUX_ARM_TARGET}"
   scripts/package-msi.sh
   scripts/package-gui.sh deb tarball windows
+  scripts/package-appimage.sh x86_64 aarch64
 
   (
     cd dist

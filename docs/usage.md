@@ -228,6 +228,10 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | fish | `chook --completions fish > ~/.config/fish/completions/chook.fish` |
 | PowerShell | add `chook --completions powershell \| Out-String \| Invoke-Expression` to your `$PROFILE` |
 
+## Updating chook
+
+`chook update` installs the newest release; `chook update --check` only says what is out. When a new version is out, chook also downloads it in the background and installs it the next time it starts in a terminal while no other chook runs. Every download is checked against chook's release signature first. The AppImage, the Windows installer (for you alone) and the Windows zip update this way; the Debian package is updated by apt. What exactly happens, what is sent and how to switch it off: [docs/updates.md](updates.md).
+
 ## Files and environment
 
 | | Linux | macOS | Windows |
@@ -248,6 +252,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `effort = "high"` | how hard models that offer it think (`low`, `medium`, `high`, `xhigh`, `max`); also per provider (see [docs/effort.md](effort.md)) |
 | `[updates]` `check = false` | no daily look for a newer release (see [docs/updates.md](updates.md)) |
 | `[context]` `threshold = 0.8` | when chook compacts a long conversation by itself, and more (see [docs/context.md](context.md)) |
+| `[updates]` `apply = false` | no download in the background and no installing at the next start; `chook update` still works |
 
 | Variable | Meaning |
 |---|---|
@@ -262,8 +267,9 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `CHOOK_DATA_DIR` | use this folder for saved conversations, the audit log and the memory |
 | `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
 | `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
-| `CHOOK_NO_UPDATE_CHECK` | `1`: chook does not look for a newer release (see [docs/updates.md](updates.md)) |
+| `CHOOK_NO_UPDATE_CHECK` | `1`: chook does not look for a newer release and installs none at the start (see [docs/updates.md](updates.md)) |
 | `CHOOK_NO_MODEL_DOWNLOAD` | `1`: a chat does not download the local model for meaning search by itself; `chook memory fetch-model` still does (see [docs/memory.md](memory.md)). Also the case when `CI` is set |
+| `CHOOK_UPDATE_FEED` | a URL: releases come from there instead of GitHub (a mirror, a test server); they must be signed with chook's release key all the same |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
 
 ## Troubleshooting

@@ -868,10 +868,16 @@ impl Model {
         version,
         current,
         url,
-      } => self.notice(
-        NoticeKind::Note,
-        format!("chook {version} is out (you have {current}): {url}"),
-      ),
+        note,
+      } => {
+        let mut text =
+          format!("chook {version} is out (you have {current}): {url}");
+        if let Some(note) = note {
+          text.push(' ');
+          text.push_str(&note);
+        }
+        self.notice(NoticeKind::Note, text)
+      }
       Event::ApprovalRequested(req) => {
         // A merge asked for from a helper's tab is reviewed there.
         let merged = self
@@ -2156,6 +2162,21 @@ mod tests {
          https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
           .to_string()
       )]
+    );
+  }
+
+  #[test]
+  fn the_update_notice_says_what_happens_next() {
+    let mut m = ready(false);
+    m.line(&event(
+      json!({"type": "update_available", "version": "0.2.0",
+      "current": "0.1.0", "url": "https://x",
+      "note": "It is installed the next time you start chook."}),
+    ));
+    assert_eq!(
+      m.take_notices()[0].1,
+      "chook 0.2.0 is out (you have 0.1.0): https://x It is installed the \
+       next time you start chook."
     );
   }
 

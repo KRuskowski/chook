@@ -32,6 +32,7 @@ pub mod rpc;
 pub mod start;
 pub mod transcript;
 pub mod ui;
+pub mod update;
 pub mod view;
 
 /// The chicken icon (packaging/icons), for the window.

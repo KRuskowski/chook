@@ -1324,6 +1324,10 @@ pub enum Event {
     version: String,
     current: String,
     url: String,
+    /// What happens next or what the user does: downloaded and installed
+    /// at the next start, `chook update`, apt, or the administrator.
+    #[serde(default)]
+    note: Option<String>,
   },
   /// A large file is being indexed instead of sent whole: `stage` is
   /// `reading`, `chunking`, `indexing` or `vectors`, `done` of `total`

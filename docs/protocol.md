@@ -358,7 +358,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `board_posted` | `entry` | an entry went up on the team board |
 | `team_call` | `id, tool, arguments` | only from a helper engine: a team tool its orchestrator runs (answered with `team/reply`) |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
-| `update_available` | `version, current, url` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page); only after `update_check: true` in `initialize`, at most once per new version and session |
+| `update_available` | `version, current, url, note?` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page, `note` a sentence on what happens next, e.g. that it is downloaded and installed at the next start); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |
 | `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message` |
 | `error` | `message` | something failed outside a turn |

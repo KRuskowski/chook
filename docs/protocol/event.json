@@ -1951,6 +1951,14 @@
         "current": {
           "type": "string"
         },
+        "note": {
+          "default": null,
+          "description": "What happens next or what the user does: downloaded and installed\nat the next start, `chook update`, apt, or the administrator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "type": {
           "const": "update_available",
           "type": "string"

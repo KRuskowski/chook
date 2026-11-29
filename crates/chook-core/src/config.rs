@@ -221,6 +221,9 @@ impl PermissionsConfig {
 pub struct UpdatesConfig {
   /// Look once a day and say so when there is one (default true).
   pub check: Option<bool>,
+  /// Download a new release in the background and put it in place when
+  /// chook next starts on a terminal (default true).
+  pub apply: Option<bool>,
 }
 
 /// `[memory]`: what chook keeps across sessions (see docs/memory.md).
@@ -1392,9 +1395,14 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # New versions (docs/updates.md): once a day chook asks GitHub whether a
 # newer release is out and says so under the banner. It sends nothing
 # about you. check = false (or CHOOK_NO_UPDATE_CHECK=1) switches it off.
+# With apply (the default), a new release is downloaded, checked against
+# chook's release signature, and installed the next time chook starts on
+# a terminal while no other chook runs; apply = false leaves that to
+# `chook update`.
 #
 # [updates]
 # check = true
+# apply = true
 
 # Long conversations (docs/context.md): when a conversation fills the
 # model's context window past threshold, chook first cuts old tool outputs

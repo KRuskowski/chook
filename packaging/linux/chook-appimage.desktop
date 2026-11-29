@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=chook
+Comment=Chat with AI models, in a window or the terminal
+Exec=chook --gui
+Icon=chook
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=chook-gui
+X-AppImage-Name=chook

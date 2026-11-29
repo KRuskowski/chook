@@ -788,8 +788,17 @@ fn warn(text: impl Display) {
 }
 
 /// The note about a newer release, under the banner.
-fn update_line(version: &str, current: &str, url: &str) -> String {
-  format!("chook {version} is out (you have {current}): {url}")
+fn update_line(
+  version: &str,
+  current: &str,
+  url: &str,
+  how: Option<&str>,
+) -> String {
+  let line = format!("chook {version} is out (you have {current}): {url}");
+  match how {
+    Some(how) => format!("{line}\n{how}"),
+    None => line,
+  }
 }
 
 fn print_error(e: &anyhow::Error) {
@@ -1315,8 +1324,9 @@ impl Repl {
         version,
         current,
         url,
+        note: how,
       } => {
-        let line = update_line(&version, &current, &url);
+        let line = update_line(&version, &current, &url, how.as_deref());
         if self.intro_done {
           note(line);
         } else {
@@ -3927,10 +3937,19 @@ mod tests {
       update_line(
         "0.2.0",
         "0.1.0",
-        "https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+        "https://github.com/KRuskowski/chook/releases/tag/v0.2.0",
+        None
       ),
       "chook 0.2.0 is out (you have 0.1.0): \
        https://github.com/KRuskowski/chook/releases/tag/v0.2.0"
+    );
+  }
+
+  #[test]
+  fn the_update_note_says_what_to_do() {
+    assert_eq!(
+      update_line("0.2.0", "0.1.0", "https://x", Some("Run `chook update`.")),
+      "chook 0.2.0 is out (you have 0.1.0): https://x\nRun `chook update`."
     );
   }
 
