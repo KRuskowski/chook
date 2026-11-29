@@ -139,13 +139,32 @@ impl SessionMemory {
     cwd: &Path,
     data_dir: &Path,
   ) -> SessionMemory {
+    let user_dir = instructions::user_dir();
+    SessionMemory::open_in(settings, user_dir.as_deref(), root, cwd, data_dir)
+  }
+
+  /// [`SessionMemory::open`] with the user's config folder given (the
+  /// one that holds their own `CHOOK.md`), so tests stay away from the
+  /// real one.
+  pub fn open_in(
+    settings: &MemorySettings,
+    user_dir: Option<&Path>,
+    root: &Path,
+    cwd: &Path,
+    data_dir: &Path,
+  ) -> SessionMemory {
     let helper = crate::helpers::is_helper();
     let mut out = SessionMemory::none("");
     out.off = settings.off.clone();
     out.budget = settings.budget;
     out.embeddings = settings.embeddings.clone();
     if settings.instructions {
-      let files = instructions::collect(&settings.sources, root, cwd);
+      let files = crate::instruction_sources::collect(
+        user_dir,
+        &settings.sources,
+        root,
+        cwd,
+      );
       out.instructions = instructions::render(&files, root);
       out.instruction_files = files
         .files
@@ -611,13 +630,23 @@ mod tests {
     let root = base.join("proj");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("CHOOK.md"), "Use tabs.").unwrap();
+    // The user's own CHOOK.md, in a config folder of the test's.
+    let config = base.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("CHOOK.md"), "Answer briefly.").unwrap();
     let data = base.join("data");
-    let m = SessionMemory::open(&settings(), &root, &root, &data);
+    let open = |s: &MemorySettings| {
+      SessionMemory::open_in(s, Some(&config), &root, &root, &data)
+    };
+    let m = open(&settings());
     assert!(m.is_on(), "{:?}", m.off);
     assert_eq!(m.dir.as_deref(), Some(data.join("memory").as_path()));
     assert!(m.instructions().contains("Use tabs."));
     assert!(m.instructions().contains("from the repository (CHOOK.md)"));
-    assert!(m.instruction_files.contains(&"CHOOK.md".to_string()));
+    assert!(m.instructions().contains("Answer briefly."));
+    assert_eq!(m.instruction_files.len(), 2, "{:?}", m.instruction_files);
+    assert!(Path::new(&m.instruction_files[0]).ends_with("config/CHOOK.md"));
+    assert_eq!(m.instruction_files[1], "CHOOK.md");
     assert_eq!(m.facts_loaded(), 0);
     let saved = m.call(
       "remember",
@@ -646,11 +675,10 @@ mod tests {
     };
     assert!(names(m.definitions(true)).contains(&"remember".to_string()));
     assert_eq!(names(m.definitions(false)), ["recall", "memory_get"]);
-    // The user's own CHOOK.md may be listed first, if they have one.
     let note = m.note().unwrap();
     assert!(
       note.starts_with("memory: 2 facts (/memory) · instructions: ")
-        && note.ends_with("CHOOK.md"),
+        && note.ends_with(&format!("{}, CHOOK.md", m.instruction_files[0])),
       "{note}"
     );
     assert_eq!(m.end_session(), 0);
@@ -660,7 +688,7 @@ mod tests {
       off: Some("--no-memory".into()),
       ..settings()
     };
-    let m = SessionMemory::open(&off, &root, &root, &data);
+    let m = open(&off);
     assert!(!m.is_on() && m.instructions().is_empty());
     assert!(m.prompt(true).is_empty() && m.definitions(true).is_empty());
     assert_eq!(m.off.as_deref(), Some("--no-memory"));
