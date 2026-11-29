@@ -259,6 +259,7 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
 | `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
 | `CHOOK_NO_UPDATE_CHECK` | `1`: chook does not look for a newer release (see [docs/updates.md](updates.md)) |
+| `CHOOK_NO_MODEL_DOWNLOAD` | `1`: a chat does not download the local model for meaning search by itself; `chook memory fetch-model` still does (see [docs/memory.md](memory.md)). Also the case when `CI` is set |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
 
 ## Troubleshooting

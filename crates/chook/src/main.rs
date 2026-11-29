@@ -920,6 +920,13 @@ fn start_supervisor(mut setup: supervisor::Setup, fallback: bool) -> Started {
   }
 }
 
+/// Whether a session leaves a missing local model alone (see
+/// [`chook_core::memory::embed::auto_download_off`]).
+fn model_downloads_off() -> bool {
+  chook_core::memory::embed::auto_download_off(|v| std::env::var(v).ok())
+    .is_some()
+}
+
 /// Sets up the sandbox and the permissions, starts the supervisor (when
 /// the lock goes on, or for helpers in a git repository) and, unless
 /// switched off, restricts the whole process to the project folder,
@@ -1107,9 +1114,11 @@ fn start_tools(
     // Inside the sandbox now: the threads meaning search starts are
     // confined too. The local model is downloaded by the session where
     // the lock lets connections to its server through (HTTPS, port 443),
-    // else by the supervisor, outside the lock, in the background.
+    // else by the supervisor, outside the lock, in the background; not
+    // at all when downloads are switched off (tests, CI).
     let direct = ports.as_ref().is_none_or(|p| p.contains(&443));
     let fetch = match (&supervisor, direct) {
+      _ if model_downloads_off() => chook_core::memory::embed::Fetch::Never,
       (_, true) => chook_core::memory::embed::Fetch::Direct,
       (Some((client, _)), false) => {
         let client = Arc::clone(client);
@@ -1122,7 +1131,7 @@ fn start_tools(
     memory.start_with(fetch, embedder);
     Lock::Applied(report)
   } else {
-    memory.start(true, embedder);
+    memory.start(!model_downloads_off(), embedder);
     Lock::Skipped(
       settings
         .kernel_sandbox_off()

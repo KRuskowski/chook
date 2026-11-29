@@ -177,7 +177,9 @@ fn with_home(cmd: &mut Command, home: &Path) {
     .env("XDG_CONFIG_HOME", home.join("xdg-config"))
     .env("XDG_DATA_HOME", home.join("xdg-data"))
     .env("CHOOK_CONFIG", home.join("config.toml"))
-    .env("CHOOK_API_KEY", "sk-test");
+    .env("CHOOK_API_KEY", "sk-test")
+    // Tests never download the local model.
+    .env("CHOOK_NO_MODEL_DOWNLOAD", "1");
 }
 
 /// Sends what the app wants sent and takes in what arrived, until

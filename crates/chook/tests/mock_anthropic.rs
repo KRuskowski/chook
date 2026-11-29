@@ -288,7 +288,9 @@ impl Sandbox {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd
       .args(args)
+      // Tests never download the local model.
       .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .stdin(Stdio::null())
       .current_dir(&self.dir);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {

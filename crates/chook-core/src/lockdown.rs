@@ -40,7 +40,11 @@
 //! to the calling thread and the threads it starts later. Threads that
 //! already exist, such as tokio's worker threads, would stay unrestricted.
 //! So [`restrict`] refuses to run when the process has more than one
-//! thread, and `main` must call it before building the tokio runtime:
+//! thread, and `main` must call it before building the tokio runtime.
+//! A thread that was started and joined before (the memory database's
+//! writer, for one) is still listed for a moment after `join` returned,
+//! while the kernel finishes its exit; [`restrict`] waits briefly for it
+//! to go instead of failing on it.
 //!
 //! ```ignore
 //! fn main() -> ExitCode {
@@ -388,6 +392,61 @@ pub fn confine(
   crate::appcontainer::confine(rules, carry)
 }
 
+/// How long [`restrict`] waits for threads that already ended to leave
+/// the process. Joining a thread returns once it stopped running code of
+/// the process; the kernel removes it a moment later, which on a busy
+/// machine can take milliseconds.
+pub const THREAD_EXIT_WAIT: std::time::Duration =
+  std::time::Duration::from_secs(2);
+
+/// Waits at most `wait` until the calling thread is the only one in this
+/// process. On failure, the other threads by name (or number, when they
+/// have none). Where the threads cannot be listed (no /proc), it
+/// succeeds.
+pub fn sole_thread(wait: std::time::Duration) -> Result<(), Vec<String>> {
+  let deadline = std::time::Instant::now() + wait;
+  loop {
+    let others = other_threads();
+    if others.is_empty() {
+      return Ok(());
+    }
+    if std::time::Instant::now() >= deadline {
+      return Err(others);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+  }
+}
+
+/// The threads of this process besides the calling one, by name.
+#[cfg(target_os = "linux")]
+fn other_threads() -> Vec<String> {
+  // SAFETY: gettid takes no arguments and cannot fail.
+  let me = unsafe { libc::gettid() }.to_string();
+  let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+    return Vec::new();
+  };
+  tasks
+    .filter_map(|t| t.ok())
+    .map(|t| t.file_name().to_string_lossy().into_owned())
+    .filter(|tid| *tid != me)
+    .map(|tid| {
+      let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+        .map(|c| c.trim().to_string())
+        .unwrap_or_default();
+      if comm.is_empty() {
+        format!("thread {tid}")
+      } else {
+        comm
+      }
+    })
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn other_threads() -> Vec<String> {
+  Vec::new()
+}
+
 /// Restricts the whole process to `rules`, irreversibly. Fails when the
 /// process already has more than one thread (see the module docs). On
 /// systems without Landlock this returns a report with
@@ -430,13 +489,13 @@ mod imp {
   const ABI_HANDLED: ABI = ABI::V8;
 
   pub fn restrict(rules: &Rules) -> Result<Report> {
-    if let Some(threads) = thread_count()
-      && threads > 1
-    {
+    if let Err(others) = super::sole_thread(super::THREAD_EXIT_WAIT) {
       bail!(
         "Landlock must be applied before any other thread starts, but this \
-         process already has {threads} threads; restrictions would not \
-         cover them. Call it before building the tokio runtime."
+         process already has {} threads ({}); restrictions would not cover \
+         them. Call it before building the tokio runtime.",
+        others.len() + 1,
+        others.join(", ")
       );
     }
     let all = AccessFs::from_all(ABI_HANDLED);
@@ -536,11 +595,6 @@ mod imp {
       skipped,
       network,
     })
-  }
-
-  /// Number of threads in this process, if /proc can tell.
-  fn thread_count() -> Option<usize> {
-    std::fs::read_dir("/proc/self/task").ok().map(|d| d.count())
   }
 }
 

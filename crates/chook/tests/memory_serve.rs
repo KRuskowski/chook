@@ -183,7 +183,9 @@ impl Server {
     cmd
       .args(["serve", "--stdio", "--url", url, "-m", "m"])
       .args(extra)
+      // Tests never download the local model.
       .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -803,10 +805,38 @@ fn helper_script(req: &Value) -> Vec<Value> {
   }
 }
 
+/// The log of helper `workspace` (its stderr), empty when there is none.
+fn helper_log(home: &Path, workspace: &str) -> String {
+  let log = home.join("ws").join(workspace).join(".chook/helper.log");
+  std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// The requests of the helpers among `reqs`; fails, with what the helper
+/// `workspace` logged and what `wait_agents` reported, when it made none
+/// (it did not start, or ended before asking the model anything).
+fn helper_requests(reqs: &[Value], home: &Path, workspace: &str) -> Vec<Value> {
+  let helper: Vec<Value> =
+    reqs.iter().filter(|r| is_helper(r)).cloned().collect();
+  if helper.is_empty() {
+    let waited = reqs
+      .iter()
+      .flat_map(messages)
+      .filter(|m| m["role"] == "tool")
+      .map(|m| m["content"].as_str().unwrap_or("").to_string())
+      .collect::<Vec<_>>()
+      .join("\n---\n");
+    panic!(
+      "helper {workspace} sent no request to the model.\n\
+       its log:\n{}\ntool results of the parent:\n{waited}",
+      helper_log(home, workspace)
+    );
+  }
+  helper
+}
+
 /// The `Landlock ...` part of a helper's status line.
 fn helper_lock(home: &Path, workspace: &str) -> String {
-  let log = home.join("ws").join(workspace).join(".chook/helper.log");
-  let log = std::fs::read_to_string(log).unwrap_or_default();
+  let log = helper_log(home, workspace);
   log
     .lines()
     .find(|l| l.starts_with("agent mode"))
@@ -842,8 +872,7 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
   server.ok("turn/send", json!({"text": "delegate"}));
   server.finish_turn(&mut no_approvals);
   let reqs = seen.lock().unwrap().clone();
-  let helper_reqs: Vec<Value> =
-    reqs.iter().filter(|r| is_helper(r)).cloned().collect();
+  let helper_reqs = helper_requests(&reqs, &home, "project-fix-add");
   let names: Vec<&str> = helper_reqs[0]["tools"]
     .as_array()
     .unwrap()
@@ -1009,7 +1038,12 @@ fn chook_cli(
   args: &[&str],
 ) -> (String, String, bool) {
   let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
-  cmd.args(args).env_clear().current_dir(project);
+  // Tests never download the local model.
+  cmd
+    .args(args)
+    .env_clear()
+    .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
+    .current_dir(project);
   for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
     if let Some(v) = std::env::var_os(var) {
       cmd.env(var, v);

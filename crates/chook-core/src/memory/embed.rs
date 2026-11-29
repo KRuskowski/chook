@@ -118,6 +118,32 @@ const VIA_WAIT: Duration = Duration::from_secs(20 * 60);
 /// Where models are downloaded from.
 pub const MODEL_HOST: &str = "https://huggingface.co";
 
+/// Set (to anything but `0` or `false`), a session does not download the
+/// local model by itself; `chook memory fetch-model` still does. The
+/// tests set it, so that they never download anything.
+pub const NO_DOWNLOAD_ENV: &str = "CHOOK_NO_MODEL_DOWNLOAD";
+
+/// Why a session does not download a missing local model by itself, if
+/// it does not: [`NO_DOWNLOAD_ENV`] or `CI` is set. `env` reads an
+/// environment variable.
+pub fn auto_download_off(
+  env: impl Fn(&str) -> Option<String>,
+) -> Option<&'static str> {
+  let set = |name: &str| {
+    env(name).is_some_and(|v| {
+      let v = v.trim();
+      !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+    })
+  };
+  if set(NO_DOWNLOAD_ENV) {
+    Some("CHOOK_NO_MODEL_DOWNLOAD is set")
+  } else if set("CI") {
+    Some("running in CI")
+  } else {
+    None
+  }
+}
+
 /// The folder of the local models in a memory folder.
 pub fn models_dir(memory: &Path) -> PathBuf {
   memory.join("models")
@@ -862,6 +888,23 @@ mod tests {
       "{err:#}"
     );
     assert!(Fetch::Direct.possible() && !Fetch::Never.possible());
+  }
+
+  #[test]
+  fn downloads_can_be_switched_off_by_the_environment() {
+    let env = |vars: &'static [(&'static str, &'static str)]| {
+      move |name: &str| {
+        vars
+          .iter()
+          .find(|(k, _)| *k == name)
+          .map(|(_, v)| v.to_string())
+      }
+    };
+    assert_eq!(auto_download_off(env(&[])), None);
+    assert_eq!(auto_download_off(env(&[(NO_DOWNLOAD_ENV, "0")])), None);
+    assert_eq!(auto_download_off(env(&[("CI", "false")])), None);
+    assert!(auto_download_off(env(&[(NO_DOWNLOAD_ENV, "1")])).is_some());
+    assert!(auto_download_off(env(&[("CI", "true")])).is_some());
   }
 
   #[test]
