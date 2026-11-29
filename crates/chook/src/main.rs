@@ -66,6 +66,7 @@ Examples:
   chook project new shop ~/api ~/web make a project of several folders
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
+  chook memory search \"tabs\"         what chook remembers (memory --help)
   chook --login                      enter an API key and keep it";
 
 #[derive(Debug, Parser)]
@@ -284,7 +285,8 @@ pub struct Cli {
 
   /// The memory from the shell: `stats`, `export DIR` (a folder of
   /// Markdown files), `import DIR`, or `fetch-model` (downloads the local
-  /// model for meaning search once).
+  /// model for meaning search once). `chook memory --help` has more:
+  /// search, list, show, forget, promote, edit, reminders.
   #[arg(
     long,
     value_name = "CMD",
@@ -329,7 +331,7 @@ impl Cli {
   }
 }
 
-fn error_style() -> Style {
+pub(crate) fn error_style() -> Style {
   if stderr_colors() {
     Style::new()
       .fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)))
@@ -376,6 +378,10 @@ fn main() -> ExitCode {
   let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
   if serve::wanted(&args) {
     return serve::main(args[2..].to_vec());
+  }
+  // `chook memory ...`: the memory from the shell (see `memory_cli`).
+  if memory_cli::wanted(&args) {
+    return memory_cli::main(args[2..].to_vec());
   }
   // `chook project ...`: the project definitions.
   if project_cmd::wanted(&args) {
@@ -1143,10 +1149,21 @@ fn start_tools(
       dim_note(&warning);
     }
     // Inside the sandbox now: the threads meaning search starts are
-    // confined too. The local model is downloaded only where the lock
-    // lets connections to its server through (HTTPS, port 443).
-    let download = ports.as_ref().is_none_or(|p| p.contains(&443));
-    memory.start(download, embedder);
+    // confined too. The local model is downloaded by the session where
+    // the lock lets connections to its server through (HTTPS, port 443),
+    // else by the supervisor, outside the lock, in the background.
+    let direct = ports.as_ref().is_none_or(|p| p.contains(&443));
+    let fetch = match (&supervisor, direct) {
+      (_, true) => chook_core::memory::embed::Fetch::Direct,
+      (Some((client, _)), false) => {
+        let client = Arc::clone(client);
+        chook_core::memory::embed::Fetch::Via(Arc::new(move || {
+          client.lock().expect("supervisor").fetch_model()
+        }))
+      }
+      (None, false) => chook_core::memory::embed::Fetch::Never,
+    };
+    memory.start_with(fetch, embedder);
     Lock::Applied(report)
   } else {
     memory.start(true, embedder);
@@ -1273,7 +1290,11 @@ fn carry(
   read_only.extend(user_instruction_files.iter().cloned());
   chook_core::appcontainer::Carry {
     kind,
-    config: config_path.zip(file.text.as_deref().map(str::to_string)),
+    // Without a config file the warden hands over an empty one: the
+    // sandboxed copy cannot tell a missing file from the sealed, empty
+    // one the warden made in its place (and may not read that).
+    config: config_path
+      .map(|p| (p, file.text.as_deref().unwrap_or_default().to_string())),
     provider: provider.name.clone(),
     key: provider.key.clone(),
     provider_url: provider.url.clone(),

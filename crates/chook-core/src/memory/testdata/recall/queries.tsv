@@ -1,0 +1,63 @@
+# query	relevant facts, the best answer first
+may I restart the machine?	never-reboot-workstation,no-restart-system-services,kein-neustart-ohne-frage
+darf ich den Rechner neu starten?	never-reboot-workstation,kein-neustart-ohne-frage,no-restart-system-services
+how many spaces for indentation	two-space-indent,google-style-guide
+where do comments go	comments-above-code
+wie lang dürfen Codezeilen sein	line-limit-80-code,docs-no-80-wrap
+should I wrap markdown at 80 columns	markdown-no-hard-wrap,docs-no-80-wrap,line-limit-80-code
+signing commits	signed-commits-only,gpg-check-before-commit
+the signing key keeps asking for a passphrase	two-passphrases,gpg-check-before-commit,ssh-key-unlock
+can I force push my branch	no-force-push
+Co-Authored-By in commits?	keine-coautoren
+where to push my work	push-only-to-origin
+what proves a fix works	test-must-fail-first,run-tests-before-claiming,issue-close-evidence
+test fails sometimes under load	flaky-backup-test,check-flaky-test-again
+Referenzbilder der Oberflächentests aktualisieren	schnappschuesse-pruefen,snapshot-tests-one-at-a-time,screenshots-in-docs
+compile in a VM or locally?	build-host-not-vm
+the machine runs out of RAM during builds	cargo-incremental-off,speicher-knapp
+which rust version can I use	msrv-1-91,deps-msrv-check
+how do I build the Windows exe	windows-cross-build,msvc-build-ci
+in which language should you answer me	answer-in-german,doku-sprache-englisch
+keep it brief	short-answers
+async library choice	async-runtime-tokio
+error handling crate	errors-anyhow-binaries
+unsafe code rules	no-unsafe-without-comment
+company name in the open source repo	public-repo-no-internals
+which database version in production	postgres-version
+change an old migration	migrations-forward-only
+wie lange werden Sicherungen aufbewahrt	backup-retention,retention-gobd
+how often is the database dumped	nightly-dump,backup-restore-test
+roll back a bad release	rollback-procedure
+deploy on friday afternoon?	deploy-friday
+light or dark colours	css-dark-theme,psychotropic-theme
+who picks the colours of the interface	design-colours-decided,zustaendigkeit-design
+open the app window to check the layout	gui-headless-only
+where do I put a new entry in the changelog	changelog-unreleased,plain-language-changelog
+how should the changelog be written	plain-language-changelog,changelog-unreleased
+store my API key	keys-in-keyring,no-secrets-in-memory
+show the token in the log for debugging	never-print-keys
+how often are keys rotated	schluessel-rotation
+sudo with a password	no-password-sudo
+reach the office network from home	vpn-required,reverse-tunnel
+HTTP proxy port	proxy-settings
+the cameras on the Windows box	camera-never-touch,windows-temp-own-folder
+I2C pins on the supply board	pi-worker-gpio
+before working on a ticket	issue-claim-first,issue-comment-on-start
+closing an issue	issue-close-evidence
+TODO before the next release	update-screenshots-release,release-notes-draft,erinnerung-lizenzen,remove-sqlite-migration
+when does the certificate expire	renew-tls-certificate
+where are the metrics	dashboard-grafana
+speed up the code	profiling-perf,benchmark-baseline,leistung-messung
+git clone fails on Windows with long paths	windows-paths-verbatim
+config.toml access denied on Windows	windows-config-access,appcontainer-sealing
+temporary files on the test machine	windows-temp-own-folder
+it broke after I came back, was it a reboot?	journal-boots
+send a bug report to the vendor	crash-reports-off
+add a crate for left-padding	no-new-deps-casually,dependency-licence-list,abhaengigkeiten-pruefen
+which editor does the user use	editor-neovim
+Tastaturbelegung des Nutzers	keyboard-german,tastatur-kuerzel
+meaning search model size	model2vec-local,startup-under-second
+does the model download send my data	first-start-download,embeddings-provider-privacy
+which timezone for timestamps	zeitzone-utc,date-format-iso
+colours in piped output	cli-pipe-friendly,cli-json-output
+naming a new workspace	workspace-prefix-name,branch-per-task

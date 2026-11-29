@@ -13,7 +13,7 @@ Checked on Windows 11 (25H2) with PowerShell 5.1 and cmd.exe:
 | Keys | everything in [tui.md](tui.md#keys): Shift+Tab, Alt+1 … Alt+9, Alt+0, Alt+↑↓ and Ctrl+↑↓, Esc, Alt+Enter and Ctrl+J for a new line, Ctrl+G, Ctrl+C, Ctrl+D |
 | Approvals | the question appears in the chat as on Linux; Ctrl+C at the question stops the answer |
 | Helper agents | started, watched (Alt+1), talked to, cancelled, merged and dropped; their questions come to the chat; `/workspaces` with all its actions, including a shell in a workspace (`%COMSPEC%`, normally cmd.exe) |
-| Memory | the knowledge layers (one database each) and the local model in `%APPDATA%\chook\memory\`, `/memory`, `chook --memory stats`, `export`, `import` and `fetch-model` |
+| Memory | the knowledge layers (one database each) and the local model in `%APPDATA%\chook\memory\`, `/memory`, `chook memory` (search, list, edit, stats, `export`, `import`, `fetch-model`, ...) |
 | `chook serve --stdio` | for programs that drive chook, including helpers; `scripts/serve-client.py` works with Windows' Python |
 | The model's commands | in an AppContainer of their own: the checks of `crates/chook-core/tests/commands_windows.rs` (reading and writing outside, the network, the environment, timeouts, stopping, the end of the session) pass on Windows 11 25H2 |
 | Conversations | `chook -c`, `chook --resume`, `/resume` |

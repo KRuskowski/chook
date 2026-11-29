@@ -199,8 +199,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ),
   (
     "/memory",
-    "[WORDS]",
-    "what chook remembers: browse, search, forget (see docs/memory.md)",
+    "[search WORDS|reminders]",
+    "what chook remembers: browse the layers, search, move, forget (see \
+     docs/memory.md)",
   ),
   (
     "/instructions",
