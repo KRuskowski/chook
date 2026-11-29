@@ -7,7 +7,7 @@ chook is a Cargo workspace of three crates and, at run time, up to four kinds of
 | Crate | What it holds | Depends on |
 | --- | --- | --- |
 | `crates/chook-protocol` | The protocol types: JSON-RPC 2.0 envelope, method names, params, results, events. serde only; JSON Schema generation behind the `schema` feature. | serde, serde_json |
-| `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the memory (instruction files and facts kept across sessions), the supervisor and helper workspaces, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
+| `crates/chook-core` | The engine library: config, providers and presets, keys and login, the OpenAI and Claude clients, the chat and agent loop (`engine`, `chat`, `agent`), file tools, permissions and settings, sandbox and Landlock lockdown, saved conversations, the memory (instruction files and facts kept across sessions), the supervisor and helper workspaces, the MCP client and its host, effort and model tables. Nothing in it draws on a terminal, except the login prompts. | chook-protocol |
 | `crates/chook` | The `chook` program: command line, terminal UI (input box, pickers, renderer, spinner, themes, mascot), the approval prompt, `chook serve`, and the hidden `chook __supervisor` entry. | chook-core, chook-protocol |
 
 A desktop app depends on `chook-protocol` only and talks to `chook serve --stdio`; it never links the engine. chook's own, `chook-gui`, lives in `gui/` as a Cargo workspace of its own (the root workspace excludes it), so the command line program's builds and lock file never pull in the GPU stack; see [gui/README.md](../gui/README.md).
@@ -55,9 +55,22 @@ The terminal UI (`crates/chook/src/repl.rs`) is one client of the engine: it par
   └──────────────────────┘     └──────────────────────┘
 ```
 
+Beside the supervisor, each engine (and each helper) has a runner for the model's commands:
+
+```
+  engine ── command lines, output, exits (JSON lines; pipes set up before the lock) ──┐
+  ┌──────────────────────────────────────────────────────────────────────────────────▼┐
+  │ runner (chook __runner), LOCKED for commands: the project read, write and run,    │
+  │ the system and the toolchains read and run, nothing else of the home folder,      │
+  │ no network by default; each command in a tree of its own that cannot outlive it   │
+  └───────────────────────────────────────────────────────────────────────────────────┘
+```
+
 - **The engine process** (the terminal chook, or `chook serve`) loads the config and the key, starts the supervisor and applies Landlock while it is still single-threaded; only then does the tokio runtime start. From then on it can reach only the project (each of its folders, read-only ones only for reading; see [projects.md](projects.md)), chook's data folder and the extra folders of the settings, and it cannot start programs. An interactive terminal session runs under a launcher process that starts it again when its folders change (`chook_core::relaunch`), since the lock cannot be widened.
+- **The runner** (`chook __runner`, see [commands.md](commands.md)) runs the model's commands. The engine starts it before its own lock, with a setup that names the folders, the environment and the network of commands; it confines itself at once (on Linux: a user namespace where allowed, Landlock with execution allowed in the project, the toolchains and the system, a seccomp filter; on Windows the warden starts it in an AppContainer of its own) and from then on only starts, watches and ends commands, each in a process tree of its own (a pid namespace or process group, a job object), and reports their output and exit back. It exits, killing everything, when the engine's end of its pipe closes.
 - **The supervisor** does what the locked engine may not: git, starting helpers, the user's editor (Ctrl+G), writing the user's config and key store. It is not locked, so it accepts only a fixed set of requests, checks every name and path, and never runs a shell or a command made from model text.
 - **Helpers** are `chook serve --stdio` children of the supervisor, each locked into its own git clone. The supervisor sends the task, passes on messages sent to them, and relays their events (with `events` in its setup) as `helper_event` lines between its replies; the engine reports them as `helper` events tagged with the helper's short name. Their approval requests are relayed too: the engine hands them to a client that asked for them (the terminal UI does) and passes the answer back through the supervisor (`helper_approval`), or answers them `unavailable` itself; without a relay the supervisor answers `unavailable`.
+- **The MCP host** (`chook __mcp-host`) is started before the lock too, when the session has [MCP servers](mcp.md): it starts the stdio servers (each in a Landlock fence of its own on Linux) and makes the HTTP requests, for the servers defined at the start only, and passes their messages to and from the engine as JSON lines. Without the lock it runs inside the engine's process. The protocol itself (eras, requests, cancellation) is the engine's (`chook_core::mcp`).
 - **A GUI** runs as its own, unconfined process (GPU drivers, display sockets) and talks to `chook serve --stdio`. It holds no file tools: everything that touches the project goes through the locked engine.
 
 ## Memory
@@ -73,6 +86,7 @@ The terminal UI (`crates/chook/src/repl.rs`) is one client of the engine: it par
 | What | Where | Who writes it |
 | --- | --- | --- |
 | Settings, rules | `~/.config/chook/config.toml`, `.chook/config.toml` in a project | the user; the supervisor (`p` answers, `/login`) |
+| MCP servers | `[mcp.servers]` in the config, `.mcp.json` in a project; approvals, servers switched off and the protocol era in `mcp/state.json`, the log in `mcp/mcp.log` (data folder) | the user; the engine |
 | Keys | system keyring or chook's key file | the supervisor while the engine is locked |
 | Conversations, audit log, input history | chook's data folder | the engine |
 | Memory database (`memory/memory.db`) | chook's data folder | the engine; helpers write their workspace's region through `CHOOK_MEMORY_DIR` |

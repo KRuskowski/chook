@@ -627,6 +627,23 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))
     }
+    method::COMMANDS_LIST => ready(value(engine.list_commands())),
+    method::COMMANDS_OUTPUT => with_params!(p::CommandOutputParams, |p| {
+      ready(
+        engine
+          .command_output(p.id, p.since)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::COMMANDS_STOP => with_params!(p::CommandParams, |p| {
+      ready(
+        engine
+          .stop_command(p.id)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
     method::HELPERS_SEND => with_params!(p::HelperMessageParams, |p| {
       ready(
         engine
@@ -825,6 +842,39 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         })
       })
     }
+    method::MCP_LIST => ready(value(engine.mcp_list())),
+    method::MCP_APPROVE => with_params!(p::McpServerParams, |p| {
+      ready(
+        engine
+          .mcp_approve(&p.server)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::MCP_ENABLE => with_params!(p::McpEnableParams, |p| {
+      ready(
+        engine
+          .mcp_enable(&p.server, p.enabled)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    method::MCP_RESTART => with_params!(p::McpServerParams, |p| {
+      ready(
+        engine
+          .mcp_restart(&p.server)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
+    // Waits for the server's answer.
+    method::MCP_PROMPT => with_params!(p::McpPromptParams, |p| {
+      off_thread(engine, move |e| {
+        e.mcp_prompt(&p.server, &p.prompt, &p.arguments)
+          .map(|text| p::McpPromptText { text })
+          .map_err(failed)
+      })
+    }),
     method::FOLDERS_ADD => with_params!(p::FolderAddParams, |p| {
       let path = std::path::PathBuf::from(&p.path);
       if !path.is_absolute() {

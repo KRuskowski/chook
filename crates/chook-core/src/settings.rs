@@ -120,6 +120,12 @@ pub struct Settings {
   /// `[workspace]` of the project config: the repositories of the
   /// project, as written, and the order they are merged in.
   pub workspace: WorkspaceSettings,
+  /// MCP servers at all (`[mcp] enabled`); a project may switch them off.
+  pub mcp: bool,
+  /// Why they are off, when they are.
+  pub mcp_off: Option<String>,
+  /// `[run]`: the model's commands.
+  pub run: crate::run::RunSettings,
 }
 
 /// `[workspace]` of a project config (see [`crate::workspace::repo_set`]).
@@ -185,6 +191,27 @@ struct ProjectFile {
   helpers: ProjectHelpers,
   #[serde(default)]
   workspace: ProjectWorkspace,
+  #[serde(default)]
+  mcp: ProjectMcp,
+  #[serde(default)]
+  run: ProjectRun,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectMcp {
+  enabled: Option<bool>,
+}
+
+/// `[run]` of a project file: only what makes commands more careful.
+#[derive(Debug, Default, Deserialize)]
+struct ProjectRun {
+  enabled: Option<bool>,
+  network: Option<crate::run::Network>,
+  timeout: Option<u64>,
+  max_timeout: Option<u64>,
+  background: Option<usize>,
+  output_limit: Option<usize>,
+  protect_git: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -230,6 +257,19 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("memory", &["enabled", "instruction_files"]),
   ("helpers", &["orchestrate"]),
   ("workspace", &["repos", "order"]),
+  ("mcp", &["enabled"]),
+  (
+    "run",
+    &[
+      "enabled",
+      "network",
+      "timeout",
+      "max_timeout",
+      "background",
+      "output_limit",
+      "protect_git",
+    ],
+  ),
 ];
 
 fn line_of(text: &str, pos: usize) -> usize {
@@ -249,6 +289,8 @@ struct Project {
   instruction_files: Option<Vec<String>>,
   orchestrate: Option<bool>,
   workspace: ProjectWorkspace,
+  mcp: Option<bool>,
+  run: ProjectRun,
   ignored: Vec<String>,
 }
 
@@ -354,6 +396,8 @@ fn parse_project(
     instruction_files: typed.memory.instruction_files,
     orchestrate: typed.helpers.orchestrate,
     workspace: typed.workspace,
+    mcp: typed.mcp.enabled,
+    run: typed.run,
     ignored,
   })
 }
@@ -486,6 +530,10 @@ fn resolve_in(
     off: (!orchestrate).then(|| "[helpers] orchestrate = false".to_string()),
   };
 
+  let mut mcp = user.mcp.as_ref().and_then(|m| m.enabled).unwrap_or(true);
+  let mut mcp_off = (!mcp).then(|| "[mcp] enabled = false".to_string());
+  let mut run = run_settings(user, user_path)?;
+
   // The project config: only what tightens.
   let mut ignored = Vec::new();
   let mut project_file = None;
@@ -597,6 +645,18 @@ fn resolve_in(
       }
       memory.sources.names.retain(|n| names.contains(n));
     }
+    match project.mcp {
+      Some(false) if mcp => {
+        mcp = false;
+        mcp_off = Some(format!(
+          "[mcp] enabled = false in {}",
+          project.file.display()
+        ));
+      }
+      Some(true) if !mcp => ignored.push("mcp.enabled = true".to_string()),
+      _ => {}
+    }
+    tighten_run(&mut run, &project.run, &project.file, &mut ignored);
     match project.orchestrate {
       Some(false) if helpers.orchestrate => {
         helpers.orchestrate = false;
@@ -657,7 +717,167 @@ fn resolve_in(
     memory,
     helpers,
     workspace,
+    mcp,
+    mcp_off,
+    run,
   })
+}
+
+/// `[run]` of the user config.
+fn run_settings(
+  user: &FileConfig,
+  user_path: Option<&Path>,
+) -> Result<crate::run::RunSettings> {
+  use crate::run::{RunSettings, Shell};
+  let mut run = RunSettings::default();
+  let Some(c) = &user.run else {
+    return Ok(run);
+  };
+  let fail = |why: String| anyhow!("in [run]: {why}");
+  if c.enabled == Some(false) {
+    run.enabled = false;
+    run.off = Some("[run] enabled = false".into());
+  }
+  if let Some(n) = c.network {
+    run.network = n;
+  }
+  if let Some(t) = c.max_timeout {
+    if t == 0 {
+      return Err(fail("max_timeout must be at least 1 (seconds)".into()));
+    }
+    run.max_timeout = std::time::Duration::from_secs(t);
+  }
+  if let Some(t) = c.timeout {
+    if t == 0 {
+      return Err(fail("timeout must be at least 1 (seconds)".into()));
+    }
+    run.timeout = std::time::Duration::from_secs(t);
+  }
+  run.timeout = run.timeout.min(run.max_timeout);
+  if let Some(b) = c.background {
+    run.background = b.min(32);
+  }
+  if let Some(o) = c.output_limit {
+    if o < 1000 {
+      return Err(fail("output_limit must be at least 1000 (bytes)".into()));
+    }
+    run.output_limit = o.min(1_000_000);
+  }
+  if let Some(shell) = &c.shell {
+    run.shell = Shell::parse(shell).ok_or_else(|| {
+      fail(format!(
+        "shell `{shell}` is not one of sh, bash, cmd, powershell, pwsh"
+      ))
+    })?;
+  }
+  for entry in &c.env {
+    crate::run::plan::check_env_entry(entry)
+      .map_err(|e| fail(format!("env {e}")))?;
+  }
+  run.env = c.env.clone();
+  if let Some(p) = c.protect_git {
+    run.protect_git = p;
+  }
+  let folders =
+    |list: &[toml::Spanned<String>], key: &str| -> Result<Vec<PathBuf>> {
+      let mut out = Vec::new();
+      for entry in list {
+        let given = entry.get_ref().trim();
+        let path = config::expand_tilde(given);
+        let at = user
+          .line_at(entry.span().start)
+          .map(|l| format!("line {l}, "))
+          .unwrap_or_default();
+        let file = user_path
+          .map(|p| format!("config file {}, ", p.display()))
+          .unwrap_or_default();
+        if !path.is_absolute() || given == "~" {
+          bail!(
+            "{file}{at}in [run]: {key} `{given}` must be a folder given as an \
+           absolute path or with ~/ (not the whole home folder)"
+          );
+        }
+        let canonical = crate::paths::canonical(&path).map_err(|e| {
+          anyhow!("{file}{at}in [run]: {key} `{given}` cannot be used: {e}")
+        })?;
+        let home =
+          dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
+        if canonical.parent().is_none()
+          || home.as_deref() == Some(canonical.as_path())
+        {
+          bail!(
+            "{file}{at}in [run]: {key} `{given}` is the whole file system or \
+           home folder; name a folder in it"
+          );
+        }
+        out.push(canonical);
+      }
+      Ok(out)
+    };
+  run.read = folders(&c.read, "read")?;
+  run.write = folders(&c.write, "write")?;
+  Ok(run)
+}
+
+/// What a project's `[run]` may change: switch commands off, a stricter
+/// network, shorter limits.
+fn tighten_run(
+  run: &mut crate::run::RunSettings,
+  p: &ProjectRun,
+  file: &Path,
+  ignored: &mut Ignored,
+) {
+  match p.enabled {
+    Some(false) if run.enabled => {
+      run.enabled = false;
+      run.off = Some(format!("[run] enabled = false in {}", file.display()));
+    }
+    Some(true) if !run.enabled => ignored.push("run.enabled = true".into()),
+    _ => {}
+  }
+  if let Some(n) = p.network {
+    if n < run.network {
+      run.network = n;
+    } else if n > run.network {
+      ignored.push(format!("run.network = \"{}\"", n.name()));
+    }
+  }
+  if let Some(t) = p.max_timeout.filter(|t| *t > 0) {
+    let t = std::time::Duration::from_secs(t);
+    if t < run.max_timeout {
+      run.max_timeout = t;
+    } else if t > run.max_timeout {
+      ignored.push("run.max_timeout (longer)".into());
+    }
+  }
+  if let Some(t) = p.timeout.filter(|t| *t > 0) {
+    let t = std::time::Duration::from_secs(t);
+    if t < run.timeout {
+      run.timeout = t;
+    } else if t > run.timeout {
+      ignored.push("run.timeout (longer)".into());
+    }
+  }
+  run.timeout = run.timeout.min(run.max_timeout);
+  if let Some(b) = p.background {
+    if b < run.background {
+      run.background = b;
+    } else if b > run.background {
+      ignored.push("run.background (more)".into());
+    }
+  }
+  match p.protect_git {
+    Some(true) => run.protect_git = true,
+    Some(false) if run.protect_git => {
+      ignored.push("run.protect_git = false".into())
+    }
+    _ => {}
+  }
+  if let Some(o) = p.output_limit.filter(|o| *o >= 1000)
+    && o < run.output_limit
+  {
+    run.output_limit = o;
+  }
 }
 
 /// The list of ignored project settings; in a session with several
@@ -927,6 +1147,33 @@ pub fn report(
   };
   line(format!("  network: {net}"));
   line(String::new());
+  let r = &s.run;
+  match (&r.off, r.enabled) {
+    (_, true) => {
+      line(format!(
+        "commands: on (network {}, time limit {} s, at most {} s; {} in \
+         the background; {} bytes of output for the model; shell {})",
+        r.network.name(),
+        r.timeout.as_secs(),
+        r.max_timeout.as_secs(),
+        r.background,
+        r.output_limit,
+        r.shell.describe()
+      ));
+      if !r.read.is_empty() || !r.write.is_empty() {
+        line(format!(
+          "  also read and run: {}; also write: {}",
+          paths(&r.read),
+          paths(&r.write)
+        ));
+      }
+      if !r.env.is_empty() {
+        line(format!("  environment: {}", r.env.join(", ")));
+      }
+    }
+    (Some(why), false) => line(format!("commands: off ({why})")),
+    (None, false) => line("commands: off".to_string()),
+  }
   let m = &s.memory;
   line(match (&m.off, m.enabled) {
     (_, true) => format!(
@@ -1398,6 +1645,57 @@ url = \"http://evil.example/v1\"
 
     assert_eq!(s.network, Network::Provider);
     assert!(s.ignored_warning().is_none());
+  }
+
+  #[test]
+  fn commands_are_on_by_default_and_a_project_can_only_tighten_them() {
+    use crate::run::Network as RunNet;
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert!(s.run.enabled);
+    assert_eq!(s.run.network, RunNet::None);
+    assert_eq!(s.run.timeout.as_secs(), crate::run::DEFAULT_TIMEOUT);
+    let s = resolve_in(
+      &d,
+      "[run]\nnetwork = \"any\"\ntimeout = 300\nmax_timeout = 900\n\
+       env = [\"RUST_LOG=debug\"]\n",
+      Some(
+        "[run]\nnetwork = \"provider\"\ntimeout = 60\nmax_timeout = 1200\n\
+         read = [\"/\"]\nenv = [\"X=1\"]\nbackground = 1\n",
+      ),
+    );
+    assert_eq!(s.run.network, RunNet::Provider);
+    assert_eq!(s.run.timeout.as_secs(), 60);
+    assert_eq!(s.run.max_timeout.as_secs(), 900);
+    assert_eq!(s.run.background, 1);
+    assert_eq!(s.run.env, ["RUST_LOG=debug"]);
+    assert!(s.run.read.is_empty());
+    let warning = s.ignored_warning().unwrap();
+    for key in ["run.read", "run.env", "run.max_timeout"] {
+      assert!(warning.contains(key), "{key}: {warning}");
+    }
+    let s = resolve_in(&d, "", Some("[run]\nenabled = false\n"));
+    assert!(!s.run.enabled);
+    assert!(s.run.off.unwrap().contains("enabled = false"));
+    // Mistakes are named.
+    let e = resolve(
+      &user("[run]\nshell = \"fish\"\n"),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("shell `fish`"), "{e}");
+    let e = resolve(
+      &user("[run]\nenv = [\"CHOOK_X\"]\n"),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("chook's own variables"), "{e}");
   }
 
   #[test]

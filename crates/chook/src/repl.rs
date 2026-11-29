@@ -211,6 +211,22 @@ const COMMANDS: &[(&str, &str, &str)] = &[
      search, or keep entries as project notes",
   ),
   (
+    "/commands",
+    "",
+    "the commands the model ran: state, time, output size",
+  ),
+  (
+    "/output",
+    "[ID]",
+    "the whole output of a command (the last one without an ID; also \
+     Ctrl+O)",
+  ),
+  (
+    "/stop",
+    "ID",
+    "stop a running command and everything it started",
+  ),
+  (
     "/memory",
     "[search WORDS|reminders]",
     "what chook remembers: browse the layers, search, move, forget (see \
@@ -221,6 +237,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "[keep NAME [project|global]|forget NAME]",
     "large files the model searches instead of reading whole: list them, \
      keep one for the project, forget one",
+  ),
+  (
+    "/mcp",
+    "[NAME]",
+    "MCP servers: their state, tools and prompts; approve a project's, \
+     switch one off or on, restart it (/mcp:SERVER:PROMPT runs a prompt)",
   ),
   (
     "/instructions",
@@ -295,6 +317,7 @@ const KEYS: &[(&str, &str)] = &[
   ),
   ("Ctrl+C", "clear the box, or stop an answer"),
   ("Ctrl+L", "clear the screen"),
+  ("Ctrl+O", "the whole output of the last command (/output)"),
   ("Ctrl+D", "leave"),
 ];
 
@@ -395,6 +418,12 @@ enum SystemArg {
 #[derive(Debug, PartialEq)]
 enum Command {
   Help,
+  /// `/commands`.
+  Commands,
+  /// `/output [ID]`.
+  Output(Option<u64>),
+  /// `/stop ID`.
+  Stop(u64),
   /// `/model [NAME [LEVEL]]`.
   Model(Option<String>, Option<Effort>),
   /// `/effort [LEVEL]`: a hidden alias; the list of `/model`, or the
@@ -457,6 +486,10 @@ enum Command {
   /// `/instructions [global|project]`: the instruction files, or one in
   /// the editor.
   Instructions(Option<String>),
+  /// `/mcp [NAME]`: the MCP servers, or one of them.
+  Mcp(Option<String>),
+  /// `/mcp:SERVER:PROMPT ARGS`: a server's prompt as the next message.
+  McpPrompt(String, String, String),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -647,6 +680,27 @@ fn parse_command(text: &str) -> Input {
     },
     "/board" => Input::Command(Command::Board(arg)),
     "/mode" => Input::Command(Command::Mode(arg)),
+    "/mcp" => match arg {
+      Some(a) if a.contains(char::is_whitespace) => {
+        Input::Invalid("use /mcp, or /mcp NAME with a server's name".into())
+      }
+      arg => Input::Command(Command::Mcp(arg)),
+    },
+    prompt if prompt.starts_with("/mcp:") => {
+      match prompt["/mcp:".len()..].split_once(':') {
+        Some((server, name)) if !server.is_empty() && !name.is_empty() => {
+          Input::Command(Command::McpPrompt(
+            server.to_string(),
+            name.to_string(),
+            arg.unwrap_or_default(),
+          ))
+        }
+        _ => Input::Invalid(
+          "use /mcp:SERVER:PROMPT [ARGUMENTS] (see /mcp for the prompts)"
+            .into(),
+        ),
+      }
+    }
     "/permissions" => plain(Command::Permissions),
     "/memory" => Input::Command(Command::Memory(arg)),
     "/documents" => match crate::documents_cmd::parse(arg.as_deref()) {
@@ -686,6 +740,24 @@ fn parse_command(text: &str) -> Input {
       }
       _ => Input::Invalid("use /watch NAME with the name of a helper".into()),
     },
+    "/commands" => plain(Command::Commands),
+    "/output" => {
+      match arg.as_deref().map(|a| a.trim_start_matches('#').parse()) {
+        None => Input::Command(Command::Output(None)),
+        Some(Ok(id)) => Input::Command(Command::Output(Some(id))),
+        Some(Err(_)) => Input::Invalid(
+          "use /output, or /output ID with a number from /commands".into(),
+        ),
+      }
+    }
+    "/stop" => {
+      match arg.as_deref().map(|a| a.trim_start_matches('#').parse()) {
+        Some(Ok(id)) => Input::Command(Command::Stop(id)),
+        _ => Input::Invalid(
+          "use /stop ID with the number of a command (see /commands)".into(),
+        ),
+      }
+    }
     "/cluck" => plain(Command::Cluck),
     // Not in the list on purpose.
     "/egg" => plain(Command::Egg),
@@ -806,8 +878,28 @@ fn styled(style: Style, text: impl Display) {
   ui::eline(style, &text.to_string());
 }
 
+/// [`note`], for the dialogs.
+pub(crate) fn note_line(text: &str) {
+  note(text);
+}
+
+/// [`warn`], for the dialogs.
+pub(crate) fn warn_line(text: &str) {
+  warn(text);
+}
+
 fn note(text: impl Display) {
   styled(DIM, text);
+}
+
+/// The first line of `text`, at most `max` characters.
+fn clip_line(text: &str, max: usize) -> String {
+  let first = text.lines().next().unwrap_or("");
+  let mut out: String = first.chars().take(max).collect();
+  if first.chars().count() > max || text.lines().count() > 1 {
+    out.push('…');
+  }
+  out
 }
 
 fn warn(text: impl Display) {
@@ -1111,6 +1203,49 @@ fn anim_outcome(o: Outcome) -> crate::anim::Outcome {
   }
 }
 
+/// What the chat keeps of a running command: its last lines.
+#[derive(Debug, Default)]
+struct LiveCommand {
+  command: String,
+  background: bool,
+  /// The `tool_started` line it belongs to.
+  tool_id: Option<String>,
+  /// The last complete lines.
+  lines: std::collections::VecDeque<String>,
+  /// The line being written.
+  partial: String,
+  /// Lines in all.
+  count: u64,
+}
+
+impl LiveCommand {
+  /// Adds output; keeps the last few lines.
+  fn push(&mut self, text: &str) {
+    for c in text.chars() {
+      if c == '\n' {
+        let line = std::mem::take(&mut self.partial);
+        self.lines.push_back(line);
+        self.count += 1;
+        while self.lines.len() > 8 {
+          self.lines.pop_front();
+        }
+      } else if self.partial.len() < 4096 {
+        self.partial.push(c);
+      }
+    }
+  }
+
+  /// The last `n` lines, the one being written included.
+  fn last(&self, n: usize) -> Vec<String> {
+    let mut all: Vec<String> = self.lines.iter().cloned().collect();
+    if !self.partial.is_empty() {
+      all.push(self.partial.clone());
+    }
+    let skip = all.len().saturating_sub(n);
+    all.split_off(skip)
+  }
+}
+
 struct Repl {
   engine: Engine,
   events: mpsc::UnboundedReceiver<Event>,
@@ -1142,6 +1277,10 @@ struct Repl {
   tasks: HashMap<String, crate::anim::Task>,
   /// The line of a compaction that runs.
   compacting: Option<crate::anim::Task>,
+  /// The model's commands of this session, for their live output.
+  commands: HashMap<u64, LiveCommand>,
+  /// The last command that ended, for Ctrl+O.
+  last_command: Option<u64>,
   /// A panel action asked for during a turn, done after it.
   after_turn: Option<(Act, String)>,
   /// The session asked its launcher to start it again with other
@@ -1179,6 +1318,8 @@ impl Repl {
       request: None,
       tasks: HashMap::new(),
       compacting: None,
+      commands: HashMap::new(),
+      last_command: None,
       after_turn: None,
       restart: false,
       pending: crate::attachments::Pending::default(),
@@ -1382,6 +1523,9 @@ impl Repl {
           .remove(&id)
           .unwrap_or_else(|| crate::anim::Task::start(""));
         task.finish(anim_outcome(outcome), title.as_deref(), detail.as_deref());
+        if tool.as_deref() == Some("run_command") {
+          self.show_command_tail(&id);
+        }
         Ok(())
       }
       Event::ToolCleared { id } => {
@@ -1522,10 +1666,80 @@ impl Repl {
         self.compacting = None;
         Ok(())
       }
+      Event::CommandStarted {
+        id,
+        command,
+        background,
+        tool_id,
+        ..
+      } => {
+        self.commands.insert(
+          id,
+          LiveCommand {
+            command,
+            background,
+            tool_id,
+            ..LiveCommand::default()
+          },
+        );
+        Ok(())
+      }
+      Event::CommandOutput { id, text } => {
+        if let Some(c) = self.commands.get_mut(&id) {
+          c.push(&text);
+          let lines = c.last(crate::anim::TAIL_LINES);
+          if let Some(task) =
+            c.tool_id.as_ref().and_then(|t| self.tasks.get_mut(t))
+          {
+            task.set_tail(&lines);
+          }
+        }
+        Ok(())
+      }
+      Event::CommandFinished {
+        id,
+        exit_code,
+        timed_out,
+        stopped,
+        error,
+        duration_ms,
+        ..
+      } => {
+        self.last_command = Some(id);
+        // A background command's end comes whenever: a line of its own.
+        if let Some(c) = self.commands.get(&id)
+          && c.background
+        {
+          let how = match (error, exit_code) {
+            (Some(e), _) => format!("not started: {e}"),
+            _ if timed_out => "timed out".to_string(),
+            _ if stopped => "stopped".to_string(),
+            (None, Some(code)) => format!("exit {code}"),
+            (None, None) => "ended".to_string(),
+          };
+          let outcome = if exit_code == Some(0) {
+            crate::anim::Outcome::Done
+          } else {
+            crate::anim::Outcome::Failed
+          };
+          let secs = duration_ms as f64 / 1000.0;
+          crate::anim::background_finish(
+            &format!("command-{id}"),
+            outcome,
+            &format!(
+              "command {id} `{}` ended: {how} after {secs:.1} s · /output \
+               {id} shows its output",
+              clip_line(&c.command, 60)
+            ),
+          );
+        }
+        Ok(())
+      }
       Event::ApprovalResolved { .. }
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
-      | Event::Helper { .. } => Ok(()),
+      | Event::Helper { .. }
+      | Event::McpServer(_) => Ok(()),
       Event::HelperQuestion { name, question, .. } => {
         let options = if question.options.is_empty() {
           String::new()
@@ -2190,6 +2404,11 @@ impl Repl {
         Asked::Partial | Asked::Nothing => {}
       },
       Input::Command(Command::Exit) => return false,
+      Input::Command(Command::McpPrompt(server, prompt, args)) => {
+        if let Some(text) = self.mcp_prompt(&server, &prompt, &args) {
+          return Box::pin(self.handle(Input::Text(text))).await;
+        }
+      }
       Input::Command(command) => self.command(command).await,
       Input::Invalid(msg) => warn(msg),
     }
@@ -2532,6 +2751,12 @@ impl Repl {
       },
       Command::Main => note("this is the main agent"),
       Command::Helpers => self.list_session_helpers(),
+      Command::Commands => self.list_commands(),
+      Command::Output(id) => self.show_output(id),
+      Command::Stop(id) => match self.engine.stop_command(id) {
+        Ok(()) => note(format!("stopping command {id}")),
+        Err(e) => print_error(&e),
+      },
       Command::Cancel(name) => self.cancel_helper(&name),
       Command::Nick(name, new) => self.nick(&name, &new),
       Command::Answer(name, text) => self.answer_question(&name, &text),
@@ -2539,6 +2764,8 @@ impl Repl {
       Command::Memory(words) => self.memory(words),
       Command::Documents(arg) => self.documents(arg),
       Command::Instructions(arg) => self.instructions(arg).await,
+      Command::Mcp(name) => self.mcp(name),
+      Command::McpPrompt(..) => {}
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -2930,6 +3157,65 @@ impl Repl {
         .map(|r| r.map_err(anyhow::Error::from))
     };
     crate::memory_dialog::run(&engine, words, Some(&mut pick));
+  }
+
+  /// `/mcp [NAME]` (see [`crate::mcp_dialog`]).
+  fn mcp(&mut self, name: Option<String>) {
+    let engine = self.engine.clone();
+    if self.tui.is_none() {
+      return crate::mcp_dialog::run(&engine, name, None);
+    }
+    let mut pick = |picker: Picker| {
+      self
+        .with_tui(|tui, hooks| tui.pick(picker, &mut || None, hooks))
+        .map(|r| r.map_err(anyhow::Error::from))
+    };
+    crate::mcp_dialog::run(&engine, name, Some(&mut pick));
+  }
+
+  /// `/mcp:SERVER:PROMPT ARGS`: the prompt's text, to send as a message;
+  /// `None` after saying why not.
+  fn mcp_prompt(
+    &mut self,
+    server: &str,
+    prompt: &str,
+    args: &str,
+  ) -> Option<String> {
+    let list = self.engine.mcp_list();
+    let Some(s) = list.servers.iter().find(|s| s.name == server) else {
+      warn(format!("there is no MCP server `{server}` (see /mcp)"));
+      return None;
+    };
+    let Some(p) = s.prompts.iter().find(|p| p.name == prompt) else {
+      let names: Vec<&str> =
+        s.prompts.iter().map(|p| p.name.as_str()).collect();
+      warn(format!(
+        "{server} has no prompt `{prompt}`{}",
+        if names.is_empty() {
+          String::new()
+        } else {
+          format!("; it has {}", names.join(", "))
+        }
+      ));
+      return None;
+    };
+    let arguments = match crate::mcp_dialog::prompt_arguments(p, args) {
+      Ok(a) => a,
+      Err(e) => {
+        warn(e);
+        return None;
+      }
+    };
+    let engine = self.engine.clone();
+    match tokio::task::block_in_place(|| {
+      engine.mcp_prompt(server, prompt, &arguments)
+    }) {
+      Ok(text) => Some(text),
+      Err(e) => {
+        print_error(&e);
+        None
+      }
+    }
   }
 
   /// `/instructions`: the instruction files that apply; with an argument,
@@ -3622,6 +3908,119 @@ impl Repl {
 
   /// `/helpers`: this session's helpers; without the input box, from the
   /// engine.
+  /// `/commands`: the model's commands of this session.
+  fn list_commands(&mut self) {
+    let list = self.engine.list_commands();
+    if let Some(why) = &list.unavailable {
+      note(format!("the model cannot run commands here: {why}"));
+      return;
+    }
+    if let Some(s) = &list.sandbox {
+      note(s);
+    }
+    if list.commands.is_empty() {
+      note("no commands in this session yet");
+      return;
+    }
+    for c in &list.commands {
+      let place = if c.cwd == "." {
+        String::new()
+      } else {
+        format!(" (in {})", c.cwd)
+      };
+      ui::print_text(
+        &format!(
+          "{:>3}  {:<12} {:>7.1} s  {:>6} lines  {}{}{place}",
+          c.id,
+          c.state,
+          c.seconds,
+          c.output_lines,
+          if c.background { "[bg] " } else { "" },
+          clip_line(&c.command, 70),
+        ),
+        "",
+      );
+    }
+    note("/output ID shows a command's output, /stop ID stops one");
+  }
+
+  /// `/output [ID]` and Ctrl+O: what a command printed.
+  fn show_output(&mut self, id: Option<u64>) {
+    let Some(id) = id
+      .or(self.last_command)
+      .or_else(|| self.engine.list_commands().commands.first().map(|c| c.id))
+    else {
+      note("no command has run yet");
+      return;
+    };
+    match self.engine.command_output(id, None) {
+      Ok(out) => {
+        let c = &out.command;
+        note(format!(
+          "command {id} `{}`: {} · {:.1} s · {} lines",
+          clip_line(&c.command, 70),
+          c.state,
+          c.seconds,
+          c.output_lines
+        ));
+        let text = out.text.trim_end_matches('\n');
+        if text.is_empty() {
+          note("(no output)");
+        } else {
+          let th = theme::current();
+          let colors = stdout_colors();
+          for line in text.lines() {
+            println!("{}", ui::paint(th.dim, &format!("  {line}"), colors));
+          }
+        }
+      }
+      Err(e) => print_error(&e),
+    }
+  }
+
+  /// The last lines of a command under its final line, with a hint
+  /// when there is more.
+  fn show_command_tail(&mut self, tool_id: &str) {
+    let Some((&id, c)) = self
+      .commands
+      .iter()
+      .find(|(_, c)| c.tool_id.as_deref() == Some(tool_id))
+    else {
+      return;
+    };
+    if c.background {
+      return;
+    }
+    self.last_command = Some(id);
+    let lines = c.last(4);
+    let total = c.count + u64::from(!c.partial.is_empty());
+    if lines.is_empty() || !ui::stderr_layout() {
+      return;
+    }
+    let th = theme::current();
+    let colors = stderr_colors();
+    let width = ui::columns().saturating_sub(6);
+    let mut text = String::new();
+    for line in &lines {
+      let line = crate::wrap::truncate(&line.replace('\t', "  "), width);
+      text.push_str(&ui::paint(th.dim, &format!("    {line}"), colors));
+      text.push('\n');
+    }
+    if total > lines.len() as u64 {
+      let more = total - lines.len() as u64;
+      text.push_str(&ui::paint(
+        th.dim,
+        &format!(
+          "    … {more} more line{} · Ctrl+O shows all",
+          if more == 1 { "" } else { "s" }
+        ),
+        colors,
+      ));
+      text.push('\n');
+    }
+    crate::anim::eprint_line(text.trim_end_matches('\n'));
+  }
+
   fn list_session_helpers(&mut self) {
     if self.tui.is_none() {
       match self.engine.list_helpers() {

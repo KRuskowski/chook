@@ -60,7 +60,7 @@
 //!    calls never fail because the audit log cannot be written.
 //!
 //! Nothing here panics on model input: every problem becomes a readable
-//! message for the model. There is deliberately no tool that runs commands.
+//! message for the model. Commands are not run here: see [`crate::run`].
 
 #![allow(dead_code)]
 

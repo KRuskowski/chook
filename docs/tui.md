@@ -41,6 +41,7 @@ The colours come from the active theme (`/theme`): psychotropic by default, or o
 | Backspace in the empty box | remove the last attached file |
 | Ctrl+C | empty the box, or stop an answer |
 | Ctrl+L | clear the screen |
+| Ctrl+O | the whole output of the last command the model ran (`/output`) |
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
 | **Alt+Down**, Ctrl+Down | into the helper panel, then down a row |
 | **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
@@ -140,6 +141,25 @@ Helpers can also put questions to the main agent, the orchestrator, and report w
 
 The helper's view shows its questions, the answers and its reports as lines in its output. `/board` lists the team board: every entry with its id, kind, author, the files it is about and the time (`/board claim` only claims, `/board price cents` a search, `/board keep 3` keeps entry 3, a decision or an interface, as a note in the project's memory).
 
+## The model's commands
+
+A command the model runs ([commands.md](commands.md)) is a line like any other tool call, animated while it runs, with the last three lines of its output under it as they come (one on a window shorter than 16 rows), inside the conversation above the box, so the box, the status line and the panel stay where they are. When it ends, the line says how (`exit 0 · 4.2 s · 38 lines`) and its last four lines stay under it, with how many more there were:
+
+```
+ ● ran `cargo test -p parser`
+   ⎿ exit 101 · 4.2 s · 38 lines
+     test result: FAILED. 11 passed; 1 failed
+     … 34 more lines · Ctrl+O shows all
+```
+
+| Command | What it does |
+|---|---|
+| Ctrl+O, `/output [ID]` | the whole output of the last command, or of command `ID` (what chook keeps: the first 64 KB and the last 192 KB) |
+| `/commands` | the commands of this session, running ones first: number, state, time, lines, `[bg]` for background ones |
+| `/stop ID` | stop a command and everything it started, a background one too |
+
+Ctrl+C while a command runs stops it, and the answer with it. A command the model started in the background keeps running after the answer; when it ends, a line says so before your next prompt.
+
 ## Commands for helpers
 
 | Command | What it does |
@@ -177,6 +197,21 @@ See [context.md](context.md) for how it works and the settings.
 | `/init` | the model proposes a `CHOOK.md` for the project (or improvements to the one there), shown for your approval |
 
 After a turn that changed files, a dim line says `chook kept what the 3 files were before; /undo puts them back`. Before anything is put back, chook lists what it will do (`restore src/lib.rs`, `bring back NOTES.md`, `remove docs/api.md`, `remove the folder docs`) and asks `put the files back as they were to before question 2 (refactor)? [y/N]`. When something else changed one of the files since, its line says so and the question becomes `1 file was changed by something else since chook changed it: [o]verwrite it too, [s]kip it, or [n]o?`. A rewind of the conversation puts the question's text back into the input box. Merges of helpers in those turns are listed with the `git revert` command that undoes them. See [agent.md](agent.md#undoing-changes-checkpoints).
+
+## MCP servers
+
+`/mcp` lists the [MCP servers](mcp.md) of the session in the footer's list: each with its state (ready with its tools, starting, waiting for your approval, off, failed with why), its transport and where it comes from (your config or the project's `.mcp.json`).
+
+```
+ MCP servers · servers
+ › github    ready · 26 tools · stdio · your config
+   tracker   ready · 4 tools · 2 prompts · http · your config
+   db        waits for your approval (Enter) · stdio · project .mcp.json
+```
+
+Enter on a server shows what can be done with it, with its command line (for a project's server, exactly what approving it lets it do) and its fence: `approve`, `off` or `on` for this project, `restart`, and `tools`, which lists its tools by the names the model and the permission rules use (`mcp__github__get_issue`, `mcp:github:get_issue`) and its prompts as the commands that send them: `/mcp:SERVER:PROMPT ARGUMENTS`. `/mcp NAME` goes straight to one server. Without a terminal, `/mcp` prints the list.
+
+A call of an MCP tool shows as a line with the server, the tool and its arguments, then the first line of the result; Ctrl+C stops a call that takes too long and tells the server.
 
 ## Folders
 

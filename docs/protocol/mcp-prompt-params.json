@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "arguments": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "The prompt's arguments by name.",
+      "type": "object"
+    },
+    "prompt": {
+      "type": "string"
+    },
+    "server": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "server",
+    "prompt"
+  ],
+  "title": "McpPromptParams",
+  "type": "object"
+}

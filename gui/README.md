@@ -1,6 +1,6 @@
 # chook-gui
 
-The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes on a card in the conversation with the diff, picks models, effort and mode right on the status line, lists chook and its helper agents in a sidebar on the right (as Claude Code does) together with the project's helper workspaces, keeps several sessions open in tabs, resumes saved conversations, manages what chook remembers in a view of its own (the knowledge layers side by side, drag and drop between them, a live search, a graph of the links) and edits your standing instructions (`CHOOK.md`) in a panel beside the conversation. Choices are made in place: popovers next to what opened them, cards and panels instead of dialogs; only deleting a helper's workspace, closing a tab that still works and rewinding (which puts files back) ask in a dialog. Icons ([Lucide](https://lucide.dev), through gloomy) mark the buttons, tools, states and status, keys show as keycaps (<kbd>Y</kbd>, <kbd>Ctrl+T</kbd>), and things move a little: Send turns into Stop, cards slide in, the chick pecks while chook works, a working helper's entry pulses. `--reduced-motion` (or `GLOOMY_REDUCED_MOTION=1`) keeps everything still.
+The desktop app for chook. It shows the conversation as cards with formatted answers and coloured code, asks before changes on a card in the conversation with the diff, shows the model's commands as cards with their output as it comes (a coloured chip with how they ended, folded to their last lines, a Stop button while they run), picks models, effort and mode right on the status line, lists chook and its helper agents in a sidebar on the right (as Claude Code does) together with the project's helper workspaces, keeps several sessions open in tabs, resumes saved conversations, manages what chook remembers in a view of its own (the knowledge layers side by side, drag and drop between them, a live search, a graph of the links) and edits your standing instructions (`CHOOK.md`) in a panel beside the conversation. Choices are made in place: popovers next to what opened them, cards and panels instead of dialogs; only deleting a helper's workspace, closing a tab that still works and rewinding (which puts files back) ask in a dialog. Icons ([Lucide](https://lucide.dev), through gloomy) mark the buttons, tools, states and status, keys show as keycaps (<kbd>Y</kbd>, <kbd>Ctrl+T</kbd>), and things move a little: Send turns into Stop, cards slide in, the chick pecks while chook works, a working helper's entry pulses. `--reduced-motion` (or `GLOOMY_REDUCED_MOTION=1`) keeps everything still.
 
 <p align="center"><img src="../docs/assets/gui-demo.gif" alt="chook-gui in action: opening a project, a question typed while the chick pecks and answered with formatted text and a highlighted code block, a change approved on a card in the conversation with compact buttons that show their keys, a helper agent starting and the sidebar coming out with it, the helper watched live from its sidebar entry and its merge reviewed there, a workspace of an earlier conversation with its files, a second session opened in a new tab whose question pops up while the first tab is on show, answered there and the tab closed, and a parting chicken fact" width="840"></p>
 
@@ -27,7 +27,7 @@ The session on show lives in the app's fields; the others are parked (`src/app/s
 | Path | What it holds |
 | --- | --- |
 | `src/model.rs` | The state machine: protocol lines in, state and requests out. No window, no process, tested with scripted lines. |
-| `src/transcript.rs` | A conversation as cards (user, answer, reasoning, tool lines, changes, approvals), built from events. |
+| `src/transcript.rs` | A conversation as cards (user, answer, reasoning, tool lines, commands, changes, approvals), built from events. A command's card takes the place of its `run_command` line and fills from `command_output` events. |
 | `src/app.rs` | Widget trees, keyboard, mouse and actions on top of the model, still without a window. |
 | `src/app/sessions.rs` | Several sessions in one window: parking the ones not on show, their tabs, closing, announcing their questions. |
 | `src/view.rs`, `src/ui.rs` | The screens, popovers, cards, panels and a workspace's view, and the gloomy widgets. |
@@ -90,6 +90,10 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 
 <p align="center"><img src="docs/context.png" alt="The context popover above the status line: 712k of 1M tokens used, the parts that fill the window with bars, the archive's passages, and Compact now with the line of what it did" width="720"></p>
 
+**MCP servers** ([docs/mcp.md](../docs/mcp.md)) are listed in the app's menu (≡) with what can be done with each: a server of the project's `.mcp.json` that waits for your approval shows "Approve MCP NAME…", which opens a dialog with exactly what it would run and get (the command line, the folder, your environment variables it would receive) before anything starts; a running one can be switched off for the project, an off one on, a failed one restarted. When the session starts with servers waiting for approval, a notification says so. Calls of their tools show as tool cards with a server icon and `server · tool {arguments}`; their questions come on the approval card like every other call. The app keeps the list from `mcp/list` and the `mcp_server` events.
+
+<p align="center"><img src="docs/mcp-approve.png" alt="The app asking whether to run a project's MCP server, with its command line, the environment variable it gets and its access to the project; an MCP tool call in the conversation behind it" width="720"></p>
+
 **Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
 
 ## Packaging
@@ -131,6 +135,8 @@ How the binaries are built (`scripts/lib.sh`):
 | <kbd>Ctrl+Tab</kbd>, <kbd>Ctrl+Shift+Tab</kbd>, <kbd>Ctrl+PgDn</kbd>, <kbd>Ctrl+PgUp</kbd> | Next / previous tab; with a single tab, next / previous agent |
 | Right click | On a message or code block: Copy, Select all, Copy code block. On a sidebar entry: its actions |
 | <kbd>Ctrl+A</kbd>, <kbd>Ctrl+C</kbd> | After clicking into the conversation: select all of it (across messages), copy |
+
+A command card's **Show all** unfolds its whole output (what chook keeps of it: the last 256 KB in the card) and **Stop** ends a running command and everything it started; <kbd>Esc</kbd> stops a command that runs in the foreground together with the answer. A helper's commands are shown in its view and end with the helper.
 
 Hovering a button or a piece of the status line shows what it does, with its keys (the header's and the sidebar's buttons are icons only); the model, effort, mode and notes in the status line also open their popover or panel when clicked. A helper's merge asked for from its view is reviewed on a card there; a question waiting in another view shows a bar above the message field that leads there, and one waiting in another tab a notification with a Show button.
 

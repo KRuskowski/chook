@@ -1758,3 +1758,83 @@ fn the_rewind_dialog() {
     "conflicts": 1, "conversation": false, "messages": 9}}))]);
   check("rewind", &mut app);
 }
+
+/// A session with a server of the user's that is ready, a project's
+/// that waits for approval (from `mcp/list`, which the session's note
+/// about it asks for), and one that failed (from its event).
+fn with_mcp() -> App {
+  let mut app = session(false);
+  app.pump([event(json!({"type": "session_started", "resumed": false,
+    "messages": 0, "notes": ["the project's .mcp.json has 1 MCP server \
+      that does not run until you approve it: db (/mcp)"]}))]);
+  let id = app
+    .outbox()
+    .iter()
+    .find(|r| r.method == "mcp/list")
+    .map(|r| r.id.clone())
+    .expect("mcp/list");
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "servers": [
+      {"name": "github", "origin": "user", "transport": "stdio",
+       "command": "npx -y @modelcontextprotocol/server-github",
+       "state": "ready", "detail": "github-mcp-server 0.6.2",
+       "confinement": "Landlock (ABI 7): its program, toolchains and \
+                       caches; no access to the project; network allowed",
+       "protocol": "2026-07-28", "enabled": true, "approved": true,
+       "tools": [{"name": "get_issue", "model_name": "mcp__github__get_issue",
+                  "description": "Get an issue", "read_only": true}],
+       "resources": 0, "prompts": []},
+      {"name": "db", "origin": "project", "transport": "stdio",
+       "command": "uvx mcp-server-sqlite --db-path data/app.db",
+       "approval": "runs: uvx mcp-server-sqlite --db-path data/app.db\n\
+                    environment: DB_TOKEN (from $DB_TOKEN)\nproject folder: \
+                    read\ngets these of your environment variables: DB_TOKEN",
+       "state": "needs_approval", "enabled": true, "approved": false,
+       "tools": [], "resources": 0, "prompts": []}
+    ], "problems": []}}))]);
+  app.pump([event(json!({"type": "mcp_server", "name": "tracker",
+    "origin": "user", "transport": "http",
+    "command": "https://tracker.example.com/mcp", "state": "failed",
+    "detail": "cannot reach it: connection refused", "enabled": true,
+    "approved": true, "tools": [], "resources": 0, "prompts": []}))]);
+  app.pump([event(json!({"type": "user_message",
+    "text": "What does issue 42 of octo/calc say?"}))]);
+  app.pump([event(json!({"type": "tool_started", "id": "t1",
+      "tool": "mcp__github__get_issue", "label": "calling get_issue on github"})),
+    event(json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+      "title": "github · get_issue {owner: \"octo\", repo: \"calc\", \
+                issue_number: 42}",
+      "detail": "#42: add() subtracts (+18 lines)",
+      "tool": "mcp__github__get_issue"}))]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  app
+}
+
+#[test]
+fn mcp_servers_in_the_app_menu() {
+  let mut app = with_mcp();
+  assert_eq!(app.model.mcp.len(), 3);
+  assert!(app.click("app-menu"));
+  check("mcp-menu", &mut app);
+}
+
+#[test]
+fn approving_a_projects_mcp_server() {
+  let mut app = with_mcp();
+  app.outbox();
+  assert!(app.click("mcp:approve:db"));
+  assert!(
+    matches!(app.model.dialog, Some(Dialog::ConfirmMcp(ref n)) if n == "db")
+  );
+  // Nothing is approved before the dialog's yes.
+  assert!(!app.outbox().iter().any(|r| r.method == "mcp/approve"));
+  check("mcp-approve", &mut app);
+  assert!(app.click("mcpok:confirm"));
+  let sent = app.outbox();
+  let approve = sent
+    .iter()
+    .find(|r| r.method == "mcp/approve")
+    .expect("sent");
+  assert_eq!(approve.params["server"], "db");
+}

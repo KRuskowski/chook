@@ -908,6 +908,30 @@ impl App {
         size,
         &view::modal_style(&theme, width),
       ));
+    } else if let Some(Dialog::ConfirmMcp(name)) = &self.model.dialog {
+      let text = self
+        .model
+        .mcp
+        .iter()
+        .find(|s| &s.name == name)
+        .and_then(|s| s.approval.clone())
+        .unwrap_or_default()
+        // One paragraph per line: the dialog joins single line breaks.
+        .replace('\n', "\n\n");
+      let body = view::confirm(
+        &format!("{}  Run the MCP server “{name}”?", ui_icon::Cpu),
+        &format!(
+          "The project's .mcp.json defines it. Approved, it runs in this \
+           project from now on (until .mcp.json changes it):\n\n{text}"
+        ),
+        &[("Not now", "mcpok:keep"), ("Approve", "mcpok:confirm")],
+        &theme,
+      );
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, 520.0),
+      ));
     } else if let Some(Dialog::ConfirmDrop(name)) = &self.model.dialog {
       let body = view::confirm(
         &format!("{}  Drop “{name}”?", ui_icon::Trash2),
@@ -1009,6 +1033,9 @@ impl App {
         "rewind:open",
       ));
     }
+    if self.screen == Screen::Session && self.model.ready() {
+      items.extend(mcp_menu_items(&self.model.mcp));
+    }
     let side = if self.settings.sidebar {
       "Hide the sidebar"
     } else {
@@ -1089,13 +1116,16 @@ impl App {
   }
 
   /// A modal dialog is open (keys and clicks go to it): the
+  /// approval of a project's MCP server,
   /// confirmation of a drop, or of closing a busy tab.
   pub fn modal(&self) -> bool {
     self.confirm_close.is_some()
       || (self.screen == Screen::Session
         && (matches!(
           self.model.dialog,
-          Some(Dialog::ConfirmDrop(_) | Dialog::Rewind(_))
+          Some(
+            Dialog::ConfirmDrop(_) | Dialog::ConfirmMcp(_) | Dialog::Rewind(_)
+          )
         ) || self.editor.is_some()
           || self.lightbox.is_some()
           || self.confirm_blind))
@@ -1216,7 +1246,11 @@ impl App {
       } else if key == Some(Key::Enter) && rewinding {
         self.model.rewind_go(chook_protocol::RewindConflicts::Stop);
       } else if key == Some(Key::Enter) {
-        self.model.helper_drop_confirmed();
+        if matches!(self.model.dialog, Some(Dialog::ConfirmMcp(_))) {
+          self.model.mcp_approve_confirmed();
+        } else {
+          self.model.helper_drop_confirmed();
+        }
       }
       return;
     }
@@ -2017,6 +2051,13 @@ impl App {
         }
       }
       ("app-menu", _) => self.open_app_menu(),
+      ("mcp", rest) => {
+        if let Some((verb, name)) = rest.split_once(':') {
+          self.model.mcp_action(verb, name);
+        }
+      }
+      ("mcpok", "confirm") => self.model.mcp_approve_confirmed(),
+      ("mcpok", "keep") => self.model.close_dialog(),
       ("set-tabs", mode) => {
         if let Some(m) = TabsMode::parse(mode) {
           self.settings.tabs = m;
@@ -2241,6 +2282,19 @@ impl App {
         }
       }
       ("compact", "now") => self.model.compact_now(),
+      ("command", rest) => match rest.split_once(':') {
+        Some(("toggle", id)) => {
+          if let Ok(id) = id.parse() {
+            self.model.shown_mut().toggle_command(id);
+          }
+        }
+        Some(("stop", id)) => {
+          if let Ok(id) = id.parse() {
+            self.model.command_stop(id);
+          }
+        }
+        _ => return false,
+      },
       ("choose", _) => self.close_request = true,
       ("reopen", _) => {
         self.open_request = self
@@ -2802,3 +2856,38 @@ fn expand_home(p: &Path) -> PathBuf {
 mod tests;
 #[cfg(test)]
 mod tests_attach;
+
+/// The app menu's lines for the session's MCP servers: what can be done
+/// with each, by its state.
+fn mcp_menu_items(
+  servers: &[chook_protocol::McpServerInfo],
+) -> Vec<gloomy_core::overlay::MenuItem> {
+  use chook_protocol::McpState;
+  use gloomy_core::overlay::MenuItem;
+  servers
+    .iter()
+    .map(|s| {
+      let n = s.tools.len();
+      let tools = format!("{n} tool{}", if n == 1 { "" } else { "s" });
+      let (verb, text) = match s.state {
+        McpState::NeedsApproval => {
+          ("approve", format!("Approve MCP {}…  (project)", s.name))
+        }
+        McpState::Off => ("on", format!("Switch on MCP {}", s.name)),
+        McpState::Failed => {
+          ("restart", format!("Restart MCP {}  (failed)", s.name))
+        }
+        McpState::Starting => {
+          ("off", format!("Switch off MCP {}  (starting)", s.name))
+        }
+        McpState::Ready => {
+          ("off", format!("Switch off MCP {}  ({tools})", s.name))
+        }
+      };
+      MenuItem::new(
+        format!("{}  {text}", ui_icon::Cpu),
+        format!("mcp:{verb}:{}", s.name),
+      )
+    })
+    .collect()
+}

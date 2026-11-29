@@ -72,8 +72,20 @@ rusqlite.workspace = true
 name = "memory"
 harness = false
 
+# MCP servers end to end: a test server (this binary again) over stdio
+# and HTTP, the host, the agent's decisions, the Landlock fence.
+[[test]]
+name = "mcp"
+harness = false
+
 # The AppContainer sandbox (Windows only; elsewhere it only says so);
 # starts itself again inside the sandbox.
 [[test]]
 name = "appcontainer"
+harness = false
+
+# The sandbox of the model's commands on Windows (an AppContainer of its
+# own); starts itself again as the runner and as a sleeper.
+[[test]]
+name = "commands_windows"
 harness = false
