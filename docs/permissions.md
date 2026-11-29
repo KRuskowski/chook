@@ -36,6 +36,7 @@ Choose the mode:
 | `read` | deny | allow | allow | allow | allow |
 | `write` | deny | deny | ask | allow | allow |
 | `edit` | deny | deny | ask | allow | allow |
+| `delete` | deny | deny | ask | ask | allow |
 | `spawn` | deny | deny | ask | ask | allow |
 | `merge` | deny | deny | ask | ask | allow |
 | `exec` | allow | allow | allow | allow | allow |
@@ -43,15 +44,18 @@ Choose the mode:
 | `memory:write` | deny | deny | allow | allow | allow |
 | `net` | deny | deny | ask | ask | allow |
 
-For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
+For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. Deleting asks in `auto-edit` mode inside the project too, since it is the one change that removes something; `allow = ["delete"]` (or `delete:build/**`) lets it go ahead without asking, and `/undo` brings a deleted file back either way ([agent.md](agent.md#undoing-changes-checkpoints)).
+
+A call that touches several paths is decided for each of them, and the strictest answer counts: `move_file` from `src/a.rs` to `lib/a.rs` needs `edit` on `src/a.rs` and `write` on `lib/a.rs`, plus `delete` on `lib/a.rs` when it replaces a file there; moving a folder is decided for every file in it too, so `deny = ["edit:src/secret/**"]` also keeps `src` from being moved. One question covers the whole call, and `s` or `p` at it adds a rule for each path that asked (`allow edit:src/a.rs, allow write:lib/a.rs`). A rule written for `write` or `edit` before this version does not cover `delete`: a deny for changes to a folder (`deny = ["edit:vendor/**", "write:vendor/**"]`) wants `"delete:vendor/**"` next to it. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
 
 ## Classes
 
 | Class | Covers | A glob matches |
 |-------|--------|----------------|
 | `read` | `read_file`, `list_files`, `search` | the path |
-| `write` | `write_file` | the path |
-| `edit` | `edit_file` | the path |
+| `write` | `write_file`, `create_dir`, and the new path of `move_file` | the path |
+| `edit` | `edit_file`, `multi_edit`, and the old path of `move_file` | the path |
+| `delete` | `delete_file`, and a file that `move_file` replaces (`overwrite: true`) | the path |
 | `spawn` | `spawn_agent`, starting a [helper agent](subagents.md), and `message_agent`, giving one more work | the helper's name, or `<helper>@<repository>` |
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
 | `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |

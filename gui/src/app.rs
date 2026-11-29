@@ -900,6 +900,14 @@ impl App {
         size,
         &view::modal_style(&theme, 440.0),
       ));
+    } else if matches!(self.model.dialog, Some(Dialog::Rewind(_))) {
+      let width = (size.x - 80.0).clamp(380.0, 600.0);
+      let body = view::rewind::rewind_dialog(self, width);
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, width),
+      ));
     } else if let Some(Dialog::ConfirmDrop(name)) = &self.model.dialog {
       let body = view::confirm(
         &format!("{}  Drop “{name}”?", ui_icon::Trash2),
@@ -996,6 +1004,10 @@ impl App {
         )
         .with_keys("Ctrl+Shift+I"),
       );
+      items.push(MenuItem::new(
+        format!("{}  Rewind…", ui_icon::History),
+        "rewind:open",
+      ));
     }
     let side = if self.settings.sidebar {
       "Hide the sidebar"
@@ -1081,8 +1093,10 @@ impl App {
   pub fn modal(&self) -> bool {
     self.confirm_close.is_some()
       || (self.screen == Screen::Session
-        && (matches!(self.model.dialog, Some(Dialog::ConfirmDrop(_)))
-          || self.editor.is_some()
+        && (matches!(
+          self.model.dialog,
+          Some(Dialog::ConfirmDrop(_) | Dialog::Rewind(_))
+        ) || self.editor.is_some()
           || self.lightbox.is_some()
           || self.confirm_blind))
   }
@@ -1193,8 +1207,14 @@ impl App {
     }
     self.tooltips.dismiss();
     if self.modal() {
+      let rewinding = matches!(
+        &self.model.dialog,
+        Some(Dialog::Rewind(v)) if v.conflicts.is_none()
+      );
       if key == Some(Key::Escape) {
         self.model.close_dialog();
+      } else if key == Some(Key::Enter) && rewinding {
+        self.model.rewind_go(chook_protocol::RewindConflicts::Stop);
       } else if key == Some(Key::Enter) {
         self.model.helper_drop_confirmed();
       }
@@ -2177,6 +2197,39 @@ impl App {
         }
       }
       ("drop", "keep") => self.model.close_dialog(),
+      ("rewind", what) => {
+        use chook_protocol::RewindConflicts as C;
+        match what {
+          "open" => self
+            .model
+            .open_rewind(None, chook_protocol::RewindScope::Both),
+          "go" => self.model.rewind_go(C::Stop),
+          "skip" => self.model.rewind_go(C::Skip),
+          "overwrite" => self.model.rewind_go(C::Overwrite),
+          _ => self.model.close_dialog(),
+        }
+      }
+      ("undo", turn) => {
+        if let Ok(turn) = turn.parse::<u64>() {
+          self
+            .model
+            .open_rewind(Some(turn), chook_protocol::RewindScope::Files);
+        }
+      }
+      ("rewind-turn", turn) => {
+        if let Ok(turn) = turn.parse::<u64>() {
+          self.model.rewind_select(turn);
+        }
+      }
+      ("rewind-scope", scope) => {
+        use chook_protocol::RewindScope as S;
+        let scope = match scope {
+          "files" => S::Files,
+          "conversation" => S::Conversation,
+          _ => S::Both,
+        };
+        self.model.rewind_scope(scope);
+      }
       ("reasoning", id) => {
         if let Ok(id) = id.parse() {
           self.model.shown_mut().toggle_reasoning(id);

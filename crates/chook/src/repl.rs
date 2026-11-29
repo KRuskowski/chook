@@ -17,8 +17,8 @@ use chook_core::chat::Session;
 use chook_core::engine::{Engine, FolderChange, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
-  Changed, CompactReason, Decision, Event, HelperState, NoticeKind, Outcome,
-  TurnOutcome, TurnSummary,
+  self as p, Changed, CompactReason, Decision, Event, HelperState, NoticeKind,
+  Outcome, TurnOutcome, TurnSummary,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -87,6 +87,18 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "give this conversation a name for /resume",
   ),
   ("/retry", "", "drop the last answer and ask again"),
+  (
+    "/undo",
+    "",
+    "put back the files the last turn that changed files changed (asks \
+     first)",
+  ),
+  (
+    "/rewind",
+    "",
+    "go back to before a question: its files, the conversation, or both \
+     (asks first)",
+  ),
   (
     "/compact",
     "[focus]",
@@ -215,6 +227,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "[global|project]",
     "your standing instructions (CHOOK.md): which apply here; with an \
      argument, edit yours or the project's in your editor",
+  ),
+  (
+    "/init",
+    "",
+    "let the model look through the project and propose a CHOOK.md (or \
+     improvements to the one there), shown for your approval",
   ),
   (
     "/folders",
@@ -388,6 +406,12 @@ enum Command {
   Resume(Option<String>),
   Rename(String),
   Retry,
+  /// `/undo`: the files of the last turn that changed some.
+  Undo,
+  /// `/rewind`: a question to go back to before, and what to take back.
+  Rewind,
+  /// `/init`: a `CHOOK.md` proposed by the model.
+  Init,
   /// `/compact [FOCUS]`.
   Compact(Option<String>),
   /// `/context`.
@@ -557,6 +581,9 @@ fn parse_command(text: &str) -> Input {
       ),
     },
     "/retry" => plain(Command::Retry),
+    "/undo" => plain(Command::Undo),
+    "/rewind" => plain(Command::Rewind),
+    "/init" => plain(Command::Init),
     "/compact" => Input::Command(Command::Compact(arg)),
     "/context" => plain(Command::Context),
     "/usage" => plain(Command::Usage),
@@ -808,6 +835,74 @@ fn print_error(e: &anyhow::Error) {
 fn print_error_text(text: &str) {
   let label = ui::paint(RED, "error:", stderr_colors());
   ui::eprint_text(&format!("{label} {text}"));
+}
+
+/// `2 files: src/a.rs, src/b.rs` or `no file changes`, for the list of
+/// `/rewind`.
+fn checkpoint_files_label(t: &p::CheckpointTurn) -> String {
+  let mut parts = Vec::new();
+  if !t.files.is_empty() {
+    let names: Vec<&str> =
+      t.files.iter().take(3).map(|f| f.path.as_str()).collect();
+    let more = t.files.len().saturating_sub(3);
+    parts.push(format!(
+      "{} {}: {}{}",
+      t.files.len(),
+      if t.files.len() == 1 { "file" } else { "files" },
+      names.join(", "),
+      if more > 0 {
+        format!(" and {more} more")
+      } else {
+        String::new()
+      }
+    ));
+  }
+  if !t.merges.is_empty() {
+    parts.push(format!(
+      "merged {}",
+      t.merges
+        .iter()
+        .map(|m| m.helper.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+    ));
+  }
+  if parts.is_empty() {
+    "no file changes".to_string()
+  } else {
+    parts.join(" · ")
+  }
+}
+
+/// What a rewind does to each file, one line each.
+fn rewind_lines(r: &p::Rewound) -> Vec<String> {
+  let mut out = Vec::new();
+  for f in &r.files {
+    let action = match f.action {
+      p::RewindAction::Restore => "restore",
+      p::RewindAction::Recreate => "bring back",
+      p::RewindAction::Remove => "remove",
+      p::RewindAction::RemoveFolder => "remove the folder",
+      p::RewindAction::RecreateFolder => "bring back the folder",
+      p::RewindAction::Nothing => continue,
+    };
+    let line = match (f.outcome, &f.detail) {
+      (p::RewindOutcome::Done, _) => format!("  {action} {}", f.path),
+      (_, Some(why)) => format!("  {action} {} — {why}", f.path),
+      (_, None) => format!("  {action} {}", f.path),
+    };
+    out.push(line);
+  }
+  if out.is_empty() {
+    out.push("  (no files to put back)".to_string());
+  }
+  out
+}
+
+fn print_notices(lines: &[p::NoticeLine]) {
+  for n in lines {
+    print_notice(n.kind, &n.text);
+  }
 }
 
 /// Prints the lines a command returned, each in its kind's style.
@@ -1370,6 +1465,22 @@ impl Repl {
         }
         Ok(())
       }
+      Event::CheckpointRecorded { files, .. } => {
+        let n = files.len();
+        note(format!(
+          "chook kept what {} {} before; /undo puts {} back",
+          if n == 1 {
+            "the file".to_string()
+          } else {
+            format!("the {n} files")
+          },
+          if n == 1 { "was" } else { "were" },
+          if n == 1 { "it" } else { "them" }
+        ));
+        Ok(())
+      }
+      // `/rewind` prints what it did itself.
+      Event::Rewound(_) => Ok(()),
       Event::DocumentIndexed { document } => {
         let (title, detail) = crate::documents_cmd::indexed_lines(&document);
         let task = self
@@ -1603,6 +1714,296 @@ impl Repl {
       note("stopped before the answer began; the question was not kept");
     }
     asked
+  }
+
+  /// `/init`: the model proposes the project's instruction file; the
+  /// change is asked about like any other.
+  async fn init(&mut self) {
+    self.engine.init_instructions();
+    let s = self.follow_turn().await;
+    self.footer(&s);
+    match s.outcome {
+      TurnOutcome::Error => {
+        print_error_text(s.error.as_deref().unwrap_or("the request failed"))
+      }
+      TurnOutcome::Stopped | TurnOutcome::Quit => {
+        note("stopped; nothing more is written")
+      }
+      _ => {}
+    }
+  }
+
+  /// `/undo`: puts back what the last turn that changed files changed.
+  async fn undo(&mut self) {
+    let list = match self.engine.checkpoints().await {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
+    };
+    if let Some(why) = &list.unavailable {
+      return warn(format!("file changes cannot be undone: {why}"));
+    }
+    let Some(last) = list
+      .turns
+      .iter()
+      .rev()
+      .find(|t| !t.files.is_empty() || !t.merges.is_empty())
+    else {
+      return note("no file changes to undo in this conversation");
+    };
+    let what = format!("question {} ({})", last.number, last.question);
+    self
+      .rewind_to(last.turn, p::RewindScope::Files, &what)
+      .await;
+  }
+
+  /// `/rewind`: a list of the questions; then what to take back.
+  async fn rewind(&mut self) {
+    let list = match self.engine.checkpoints().await {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
+    };
+    if list.turns.is_empty() {
+      return note("nothing to rewind: the conversation has no questions yet");
+    }
+    let Some(turn) = self.pick_turn(&list) else {
+      return note("nothing rewound");
+    };
+    let Some(chosen) = list.turns.iter().find(|t| t.turn == turn) else {
+      return;
+    };
+    let changed = list.unavailable.is_none()
+      && list
+        .turns
+        .iter()
+        .filter(|t| t.turn >= turn)
+        .any(|t| !t.files.is_empty() || !t.merges.is_empty());
+    let scope = if changed {
+      match self.pick_scope() {
+        Some(scope) => scope,
+        None => return note("nothing rewound"),
+      }
+    } else {
+      if let Some(why) = &list.unavailable {
+        note(format!("file changes cannot be undone here: {why}"));
+      } else {
+        note("these turns changed no files; only the conversation goes back");
+      }
+      p::RewindScope::Conversation
+    };
+    let what = format!("question {} ({})", chosen.number, chosen.question);
+    self.rewind_to(turn, scope, &what).await;
+  }
+
+  /// Picks the question to go back to before: a list in the chat, a
+  /// number elsewhere.
+  fn pick_turn(&mut self, list: &p::CheckpointList) -> Option<u64> {
+    let items: Vec<Item> = list
+      .turns
+      .iter()
+      .rev()
+      .map(|t| {
+        let files = checkpoint_files_label(t);
+        Item::new(&format!("#{} {}", t.number, t.question), &files)
+          .with_id(&t.turn.to_string())
+      })
+      .collect();
+    let mut picker =
+      Picker::new("Rewind to before a question", "by question", None);
+    picker.label =
+      Some("↑↓ choose · Enter go on (asks first) · Esc cancel".to_string());
+    picker.set_items(items);
+    let mut load = || None;
+    match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+      Some(Ok(id)) => id.and_then(|id| id.parse().ok()),
+      Some(Err(e)) => {
+        print_error(&e.into());
+        None
+      }
+      None => {
+        for t in &list.turns {
+          note(format!(
+            "{}. {} ({})",
+            t.number,
+            t.question,
+            checkpoint_files_label(t)
+          ));
+        }
+        let answer =
+          crate::approval::chat_line("rewind to before question number: ")
+            .ok()??;
+        let n: u32 = answer.trim().parse().ok()?;
+        list.turns.iter().find(|t| t.number == n).map(|t| t.turn)
+      }
+    }
+  }
+
+  /// Files, conversation or both.
+  fn pick_scope(&mut self) -> Option<p::RewindScope> {
+    let choices = [
+      (
+        "files and conversation",
+        "put the files back and go back to before the question",
+        p::RewindScope::Both,
+      ),
+      (
+        "files only",
+        "put the files back; the conversation stays",
+        p::RewindScope::Files,
+      ),
+      (
+        "conversation only",
+        "go back to before the question; the files stay as they are",
+        p::RewindScope::Conversation,
+      ),
+    ];
+    let mut picker = Picker::new("What to take back", "", None);
+    picker.set_items(
+      choices
+        .iter()
+        .map(|(name, about, _)| Item::new(name, about))
+        .collect(),
+    );
+    let mut load = || None;
+    let name =
+      match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+        Some(Ok(name)) => name?,
+        Some(Err(e)) => {
+          print_error(&e.into());
+          return None;
+        }
+        None => {
+          let answer = crate::approval::chat_line(
+            "take back [b]oth, [f]iles only or [c]onversation only? ",
+          )
+          .ok()??;
+          match answer.trim() {
+            "b" | "both" => choices[0].0.to_string(),
+            "f" | "files" => choices[1].0.to_string(),
+            "c" | "conversation" => choices[2].0.to_string(),
+            _ => return None,
+          }
+        }
+      };
+    choices.iter().find(|c| c.0 == name).map(|c| c.2)
+  }
+
+  /// Shows what rewinding to before `turn` does, asks, and does it.
+  async fn rewind_to(&mut self, turn: u64, scope: p::RewindScope, what: &str) {
+    let ask = |conflicts| p::RewindParams {
+      turn,
+      scope,
+      conflicts,
+      dry_run: false,
+    };
+    let mut conflicts = p::RewindConflicts::Stop;
+    if scope != p::RewindScope::Conversation {
+      let dry = p::RewindParams {
+        dry_run: true,
+        ..ask(p::RewindConflicts::Stop)
+      };
+      let plan = match self.engine.rewind(dry).await {
+        Ok(plan) => plan,
+        Err(e) => return print_error(&e),
+      };
+      for line in rewind_lines(&plan) {
+        note(line);
+      }
+      print_notices(&plan.notices);
+      let doing = plan
+        .files
+        .iter()
+        .filter(|f| f.action != p::RewindAction::Nothing)
+        .count();
+      if doing == 0 && scope == p::RewindScope::Files {
+        return note("the files already are as they were; nothing to do");
+      }
+      if plan.conflicts > 0 {
+        let n = plan.conflicts;
+        let question = format!(
+          "{}{} changed by something else since chook changed {}: \
+           [o]verwrite {} too, [s]kip {}, or [n]o? ",
+          margin(),
+          if n == 1 {
+            "1 file was".to_string()
+          } else {
+            format!("{n} files were")
+          },
+          if n == 1 { "it" } else { "them" },
+          if n == 1 { "it" } else { "them" },
+          if n == 1 { "it" } else { "them" },
+        );
+        let answer =
+          tokio::task::block_in_place(|| crate::approval::chat_line(&question));
+        conflicts = match answer.ok().flatten().as_deref().map(str::trim) {
+          Some("o" | "overwrite") => p::RewindConflicts::Overwrite,
+          Some("s" | "skip") => p::RewindConflicts::Skip,
+          _ => return note("nothing rewound"),
+        };
+      }
+    }
+    if conflicts == p::RewindConflicts::Stop {
+      let question = format!(
+        "{}{} to before {what}?",
+        margin(),
+        match scope {
+          p::RewindScope::Files => "put the files back as they were",
+          p::RewindScope::Conversation => "take the conversation back",
+          p::RewindScope::Both => "put the files back and the conversation",
+        }
+      );
+      let yes = tokio::task::block_in_place(|| {
+        crate::approval::chat_confirm(&question, false)
+      })
+      .unwrap_or(false);
+      if !yes {
+        return note("nothing rewound");
+      }
+    }
+    let done = match self.engine.rewind(ask(conflicts)).await {
+      Ok(done) => done,
+      Err(e) => return print_error(&e),
+    };
+    let restored = done
+      .files
+      .iter()
+      .filter(|f| {
+        f.outcome == p::RewindOutcome::Done
+          && f.action != p::RewindAction::Nothing
+      })
+      .count();
+    for f in done
+      .files
+      .iter()
+      .filter(|f| f.outcome == p::RewindOutcome::Failed)
+    {
+      warn(format!(
+        "{}: not put back: {}",
+        f.path,
+        f.detail.as_deref().unwrap_or("failed")
+      ));
+    }
+    if scope != p::RewindScope::Conversation && done.applied {
+      note(format!(
+        "put back {}",
+        if restored == 1 {
+          "1 file".to_string()
+        } else {
+          format!("{restored} files")
+        }
+      ));
+    }
+    if done.conversation {
+      note(format!(
+        "the conversation is back to before {what}; its text is in the box \
+         to edit and send again"
+      ));
+      if let Some(q) = done.question {
+        self.prefill = q;
+      }
+    }
+    if !done.applied {
+      print_notices(&done.notices);
+    }
   }
 
   /// `/retry`: drops the last answer and asks again.
@@ -2088,6 +2489,9 @@ impl Repl {
         Err(e) => print_error(&e),
       },
       Command::Retry => self.retry().await,
+      Command::Undo => self.undo().await,
+      Command::Rewind => self.rewind().await,
+      Command::Init => self.init().await,
       Command::Compact(focus) => self.compact(focus).await,
       Command::Context => self.context().await,
       Command::Usage => {
@@ -4018,6 +4422,9 @@ mod tests {
     );
     assert_eq!(parse_input("/clear"), cmd(Command::Clear));
     assert_eq!(parse_input("/retry"), cmd(Command::Retry));
+    assert_eq!(parse_input("/undo"), cmd(Command::Undo));
+    assert_eq!(parse_input("/rewind"), cmd(Command::Rewind));
+    assert_eq!(parse_input("/init"), cmd(Command::Init));
     assert_eq!(parse_input("/usage"), cmd(Command::Usage));
     assert_eq!(parse_input("/save"), cmd(Command::Save(None)));
     assert_eq!(
@@ -4225,7 +4632,10 @@ mod tests {
     let (_, found) = complete_input("/ef", 3, Vec::new);
     assert!(found.is_empty());
     let (_, found) = complete_input("/re", 3, Vec::new);
-    assert_eq!(found, ["/resume", "/rename", "/retry", "/remove-dir"]);
+    assert_eq!(
+      found,
+      ["/resume", "/rename", "/retry", "/rewind", "/remove-dir"]
+    );
   }
 
   #[test]

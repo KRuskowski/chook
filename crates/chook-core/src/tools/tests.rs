@@ -337,7 +337,11 @@ fn read_only_access_offers_and_runs_no_write_tools() {
       "read_file",
       "search",
       "write_file",
-      "edit_file"
+      "edit_file",
+      "multi_edit",
+      "create_dir",
+      "delete_file",
+      "move_file"
     ]
   );
   assert_eq!(f.sb.definitions(), definitions(Access::ReadOnly));
@@ -1210,4 +1214,482 @@ fn one_folder_keeps_paths_relative_to_it() {
   let e = run(&sb, "write_file", json!({"path": "b.txt", "content": "x"}))
     .unwrap_err();
   assert!(e.contains("may only read"), "{e}");
+}
+
+// The tools that delete, move and create, several edits at once, and
+// their checkpoints.
+
+fn write(root: &Path, rel: &str, text: &str) {
+  let path = root.join(rel);
+  fs::create_dir_all(path.parent().unwrap()).unwrap();
+  fs::write(path, text).unwrap();
+}
+
+fn text(root: &Path, rel: &str) -> String {
+  fs::read_to_string(root.join(rel)).unwrap()
+}
+
+#[test]
+fn multi_edit_applies_every_edit_or_none() {
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "a.rs", "let a = 1;\nlet b = 2;\nlet c = 3;\n");
+  let edits = json!({"path": "a.rs", "edits": [
+    {"old_text": "a = 1", "new_text": "a = 10"},
+    {"old_text": "let b = 2;\n", "new_text": ""},
+    {"old_text": "c = 3", "new_text": "c = 30"}
+  ]});
+  let p = plan(&f.sb, "multi_edit", edits.clone()).unwrap();
+  assert_eq!(p.summary(), "Edit a.rs in 3 places (+2 -3)");
+  assert_eq!(f.sb.apply(p), "Edited `a.rs` (+2 -3 lines).");
+  assert_eq!(text(&f.root, "a.rs"), "let a = 10;\nlet c = 30;\n");
+  // The second edit no longer matches: nothing is applied.
+  let e = run(
+    &f.sb,
+    "multi_edit",
+    json!({"path": "a.rs", "edits": [
+      {"old_text": "a = 10", "new_text": "a = 11"},
+      {"old_text": "let b", "new_text": "let bee"},
+    ]}),
+  )
+  .unwrap_err();
+  assert!(e.starts_with("Edit 2 of 2: old_text was not found"), "{e}");
+  assert!(e.contains("None of the edits was applied"), "{e}");
+  assert_eq!(text(&f.root, "a.rs"), "let a = 10;\nlet c = 30;\n");
+  // Each edit sees the result of the one before.
+  run(
+    &f.sb,
+    "multi_edit",
+    json!({"path": "a.rs", "edits": [
+      {"old_text": "a = 10", "new_text": "a = 7"},
+      {"old_text": "a = 7", "new_text": "a = 8"},
+    ]}),
+  )
+  .unwrap();
+  assert_eq!(text(&f.root, "a.rs"), "let a = 8;\nlet c = 30;\n");
+  let e =
+    run(&f.sb, "multi_edit", json!({"path": "a.rs", "edits": []})).unwrap_err();
+  assert!(e.contains("at least one"), "{e}");
+}
+
+#[test]
+fn replace_all_changes_every_occurrence() {
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "a.txt", "foo bar foo\nfoo\n");
+  let e = run(
+    &f.sb,
+    "edit_file",
+    json!({"path": "a.txt", "old_text": "foo", "new_text": "baz"}),
+  )
+  .unwrap_err();
+  assert!(
+    e.contains("occurs 3 times") && e.contains("replace_all"),
+    "{e}"
+  );
+  run(
+    &f.sb,
+    "edit_file",
+    json!({"path": "a.txt", "old_text": "foo", "new_text": "baz",
+           "replace_all": true}),
+  )
+  .unwrap();
+  assert_eq!(text(&f.root, "a.txt"), "baz bar baz\nbaz\n");
+  // Still nothing to replace is an error, also with replace_all.
+  let e = run(
+    &f.sb,
+    "edit_file",
+    json!({"path": "a.txt", "old_text": "nope", "new_text": "x",
+           "replace_all": true}),
+  )
+  .unwrap_err();
+  assert!(e.contains("not found"), "{e}");
+}
+
+#[test]
+fn delete_file_shows_what_goes_and_deletes_files_and_empty_folders() {
+  let f = fixture(Access::ReadWrite);
+  let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+  write(&f.root, "old.txt", &long);
+  fs::create_dir(f.root.join("empty")).unwrap();
+  write(&f.root, "full/x.txt", "x");
+  let p = plan(&f.sb, "delete_file", json!({"path": "old.txt"})).unwrap();
+  assert!(p.needs_approval());
+  assert_eq!(p.summary(), "Delete old.txt (50 lines)");
+  let diff = p.diff().unwrap();
+  assert!(diff.starts_with("--- a/old.txt\n+++ /dev/null\n@@ -1,50 +0,0 @@\n"));
+  assert!(
+    diff.contains("-line 40\n") && !diff.contains("line 41"),
+    "{diff}"
+  );
+  assert!(diff.ends_with("… 10 more lines not shown\n"), "{diff}");
+  assert!(f.root.join("old.txt").exists(), "planning deletes nothing");
+  let out = f.sb.apply(p);
+  assert!(out.starts_with("Deleted `old.txt` (50 lines)."), "{out}");
+  assert!(!f.root.join("old.txt").exists());
+
+  let p = plan(&f.sb, "delete_file", json!({"path": "empty"})).unwrap();
+  assert_eq!(p.summary(), "Delete the empty folder empty/");
+  f.sb.apply(p);
+  assert!(!f.root.join("empty").exists());
+  let e = run(&f.sb, "delete_file", json!({"path": "full"})).unwrap_err();
+  assert!(e.contains("files in it"), "{e}");
+  let e = run(&f.sb, "delete_file", json!({"path": "nope"})).unwrap_err();
+  assert!(e.contains("does not exist"), "{e}");
+  let e = run(&f.sb, "delete_file", json!({"path": "."})).unwrap_err();
+  assert!(e.contains("folder, not a file"), "{e}");
+}
+
+#[test]
+fn deleting_and_moving_keep_to_the_sandbox() {
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, ".env", "KEY=1\n");
+  write(&f.root, ".git/HEAD", "ref\n");
+  write(&f.root, "a.txt", "a\n");
+  for (tool, args, refusal) in [
+    (
+      "delete_file",
+      json!({"path": "../x"}),
+      "outside the project",
+    ),
+    ("delete_file", json!({"path": ".env"}), "secrets"),
+    ("delete_file", json!({"path": ".git/HEAD"}), ".git"),
+    (
+      "move_file",
+      json!({"from": "a.txt", "to": "../a.txt"}),
+      "outside",
+    ),
+    (
+      "move_file",
+      json!({"from": "../x", "to": "a2.txt"}),
+      "outside",
+    ),
+    (
+      "move_file",
+      json!({"from": ".env", "to": "env.txt"}),
+      "secrets",
+    ),
+    (
+      "move_file",
+      json!({"from": "a.txt", "to": ".git/a"}),
+      ".git",
+    ),
+    ("create_dir", json!({"path": "../made"}), "outside"),
+  ] {
+    let e = run(&f.sb, tool, args.clone()).unwrap_err();
+    assert!(e.contains(refusal), "{tool} {args}: {e}");
+  }
+  assert!(f.outside.join("secret.txt").exists());
+  assert!(f.root.join("a.txt").exists() && f.root.join(".env").exists());
+  // The read-only session has none of them.
+  let ro = fixture(Access::ReadOnly);
+  write(&ro.root, "a.txt", "a\n");
+  for (tool, args) in [
+    ("delete_file", json!({"path": "a.txt"})),
+    ("move_file", json!({"from": "a.txt", "to": "b.txt"})),
+    ("create_dir", json!({"path": "d"})),
+    ("multi_edit", json!({"path": "a.txt", "edits": []})),
+  ] {
+    let e = run(&ro.sb, tool, args).unwrap_err();
+    assert!(e.contains("read-only"), "{tool}: {e}");
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_folder_with_a_link_inside_is_refused() {
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "dir/a.txt", "a");
+  symlink(&f.outside.join("secret.txt"), &f.root.join("dir/link"));
+  let e =
+    run(&f.sb, "move_file", json!({"from": "dir", "to": "moved"})).unwrap_err();
+  assert!(e.contains("symbolic link"), "{e}");
+  // A link itself is neither deleted nor moved.
+  symlink(&f.root.join("dir/a.txt"), &f.root.join("l"));
+  let e = run(&f.sb, "delete_file", json!({"path": "l"})).unwrap_err();
+  assert!(e.contains("not a regular file"), "{e}");
+}
+
+#[test]
+fn move_file_renames_moves_and_only_overwrites_when_asked() {
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "a.txt", "a\n");
+  write(&f.root, "b.txt", "b\n");
+  write(&f.root, "src/mod/x.rs", "x\n");
+  write(&f.root, "src/mod/y/z.rs", "z\n");
+  let e = run(&f.sb, "move_file", json!({"from": "a.txt", "to": "b.txt"}))
+    .unwrap_err();
+  assert!(
+    e.contains("already exists") && e.contains("overwrite"),
+    "{e}"
+  );
+  let p = plan(
+    &f.sb,
+    "move_file",
+    json!({"from": "a.txt", "to": "b.txt", "overwrite": true}),
+  )
+  .unwrap();
+  assert_eq!(p.summary(), "Move a.txt to b.txt, replacing the file there");
+  assert_eq!(
+    p.diff().unwrap(),
+    "rename from a.txt\nrename to b.txt\n--- a/b.txt\n+++ /dev/null\n\
+     @@ -1,1 +0,0 @@\n-b\n"
+  );
+  let classes: Vec<Class> = p.targets().iter().map(|t| t.class).collect();
+  assert_eq!(classes, [Class::Edit, Class::Write, Class::Delete]);
+  let out = f.sb.apply(p);
+  assert_eq!(
+    out,
+    "Moved `a.txt` to `b.txt`. It replaced the earlier `b.txt`."
+  );
+  assert_eq!(text(&f.root, "b.txt"), "a\n");
+  assert!(!f.root.join("a.txt").exists());
+  // Into folders that do not exist yet.
+  run(
+    &f.sb,
+    "move_file",
+    json!({"from": "b.txt", "to": "new/deep/b.txt"}),
+  )
+  .unwrap();
+  assert_eq!(text(&f.root, "new/deep/b.txt"), "a\n");
+  // A folder, with everything in it; the plan counts its entries.
+  let p =
+    plan(&f.sb, "move_file", json!({"from": "src/mod", "to": "lib"})).unwrap();
+  assert_eq!(p.summary(), "Move the folder src/mod/ to lib/ (3 entries)");
+  assert_eq!(p.targets().len(), 2 + 2 * 3);
+  f.sb.apply(p);
+  assert_eq!(text(&f.root, "lib/y/z.rs"), "z\n");
+  assert!(!f.root.join("src/mod").exists());
+  let e = run(
+    &f.sb,
+    "move_file",
+    json!({"from": "lib", "to": "lib/inner"}),
+  )
+  .unwrap_err();
+  assert!(e.contains("into itself"), "{e}");
+  let e =
+    run(&f.sb, "move_file", json!({"from": "lib", "to": "new"})).unwrap_err();
+  assert!(e.contains("never replaces a folder"), "{e}");
+}
+
+#[test]
+fn a_delete_or_move_of_a_file_changed_since_the_plan_is_refused() {
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "a.txt", "a\n");
+  let del = plan(&f.sb, "delete_file", json!({"path": "a.txt"})).unwrap();
+  let mv =
+    plan(&f.sb, "move_file", json!({"from": "a.txt", "to": "b.txt"})).unwrap();
+  write(&f.root, "a.txt", "someone else\n");
+  assert!(f.sb.apply(del).contains("changed after the delete"));
+  assert!(f.sb.apply(mv).contains("changed after the move"));
+  assert_eq!(text(&f.root, "a.txt"), "someone else\n");
+  assert!(!f.root.join("b.txt").exists());
+}
+
+#[test]
+fn create_dir_makes_folders_and_says_when_they_exist() {
+  let f = fixture(Access::ReadWrite);
+  let p = plan(&f.sb, "create_dir", json!({"path": "a/b/c"})).unwrap();
+  assert!(p.needs_approval());
+  assert_eq!(p.summary(), "Create the folder a/b/c/");
+  assert_eq!(f.sb.apply(p), "Created the folder `a/b/c`.");
+  assert!(f.root.join("a/b/c").is_dir());
+  let p = plan(&f.sb, "create_dir", json!({"path": "a/b"})).unwrap();
+  assert!(!p.needs_approval());
+  assert_eq!(f.sb.apply(p), "The folder `a/b` already exists.");
+  write(&f.root, "file", "x");
+  let e = run(&f.sb, "create_dir", json!({"path": "file"})).unwrap_err();
+  assert!(e.contains("not a folder"), "{e}");
+}
+
+#[test]
+fn multi_root_moves_go_between_writable_folders_only() {
+  let m = multi();
+  let sb = &m.sb;
+  let out = run(
+    sb,
+    "move_file",
+    json!({"from": "api/src/main.rs", "to": "web/main.rs"}),
+  )
+  .unwrap();
+  assert_eq!(out, "Moved `api/src/main.rs` to `web/main.rs`.");
+  assert!(m.base.join("web/main.rs").exists());
+  for args in [
+    json!({"from": "web/main.rs", "to": "notes/main.rs"}),
+    json!({"from": "notes/todo.md", "to": "api/todo.md"}),
+  ] {
+    let e = run(sb, "move_file", args.clone()).unwrap_err();
+    assert!(e.contains("may only read"), "{args}: {e}");
+  }
+  let e = run(sb, "delete_file", json!({"path": "notes/todo.md"})).unwrap_err();
+  assert!(e.contains("may only read"), "{e}");
+  let e =
+    run(sb, "move_file", json!({"from": "api", "to": "web/api"})).unwrap_err();
+  assert!(e.contains("folder, not a file"), "{e}");
+  assert!(m.base.join("notes/todo.md").exists());
+}
+
+/// A sandbox with a checkpoint recorder in a turn of conversation `c`.
+fn recording(f: &Fixture) -> Arc<crate::checkpoints::Recorder> {
+  let rec = Arc::new(crate::checkpoints::Recorder::new(
+    f.log.parent().unwrap().join("conversations"),
+    crate::checkpoints::Settings::default(),
+  ));
+  rec.set_conversation(Some("c"));
+  rec.begin_turn(0, "refactor");
+  f.sb.set_recorder(Some(Arc::clone(&rec)));
+  rec
+}
+
+use std::sync::Arc;
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+  use std::os::unix::fs::PermissionsExt;
+  fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn every_change_is_kept_and_rewinding_puts_it_all_back() {
+  use crate::checkpoints::OnConflict;
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "edit.txt", "one\ntwo\n");
+  write(&f.root, "multi.txt", "a b c\n");
+  write(&f.root, "gone.txt", "delete me\n");
+  write(&f.root, "moved.txt", "move me\n");
+  write(&f.root, "over.txt", "replaced\n");
+  write(&f.root, "dir/inner/x.txt", "x\n");
+  fs::create_dir(f.root.join("empty")).unwrap();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let p = fs::Permissions::from_mode(0o751);
+    fs::set_permissions(f.root.join("gone.txt"), p).unwrap();
+  }
+  let rec = recording(&f);
+  let ok = |tool: &str, args: Value| {
+    let out = run(&f.sb, tool, args.clone()).unwrap();
+    assert!(!out.contains("Cannot"), "{tool} {args}: {out}");
+  };
+  ok(
+    "write_file",
+    json!({"path": "new/sub/created.txt", "content": "new"}),
+  );
+  ok(
+    "write_file",
+    json!({"path": "edit.txt", "content": "rewritten\n"}),
+  );
+  ok(
+    "edit_file",
+    json!({"path": "edit.txt", "old_text": "rewritten", "new_text": "again"}),
+  );
+  ok(
+    "multi_edit",
+    json!({"path": "multi.txt", "edits": [
+      {"old_text": "a", "new_text": "A"}, {"old_text": "c", "new_text": "C"}
+    ]}),
+  );
+  ok("delete_file", json!({"path": "gone.txt"}));
+  ok("delete_file", json!({"path": "empty"}));
+  ok(
+    "move_file",
+    json!({"from": "moved.txt", "to": "there/moved.txt"}),
+  );
+  ok(
+    "move_file",
+    json!({"from": "edit.txt", "to": "over.txt", "overwrite": true}),
+  );
+  ok("move_file", json!({"from": "dir", "to": "renamed"}));
+  ok("create_dir", json!({"path": "made/deeper"}));
+  assert!(f.sb.take_checkpoint_notice().is_none());
+  let changed = rec.end_turn();
+  for shown in ["new", "new/sub/created.txt", "gone.txt", "empty", "dir"] {
+    assert!(changed.contains(&shown.to_string()), "{shown}: {changed:?}");
+  }
+
+  let r = rec.rewind(0, OnConflict::Stop, &|_| Ok(()));
+  assert!(r.applied, "{r:#?}");
+  let failed: Vec<_> = r
+    .steps
+    .iter()
+    .filter(|(_, o)| *o != crate::checkpoints::Outcome::Done)
+    .collect();
+  assert!(failed.is_empty(), "{failed:#?}");
+  assert_eq!(text(&f.root, "edit.txt"), "one\ntwo\n");
+  assert_eq!(text(&f.root, "multi.txt"), "a b c\n");
+  assert_eq!(text(&f.root, "gone.txt"), "delete me\n");
+  assert_eq!(text(&f.root, "moved.txt"), "move me\n");
+  assert_eq!(text(&f.root, "over.txt"), "replaced\n");
+  assert_eq!(text(&f.root, "dir/inner/x.txt"), "x\n");
+  assert!(f.root.join("empty").is_dir());
+  for gone in ["new", "there", "renamed", "made"] {
+    assert!(!f.root.join(gone).exists(), "{gone}");
+  }
+  #[cfg(unix)]
+  assert_eq!(mode_of(&f.root.join("gone.txt")), 0o751);
+  // Exactly the files of before, nothing more.
+  let mut all: Vec<String> = walk(&f.root, &f.root, true)
+    .into_iter()
+    .map(|e| rel_of(&f.root, &e.path))
+    .collect();
+  all.sort();
+  assert_eq!(
+    all,
+    [
+      "dir",
+      "dir/inner",
+      "dir/inner/x.txt",
+      "edit.txt",
+      "empty",
+      "gone.txt",
+      "moved.txt",
+      "multi.txt",
+      "over.txt"
+    ]
+  );
+}
+
+#[test]
+fn a_file_changed_outside_chook_is_not_rewound_silently() {
+  use crate::checkpoints::OnConflict;
+  let f = fixture(Access::ReadWrite);
+  write(&f.root, "a.txt", "mine\n");
+  let rec = recording(&f);
+  run(
+    &f.sb,
+    "write_file",
+    json!({"path": "a.txt", "content": "chook\n"}),
+  )
+  .unwrap();
+  rec.end_turn();
+  write(&f.root, "a.txt", "edited by hand\n");
+  let r = rec.rewind(0, OnConflict::Stop, &|_| Ok(()));
+  assert!(!r.applied);
+  assert_eq!(text(&f.root, "a.txt"), "edited by hand\n");
+  let r = rec.rewind(0, OnConflict::Overwrite, &|_| Ok(()));
+  assert!(r.applied);
+  assert_eq!(text(&f.root, "a.txt"), "mine\n");
+}
+
+#[test]
+fn a_full_checkpoint_store_says_so_and_the_change_still_happens() {
+  let f = fixture(Access::ReadWrite);
+  let big: String =
+    (0..3000).map(|i| format!("{i:08x} {}\n", i * 31)).collect();
+  write(&f.root, "big.txt", &big);
+  let rec = Arc::new(crate::checkpoints::Recorder::new(
+    f.log.parent().unwrap().join("conversations"),
+    crate::checkpoints::Settings {
+      enabled: true,
+      limit: 1024,
+    },
+  ));
+  rec.set_conversation(Some("c"));
+  rec.begin_turn(0, "q");
+  f.sb.set_recorder(Some(Arc::clone(&rec)));
+  run(&f.sb, "delete_file", json!({"path": "big.txt"})).unwrap();
+  assert!(!f.root.join("big.txt").exists());
+  let notice = f.sb.take_checkpoint_notice().unwrap();
+  assert!(notice.contains("cannot be undone"), "{notice}");
+  assert!(notice.contains("big.txt"), "{notice}");
+  rec.end_turn();
+  assert_eq!(rec.plan(0).unrecorded, ["big.txt"]);
 }

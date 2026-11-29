@@ -669,6 +669,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   chat::set_footer_mode(file_config.footer.unwrap_or_default());
   models::install(&file_config.models);
   chook_core::context::install(file_config.context.as_ref());
+  chook_core::checkpoints::install(file_config.checkpoints.as_ref());
 
   // The folders: a restart's, the project's, the root and --add-dir.
   let folders = if cli.chat_only(&file_config) || cli.list_models || cli.usage {

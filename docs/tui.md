@@ -168,6 +168,16 @@ When the conversation fills the model's context window, chook compacts it: a lin
 
 See [context.md](context.md) for how it works and the settings.
 
+## Undo and rewind
+
+| Command | What it does |
+|---|---|
+| `/undo` | put back the files of the last turn that changed files (lists them and asks first) |
+| `/rewind` | a list of the conversation's questions, newest first, each with the files its turn changed; Enter on one, then choose: files and conversation, files only, or conversation only |
+| `/init` | the model proposes a `CHOOK.md` for the project (or improvements to the one there), shown for your approval |
+
+After a turn that changed files, a dim line says `chook kept what the 3 files were before; /undo puts them back`. Before anything is put back, chook lists what it will do (`restore src/lib.rs`, `bring back NOTES.md`, `remove docs/api.md`, `remove the folder docs`) and asks `put the files back as they were to before question 2 (refactor)? [y/N]`. When something else changed one of the files since, its line says so and the question becomes `1 file was changed by something else since chook changed it: [o]verwrite it too, [s]kip it, or [n]o?`. A rewind of the conversation puts the question's text back into the input box. Merges of helpers in those turns are listed with the `git revert` command that undoes them. See [agent.md](agent.md#undoing-changes-checkpoints).
+
 ## Folders
 
 | Command | What it does |

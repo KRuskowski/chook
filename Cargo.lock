@@ -507,6 +507,7 @@ dependencies = [
  "clap",
  "dbus",
  "dirs",
+ "flate2",
  "futures-util",
  "globset",
  "ignore",

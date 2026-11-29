@@ -53,7 +53,9 @@ use crate::tools::{self, Change, Plan, PlanKind, ToolCall, ToolError};
 pub enum Access {
   /// `list_files`, `read_file` and `search` only.
   ReadOnly,
-  /// Also `write_file` and `edit_file`, each one approved by the user.
+  /// Also the tools that change files (`write_file`, `edit_file`,
+  /// `multi_edit`, `create_dir`, `delete_file`, `move_file`), as far as
+  /// the permissions allow.
   ReadWrite,
 }
 
@@ -66,6 +68,16 @@ pub(crate) enum Intent {
   Read,
   /// Creating or replacing a file.
   Write,
+  /// Creating, deleting or moving a file or folder: the checks of
+  /// `Write`, but the path may be a folder.
+  Entry,
+}
+
+impl Intent {
+  /// True for the intents that change something.
+  fn writes(self) -> bool {
+    matches!(self, Intent::Write | Intent::Entry)
+  }
 }
 
 /// A model path after confinement checks.
@@ -170,6 +182,10 @@ pub struct Sandbox {
   last_outcome: Mutex<Option<Outcome>>,
   /// Files the last call gave the model (`read_file` of an image).
   attachments: Mutex<Vec<crate::attach::Attachment>>,
+  /// Keeps what the files were before each change (checkpoints).
+  recorder: Mutex<Option<Arc<crate::checkpoints::Recorder>>>,
+  /// What the recorder could not keep, for the user.
+  checkpoint_notice: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Sandbox {
@@ -210,7 +226,88 @@ impl Sandbox {
       decision: Mutex::new(None),
       last_outcome: Mutex::new(None),
       attachments: Mutex::new(Vec::new()),
+      recorder: Mutex::new(None),
+      checkpoint_notice: Mutex::new(None),
     })
+  }
+
+  /// Keeps what the files were before each change from now on (see
+  /// [`crate::checkpoints`]); `None` stops it.
+  pub fn set_recorder(&self, r: Option<Arc<crate::checkpoints::Recorder>>) {
+    if let Ok(mut slot) = self.recorder.lock() {
+      *slot = r;
+    }
+  }
+
+  /// The checkpoint recorder, if one is set.
+  pub fn recorder(&self) -> Option<Arc<crate::checkpoints::Recorder>> {
+    self.recorder.lock().ok().and_then(|r| r.clone())
+  }
+
+  /// Takes what the recorder could not keep since the last take, for a
+  /// notice.
+  pub fn take_checkpoint_notice(&self) -> Option<String> {
+    self.checkpoint_notice.lock().ok()?.take()
+  }
+
+  /// Hands the paths a change is about to touch to the recorder, with
+  /// every missing folder above them.
+  fn checkpoint_before(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    for p in paths {
+      let mut missing = Vec::new();
+      let mut up = p.parent();
+      while let Some(dir) = up {
+        if fs::symlink_metadata(dir).is_ok() {
+          break;
+        }
+        missing.push(dir.to_path_buf());
+        up = dir.parent();
+      }
+      for dir in missing.into_iter().rev().chain([p.clone()]) {
+        if !all.contains(&dir) {
+          all.push(dir);
+        }
+      }
+    }
+    let Some(rec) = self.recorder() else {
+      return all;
+    };
+    let shown: Vec<(PathBuf, String)> = all
+      .iter()
+      .map(|p| (p.clone(), self.display_of(p)))
+      .collect();
+    if let Err(e) = rec.before(&shown)
+      && let Ok(mut slot) = self.checkpoint_notice.lock()
+    {
+      *slot = Some(e.notice);
+    }
+    all
+  }
+
+  /// Tells the recorder what the paths are now.
+  fn checkpoint_after(&self, paths: &[PathBuf], notes: &[(PathBuf, String)]) {
+    if let Some(rec) = self.recorder() {
+      rec.after(paths, notes);
+    }
+  }
+
+  /// What the model sees for a canonical path, and whether it lies in
+  /// the project (for permission rules).
+  pub fn located(&self, abs: &Path) -> Located {
+    let inside = self.member_of(abs).is_some()
+      || (!self.multi() && abs.starts_with(&self.root));
+    let shown = self.display_of(abs);
+    Located {
+      abs: abs.to_path_buf(),
+      rel: inside.then(|| shown.clone()),
+      shown,
+    }
+  }
+
+  /// True for chook's own folders and files.
+  pub(crate) fn is_protected(&self, abs: &Path) -> bool {
+    self.protected.iter().any(|p| abs.starts_with(p))
   }
 
   /// Lets the tools read the folders in `read` and read and write those
@@ -436,11 +533,14 @@ impl Sandbox {
   /// Carries out an approved plan and returns the tool result for the
   /// model. For read-only tools this is simply their output.
   pub fn apply(&self, plan: Plan) -> String {
-    let change = match plan.kind {
+    let done = match plan.kind {
       PlanKind::Output(text) => return text,
-      PlanKind::Change(change) => change,
+      PlanKind::Change(change) => self.commit(&change),
+      PlanKind::Delete(d) => self.commit_delete(&d),
+      PlanKind::Move(m) => self.commit_move(&m),
+      PlanKind::CreateDir(d) => self.commit_dir(&d),
     };
-    match self.commit(&change) {
+    match done {
       Ok((message, written)) => {
         self.log(&plan.tool, plan.paths, Outcome::Approved, written, None);
         message
@@ -542,7 +642,7 @@ impl Sandbox {
   /// check of what is there (existence, secrets): permission rules are
   /// matched against this. `write` refuses read-only extra folders.
   pub fn locate(&self, input: &str, write: bool) -> Result<Located, ToolError> {
-    let intent = if write { Intent::Write } else { Intent::List };
+    let intent = if write { Intent::Entry } else { Intent::List };
     let c = self.confine(input, intent)?;
     let inside = matches!(c.area, Area::Root | Area::Member(_) | Area::Top);
     Ok(Located {
@@ -561,7 +661,7 @@ impl Sandbox {
   ) -> Result<Confined, ToolError> {
     let trimmed = input.trim();
     let input = match trimmed {
-      "" if intent == Intent::Write => {
+      "" if intent.writes() => {
         return Err(ToolError::new("The path is empty."));
       }
       "" => ".",
@@ -589,6 +689,7 @@ impl Sandbox {
             abs: PathBuf::new(),
             rel: ".".to_string(),
             lexical_rel: None,
+            lexical: PathBuf::new(),
             area: Area::Top,
           });
         }
@@ -656,14 +757,14 @@ impl Sandbox {
     if let Area::Extra {
       writable: false, ..
     } = &area
-      && intent == Intent::Write
+      && intent.writes()
     {
       return Err(ToolError::new(format!(
         "Access denied: `{input}` is in a folder chook may only read \
          ([sandbox] extra_read)."
       )));
     }
-    if intent == Intent::Write {
+    if intent.writes() {
       let read_only = match &area {
         Area::Member(i) if !self.members[*i].writable => {
           Some(format!("the folder `{}`", self.members[*i].name))
@@ -709,6 +810,7 @@ impl Sandbox {
       abs,
       rel,
       lexical_rel,
+      lexical: normal,
       area,
     })
   }
@@ -745,7 +847,7 @@ impl Sandbox {
       }
     }
     let Some((first, rest)) = parts.split_first() else {
-      if intent == Intent::Write {
+      if intent.writes() {
         return Err(ToolError::new(
           "That is the list of the project's folders, not a file.",
         ));
@@ -788,6 +890,7 @@ impl Sandbox {
       abs,
       rel,
       lexical_rel,
+      lexical,
       area,
     } = self.confine(input, intent)?;
     if area == Area::Top {
@@ -848,7 +951,7 @@ impl Sandbox {
         }
         Some(_) => {}
       },
-      Intent::Write => {
+      Intent::Write | Intent::Entry => {
         for candidate in std::iter::once(&rel).chain(lexical_rel.as_ref()) {
           if candidate.split('/').any(|c| c.eq_ignore_ascii_case(".git")) {
             return Err(ToolError::new(format!(
@@ -863,11 +966,20 @@ impl Sandbox {
         {
           return Err(ToolError::new("That is a folder, not a file."));
         }
+        // Deleting or moving a link would act on its target.
+        let link = fs::symlink_metadata(&lexical).is_ok_and(|m| m.is_symlink());
         if let Some(m) = &meta
-          && !m.is_file()
+          && (intent == Intent::Write && !m.is_file()
+            || intent == Intent::Entry
+              && (link || !(m.is_file() || m.is_dir())))
         {
           return Err(ToolError::new(format!(
-            "`{input}` exists and is not a regular file."
+            "`{input}` exists and is not a regular file{}.",
+            if intent == Intent::Entry {
+              " or folder"
+            } else {
+              ""
+            }
           )));
         }
       }
@@ -898,12 +1010,10 @@ impl Sandbox {
     let new = match (&change.old, &current) {
       (None, None) => change.new.clone(),
       (Some(old), Some(cur)) if old == cur => change.new.clone(),
-      (Some(_), Some(cur)) => match &change.edit {
+      (Some(_), Some(cur)) => match &change.edits {
         // Another change to the same file was applied in between; the
-        // replacement still applies when old_text still matches once.
-        Some((old_text, new_text)) => {
-          tools::apply_edit(cur, old_text, new_text, &change.rel)?
-        }
+        // replacements still apply when their texts still match.
+        Some(edits) => tools::apply_edits(cur, edits, &change.rel)?,
         None => {
           return Err(ToolError::new(format!(
             "`{}` changed after this change was proposed; nothing was \
@@ -928,11 +1038,14 @@ impl Sandbox {
       }
     };
     let permissions = now.meta.as_ref().map(|m| m.permissions());
-    write_atomic(&now.abs, &new, permissions).map_err(|e| {
+    let touched = self.checkpoint_before(std::slice::from_ref(&now.abs));
+    let written = write_atomic(&now.abs, &new, permissions).map_err(|e| {
       ToolError::new(format!("Cannot write `{}`: {e}", change.rel))
-    })?;
+    });
+    self.checkpoint_after(&touched, &[]);
+    written?;
     let lines = new.iter().filter(|&&b| b == b'\n').count();
-    let message = match (&change.old, &change.edit) {
+    let message = match (&change.old, &change.edits) {
       (None, _) => format!(
         "Created `{}` ({lines} lines, {} bytes).",
         change.rel,
@@ -952,6 +1065,188 @@ impl Sandbox {
     };
     Ok((message, new.len() as u64))
   }
+
+  /// Deletes a planned file or empty folder, if it is still what it was.
+  fn commit_delete(
+    &self,
+    d: &tools::Removal,
+  ) -> Result<(String, u64), ToolError> {
+    let now = self.resolve(&d.rel, Intent::Entry)?;
+    if now.abs != d.abs {
+      return Err(ToolError::new(format!(
+        "`{}` now resolves to a different file than when the delete was \
+         proposed; nothing was deleted.",
+        d.rel
+      )));
+    }
+    let unchanged = match (&d.old, &now.meta) {
+      (_, None) => {
+        return Err(ToolError::new(format!(
+          "`{}` was already deleted by something else.",
+          d.rel
+        )));
+      }
+      (None, Some(m)) => {
+        m.is_dir()
+          && fs::read_dir(&now.abs).is_ok_and(|mut e| e.next().is_none())
+      }
+      (Some(old), Some(m)) => {
+        m.is_file()
+          && tools::read_entry(&now.abs, &d.rel).is_ok_and(|b| b == *old)
+      }
+    };
+    if !unchanged {
+      return Err(ToolError::new(format!(
+        "`{}` changed after the delete was proposed; nothing was deleted. \
+         Look at it again.",
+        d.rel
+      )));
+    }
+    let touched = self.checkpoint_before(std::slice::from_ref(&now.abs));
+    let removed = match &d.old {
+      None => fs::remove_dir(&now.abs),
+      Some(_) => fs::remove_file(&now.abs),
+    };
+    self.checkpoint_after(&touched, &[]);
+    removed
+      .map_err(|e| ToolError::new(format!("Cannot delete `{}`: {e}", d.rel)))?;
+    Ok(match &d.old {
+      None => (format!("Deleted the empty folder `{}`.", d.rel), 0),
+      Some(old) if d.binary => (
+        format!(
+          "Deleted `{}` ({}). The user can undo it with /undo.",
+          d.rel,
+          crate::attach::size_label(old.len() as u64)
+        ),
+        0,
+      ),
+      Some(_) => (
+        format!(
+          "Deleted `{}` ({} lines). The user can undo it with /undo.",
+          d.rel, d.lines
+        ),
+        0,
+      ),
+    })
+  }
+
+  /// Moves a planned file or folder, if both ends are still as planned.
+  fn commit_move(
+    &self,
+    m: &tools::Relocation,
+  ) -> Result<(String, u64), ToolError> {
+    let from = self.resolve(&m.from_rel, Intent::Entry)?;
+    let to = self.resolve(&m.to_rel, Intent::Entry)?;
+    if from.abs != m.from || to.abs != m.to {
+      return Err(ToolError::new(format!(
+        "`{}` or `{}` now resolves to a different place than when the move \
+         was proposed; nothing was moved.",
+        m.from_rel, m.to_rel
+      )));
+    }
+    let changed = || {
+      ToolError::new(format!(
+        "`{}` or `{}` changed after the move was proposed; nothing was \
+         moved. Look at them again.",
+        m.from_rel, m.to_rel
+      ))
+    };
+    let source_same = match (&from.meta, &m.content) {
+      (Some(meta), None) => {
+        meta.is_dir()
+          && tools::folder_entries(self, &from.abs, &m.from_rel)
+            .is_ok_and(|e| e == m.entries)
+      }
+      (Some(meta), Some(content)) => {
+        meta.is_file()
+          && tools::read_entry(&from.abs, &m.from_rel)
+            .is_ok_and(|b| b == *content)
+      }
+      (None, _) => false,
+    };
+    let target_same = match (&to.meta, &m.replaced) {
+      (None, None) => true,
+      (Some(meta), Some(old)) => {
+        meta.is_file()
+          && tools::read_entry(&to.abs, &m.to_rel).is_ok_and(|b| b == *old)
+      }
+      _ => false,
+    };
+    if !source_same || !target_same {
+      return Err(changed());
+    }
+    let mut paths = vec![from.abs.clone()];
+    paths.extend(m.entries.iter().map(|e| from.abs.join(e)));
+    paths.push(to.abs.clone());
+    paths.extend(m.entries.iter().map(|e| to.abs.join(e)));
+    let touched = self.checkpoint_before(&paths);
+    let moved = move_entry(&from.abs, &to.abs, m.dir);
+    let notes = vec![
+      (from.abs.clone(), format!("moved to {}", m.to_rel)),
+      (to.abs.clone(), format!("moved from {}", m.from_rel)),
+    ];
+    self.checkpoint_after(&touched, &notes);
+    moved.map_err(|e| {
+      ToolError::new(format!(
+        "Cannot move `{}` to `{}`: {e}",
+        m.from_rel, m.to_rel
+      ))
+    })?;
+    let mut text = if m.dir {
+      format!(
+        "Moved the folder `{}` to `{}` ({} files and folders).",
+        m.from_rel,
+        m.to_rel,
+        m.entries.len()
+      )
+    } else {
+      format!("Moved `{}` to `{}`.", m.from_rel, m.to_rel)
+    };
+    if m.replaced.is_some() {
+      text.push_str(&format!(" It replaced the earlier `{}`.", m.to_rel));
+    }
+    Ok((text, 0))
+  }
+
+  /// Creates a planned folder.
+  fn commit_dir(&self, d: &tools::NewDir) -> Result<(String, u64), ToolError> {
+    let now = self.resolve(&d.rel, Intent::Entry)?;
+    if now.abs != d.abs {
+      return Err(ToolError::new(format!(
+        "`{}` now resolves to a different place; nothing was created.",
+        d.rel
+      )));
+    }
+    if now.meta.as_ref().is_some_and(|m| m.is_dir()) {
+      return Ok((format!("The folder `{}` already exists.", d.rel), 0));
+    }
+    let touched = self.checkpoint_before(std::slice::from_ref(&now.abs));
+    let made = fs::create_dir_all(&now.abs);
+    self.checkpoint_after(&touched, &[]);
+    made.map_err(|e| {
+      ToolError::new(format!("Cannot create the folder `{}`: {e}", d.rel))
+    })?;
+    Ok((format!("Created the folder `{}`.", d.rel), 0))
+  }
+}
+
+/// Moves `from` to `to` (making the folders above `to`); between file
+/// systems a file is copied and the original removed.
+fn move_entry(from: &Path, to: &Path, dir: bool) -> io::Result<()> {
+  if let Some(parent) = to.parent() {
+    fs::create_dir_all(parent)?;
+  }
+  match fs::rename(from, to) {
+    Ok(()) => Ok(()),
+    Err(e) if dir => Err(e),
+    Err(_) => {
+      // Another file system (a folder of the project on another drive).
+      let bytes = fs::read(from)?;
+      let keep = fs::metadata(from)?.permissions();
+      write_atomic(to, &bytes, Some(keep))?;
+      fs::remove_file(from)
+    }
+  }
 }
 
 /// A path after [`Sandbox::confine`].
@@ -959,6 +1254,8 @@ struct Confined {
   abs: PathBuf,
   rel: String,
   lexical_rel: Option<String>,
+  /// The path as given, made absolute, links not followed.
+  lexical: PathBuf,
   area: Area,
 }
 
@@ -1093,7 +1390,7 @@ pub(crate) fn is_secret(rel: &str) -> bool {
 /// folder and a rename, so readers see either the old or the new file.
 /// Missing parent folders are created. `keep` carries over the permission
 /// bits of the file being replaced; new files get the default mode.
-fn write_atomic(
+pub(crate) fn write_atomic(
   target: &Path,
   data: &[u8],
   keep: Option<fs::Permissions>,

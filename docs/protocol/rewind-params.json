@@ -1,0 +1,71 @@
+{
+  "$defs": {
+    "RewindConflicts": {
+      "description": "What `session/rewind` does with files something else changed since\nchook changed them.",
+      "oneOf": [
+        {
+          "const": "stop",
+          "description": "Change nothing; the result lists them (`applied: false`).",
+          "type": "string"
+        },
+        {
+          "const": "skip",
+          "description": "Leave them as they are, rewind the rest.",
+          "type": "string"
+        },
+        {
+          "const": "overwrite",
+          "description": "Put them back too.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewindScope": {
+      "description": "What `session/rewind` takes back.",
+      "oneOf": [
+        {
+          "const": "files",
+          "description": "The files only; the conversation stays.",
+          "type": "string"
+        },
+        {
+          "const": "conversation",
+          "description": "The conversation only; the files stay as they are.",
+          "type": "string"
+        },
+        {
+          "const": "both",
+          "description": "Both.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "conflicts": {
+      "$ref": "#/$defs/RewindConflicts",
+      "default": "stop"
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Only say what would happen.",
+      "type": "boolean"
+    },
+    "scope": {
+      "$ref": "#/$defs/RewindScope",
+      "default": "both"
+    },
+    "turn": {
+      "description": "The question to go back to before (`CheckpointTurn::turn`).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "turn"
+  ],
+  "title": "RewindParams",
+  "type": "object"
+}

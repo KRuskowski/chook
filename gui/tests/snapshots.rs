@@ -1683,3 +1683,78 @@ fn the_model_picker_with_context_windows() {
   }
   check("models-context", &mut app);
 }
+
+/// A refactor that moved, changed and deleted files, then a question
+/// about it; the first question offers to undo its changes.
+fn refactored() -> App {
+  let mut app = session(true);
+  app.pump([
+    event(json!({"type": "user_message",
+                 "text": "Rename `util` to `helpers` and drop NOTES.md"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "tool_started", "id": "t1", "tool": "move_file",
+                 "label": "preparing to move src/util.rs",
+                 "step": false})),
+    event(json!({"type": "tool_cleared", "id": "t1"})),
+    event(json!({"type": "change_shown",
+                 "title": "move_file src/util.rs → src/helpers.rs",
+                 "summary": "Move src/util.rs to src/helpers.rs",
+                 "diff": "rename from src/util.rs\nrename to src/helpers.rs\n"})),
+    event(json!({"type": "change_shown", "title": "delete_file NOTES.md",
+                 "summary": "Delete NOTES.md (2 lines)",
+                 "diff": "--- a/NOTES.md\n+++ /dev/null\n@@ -1,2 +0,0 @@\n\
+                          -# Notes\n-remove me\n"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "assistant_delta",
+                 "text": "Renamed the module and deleted `NOTES.md`."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "checkpoint_recorded", "turn": 0,
+                 "files": ["src/util.rs", "src/helpers.rs", "src/lib.rs",
+                           "NOTES.md"]})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+                 "model": "claude-opus", "usage": {"elapsed_ms": 4100},
+                 "budget": {}, "interrupted": false, "added": true,
+                 "nothing": false, "retry": false, "max_rounds": 30})),
+  ]);
+  app
+}
+
+#[test]
+fn a_question_whose_changes_can_be_undone() {
+  let mut app = refactored();
+  check("undo-changes", &mut app);
+}
+
+#[test]
+fn the_rewind_dialog() {
+  let mut app = refactored();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("undo:0"));
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "turns": [
+      {"turn": 0, "number": 1,
+       "question": "Rename `util` to `helpers` and drop NOTES.md",
+       "files": [
+         {"path": "src/util.rs", "change": "deleted",
+          "note": "moved to src/helpers.rs"},
+         {"path": "src/helpers.rs", "change": "created",
+          "note": "moved from src/util.rs"},
+         {"path": "src/lib.rs", "change": "modified"},
+         {"path": "NOTES.md", "change": "deleted"}],
+       "merges": [], "unrecorded": []},
+      {"turn": 7, "number": 2, "question": "Does anything still use util?",
+       "files": [], "merges": [], "unrecorded": []}],
+    "bytes": 2100, "limit": 268435456}}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+    "turn": 0, "dry_run": true, "applied": false,
+    "files": [
+      {"path": "src/util.rs", "action": "recreate", "outcome": "done"},
+      {"path": "src/helpers.rs", "action": "remove", "outcome": "done"},
+      {"path": "src/lib.rs", "action": "restore", "outcome": "conflict",
+       "detail": "changed by something else since"},
+      {"path": "NOTES.md", "action": "recreate", "outcome": "done"}],
+    "conflicts": 1, "conversation": false, "messages": 9}}))]);
+  check("rewind", &mut app);
+}

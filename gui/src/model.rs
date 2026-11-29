@@ -21,6 +21,7 @@ mod context;
 mod documents;
 mod instructions;
 mod memory;
+mod rewind;
 
 pub use context::{ContextView, compacted_line, meter, short};
 pub use documents::{DocumentsView, Indexing, extent, scope_label};
@@ -28,6 +29,7 @@ pub use instructions::{
   InstructionsConflict, InstructionsDoc, InstructionsView,
 };
 pub use memory::{MemoryEdit, MemoryMode, MemoryView, fact_ref};
+pub use rewind::{CheckpointsFor, RewindView};
 
 /// What the reader threads deliver.
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +197,9 @@ pub enum Dialog {
   Board,
   /// The session's folders, with a field to add one.
   Folders,
+  /// Going back to before a question: its files, the conversation or
+  /// both (see `rewind.rs`).
+  Rewind(Box<RewindView>),
 }
 
 /// The session's team board, kept up to date by `board_posted`.
@@ -303,6 +308,10 @@ enum Pending {
   BoardPromoted,
   /// `folders/add` or `folders/remove`: the change, for the app.
   Folders(FolderChange),
+  /// `session/checkpoints`, for the dialog or the transcript.
+  Checkpoints(CheckpointsFor),
+  /// `session/rewind`; true for a dry run.
+  Rewind(bool),
   Plain,
 }
 
@@ -667,7 +676,12 @@ impl Model {
       Pending::History => {
         if let Ok(h) = parse::<p::History>(result) {
           self.main.load_history_with(&h.messages, &h.compactions);
+          // Which of its questions' changes can be undone.
+          self.refresh_changes();
         }
+      }
+      Pending::Checkpoints(_) | Pending::Rewind(_) => {
+        rewind::answered(self, pending, result)
       }
       Pending::Context | Pending::Compact | Pending::Divider(_) => {
         context::answered(self, pending, result)
@@ -804,6 +818,9 @@ impl Model {
       }
       Pending::Context | Pending::Compact | Pending::Divider(_) => {
         context::failed(self, pending, message)
+      }
+      Pending::Rewind(_) | Pending::Checkpoints(_) => {
+        rewind::failed(self, pending, message)
       }
       _ => self.notice(NoticeKind::Error, message),
     }
@@ -1007,6 +1024,7 @@ impl Model {
       Event::BoardPosted { entry } => self.board.add(entry),
       // Only helper engines send it, to their orchestrator.
       Event::TeamCall { .. } => {}
+      Event::Rewound(r) => self.rewound(&r),
       other => {
         self.main.apply(&other);
       }
@@ -2856,6 +2874,8 @@ mod tests {
       Entry::Tool { title: Some(t), detail: Some(d), .. }
         if t == "edit calc.py" && d.starts_with("Edited")
     ));
+    // Then which questions' changes can still be undone.
+    assert_eq!(methods(&m.take_outbox()), ["session/checkpoints"]);
     // A new conversation asks for nothing.
     m.line(&event(json!({"type": "session_started", "resumed": false,
                          "messages": 0})));

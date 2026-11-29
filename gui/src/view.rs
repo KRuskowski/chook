@@ -37,6 +37,7 @@ pub mod documents;
 pub mod editor;
 pub mod instructions;
 pub mod memory;
+pub mod rewind;
 pub mod sidebar;
 
 pub const LIST_ID: &str = "transcript";
@@ -1686,7 +1687,12 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       card(BoxStyle::default(), children)
     }
-    Entry::User { text, attachments } => {
+    Entry::User {
+      text,
+      attachments,
+      turn,
+      changed,
+    } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
       let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
@@ -1720,6 +1726,23 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       if !text.trim().is_empty() || attachments.is_empty() {
         children.push(bubble);
+      }
+      // What its turn changed can be put back.
+      if let Some(t) = turn
+        && *changed > 0
+      {
+        let what = if *changed == 1 {
+          "Undo changes (1 file)".to_string()
+        } else {
+          format!("Undo changes ({changed} files)")
+        };
+        children.push(ui::icon_button(
+          Icon::Undo2,
+          &what,
+          &format!("undo:{t}"),
+          Look::Flat,
+          theme,
+        ));
       }
       margin(ui::container(
         Layout {
