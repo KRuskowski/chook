@@ -546,7 +546,7 @@ fn run_cmd(
       let reference = before.fact.reference();
       let now = m.details(&reference)?;
       if now.fact.row != before.fact.row {
-        let saved = keep_text(&text)?;
+        let saved = keep_text(t.dir, &text)?;
         bail!(
           "[{}] was changed elsewhere while you edited it; nothing saved. \
            Your text is in {}",
@@ -692,13 +692,21 @@ fn bulk_text(
   Ok(lines.join("\n"))
 }
 
-/// Writes text that could not be saved to a file the user can find.
-fn keep_text(text: &str) -> Result<PathBuf> {
-  let path = std::env::temp_dir().join(format!(
-    "chook-memory-edit-{}.md",
+/// Writes text that could not be saved to a file the user can find: in
+/// `kept/` of the memory folder `dir`, readable only by the user (the
+/// shared temporary folder would let others read it, and a temporary
+/// file would go when chook ends).
+fn keep_text(dir: &Path, text: &str) -> Result<PathBuf> {
+  use chook_core::scratch;
+  let kept = dir.join("kept");
+  scratch::private_dir(&kept)?;
+  let path = kept.join(format!(
+    "edit-{}.md",
     chrono::Utc::now().format("%Y%m%d-%H%M%S")
   ));
-  std::fs::write(&path, text)
+  scratch::AtomicWrite::new(&path)
+    .private()
+    .write(text.as_bytes())
     .with_context(|| format!("cannot write {}", path.display()))?;
   Ok(path)
 }
@@ -1428,6 +1436,17 @@ mod tests {
     assert!(err.contains("changed elsewhere"), "{err}");
     let kept = err.rsplit("Your text is in ").next().unwrap();
     assert!(std::fs::read_to_string(kept).unwrap().contains("always"));
+    // Kept with the memory, for the user alone, not in the shared
+    // temporary folder.
+    assert!(Path::new(kept).starts_with(fx.dir.join("kept")), "{kept}");
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mode =
+        |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+      assert_eq!(mode(Path::new(kept)), 0o600);
+      assert_eq!(mode(&fx.dir.join("kept")), 0o700);
+    }
     let _ = std::fs::remove_file(kept);
     // A broken file says what is wrong.
     s.edits.push(Box::new(|t| {
