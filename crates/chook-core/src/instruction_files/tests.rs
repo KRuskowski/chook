@@ -614,6 +614,21 @@ fn each_folder_of_a_project_brings_its_own_instructions() {
     "Run all tests.\n"
   );
   assert!(editor.write("notes/CHOOK.md", "x", &revision(b"")).is_err());
+  // The files of other tools count per folder too, under its name.
+  std::fs::write(notes.join("AGENTS.md"), "Agents: be careful.\n").unwrap();
+  let live = Live::load_folders(
+    true,
+    Some(&f.user),
+    &Sources::default(),
+    &folders,
+    &f.cwd,
+  );
+  assert!(live.shown().contains(&"notes/AGENTS.md".to_string()));
+  assert!(
+    live.prompt().contains("notes/AGENTS.md"),
+    "{}",
+    live.prompt()
+  );
 }
 
 #[test]
