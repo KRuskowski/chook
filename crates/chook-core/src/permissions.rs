@@ -745,6 +745,37 @@ fn canonical_prefix(glob: &str) -> String {
   glob.to_string()
 }
 
+/// A rule from the own config of one folder of a session with several
+/// (`<folder>/.chook/config.toml`), made to apply to that folder: its
+/// relative path globs get the folder's name in front (`edit:src/**`
+/// becomes `edit:api/src/**`), and a path class without a glob covers the
+/// folder (`write` becomes `write:api`). Absolute globs and the classes
+/// of names stay as they are.
+pub fn rebase_rule(text: &str, folder: &str) -> String {
+  let text = text.trim();
+  let (class_name, glob) = match text.split_once(':') {
+    Some((c, g)) => (c.trim(), Some(g.trim())),
+    None => (text, None),
+  };
+  let Some(class) = Class::parse(class_name) else {
+    return text.to_string();
+  };
+  if !class.has_paths() {
+    return text.to_string();
+  }
+  let folder = escape_glob(folder);
+  match glob {
+    None => format!("{class_name}:{folder}"),
+    Some(g) if g == "~" || g.starts_with("~/") || is_absolute(g) => {
+      text.to_string()
+    }
+    Some(g) => {
+      let g = g.strip_prefix("./").unwrap_or(g);
+      format!("{class_name}:{folder}/{g}")
+    }
+  }
+}
+
 /// `text` with every glob character made literal (`[*]`).
 pub fn escape_glob(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
@@ -992,6 +1023,71 @@ mod tests {
   fn decide(p: &Permissions, mode: Mode, class: Class, rel: &str) -> Verdict {
     let abs = PathBuf::from("/p").join(rel);
     p.decide(mode, Origin::Default, class, &path(rel, &abs))
+  }
+
+  #[test]
+  fn rules_name_the_folders_of_a_project() {
+    // In a session with several folders a path starts with the folder's
+    // name, so a rule names its folder like `@repo` names a repository.
+    let p = Permissions::new(vec![
+      rule("edit:api/**", Policy::Allow, user(1)),
+      rule("read:notes/private/**", Policy::Deny, user(2)),
+      rule("write:web", Policy::Ask, user(3)),
+    ]);
+    let ask = Mode::Ask;
+    assert_eq!(
+      decide(&p, ask, Class::Edit, "api/src/x.rs").policy,
+      Policy::Allow
+    );
+    assert_eq!(decide(&p, ask, Class::Edit, "web/x.rs").policy, Policy::Ask);
+    assert_eq!(
+      decide(&p, ask, Class::Read, "notes/private/a.md").policy,
+      Policy::Deny
+    );
+    assert_eq!(
+      decide(&p, ask, Class::Read, "notes/a.md").policy,
+      Policy::Allow
+    );
+    let auto = Mode::AutoEdit;
+    assert_eq!(
+      decide(&p, auto, Class::Write, "web/new.html").policy,
+      Policy::Ask
+    );
+    assert_eq!(
+      decide(&p, auto, Class::Write, "api/new.rs").policy,
+      Policy::Allow
+    );
+    // `api/**` does not reach a folder whose name only starts the same.
+    assert_eq!(
+      decide(&p, ask, Class::Edit, "api2/x.rs").policy,
+      Policy::Ask
+    );
+  }
+
+  #[test]
+  fn a_folders_own_rules_apply_to_that_folder() {
+    assert_eq!(rebase_rule("edit:src/**", "api"), "edit:api/src/**");
+    assert_eq!(rebase_rule("read:./secrets", "api"), "read:api/secrets");
+    assert_eq!(rebase_rule("write", "web"), "write:web");
+    assert_eq!(rebase_rule("read:/srv/x/**", "api"), "read:/srv/x/**");
+    assert_eq!(rebase_rule("read:~/x", "api"), "read:~/x");
+    assert_eq!(rebase_rule("spawn", "api"), "spawn");
+    assert_eq!(rebase_rule("merge:*@prod", "api"), "merge:*@prod");
+    assert_eq!(rebase_rule("edit:x", "a[1]"), "edit:a[[]1[]]/x");
+    let p = Permissions::new(vec![rule(
+      &rebase_rule("write", "web"),
+      Policy::Deny,
+      project(),
+    )]);
+    let auto = Mode::AutoEdit;
+    assert_eq!(
+      decide(&p, auto, Class::Write, "web/a/b").policy,
+      Policy::Deny
+    );
+    assert_eq!(
+      decide(&p, auto, Class::Write, "api/a").policy,
+      Policy::Allow
+    );
   }
 
   #[test]

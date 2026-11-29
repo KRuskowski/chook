@@ -16,7 +16,7 @@ The model can run commands: build the project, run its tests, linters, git and s
 
 | Tool | What it does |
 |------|--------------|
-| `run_command` | Runs a command line (`command`) in the project folder, or in a folder of it (`cwd`), and returns the exit code, how long it took and its output: stdout and stderr together, in the order they came. Stopped after 120 seconds unless the call asks for another limit (`timeout`, at most 600). With `background: true` it returns right away and the command keeps running: a dev server, a watcher. |
+| `run_command` | Runs a command line (`command`) in the project folder, or in a folder of it (`cwd`; in a project of several folders a path starting with a folder's name, `web/client`, and by default the first folder), and returns the exit code, how long it took and its output: stdout and stderr together, in the order they came. Stopped after 120 seconds unless the call asks for another limit (`timeout`, at most 600). With `background: true` it returns right away and the command keeps running: a dev server, a watcher. |
 | `command_output` | The output of a command (a background one, mostly) since the model last looked, or from a byte offset (`since`), and whether it still runs. |
 | `stop_command` | Stops a command and everything it started. |
 
@@ -81,7 +81,7 @@ What a command can reach:
 
 | | |
 |---|---|
-| The project folder (and the extra folders of `[sandbox] extra_write`) | read, change, run programs |
+| The project folder, and every folder of a [project of several](projects.md) (and the extra folders of `[sandbox] extra_write`) | read, change, run programs; a read-only folder only read and run |
 | The repository's `.git` folder (and that of each repository in the project) | read only, on Linux (see below) |
 | A temporary folder of the session, which is also the commands' home folder (`HOME`, `TMPDIR`) | read, change; removed when the session ends |
 | The system's programs and libraries (`/usr`, `/bin`, `/lib*`, `/opt`, `/nix`; on Windows `C:\Windows` and `C:\Program Files`) | read, run |

@@ -112,9 +112,42 @@ pub fn at_words(text: &str) -> Vec<String> {
   out
 }
 
+/// The folders of a session with several (name, folder), for `@name/...`
+/// (see [`set_folders`]).
+static FOLDERS: std::sync::Mutex<Vec<(String, PathBuf)>> =
+  std::sync::Mutex::new(Vec::new());
+
+/// The session's folders, when it has several: `@api/x` then means `x`
+/// in the folder `api`, as the model's paths do, unless the current
+/// folder has an `api` of its own.
+pub fn set_folders(folders: Vec<(String, PathBuf)>) {
+  if let Ok(mut f) = FOLDERS.lock() {
+    *f = folders;
+  }
+}
+
+/// The folder of the session named by the first part of `word`, and the
+/// rest, when the current folder has nothing of that name.
+fn in_folder(word: &str, cwd: &Path) -> Option<PathBuf> {
+  let (first, rest) = word.split_once('/').unwrap_or((word, ""));
+  if first.is_empty() || cwd.join(first).exists() {
+    return None;
+  }
+  let folders = FOLDERS.lock().ok()?;
+  let (_, path) = folders.iter().find(|(n, _)| n == first)?;
+  Some(if rest.is_empty() {
+    path.clone()
+  } else {
+    path.join(rest)
+  })
+}
+
 /// Where a typed path leads: `~/` is the home folder, a relative path is
-/// relative to `cwd`.
+/// relative to `cwd`, or (with several folders) to the folder it names.
 pub fn resolve(word: &str, cwd: &Path, home: Option<&Path>) -> PathBuf {
+  if let Some(p) = in_folder(word, cwd) {
+    return p;
+  }
   if let (Some(rest), Some(home)) = (word.strip_prefix("~/"), home) {
     return home.join(rest);
   }
@@ -148,26 +181,35 @@ pub fn complete_path(
   } else {
     resolve(dir_part, cwd, home)
   };
-  let Ok(entries) = std::fs::read_dir(&dir) else {
-    return Vec::new();
-  };
-  let mut out: Vec<String> = entries
-    .flatten()
-    .filter_map(|e| {
-      let name = e.file_name().to_string_lossy().to_string();
-      if !name.starts_with(prefix)
-        || (name.starts_with('.') && !prefix.starts_with('.'))
-      {
-        return None;
+  // With several folders, their names come first at the top.
+  let mut out: Vec<String> = Vec::new();
+  if dir_part.is_empty()
+    && let Ok(folders) = FOLDERS.lock()
+  {
+    for (name, _) in folders.iter() {
+      if name.starts_with(prefix) && !cwd.join(name).exists() {
+        out.push(format!("{name}/"));
       }
-      let slash = if e.file_type().is_ok_and(|t| t.is_dir()) {
-        "/"
-      } else {
-        ""
-      };
-      Some(format!("{dir_part}{name}{slash}"))
-    })
-    .collect();
+    }
+  }
+  let Ok(entries) = std::fs::read_dir(&dir) else {
+    out.sort();
+    return out;
+  };
+  out.extend(entries.flatten().filter_map(|e| {
+    let name = e.file_name().to_string_lossy().to_string();
+    if !name.starts_with(prefix)
+      || (name.starts_with('.') && !prefix.starts_with('.'))
+    {
+      return None;
+    }
+    let slash = if e.file_type().is_ok_and(|t| t.is_dir()) {
+      "/"
+    } else {
+      ""
+    };
+    Some(format!("{dir_part}{name}{slash}"))
+  }));
   out.sort();
   out.truncate(200);
   out
@@ -584,8 +626,12 @@ mod tests {
     assert_eq!(resolve("/abs", cwd, Some(home)), Path::new("/abs"));
   }
 
+  /// The tests that see the session's folders take turns.
+  static FOLDERS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
   #[test]
   fn paths_complete_from_their_folder() {
+    let _turn = FOLDERS_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("img")).unwrap();
     std::fs::write(dir.path().join("img/plot.png"), b"x").unwrap();
@@ -598,6 +644,33 @@ mod tests {
     assert_eq!(c("img/p"), ["img/pie.png", "img/plot.png"]);
     assert_eq!(c("."), [".hidden"]);
     assert!(c("nothing/").is_empty());
+  }
+
+  #[test]
+  fn paths_of_a_session_with_several_folders_start_with_a_name() {
+    let _turn = FOLDERS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("api");
+    let web = dir.path().join("elsewhere/web");
+    std::fs::create_dir_all(cwd.join("src")).unwrap();
+    std::fs::create_dir_all(web.join("img")).unwrap();
+    std::fs::write(web.join("img/logo.png"), b"x").unwrap();
+    set_folders(vec![
+      ("api".into(), cwd.clone()),
+      ("web".into(), web.clone()),
+    ]);
+    let c = |w: &str| complete_path(w, &cwd, None);
+    assert_eq!(c(""), ["api/", "src/", "web/"]);
+    assert_eq!(c("w"), ["web/"]);
+    assert_eq!(c("web/img/"), ["web/img/logo.png"]);
+    assert_eq!(
+      resolve("web/img/logo.png", &cwd, None),
+      web.join("img/logo.png")
+    );
+    // The current folder's own `src` wins over a folder name.
+    assert_eq!(resolve("src", &cwd, None), cwd.join("src"));
+    set_folders(Vec::new());
+    assert_eq!(c("w"), Vec::<String>::new());
   }
 
   #[test]

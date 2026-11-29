@@ -215,6 +215,9 @@ pub struct Agent {
   pub run: Result<Arc<crate::run::RunTools>, String>,
   /// What stops a wait (for helpers, for a command).
   interrupt: Option<Arc<Interrupt>>,
+  /// The session's folders: the root, or the folders of a multi-root
+  /// project (see [`crate::projects`]).
+  pub folders: crate::projects::Folders,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -240,12 +243,13 @@ impl Agent {
       orchestrate: settings.helpers.orchestrate,
     }));
     let shared = Arc::clone(&state);
+    let inside = sandbox.project_paths();
     let root = sandbox.root().to_path_buf();
     let visibility: VisibilityFn = Arc::new(move |abs: &Path, shown: &str| {
       let Ok(s) = shared.lock() else {
         return Visibility::Hidden;
       };
-      let rel = abs.starts_with(&root).then_some(shown);
+      let rel = inside.iter().any(|r| abs.starts_with(r)).then_some(shown);
       let subject = Subject::Path { rel, abs };
       match s
         .perms
@@ -270,6 +274,7 @@ impl Agent {
       instructions: None,
       run: Err("commands are not set up in this session".into()),
       interrupt: None,
+      folders: crate::projects::Folders::single(&root),
       events: SharedSink::default(),
       approver: nobody(),
     }
@@ -281,6 +286,12 @@ impl Agent {
     run: Result<crate::run::RunTools, String>,
   ) -> Agent {
     self.run = run.map(Arc::new);
+    self
+  }
+
+  /// The session's folders, as the sandbox got them.
+  pub fn with_folders(mut self, folders: crate::projects::Folders) -> Agent {
+    self.folders = folders;
     self
   }
 
@@ -559,16 +570,24 @@ impl Agent {
   /// fully enforced (ABI 7) · network: TCP only to ports 443, 53`.
   pub fn status(&self) -> String {
     let mode = self.mode();
-    let mut parts = vec![
-      "agent mode".to_string(),
-      format!("root {}", crate::config::tilde(self.sandbox.root())),
+    let place = if self.folders.multi() {
+      format!("folders: {}", self.folders.summary())
+    } else {
+      format!("root {}", crate::config::tilde(self.sandbox.root()))
+    };
+    let mut parts = vec!["agent mode".to_string()];
+    if let Some(name) = &self.folders.project {
+      parts.push(format!("project {name}"));
+    }
+    parts.extend([
+      place,
       if mode == Mode::Chat {
         "chat (no tools offered; Shift+Tab or /mode switches)".to_string()
       } else {
         mode.name().to_string()
       },
       self.lock.describe(),
-    ];
+    ]);
     if let Lock::Applied(report) = &self.lock
       && report.level != Level::NotEnforced
     {
@@ -604,13 +623,22 @@ impl Agent {
       .file_name()
       .map(|n| n.to_string_lossy().into_owned())
       .unwrap_or_else(|| "/".to_string());
-    let mut text = format!(
-      "You can work with the files of one project folder (named `{name}`) \
-       through the tools you have been given. All paths are relative to \
-       that folder; nothing outside it can be reached through them. Look at \
-       the files (list_files, search, read_file) before answering questions \
-       about them."
-    );
+    let mut text = if self.sandbox.multi() {
+      self.folders_prompt()
+    } else {
+      format!(
+        "You can work with the files of one project folder (named \
+         `{name}`) through the tools you have been given. All paths are \
+         relative to that folder; nothing outside it can be reached \
+         through them. Look at the files (list_files, search, read_file) \
+         before answering questions about them."
+      )
+    };
+    if !self.sandbox.multi() && self.sandbox.root_read_only() {
+      text.push_str(
+        " The folder may only be read: you cannot change files in it.",
+      );
+    }
     let extra = self.sandbox.extra();
     if !extra.is_empty() {
       let list = |w: bool| {
@@ -670,6 +698,14 @@ impl Agent {
       && let Ok(r) = &self.run
     {
       text.push_str(&crate::run::prompt(&r.settings, &r.commands.report));
+      if let Some(first) = self.sandbox.members().first() {
+        text.push_str(&format!(
+          " Commands start in the first folder (`{}`); give `cwd` with a \
+           folder's name for another. Read-only folders are read-only for \
+           commands too.",
+          first.name
+        ));
+      }
     } else if self.mode() != Mode::Plan {
       text.push_str(" You cannot run commands in this session.");
     }
@@ -692,6 +728,42 @@ impl Agent {
       text.push_str(m.prompt(self.memory_writable()).trim_end());
     }
     text
+  }
+
+  /// The start of the system prompt for a session with several folders.
+  fn folders_prompt(&self) -> String {
+    let project = match &self.folders.project {
+      Some(name) => format!("the project `{name}`, which is made of "),
+      None => String::new(),
+    };
+    let list: Vec<String> = self
+      .sandbox
+      .members()
+      .iter()
+      .map(|m| {
+        format!(
+          "`{}` ({})",
+          m.name,
+          if m.writable {
+            "read and write"
+          } else {
+            "read only: you cannot change files in it"
+          }
+        )
+      })
+      .collect();
+    let first = &self.sandbox.members()[0].name;
+    format!(
+      "You can work with the files of {project}several folders through the \
+       tools you have been given: {}. Each folder appears under its name: \
+       every path starts with the folder's name (`{first}/README.md`), and \
+       `.` lists the folders; list_files and search without a path cover \
+       all of them. The folders may lie in different places on disk; \
+       nothing outside them can be reached, and there is no tool that runs \
+       commands. Look at the files (list_files, search, read_file) before \
+       answering questions about them.",
+      list.join(", ")
+    )
   }
 
   /// Runs one round of tool calls and returns one result per call. Blocks
@@ -2283,6 +2355,82 @@ mod tests {
       name: name.into(),
       arguments: args.into(),
     }
+  }
+
+  #[test]
+  fn rules_and_listings_follow_the_folders_of_a_project() {
+    use crate::projects::{Folder, FolderAccess, Folders};
+    use crate::sandbox::Access;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
+    std::fs::create_dir_all(base.join("api")).unwrap();
+    std::fs::create_dir_all(base.join("notes/private")).unwrap();
+    std::fs::write(base.join("api/x.rs"), "needle\n").unwrap();
+    std::fs::write(base.join("notes/a.md"), "needle\n").unwrap();
+    std::fs::write(base.join("notes/private/pin.md"), "needle\n").unwrap();
+    let folder = |name: &str, access| Folder {
+      name: name.into(),
+      path: base.join(name),
+      access,
+    };
+    let folders = vec![
+      folder("api", FolderAccess::Write),
+      folder("notes", FolderAccess::Read),
+    ];
+    let cfg = base.join("config.toml");
+    let text = "[permissions]\nmode = \"ask\"\n\
+                deny = [\"read:notes/private/**\"]\n\
+                allow = [\"write:api/**\"]\n";
+    std::fs::write(&cfg, text).unwrap();
+    let file = crate::config::parse_file_config(text).unwrap();
+    let settings = crate::settings::resolve_folders(
+      &file,
+      Some(&cfg),
+      &folders,
+      &crate::settings::Flags::default(),
+    )
+    .unwrap();
+    let sb = Sandbox::new(base.join("api"), Access::ReadWrite)
+      .unwrap()
+      .with_folders(&folders)
+      .unwrap();
+    let mut agent = Agent::new(
+      sb,
+      &settings,
+      Lock::Skipped("test".into()),
+      Err(Unavailable("test".into())),
+      None,
+    )
+    .with_folders(Folders {
+      project: Some("shop".into()),
+      list: folders.clone(),
+    });
+    let ran = agent.run_calls(&[
+      call("search", r#"{"pattern":"needle"}"#),
+      call("write_file", r#"{"path":"api/new.rs","content":"x"}"#),
+      call("write_file", r#"{"path":"notes/n.md","content":"x"}"#),
+    ]);
+    let found = &ran.results[0].1;
+    assert!(found.contains("api/x.rs:1:"), "{found}");
+    assert!(found.contains("notes/a.md:1:"), "{found}");
+    assert!(!found.contains("pin.md"), "{found}");
+    assert!(found.contains("permission rules keep them"), "{found}");
+    // `write:api/**` allows without asking in ask mode; nobody could be
+    // asked here.
+    assert!(
+      ran.results[1].1.starts_with("Created `api/new.rs`"),
+      "{ran:?}"
+    );
+    assert!(ran.results[2].1.contains("may only read"), "{ran:?}");
+    assert!(!base.join("notes/n.md").exists());
+    let status = agent.status();
+    assert!(
+      status.contains("project shop · folders: api (rw) · notes (ro)"),
+      "{status}"
+    );
+    let prompt = agent.system_prompt();
+    assert!(prompt.contains("`notes` (read only"), "{prompt}");
+    assert!(prompt.contains("`api/README.md`"), "{prompt}");
   }
 
   #[test]

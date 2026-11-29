@@ -676,15 +676,24 @@ impl Memory {
     now: i64,
   ) -> Result<Option<RegionRow>> {
     let key = project_key(p);
-    let path = canonical(&p.root).to_string_lossy().into_owned();
     let name = project_name(p);
+    // A named project of several folders (crate::projects) is found by
+    // its name alone and keeps no folder path: its first folder's own
+    // region (a session there without the project) stays apart, and
+    // neither takes the other over through the path fallback.
+    let named = crate::projects::named_project(&p.root).is_some();
+    let path =
+      (!named).then(|| canonical(&p.root).to_string_lossy().into_owned());
     let found = match self.store.find_region(RegionKind::Project, &key)? {
       Some(row) => Some(row),
-      None => self.store.find_project_by_path(&path)?,
+      None => match &path {
+        Some(path) => self.store.find_project_by_path(path)?,
+        None => None,
+      },
     };
     match found {
       Some(mut row) => {
-        let wanted = (key, name, Some(path), p.remote.clone());
+        let wanted = (key, name, path, p.remote.clone());
         let have = (
           row.key.clone(),
           row.name.clone(),
@@ -708,7 +717,7 @@ impl Memory {
           kind: RegionKind::Project,
           key,
           name,
-          path: Some(path),
+          path,
           remote: p.remote.clone(),
           created_at: now,
         };

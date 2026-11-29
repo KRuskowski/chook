@@ -40,6 +40,9 @@ pub struct Flags {
   pub no_lockdown: bool,
   /// `--no-memory`: neither the memory nor the instruction files.
   pub no_memory: bool,
+  /// The mode of the named project the session opened: the user's own
+  /// definition, so it counts like the user config's mode.
+  pub default_mode: Option<Mode>,
 }
 
 /// What a session keeps across sessions (see `docs/memory.md`).
@@ -108,6 +111,8 @@ pub struct Settings {
   pub user_file: Option<PathBuf>,
   /// The project config, when the root has one.
   pub project_file: Option<PathBuf>,
+  /// Every folder's project config, in a session with several folders.
+  pub project_files: Vec<PathBuf>,
   /// What the project config said that was ignored.
   pub ignored: Vec<String>,
   pub memory: MemorySettings,
@@ -156,9 +161,13 @@ impl Settings {
     if self.ignored.is_empty() {
       return None;
     }
+    let place = if self.project_files.len() > 1 {
+      "the folders' project files".to_string()
+    } else {
+      file.display().to_string()
+    };
     Some(format!(
-      "ignored in {} (a project file can only tighten): {}",
-      file.display(),
+      "ignored in {place} (a project file can only tighten): {}",
       self.ignored.join(", ")
     ))
   }
@@ -272,8 +281,14 @@ struct Project {
   ignored: Vec<String>,
 }
 
-/// Reads `<root>/.chook/config.toml`, if there is one.
-fn load_project(root: &Path, home: Option<&Path>) -> Result<Option<Project>> {
+/// Reads `<root>/.chook/config.toml`, if there is one. `folder`: the
+/// name of the folder in a session with several, whose own rules then
+/// apply to it alone (see [`crate::permissions::rebase_rule`]).
+fn load_project(
+  root: &Path,
+  home: Option<&Path>,
+  folder: Option<&str>,
+) -> Result<Option<Project>> {
   let file = root.join(PROJECT_FILE);
   let text = match std::fs::read_to_string(&file) {
     Ok(text) => text,
@@ -282,13 +297,14 @@ fn load_project(root: &Path, home: Option<&Path>) -> Result<Option<Project>> {
       return Err(e).with_context(|| format!("cannot read {}", file.display()));
     }
   };
-  parse_project(&file, &text, home).map(Some)
+  parse_project(&file, &text, home, folder).map(Some)
 }
 
 fn parse_project(
   file: &Path,
   text: &str,
   home: Option<&Path>,
+  folder: Option<&str>,
 ) -> Result<Project> {
   let at = |e: &dyn std::fmt::Display| anyhow!("{}, {e}", file.display());
   let table: toml::Table = toml::from_str(text).map_err(|e| {
@@ -331,15 +347,18 @@ fn parse_project(
     (Policy::Deny, &typed.permissions.deny),
   ] {
     for entry in list {
-      let rule =
-        parse_rule(entry.get_ref(), policy, source(entry.span()), home)
-          .map_err(|e| {
-            at(&format!(
-              "line {}, in [permissions]: {policy} entry `{}`: {e}",
-              line_of(text, entry.span().start),
-              entry.get_ref().trim()
-            ))
-          })?;
+      let rule_text = match folder {
+        Some(name) => crate::permissions::rebase_rule(entry.get_ref(), name),
+        None => entry.get_ref().clone(),
+      };
+      let rule = parse_rule(&rule_text, policy, source(entry.span()), home)
+        .map_err(|e| {
+          at(&format!(
+            "line {}, in [permissions]: {policy} entry `{}`: {e}",
+            line_of(text, entry.span().start),
+            entry.get_ref().trim()
+          ))
+        })?;
       rules.push(rule);
     }
   }
@@ -377,6 +396,39 @@ pub fn resolve(
   root: &Path,
   flags: &Flags,
 ) -> Result<Settings> {
+  resolve_in(user, user_path, &[(None, root)], flags)
+}
+
+/// [`resolve`] for a session with the folders `folders` (canonical; see
+/// [`crate::projects`]). With several, every folder's own
+/// `.chook/config.toml` counts, each only tightening, and the rules in
+/// it apply to that folder (see [`crate::permissions::rebase_rule`]);
+/// their `[workspace]` sections are not used (the folders' repositories
+/// are the project's). With one folder this is [`resolve`].
+pub fn resolve_folders(
+  user: &FileConfig,
+  user_path: Option<&Path>,
+  folders: &[crate::projects::Folder],
+  flags: &Flags,
+) -> Result<Settings> {
+  let roots: Vec<(Option<&str>, &Path)> = match folders {
+    [] => bail!("the session has no folder"),
+    [one] => vec![(None, one.path.as_path())],
+    many => many
+      .iter()
+      .map(|f| (Some(f.name.as_str()), f.path.as_path()))
+      .collect(),
+  };
+  resolve_in(user, user_path, &roots, flags)
+}
+
+fn resolve_in(
+  user: &FileConfig,
+  user_path: Option<&Path>,
+  roots: &[(Option<&str>, &Path)],
+  flags: &Flags,
+) -> Result<Settings> {
+  let all_roots: Vec<&Path> = roots.iter().map(|(_, r)| *r).collect();
   let home = dirs::home_dir();
   let home = home.as_deref();
   let mut rules = Vec::new();
@@ -387,10 +439,14 @@ pub fn resolve(
     line: user.line_at(pos),
   };
   let (mut mode, mut origin) = (Mode::default(), Origin::Default);
+  if let Some(m) = user.permissions.as_ref().and_then(|p| p.mode) {
+    (mode, origin) = (m, Origin::User);
+  }
+  // The named project's mode: the user's own definition too.
+  if let Some(m) = flags.default_mode {
+    (mode, origin) = (m, Origin::User);
+  }
   if let Some(p) = &user.permissions {
-    if let Some(m) = p.mode {
-      (mode, origin) = (m, Origin::User);
-    }
     for (policy, list) in p.lists() {
       for entry in list {
         let rule = parse_rule(
@@ -417,7 +473,7 @@ pub fn resolve(
     .unwrap_or_else(|| config::DEFAULT_EXEC.map(String::from).to_vec());
   let mut network = sandbox.network.unwrap_or_default();
   let extra = |list: &[toml::Spanned<String>], write: bool| {
-    extra_paths(list, write, user, user_path, root)
+    extra_paths(list, write, user, user_path, &all_roots)
   };
   let extra_read = extra(&sandbox.extra_read, false)?;
   let extra_write = extra(&sandbox.extra_write, true)?;
@@ -466,16 +522,41 @@ pub fn resolve(
   let mut ignored = Vec::new();
   let mut project_file = None;
   let mut workspace = WorkspaceSettings::default();
-  if let Some(project) = load_project(root, home)? {
-    project_file = Some(project.file.clone());
-    if !project.workspace.repos.is_empty()
-      || !project.workspace.order.is_empty()
+  let mut projects = Vec::new();
+  for (folder, root) in roots {
+    if let Some(project) = load_project(root, home, *folder)? {
+      projects.push((*folder, project));
+    }
+  }
+  let mut project_files = Vec::new();
+  for (folder, project) in projects {
+    if project_file.is_none() {
+      project_file = Some(project.file.clone());
+    }
+    if folder.is_some() {
+      project_files.push(project.file.clone());
+    }
+    // In a session with several folders, which folder said it.
+    let mut ignored = Ignored {
+      list: &mut ignored,
+      folder,
+    };
+    if folder.is_none()
+      && (!project.workspace.repos.is_empty()
+        || !project.workspace.order.is_empty())
     {
       workspace = WorkspaceSettings {
         repos: project.workspace.repos.clone(),
         order: project.workspace.order.clone(),
         file: Some(project.file.clone()),
       };
+    } else if folder.is_some()
+      && (!project.workspace.repos.is_empty()
+        || !project.workspace.order.is_empty())
+    {
+      ignored.push(
+        "workspace (the project's folders are its repositories)".to_string(),
+      );
     }
     ignored.extend(project.ignored);
     rules.extend(project.rules);
@@ -604,6 +685,7 @@ pub fn resolve(
     network,
     user_file: user_path.map(Path::to_path_buf),
     project_file,
+    project_files,
     ignored,
     memory,
     helpers,
@@ -714,7 +796,7 @@ fn tighten_run(
   run: &mut crate::run::RunSettings,
   p: &ProjectRun,
   file: &Path,
-  ignored: &mut Vec<String>,
+  ignored: &mut Ignored,
 ) {
   match p.enabled {
     Some(false) if run.enabled => {
@@ -769,6 +851,28 @@ fn tighten_run(
   }
 }
 
+/// The list of ignored project settings; in a session with several
+/// folders each entry says which folder's file it came from.
+struct Ignored<'a> {
+  list: &'a mut Vec<String>,
+  folder: Option<&'a str>,
+}
+
+impl Ignored<'_> {
+  fn push(&mut self, entry: String) {
+    self.list.push(match self.folder {
+      Some(name) => format!("{entry} (in {name})"),
+      None => entry,
+    });
+  }
+
+  fn extend(&mut self, entries: Vec<String>) {
+    for e in entries {
+      self.push(e);
+    }
+  }
+}
+
 /// `[memory] instruction_files` and `user_instruction_files` of the
 /// user config.
 fn instruction_sources(
@@ -807,7 +911,7 @@ fn extra_paths(
   write: bool,
   user: &FileConfig,
   user_path: Option<&Path>,
-  root: &Path,
+  roots: &[&Path],
 ) -> Result<Vec<PathBuf>> {
   let key = if write { "extra_write" } else { "extra_read" };
   let canonical_of = |p: &Path| {
@@ -866,7 +970,7 @@ fn extra_paths(
         own.display()
       )));
     }
-    if canonical.starts_with(root) {
+    if roots.iter().any(|r| canonical.starts_with(r)) {
       // Already reachable as part of the project.
       continue;
     }
@@ -1181,6 +1285,79 @@ mod tests {
     let s = resolve(&user(""), Some(&d.config), &d.root, &flags).unwrap();
     assert!(!s.memory.enabled && !s.memory.instructions);
     assert_eq!(s.memory.off.as_deref(), Some("--no-memory"));
+  }
+
+  #[test]
+  fn each_folder_of_a_project_tightens_for_itself() {
+    use crate::projects::{Folder, FolderAccess};
+    let d = dirs();
+    let base = d.root.parent().unwrap().to_path_buf();
+    let web = base.join("web");
+    std::fs::create_dir_all(web.join(".chook")).unwrap();
+    std::fs::create_dir_all(web.join("shared")).unwrap();
+    std::fs::write(
+      d.root.join(PROJECT_FILE),
+      "[permissions]\nmode = \"ask\"\n\
+       deny = [\"write:secrets/**\", \"edit\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+      web.join(PROJECT_FILE),
+      "[permissions]\nallow = [\"write\"]\n[workspace]\nrepos = [\".\"]\n",
+    )
+    .unwrap();
+    let folders = [
+      Folder {
+        name: "api".into(),
+        path: d.root.clone(),
+        access: FolderAccess::Write,
+      },
+      Folder {
+        name: "web".into(),
+        path: web.clone(),
+        access: FolderAccess::Write,
+      },
+    ];
+    let s = resolve_folders(
+      &user(&format!(
+        "[sandbox]\nextra_read = [\"{}\"]\n",
+        web.join("shared").display()
+      )),
+      Some(&d.config),
+      &folders,
+      &Flags::default(),
+    )
+    .unwrap();
+    assert_eq!((s.mode, s.origin), (Mode::Ask, Origin::Project));
+    let rules: Vec<String> =
+      s.perms.rules().iter().map(|r| r.describe()).collect();
+    assert_eq!(rules, ["deny write:api/secrets/**", "deny edit:api"]);
+    assert!(s.workspace.repos.is_empty());
+    assert!(
+      s.ignored
+        .contains(&"permissions.allow (in web)".to_string()),
+      "{:?}",
+      s.ignored
+    );
+    assert!(s.ignored.iter().any(|i| i.starts_with("workspace (")));
+    assert!(
+      s.ignored_warning()
+        .unwrap()
+        .contains("the folders' project files")
+    );
+    // An extra folder inside one of the folders is part of the project.
+    assert!(s.extra_read.is_empty());
+    // One folder: exactly as without folders.
+    let one = resolve_folders(
+      &user(""),
+      Some(&d.config),
+      &folders[..1],
+      &Flags::default(),
+    )
+    .unwrap();
+    let rules: Vec<String> =
+      one.perms.rules().iter().map(|r| r.describe()).collect();
+    assert_eq!(rules, ["deny write:secrets/**", "deny edit"]);
   }
 
   #[test]

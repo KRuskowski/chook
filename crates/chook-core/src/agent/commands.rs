@@ -115,22 +115,12 @@ impl Agent {
         "",
       );
     }
-    let root = self.sandbox.root().to_path_buf();
-    let cwd = match run::Commands::resolve_cwd(
-      &root,
-      &tools.roots,
-      args["cwd"].as_str(),
-    ) {
+    let (cwd, shown) = match self.command_cwd(&tools, args["cwd"].as_str()) {
       Ok(c) => c,
       Err(e) => {
         let cwd = args["cwd"].as_str().unwrap_or(".").to_string();
-        return fail(self, task, format!("Not run: {e:#}."), &cwd);
+        return fail(self, task, format!("Not run: {e}"), &cwd);
       }
-    };
-    let shown = match cwd.strip_prefix(&root) {
-      Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-      Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-      Err(_) => cwd.display().to_string(),
     };
     let background = args["background"].as_bool() == Some(true);
     let timeout = if background {
@@ -241,6 +231,42 @@ impl Agent {
         &tools, task, &command, &cwd, &shown, timeout, background, stopped,
       ),
     }
+  }
+
+  /// The folder a command starts in, and how the model sees it: `cwd`
+  /// as a path of the project (with several folders, starting with a
+  /// folder's name), or the project's first folder.
+  fn command_cwd(
+    &self,
+    tools: &RunTools,
+    cwd: Option<&str>,
+  ) -> Result<(std::path::PathBuf, String), String> {
+    let given = cwd.map(str::trim).filter(|c| !c.is_empty() && *c != ".");
+    let Some(given) = given else {
+      return Ok(match self.sandbox.members().first() {
+        Some(m) => (m.path.clone(), m.name.clone()),
+        None => (self.sandbox.root().to_path_buf(), ".".to_string()),
+      });
+    };
+    let located = self
+      .sandbox
+      .locate(given, false)
+      .map_err(|e| e.to_string())?;
+    if !located.abs.is_dir() {
+      return Err(format!("`{given}` is not a folder."));
+    }
+    if !tools.roots.iter().any(|r| located.abs.starts_with(r)) {
+      return Err(format!(
+        "`{given}` is outside the project; commands run only in the \
+         project's folders (and the extra folders of the settings)."
+      ));
+    }
+    let shown = if located.shown.is_empty() {
+      ".".to_string()
+    } else {
+      located.shown
+    };
+    Ok((located.abs, shown))
   }
 
   /// Runs an allowed command and waits for it (a background one for

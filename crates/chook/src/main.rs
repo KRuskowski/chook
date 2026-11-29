@@ -16,6 +16,7 @@ mod instructions_cmd;
 mod memory_cli;
 mod memory_dialog;
 mod nvim_theme;
+mod project_cmd;
 mod render;
 mod repl;
 mod serve;
@@ -60,6 +61,9 @@ Examples:
   chook \"fix the failing test\"       the model reads and edits files here
   chook --mode ask \"tidy up\"         ... asking before every change
   chook --chat \"hi\"                  a plain chat without file tools
+  chook -P shop                      open the project `shop` (several folders)
+  chook --add-dir ~/notes            ... or add a folder for this session
+  chook project new shop ~/api ~/web make a project of several folders
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
   chook --login                      enter an API key and keep it";
@@ -196,8 +200,31 @@ pub struct Cli {
   pub mode: Option<Mode>,
 
   /// The folder the model works in (default: the current folder).
-  #[arg(long, value_name = "DIR", help_heading = "Files and permissions")]
+  #[arg(
+    long,
+    value_name = "DIR",
+    help_heading = "Files and permissions",
+    conflicts_with = "project"
+  )]
   pub root: Option<PathBuf>,
+
+  /// Open a project made of several folders (see `chook project list`).
+  #[arg(
+    short = 'P',
+    long,
+    value_name = "NAME",
+    help_heading = "Files and permissions"
+  )]
+  pub project: Option<String>,
+
+  /// Add a folder for this session; the model sees it under its name
+  /// (repeatable).
+  #[arg(long, value_name = "DIR", help_heading = "Files and permissions")]
+  pub add_dir: Vec<PathBuf>,
+
+  /// Add a folder the model may only read (repeatable).
+  #[arg(long, value_name = "DIR", help_heading = "Files and permissions")]
+  pub add_dir_read_only: Vec<PathBuf>,
 
   /// The model may only read files: the same as --mode plan.
   #[arg(long, help_heading = "Files and permissions", conflicts_with = "yes")]
@@ -289,6 +316,7 @@ impl Cli {
       deny: self.deny_rules.clone(),
       no_lockdown: self.no_lockdown,
       no_memory: self.no_memory,
+      default_mode: None,
     }
   }
 
@@ -348,6 +376,10 @@ fn main() -> ExitCode {
   let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
   if serve::wanted(&args) {
     return serve::main(args[2..].to_vec());
+  }
+  // `chook project ...`: the project definitions.
+  if project_cmd::wanted(&args) {
+    return project_cmd::main(args[2..].to_vec());
   }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain
@@ -562,6 +594,9 @@ fn start(cli: Cli) -> Result<ExitCode> {
       (cli.read_only, "--read-only"),
       (cli.mode.is_some_and(|m| m != Mode::Chat), "--mode"),
       (cli.root.is_some(), "--root"),
+      (cli.project.is_some(), "--project"),
+      (!cli.add_dir.is_empty(), "--add-dir"),
+      (!cli.add_dir_read_only.is_empty(), "--add-dir-read-only"),
       (!cli.allow_rules.is_empty(), "--allow"),
       (!cli.ask_rules.is_empty(), "--ask"),
       (!cli.deny_rules.is_empty(), "--deny"),
@@ -583,18 +618,48 @@ fn start(cli: Cli) -> Result<ExitCode> {
   chat::set_footer_mode(file_config.footer.unwrap_or_default());
   models::install(&file_config.models);
 
+  // The folders: a restart's, the project's, the root and --add-dir.
+  let folders = if cli.chat_only(&file_config) || cli.list_models || cli.usage {
+    None
+  } else {
+    Some(project_cmd::resolve(&cli)?)
+  };
+  // An interactive session runs under a launcher that can start it again
+  // with other folders (see chook_core::relaunch).
+  if relaunch_wanted(&cli, &file_config)
+    && let Some(data) = config::data_dir()
+  {
+    let code = chook_core::relaunch::run(&data)?;
+    return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+  }
+
   // Runs key_cmd, if any: impossible after the lockdown.
+  let project_model = folders
+    .as_ref()
+    .and_then(|f| f.project.as_ref())
+    .and_then(|p| p.model.clone());
   let provider = Provider::load(Overrides {
     provider: cli.provider.clone(),
     url: cli.url.clone(),
-    model: cli.model.clone(),
+    model: cli.model.clone().or(project_model),
     system: cli.system.clone(),
   })?;
   if cli.list_models || cli.usage {
     return runtime()?.block_on(info(cli, provider));
   }
 
-  let start = if cli.continue_last {
+  let restarted = folders.as_ref().is_some_and(|f| f.restarted);
+  // The files of the command line went with the first start's question.
+  let mut cli = cli;
+  if restarted {
+    cli.attach.clear();
+  }
+  let start = if restarted {
+    match folders.as_ref().and_then(|f| f.resume.clone()) {
+      Some(id) => Start::Id(id),
+      None => Start::New,
+    }
+  } else if cli.continue_last {
     Start::Last
   } else {
     match &cli.resume {
@@ -615,9 +680,15 @@ fn start(cli: Cli) -> Result<ExitCode> {
       provider.name
     );
   };
-  let piped = read_stdin()?;
+  // A restarted session goes on with its conversation; the question and
+  // piped input of the command line were for the first start.
+  let piped = if restarted { None } else { read_stdin()? };
   let stdin = piped.as_ref().and_then(Piped::text).map(str::to_string);
-  let prompt = compose_prompt(&cli.prompt, stdin.as_deref());
+  let prompt = if restarted {
+    String::new()
+  } else {
+    compose_prompt(&cli.prompt, stdin.as_deref())
+  };
   let mut files = Vec::new();
   if let Some(Piped::File(bytes)) = &piped {
     let ext = match chook_core::attach::sniff(bytes) {
@@ -632,7 +703,8 @@ fn start(cli: Cli) -> Result<ExitCode> {
       bytes,
     )?);
   }
-  let interactive = cli.interactive
+  let interactive = restarted
+    || cli.interactive
     || (prompt.trim().is_empty()
       && std::io::stdin().is_terminal()
       && files.is_empty());
@@ -645,16 +717,16 @@ fn start(cli: Cli) -> Result<ExitCode> {
     bail!("nothing to ask: give a question or pipe some text in");
   }
   let carried = piped.as_ref().map(Piped::carried);
-  let agent = if cli.chat_only(&file_config) {
-    None
-  } else {
-    Some(start_tools(
+  let agent = match folders {
+    None => None,
+    Some(folders) => Some(start_tools(
       &cli,
       &provider,
       &model,
       &file_config,
       carried.as_deref(),
-    )?)
+      folders,
+    )?),
   };
   let effort = cli.effort.or_else(|| {
     file_config
@@ -682,6 +754,32 @@ fn start(cli: Cli) -> Result<ExitCode> {
     update,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
+}
+
+/// True when this start should become the launcher of an interactive
+/// terminal session (see [`chook_core::relaunch`]): the session will talk
+/// to the user on the terminal, has file tools, and is not under a
+/// launcher already. `CHOOK_LAUNCHER=never` keeps chook in one process
+/// (then `/add-dir` says how to start again instead); `always` makes a
+/// launcher also without a terminal (scripts, tests).
+fn relaunch_wanted(cli: &Cli, file: &FileConfig) -> bool {
+  let choice = std::env::var("CHOOK_LAUNCHER").unwrap_or_default();
+  let terminal =
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+  let wanted = match choice.as_str() {
+    "never" => false,
+    "always" => true,
+    _ => terminal,
+  };
+  // Under a launcher already (also a helper, which has none).
+  let launched = helpers::is_helper()
+    || std::env::var_os(chook_core::relaunch::RELAUNCH_ENV).is_some();
+  wanted
+    && !launched
+    && !cli.chat_only(file)
+    && !cli.list_models
+    && !cli.usage
+    && (cli.interactive || cli.prompt.is_empty())
 }
 
 /// `chook --resume` without a terminal: the saved conversations as plain
@@ -734,16 +832,30 @@ fn dim_note(text: &str) {
 /// folder, as plain text.
 fn print_permissions(cli: &Cli) -> Result<ExitCode> {
   let file = config::load_file_config()?;
-  let root = cli.root_dir()?;
-  let root = chook_core::paths::canonical(&root)
-    .with_context(|| format!("cannot use {} as the folder", root.display()))?;
+  let session = project_cmd::resolve(cli)?;
+  let root = session
+    .folders
+    .primary()
+    .map(|f| f.path.clone())
+    .context("the session has no folder")?;
   let user_path = config::config_path();
-  let s = settings::resolve(
+  let mut flags = cli.settings_flags();
+  flags.default_mode = session.project.as_ref().and_then(|p| p.mode);
+  let s = settings::resolve_folders(
     &file,
     user_path.as_deref(),
-    &root,
-    &cli.settings_flags(),
+    &session.folders.list,
+    &flags,
   )?;
+  if let Some(name) = &session.folders.project {
+    println!("project: {name}");
+  }
+  if session.folders.multi() {
+    println!("folders: {}", session.folders.summary());
+    for f in &session.folders.list {
+      println!("  {}: {}", f.name, f.path.display());
+    }
+  }
   let overrides = Overrides {
     provider: cli.provider.clone(),
     url: cli.url.clone(),
@@ -821,24 +933,45 @@ fn start_tools(
   model: &str,
   file: &FileConfig,
   piped: Option<&str>,
+  session: project_cmd::SessionFolders,
 ) -> Result<Agent> {
   // Only the Windows sandbox needs the piped input again.
   #[cfg(not(windows))]
   let _ = piped;
-  let root = cli.root_dir()?;
+  let folders = session.folders;
+  let root = folders
+    .primary()
+    .map(|f| f.path.clone())
+    .context("the session has no folder")?;
   let data = config::data_dir().context(
     "this system has no data folder for chook; the file tools need one for \
      their audit log",
   )?;
   let sandbox = Sandbox::new(&root, Access::ReadWrite)
+    .and_then(|s| s.with_folders(&folders.list))
     .with_context(|| format!("cannot use {} as the folder", root.display()))?;
   let root = sandbox.root().to_path_buf();
+  // The memory keeps a named project's knowledge under its name.
+  if let Some(name) = &folders.project {
+    chook_core::projects::register_named(&root, name);
+  } else if helpers::is_helper()
+    && let Some(name) = std::env::var_os(chook_core::projects::PROJECT_ENV)
+    && let Some(primary) =
+      std::env::var_os(chook_core::memory::session::PROJECT_ENV)
+  {
+    chook_core::projects::register_named(
+      std::path::Path::new(&primary),
+      &name.to_string_lossy(),
+    );
+  }
   let user_path = config::config_path();
-  let settings = settings::resolve(
+  let mut flags = cli.settings_flags();
+  flags.default_mode = session.project.as_ref().and_then(|p| p.mode);
+  let settings = settings::resolve_folders(
     file,
     user_path.as_deref(),
-    &root,
-    &cli.settings_flags(),
+    &folders.list,
+    &flags,
   )?;
   // Windows: this process is about to start the sandboxed copy of
   // itself, which says all of this itself (see the lock below).
@@ -851,11 +984,11 @@ fn start_tools(
   let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
   let memory = SessionMemory::open(&settings.memory, &root, &cwd, &data);
   let user_dir = chook_core::memory::instructions::user_dir();
-  let live = instruction_files::Live::load(
+  let live = instruction_files::Live::load_folders(
     settings.memory.instructions,
     user_dir.as_deref(),
     &settings.memory.sources,
-    &root,
+    &folders.list,
     &cwd,
   );
   // chook's own files: the config (rules), stored keys, the data folder
@@ -864,6 +997,7 @@ fn start_tools(
   let mut protected = vec![data.clone()];
   protected.extend(user_path.clone());
   protected.extend(keystore::default_dir());
+  protected.extend(chook_core::projects::projects_dir());
   protected.extend(memory.dir.clone());
   let sandbox = sandbox
     .with_extra(&settings.extra_read, &settings.extra_write)
@@ -882,6 +1016,12 @@ fn start_tools(
     model: model.to_string(),
     memory_dir: memory.dir.clone(),
     workspace: settings.workspace.clone(),
+    folders: folders.clone(),
+    order: session
+      .project
+      .as_ref()
+      .map(|p| p.order.clone())
+      .unwrap_or_default(),
   });
   let (supervisor, helpers_error) =
     if !helpers::is_helper() && (lock_planned || helper_setup.is_ok()) {
@@ -924,7 +1064,7 @@ fn start_tools(
   #[cfg(not(windows))]
   let run = chook_core::run::start(
     &settings,
-    &root,
+    &sandbox,
     &protected,
     provider_ports.clone(),
   );
@@ -932,7 +1072,7 @@ fn start_tools(
   let run_setup = (warden && settings.kernel_sandbox()).then(|| {
     chook_core::run::prepare(
       &settings,
-      &root,
+      &sandbox,
       &protected,
       provider_ports.clone(),
     )
@@ -964,7 +1104,7 @@ fn start_tools(
       } else {
         (Vec::new(), memory.dir.iter().cloned().collect())
       };
-    let rules = lockdown::Rules::for_session(&root, &data)
+    let rules = lockdown::Rules::for_folders(&folders.list, &data)
       .with_extra(&settings.extra_read, &settings.extra_write)
       .with_extra(&memory_ro, &memory_rw)
       .with_connect(ports.clone());
@@ -1019,7 +1159,7 @@ fn start_tools(
   };
   #[cfg(windows)]
   let run =
-    chook_core::run::start(&settings, &root, &protected, provider_ports);
+    chook_core::run::start(&settings, &sandbox, &protected, provider_ports);
   // The user's own instruction file: under the lock only the supervisor
   // can reach it.
   let global = if helpers::is_helper() {
@@ -1065,6 +1205,7 @@ fn start_tools(
     )
     .with_memory(memory)
     .with_instructions(editor)
+    .with_folders(folders)
     .with_run(run),
   )
 }
@@ -1111,9 +1252,13 @@ fn carry(
   if let Some(dir) = config_path.as_ref().and_then(|p| p.parent()) {
     seal.push(Seal::file(dir.join("config.toml")));
     seal.push(Seal::folder(dir.join("keys")));
-    for (path, folder) in
-      [(dir.join("themes"), true), (dir.join("CHOOK.md"), false)]
-    {
+    // The project definitions stay readable but not writable: they
+    // decide what the next session may reach.
+    for (path, folder) in [
+      (dir.join("themes"), true),
+      (dir.join("CHOOK.md"), false),
+      (dir.join(chook_core::projects::DIR), true),
+    ] {
       read_only.push(path.clone());
       seal.push(Seal { path, folder });
     }

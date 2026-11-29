@@ -85,10 +85,21 @@ pub struct Prepared {
 /// the provider. The error says why there are no commands.
 pub fn prepare(
   settings: &crate::settings::Settings,
-  root: &std::path::Path,
+  sandbox: &crate::sandbox::Sandbox,
   protected: &[PathBuf],
   provider_ports: Vec<u16>,
 ) -> Result<Prepared, String> {
+  let root = sandbox.root();
+  let folders: Vec<(PathBuf, bool)> = if sandbox.multi() {
+    sandbox
+      .members()
+      .iter()
+      .map(|m| (m.path.clone(), m.writable))
+      .collect()
+  } else {
+    vec![(root.to_path_buf(), !sandbox.root_read_only())]
+  };
+  let (first, rest) = folders.split_first().expect("a folder");
   if !settings.run.enabled {
     return Err(
       settings
@@ -100,7 +111,9 @@ pub fn prepare(
   }
   let canonical = |p: &PathBuf| crate::paths::canonical(p).unwrap_or(p.clone());
   let mut inputs = plan::Inputs {
-    root: root.to_path_buf(),
+    root: first.0.clone(),
+    root_read_only: !first.1,
+    folders: rest.to_vec(),
     extra_read: settings.extra_read.clone(),
     extra_write: settings.extra_write.clone(),
     run_read: settings.run.read.clone(),
@@ -120,7 +133,7 @@ pub fn prepare(
   }
   inputs.temp = plan::make_temp()
     .map_err(|e| format!("cannot make a temporary folder: {e}"))?;
-  let mut roots = vec![root.to_path_buf()];
+  let mut roots = sandbox.project_paths();
   roots.extend(settings.extra_write.iter().cloned());
   roots.extend(settings.extra_read.iter().cloned());
   roots.extend(settings.run.write.iter().cloned());
@@ -136,7 +149,7 @@ pub fn prepare(
 /// the AppContainer this takes the runner the warden started.
 pub fn start(
   settings: &crate::settings::Settings,
-  root: &std::path::Path,
+  sandbox: &crate::sandbox::Sandbox,
   protected: &[PathBuf],
   provider_ports: Vec<u16>,
 ) -> Result<RunTools, String> {
@@ -153,7 +166,7 @@ pub fn start(
     }
     let (stdin, stdout, report) = crate::appcontainer::take_runner()
       .ok_or_else(|| "the sandbox started no command runner".to_string())??;
-    let mut roots = vec![root.to_path_buf()];
+    let mut roots = sandbox.project_paths();
     roots.extend(settings.extra_write.iter().cloned());
     roots.extend(settings.extra_read.iter().cloned());
     roots.extend(settings.run.write.iter().cloned());
@@ -163,7 +176,7 @@ pub fn start(
       roots,
     });
   }
-  let prepared = prepare(settings, root, protected, provider_ports)?;
+  let prepared = prepare(settings, sandbox, protected, provider_ports)?;
   let commands = match std::env::current_exe() {
     Ok(exe) => commands::spawn(&exe, &[runner::ARG], &prepared.setup),
     Err(e) => Err(anyhow::anyhow!("cannot find chook itself: {e}")),

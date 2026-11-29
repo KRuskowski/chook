@@ -344,18 +344,17 @@ mod windows {
       std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let ps = "powershell -NoProfile -NonInteractive -Command";
+    // curl.exe comes with Windows 10 and 11.
     let (_, out) = w.output(&format!(
-      "{ps} \"try {{ (New-Object Net.Sockets.TcpClient).Connect('127.0.0.1', \
-       {port}); 'LOCAL-OK' }} catch {{ 'local refused' }}; try {{ (New-Object \
-       Net.Sockets.TcpClient).Connect('1.1.1.1', 443); 'NET-OK' }} catch {{ \
-       'net refused' }}\""
+      "curl.exe -s -m 5 http://127.0.0.1:{port}/ >nul 2>&1 && echo LOCAL-OK& \
+       curl.exe -s -m 5 -o nul https://1.1.1.1/ && echo NET-OK& echo \
+       CURL-RAN"
     ))?;
     std::thread::sleep(Duration::from_millis(200));
     ensure!(!out.contains("LOCAL-OK"), "reached a local listener: {out}");
     ensure!(listener.accept().is_err(), "a connection came in: {out}");
     ensure!(!out.contains("NET-OK"), "reached the Internet: {out}");
-    ensure!(out.contains("refused"), "powershell did not run: {out}");
+    ensure!(out.contains("CURL-RAN"), "the command did not run: {out}");
     Ok(())
   }
 

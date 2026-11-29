@@ -475,6 +475,55 @@ pub fn repo_set(
   Ok(ordered)
 }
 
+/// The repositories of a project with several folders (see
+/// [`crate::projects`]): every folder that is the top of a git
+/// repository, named like the folder (as a workspace name: lower case),
+/// in the folders' order with the names in `order` first. Folders that
+/// are no repository are left out: helpers work in clones.
+pub fn folder_repos(
+  folders: &[crate::projects::Folder],
+  order: &[String],
+) -> Result<Vec<RepoSpec>> {
+  let mut repos: Vec<(String, RepoSpec)> = Vec::new();
+  for f in folders {
+    if !f.path.join(".git").exists() {
+      continue;
+    }
+    let name = slug(&f.name, MAX_NAME / 2);
+    validate_name(&name).with_context(|| {
+      format!("no usable repository name for the folder `{}`", f.name)
+    })?;
+    if let Some((other, _)) = repos.iter().find(|(_, r)| r.name == name) {
+      bail!(
+        "the folders `{other}` and `{}` would both be called `{name}` in a \
+         helper's workspace; rename one of them in the project",
+        f.name
+      );
+    }
+    repos.push((
+      f.name.clone(),
+      RepoSpec {
+        name,
+        path: f.path.clone(),
+      },
+    ));
+  }
+  if repos.is_empty() {
+    bail!(
+      "none of the project's folders is the top of a git repository \
+       (helpers work in git clones)"
+    );
+  }
+  let mut ordered = Vec::new();
+  for name in order {
+    if let Some(i) = repos.iter().position(|(folder, _)| folder == name) {
+      ordered.push(repos.remove(i).1);
+    }
+  }
+  ordered.extend(repos.into_iter().map(|(_, r)| r));
+  Ok(ordered)
+}
+
 /// Where an entry of `[workspace] repos` points: `.`, a relative folder
 /// below the root without `..`, or `../<name>` next to the root.
 fn repo_entry(root: &Path, entry: &str) -> Result<PathBuf> {
@@ -519,6 +568,10 @@ pub struct Workspaces {
   pub dir: PathBuf,
   /// The project's repositories, in merge order (see [`repo_set`]).
   pub repos: Vec<RepoSpec>,
+  /// One folder per repository in a workspace even when the project is
+  /// one repository: the layout of a multi-root project, whose paths
+  /// start with the folder's name (see [`folder_repos`]).
+  pub per_repo: bool,
 }
 
 impl Workspaces {
@@ -584,13 +637,21 @@ impl Workspaces {
       root,
       dir,
       repos: checked,
+      per_repo: false,
     })
   }
 
-  /// True when new workspaces get several clones (the project is not
-  /// exactly one repository at its root).
+  /// Gives every repository its own folder in a workspace, also when
+  /// there is only one (see [`Workspaces::per_repo`]).
+  pub fn with_folder_per_repo(mut self, on: bool) -> Workspaces {
+    self.per_repo = on;
+    self
+  }
+
+  /// True when new workspaces get a folder per clone (the project is not
+  /// exactly one repository at its root, or it has several folders).
   pub fn multi(&self) -> bool {
-    !(self.repos.len() == 1 && self.repos[0].path == self.root)
+    self.per_repo || !(self.repos.len() == 1 && self.repos[0].path == self.root)
   }
 
   /// The configured repository named `name`.
@@ -2625,6 +2686,85 @@ mod multi_tests {
     tgit(&m.root.join("web"), &["commit", "-q", "-m", "user"]);
     let web = meta.repos[1].clone();
     assert_eq!(m.ws.ahead_behind(&meta, &web), (Some(1), Some(1)));
+  }
+
+  #[test]
+  fn the_repositories_of_a_projects_folders_share_one_workspace() {
+    use crate::projects::{Folder, FolderAccess};
+    // Two repositories in unrelated places and a folder of notes.
+    let tmp = tempfile::tempdir().unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
+    repo(
+      &base.join("src/backend"),
+      "lib.rs",
+      "pub fn price() -> u32 { 1 }\n",
+    );
+    repo(&base.join("www/site"), "index.html", "<p>price</p>\n");
+    std::fs::create_dir_all(base.join("notes")).unwrap();
+    let folder = |name: &str, rel: &str| Folder {
+      name: name.into(),
+      path: base.join(rel),
+      access: FolderAccess::Write,
+    };
+    let folders = [
+      folder("notes", "notes"),
+      folder("API", "src/backend"),
+      folder("web", "www/site"),
+    ];
+    let names = |r: &[RepoSpec]| -> Vec<String> {
+      r.iter().map(|r| r.name.clone()).collect()
+    };
+    let repos = folder_repos(&folders, &[]).unwrap();
+    assert_eq!(names(&repos), ["api", "web"]);
+    assert_eq!(repos[0].path, base.join("src/backend"));
+    let ordered = folder_repos(&folders, &["web".into()]).unwrap();
+    assert_eq!(names(&ordered), ["web", "api"]);
+    assert!(
+      folder_repos(&folders[..1], &[])
+        .unwrap_err()
+        .to_string()
+        .contains("none of the project's folders")
+    );
+    // The workspace has a folder per repository, even for one, so that
+    // the helper's paths start with the folder's name as the parent's do.
+    let ws =
+      Workspaces::open_with(&base.join("notes"), &base.join("ws"), repos)
+        .unwrap()
+        .with_folder_per_repo(true);
+    assert!(ws.multi());
+    let mut meta = ws.create("Show the price", Some("price")).unwrap();
+    meta.model = Some("m".into());
+    let folder = ws.path(&meta.name).unwrap();
+    assert_eq!(ws.helper_root(&meta).unwrap(), folder);
+    for r in ["api", "web"] {
+      assert!(folder.join(r).join(".git").is_dir(), "{r}");
+    }
+    std::fs::write(folder.join("api/lib.rs"), "pub fn price() -> u32 { 2 }\n")
+      .unwrap();
+    std::fs::write(folder.join("web/index.html"), "<p>2</p>\n").unwrap();
+    assert!(ws.commit_changes(&meta, "price").unwrap());
+    assert_eq!(
+      ws.diff(&meta).unwrap().files,
+      ["api/lib.rs", "web/index.html"]
+    );
+    let merged = ws.merge(&meta).unwrap();
+    assert_eq!(merged.repos.len(), 2);
+    assert_eq!(
+      std::fs::read_to_string(base.join("src/backend/lib.rs")).unwrap(),
+      "pub fn price() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+      std::fs::read_to_string(base.join("www/site/index.html")).unwrap(),
+      "<p>2</p>\n"
+    );
+    // One repository among the folders still gets its own folder.
+    let one = folder_repos(&folders[..2], &[]).unwrap();
+    let ws = Workspaces::open_with(&base.join("notes"), &base.join("ws2"), one)
+      .unwrap()
+      .with_folder_per_repo(true);
+    let meta = ws.create("x", Some("one")).unwrap();
+    assert!(meta.multi());
+    assert!(ws.path(&meta.name).unwrap().join("api/.git").is_dir());
   }
 
   #[test]

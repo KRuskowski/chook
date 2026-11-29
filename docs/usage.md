@@ -123,7 +123,7 @@ chook --mode ask "tidy up the README"
 chook --chat "just a question"
 ```
 
-The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
+The model gets tools to list, read and search files and to write and edit them, all inside the current folder (or `--root DIR`, or the folders of a project: `-P NAME`, `--add-dir DIR`, see [projects.md](projects.md)). Paths outside it, `.git/`, files that look like secrets and chook's own settings are refused. How much it may do without asking is the *mode*, shown in the status line and switched with Shift+Tab, `/mode` or `--mode`:
 
 | Mode | What the model may do |
 |------|-----------------------|

@@ -55,7 +55,7 @@
 //!    calls never fail because the audit log cannot be written.
 //!
 //! Nothing here panics on model input: every problem becomes a readable
-//! message for the model. There is deliberately no tool that runs commands.
+//! message for the model. Commands are not run here: see [`crate::run`].
 
 #![allow(dead_code)]
 
@@ -583,14 +583,34 @@ fn list_files(
   let mut lines = Vec::new();
   let mut total = 0usize;
   let mut hidden = 0usize;
-  for entry in walk(&sb.base_of(&target.abs), &target.abs, recursive) {
+  let entries = if target.top {
+    // The folders of the project, each followed by its content.
+    let mut all = Vec::new();
+    for m in sb.members() {
+      all.push(WalkEntry {
+        path: m.path.clone(),
+        kind: Kind::Dir,
+      });
+      if recursive {
+        all.extend(walk(&m.path, &m.path, true));
+      }
+    }
+    all
+  } else {
+    walk(&sb.base_of(&target.abs), &target.abs, recursive)
+  };
+  for entry in entries {
     let rel = sb.display_of(&entry.path);
     if sb.visible(&entry.path, &rel) == Visibility::Hidden {
       hidden += 1;
       continue;
     }
     if let Some(glob) = &glob {
-      let below = rel_of(&target.abs, &entry.path);
+      let below = if target.top {
+        rel.clone()
+      } else {
+        rel_of(&target.abs, &entry.path)
+      };
       if entry.kind == Kind::Dir || !glob_matches(glob, &below) {
         continue;
       }
@@ -628,6 +648,20 @@ fn list_files(
       "\n[{hidden} entries are not shown: the user's permission rules keep \
        them from you.]"
     ));
+  }
+  if target.top && glob.is_none() {
+    let read_only: Vec<&str> = sb
+      .members()
+      .iter()
+      .filter(|m| !m.writable)
+      .map(|m| m.name.as_str())
+      .collect();
+    if !read_only.is_empty() {
+      text.push_str(&format!(
+        "\n[Read-only folders (no changes possible): {}]",
+        read_only.join(", ")
+      ));
+    }
   }
   Ok((target.rel, text))
 }
@@ -893,8 +927,14 @@ fn search(
     .map_err(|e| ToolError::new(format!("Invalid regular expression: {e}")))?;
   let glob = args.glob.as_deref().map(compile_glob).transpose()?;
   let target = sb.resolve(args.path.as_deref().unwrap_or("."), Intent::List)?;
-  let files: Vec<PathBuf> = if target.meta.as_ref().is_some_and(|m| m.is_file())
-  {
+  let files: Vec<PathBuf> = if target.top {
+    sb.members()
+      .iter()
+      .flat_map(|m| walk(&m.path, &m.path, true))
+      .filter(|e| e.kind == Kind::File)
+      .map(|e| e.path)
+      .collect()
+  } else if target.meta.as_ref().is_some_and(|m| m.is_file()) {
     // A single file named explicitly gets the full read checks.
     let checked = sb.resolve(&target.rel, Intent::Read)?;
     vec![checked.abs]
@@ -915,8 +955,13 @@ fn search(
   let mut truncated = false;
   'files: for path in &files {
     let rel = sb.display_of(path);
+    let below = if target.top {
+      rel.clone()
+    } else {
+      rel_of(&target.abs, path)
+    };
     if let Some(glob) = &glob
-      && !glob_matches(glob, &rel_of(&target.abs, path))
+      && !glob_matches(glob, &below)
     {
       continue;
     }

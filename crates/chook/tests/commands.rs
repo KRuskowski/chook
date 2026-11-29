@@ -64,6 +64,7 @@ fn main() -> ExitCode {
     ("a timeout kills the whole tree", timeout_kills_tree),
     ("stop kills the whole tree", stop_kills_tree),
     ("nothing outlives the session", nothing_outlives_session),
+    ("works in every folder of a project", every_folder),
     ("builds and tests a Rust project with cargo", cargo_builds),
   ];
   let mut failed = 0;
@@ -132,6 +133,8 @@ impl World {
       home.join(".config/chook"),
       base.join("data"),
       base.join("outside"),
+      base.join("api"),
+      base.join("notes"),
       temp.join("home"),
       temp.join("tmp"),
     ] {
@@ -146,6 +149,7 @@ impl World {
     write(base.join("data/audit.log"), "log")?;
     write(base.join("outside/notes.txt"), "outside")?;
     write(root.join("src/main.txt"), "inside")?;
+    write(base.join("notes/plan.txt"), "read only")?;
     // A repository, for the check of its `.git`.
     let _ = std::process::Command::new("git")
       .args(["init", "-q"])
@@ -163,13 +167,15 @@ impl World {
       protect_git: !unconfined,
       confine: !unconfined,
       home: Some(real_home.clone().unwrap_or(home.clone())),
+      // Two more folders of the project: one to change, one to read.
+      folders: vec![(base.join("api"), true), (base.join("notes"), false)],
       temp,
       ..Inputs::default()
     };
     let mut setup = plan::setup(&inputs);
     // The fake home's toolchain folders stand in for the real ones; the
     // real PATH is kept, with the system's programs.
-    setup.cwd_roots = vec![root.clone()];
+    setup.cwd_roots = vec![root.clone(), base.join("api"), base.join("notes")];
     let exe = Path::new(env!("CARGO_BIN_EXE_chook"));
     let commands = commands::spawn(exe, &["__runner"], &setup)
       .map_err(|e| format!("{e:#}"))?;
@@ -435,6 +441,46 @@ fn gone(marker: &str, limit: Duration) -> Check {
 
 fn marker(tag: u32) -> String {
   format!("{}.{tag}", 700 + std::process::id() % 200)
+}
+
+fn every_folder(w: &World) -> Check {
+  let api = w.base.join("api");
+  let notes = w.base.join("notes");
+  let id = w
+    .commands
+    .start(
+      "echo made > made.txt && pwd",
+      &api,
+      "api",
+      None,
+      false,
+      None,
+    )
+    .map_err(|e| format!("{e:#}"))?;
+  ensure!(w.commands.wait(id, Some(Duration::from_secs(20))), "no end");
+  let out = w
+    .commands
+    .info(id)
+    .map(|i| i.output.text())
+    .unwrap_or_default();
+  ensure!(
+    api.join("made.txt").exists(),
+    "could not write in api: {out}"
+  );
+  ensure!(out.contains(&*api.to_string_lossy()), "{out}");
+  let (_, out) = w.output(&format!(
+    "cat '{0}/plan.txt' && echo x >> '{0}/plan.txt'; echo y > '{0}/new.txt'; \
+     true",
+    notes.display()
+  ))?;
+  ensure!(out.contains("read only"), "could not read notes: {out}");
+  ensure!(
+    std::fs::read_to_string(notes.join("plan.txt")).unwrap_or_default()
+      == "read only",
+    "changed a read-only folder: {out}"
+  );
+  ensure!(!notes.join("new.txt").exists(), "wrote into notes: {out}");
+  Ok(())
 }
 
 fn cargo_builds(_: &World) -> Check {

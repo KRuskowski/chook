@@ -138,8 +138,13 @@ impl Shell {
 /// What the plan is made from.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs {
-  /// The project (canonical).
+  /// The project (canonical): its first folder.
   pub root: PathBuf,
+  /// The first folder may only be read.
+  pub root_read_only: bool,
+  /// The other folders of a project of several (canonical), and whether
+  /// they may be changed.
+  pub folders: Vec<(PathBuf, bool)>,
   /// `[sandbox] extra_read` and `extra_write` (canonical).
   pub extra_read: Vec<PathBuf>,
   pub extra_write: Vec<PathBuf>,
@@ -381,13 +386,25 @@ pub fn make_temp() -> std::io::Result<PathBuf> {
 
 /// Why commands cannot run with these inputs, if they cannot.
 pub fn refusal(inputs: &Inputs) -> Option<String> {
-  if let Some(what) = crate::settings::broad_root(&inputs.root) {
-    return Some(format!(
-      "the folder is {what}; commands would reach all of it (start chook \
-       in a project folder)"
-    ));
+  for (path, _) in inputs.all_folders() {
+    if let Some(what) = crate::settings::broad_root(&path) {
+      return Some(format!(
+        "the folder is {what}; commands would reach all of it (start chook \
+         in a project folder)"
+      ));
+    }
   }
   None
+}
+
+impl Inputs {
+  /// Every folder of the project with whether it may be changed, the
+  /// first folder first.
+  pub fn all_folders(&self) -> Vec<(PathBuf, bool)> {
+    let mut all = vec![(self.root.clone(), !self.root_read_only)];
+    all.extend(self.folders.iter().cloned());
+    all
+  }
 }
 
 /// The folders of the project commands may write: the project itself, or
@@ -432,22 +449,35 @@ pub fn setup(inputs: &Inputs) -> Setup {
       .filter(|p| p.exists())
       .collect()
   };
+  // Joined part by part, so that Windows gets its own separators.
   let in_home = |list: &[&str]| -> Vec<PathBuf> {
     home
       .map(|h| {
         list
           .iter()
-          .map(|rel| h.join(rel))
+          .map(|rel| rel.split('/').fold(h.to_path_buf(), |p, c| p.join(c)))
           .filter(|p| p.exists())
           .collect()
       })
       .unwrap_or_default()
   };
-  let (mut read_write, _) = project_grants(&inputs.root, &inputs.protected);
+  let mut read_write = Vec::new();
+  let mut exec = Vec::new();
+  let mut read_only_inside = Vec::new();
+  for (folder, writable) in inputs.all_folders() {
+    if writable {
+      read_write.extend(project_grants(&folder, &inputs.protected).0);
+      if inputs.protect_git {
+        read_only_inside.extend(git_dirs(&folder));
+      }
+    } else {
+      // A read-only folder: its programs may run, nothing changes.
+      exec.push(folder);
+    }
+  }
   read_write.extend(inputs.extra_write.iter().cloned());
   read_write.extend(inputs.run_write.iter().cloned());
   read_write.push(inputs.temp.clone());
-  let mut exec = Vec::new();
   let mut read_only = Vec::new();
   let mut devices = Vec::new();
   let mut write_files = Vec::new();
@@ -475,17 +505,19 @@ pub fn setup(inputs: &Inputs) -> Setup {
   exec.extend(inputs.run_read.iter().cloned());
   read_only.extend(inputs.extra_read.iter().cloned());
   // Nothing of chook's own, whatever the lists say.
+  let folders: Vec<PathBuf> =
+    inputs.all_folders().into_iter().map(|(p, _)| p).collect();
   let own = |p: &PathBuf| {
     inputs
       .protected
       .iter()
-      .any(|o| p.starts_with(o) || o.starts_with(p) && p != &inputs.root)
+      .any(|o| p.starts_with(o) || o.starts_with(p) && !folders.contains(p))
   };
   for list in [&mut exec, &mut read_only, &mut write_files] {
     list.retain(|p| !own(p));
   }
-  read_write.retain(|p| !own(p) || p == &inputs.root);
-  let mut cwd_roots = vec![inputs.root.clone()];
+  read_write.retain(|p| !own(p) || folders.contains(p));
+  let mut cwd_roots = folders.clone();
   cwd_roots.extend(inputs.extra_write.iter().cloned());
   cwd_roots.extend(inputs.extra_read.iter().cloned());
   cwd_roots.extend(inputs.run_write.iter().cloned());
@@ -493,11 +525,6 @@ pub fn setup(inputs: &Inputs) -> Setup {
     Network::None => NetSetup::None,
     Network::Provider => NetSetup::Ports(inputs.provider_ports.clone()),
     Network::Any => NetSetup::Any,
-  };
-  let read_only_inside = if inputs.protect_git {
-    git_dirs(&inputs.root)
-  } else {
-    Vec::new()
   };
   Setup {
     read_only_inside,

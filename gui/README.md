@@ -8,7 +8,7 @@ The animation is recorded from the app itself against a scripted chook (`scripts
 
 ## How it works
 
-chook-gui is a separate program. For each session (tab) it starts `chook serve --stdio` in that session's project folder and talks to it in JSON-RPC 2.0, one message per line (see [docs/protocol.md](../docs/protocol.md)). The engine locks itself into the folder with Landlock before it reads anything; chook-gui, which needs the GPU and the display and therefore cannot be locked, has no file tools at all. Everything that touches the project goes through the protocol. The only files chook-gui writes itself are in `chook-gui/` in the user's config folder (not chook's own config folder): `recent`, the recently opened folders, and `settings.toml`, its settings:
+chook-gui is a separate program. For each session (tab) it starts `chook serve --stdio` in that session's project folder and talks to it in JSON-RPC 2.0, one message per line (see [docs/protocol.md](../docs/protocol.md)). The engine locks itself into the folder with Landlock before it reads anything; chook-gui, which needs the GPU and the display and therefore cannot be locked, has no file tools at all. Everything that touches the project goes through the protocol. The only files chook-gui writes itself (project definitions are written by `chook project`) are in `chook-gui/` in the user's config folder (not chook's own config folder): `recent`, the recently opened folders, and `settings.toml`, its settings:
 
 ```toml
 tabs = "auto"        # the tab bar: "auto" (with several sessions), "always" or "never"
@@ -40,6 +40,7 @@ The session on show lives in the app's fields; the others are parked (`src/app/s
 | `src/rpc.rs` | The child process and its reader threads. |
 | `src/hub.rs` | One child process per session: starts and stops them, moves lines and requests (the window and the end-to-end tests use it). |
 | `src/start.rs` | Command line, finding `chook`, recent folders, the settings file. |
+| `src/projects.rs` | How a session's chook starts (folder, `-P`, `--add-dir`, a restart), the saved projects from `chook project list --json`, the `chook project` commands, path completion. |
 | `src/main.rs` | The window. |
 
 The reader thread calls a `Wake` callback after every line, which `main.rs` wires to gloomy's `GloomyApp::waker`: the window redraws only when something happens (a line from chook, input, an animation, the caret blinking) and sleeps otherwise. Animations ask for frames only while they move; the chick and the shimmer step a dozen times a second, so a running turn does not redraw at the display's full rate.
@@ -54,7 +55,9 @@ cargo build --release
 target/release/chook-gui ~/projects/myapp
 ```
 
-It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Options after `--` go to `chook serve` (of every session), for example `chook-gui ~/app -- --mode ask`. Without a folder it opens a start screen with a path field and the recent folders.
+It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Options after `--` go to `chook serve` (of every session), for example `chook-gui ~/app -- --mode ask`. Without a folder it opens a start screen with a path field, your saved projects and the recent folders.
+
+**Projects of several folders** ([docs/projects.md](../docs/projects.md)). The start page lists your saved projects (as `chook project list` knows them) above the recent folders; a click opens one (`chook serve -P NAME`). To make a new one, type a folder in the path field (<kbd>Tab</kbd> completes the path) and press "Add to project", repeat for each folder, mark the ones chook may only read, give the project a name and press Create: the app asks chook to save it (`chook project new`) and opens it. "Open without saving" opens the folders for this session only (`--add-dir`). In a session, the folder button in the header (with the number of folders) opens a list of the session's folders with their access and path; folders are added there (optionally read-only) and removed. chook's sandbox cannot widen while it runs, so the app then starts the tab's chook again with the new folders (`folders/add` answers with `CHOOK_RESTART`) and the conversation comes back; in a saved project the change is also saved to the project (`chook project add` or `rm`). The header shows the project's name and its folders. The app never writes a project file itself.
 
 **The sidebar** lists the session's agents (chook itself, then every helper) and the project's helper workspaces, those of earlier conversations too (done, merged, dropped). Each entry shows its state (pulsing while it works), its short name, what it does now, its tokens, cost and time, and a marker while it waits for an answer. A click shows it in the main view: a helper's conversation (watch it, talk to it), or a workspace's view with its repositories and changed files, whose message field gives a finished workspace its next task. Merge, resume, rename, cancel and drop are on the entry (rest the pointer on it, or right-click it) and in the view's header. The sidebar comes out by itself when the first helper starts.
 
@@ -98,6 +101,7 @@ How the binaries are built (`scripts/lib.sh`):
 | <kbd>Ctrl+M</kbd> | Model popover on the status line: ↑↓ model, ←→ effort, Enter applies; a click on a model takes it |
 | Click on effort, mode | The effort meter (click, drag or ←→; each change applies at once) or the modes (↑↓ Enter, or a click) open above the status line |
 | <kbd>Shift+Tab</kbd> | Next mode (chat, plan, ask, auto-edit, yolo) |
+| <kbd>Tab</kbd> on the start page | Completes the folder typed in the path field |
 | <kbd>Ctrl+O</kbd> / <kbd>Ctrl+N</kbd> | Saved conversations in a popover below the header (resume, rename) / new conversation |
 | <kbd>Ctrl+Shift+M</kbd> | Memory, in a panel beside the conversation: the remembered facts, one in full, forget it or keep it for the project or everywhere |
 | <kbd>Ctrl+Shift+I</kbd> | Instructions, in a panel beside the conversation: your `CHOOK.md`, the project's and the folders'; <kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+P</kbd> switches to the preview and back, <kbd>Esc</kbd> closes (unsaved text stays for next time) |
@@ -126,7 +130,7 @@ CI runs the same on Ubuntu 24.04 with Mesa's software Vulkan driver (`mesa-vulka
 
 - Model and transcript tests run scripted JSON-RPC lines through the state machine.
 - `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note, unless `CHOOK_GUI_REQUIRE_ADAPTER=1` is set (as in CI): then they fail. One of them checks pixel by pixel that the icons of the Send/Stop button and the header's buttons sit in their middle.
-- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval card with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and lists the workspaces (the test folder is no git repository, so it says why there are none). A second test opens two tabs, each with its own `chook serve` in its own folder, through the same hub the window uses: a question arrives in the tab that is not on show, its notification leads there, it is answered, and closing the tab ends its process.
+- `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval card with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and lists the workspaces (the test folder is no git repository, so it says why there are none). A second test opens two tabs, each with its own `chook serve` in its own folder, through the same hub the window uses: a question arrives in the tab that is not on show, its notification leads there, it is answered, and closing the tab ends its process. A third adds a read-only folder from the header's folder list after a turn: the hub starts chook again with `CHOOK_RESTART`, and the test checks that the conversation and the folders are there; then a new tab puts a project of two folders together on the start page, chook saves it, and the project opens.
 
 No test opens a window.
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -578,34 +578,6 @@ impl Commands {
       .expect("child")
       .as_ref()
       .map(Child::id)
-  }
-
-  /// The folder a command may start in: `cwd` (relative to `root`, or
-  /// absolute) resolved, which must lie in one of `roots`.
-  pub fn resolve_cwd(
-    root: &Path,
-    roots: &[PathBuf],
-    cwd: Option<&str>,
-  ) -> Result<PathBuf> {
-    let given = cwd.map(str::trim).filter(|c| !c.is_empty()).unwrap_or(".");
-    let path = Path::new(given);
-    let joined = if path.is_absolute() {
-      path.to_path_buf()
-    } else {
-      root.join(path)
-    };
-    let real = crate::paths::canonical(&joined)
-      .map_err(|e| anyhow!("the folder `{given}` cannot be used: {e}"))?;
-    if !real.is_dir() {
-      bail!("`{given}` is not a folder");
-    }
-    if !roots.iter().any(|r| real.starts_with(r)) {
-      bail!(
-        "`{given}` is outside the project folder; commands run only in the \
-         project (and the extra folders of the settings)"
-      );
-    }
-    Ok(real)
   }
 }
 
