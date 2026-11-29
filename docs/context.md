@@ -136,6 +136,26 @@ The questions that use the session's words but ask about something it never said
 
 The summary kept the details said in questions and answers; those only inside tool outputs are what the archive brings back. The 30 questions cost about $0.04 per row. A first run without telling the model plainly that the conversation, not the project, is where to look gave 22 and 23 of 30: it searched the project's files instead; the summary's first line and the tool's description now say so.
 
+### Over repeated compactions
+
+A really long session is compacted again and again, each new summary written from the previous one and the turns since. Measured on a second synthetic session: 60 turns with the same 30 details, then seven phases of 20 turns about other code (billing), the first three with two more details each. After the first phase and after each later one, chook compacted (Claude Haiku 5.5 writing the summary) and every detail planted in the summarized part was asked on its own (right / wrong / "don't know"; the model was asked to say so rather than guess):
+
+| compaction | details asked | summary (characters) | summary only | summary, tools and recall |
+| --- | --- | --- | --- | --- |
+| 1 | 30 | 4,039 | 21 / 0 / 9 | 29 / 0 / 1 |
+| 2 | 32 | 2,800 | 21 / 0 / 11 | 30 / 0 / 2 |
+| 3 | 34 | 3,002 | 23 / 0 / 11 | 33 / 0 / 1 |
+| 4 | 36 | 3,323 | 24 / 0 / 12 | 34 / 0 / 2 |
+| 5 | 36 | 3,349 | 24 / 0 / 12 | 35 / 0 / 1 |
+| 6 | 36 | 4,062 | 24 / 0 / 12 | 34 / 0 / 2 |
+| 7 | 36 | 4,321 | 24 / 0 / 12 | 34 / 0 / 2 |
+| 8 | 36 | 4,250 | 24 / 0 / 12 | 34 / 0 / 2 |
+
+- With the summary alone, a third of the details is gone: 9 at the first compaction (mostly those that were only a line inside a tool output, which the summary cannot keep), 2 more at the second, 1 at the fourth, then none. The summary stays about the same size (3 to 4 thousand characters) instead of growing or shrinking away, and what it keeps it keeps exactly: the summaries never carried a detail with a changed value, and no answer was confidently wrong. Lost details were dropped whole, and the model said it did not know.
+- With the archive, 34 of 36 are answered after eight compactions, as after the first. The two it misses are asked in words the session does not use ("licence" for `LICENSE_SERVER`, "schema version" for `schema_version = 41` among many lines with "schema").
+- The archive itself does not get worse as it grows: after each compaction, the right message for every detail planted so far was among the first five search results (36 of 36 at the end, with 2,082 passages from eight compactions), and first for 34 of 36. That part needs no model; it is `measure_repeated_compactions` in `crates/chook-core/src/context/tests.rs`.
+- The live part is `scripts/measure/compaction-decay.py`; this run cost $0.71. It was run with chook's own config file, so automatic recall could not be switched off separately; tools without recall were measured once, in the table above (26 of 30).
+
 ## Later: across conversations
 
 The archive is built so that it can grow beyond one conversation: a project-wide "conversation history" that past sessions are searched in, opt-in, would be one more archive whose passages also name their conversation, searched the same way. It is not there yet.

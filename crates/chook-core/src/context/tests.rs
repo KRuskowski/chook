@@ -1209,3 +1209,314 @@ fn measure_long_session() {
     );
   }
 }
+
+/// Six details planted after the first compaction (two in each of the
+/// first three later phases), as [`PLANTED`].
+const LATER: &[(char, &str, &str, &str)] = &[
+  (
+    'u',
+    "The nightly backup runs at 02:40 UTC.",
+    "When does the nightly backup run?",
+    "02:40",
+  ),
+  (
+    't',
+    "MAX_BATCH_ROWS = 2500",
+    "What is MAX_BATCH_ROWS set to?",
+    "2500",
+  ),
+  (
+    'a',
+    "We switched the CSV import to the csv-async crate.",
+    "Which crate does the CSV import use now?",
+    "csv-async",
+  ),
+  (
+    'u',
+    "Invoices must be archived for 11 years here.",
+    "For how many years must invoices be archived?",
+    "11",
+  ),
+  (
+    't',
+    "region = \"eu-central-2\"",
+    "Which cloud region is configured?",
+    "eu-central-2",
+  ),
+  (
+    'a',
+    "The refund bug was an off-by-one in src/refund/split.rs.",
+    "In which file was the refund bug?",
+    "split.rs",
+  ),
+];
+
+/// A word or two that names what each planted detail is about (for
+/// telling whether a summary mentions it without its value): the 30 of
+/// [`PLANTED`], then the 6 of [`LATER`].
+const SUBJECTS: &[&str] = &[
+  "staging",
+  "RETRY_LIMIT",
+  "parse_header",
+  "unwrap",
+  "timeout",
+  "rocksdb",
+  "release branch",
+  "billing",
+  "sync_window",
+  "customer id",
+  "upload",
+  "leak",
+  "button",
+  "licen",
+  "feature flag",
+  "target-cpu",
+  "schema",
+  "Python",
+  "demo",
+  "SHARD_COUNT",
+  "crash",
+  "commit message",
+  "libpng",
+  "reports",
+  "test account",
+  "worker_threads",
+  "chrono",
+  "rotat",
+  "retention",
+  "slow query",
+  "backup",
+  "MAX_BATCH_ROWS",
+  "CSV",
+  "nvoice",
+  "region",
+  "refund",
+];
+
+/// `n` turns of an agent session added to `conv`, numbered from `first`:
+/// each a question about a file built from `words`, the call reading it
+/// (40 to 300 lines of code) and the answer. `plants` are (turn offset,
+/// where, sentence); returns the message number of each.
+fn add_turns(
+  conv: &mut Conversation,
+  seed: &mut u64,
+  words: &[&str],
+  first: usize,
+  n: usize,
+  plants: &[(usize, char, &str)],
+) -> Vec<usize> {
+  let mut next = |m: u64| {
+    *seed = seed
+      .wrapping_mul(6364136223846793005)
+      .wrapping_add(1442695040888963407);
+    (*seed >> 33) % m
+  };
+  let mut where_ = vec![0; plants.len()];
+  for k in 0..n {
+    let t = first + k;
+    let here: Vec<usize> =
+      (0..plants.len()).filter(|&i| plants[i].0 == k).collect();
+    let planted =
+      |kind: char| here.iter().copied().find(|&i| plants[i].1 == kind);
+    let a = words[next(words.len() as u64) as usize];
+    let b = words[next(words.len() as u64) as usize];
+    let file = format!("src/{a}/{b}_{t}.rs");
+    let mut question =
+      format!("Step {t}: look at {file} and check the {b} handling.");
+    if let Some(i) = planted('u') {
+      question.push(' ');
+      question.push_str(plants[i].2);
+      where_[i] = conv.messages.len() + 1;
+    }
+    conv.messages.push(Entry::user(question));
+    let id = format!("call{t}");
+    conv
+      .messages
+      .push(Entry::tool_calls("", MODEL, vec![call(&id, &file)]));
+    let lines = 40 + next(260) as usize;
+    let plant_at = next(lines as u64) as usize;
+    let mut output = String::new();
+    for l in 0..lines {
+      if l == plant_at
+        && let Some(i) = planted('t')
+      {
+        output.push_str(plants[i].2);
+        output.push('\n');
+        where_[i] = conv.messages.len() + 1;
+      }
+      output.push_str(&format!(
+        "    let {a}_{l} = {b}::step({l}, {}); // {b} {a}\n",
+        next(1000)
+      ));
+    }
+    conv.messages.push(Entry::tool_result(&id, output));
+    let mut answer =
+      format!("{file} handles the {b} correctly; the {a} path is covered.");
+    if let Some(i) = planted('a') {
+      answer.push(' ');
+      answer.push_str(plants[i].2);
+      where_[i] = conv.messages.len() + 1;
+    }
+    conv.messages.push(Entry::assistant(answer, MODEL, false));
+  }
+  where_
+}
+
+/// Turns of the first phase and of each later one.
+const FIRST_PHASE: usize = 60;
+const LATER_PHASE: usize = 20;
+
+/// A session for repeated compactions: a first phase of 60 turns with the
+/// 30 details of [`PLANTED`], then `later` phases of 20 turns about other
+/// things (billing code), the first three with two details of [`LATER`]
+/// each. Returns the first phase as a conversation, the later phases'
+/// messages, and for each detail (PLANTED, then LATER) its message
+/// number in the whole session and its phase.
+fn phased_session(
+  later: usize,
+) -> (Conversation, Vec<Vec<Entry>>, Vec<(usize, usize)>) {
+  let mut seed: u64 = 0xdeca7;
+  let code = [
+    "parser", "cache", "worker", "frame", "queue", "config", "router", "token",
+    "buffer", "schema", "index", "client", "batch", "stream",
+  ];
+  let billing = [
+    "invoice",
+    "ledger",
+    "payment",
+    "customer",
+    "order",
+    "receipt",
+    "tax",
+    "export",
+    "account",
+    "statement",
+  ];
+  let mut conv = Conversation::new("mock", MODEL, None);
+  let plants: Vec<(usize, char, &str)> = PLANTED
+    .iter()
+    .enumerate()
+    .map(|(i, p)| (i * 55 / PLANTED.len(), p.0, p.1))
+    .collect();
+  let mut facts: Vec<(usize, usize)> =
+    add_turns(&mut conv, &mut seed, &code, 0, FIRST_PHASE, &plants)
+      .into_iter()
+      .map(|n| (n, 0))
+      .collect();
+  let mut phases = Vec::new();
+  let mut whole = conv.clone();
+  for p in 1..=later {
+    let plants: Vec<(usize, char, &str)> = LATER
+      .iter()
+      .enumerate()
+      .filter(|(i, _)| i / 2 + 1 == p)
+      .map(|(i, f)| (3 + (i % 2) * 6, f.0, f.1))
+      .collect();
+    let before = whole.messages.len();
+    let first = FIRST_PHASE + (p - 1) * LATER_PHASE;
+    let found =
+      add_turns(&mut whole, &mut seed, &billing, first, LATER_PHASE, &plants);
+    facts.extend(found.into_iter().map(|n| (n, p)));
+    phases.push(whole.messages[before..].to_vec());
+  }
+  (conv, phases, facts)
+}
+
+/// The archive across repeated compactions: the phased session compacted
+/// after its first phase and after each later one (as chook would: the
+/// outputs of all but the last questions cut down, a summary up to the
+/// last two questions), the left-out messages archived each time. After
+/// each compaction it measures, for every detail planted so far, whether
+/// the archive brings back the right message first and among the first
+/// five, and how big the archive and the request are. No model. With
+/// CHOOK_TEST_WRITE_PHASES set to a folder, it writes the session for the
+/// live run (scripts/measure/compaction-decay.py): the first phase as a
+/// saved conversation, the later phases, and the questions.
+#[test]
+#[ignore = "a measurement; prints numbers"]
+fn measure_repeated_compactions() {
+  let cycles = 8;
+  let (first, phases, facts) = phased_session(cycles - 1);
+  let questions: Vec<(&str, &str)> =
+    PLANTED.iter().chain(LATER).map(|f| (f.2, f.3)).collect();
+  if let Some(dir) = std::env::var_os("CHOOK_TEST_WRITE_PHASES") {
+    let dir = PathBuf::from(dir);
+    let mut saved = first.clone();
+    Store::new(&dir).save(&mut saved).unwrap();
+    std::fs::write(
+      dir.join("phases.json"),
+      serde_json::to_string(&phases).unwrap(),
+    )
+    .unwrap();
+    let list: Vec<Value> = questions
+      .iter()
+      .zip(&facts)
+      .zip(SUBJECTS)
+      .map(|(((q, a), (n, phase)), subject)| {
+        json!({"question": q, "answer": a, "subject": subject,
+               "message": n, "phase": phase})
+      })
+      .collect();
+    std::fs::write(
+      dir.join("questions.json"),
+      serde_json::to_string_pretty(&list).unwrap(),
+    )
+    .unwrap();
+    println!("wrote {}", saved.id.unwrap());
+  }
+  let s = Settings::default();
+  let tmp = TempDir::new();
+  let archive = Archive::open(&tmp.0.join("d.archive"), None).unwrap();
+  let mut conv = first;
+  println!("cycle | messages | before | after | passages | facts | @1 | @5");
+  for cycle in 1..=cycles {
+    if cycle > 1 {
+      conv.messages.extend(phases[cycle - 2].iter().cloned());
+    }
+    let before = conversation_tokens(&conv, MODEL);
+    let prev = conv.compaction().map(|c| c.upto).unwrap_or(0);
+    let q = questions_of(&conv);
+    let upto = q[q.len() - s.keep_turns];
+    let elided: Vec<usize> =
+      elidable(&conv, MODEL, s.elide_after, s.elide_min_tokens)
+        .into_iter()
+        .filter(|&i| i >= upto)
+        .collect();
+    let which: Vec<usize> = (prev..upto).collect();
+    archive.index(&conv, &which).unwrap();
+    conv.compactions.push(Compaction {
+      upto,
+      at: conv.messages.len(),
+      summary: Some("## Goals\n- review the code\n".repeat(30)),
+      elided,
+      reason: CompactReason::Auto,
+      created: Local::now(),
+      model: None,
+      focus: None,
+      tokens_before: before,
+      tokens_after: 0,
+      archived: true,
+    });
+    let after = conversation_tokens(&conv, MODEL);
+    let asked: Vec<usize> = (0..facts.len())
+      .filter(|&i| facts[i].0 > 0 && facts[i].0 <= upto)
+      .collect();
+    let (mut at1, mut at5) = (0, 0);
+    for &i in &asked {
+      let found = archive.search(&conv, questions[i].0, 5).unwrap();
+      let rank = found.iter().position(|p| p.message == facts[i].0);
+      at1 += usize::from(rank == Some(0));
+      at5 += usize::from(rank.is_some());
+    }
+    println!(
+      "{cycle} | {} | {before} | {after} | {} | {} | {at1} | {at5}",
+      conv.messages.len(),
+      archive.len(),
+      asked.len()
+    );
+  }
+}
+
+fn questions_of(conv: &Conversation) -> Vec<usize> {
+  questions(&conv.messages)
+}
