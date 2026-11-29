@@ -122,6 +122,9 @@ fn run_child(role: &str, base: &Path) -> Result<std::process::Child, String> {
   Command::new(exe)
     .env(ROLE_ENV, role)
     .env(BASE_ENV, base)
+    // Locked children keep their temporary folder in the throwaway data
+    // folder; one in $XDG_RUNTIME_DIR they could empty but not remove.
+    .env_remove("XDG_RUNTIME_DIR")
     .spawn()
     .map_err(|e| format!("cannot start the {role} child: {e}"))
 }

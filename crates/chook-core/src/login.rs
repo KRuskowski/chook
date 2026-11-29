@@ -867,6 +867,7 @@ pub fn watch_ctrl_c(exit: bool) -> tokio::task::JoinHandle<()> {
       hidden::restore();
       if exit {
         eprintln!();
+        crate::scratch::cleanup();
         std::process::exit(130);
       }
       eprintln!();

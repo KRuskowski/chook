@@ -359,77 +359,13 @@ pub fn secret_name(name: &str) -> bool {
     .any(|w| upper.contains(w))
 }
 
-/// The prefix of the sessions' temporary folders.
-const TEMP_PREFIX: &str = "chook-run-";
-
-/// Removes the temporary folders of sessions that have ended. The runner
-/// empties its own when it ends, but cannot remove the folder itself (its
-/// sandbox has no right to change the folder above it), so the next
-/// session does that, before its own lock: only empty folders, or those
-/// of a process that no longer runs (Unix).
-pub fn clean_temp(dir: &Path) {
-  let Ok(entries) = std::fs::read_dir(dir) else {
-    return;
-  };
-  for entry in entries.flatten() {
-    let name = entry.file_name();
-    let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(TEMP_PREFIX))
-    else {
-      continue;
-    };
-    let path = entry.path();
-    // Never follow a link someone put there.
-    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-      continue;
-    }
-    if std::fs::remove_dir(&path).is_ok() {
-      continue;
-    }
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::MetadataExt;
-      let pid: Option<i32> =
-        rest.split('-').next().and_then(|p| p.parse().ok());
-      // SAFETY: plain system calls.
-      let mine = entry
-        .metadata()
-        .is_ok_and(|m| m.uid() == unsafe { libc::getuid() });
-      let gone = pid.is_some_and(|p| {
-        p != std::process::id() as i32
-          // SAFETY: a signal 0 only asks whether the process exists.
-          && unsafe { libc::kill(p, 0) } != 0
-          && std::io::Error::last_os_error().raw_os_error()
-            == Some(libc::ESRCH)
-      });
-      if mine && gone {
-        let _ = std::fs::remove_dir_all(&path);
-      }
-    }
-    #[cfg(not(unix))]
-    let _ = rest;
-  }
-}
-
-/// Creates the session's temporary folder (with `home` and `tmp` in it),
-/// readable only by the user.
+/// Creates the session's temporary folder for commands (with `home` and
+/// `tmp` in it) in chook's own temporary folder ([`crate::scratch`]),
+/// readable only by the user. The runner empties it when it ends; the
+/// session's folder goes with everything in it when the session ends,
+/// and a later chook sweeps the folders of sessions that were killed.
 pub fn make_temp() -> std::io::Result<PathBuf> {
-  clean_temp(&std::env::temp_dir());
-  let nanos = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.subsec_nanos())
-    .unwrap_or(0);
-  let dir = std::env::temp_dir()
-    .join(format!("{TEMP_PREFIX}{}-{nanos:08x}", std::process::id()));
-  #[cfg(unix)]
-  let builder = {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut b = std::fs::DirBuilder::new();
-    b.mode(0o700);
-    b
-  };
-  #[cfg(not(unix))]
-  let builder = std::fs::DirBuilder::new();
-  builder.create(&dir)?;
+  let dir = crate::scratch::dir("run")?.keep();
   for sub in ["home", "tmp"] {
     std::fs::create_dir(dir.join(sub))?;
   }
@@ -529,7 +465,6 @@ pub fn setup(inputs: &Inputs) -> Setup {
   }
   read_write.extend(inputs.extra_write.iter().cloned());
   read_write.extend(inputs.run_write.iter().cloned());
-  read_write.push(inputs.temp.clone());
   let mut read_only = Vec::new();
   let mut devices = Vec::new();
   let mut write_files = Vec::new();
@@ -569,6 +504,9 @@ pub fn setup(inputs: &Inputs) -> Setup {
     list.retain(|p| !own(p));
   }
   read_write.retain(|p| !own(p) || folders.contains(p));
+  // The commands' own temporary folder, after that filter: it lies in
+  // chook's temporary folder, which can be below the data folder.
+  read_write.push(inputs.temp.clone());
   let mut cwd_roots = folders.clone();
   cwd_roots.extend(inputs.extra_write.iter().cloned());
   cwd_roots.extend(inputs.extra_read.iter().cloned());
@@ -667,7 +605,7 @@ fn environment_from(
     set(&mut env, "APPDATA", format!("{home}\\AppData\\Roaming"));
     set(&mut env, "LOCALAPPDATA", format!("{home}\\AppData\\Local"));
   } else {
-    set(&mut env, "TMPDIR", tmp.clone());
+    set(&mut env, crate::scratch::TMPDIR_VAR, tmp.clone());
     set(&mut env, "HOME", home.clone());
     set(&mut env, "TERM", "dumb".to_string());
     set(&mut env, "SHELL", "/bin/sh".to_string());
@@ -801,22 +739,39 @@ mod tests {
   }
 
   #[test]
-  fn ended_sessions_temporary_folders_are_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let empty = dir.path().join(format!("{TEMP_PREFIX}1-0"));
-    let other = dir.path().join("not-ours");
-    let running = dir
-      .path()
-      .join(format!("{TEMP_PREFIX}{}-1", std::process::id()));
-    for d in [&empty, &other, &running] {
-      std::fs::create_dir(d).unwrap();
+  fn the_commands_folder_is_private_and_in_chooks_temporary_folder() {
+    let temp = make_temp().unwrap();
+    let root =
+      crate::paths::canonical(crate::scratch::root().unwrap()).unwrap();
+    assert!(
+      temp.starts_with(&root),
+      "{} in {}",
+      temp.display(),
+      root.display()
+    );
+    assert!(temp.join("home").is_dir() && temp.join("tmp").is_dir());
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let mode = std::fs::metadata(&temp).unwrap().permissions().mode();
+      assert_eq!(mode & 0o777, 0o700);
     }
-    std::fs::write(running.join("f"), "x").unwrap();
-    clean_temp(dir.path());
-    assert!(!empty.exists());
-    assert!(other.exists());
-    // This process still runs: its folder stays.
-    assert!(running.join("f").exists());
+    std::fs::remove_dir_all(&temp).unwrap();
+  }
+
+  /// chook's temporary folder can be below its data folder (no private
+  /// runtime folder, and always on Windows): the commands' folder in it
+  /// stays writable, the rest of the data folder stays out.
+  #[test]
+  fn the_commands_folder_stays_writable_below_chooks_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut i = inputs(dir.path());
+    let data = dir.path().join("data");
+    i.temp = data.join("tmp/123-abc/run-def");
+    i.protected = vec![data.clone()];
+    let s = setup(&i);
+    assert!(s.read_write.contains(&i.temp), "{:?}", s.read_write);
+    assert!(!s.read_write.contains(&data), "{:?}", s.read_write);
   }
 
   #[test]

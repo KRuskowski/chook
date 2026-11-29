@@ -45,6 +45,7 @@ pub mod registry;
 pub mod relaunch;
 pub mod run;
 pub mod sandbox;
+pub mod scratch;
 pub mod settings;
 pub mod store;
 pub mod supervisor;

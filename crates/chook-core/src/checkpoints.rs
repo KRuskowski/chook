@@ -27,6 +27,9 @@
 //! chook left (something else changed it since, or between two of chook's
 //! changes) is a conflict: it is not touched unless the caller says so.
 //!
+//! The index and the blobs are written through [`crate::scratch`]'s
+//! atomic writes, readable only by the user.
+//!
 //! The blobs of a conversation take at most [`Settings::limit`] bytes;
 //! beyond that the change is still made, but noted as one that cannot be
 //! undone, with a notice. Changes made by other programs, and the merges
@@ -849,8 +852,10 @@ impl Recorder {
       return;
     }
     if let Ok(text) = serde_json::to_string_pretty(index) {
-      let _ =
-        crate::sandbox::write_atomic(&dir.join(INDEX), text.as_bytes(), None);
+      // Private: it names the project's files.
+      let _ = crate::scratch::AtomicWrite::new(&dir.join(INDEX))
+        .private()
+        .write(text.as_bytes());
     }
   }
 
@@ -894,7 +899,10 @@ impl Recorder {
         ));
       }
       fs::create_dir_all(dir.join("blobs")).map_err(|e| e.to_string())?;
-      crate::sandbox::write_atomic(&blob, &packed, None)
+      // Private: copies of the project's files.
+      crate::scratch::AtomicWrite::new(&blob)
+        .private()
+        .write(&packed)
         .map_err(|e| e.to_string())?;
       inner.used = Some(used + packed.len() as u64);
     }

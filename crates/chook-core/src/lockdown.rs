@@ -362,21 +362,35 @@ impl fmt::Display for Report {
 }
 
 /// Creates `data_dir` and restricts the process to
-/// [`Rules::for_session`].
+/// [`Rules::for_session`] and its temporary folder (see
+/// [`restrict_with`]).
 pub fn restrict_session(root: &Path, data_dir: &Path) -> Result<Report> {
-  std::fs::create_dir_all(data_dir)
-    .with_context(|| format!("cannot create {}", data_dir.display()))?;
-  restrict(&Rules::for_session(root, data_dir))
+  restrict_with(&Rules::for_session(root, data_dir))
 }
 
 /// Creates the data folder in `rules` ([`Rules::data`], else its second
-/// read-write entry) and restricts the process.
+/// read-write entry) and restricts the process to `rules` and its own
+/// temporary folder ([`crate::scratch`], created now if it was not yet),
+/// which so stays usable under the lock.
 pub fn restrict_with(rules: &Rules) -> Result<Report> {
-  if let Some(data_dir) = rules.data.as_ref().or(rules.read_write.get(1)) {
-    std::fs::create_dir_all(data_dir)
+  let mut rules = rules.clone();
+  if let Some(data_dir) =
+    rules.data.clone().or(rules.read_write.get(1).cloned())
+  {
+    std::fs::create_dir_all(&data_dir)
       .with_context(|| format!("cannot create {}", data_dir.display()))?;
+    // Without one, temporary files fail later, with their own message.
+    if let Ok(scratch) = crate::scratch::init(&data_dir)
+      && !rules.read_write.iter().any(|p| scratch.starts_with(p))
+    {
+      rules.read_write.push(scratch);
+    }
   }
-  restrict(rules)
+  let report = restrict(&rules)?;
+  if report.level != Level::NotEnforced {
+    crate::scratch::note_lock(&report.rules.read_write);
+  }
+  Ok(report)
 }
 
 /// Windows: confines the session to `rules` in an AppContainer. This

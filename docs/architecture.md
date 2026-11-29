@@ -92,5 +92,36 @@ Beside the supervisor, each engine (and each helper) has a runner for the model'
 | Memory database (`memory/memory.db`) | chook's data folder | the engine; helpers write their workspace's region through `CHOOK_MEMORY_DIR` |
 | Instruction files (`CHOOK.md`) | config folder, project | the user (read at the start, before the lock) |
 | Helper workspaces | `workspaces_dir` | the supervisor (git, and the records in `.registry/`), each helper (its clone, or its folder of clones) |
+| Temporary files | one private folder per process, see [Temporary files](#temporary-files) | the process that owns it |
 
 The engine owns its state; clients see it only through commands, results and events. That is what lets a GUI, the terminal UI (with its helper panel, see [tui.md](tui.md)) and the workspace manager (`/workspaces` and `workspaces/*`, see [workspaces.md](workspaces.md)) share one engine without touching its files.
+
+## Temporary files
+
+chook never writes into the shared system temporary folder (`/tmp`, `%TEMP%`). Every process that needs temporary space (the editor file of Ctrl+G, a macOS screenshot on its way in, Neovim's colour export for `--import-theme`, and later command output or downloads) gets a folder of its own from `chook_core::scratch`:
+
+| System | Folder |
+| --- | --- |
+| Linux | `$XDG_RUNTIME_DIR/chook/<id>/` when `XDG_RUNTIME_DIR` is private: a folder of the user's, mode 0700, on tmpfs (as systemd sets it up). Otherwise `<data dir>/tmp/<id>/`. |
+| Windows, macOS, others | `<data dir>/tmp/<id>/` (on Windows `%APPDATA%\chook\tmp\<id>\`) |
+
+- **Private.** `<id>` is the process ID and 16 random hex digits; the folder is 0700 and every file in it 0600 (Unix). Names of files in it carry 16 random hex digits as well (SipHash keyed with random numbers from the operating system), so nothing in it can be guessed or planted ahead of time. On Windows the data folder is the user's own.
+- **Removed at the end.** `main` holds `scratch::guard()`, which removes the folder when `main` returns, whichever way the process ran (session, `chook serve`, supervisor, `chook memory`); paths that end with `std::process::exit` (the Windows warden, Ctrl+C during a login) call `scratch::cleanup()` first.
+- **Leftovers of crashes.** While a process runs it holds a lock on `<id>/.lock` (`flock` on Unix, `LockFileEx` on Windows; the operating system drops it when the process dies, however it dies). The first use in a process, and the launcher after each session and the Windows warden after its sandboxed copy, remove every folder whose lock is free and older than a minute (a process that is creating its folder has not locked it yet). Locks decide, not process IDs: a reused process ID never makes a dead folder look alive, and the folders of chook processes running at the same time are never touched. Only names of the form `<digits>-<16 hex digits>` are considered.
+- **A size limit.** A folder holds at most 256 MB (`scratch::LIMIT`). Beyond that new temporary files are refused, and chook says so once, in one line. Code that writes much into a temporary file asks first with `scratch::ensure_room(bytes)`.
+- **Commands and MCP servers.** The model's commands get a `run-<random>` folder in the session's folder as their `HOME` and `TMPDIR` (writable in the runner's sandbox, and nothing else of the session's folder is), and each MCP server a `mcp-<server>-<random>` folder as its `TMPDIR` in the folder of the process that hosts it. They go with that process's folder; a killed session's or host's folder is swept like any other.
+- **The sandbox.** `lockdown::restrict_with` creates the process's folder before the Landlock lock and adds it to the writable set; nothing else of `/tmp` or `$XDG_RUNTIME_DIR` is reachable, so a locked session cannot see other sessions' temporary files (with the data folder fallback they lie in the data folder, which every session may use anyway). Under the lock a session can empty its folder but not remove the folder itself, since that is a change to the folder above; the launcher or the next start removes the empty folder. Helpers are processes of their own and get their own folders (under `$XDG_RUNTIME_DIR`, or in their workspace's data folder). On Windows the folder lies in the data folder the AppContainer is granted, which is not sealed, so the sandboxed copy creates, uses and removes its folder there.
+
+For code in chook:
+
+| Call | What it gives |
+| --- | --- |
+| `scratch::file(prefix, ext)` | a new, empty `ScratchFile` `<prefix>-<random>.<ext>`, 0600; removed when dropped, or `keep()` it until the process ends |
+| `scratch::dir(name)` | a new `ScratchDir` `<name>-<random>`, 0700; removed with its contents when dropped, or `keep()` it |
+| `scratch::root()` | the process's folder (created on first use) |
+| `scratch::ensure_room(bytes)` | fails when `bytes` more would go over the limit |
+| `scratch::atomic_write(path, bytes)` | replaces `path` through a sibling `.<name>.chook-<random>.tmp`: written, `fsync`ed, renamed over it, the folder `fsync`ed; on failure the file is unchanged. `scratch::AtomicWrite` adds options: `keep_permissions()`, `private()` (0600), `permissions(p)`, `before_rename(f)` (sealing on Windows). Siblings older than an hour, left by a crash, are removed the first time a process writes into that folder. |
+
+Conversations, workspace records, memory layer records, project definitions, the config file, instruction files, key files, the update check's cache and its record of a failed update, the AppImage's menu entries, the documents' and MCP servers' state files and the file tools' writes all go through `atomic_write`. A test (`crates/chook-core/tests/temp_files.rs`) fails when program code outside `scratch.rs` uses `std::env::temp_dir`, `tempfile::` or `TMPDIR`.
+
+Not temporary in this sense, and so elsewhere: the local model's download, which is unpacked next to its final place in the memory folder (`models/<name>.partial`, renamed when complete: a rename cannot cross file systems), the launcher's restart file in the data folder, and text `chook memory edit` could not save, which it keeps in `<memory>/kept/` for the user (0600). On Windows the AppContainer's own `TEMP` (`%LOCALAPPDATA%\Packages\chook.…\AC\Temp`) stays set for system libraries; chook itself does not use it.

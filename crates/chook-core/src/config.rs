@@ -1586,18 +1586,11 @@ pub fn edit_config_at(
   }
   // Written next to the file and renamed over it, keeping its permissions,
   // so an interrupted write never leaves half a config behind.
-  let tmp = path.with_extension("toml.tmp");
-  let written = std::fs::write(&tmp, &new)
-    .and_then(|_| match std::fs::metadata(path) {
-      Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
-      Err(_) => Ok(()),
-    })
-    .and_then(|_| seal_on_windows(&tmp))
-    .and_then(|_| std::fs::rename(&tmp, path));
-  if written.is_err() {
-    let _ = std::fs::remove_file(&tmp);
-  }
-  written.with_context(|| format!("cannot write {}", path.display()))
+  crate::scratch::AtomicWrite::new(path)
+    .keep_permissions()
+    .before_rename(&seal_on_windows)
+    .write(new.as_bytes())
+    .with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// Sets `default = "<name>"` at the top level.

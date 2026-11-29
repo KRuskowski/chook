@@ -144,7 +144,7 @@ Every stdio server gets:
   - read and run the system (`/usr`, `/bin`, `/lib`, `/etc`, `/opt`, `/nix`, ...);
   - read and run its own program: the install folder of its command (the folder above `bin`, else the command's folder), a script's interpreter (`#!/usr/bin/env node`), the folders on its `PATH`, and the files and folders its arguments name;
   - read and run the usual toolchains in your home folder (`~/.cargo`, `~/.rustup`, `~/.nvm`, `~/.volta`, `~/.pyenv`, `~/.deno`, `~/.local/bin`, `~/.local/lib`, `~/go`, ...);
-  - read and change the package managers' caches (`~/.npm`, `~/.bun`, `~/.cache/uv`, `~/.cache/pip`, `~/.local/share/uv`, ...), since `npx` and `uvx` fetch the server there, and a temporary folder of its own (its `TMPDIR`, removed when it ends), but not the shared `/tmp`, where other programs keep their files;
+  - read and change the package managers' caches (`~/.npm`, `~/.bun`, `~/.cache/uv`, `~/.cache/pip`, `~/.local/share/uv`, ...), since `npx` and `uvx` fetch the server there, and a temporary folder of its own (its `TMPDIR`, in chook's own temporary folder, removed when it ends), but not the shared `/tmp`, where other programs keep their files;
   - read its own `/proc/self` and the few `/proc` and `/sys` files that tell the CPU count and memory; use `/dev/null`, `/dev/urandom` and the like;
   - reach the project folder only with `project = "read"` or `"write"`, and the folders of `read` and `write`.
 

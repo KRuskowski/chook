@@ -37,11 +37,10 @@
 #![allow(dead_code)]
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::sync::Arc;
 
@@ -1423,36 +1422,12 @@ pub(crate) fn write_atomic(
   let dir = target
     .parent()
     .ok_or_else(|| io::Error::other("the path has no parent folder"))?;
-  let name = target
-    .file_name()
-    .ok_or_else(|| io::Error::other("the path has no file name"))?;
   fs::create_dir_all(dir)?;
-  let nanos = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map(|d| d.subsec_nanos())
-    .unwrap_or(0);
-  let temp = dir.join(format!(
-    ".{}.chook-{}-{nanos}.tmp",
-    name.to_string_lossy(),
-    std::process::id()
-  ));
-  let result = (|| {
-    let mut file = OpenOptions::new()
-      .write(true)
-      .create_new(true)
-      .open(&temp)?;
-    file.write_all(data)?;
-    if let Some(permissions) = keep {
-      file.set_permissions(permissions)?;
-    }
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temp, target)
-  })();
-  if result.is_err() {
-    let _ = fs::remove_file(&temp);
+  let write = crate::scratch::AtomicWrite::new(target);
+  match keep {
+    Some(permissions) => write.permissions(permissions).write(data),
+    None => write.write(data),
   }
-  result
 }
 
 #[cfg(test)]

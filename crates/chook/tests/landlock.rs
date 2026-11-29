@@ -5,11 +5,12 @@
 //! what still works; the parent prepares and removes the temporary files.
 //!
 //! Three children run, each locked in its own way: the file system rules
-//! and the file tools; the network rules (`network = "provider"`: TCP only
-//! to one port, skipped where the kernel's Landlock ABI is older than 4);
-//! the supervisor doing for a locked process what it may not do itself
-//! (writing the user's config and keys); and a session with several
-//! folders, one of them read-only.
+//! and the file tools (and chook's own temporary folder, which stays usable
+//! while the system's shared one does not); the network rules (`network =
+//! "provider"`: TCP only to one port, skipped where the kernel's Landlock
+//! ABI is older than 4); the supervisor doing for a locked process what it
+//! may not do itself (writing the user's config and keys); and a session
+//! with several folders, one of them read-only.
 //!
 //! It needs network access for the HTTPS check; set `CHOOK_TEST_OFFLINE=1`
 //! to skip that part.
@@ -111,6 +112,26 @@ fn parent() -> Result<(), String> {
       .is_ok_and(|t| t == "hi\n"),
     "the child's write_file did not arrive"
   );
+  // The child's temporary folder: emptied at its end. Under the lock it
+  // may not remove the folder itself when that lies outside its data
+  // folder ($XDG_RUNTIME_DIR); the unlocked launcher or the next start
+  // does, which this parent stands in for.
+  let scratch = std::path::PathBuf::from(
+    fs::read_to_string(base.join("root/scratch-root.txt"))
+      .map_err(|e| format!("the child named no temporary folder: {e}"))?,
+  );
+  if scratch.exists() {
+    let left: Vec<String> = fs::read_dir(&scratch)
+      .map_err(|e| e.to_string())?
+      .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+      .collect::<Result<_, _>>()
+      .map_err(|e| e.to_string())?;
+    ensure!(
+      left == [".lock"] || left.is_empty(),
+      "the child's temporary folder still holds {left:?}"
+    );
+    fs::remove_dir_all(&scratch).map_err(|e| e.to_string())?;
+  }
   println!("landlock: all checks passed");
   Ok(())
 }
@@ -134,6 +155,7 @@ fn clipboard_probe() -> String {
 fn child(base: &std::path::Path) -> Result<(), String> {
   use std::fs;
   use std::io::ErrorKind;
+  use std::os::unix::ffi::OsStrExt;
 
   use lockdown::Level;
   use sandbox::{Access, Sandbox};
@@ -237,6 +259,53 @@ fn child(base: &std::path::Path) -> Result<(), String> {
   fs::remove_file(root.join("renamed.txt")).map_err(|e| e.to_string())?;
   fs::write(data.join("history"), "x").map_err(|e| format!("data dir: {e}"))?;
   println!("read, write, rename and delete inside the root and data: ok");
+
+  // 4b. chook's own temporary folder (chook_core::scratch) is part of
+  //     the lock; the system's shared one is not.
+  let scratch =
+    chook_core::scratch::root().map_err(|e| format!("scratch root: {e}"))?;
+  println!("temporary folder: {}", scratch.display());
+  let note = chook_core::scratch::file("probe", "txt")
+    .map_err(|e| format!("scratch file under the lock: {e}"))?;
+  fs::write(note.path(), "scratch\n")
+    .map_err(|e| format!("writing the scratch file: {e}"))?;
+  ensure!(
+    fs::read_to_string(note.path()).is_ok_and(|t| t == "scratch\n"),
+    "the scratch file did not read back"
+  );
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(note.path())
+      .map_err(|e| e.to_string())?
+      .permissions()
+      .mode();
+    ensure!(mode & 0o777 == 0o600, "scratch file mode {mode:o}");
+  }
+  let dir = chook_core::scratch::dir("probe")
+    .map_err(|e| format!("scratch folder under the lock: {e}"))?;
+  fs::write(dir.path().join("inner"), "x").map_err(|e| e.to_string())?;
+  drop(dir);
+  drop(note);
+  let pid = std::process::id();
+  eacces(
+    "creating a file in the system temporary folder",
+    fs::write(std::env::temp_dir().join(format!("chook-ll-{pid}")), "x"),
+  )?;
+  eacces(
+    "creating a file in /tmp",
+    fs::write(format!("/tmp/chook-ll-{pid}"), "x"),
+  )?;
+  fs::write(
+    root.join("scratch-root.txt"),
+    scratch.as_os_str().as_bytes(),
+  )
+  .map_err(|e| e.to_string())?;
+  chook_core::scratch::file("left", "txt")
+    .map_err(|e| e.to_string())?
+    .keep();
+  // The end of a session: emptied (removed, where the lock allows it).
+  chook_core::scratch::cleanup();
+  println!("the temporary folder under Landlock: ok");
   ensure!(
     fs::read_dir("/dev")
       .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied),
@@ -355,6 +424,9 @@ fn folders_parent() -> Result<(), String> {
   let status = std::process::Command::new(exe)
     .env(CHILD_ENV, &base)
     .env(MODE_ENV, "folders")
+    // Its temporary folder then lies in the throwaway data folder: a
+    // locked process can empty but not remove one in $XDG_RUNTIME_DIR.
+    .env_remove("XDG_RUNTIME_DIR")
     .status()
     .map_err(|e| format!("cannot start the folders child: {e}"))?;
   if status.code() == Some(SKIPPED_EXIT) {
@@ -501,6 +573,9 @@ fn net_parent() -> Result<(), String> {
   let status = std::process::Command::new(exe)
     .env(CHILD_ENV, &base)
     .env(MODE_ENV, "net")
+    // Its temporary folder then lies in the throwaway data folder: a
+    // locked process can empty but not remove one in $XDG_RUNTIME_DIR.
+    .env_remove("XDG_RUNTIME_DIR")
     .env(ALLOWED_ENV, a.to_string())
     .env(DENIED_ENV, d.to_string())
     .env(UDP_ENV, u.to_string())
@@ -620,6 +695,9 @@ fn supervisor_parent() -> Result<(), String> {
   let status = std::process::Command::new(exe)
     .env(CHILD_ENV, &base)
     .env(MODE_ENV, "supervisor")
+    // Its temporary folder then lies in the throwaway data folder: a
+    // locked process can empty but not remove one in $XDG_RUNTIME_DIR.
+    .env_remove("XDG_RUNTIME_DIR")
     .status()
     .map_err(|e| format!("cannot start the supervisor child: {e}"))?;
   if status.code() == Some(SKIPPED_EXIT) {
