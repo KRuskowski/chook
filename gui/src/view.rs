@@ -10,7 +10,6 @@
 use chook_protocol::{
   Decision, HelperState, NoticeKind, Tier, TurnOutcome, Usage,
 };
-use chook_protocol::{MemoryKind, MemoryRegionKind};
 use gloomy_core::animation::Effect;
 use gloomy_core::fonts::FontFace;
 use gloomy_core::layout::{Align, Direction, Justify, Layout};
@@ -25,8 +24,8 @@ use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 
 use crate::app::{App, Screen};
 use crate::model::{
-  ApprovalStage, Asked, Dialog, MemoryEdit, Model, Phase, Tab, WorkspaceStage,
-  effort_name, mode_name,
+  ApprovalStage, Asked, Dialog, Model, Phase, Tab, WorkspaceStage, effort_name,
+  mode_name,
 };
 use crate::motion;
 use crate::transcript::{Entry, Item, ToolState};
@@ -35,6 +34,7 @@ use crate::ui::{self, Icon, Look, Rich};
 pub mod attach;
 pub mod editor;
 pub mod instructions;
+pub mod memory;
 pub mod sidebar;
 
 pub const LIST_ID: &str = "transcript";
@@ -1472,6 +1472,9 @@ pub fn session(app: &App, list: Widget) -> Widget {
 /// The composer shows in the session's and the helpers' views, and in a
 /// finished workspace's, whose next task it takes.
 fn composer_shown(app: &App) -> bool {
+  if app.model.memory().is_some() {
+    return false;
+  }
   match &app.model.tab {
     Tab::Workspace(name) => app.model.workspace_resumable(name),
     _ => true,
@@ -1568,7 +1571,7 @@ fn disclosure(open: bool, words: usize, action: &str, theme: &Theme) -> Widget {
   )
 }
 
-fn small_md(
+pub(crate) fn small_md(
   theme: &Theme,
   color: Color,
   size: f32,
@@ -3328,34 +3331,25 @@ pub fn sidebar_width(app: &App) -> f32 {
 
 /// The width the side panel takes (with its gap), 0 when it is closed.
 pub fn panel_width(app: &App) -> f32 {
-  if !matches!(
-    &app.model.dialog,
-    Some(Dialog::Memory(_) | Dialog::Instructions(_))
-  ) {
+  if !matches!(&app.model.dialog, Some(Dialog::Instructions(_))) {
     return 0.0;
   }
   let room = app.size.x - sidebar_width(app);
   (room * 0.46).clamp(340.0, 620.0) + 12.0
 }
 
-/// The side panel beside the transcript: the memory or the instruction
-/// files, with a title and a close button. It slides in from the right.
+/// The side panel beside the transcript: the instruction files, with a
+/// title and a close button. It slides in from the right.
 fn panel(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let (icon, title) = match &app.model.dialog {
-    Some(Dialog::Memory(_)) => (Icon::Brain, "Memory"),
     Some(Dialog::Instructions(_)) => (Icon::NotebookPen, "Instructions"),
     _ => return None,
   };
   let width = panel_width(app) - 12.0;
   let inner = width - 32.0;
-  let instructions = matches!(app.model.dialog, Some(Dialog::Instructions(_)));
-  let body = if instructions {
-    instructions::instructions_dialog(app, inner)
-  } else {
-    memory_dialog(app, inner)
-  };
+  let body = instructions::instructions_dialog(app, inner);
   let mut close =
     header_button(app, Icon::PanelRightClose, "", "panel:close", Look::Flat);
   ui::set_flex(&mut close, 0.0);
@@ -3372,12 +3366,6 @@ fn panel(app: &App) -> Option<Widget> {
     head.push(ui::label("•", 18.0, pal().khaki));
   }
   head.push(ui::spacer());
-  if !instructions {
-    let mut edit =
-      header_button(app, Icon::NotebookPen, "", "instructions", Look::Flat);
-    ui::set_flex(&mut edit, 0.0);
-    head.push(edit);
-  }
   head.push(close);
   let head = ui::row(8.0, 32.0, head);
   let mut p = ui::container(
@@ -3404,374 +3392,6 @@ fn panel(app: &App) -> Option<Widget> {
     Effect::fade(shown).shifted((1.0 - shown) * 40.0, 0.0),
   );
   Some(p)
-}
-
-/// A reminder that is not done yet.
-fn open_reminder(f: &chook_protocol::MemoryFact) -> bool {
-  f.reminder.as_ref().is_some_and(|r| r.done.is_none())
-}
-
-/// The third column of a fact's row: when an open reminder comes up,
-/// else its layer.
-fn row_place(f: &chook_protocol::MemoryFact) -> String {
-  match &f.reminder {
-    Some(r) if r.done.is_none() => {
-      r.when.clone().unwrap_or_else(|| "any time".to_string())
-    }
-    Some(_) => format!("done · {}", f.region_label),
-    None => f.region_label.clone(),
-  }
-}
-
-fn kind_color(k: MemoryKind) -> Color {
-  let p = pal();
-  match k {
-    MemoryKind::User => p.khaki,
-    MemoryKind::Feedback => p.orange,
-    MemoryKind::Project => p.lime,
-    MemoryKind::Reference => p.turquoise,
-    MemoryKind::Note => p.grey70,
-    MemoryKind::Reminder => p.orchid,
-  }
-}
-
-fn kind_name(k: MemoryKind) -> &'static str {
-  match k {
-    MemoryKind::User => "user",
-    MemoryKind::Feedback => "feedback",
-    MemoryKind::Project => "project",
-    MemoryKind::Reference => "reference",
-    MemoryKind::Note => "note",
-    MemoryKind::Reminder => "reminder",
-  }
-}
-
-/// The memory: what chook remembers here, a fact in full, and forgetting
-/// or keeping a fact further.
-pub fn memory_dialog(app: &App, inner: f32) -> Widget {
-  let theme = &app.theme;
-  let c = &theme.colors;
-  let Some(Dialog::Memory(view)) = &app.model.dialog else {
-    return Widget::container();
-  };
-  let mut children = Vec::new();
-  let Some(list) = &view.list else {
-    children.push(
-      Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
-        .add("loading…", c.text_secondary)
-        .label(13.0),
-    );
-    return ui::column(8.0, children);
-  };
-  if !list.enabled {
-    let why = list.off.clone().unwrap_or_else(|| "switched off".into());
-    children.push(ui::markdown(
-      Some("memory-off".into()),
-      &format!("{} The memory is off here: {why}", Icon::ShieldOff),
-      small_md(theme, c.text_secondary, 13.5),
-    ));
-    return ui::column(8.0, children);
-  }
-  if let Some(edit) = &view.edit {
-    return memory_form(app, edit, inner);
-  }
-  let regions =
-    list
-      .regions
-      .iter()
-      .enumerate()
-      .fold(Rich::new(), |r, (i, g)| {
-        let r = if i > 0 {
-          r.add("  ·  ", c.text_disabled)
-        } else {
-          r
-        };
-        r.add(&format!("{} {}", g.label, g.facts), c.text_secondary)
-      });
-  if !regions.is_empty() {
-    children.push(regions.label(12.5));
-  }
-  if list.facts.is_empty() {
-    children.push(
-      Rich::new()
-        .icon(Icon::Egg, pal().sand)
-        .add("Nothing remembered yet. An empty nest.", c.text_secondary)
-        .label(13.0),
-    );
-  }
-  let max_rows = ((app.size.y - 420.0) / 30.0).clamp(3.0, 10.0) as usize;
-  let start = view
-    .selected
-    .saturating_sub(max_rows / 2)
-    .min(list.facts.len().saturating_sub(max_rows));
-  for (i, f) in list.facts.iter().enumerate().skip(start).take(max_rows) {
-    let stars = (0..3).fold(Rich::new(), |r, n| {
-      let lit = n < f.importance;
-      r.add(
-        &Icon::Star.text(),
-        if lit { pal().khaki } else { c.text_disabled },
-      )
-    });
-    children.push(ui::clickable_row(
-      inner,
-      28.0,
-      vec![
-        (
-          10.0,
-          ui::label_in(
-            &ui::fit(&f.name, FontFace::SansBold, 13.5, inner * 0.34),
-            13.5,
-            c.text,
-            Some("bold"),
-          ),
-        ),
-        (
-          inner * 0.38,
-          ui::label(kind_name(f.kind), 12.5, kind_color(f.kind)),
-        ),
-        (
-          inner * 0.52,
-          ui::label(
-            &ui::fit(&row_place(f), FontFace::Sans, 12.5, inner * 0.3),
-            12.5,
-            if open_reminder(f) {
-              pal().orchid
-            } else {
-              c.text_secondary
-            },
-          ),
-        ),
-        (inner * 0.86, stars.label(12.0)),
-      ],
-      &format!("mem:{i}"),
-      i == view.selected,
-      theme,
-    ));
-  }
-  if let Some(f) = view.fact() {
-    children.push(ui::label(
-      &ui::fit(&f.description, FontFace::Sans, 13.5, inner),
-      13.5,
-      c.text,
-    ));
-    if let Some(d) = &view.details {
-      let mut body: String = d.body.chars().take(1200).collect();
-      if body.len() < d.body.len() {
-        body.push('…');
-      }
-      if !d.about.is_empty() {
-        body.push_str(&format!("\n\n*About:* {}", d.about.join(", ")));
-      }
-      if !body.trim().is_empty() {
-        children.push(ui::markdown(
-          Some("memory-body".into()),
-          &body,
-          small_md(theme, c.text_secondary, 13.0),
-        ));
-      }
-    }
-    let writable = |k: MemoryRegionKind| {
-      list.regions.iter().any(|g| g.kind == k && g.writable)
-    };
-    let mut buttons = vec![ui::icon_button(
-      Icon::Eraser,
-      "",
-      "mem-forget",
-      Look::Danger,
-      theme,
-    )];
-    if view.details.is_some() {
-      buttons.push(ui::icon_button(
-        Icon::Pencil,
-        "Edit",
-        "mem-edit",
-        Look::Normal,
-        theme,
-      ));
-    }
-    if let Some(r) = &f.reminder
-      && writable(f.region)
-    {
-      let (label, id) = if r.done.is_none() {
-        ("Done", "mem-done")
-      } else {
-        ("Open again", "mem-reopen")
-      };
-      buttons.push(ui::icon_button(
-        Icon::Check,
-        label,
-        id,
-        Look::Normal,
-        theme,
-      ));
-    }
-    if matches!(
-      f.region,
-      MemoryRegionKind::Workspace | MemoryRegionKind::Agent
-    ) && writable(MemoryRegionKind::Project)
-    {
-      buttons.push(ui::icon_button(
-        Icon::FolderOpen,
-        "Project",
-        "mem-project",
-        Look::Normal,
-        theme,
-      ));
-    }
-    if f.region != MemoryRegionKind::Global
-      && writable(MemoryRegionKind::Global)
-    {
-      buttons.push(ui::icon_button(
-        Icon::Globe,
-        "Everywhere",
-        "mem-global",
-        Look::Normal,
-        theme,
-      ));
-    }
-    buttons.push(ui::icon_button(
-      Icon::Plus,
-      "",
-      "mem-new",
-      Look::Normal,
-      theme,
-    ));
-    children.push(ui::row_end(8.0, 34.0, buttons));
-  } else {
-    let new =
-      ui::icon_button(Icon::Plus, "New note", "mem-new", Look::Primary, theme);
-    children.push(ui::row_end(8.0, 34.0, vec![new]));
-  }
-  ui::column(8.0, children)
-}
-
-fn form_field(
-  id: &str,
-  value: &str,
-  placeholder: &str,
-  lines: (usize, usize),
-  submit: SubmitMode,
-  theme: &Theme,
-) -> Widget {
-  let mut field = Widget::text_area(id);
-  if let Widget::TextArea {
-    placeholder: p,
-    min_lines,
-    max_lines,
-    style,
-    value: v,
-    submit: s,
-    ..
-  } = &mut field
-  {
-    *p = placeholder.into();
-    *min_lines = lines.0;
-    *max_lines = lines.1;
-    *style = TextAreaStyle::from_theme(theme);
-    style.padding = 8.0;
-    *v = value.to_string();
-    *s = submit;
-  }
-  field
-}
-
-/// The note form: name (for a new note), kind, importance, description
-/// and body.
-fn memory_form(app: &App, edit: &MemoryEdit, inner: f32) -> Widget {
-  let theme = &app.theme;
-  let c = &theme.colors;
-  let _ = inner;
-  let title = match &edit.name {
-    Some(name) => format!("Edit {}", name.rsplit('/').next().unwrap_or("")),
-    None => "New note".into(),
-  };
-  let mut children = vec![
-    Rich::new()
-      .icon(Icon::NotebookPen, pal().khaki)
-      .bold(&title, c.text)
-      .label(15.0),
-  ];
-  if edit.name.is_none() {
-    children.push(form_field(
-      MEM_NAME_ID,
-      &app.mem_name,
-      "name, e.g. prefers-short-answers",
-      (1, 1),
-      SubmitMode::Enter,
-      theme,
-    ));
-  }
-  let mut kinds = vec![ui::label("kind", 13.0, c.text_secondary)];
-  for k in [
-    MemoryKind::User,
-    MemoryKind::Feedback,
-    MemoryKind::Project,
-    MemoryKind::Reference,
-    MemoryKind::Note,
-  ] {
-    let look = if edit.kind == k {
-      Look::Selected
-    } else {
-      Look::Flat
-    };
-    kinds.push(ui::button(
-      kind_name(k),
-      &format!("mem-kind:{}", kind_name(k)),
-      look,
-      theme,
-    ));
-  }
-  children.push(ui::row(6.0, 34.0, kinds));
-  let mut imp = vec![ui::label("importance", 13.0, c.text_secondary)];
-  for (n, name) in ["trivia", "normal", "important", "essential"]
-    .into_iter()
-    .enumerate()
-  {
-    let look = if edit.importance as usize == n {
-      Look::Selected
-    } else {
-      Look::Flat
-    };
-    imp.push(ui::button(name, &format!("mem-imp:{n}"), look, theme));
-  }
-  children.push(ui::row(6.0, 34.0, imp));
-  children.push(form_field(
-    MEM_DESC_ID,
-    &app.mem_desc,
-    "one line: what it is and when it matters",
-    (1, 2),
-    SubmitMode::Enter,
-    theme,
-  ));
-  children.push(form_field(
-    MEM_BODY_ID,
-    &app.mem_body,
-    "details, in Markdown (optional)",
-    (3, 8),
-    SubmitMode::CtrlEnter,
-    theme,
-  ));
-  children.push(
-    hint_line(
-      &[
-        ("Tab", "moves between the fields"),
-        ("Ctrl+Enter", "saves"),
-        ("Esc", "goes back"),
-      ],
-      theme,
-    )
-    .label(12.0),
-  );
-  children.push(ui::row_end(
-    8.0,
-    34.0,
-    vec![
-      ui::icon_button(Icon::Undo2, "Cancel", "mem-cancel", Look::Normal, theme),
-      ui::icon_button(Icon::Check, "Save", "mem-save", Look::Primary, theme),
-    ],
-  ));
-  ui::column(8.0, children)
 }
 
 /// A workspace's view, in place of a transcript: what it was asked to

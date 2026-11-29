@@ -55,7 +55,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::engine::{Memory, RememberInput, slugify, validate_name};
+use super::engine::{
+  FactDetails, FactEdit, Memory, RememberInput, slugify, validate_name,
+};
 use super::store::{EdgeRow, FactId, FactRow, Origin, RegionId, RegionRow};
 use super::types::{Entity, Kind, RegionKind, RegionSet, Rel, Trigger};
 
@@ -325,6 +327,76 @@ pub fn export(memory: &Memory, out: &Path) -> Result<ExportReport> {
   Ok(report)
 }
 
+/// One fact as Markdown with frontmatter, to edit in an editor
+/// (`chook memory edit`): what can be changed (description, kind,
+/// importance, a reminder's trigger and whether it is done, the body),
+/// and for orientation its name and layer, which stay as they are.
+pub fn editable(d: &FactDetails) -> String {
+  let f = &d.fact;
+  let mut out = String::from("---\n");
+  out.push_str(
+    "# Change what you like and save; the name and the layer stay. An \
+     empty file changes nothing.\n",
+  );
+  out.push_str(&format!("name: {}\n", f.name));
+  out.push_str(&format!("layer: {}\n", json(&f.region_label)));
+  out.push_str(&format!("description: {}\n", json(&f.description)));
+  out.push_str(&format!("kind: {}\n", f.kind));
+  out.push_str(&format!("importance: {}\n", f.importance));
+  if let Some(rem) = &f.reminder {
+    let trigger = rem.trigger.as_ref().map(|t| t.spec()).unwrap_or_default();
+    out.push_str(&format!("trigger: {}\n", json(&trigger)));
+    out.push_str(&format!("done: {}\n", rem.done_at.is_some()));
+  }
+  out.push_str("---\n");
+  if !f.body.is_empty() {
+    out.push_str(&f.body);
+    out.push('\n');
+  }
+  out
+}
+
+/// Reads back what [`editable`] wrote, after the user edited it: the
+/// changes to make. A `trigger:` line makes the fact a reminder; an
+/// empty one takes a reminder's trigger away.
+pub fn parse_editable(text: &str) -> Result<FactEdit> {
+  let Some(doc) = Doc::parse(text) else {
+    bail!(
+      "the text has no frontmatter (it must start with a line `---` and \
+       end it with another)"
+    );
+  };
+  let importance = match doc.get("importance") {
+    Some(i) => match i.parse::<u8>() {
+      Ok(i) if i <= 3 => Some(i),
+      _ => bail!("importance must be 0, 1, 2 or 3, not `{i}`"),
+    },
+    None => None,
+  };
+  let kind = doc.get("kind").map(|k| Kind::parse(&k)).transpose()?;
+  let done = match doc.get("done").as_deref() {
+    None => None,
+    Some("true" | "yes") => Some(true),
+    Some("false" | "no") => Some(false),
+    Some(other) => bail!("done must be true or false, not `{other}`"),
+  };
+  let trigger = match doc.meta.get("trigger") {
+    None => None,
+    Some(_) => match doc.get("trigger") {
+      Some(t) if !t.trim().is_empty() => Some(Some(Trigger::parse(&t)?)),
+      _ => Some(None),
+    },
+  };
+  Ok(FactEdit {
+    description: Some(doc.get("description").unwrap_or_default()),
+    body: Some(doc.body.clone()),
+    kind,
+    importance,
+    done,
+    trigger,
+  })
+}
+
 /// A parsed Markdown file with frontmatter.
 struct Doc {
   meta: BTreeMap<String, String>,
@@ -341,6 +413,9 @@ impl Doc {
     };
     let mut meta = BTreeMap::new();
     for line in head.lines() {
+      if line.trim_start().starts_with('#') {
+        continue;
+      }
       if let Some((key, value)) = line.split_once(':') {
         meta.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
       }

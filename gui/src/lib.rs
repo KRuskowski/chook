@@ -24,6 +24,7 @@ pub mod app;
 pub mod attach;
 pub mod highlight;
 pub mod hub;
+pub mod memgraph;
 pub mod model;
 pub mod motion;
 pub mod projects;

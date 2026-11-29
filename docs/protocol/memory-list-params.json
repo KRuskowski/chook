@@ -28,6 +28,14 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "layer": {
+      "default": null,
+      "description": "Only this layer (its [`MemoryRegion::id`]).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "region": {
       "anyOf": [
         {
