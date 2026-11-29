@@ -131,13 +131,13 @@ The model gets tools to list, read and search files and to write and edit them, 
 |------|-----------------------|
 | `chat` | nothing: a plain chat |
 | `plan` | read only |
-| `ask` | read; every change asks you first |
-| `auto-edit` | the default: changes inside the folder apply without asking (each diff is shown); helper agents ask |
+| `ask` | read; every change and every command asks you first |
+| `auto-edit` | the default: changes inside the folder apply without asking (each diff is shown); commands your rules allow run; other commands and helper agents ask |
 | `yolo` | everything without asking |
 
 Rules win over the mode, for example `deny = ["edit:Cargo.lock"]` or `ask = ["write"]` under `[permissions]` in the config file. When a change needs your yes, answer `y` (yes), `s` (yes to this file for the session), `p` (yes, and add a permanent rule), `n` (no), `d` (no, with a reason for the model) or `q` (stop). A project can bring a `.chook/config.toml` with stricter rules of its own; it can never loosen yours. `chook --permissions` prints what applies in the current folder.
 
-On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock) and, on Linux 6.7 and later, every network connection except to your provider, so even a bug in chook could not escape; on Windows and macOS chook's own checks apply. Every tool call is recorded, with the rule that decided it, in `audit.log` next to the saved conversations. chook has no tool for running commands, on purpose.
+On Linux chook additionally asks the kernel to block all file access outside the folder (Landlock) and, on Linux 6.7 and later, every network connection except to your provider, so even a bug in chook could not escape; on Windows and macOS chook's own checks apply. Every tool call is recorded, with the rule that decided it, in `audit.log` next to the saved conversations. The model can run commands (builds, tests, git) in a sandbox of their own, with no network by default; `allow = ["run:cargo test*"]` lets the tests run without asking ([docs/commands.md](commands.md)).
 
 Details: [docs/agent.md](agent.md) and [docs/permissions.md](permissions.md).
 

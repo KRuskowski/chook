@@ -41,6 +41,8 @@ use crate::team;
 use crate::tools;
 use crate::workspace;
 
+mod commands;
+
 /// Most rounds of tool calls for one question before chook stops asking
 /// the model again.
 pub const MAX_ROUNDS: usize = 30;
@@ -159,6 +161,9 @@ struct Pending<'a> {
   /// The glob of `s` and `p` rules for a class of names (`write` for
   /// `memory`); `None` covers the whole class.
   glob: Option<&'a str>,
+  /// The glob of a `p` rule when it differs from `glob` (a command's
+  /// prefix rule).
+  permanent_glob: Option<&'a str>,
 }
 
 /// The mode and rules of a session; shared with the sandbox, which asks
@@ -218,8 +223,10 @@ pub struct Agent {
   pub mcp: Option<Arc<crate::mcp::Mcp>>,
   /// How they are reached, until [`Agent::connect`] starts them.
   mcp_plan: Option<crate::mcp::Plan>,
-  /// Stops what a call waits for (an MCP server's answer).
+  /// Stops what a call waits for (an MCP server's answer, a command).
   interrupt: Arc<Interrupt>,
+  /// The model's commands, or why there are none.
+  pub run: Result<Arc<crate::run::RunTools>, String>,
   /// The session's folders: the root, or the folders of a multi-root
   /// project (see [`crate::projects`]).
   pub folders: crate::projects::Folders,
@@ -282,6 +289,7 @@ impl Agent {
       mcp: None,
       mcp_plan: None,
       interrupt: Arc::new(Interrupt::default()),
+      run: Err("commands are not set up in this session".into()),
       folders: crate::projects::Folders::single(&root),
       events: SharedSink::default(),
       approver: nobody(),
@@ -297,6 +305,15 @@ impl Agent {
   ) -> Agent {
     self.mcp = Some(Arc::new(mcp));
     self.mcp_plan = Some(plan);
+    self
+  }
+
+  /// The model's commands (or why there are none).
+  pub fn with_run(
+    mut self,
+    run: Result<crate::run::RunTools, String>,
+  ) -> Agent {
+    self.run = run.map(Arc::new);
     self
   }
 
@@ -402,6 +419,9 @@ impl Agent {
     }
     if let (Some(m), Some(plan)) = (&self.mcp, self.mcp_plan.take()) {
       m.connect(plan, events.clone());
+    }
+    if let Ok(r) = &self.run {
+      r.commands.connect(events.clone());
     }
     self.interrupt = interrupt;
     self.events = events;
@@ -575,6 +595,11 @@ impl Agent {
           .filter(|d| promote || d["function"]["name"] != "board_promote"),
       );
     }
+    if self.run_offered()
+      && let Ok(r) = &self.run
+    {
+      list.extend(crate::run::definitions(&r.settings));
+    }
     if let Some(m) = self.memory_on()
       && self.memory_readable()
     {
@@ -718,6 +743,11 @@ impl Agent {
         path.display()
       ));
     }
+    match &self.run {
+      Ok(r) if r.settings.enabled => parts.push(r.describe()),
+      Ok(_) => {}
+      Err(why) => parts.push(format!("no commands ({why})")),
+    }
     if let Ok(h) = &self.helpers {
       parts.push(h.status(self.orchestrate()));
     }
@@ -738,10 +768,9 @@ impl Agent {
       format!(
         "You can work with the files of one project folder (named \
          `{name}`) through the tools you have been given. All paths are \
-         relative to that folder; nothing outside it can be reached, and \
-         there is no tool that runs commands. Look at the files \
-         (list_files, search, read_file) before answering questions about \
-         them."
+         relative to that folder; nothing outside it can be reached \
+         through them. Look at the files (list_files, search, read_file) \
+         before answering questions about them."
       )
     };
     if !self.sandbox.multi() && self.sandbox.root_read_only() {
@@ -803,6 +832,21 @@ impl Agent {
            confirmed it.",
         );
       }
+    }
+    if self.run_offered()
+      && let Ok(r) = &self.run
+    {
+      text.push_str(&crate::run::prompt(&r.settings, &r.commands.report));
+      if let Some(first) = self.sandbox.members().first() {
+        text.push_str(&format!(
+          " Commands start in the first folder (`{}`); give `cwd` with a \
+           folder's name for another. Read-only folders are read-only for \
+           commands too.",
+          first.name
+        ));
+      }
+    } else if self.mode() != Mode::Plan {
+      text.push_str(" You cannot run commands in this session.");
     }
     if helpers::is_helper() {
       text.push_str(helpers::HELPER_PROMPT);
@@ -1092,6 +1136,9 @@ impl Agent {
     if crate::documents::tools::is_tool(&call.name) {
       return self.run_document_call(call);
     }
+    if crate::run::is_tool(&call.name) {
+      return self.run_command_call(call, stopped);
+    }
     let tc = tools::ToolCall {
       id: call.id.clone(),
       name: call.name.clone(),
@@ -1152,6 +1199,7 @@ impl Agent {
         class: Class::Read,
         located: located.as_ref(),
         glob: None,
+        permanent_glob: None,
       };
       let answer = match self.approve(&pending) {
         Approval::Yes(key) => {
@@ -1241,6 +1289,7 @@ impl Agent {
       class: class.unwrap_or(Class::Write),
       located: located.as_ref(),
       glob: None,
+      permanent_glob: None,
     };
     match self.approve(&pending) {
       Approval::Yes(key) => {
@@ -1400,6 +1449,7 @@ impl Agent {
   /// when that fails).
   fn approve(&mut self, p: &Pending) -> Approval {
     let target = match (p.located, p.glob) {
+      _ if p.class == Class::Run => "run of this exact command".to_string(),
       (Some(l), _) if p.class.has_paths() => {
         format!("{} of {}", p.class, l.shown)
       }
@@ -1491,6 +1541,7 @@ impl Agent {
       } else {
         permissions::exact_glob(l.rel.as_deref(), &l.abs, self.home.as_deref())
       }),
+      _ if permanent => p.permanent_glob.or(p.glob).map(str::to_string),
       _ => p.glob.map(str::to_string),
     };
     let text = match &glob {
@@ -1697,6 +1748,7 @@ impl Agent {
             class: Class::Spawn,
             located: None,
             glob: None,
+            permanent_glob: None,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -1816,6 +1868,7 @@ impl Agent {
             class: Class::Memory,
             located: None,
             glob: Some(MEMORY_WRITE),
+            permanent_glob: None,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -1907,6 +1960,7 @@ impl Agent {
           class: Class::Memory,
           located: None,
           glob: Some(what),
+          permanent_glob: None,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -2136,6 +2190,7 @@ impl Agent {
           class: Class::Mcp,
           located: None,
           glob: Some(&glob),
+          permanent_glob: None,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -2433,6 +2488,7 @@ impl Agent {
         class: Class::Merge,
         located: None,
         glob: None,
+        permanent_glob: None,
       };
       self.approve(&pending)
     };
@@ -2811,6 +2867,12 @@ fn working_label(call: &ToolCall) -> String {
     "read_turn" => {
       format!("reading message #{}", args["n"].as_u64().unwrap_or(0))
     }
+    "run_command" => {
+      format!(
+        "running `{}`",
+        clip(args["command"].as_str().unwrap_or(""), 70)
+      )
+    }
     name => format!("running {}", clip(name, 64)),
   }
 }
@@ -2928,6 +2990,12 @@ pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
     }
     "write_file" | "edit_file" => {
       format!("{} {}", call.name, path.unwrap_or_default())
+    }
+    "run_command" => {
+      format!(
+        "run `{}`",
+        clip(text("command").as_deref().unwrap_or(""), 70)
+      )
     }
     name => format!("{} {}", clip(name, 64), clip(&call.arguments, 80)),
   }

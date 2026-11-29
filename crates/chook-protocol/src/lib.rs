@@ -341,11 +341,20 @@ pub mod method {
   /// [`crate::FolderRemoveParams`] → [`crate::FoldersChanged`]: leaves a
   /// folder out of the session, with the same restart.
   pub const FOLDERS_REMOVE: &str = "folders/remove";
+  /// No params → [`crate::CommandList`]: the commands the model ran in
+  /// this session, the running ones first.
+  pub const COMMANDS_LIST: &str = "commands/list";
+  /// [`crate::CommandOutputParams`] → [`crate::CommandOutput`]: what a
+  /// command printed (the start and the end of long output).
+  pub const COMMANDS_OUTPUT: &str = "commands/output";
+  /// [`crate::CommandParams`] → `{}`: stops a running command and
+  /// everything it started.
+  pub const COMMANDS_STOP: &str = "commands/stop";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 58] = [
+  pub const ALL: [&str; 61] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -404,6 +413,9 @@ pub mod method {
     MCP_PROMPT,
     FOLDERS_ADD,
     FOLDERS_REMOVE,
+    COMMANDS_LIST,
+    COMMANDS_OUTPUT,
+    COMMANDS_STOP,
   ];
 }
 
@@ -1336,6 +1348,41 @@ pub enum Event {
   },
   /// An entry went up on the team board.
   BoardPosted { entry: BoardEntry },
+  /// The model's command `id` started (see docs/commands.md); `tool_id`
+  /// is the `tool_started` line of its `run_command` call. `cwd` is
+  /// relative to the project folder.
+  CommandStarted {
+    id: u64,
+    command: String,
+    cwd: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    tool_id: Option<String>,
+  },
+  /// More output of command `id` (stdout and stderr together, colour
+  /// codes taken out), at most a few times a second.
+  CommandOutput { id: u64, text: String },
+  /// Command `id` and everything it started have ended: its exit code
+  /// (none when a signal ended it, it was stopped or timed out), how long
+  /// it ran and how much it printed.
+  CommandFinished {
+    id: u64,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    signal: Option<i32>,
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(default)]
+    stopped: bool,
+    /// It could not be started: why.
+    #[serde(default)]
+    error: Option<String>,
+    duration_ms: u64,
+    output_bytes: u64,
+    output_lines: u64,
+  },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
   /// A newer chook release is published (the daily look, see
@@ -1372,6 +1419,65 @@ pub enum Event {
 }
 
 // Parameters and results.
+
+/// One of the model's commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandInfo {
+  pub id: u64,
+  pub command: String,
+  /// Relative to the project folder.
+  pub cwd: String,
+  pub background: bool,
+  /// Still running.
+  pub running: bool,
+  /// Seconds it ran (so far).
+  pub seconds: f64,
+  #[serde(default)]
+  pub exit_code: Option<i32>,
+  /// `exit 0`, `exit 1`, `timed out`, `stopped`, `running`, ...
+  pub state: String,
+  pub output_bytes: u64,
+  pub output_lines: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandList {
+  pub commands: Vec<CommandInfo>,
+  /// Why the model cannot run commands in this session, if it cannot.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+  /// How commands are confined, e.g. `Landlock ABI 7 · no network`.
+  #[serde(default)]
+  pub sandbox: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandParams {
+  pub id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandOutputParams {
+  pub id: u64,
+  /// Byte offset to start at (default 0).
+  #[serde(default)]
+  pub since: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandOutput {
+  pub command: CommandInfo,
+  /// The output from `since`; where parts are no longer kept, a line
+  /// `[… 3.4 MB left out …]` stands for them.
+  pub text: String,
+  /// Byte offset of the end of `text`, for the next request.
+  pub end: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -3285,6 +3391,10 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("folder-add-params.json", one::<FolderAddParams>()),
     ("folder-remove-params.json", one::<FolderRemoveParams>()),
     ("folders-changed.json", one::<FoldersChanged>()),
+    ("command-list.json", one::<CommandList>()),
+    ("command-params.json", one::<CommandParams>()),
+    ("command-output-params.json", one::<CommandOutputParams>()),
+    ("command-output.json", one::<CommandOutput>()),
   ]
 }
 

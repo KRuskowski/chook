@@ -1815,6 +1815,105 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         None => indented(line),
       }
     }
+    Entry::Command {
+      id: cmd,
+      command,
+      cwd,
+      background,
+      output,
+      dropped,
+      running,
+      exit_code,
+      ended,
+      duration_ms,
+      lines,
+      expanded,
+      ..
+    } => {
+      let (icon, color, state) = match (running, exit_code, ended) {
+        (true, _, _) => (Icon::LoaderCircle, c.info, "running…".to_string()),
+        (false, _, Some(how)) => (Icon::CircleX, c.error, how.clone()),
+        (false, Some(0), None) => (Icon::Terminal, c.success, "exit 0".into()),
+        (false, Some(code), None) => {
+          (Icon::CircleX, c.error, format!("exit {code}"))
+        }
+        (false, None, None) => (Icon::CircleX, c.error, "ended".into()),
+      };
+      let first = command.lines().next().unwrap_or("");
+      let shown: String = first.chars().take(120).collect();
+      let mut head = Rich::new()
+        .icon(icon, color)
+        .bold(&format!("$ {shown}"), c.text)
+        .add("  ", c.text)
+        .add(&state, color);
+      if !*running {
+        head = head.add(
+          &format!(
+            "  ·  {:.1} s  ·  {lines} lines",
+            *duration_ms as f64 / 1000.0
+          ),
+          c.text_secondary,
+        );
+      }
+      if cwd != "." {
+        head = head.add(&format!("  ·  in {cwd}"), c.text_disabled);
+      }
+      if *background {
+        head = head.add("  ·  background", c.text_disabled);
+      }
+      let mut children = vec![head.label(13.0)];
+      let all: Vec<&str> = output.trim_end_matches('\n').lines().collect();
+      const FOLDED: usize = 12;
+      let from = if *expanded {
+        0
+      } else {
+        all.len().saturating_sub(FOLDED)
+      };
+      if !all.is_empty() {
+        let mut text = String::new();
+        if *dropped > 0 {
+          text.push_str("… earlier output left out …\n");
+        } else if from > 0 {
+          text.push_str(&format!("… {from} lines above …\n"));
+        }
+        text.push_str(&all[from..].join("\n"));
+        let f = fence(&text);
+        children.push(ui::markdown(
+          body_id,
+          &format!("{f}text\n{text}\n{f}"),
+          ui::markdown_style(theme),
+        ));
+      }
+      let mut buttons = Vec::new();
+      if all.len() > FOLDED {
+        let label = if *expanded {
+          "Show less".to_string()
+        } else {
+          format!("Show all {} lines", all.len())
+        };
+        buttons.push(ui::button(
+          &label,
+          &format!("command:toggle:{id}"),
+          Look::Flat,
+          theme,
+        ));
+      }
+      if *running {
+        buttons.push(ui::button(
+          "Stop",
+          &format!("command:stop:{cmd}"),
+          Look::Danger,
+          theme,
+        ));
+      }
+      if !buttons.is_empty() {
+        children.push(ui::row(6.0, 28.0, buttons));
+      }
+      card(
+        BoxStyle::fill(mix(c.surface, c.background, 0.5)).with_radius(10.0),
+        children,
+      )
+    }
     Entry::Change {
       title,
       summary,

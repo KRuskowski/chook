@@ -1,6 +1,6 @@
 # Working with files
 
-chook can let the model look at the files in one folder and change them. This is on by default: `chook` in a folder, interactive or with a question, gives the model tools to list, read, search, write and edit the files there. What it may do without asking depends on the session's *mode* and on your *rules*; [permissions.md](permissions.md) has every detail.
+chook can let the model look at the files in one folder, change them and run commands there. This is on by default: `chook` in a folder, interactive or with a question, gives the model tools to list, read, search, write and edit the files there, and to run commands (builds, tests, linters, git) in a sandbox. What it may do without asking depends on the session's *mode* and on your *rules*; [permissions.md](permissions.md) has every detail.
 
 ```sh
 cd ~/src/my-project
@@ -21,9 +21,9 @@ A session can also have several folders, a *project*: saved once with `chook pro
 | Mode | What the model may do |
 |------|-----------------------|
 | `chat` | No file tools: a plain chat. |
-| `plan` | Read-only: list, read and search. |
-| `ask` | Reads are free; every change asks you first. |
-| `auto-edit` | **Default.** Changes inside the folder apply without asking, and you see each diff. Helper agents and merges ask. |
+| `plan` | Read-only: list, read and search. No commands. |
+| `ask` | Reads are free; every change and every command asks you first. |
+| `auto-edit` | **Default.** Changes inside the folder apply without asking, and you see each diff. Commands your rules allow run; other commands, helper agents and merges ask. |
 | `yolo` | Nothing asks. Deny rules and the sandbox still apply. |
 
 Switch with **Shift+Tab** in the chat (the status line under the input box shows the mode), `/mode NAME`, `--mode NAME`, or `mode = "..."` in the config. `--read-only` is `--mode plan` and `--yes` is `--mode yolo`. Rules in your config (for example `deny = ["edit:Cargo.lock"]`) win over the mode; see [permissions.md](permissions.md#rules).
@@ -34,7 +34,7 @@ When chook starts in your home folder or in `/`, it says so in a dim line: the m
 
 ## What the model can do
 
-The model gets five tools, all working inside the folder (the *root*):
+The model gets five file tools, all working inside the folder (the *root*):
 
 | Tool | What it does |
 |------|--------------|
@@ -44,7 +44,11 @@ The model gets five tools, all working inside the folder (the *root*):
 | `write_file` | Create a file or replace its whole content. |
 | `edit_file` | Replace one exact piece of text in a file. |
 
-In `plan` mode only the first three are offered. In a git repository the model can also start [helper agents](subagents.md) that work in parallel, each in its own copy of the project; their changes reach your project only through a merge.
+In `plan` mode only the first three are offered.
+
+It also gets `run_command`, `command_output` and `stop_command` to run commands: build the project, run its tests, linters, git and scripts, and check its own work. A command runs in a sandbox of its own: it can change the project, read and run the system's programs and your toolchains, and nothing else of your home folder; by default it has no network, and nothing it starts outlives it. Which commands run without asking is up to your rules (`allow = ["run:cargo test*"]`); [commands.md](commands.md) has the details.
+
+In a git repository the model can also start [helper agents](subagents.md) that work in parallel, each in its own copy of the project; their changes reach your project only through a merge.
 
 When the conversation (or the project) has large documents, it also gets `search_document` and `read_document` to search them ([documents.md](documents.md)); they only read, so they work in `plan` mode too and need no permission.
 
@@ -53,8 +57,6 @@ The model also gets the [memory](memory.md) tools (`remember`, `recall` and othe
 Once a long conversation was compacted to fit the model's context window, the model also gets `search_conversation` and `read_turn`, to look up what the summary left out: an earlier question, an answer, or a tool output that was cut down to a line ([context.md](context.md)).
 
 With [MCP servers](mcp.md) set up (in your config, or approved from the project's `.mcp.json`), the model also gets their tools, named `mcp__<server>__<tool>`: a GitHub server's issues, a database's queries, a documentation search. Their calls are decided under the permission class `mcp`: in `auto-edit` a tool the server marks read-only runs without asking and every other one asks; each stdio server runs in a fence of its own on Linux.
-
-There is **no tool that runs commands**, by design. The model cannot start programs, run tests or use the network through chook's own tools. It reads, changes files and explains; you run what needs running. MCP servers are the exception you choose: what their tools do (and whether they reach the network) is up to the servers you set up.
 
 Each call shows up as a line that is animated while it runs and then says how it ended: the bullet turns green when the call worked, red when it was refused or failed, and grey when it was not carried out, with a short result underneath:
 
@@ -130,14 +132,14 @@ A conversation is limited to 30 rounds of tool calls per question. After that ch
 
 1. **Path confinement.** Every path is resolved (links followed) and must lie inside the folder, or an extra folder from `[sandbox]`. Files that look like secrets are refused unless you pass `--allow-secrets`; `.git` is never changed; chook's own config, keys and data folder are out of reach even inside the folder.
 2. **Modes and rules** decide what runs, what asks and what is refused, as above.
-3. **The kernel sandbox** locks the whole process into the folder, chook's data folder and the extra folders and forbids starting programs: Landlock on Linux, which with `network = "provider"` also limits TCP connections to the provider's port, and an AppContainer with a job object on Windows. The startup line says how much of it holds:
+3. **The kernel sandbox** locks the whole process into the folder, chook's data folder and the extra folders and forbids starting programs (commands run in a sandbox of their own, see [commands.md](commands.md#the-sandbox)): Landlock on Linux, which with `network = "provider"` also limits TCP connections to the provider's port, and an AppContainer with a job object on Windows. The startup line says how much of it holds:
 
    ```
-   agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53
-   agent mode · root C:\src\app · auto-edit · AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders) · network not limited to the provider: an AppContainer gets the whole network or none
+   agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · commands: Landlock ABI 7, no network
+   agent mode · root C:\src\app · auto-edit · AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders) · network not limited to the provider: an AppContainer gets the whole network or none · commands: AppContainer chook.run.4321.5d0e1f22, no network
    ```
 
-4. **The audit log** records every call with its outcome and the rule (or mode) that decided it.
+4. **The audit log** records every call with its outcome and the rule (or mode) that decided it; for a command also the command line, its folder, the exit code and how long it ran.
 
 Details, and what the sandbox does not cover: [permissions.md](permissions.md#the-sandbox).
 
@@ -145,9 +147,9 @@ Because of the lock, a few things go through the *supervisor*, a second chook pr
 
 ## Windows and macOS
 
-On Windows chook runs in an AppContainer instead of under Landlock: the same folders, no programs, but the network is not limited to the provider's port, and a provider on the same computer (`localhost`) means chook runs without it. [windows.md](windows.md#the-sandbox-appcontainer) has the details.
+On Windows chook runs in an AppContainer instead of under Landlock: the same folders, no programs (commands get an AppContainer of their own), but the network is not limited to the provider's port, and a provider on the same computer (`localhost`) means chook runs without it. [windows.md](windows.md#the-sandbox-appcontainer) has the details.
 
-macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and the audit log work the same there; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted.
+macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and the audit log work the same there, and every command asks first; the startup line says "Landlock not enforced (Landlock exists only on Linux)", and the network is not restricted.
 
 ## In the interactive chat
 
@@ -160,6 +162,7 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 - `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md); `/workspaces` manages all their workspaces ([workspaces.md](workspaces.md)).
 - `/memory` shows what chook remembers: browse by region, search, look at a fact, forget it, move it or change its importance ([memory.md](memory.md)).
 - Ctrl+G opens what you are typing in your text editor (`$VISUAL`, else `$EDITOR`, else `vi`; `notepad` on Windows). Save and close it, check the text, then press Enter to send. `[sandbox] exec = []` switches this off.
+- `/commands` lists the model's commands, `/output [ID]` (or Ctrl+O) shows the whole output of one, `/stop ID` stops one ([commands.md](commands.md#in-the-chat)).
 - `/attach`, `/detach`, `@path` and `/screenshot` attach files and screenshots to the next message (see [Images, PDFs and files](#images-pdfs-and-files)).
 - `/mcp` lists the MCP servers with their state and tools, approves a project's, switches one off or on, restarts one; `/mcp:SERVER:PROMPT` sends a server's prompt ([mcp.md](mcp.md#in-the-chat)).
 

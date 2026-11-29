@@ -1,0 +1,444 @@
+//! The model's commands through `chook serve --stdio`, as the desktop app
+//! sees them: a `run_command` call reported as `command_started`,
+//! `command_output` and `command_finished` events, and `commands/list`,
+//! `commands/output` and `commands/stop`, each checked against its JSON
+//! Schema in docs/protocol/. The command runs in the runner's sandbox.
+//!
+//! Everything runs against a scripted OpenAI-compatible server on a local
+//! port, with a throw-away home, config and data folder.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// How long any single step may take.
+const STEP: Duration = Duration::from_secs(60);
+
+// A scripted provider.
+
+/// Picks the streamed `delta`s answering a chat request's body.
+type Router = Arc<dyn Fn(&Value) -> Vec<Value> + Send + Sync>;
+
+/// A mock provider; returns its URL and the request bodies it got.
+fn provider(
+  router: impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let log = Arc::clone(&seen);
+  let router: Router = Arc::new(router);
+  thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      let log = Arc::clone(&log);
+      let router = Arc::clone(&router);
+      thread::spawn(move || answer(stream, &log, &router));
+    }
+  });
+  (url, seen)
+}
+
+fn answer(mut stream: TcpStream, log: &Mutex<Vec<Value>>, router: &Router) {
+  let mut reader = BufReader::new(stream.try_clone().unwrap());
+  let mut first = String::new();
+  if reader.read_line(&mut first).is_err() {
+    return;
+  }
+  let mut len = 0;
+  loop {
+    let mut h = String::new();
+    if reader.read_line(&mut h).unwrap_or(0) == 0 {
+      return;
+    }
+    let h = h.trim_end();
+    if h.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = h.split_once(':')
+      && k.eq_ignore_ascii_case("content-length")
+    {
+      len = v.trim().parse().unwrap_or(0);
+    }
+  }
+  let mut body = vec![0; len];
+  if reader.read_exact(&mut body).is_err() {
+    return;
+  }
+  if first.starts_with("GET") {
+    let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
+    let _ = write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    );
+    return;
+  }
+  let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+  log.lock().unwrap().push(req.clone());
+  let deltas = router(&req);
+  let _ = write!(
+    stream,
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+     Connection: close\r\n\r\n"
+  );
+  for d in deltas {
+    let chunk = json!({"choices": [{"index": 0, "delta": d}]});
+    let _ = write!(stream, "data: {chunk}\n\n");
+  }
+  let _ = write!(
+    stream,
+    "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
+     \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
+  );
+}
+
+fn text(t: &str) -> Vec<Value> {
+  vec![json!({"content": t})]
+}
+
+// The server.
+
+struct Server {
+  child: Child,
+  stdin: Option<ChildStdin>,
+  lines: Receiver<Value>,
+  next_id: i64,
+}
+
+impl Server {
+  fn start(home: &Path, project: &Path, url: &str, extra: &[&str]) -> Server {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    cmd
+      .args(["serve", "--stdio", "--url", url, "-m", "m"])
+      .args(extra)
+      // Tests never download the local model.
+      .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
+      .current_dir(project)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null());
+    for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
+    }
+    cmd
+      .env("HOME", home)
+      .env("USERPROFILE", home)
+      .env("APPDATA", home.join("appdata"))
+      .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+      .env("XDG_DATA_HOME", home.join("xdg-data"))
+      .env("CHOOK_DATA_DIR", home.join("data"))
+      .env("CHOOK_CONFIG", home.join("config.toml"))
+      .env("CHOOK_API_KEY", "sk-test");
+    let mut child = cmd.spawn().expect("start chook serve");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+      for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let value: Value = serde_json::from_str(&line)
+          .unwrap_or_else(|e| panic!("not one JSON message: {line:?}: {e}"));
+        if tx.send(value).is_err() {
+          break;
+        }
+      }
+    });
+    let mut server = Server {
+      stdin: child.stdin.take(),
+      child,
+      lines: rx,
+      next_id: 1,
+    };
+    let init = server.call(
+      "initialize",
+      json!({"protocol_version": 1, "client_name": "commands test"}),
+      &mut Vec::new(),
+    );
+    assert!(init.get("result").is_some(), "{init}");
+    server
+  }
+
+  fn send(&mut self, method: &str, params: Value) -> i64 {
+    let id = self.next_id;
+    self.next_id += 1;
+    let msg = json!({"jsonrpc": "2.0", "id": id, "method": method,
+                     "params": params});
+    let stdin = self.stdin.as_mut().unwrap();
+    writeln!(stdin, "{msg}").unwrap();
+    stdin.flush().unwrap();
+    id
+  }
+
+  fn next(&self) -> Value {
+    match self.lines.recv_timeout(STEP) {
+      Ok(v) => v,
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+    }
+  }
+
+  /// Sends a request and reads until its response; events on the way go
+  /// to `events`.
+  fn call(
+    &mut self,
+    method: &str,
+    params: Value,
+    events: &mut Vec<Value>,
+  ) -> Value {
+    let id = self.send(method, params);
+    let deadline = Instant::now() + STEP;
+    loop {
+      assert!(Instant::now() < deadline, "no response to {method}");
+      let msg = self.next();
+      if msg["id"] == id {
+        return msg;
+      }
+      if msg["method"] == "event" {
+        events.push(msg["params"].clone());
+      }
+    }
+  }
+
+  /// [`Server::call`], expecting a result.
+  fn ok(&mut self, method: &str, params: Value) -> Value {
+    let reply = self.call(method, params, &mut Vec::new());
+    assert!(reply["error"].is_null(), "{method}: {reply}");
+    reply["result"].clone()
+  }
+}
+
+impl Drop for Server {
+  fn drop(&mut self) {
+    if self.stdin.is_some() {
+      let _ = self.send("shutdown", json!({}));
+      self.stdin = None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+      if !matches!(self.child.try_wait(), Ok(None)) {
+        return;
+      }
+      thread::sleep(Duration::from_millis(50));
+    }
+    // Only our own child, and only if it is still there.
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+// JSON Schema: the subset schemars writes, strict about unknown fields so
+// that the documented schema and the server cannot drift apart.
+
+fn schema(name: &str) -> Value {
+  let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("../../docs/protocol")
+    .join(name);
+  let text = std::fs::read_to_string(&path)
+    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+  serde_json::from_str(&text).unwrap()
+}
+
+fn type_fits(t: &str, v: &Value) -> bool {
+  match t {
+    "string" => v.is_string(),
+    "integer" => v.is_i64() || v.is_u64(),
+    "number" => v.is_number(),
+    "boolean" => v.is_boolean(),
+    "object" => v.is_object(),
+    "array" => v.is_array(),
+    "null" => v.is_null(),
+    _ => false,
+  }
+}
+
+fn check(s: &Value, root: &Value, v: &Value, at: &str) -> Result<(), String> {
+  if s == &Value::Bool(true) {
+    return Ok(());
+  }
+  if let Some(r) = s.get("$ref").and_then(Value::as_str) {
+    let name = r
+      .strip_prefix("#/$defs/")
+      .ok_or_else(|| format!("{at}: unsupported $ref {r}"))?;
+    return check(&root["$defs"][name], root, v, at);
+  }
+  for (key, need_one) in [("oneOf", true), ("anyOf", false)] {
+    if let Some(list) = s.get(key).and_then(Value::as_array) {
+      let fits = list
+        .iter()
+        .filter(|alt| check(alt, root, v, at).is_ok())
+        .count();
+      if fits == 0 || (need_one && fits > 1) {
+        return Err(format!("{at}: {v} fits {fits} of the {key} schemas"));
+      }
+    }
+  }
+  if let Some(list) = s.get("allOf").and_then(Value::as_array) {
+    for alt in list {
+      check(alt, root, v, at)?;
+    }
+  }
+  if let Some(c) = s.get("const")
+    && c != v
+  {
+    return Err(format!("{at}: {v} is not {c}"));
+  }
+  if let Some(e) = s.get("enum").and_then(Value::as_array)
+    && !e.contains(v)
+  {
+    return Err(format!("{at}: {v} is not one of {e:?}"));
+  }
+  if let Some(t) = s.get("type") {
+    let types: Vec<&str> = match t {
+      Value::String(one) => vec![one.as_str()],
+      Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+      _ => Vec::new(),
+    };
+    if !types.iter().any(|t| type_fits(t, v)) {
+      return Err(format!("{at}: {v} is not of type {t}"));
+    }
+  }
+  if let (Some(min), Some(n)) =
+    (s.get("minimum").and_then(Value::as_f64), v.as_f64())
+    && n < min
+  {
+    return Err(format!("{at}: {n} is below {min}"));
+  }
+  if let (Some(max), Some(n)) =
+    (s.get("maximum").and_then(Value::as_f64), v.as_f64())
+    && n > max
+  {
+    return Err(format!("{at}: {n} is above {max}"));
+  }
+  if let Some(obj) = v.as_object()
+    && (s.get("properties").is_some() || s.get("required").is_some())
+  {
+    let props = s.get("properties").and_then(Value::as_object);
+    for r in s
+      .get("required")
+      .and_then(Value::as_array)
+      .into_iter()
+      .flatten()
+    {
+      let r = r.as_str().unwrap_or("");
+      if !obj.contains_key(r) {
+        return Err(format!("{at}: `{r}` is missing"));
+      }
+    }
+    for (k, value) in obj {
+      match props.and_then(|p| p.get(k)) {
+        Some(sub) => check(sub, root, value, &format!("{at}.{k}"))?,
+        None => return Err(format!("{at}: `{k}` is not in the schema")),
+      }
+    }
+  }
+  if let (Some(items), Some(list)) = (s.get("items"), v.as_array()) {
+    for (i, item) in list.iter().enumerate() {
+      check(items, root, item, &format!("{at}[{i}]"))?;
+    }
+  }
+  Ok(())
+}
+
+/// Checks `v` against docs/protocol/`name`.
+fn fits(name: &str, v: &Value) {
+  let s = schema(name);
+  if let Err(e) = check(&s, &s, v, "$") {
+    panic!("{name}: {e}\nvalue: {v:#}");
+  }
+}
+
+fn error_code(reply: &Value) -> i64 {
+  reply["error"]["code"].as_i64().unwrap_or(0)
+}
+
+/// The provider: a `run_command` call first, then an answer.
+fn router(req: &Value) -> Vec<Value> {
+  let answered = req["messages"]
+    .as_array()
+    .is_some_and(|m| m.iter().any(|m| m["role"] == "tool"));
+  if answered {
+    return text("done");
+  }
+  vec![json!({"tool_calls": [{"index": 0, "id": "c1", "function": {
+    "name": "run_command",
+    "arguments": "{\"command\":\"echo hi-from-serve && echo two\"}"}}]})]
+}
+
+#[test]
+fn commands_are_reported_listed_and_read() {
+  let home = tempfile::tempdir().unwrap();
+  let project = home.path().join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  let (url, _seen) = provider(router);
+  let mut server =
+    Server::start(home.path(), &project, &url, &["--allow", "run:echo*"]);
+  server.ok("turn/send", json!({"text": "run it"}));
+  let mut events = Vec::new();
+  let deadline = Instant::now() + STEP;
+  loop {
+    assert!(Instant::now() < deadline, "the turn never finished");
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    let done = event["type"] == "turn_finished";
+    events.push(event);
+    if done {
+      break;
+    }
+  }
+  let of = |t: &str| -> Vec<&Value> {
+    events.iter().filter(|e| e["type"] == t).collect()
+  };
+  let started = of("command_started");
+  assert_eq!(started.len(), 1, "{events:#?}");
+  assert_eq!(started[0]["command"], "echo hi-from-serve && echo two");
+  assert_eq!(started[0]["cwd"], ".");
+  assert!(started[0]["tool_id"].is_string(), "{:#}", started[0]);
+  let output: String = of("command_output")
+    .iter()
+    .map(|e| e["text"].as_str().unwrap().to_string())
+    .collect();
+  assert_eq!(output, "hi-from-serve\ntwo\n");
+  let finished = of("command_finished");
+  assert_eq!(finished.len(), 1);
+  assert_eq!(finished[0]["exit_code"], 0);
+  assert_eq!(finished[0]["output_lines"], 2);
+  for e in events
+    .iter()
+    .filter(|e| e["type"].as_str().unwrap_or("").starts_with("command_"))
+  {
+    fits("event.json", e);
+  }
+  // The command's events come before its tool line's end.
+  let at = |t: &str| events.iter().position(|e| e["type"] == t).unwrap();
+  assert!(at("command_finished") < at("tool_finished"), "{events:#?}");
+
+  let list = server.ok("commands/list", json!({}));
+  fits("command-list.json", &list);
+  assert_eq!(list["commands"][0]["id"], 1);
+  assert_eq!(list["commands"][0]["state"], "exit 0");
+  assert_eq!(list["commands"][0]["running"], false);
+  let out = server.ok("commands/output", json!({"id": 1}));
+  fits("command-output.json", &out);
+  assert_eq!(out["text"], "hi-from-serve\ntwo\n");
+  assert_eq!(out["end"], 18);
+  let out = server.ok("commands/output", json!({"id": 1, "since": 14}));
+  assert_eq!(out["text"], "two\n");
+  let reply = server.call("commands/stop", json!({"id": 99}), &mut Vec::new());
+  assert_eq!(error_code(&reply), -32000, "{reply}");
+  let reply =
+    server.call("commands/output", json!({"id": "x"}), &mut Vec::new());
+  assert_eq!(error_code(&reply), -32602, "{reply}");
+}

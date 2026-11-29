@@ -754,6 +754,64 @@ fn agent_refuses_paths_outside_the_folder() {
   );
 }
 
+#[test]
+fn commands_run_as_the_rules_say_and_are_audited() {
+  let mock = MockServer::scripted(vec![
+    vec![serde_json::json!({"tool_calls": [
+      {"index": 0, "id": "c_ok", "function": {"name": "run_command",
+        "arguments": "{\"command\":\"echo hello-from-a-command\"}"}},
+      {"index": 1, "id": "c_deny", "function": {"name": "run_command",
+        "arguments": "{\"command\":\"git push origin main\"}"}},
+      {"index": 2, "id": "c_ask", "function": {"name": "run_command",
+        "arguments": "{\"command\":\"ls -la\"}"}}
+    ]})],
+    text_reply("Done."),
+  ]);
+  let sb = Sandbox::new("agent-commands");
+  let project = sb.project("a.txt", "a\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(
+      &mock.url,
+      &[
+        "--allow",
+        "run:echo*",
+        "--deny",
+        "run:git push*",
+        "run things",
+      ],
+    ),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  let ok = tool_result(&reqs[1], "c_ok");
+  assert!(ok.contains("hello-from-a-command"), "{ok}");
+  assert!(ok.contains("exit 0"), "{ok}");
+  let denied = tool_result(&reqs[1], "c_deny");
+  assert!(denied.contains("deny run:git push*"), "{denied}");
+  // Nobody can be asked here.
+  let asked = tool_result(&reqs[1], "c_ask");
+  assert!(asked.contains("Not run"), "{asked}");
+  let system = body(&reqs[0])["messages"][0]["content"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  assert!(system.contains("run_command"), "{system}");
+  let audit = audit_lines(&sb);
+  let commands: Vec<&serde_json::Value> = audit
+    .iter()
+    .filter(|l| l["tool"] == "run_command")
+    .collect();
+  assert_eq!(commands.len(), 3, "{audit:#?}");
+  assert_eq!(commands[0]["command"], "echo hello-from-a-command");
+  assert_eq!(commands[0]["exit"], 0);
+  assert_eq!(commands[0]["rule"], "allow run:echo*");
+  assert_eq!(commands[1]["outcome"], "denied");
+  assert_eq!(commands[2]["outcome"], "denied");
+}
+
 fn edit_reply() -> Reply {
   tool_call_reply(
     "call_e1",
@@ -939,6 +997,9 @@ fn file_tools_are_the_default_and_chat_has_none() {
       "search",
       "write_file",
       "edit_file",
+      "run_command",
+      "command_output",
+      "stop_command",
       "recall",
       "memory_get",
       "remember",

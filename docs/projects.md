@@ -122,6 +122,10 @@ Each folder's own `.chook/config.toml` counts and may only tighten, as for a sin
 
 `chook --permissions -P shop` (or with `--add-dir`) prints the folders and the rules that result.
 
+## Commands
+
+The model's [commands](commands.md) can reach every folder of the project as the file tools can: read and change the writable ones, only read (and run programs in) the read-only ones, which the kernel sandbox of the commands enforces too. A command starts in the first folder; `cwd` names another by its name (`web`, `web/client`). Each writable folder's `.git` stays read only for commands on Linux, as for a single folder.
+
 ## Instruction files
 
 Each folder's instruction files are read for it: `CHOOK.md` and `.chook/instructions.md` at the top of every folder, the files of other tools that `[memory] instruction_files` names (`AGENTS.md`, `CLAUDE.md`, ...; see [memory.md](memory.md)), and those in the folders down to where chook was started when that lies inside a folder. In the system prompt each is named with its folder (`# Instructions from the repository (api/CHOOK.md)`), and like every repository file they count as written by whoever controls that folder, not by you. Your own `CHOOK.md` comes first, as always. `/instructions` and the desktop app's Instructions panel list them under the same names; the files of a read-only folder are shown but not edited.

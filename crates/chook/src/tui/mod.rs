@@ -1061,6 +1061,7 @@ impl Tui {
           input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
         }
         Action::Submit(text) => break Read::Line(text),
+        Action::ShowOutput => break Read::Line("/output".into()),
         // In a view, Ctrl+D goes back to the main agent.
         Action::Eof if self.view.is_some() => break Read::Switch(Target::Main),
         Action::Eof => break Read::Eof,
@@ -1430,6 +1431,7 @@ impl Tui {
           input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
         }
         Action::Submit(text) => break Read::Line(text),
+        Action::ShowOutput => break Read::Line("/output".into()),
         Action::Eof => break Read::Eof,
         Action::Editor(text) => break Read::Editor(text),
         Action::ClearScreen => {

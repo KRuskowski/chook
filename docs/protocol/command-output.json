@@ -1,0 +1,90 @@
+{
+  "$defs": {
+    "CommandInfo": {
+      "description": "One of the model's commands.",
+      "properties": {
+        "background": {
+          "type": "boolean"
+        },
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Relative to the project folder.",
+          "type": "string"
+        },
+        "exit_code": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_lines": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "description": "Still running.",
+          "type": "boolean"
+        },
+        "seconds": {
+          "description": "Seconds it ran (so far).",
+          "format": "double",
+          "type": "number"
+        },
+        "state": {
+          "description": "`exit 0`, `exit 1`, `timed out`, `stopped`, `running`, ...",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "command",
+        "cwd",
+        "background",
+        "running",
+        "seconds",
+        "state",
+        "output_bytes",
+        "output_lines"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "command": {
+      "$ref": "#/$defs/CommandInfo"
+    },
+    "end": {
+      "description": "Byte offset of the end of `text`, for the next request.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "text": {
+      "description": "The output from `since`; where parts are no longer kept, a line\n`[… 3.4 MB left out …]` stands for them.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "command",
+    "text",
+    "end"
+  ],
+  "title": "CommandOutput",
+  "type": "object"
+}

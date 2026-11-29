@@ -2,10 +2,10 @@
 //! and what is never allowed.
 //!
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
-//! `edit`, `spawn`, `merge`, `exec` (programs started on the user's
-//! behalf, such as the editor), `memory` (the persistent memory's tools),
-//! `mcp` (the tools of MCP servers) and `net` (reserved for a future web
-//! tool).
+//! `edit`, `spawn`, `merge`, `run` (the model's commands), `exec`
+//! (programs started on the user's behalf, such as the editor), `memory`
+//! (the persistent memory's tools), `mcp` (the tools of MCP servers)
+//! and `net` (reserved for a future web tool).
 //! The session's *mode* ([`Mode`]) gives every class a default policy
 //! (allow, ask or deny); *rules* override it for a whole class or for
 //! paths matching a glob.
@@ -21,7 +21,11 @@
 //! against the helper's name, for `exec` against the program (`editor`),
 //! for `memory` against `read` or `write` (what the memory tool does),
 //! for `mcp` against `<server>:<tool>` (a glob without `:` names servers:
-//! `mcp:github` is every tool of `github`).
+//! `mcp:github` is every tool of `github`),
+//! for `run` against the command line, normalized (see
+//! [`crate::run::cmdline`]): there `*` matches anything, spaces and `/`
+//! included, and a line of several commands is decided command by command
+//! (see [`crate::run::decide`]).
 //!
 //! How a call is decided ([`Permissions::decide`]):
 //!
@@ -58,6 +62,8 @@ pub enum Class {
   Spawn,
   /// `request_merge`.
   Merge,
+  /// `run_command`: the model's commands, in the runner's sandbox.
+  Run,
   /// Programs the supervisor starts on the user's behalf (the editor).
   Exec,
   /// The memory tools: `recall` and `memory_get` read, `remember`,
@@ -74,12 +80,13 @@ pub const MEMORY_READ: &str = "read";
 pub const MEMORY_WRITE: &str = "write";
 
 impl Class {
-  pub const ALL: [Class; 9] = [
+  pub const ALL: [Class; 10] = [
     Class::Read,
     Class::Write,
     Class::Edit,
     Class::Spawn,
     Class::Merge,
+    Class::Run,
     Class::Exec,
     Class::Memory,
     Class::Mcp,
@@ -93,6 +100,7 @@ impl Class {
       Class::Edit => "edit",
       Class::Spawn => "spawn",
       Class::Merge => "merge",
+      Class::Run => "run",
       Class::Exec => "exec",
       Class::Memory => "memory",
       Class::Mcp => "mcp",
@@ -113,6 +121,7 @@ impl Class {
       "edit_file" => Some(Class::Edit),
       "spawn_agent" | "message_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
+      "run_command" => Some(Class::Run),
       name if crate::memory::tools::is_memory_tool(name) => Some(Class::Memory),
       name if crate::mcp::is_tool(name) => Some(Class::Mcp),
       _ => None,
@@ -132,6 +141,7 @@ impl Class {
       Class::Edit => "edit_file",
       Class::Spawn => "spawn_agent, message_agent (helper agents)",
       Class::Merge => "request_merge (merging a helper's work)",
+      Class::Run => "run_command (the model's commands, in a sandbox)",
       Class::Exec => "programs chook starts for you (the editor)",
       Class::Memory => "the memory tools (memory:read, memory:write)",
       Class::Mcp => "the tools of MCP servers (mcp:<server>:<tool>)",
@@ -380,7 +390,7 @@ impl Source {
   }
 
   /// 0 for flags, 1 for this session, 2 for the config files.
-  fn layer(&self) -> usize {
+  pub fn layer(&self) -> usize {
     match self {
       Source::Flag => 0,
       Source::Session => 1,
@@ -414,6 +424,8 @@ enum Pattern {
   Absolute(GlobMatcher),
   /// A helper or program name.
   Name(GlobMatcher),
+  /// A command line (normalized).
+  Command(GlobMatcher),
 }
 
 /// One `allow`, `ask` or `deny` entry.
@@ -455,6 +467,16 @@ impl Rule {
     self.pattern.is_none()
   }
 
+  /// True when the rule covers `class` on `subject`.
+  pub fn applies(&self, class: Class, subject: &Subject) -> bool {
+    self.matches(class, subject)
+  }
+
+  /// `run` or `run:*`: a rule for every command.
+  pub fn every_command(&self) -> bool {
+    self.class_wide() || self.glob.as_deref().map(str::trim) == Some("*")
+  }
+
   fn matches(&self, class: Class, subject: &Subject) -> bool {
     if self.class != class {
       return false;
@@ -480,6 +502,7 @@ impl Rule {
           m.is_match(name.split(':').next().unwrap_or(name))
         }
       }
+      (Pattern::Command(m), Subject::Command(line)) => m.is_match(line),
       (Pattern::Name(m), Subject::Name(name)) => {
         let glob_has = self.glob.as_deref().is_some_and(|g| g.contains('@'));
         glob_has == name.contains('@') && m.is_match(name)
@@ -530,6 +553,8 @@ pub enum Subject<'a> {
   /// An MCP tool: `<server>:<tool>`, and whether the server marks it
   /// read-only (for the mode's default).
   Mcp { name: &'a str, read_only: bool },
+  /// A command line, normalized.
+  Command(&'a str),
 }
 
 impl Subject<'_> {
@@ -625,6 +650,21 @@ pub fn parse_rule(
   }
   let pattern = if class.has_paths() {
     path_pattern(glob, home)?
+  } else if class == Class::Run {
+    let normalized = crate::run::cmdline::normalize_glob(glob);
+    let m = GlobBuilder::new(&normalized)
+      .literal_separator(false)
+      .backslash_escape(true)
+      .build()
+      .map_err(|e| RuleError(format!("bad pattern `{glob}`: {}", e.kind())))?
+      .compile_matcher();
+    return Ok(Rule {
+      policy,
+      class,
+      glob: Some(glob.to_string()),
+      pattern: Some(Pattern::Command(m)),
+      source,
+    });
   } else {
     if glob.contains('/') || glob.contains('\\') {
       return err(format!(
@@ -1327,14 +1367,14 @@ mod tests {
   #[test]
   fn mode_defaults_per_class() {
     use Policy::{Allow as A, Ask as K, Deny as D};
-    // read, write, edit, spawn, merge, exec, memory (reading), net
+    // read, write, edit, spawn, merge, run, exec, memory (reading), net
     // (inside the project).
-    let table: [(Mode, [Policy; 8]); 5] = [
-      (Mode::Chat, [D, D, D, D, D, A, D, D]),
-      (Mode::Plan, [A, D, D, D, D, A, A, D]),
-      (Mode::Ask, [A, K, K, K, K, A, A, K]),
-      (Mode::AutoEdit, [A, A, A, K, K, A, A, K]),
-      (Mode::Yolo, [A, A, A, A, A, A, A, A]),
+    let table: [(Mode, [Policy; 9]); 5] = [
+      (Mode::Chat, [D, D, D, D, D, D, A, D, D]),
+      (Mode::Plan, [A, D, D, D, D, D, A, A, D]),
+      (Mode::Ask, [A, K, K, K, K, K, A, A, K]),
+      (Mode::AutoEdit, [A, A, A, K, K, K, A, A, K]),
+      (Mode::Yolo, [A, A, A, A, A, A, A, A, A]),
     ];
     for (mode, expected) in table {
       for (class, want) in Class::ALL.into_iter().zip(expected) {
@@ -1549,5 +1589,28 @@ mod tests {
     assert!(e("merge:a@b@c").contains("one `@`"));
     assert!(e("merge:@api").contains("one `@`"));
     assert!(e("merge:*/api").contains("not paths"));
+  }
+
+  #[test]
+  fn run_rules_match_command_lines() {
+    let r = rule("run:cargo  test*", Policy::Allow, user(1));
+    assert_eq!(r.text(), "run:cargo  test*");
+    let p = Permissions::new(vec![r]);
+    let d = |line: &str| {
+      p.decide(
+        Mode::AutoEdit,
+        Origin::Default,
+        Class::Run,
+        &Subject::Command(line),
+      )
+      .policy
+    };
+    assert_eq!(d("cargo test"), Policy::Allow);
+    assert_eq!(d("cargo test -p a/b --lib"), Policy::Allow);
+    assert_eq!(d("cargo build"), Policy::Ask);
+    // Paths and `..` are text in a command.
+    let r =
+      parse_rule("run:./scripts/check.sh ../x", Policy::Deny, user(2), None);
+    assert!(r.is_ok());
   }
 }

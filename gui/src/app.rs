@@ -2229,6 +2229,19 @@ impl App {
         }
       }
       ("compact", "now") => self.model.compact_now(),
+      ("command", rest) => match rest.split_once(':') {
+        Some(("toggle", id)) => {
+          if let Ok(id) = id.parse() {
+            self.model.shown_mut().toggle_command(id);
+          }
+        }
+        Some(("stop", id)) => {
+          if let Ok(id) = id.parse() {
+            self.model.command_stop(id);
+          }
+        }
+        _ => return false,
+      },
       ("choose", _) => self.close_request = true,
       ("reopen", _) => {
         self.open_request = self

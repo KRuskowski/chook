@@ -379,6 +379,14 @@ fn main() -> ExitCode {
   {
     return chook_core::mcp::host::main();
   }
+  // The runner of the model's commands (see chook_core::run), started by
+  // the session itself.
+  if std::env::args_os()
+    .nth(1)
+    .is_some_and(|a| a == chook_core::run::runner::ARG)
+  {
+    return chook_core::run::runner::main();
+  }
   // `chook __screenshot [--area]`: the desktop app's screenshot button.
   if std::env::args_os()
     .nth(1)
@@ -1162,6 +1170,29 @@ fn start_tools(
   {
     dim_note(&format!("MCP servers off: {why}"));
   }
+  // The runner of the model's commands: started before the lock, which
+  // forbids starting programs. On Windows the warden starts it in an
+  // AppContainer of its own, and the sandboxed copy takes it over after
+  // the lock below.
+  let provider_ports =
+    lockdown::connect_ports(&provider.url, &settings::proxy_urls());
+  #[cfg(not(windows))]
+  let run = chook_core::run::start(
+    &settings,
+    &sandbox,
+    &protected,
+    provider_ports.clone(),
+  );
+  #[cfg(windows)]
+  let run_setup = (warden && settings.kernel_sandbox()).then(|| {
+    chook_core::run::prepare(
+      &settings,
+      &sandbox,
+      &protected,
+      provider_ports.clone(),
+    )
+    .map(|p| p.setup)
+  });
   // Meaning search with a provider's embeddings (opt-in): its key is
   // fetched now, before the lock.
   let (embedder, embed_url) = provider_embedder(&settings, provider, file);
@@ -1212,7 +1243,20 @@ fn start_tools(
         &settings.memory.sources.user_files,
       );
       carry.mcp_host = mcp_pipes;
-      lockdown::confine(&rules, carry)?
+      // The warden's temporary folder for commands, if it comes back here
+      // (no sandbox after all): a new one follows below.
+      let run_temp = run_setup
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(|s| s.temp.clone());
+      carry.run = run_setup;
+      let report = lockdown::confine(&rules, carry)?;
+      if !chook_core::appcontainer::inside()
+        && let Some(t) = run_temp
+      {
+        let _ = std::fs::remove_dir_all(t);
+      }
+      report
     };
     if warden && let Some(warning) = settings.ignored_warning() {
       dim_note(&warning);
@@ -1264,6 +1308,9 @@ fn start_tools(
         .unwrap_or_else(|| "switched off".into()),
     )
   };
+  #[cfg(windows)]
+  let run =
+    chook_core::run::start(&settings, &sandbox, &protected, provider_ports);
   // The user's own instruction file: under the lock only the supervisor
   // can reach it.
   let global = if helpers::is_helper() {
@@ -1309,7 +1356,8 @@ fn start_tools(
   .with_memory(memory)
   .with_instructions(editor)
   .with_documents(documents)
-  .with_folders(folders);
+  .with_folders(folders)
+  .with_run(run);
   if let (Some(m), Some(plan)) = (mcp, mcp_plan) {
     // Inside the Windows sandbox: the host the unconfined chook started.
     #[cfg(windows)]
@@ -1426,6 +1474,7 @@ fn carry(
     helpers_error,
     seal,
     read_only,
+    run: None,
   }
 }
 

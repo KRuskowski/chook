@@ -359,6 +359,40 @@ pub struct SandboxConfig {
   pub network: Option<Network>,
 }
 
+/// `[run]`: the model's commands (see docs/commands.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunConfig {
+  /// Offer `run_command` (default true).
+  pub enabled: Option<bool>,
+  /// "none" (default), "provider" or "any".
+  pub network: Option<crate::run::Network>,
+  /// Seconds before a command is stopped (default 120).
+  pub timeout: Option<u64>,
+  /// The longest time limit the model may ask for (default 600).
+  pub max_timeout: Option<u64>,
+  /// Most commands in the background at once (default 4).
+  pub background: Option<usize>,
+  /// Bytes of output the model gets per result (default 30000).
+  pub output_limit: Option<usize>,
+  /// More folders commands may read and run programs from.
+  #[serde(default)]
+  pub read: Vec<toml::Spanned<String>>,
+  /// More folders commands may read and change.
+  #[serde(default)]
+  pub write: Vec<toml::Spanned<String>>,
+  /// Environment variables for commands: `NAME` (taken from chook's own
+  /// environment) or `NAME=value`.
+  #[serde(default)]
+  pub env: Vec<String>,
+  /// "sh" (default on Unix), "bash", "cmd" (default on Windows),
+  /// "powershell" or "pwsh".
+  pub shell: Option<String>,
+  /// Keep the repositories' `.git` folders read only for commands
+  /// (default true; Linux).
+  pub protect_git: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -400,6 +434,7 @@ pub struct FileConfig {
   pub models: BTreeMap<String, crate::models::ModelConfig>,
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
+  pub run: Option<RunConfig>,
   pub memory: Option<MemoryConfig>,
   pub helpers: Option<HelpersConfig>,
   pub updates: Option<UpdatesConfig>,
@@ -1369,6 +1404,24 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # extra_write = ["~/scratch"]
 # exec = ["editor", "screenshot"]
 # network = "provider"
+
+# The model's commands (docs/commands.md): builds, tests, git, in a
+# sandbox of their own (the project, your toolchains, no network by
+# default). Rules such as "run:cargo test*" in the allow list under
+# permissions let commands run without asking.
+#
+# [run]
+# enabled = true
+# network = "none"
+# timeout = 120
+# max_timeout = 600
+# background = 4
+# output_limit = 30000
+# read = ["~/opt/toolchains"]
+# write = ["~/scratch"]
+# env = ["RUST_LOG", "RUST_BACKTRACE=1"]
+# shell = "sh"
+# protect_git = true
 
 # The memory (docs/memory.md): facts the model saves with `remember` and
 # finds again in later sessions, and the instruction files CHOOK.md (in
@@ -2396,7 +2449,7 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, spawn, merge, exec, memory, mcp, net"
+       edit, spawn, merge, run, exec, memory, mcp, net"
     );
     let e = err("[memory]\nbudget = 0\n");
     assert!(

@@ -1,0 +1,97 @@
+{
+  "$defs": {
+    "CommandInfo": {
+      "description": "One of the model's commands.",
+      "properties": {
+        "background": {
+          "type": "boolean"
+        },
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Relative to the project folder.",
+          "type": "string"
+        },
+        "exit_code": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_lines": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "description": "Still running.",
+          "type": "boolean"
+        },
+        "seconds": {
+          "description": "Seconds it ran (so far).",
+          "format": "double",
+          "type": "number"
+        },
+        "state": {
+          "description": "`exit 0`, `exit 1`, `timed out`, `stopped`, `running`, ...",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "command",
+        "cwd",
+        "background",
+        "running",
+        "seconds",
+        "state",
+        "output_bytes",
+        "output_lines"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "commands": {
+      "items": {
+        "$ref": "#/$defs/CommandInfo"
+      },
+      "type": "array"
+    },
+    "sandbox": {
+      "default": null,
+      "description": "How commands are confined, e.g. `Landlock ABI 7 · no network`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "unavailable": {
+      "default": null,
+      "description": "Why the model cannot run commands in this session, if it cannot.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "commands"
+  ],
+  "title": "CommandList",
+  "type": "object"
+}

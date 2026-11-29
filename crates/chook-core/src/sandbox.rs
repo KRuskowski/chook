@@ -511,6 +511,18 @@ impl Sandbox {
     self.log(tool, paths, outcome, 0, detail);
   }
 
+  /// Records a `run_command` call (or `stop_command`) with its command.
+  pub fn record_command(
+    &self,
+    tool: &str,
+    outcome: Outcome,
+    bytes: u64,
+    detail: Option<&str>,
+    command: crate::audit::CommandRecord,
+  ) {
+    self.log_with(tool, Vec::new(), outcome, bytes, detail, Some(command));
+  }
+
   fn log(
     &self,
     tool: &str,
@@ -518,6 +530,18 @@ impl Sandbox {
     outcome: Outcome,
     bytes: u64,
     detail: Option<&str>,
+  ) {
+    self.log_with(tool, paths, outcome, bytes, detail, None);
+  }
+
+  fn log_with(
+    &self,
+    tool: &str,
+    paths: Vec<String>,
+    outcome: Outcome,
+    bytes: u64,
+    detail: Option<&str>,
+    command: Option<crate::audit::CommandRecord>,
   ) {
     if let Ok(mut last) = self.last_outcome.lock() {
       *last = Some(outcome);
@@ -528,6 +552,7 @@ impl Sandbox {
     entry.bytes = bytes;
     entry.detail = detail;
     entry.decision = self.decision.lock().ok().and_then(|d| d.clone());
+    entry.command = command;
     if let Err(e) = audit.record(&entry)
       && let Ok(mut slot) = self.audit_error.lock()
     {
