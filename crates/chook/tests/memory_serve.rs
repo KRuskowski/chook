@@ -647,6 +647,103 @@ fn memory_methods_round_trip_and_fit_their_schemas() {
   assert_eq!(status["memory"]["enabled"], false);
 }
 
+#[test]
+fn memory_manager_methods_fit_their_schemas() {
+  let (url, _seen) = provider(|_| text("hi"));
+  let (_tmp, home, project) = scratch("manager", false);
+  let mut server = Server::start(&home, &project, &url, &[]);
+  for (name, description, body, kind) in [
+    (
+      "a",
+      "Signing keys are rotated yearly",
+      "see [[b]]",
+      "project",
+    ),
+    (
+      "b",
+      "The rotation is in the calendar",
+      "src/keys.rs",
+      "note",
+    ),
+    ("c", "Remember the key rotation", "", "reminder"),
+  ] {
+    server.ok(
+      "memory/remember",
+      json!({"name": name, "description": description, "body": body,
+             "kind": kind}),
+    );
+  }
+
+  let layers = server.ok("memory/layers", json!({}));
+  fits("memory-layers.json", &layers);
+  let labels: Vec<&str> = layers["layers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|l| l["label"].as_str().unwrap())
+    .collect();
+  assert_eq!(labels.len(), 3, "{layers}");
+  let project_layer = &layers["layers"][1];
+  assert_eq!(project_layer["facts"], 3);
+  assert_eq!(project_layer["open_reminders"], 1);
+  assert_eq!(layers["meaning"]["mode"], "local");
+  let global_id = layers["layers"][2]["id"].as_str().unwrap().to_string();
+
+  // The list names its layers by id; facts carry theirs.
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["regions"][1]["id"], project_layer["id"]);
+  assert_eq!(list["facts"][0]["layer"], project_layer["id"]);
+  let one = server.ok("memory/list", json!({"layer": project_layer["id"]}));
+  fits("memory-list.json", &one);
+  assert_eq!(one["facts"].as_array().unwrap().len(), 3);
+
+  // Recall says which words matched, and filters by kind.
+  let params = json!({"query": "rotated keys", "kind": "project"});
+  fits("memory-recall-params.json", &params);
+  let found = server.ok("memory/recall", params);
+  fits("memory-recall-result.json", &found);
+  let results = found["results"].as_array().unwrap();
+  assert_eq!(results.len(), 1, "{found}");
+  assert_eq!(results[0]["matched"], json!(["rotated", "keys"]));
+
+  let graph_params = json!({"limit": 10});
+  fits("memory-graph-params.json", &graph_params);
+  let graph = server.ok("memory/graph", graph_params);
+  fits("memory-graph.json", &graph);
+  let labels: Vec<&str> = graph["nodes"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|n| n["label"].as_str().unwrap())
+    .collect();
+  assert_eq!(labels, ["a", "b", "c", "src/keys.rs"]);
+  assert_eq!(
+    graph["edges"][0],
+    json!({"from": 0, "to": 1, "rel": "relates"})
+  );
+
+  let params = json!({"names": ["a", "@1/nope"], "layer": global_id});
+  fits("memory-move-params.json", &params);
+  let moved = server.ok("memory/move", params);
+  fits("memory-bulk-result.json", &moved);
+  assert_eq!(moved["done"][0]["region"], "global");
+  assert_eq!(moved["failed"][0]["name"], "@1/nope");
+  let moved = server.ok("memory/move", json!({"names": ["b"], "to": "agent"}));
+  assert_eq!(moved["done"][0]["region"], "agent");
+  let bad =
+    server.call("memory/move", json!({"names": ["b"]}), &mut Vec::new());
+  assert_eq!(bad["error"]["code"], -32000, "{bad}");
+
+  let params = json!({"names": ["global/a", "agent/b", "zzz"]});
+  fits("memory-names-params.json", &params);
+  let gone = server.ok("memory/forget_many", params);
+  fits("memory-bulk-result.json", &gone);
+  assert_eq!(gone["done"].as_array().unwrap().len(), 2);
+  assert_eq!(gone["failed"][0]["name"], "zzz");
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["facts"].as_array().unwrap().len(), 1);
+}
+
 const HELPER_TASK: &str = "HELPER: in calc.py make add return a + b";
 const SECOND_TASK: &str = "SECOND: look around and take notes";
 

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "names": {
+      "description": "`name`, `region/name` or `@<layer>/name`.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "names"
+  ],
+  "title": "MemoryNamesParams",
+  "type": "object"
+}

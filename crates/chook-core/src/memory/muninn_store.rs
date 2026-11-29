@@ -708,6 +708,35 @@ impl MuninnStore {
       .map(|(w, _)| w.to_string())
       .collect()
   }
+
+  /// The words of the facts of `regions` that end with `tail` and are at
+  /// least three letters longer (compounds: `neustart` for `start`), the
+  /// most frequent first, at most `limit`.
+  fn compounds(
+    inner: &Inner,
+    regions: &[RegionId],
+    tail: &str,
+    limit: usize,
+  ) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for lid in regions {
+      let Some(l) = inner.layers.get(lid) else {
+        continue;
+      };
+      for (w, n) in l.state.vocab() {
+        if w.len() >= tail.len() + 3 && w.ends_with(tail) {
+          *counts.entry(w.as_str()).or_default() += n;
+        }
+      }
+    }
+    let mut found: Vec<(&str, usize)> = counts.into_iter().collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    found
+      .into_iter()
+      .take(limit)
+      .map(|(w, _)| w.to_string())
+      .collect()
+  }
 }
 
 /// Undoes levels, newest change first.
@@ -1734,6 +1763,13 @@ impl MemoryStore for MuninnStore {
             }
           }
         }
+        if t.suffix {
+          for w in Self::compounds(inner, regions, &t.text, PREFIX_WORDS) {
+            if !words.contains(&w) {
+              words.push(w);
+            }
+          }
+        }
       }
       let text = words.join(" ");
       let wanted = ids_set(regions);
@@ -1836,6 +1872,32 @@ impl MemoryStore for MuninnStore {
         self.vector_hits(inner, query, regions, include_superseded)?;
       hits.truncate(limit);
       Ok(hits)
+    })
+  }
+
+  fn vector_state(&self, region: RegionId) -> Result<(usize, usize)> {
+    self.attach_ids(&[region])?;
+    self.with_read(|inner| {
+      let Some(l) = inner.layers.get(&region) else {
+        return Ok((0, 0));
+      };
+      let (mut have, mut lack) = (0, 0);
+      for f in l.state.facts.values() {
+        if f.row.superseded_by.is_some()
+          || Self::layer_of(inner, f.row.id) != Some(region)
+        {
+          continue;
+        }
+        let fresh = self.vectors.is_some()
+          && l.state.vectors.get(&f.row.id)
+            == Some(&text_hash(&vector_text(&f.row)));
+        if fresh {
+          have += 1;
+        } else {
+          lack += 1;
+        }
+      }
+      Ok((have, lack))
     })
   }
 
@@ -1976,7 +2038,7 @@ impl MemoryStore for MuninnStore {
 }
 
 /// Bytes of every file below `dir`.
-fn dir_size(dir: &Path) -> u64 {
+pub(super) fn dir_size(dir: &Path) -> u64 {
   let mut total = 0;
   let mut stack = vec![dir.to_path_buf()];
   while let Some(d) = stack.pop() {

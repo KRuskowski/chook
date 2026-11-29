@@ -1,0 +1,222 @@
+{
+  "$defs": {
+    "MemoryFact": {
+      "description": "A fact, without its body.",
+      "properties": {
+        "created": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "description": {
+          "description": "One line that says what the fact is and when it matters.",
+          "type": "string"
+        },
+        "importance": {
+          "description": "0 trivia, 1 normal, 2 important, 3 never to be forgotten.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "last_used": {
+          "default": null,
+          "description": "RFC 3339; when it was last recalled or read in full.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layer": {
+          "default": "",
+          "description": "The id of its layer (see [`MemoryRegion::id`]); `@<layer>/<name>`\nnames this fact exactly, wherever a name is taken.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
+          "type": "string"
+        },
+        "region": {
+          "$ref": "#/$defs/MemoryRegionKind"
+        },
+        "region_label": {
+          "description": "`global`, `project chook`, `workspace chook-fix-readme`, `agent\nmain`.",
+          "type": "string"
+        },
+        "reminder": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryReminder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a fact of kind `reminder`."
+        },
+        "source": {
+          "description": "Who wrote it: `main`, a helper's workspace, `user`.",
+          "type": "string"
+        },
+        "superseded": {
+          "default": false,
+          "description": "Replaced by a newer fact (see `memory/get`).",
+          "type": "boolean"
+        },
+        "updated": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "use_count": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "region",
+        "region_label",
+        "description",
+        "importance",
+        "source",
+        "created",
+        "updated"
+      ],
+      "type": "object"
+    },
+    "MemoryFailure": {
+      "description": "A fact a bulk operation could not handle.",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "error"
+      ],
+      "type": "object"
+    },
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        },
+        {
+          "const": "reminder",
+          "description": "Something to do later; see [`MemoryFact::reminder`].",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryRegionKind": {
+      "description": "The knowledge layer a fact lives in, which decides who sees it.",
+      "oneOf": [
+        {
+          "const": "global",
+          "description": "Everywhere: the user's own preferences.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "One repository.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "One workspace (a helper's copy of the project).",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "One agent of the project (the main agent, or a named helper), kept\nacross its runs. Replaces `session` (still accepted when sent).",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryReminder": {
+      "description": "What makes a fact a reminder.",
+      "properties": {
+        "done": {
+          "default": null,
+          "description": "RFC 3339: when it was marked done; none while open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trigger": {
+          "default": null,
+          "description": "When it comes up by itself: `session`, `path:<file, folder or\nglob>`, `merge` or `date:YYYY-MM-DD`; none: only listed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when": {
+          "default": null,
+          "description": "The trigger for people: `next session`, `when src/x.rs is touched`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `memory/move` and `memory/forget_many` did; each fact is handled\non its own, so some may fail while the others go through.",
+  "properties": {
+    "done": {
+      "description": "The facts as they are now (moved), or as they were (forgotten).",
+      "items": {
+        "$ref": "#/$defs/MemoryFact"
+      },
+      "type": "array"
+    },
+    "failed": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/MemoryFailure"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "done"
+  ],
+  "title": "MemoryBulkResult",
+  "type": "object"
+}

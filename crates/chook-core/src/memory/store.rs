@@ -119,11 +119,14 @@ pub struct VectorTodo {
   pub hash: u64,
 }
 
-/// One search term; `prefix` also matches longer words.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One search term; `prefix` also matches longer words that begin with
+/// it, `suffix` longer words that end with it (the last part of a German
+/// compound: `start` in `neustart`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Term {
   pub text: String,
   pub prefix: bool,
+  pub suffix: bool,
 }
 
 /// A fact reached by walking edges from a start set.
@@ -299,6 +302,11 @@ pub trait MemoryStore: Send {
     _limit: usize,
   ) -> Result<Vec<SearchHit>> {
     Ok(Vec::new())
+  }
+  /// For one region: how many current facts have a vector of the
+  /// store's model made from their present text, and how many lack one.
+  fn vector_state(&self, region: RegionId) -> Result<(usize, usize)> {
+    Ok((0, self.facts_in(&[region], false)?.len()))
   }
   /// Facts of `regions` this handle may write whose vector is missing or
   /// was made from other text, at most `limit`.

@@ -236,6 +236,7 @@ fn region(
 ) -> Result<Option<View>> {
   let list = engine.memory_list(MemoryListParams {
     region: Some(kind),
+    layer: None,
     superseded: true,
   })?;
   let label = list
@@ -275,6 +276,7 @@ fn search(
     query: query.clone(),
     region: None,
     limit: Some(RECALL_LIMIT),
+    kind: None,
   })?;
   if found.results.is_empty() {
     note(&format!("nothing in the memory matches “{query}”"));
@@ -321,6 +323,7 @@ fn fact(
   print_details(&d, reasons);
   let list = engine.memory_list(MemoryListParams {
     region: Some(MemoryRegionKind::Agent),
+    layer: None,
     superseded: false,
   })?;
   let writable = |kind: MemoryRegionKind| {
@@ -540,6 +543,7 @@ fn print_plain(engine: &Engine, words: Option<&str>) {
           query: query.to_string(),
           region: None,
           limit: Some(RECALL_LIMIT),
+          kind: None,
         })?;
         if found.results.is_empty() {
           note(&format!("nothing in the memory matches “{query}”"));

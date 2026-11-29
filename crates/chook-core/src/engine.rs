@@ -936,17 +936,16 @@ impl Engine {
       Some(kind) => RegionSet::of(&[kind.into()]),
       None => RegionSet::ALL,
     };
-    let facts = mem.list(filter, params.superseded)?;
+    let mut facts = mem.list(filter, params.superseded)?;
+    if let Some(id) = &params.layer {
+      let id = crate::proto::parse_layer_id(id)?;
+      facts.retain(|f| f.row.region == id);
+    }
     let reminders = mem.open_reminders()?;
     let regions = mem
-      .region_summary()?
-      .into_iter()
-      .map(|(kind, label, n, writable)| p::MemoryRegion {
-        kind: kind.into(),
-        label,
-        facts: n as u64,
-        writable,
-      })
+      .layers()?
+      .iter()
+      .map(crate::proto::memory_region)
       .collect();
     Ok(p::MemoryList {
       facts: facts.iter().map(crate::proto::memory_fact).collect(),
@@ -970,7 +969,8 @@ impl Engine {
       None => RegionSet::ALL,
     };
     let limit = params.limit.unwrap_or(10).clamp(1, 50) as usize;
-    let found = mem.recall(&params.query, filter, limit)?;
+    let kind = params.kind.map(Into::into);
+    let found = mem.search(&params.query, filter, kind, limit)?;
     Ok(p::MemoryRecallResult {
       results: found.iter().map(crate::proto::memory_recalled).collect(),
     })
@@ -1054,6 +1054,68 @@ impl Engine {
     Ok(p::MemoryFactResult {
       fact: crate::proto::memory_fact(&fact),
     })
+  }
+
+  /// Every layer the session sees with its numbers, and the state of
+  /// meaning search (`memory/layers`).
+  pub fn memory_layers(&self) -> Result<p::MemoryLayers> {
+    let m = self.memory()?;
+    let (mode, ready, note) = m.meaning();
+    let layers = m
+      .get()?
+      .layers()?
+      .iter()
+      .map(crate::proto::memory_layer)
+      .collect();
+    Ok(p::MemoryLayers {
+      layers,
+      meaning: p::MemoryMeaning {
+        mode: mode.to_string(),
+        ready,
+        note,
+      },
+    })
+  }
+
+  /// Moves facts to a layer (`memory/move`): to the layer of id `layer`,
+  /// else to the session's layer of kind `to`.
+  pub fn memory_move(
+    &self,
+    params: p::MemoryMoveParams,
+  ) -> Result<p::MemoryBulkResult> {
+    let mut mem = self.memory()?.get()?;
+    let target = match (&params.layer, params.to) {
+      (Some(id), _) => crate::proto::parse_layer_id(id)?,
+      (None, Some(kind)) => mem.layer_of_kind(kind.into())?.id,
+      (None, None) => bail!("say where to: `layer` or `to`"),
+    };
+    let done = mem.move_many(&params.names, target);
+    drop(mem);
+    self.memory()?.vectors_changed();
+    Ok(crate::proto::memory_bulk(&done))
+  }
+
+  /// Deletes several facts (`memory/forget_many`).
+  pub fn memory_forget_many(
+    &self,
+    params: p::MemoryNamesParams,
+  ) -> Result<p::MemoryBulkResult> {
+    let mut mem = self.memory()?.get()?;
+    Ok(crate::proto::memory_bulk(&mem.forget_many(&params.names)))
+  }
+
+  /// The link graph of the facts (`memory/graph`).
+  pub fn memory_graph(
+    &self,
+    params: p::MemoryGraphParams,
+  ) -> Result<p::MemoryGraph> {
+    let mem = self.memory()?.get()?;
+    let filter = match params.region {
+      Some(kind) => RegionSet::of(&[kind.into()]),
+      None => RegionSet::ALL,
+    };
+    let limit = params.limit.unwrap_or(200).clamp(1, 1000) as usize;
+    Ok(crate::proto::memory_graph(&mem.graph(filter, limit)?))
   }
 
   /// The session's instruction files' editor; an error in a chat without

@@ -12,7 +12,8 @@ use super::recall::Via;
 use super::store::{FactRow, MemoryStore};
 use super::tools;
 use super::types::{
-  Context, Kind, MemoryAccess, ProjectRef, RegionKind, RegionSet, WorkspaceRef,
+  Context, Kind, MemoryAccess, ProjectRef, RegionKind, RegionSet, Rel,
+  WorkspaceRef,
 };
 
 const DAY: i64 = 86_400;
@@ -224,6 +225,39 @@ fn recall_ranks_by_text_importance_and_recency() {
   let found = m.recall("landl", RegionSet::ALL, 5).unwrap();
   assert_eq!(found.len(), 2);
   assert!(m.recall("zebra", RegionSet::ALL, 5).unwrap().is_empty());
+}
+
+#[test]
+fn recall_finds_stems_and_compounds_and_says_which_words() {
+  let fx = Fixture::new();
+  let mut m = fx.main(&Context::project(fx.project("p")));
+  put(&mut m, "kein-neustart", "Den Testserver nie ohne Frage", "");
+  put(
+    &mut m,
+    "key-rotation",
+    "Keys get a rotation every quarter",
+    "",
+  );
+  put(&mut m, "workstation", "The workstation is shared", "");
+  put(
+    &mut m,
+    "push-to-origin",
+    "Push your work to origin only",
+    "",
+  );
+  // `starten` reaches the compound `neustart`.
+  let found = m.recall("starten", RegionSet::ALL, 5).unwrap();
+  assert_eq!(names(&found), ["kein-neustart"]);
+  assert_eq!(found[0].matched, ["neustart"]);
+  // `rotated` reaches `rotation` through its stem.
+  let found = m.recall("rotated keys", RegionSet::ALL, 5).unwrap();
+  assert_eq!(names(&found)[0], "key-rotation");
+  assert_eq!(found[0].matched, ["rotation", "keys"]);
+  assert!(found[0].reasons[0].contains("\"rotated\" in name"));
+  // A fact with every word beats one where a short word only begins a
+  // long one.
+  let found = m.recall("push work", RegionSet::ALL, 5).unwrap();
+  assert_eq!(names(&found)[0], "push-to-origin");
 }
 
 #[test]
@@ -1856,4 +1890,129 @@ fn the_guidance_names_the_layers_reminders_and_who_writes_what() {
   let defs = crate::helpers::definitions(3, &[]);
   let spawn = defs[0]["function"].to_string();
   assert!(spawn.contains("memory carry"), "{spawn}");
+}
+
+#[test]
+fn manager_layers_moves_bulk_and_layer_references() {
+  let fx = Fixture::new();
+  let p = fx.project("p");
+  let main_ctx = Context::project(p.clone()).with_agent("main");
+  // A helper `docs` keeps a note, and one with a name the main agent
+  // uses too.
+  let ws = fx.workspace("p-docs", vec![p.clone()]);
+  let mut h = fx.open(
+    &Context::workspace(ws).with_agent("docs"),
+    MemoryAccess::helper(),
+  );
+  put_in(&mut h, RegionKind::Agent, "docs-style", "sentence case");
+  put_in(&mut h, RegionKind::Agent, "twin", "the helper's twin");
+  drop(h);
+  let mut m = fx.main(&main_ctx);
+  put_in(&mut m, RegionKind::Agent, "twin", "the main agent's twin");
+  put(&mut m, "a", "first fact", "see [[b]]");
+  put(&mut m, "b", "second fact", "about src/lib.rs");
+  let mut rem = input("todo", "update the screenshots", "");
+  rem.trigger = Some(crate::memory::Trigger::Session);
+  m.remember(rem).unwrap();
+  put_in(&mut m, RegionKind::Global, "g", "global fact");
+
+  let layers = m.layers().unwrap();
+  let labels: Vec<(String, usize, bool, bool)> = layers
+    .iter()
+    .map(|l| (l.label.clone(), l.facts, l.writable, l.helper))
+    .collect();
+  assert_eq!(
+    labels,
+    [
+      ("agent main".to_string(), 1, true, false),
+      ("project p".to_string(), 3, true, false),
+      ("global".to_string(), 1, true, false),
+      ("agent docs".to_string(), 2, false, true),
+    ]
+  );
+  let project = &layers[1];
+  assert_eq!(project.open_reminders, 1);
+  assert_eq!(project.oldest, Some(NOW));
+  assert_eq!((project.vectors, project.missing_vectors), (0, 3));
+  assert!(project.bytes > 0);
+  let docs = layers[3].id;
+  let global = layers[2].id;
+
+  // `@<layer>/name` names the helper's twin, a plain name the closer one.
+  let theirs = crate::memory::engine::layer_ref(docs, "twin");
+  assert_eq!(
+    m.get(&theirs).unwrap().unwrap().description,
+    "the helper's twin"
+  );
+  assert_eq!(
+    m.get("twin").unwrap().unwrap().description,
+    "the main agent's twin"
+  );
+  assert!(m.get(&format!("@{:x}/twin", 0xdead)).unwrap().is_none());
+
+  // Into a helper's layer: never. Out of it: yes.
+  let err = m.move_to_layer("a", docs).unwrap_err().to_string();
+  assert!(err.contains("belongs to that helper"), "{err}");
+  let moved = m.move_to_layer(&theirs, global).unwrap();
+  assert_eq!(moved.region, RegionKind::Global);
+  assert_eq!(
+    moved.reference(),
+    crate::memory::engine::layer_ref(global, "twin")
+  );
+
+  // Demote: global → project → the agent's own layer.
+  assert_eq!(m.demote_target("g").unwrap().kind, RegionKind::Project);
+  assert_eq!(m.demote_target("a").unwrap().kind, RegionKind::Agent);
+  assert!(m.demote_target("agent/twin").is_err());
+
+  // Several at once: what can move moves, the rest says why.
+  let bulk = m.move_many(&["a".into(), "b".into(), "nope".into()], global);
+  assert_eq!(bulk.done.len(), 2);
+  assert_eq!(bulk.failed.len(), 1);
+  assert!(bulk.failed[0].1.contains("no memory named `nope`"));
+  // The link between them survived the move.
+  assert_eq!(m.details("global/a").unwrap().links_out.len(), 1);
+  let bulk = m.forget_many(&["global/a".into(), "global/b".into()]);
+  assert_eq!(bulk.done.len(), 2);
+  assert!(m.get("a").unwrap().is_none());
+
+  // Search with a kind.
+  let found = m.search("screenshots", RegionSet::ALL, Some(Kind::Reminder), 5);
+  assert_eq!(names(&found.unwrap()), ["todo"]);
+  let found = m.search("screenshots", RegionSet::ALL, Some(Kind::User), 5);
+  assert!(found.unwrap().is_empty());
+}
+
+#[test]
+fn manager_graph_links_facts_and_files() {
+  let fx = Fixture::new();
+  let mut m = fx.main(&Context::project(fx.project("p")));
+  put(&mut m, "a", "first", "see [[b]] and src/lib.rs");
+  put(&mut m, "b", "second", "also src/lib.rs");
+  put(&mut m, "c", "alone", "about docs/only.md");
+  let g = m.graph(RegionSet::ALL, 100).unwrap();
+  let keys: Vec<&str> = g.nodes.iter().map(|n| n.label.as_str()).collect();
+  assert_eq!(keys, ["a", "b", "c", "docs/only.md", "src/lib.rs"]);
+  let edges: Vec<(&str, &str, Rel)> = g
+    .edges
+    .iter()
+    .map(|e| (keys[e.from], keys[e.to], e.rel))
+    .collect();
+  assert_eq!(
+    edges,
+    [
+      ("a", "b", Rel::Relates),
+      ("c", "docs/only.md", Rel::About),
+      ("a", "src/lib.rs", Rel::About),
+      ("b", "src/lib.rs", Rel::About),
+    ]
+  );
+  assert_eq!(g.nodes[4].key, "file:src/lib.rs");
+  assert!(g.nodes[0].key.starts_with('@'));
+  // Over the limit: the most connected stay, and a file only one kept
+  // fact is about goes.
+  let g = m.graph(RegionSet::ALL, 2).unwrap();
+  let keys: Vec<&str> = g.nodes.iter().map(|n| n.label.as_str()).collect();
+  assert_eq!(keys, ["a", "b", "src/lib.rs"]);
+  assert_eq!(g.left_out, 1);
 }

@@ -277,6 +277,36 @@ impl SessionMemory {
       .unwrap_or_default()
   }
 
+  /// Whether recall finds facts by meaning too: the mode (`local`,
+  /// `provider`, `off`), whether the model answers now, and a note for
+  /// people when it does not.
+  pub fn meaning(&self) -> (&'static str, bool, Option<String>) {
+    let ready = self
+      .embedder
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .as_ref()
+      .is_some_and(|e| e.ready());
+    match &self.embeddings {
+      Embeddings::Off => (
+        "off",
+        false,
+        Some("switched off ([memory] embeddings = \"off\")".into()),
+      ),
+      Embeddings::Provider { .. } => ("provider", ready, None),
+      Embeddings::Local => {
+        let note = match &self.dir {
+          _ if ready => None,
+          Some(dir) if !embed::model_present(dir, &embed::LOCAL_MODEL) => {
+            Some("the local model is not downloaded yet".into())
+          }
+          _ => Some("the local model is loading".into()),
+        };
+        ("local", ready, note)
+      }
+    }
+  }
+
   /// Tells the background thread that facts changed.
   pub fn vectors_changed(&self) {
     wake_up(&self.wake);

@@ -279,6 +279,7 @@ pub fn memory_fact(f: &crate::memory::Fact) -> p::MemoryFact {
     name: f.name.clone(),
     kind: f.kind.into(),
     region: f.region.into(),
+    layer: format!("{:x}", f.row.region),
     region_label: f.region_label.clone(),
     description: f.description.clone(),
     importance: f.importance,
@@ -324,7 +325,83 @@ pub fn memory_recalled(r: &crate::memory::Recalled) -> p::MemoryRecalled {
     score: r.score,
     via: r.via.into(),
     reasons: r.reasons.clone(),
+    matched: r.matched.clone(),
   }
+}
+
+pub fn memory_layer(l: &crate::memory::LayerStats) -> p::MemoryLayer {
+  p::MemoryLayer {
+    id: format!("{:x}", l.id),
+    kind: l.kind.into(),
+    label: l.label.clone(),
+    path: l.path.clone(),
+    facts: l.facts as u64,
+    superseded: l.superseded as u64,
+    open_reminders: l.open_reminders as u64,
+    bytes: l.bytes,
+    oldest: l.oldest.map(rfc3339),
+    newest: l.newest.map(rfc3339),
+    vectors: l.vectors as u64,
+    missing_vectors: l.missing_vectors as u64,
+    writable: l.writable,
+    helper: l.helper,
+  }
+}
+
+/// A layer as `memory/list` names it.
+pub fn memory_region(l: &crate::memory::LayerStats) -> p::MemoryRegion {
+  p::MemoryRegion {
+    kind: l.kind.into(),
+    label: l.label.clone(),
+    facts: (l.facts + l.superseded) as u64,
+    writable: l.writable,
+    id: format!("{:x}", l.id),
+    helper: l.helper,
+  }
+}
+
+pub fn memory_bulk(b: &crate::memory::Bulk) -> p::MemoryBulkResult {
+  p::MemoryBulkResult {
+    done: b.done.iter().map(memory_fact).collect(),
+    failed: b
+      .failed
+      .iter()
+      .map(|(name, error)| p::MemoryFailure {
+        name: name.clone(),
+        error: error.clone(),
+      })
+      .collect(),
+  }
+}
+
+pub fn memory_graph(g: &crate::memory::Graph) -> p::MemoryGraph {
+  p::MemoryGraph {
+    nodes: g
+      .nodes
+      .iter()
+      .map(|n| p::MemoryGraphNode {
+        key: n.key.clone(),
+        label: n.label.clone(),
+        fact: n.fact.as_ref().map(memory_fact),
+      })
+      .collect(),
+    edges: g
+      .edges
+      .iter()
+      .map(|e| p::MemoryGraphEdge {
+        from: e.from as u32,
+        to: e.to as u32,
+        rel: e.rel.as_str().to_string(),
+      })
+      .collect(),
+    left_out: g.left_out as u64,
+  }
+}
+
+/// A layer id as the protocol writes it (hex).
+pub fn parse_layer_id(id: &str) -> anyhow::Result<i64> {
+  i64::from_str_radix(id.trim(), 16)
+    .map_err(|_| anyhow::anyhow!("`{id}` is not a layer id"))
 }
 
 pub fn memory_remembered(r: &crate::memory::Remembered) -> p::MemoryRemembered {
