@@ -12,13 +12,18 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use chook_protocol::{ApprovalRequest, Event, HelperState};
+use chook_protocol::{
+  ApprovalRequest, Event, HelperQuestion, HelperReport, HelperState,
+  NoticeKind, QuestionEnd, ReportKind,
+};
 
 /// Events kept per helper before older ones are compacted.
 const MAX_EVENTS: usize = 3000;
 /// The newest events are never compacted: the helper's view may not have
 /// shown them yet.
 const KEEP_FRESH: usize = 500;
+/// Reports kept per helper.
+const REPORTS_KEPT: usize = 5;
 
 /// One helper of the session.
 #[derive(Debug, Clone)]
@@ -42,6 +47,13 @@ pub struct Helper {
   pub asking: Option<ApprovalRequest>,
   /// That request was put to the user already.
   pub asked: bool,
+  /// The question it waits to have answered (`ask_orchestrator`).
+  pub question: Option<HelperQuestion>,
+  /// Its latest reports, oldest first.
+  pub reports: VecDeque<HelperReport>,
+  /// A warning or blocker the user has not looked at yet (its view
+  /// clears it).
+  pub warning: Option<HelperReport>,
   /// Its events, oldest first, each with a sequence number.
   events: VecDeque<(u64, Event)>,
   next_seq: u64,
@@ -65,6 +77,9 @@ impl Helper {
       ended: None,
       asking: None,
       asked: false,
+      question: None,
+      reports: VecDeque::new(),
+      warning: None,
       events: VecDeque::new(),
       next_seq: 1,
       trimmed: false,
@@ -260,8 +275,96 @@ impl Book {
     } else {
       h.ended.get_or_insert(now);
       h.asking = None;
+      h.question = None;
       h.activity.clear();
     }
+  }
+
+  /// A `helper_question`: it waits for an answer (again, when passed on
+  /// to the user). Its view says so too.
+  pub fn question(&mut self, name: &str, workspace: &str, q: HelperQuestion) {
+    self.version += 1;
+    let h = self.entry(workspace, name, Instant::now());
+    let text = if q.escalated {
+      format!("asks you: {}", q.question)
+    } else {
+      format!("asks the orchestrator: {}", q.question)
+    };
+    h.question = Some(q);
+    h.push(Event::Notice {
+      kind: NoticeKind::Note,
+      text,
+    });
+  }
+
+  /// A `helper_question_resolved`.
+  pub fn question_resolved(
+    &mut self,
+    name: &str,
+    workspace: &str,
+    id: u64,
+    by: QuestionEnd,
+    answer: Option<&str>,
+  ) {
+    self.version += 1;
+    let h = self.entry(workspace, name, Instant::now());
+    if h.question.as_ref().is_some_and(|q| q.id == id) {
+      h.question = None;
+    }
+    let text = match (by, answer) {
+      (QuestionEnd::Orchestrator, Some(a)) => {
+        format!("the orchestrator answered: {a}")
+      }
+      (QuestionEnd::User, Some(a)) => format!("you answered: {a}"),
+      (QuestionEnd::Timeout, _) => "no answer in time; it decides".into(),
+      _ => "it stopped waiting for an answer".into(),
+    };
+    h.push(Event::Notice {
+      kind: NoticeKind::Note,
+      text,
+    });
+  }
+
+  /// A `helper_report`; a warning or blocker marks the helper until its
+  /// view is opened.
+  pub fn report(&mut self, name: &str, workspace: &str, r: HelperReport) {
+    self.version += 1;
+    let h = self.entry(workspace, name, Instant::now());
+    let kind = if r.kind.wakes() {
+      NoticeKind::Warning
+    } else {
+      NoticeKind::Note
+    };
+    h.push(Event::Notice {
+      kind,
+      text: format!("report ({}): {}", r.kind.name(), r.text),
+    });
+    if r.kind.wakes() {
+      h.warning = Some(r.clone());
+    } else if r.kind == ReportKind::DoneEarly {
+      h.warning = None;
+    }
+    h.reports.push_back(r);
+    while h.reports.len() > REPORTS_KEPT {
+      h.reports.pop_front();
+    }
+  }
+
+  /// The user looked at the helper: its warning is seen.
+  pub fn seen(&mut self, workspace: &str) {
+    if let Some(h) = self.get_mut(workspace)
+      && h.warning.take().is_some()
+    {
+      self.version += 1;
+    }
+  }
+
+  /// The helper that waits for an answer from the user, if any.
+  pub fn asks_user(&self) -> Option<&Helper> {
+    self
+      .helpers
+      .iter()
+      .find(|h| h.question.as_ref().is_some_and(|q| q.escalated))
   }
 
   /// One of a helper's own events.
@@ -531,6 +634,64 @@ mod tests {
       },
     );
     assert!(b.asking().is_none());
+  }
+
+  #[test]
+  fn questions_and_reports_mark_the_helper_and_show_in_its_view() {
+    let mut b = book_with_login();
+    let q = HelperQuestion {
+      id: 3,
+      question: "cents or euros?".into(),
+      options: vec!["cents".into()],
+      escalated: false,
+      note: None,
+    };
+    b.question("login", "app-login", q.clone());
+    assert_eq!(b.get("app-login").unwrap().question.as_ref(), Some(&q));
+    assert!(b.asks_user().is_none());
+    b.question(
+      "login",
+      "app-login",
+      HelperQuestion {
+        escalated: true,
+        ..q.clone()
+      },
+    );
+    assert_eq!(b.asks_user().unwrap().workspace, "app-login");
+    b.question_resolved(
+      "login",
+      "app-login",
+      3,
+      QuestionEnd::User,
+      Some("cents"),
+    );
+    assert!(b.get("app-login").unwrap().question.is_none());
+    let warn = HelperReport {
+      kind: ReportKind::Warning,
+      text: "lib.rs has no tests".into(),
+      at: 0,
+    };
+    b.report("login", "app-login", warn.clone());
+    assert_eq!(b.get("app-login").unwrap().warning.as_ref(), Some(&warn));
+    b.seen("app-login");
+    assert!(b.get("app-login").unwrap().warning.is_none());
+    let (events, _, _) = b.get("app-login").unwrap().events_after(0);
+    let notes: Vec<String> = events
+      .iter()
+      .filter_map(|e| match e {
+        Event::Notice { text, .. } => Some(text.clone()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      notes,
+      [
+        "asks the orchestrator: cents or euros?",
+        "asks you: cents or euros?",
+        "you answered: cents",
+        "report (warning): lib.rs has no tests",
+      ]
+    );
   }
 
   #[test]

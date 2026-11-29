@@ -266,6 +266,16 @@ impl SessionMemory {
     *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedder);
   }
 
+  /// The model for meaning search, once set (for other stores of the
+  /// session that search by meaning too, such as the team board).
+  pub fn embedder(&self) -> Option<Arc<dyn Embedder>> {
+    self
+      .embedder
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
   /// Embedding usage since the last call (provider embeddings only).
   pub fn take_embedding_usage(&self) -> embed::Usage {
     self

@@ -6,11 +6,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use chook_protocol::{
-  self as p, ApprovalRequest, Decision, Effort, Event, HelperInfo, HelperState,
-  Id, InitializeResult, MemoryFact, MemoryFactDetails, MemoryKind, MemoryList,
-  MemoryRegionKind, Message, Mode, ModelInfo, NoticeKind, Request, Response,
-  SandboxReport, SessionSummary, Status, WorkspaceInfo, WorkspaceList,
-  WorkspacePruned, method,
+  self as p, ApprovalRequest, BoardEntry, Decision, Effort, Event, HelperInfo,
+  HelperQuestion, HelperReport, HelperState, Id, InitializeResult, MemoryFact,
+  MemoryFactDetails, MemoryKind, MemoryList, MemoryRegionKind, Message, Mode,
+  ModelInfo, NoticeKind, Request, Response, SandboxReport, SessionSummary,
+  Status, WorkspaceInfo, WorkspaceList, WorkspacePruned, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -71,11 +71,23 @@ pub struct Helper {
   pub transcript: Transcript,
   /// Entries added while the tab was not shown.
   pub unread: usize,
+  /// The question it waits to have answered (`ask_orchestrator`).
+  pub question: Option<HelperQuestion>,
+  /// Its latest reports, oldest first.
+  pub reports: Vec<HelperReport>,
+  /// A warning or blocker not looked at yet (showing its tab clears it).
+  pub warning: Option<HelperReport>,
 }
+
+/// Reports kept per helper.
+const REPORTS_KEPT: usize = 5;
 
 impl Helper {
   fn new(name: &str, workspace: &str, state: HelperState) -> Helper {
     Helper {
+      question: None,
+      reports: Vec::new(),
+      warning: None,
       name: name.to_string(),
       workspace: workspace.to_string(),
       state,
@@ -167,6 +179,29 @@ pub enum Dialog {
   Memory(Box<MemoryView>),
   /// The instruction files (`CHOOK.md`), one of them in the editor.
   Instructions(Box<InstructionsView>),
+  /// The team board, all of it ([`Model::board`]).
+  Board,
+}
+
+/// The session's team board, kept up to date by `board_posted`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BoardView {
+  /// Oldest first.
+  pub entries: Vec<BoardEntry>,
+  /// Why the session has no board, if it has none.
+  pub unavailable: Option<String>,
+}
+
+impl BoardView {
+  fn add(&mut self, entry: BoardEntry) {
+    match self.entries.iter_mut().find(|e| e.id == entry.id) {
+      Some(e) => *e = entry,
+      None => {
+        self.entries.push(entry);
+        self.entries.sort_by_key(|e| e.id);
+      }
+    }
+  }
 }
 
 /// The memory dialog.
@@ -270,6 +305,10 @@ enum Pending {
   InstructionsRead(String),
   /// `instructions/write` of a file id with the text sent.
   InstructionsWrite(String, String),
+  /// `board/list`.
+  Board,
+  /// `board/promote`: notices, then the board again.
+  BoardPromoted,
   Plain,
 }
 
@@ -346,6 +385,8 @@ pub struct Model {
   routed: Vec<(u64, String)>,
   /// The project's helper workspaces, for the sidebar.
   pub workspaces: WorkspacesView,
+  /// The team board of helpers and orchestrator.
+  pub board: BoardView,
   /// The Instructions panel as it was closed (with its drafts), for when
   /// it opens again.
   instructions_closed: Option<Box<InstructionsView>>,
@@ -383,6 +424,7 @@ impl Model {
       merging: None,
       routed: Vec::new(),
       workspaces: WorkspacesView::default(),
+      board: BoardView::default(),
       instructions_closed: None,
     };
     m.request(
@@ -586,6 +628,11 @@ impl Model {
       }
       Pending::Helpers => {
         if let Ok(list) = parse::<p::HelperList>(result) {
+          // Helpers at work before the window came: their board too
+          // (later entries come as `board_posted`).
+          if list.helpers.iter().any(|h| h.this_session) {
+            self.request(method::BOARD_LIST, json!({}), Pending::Board);
+          }
           for info in list.helpers {
             self.helper_listed(&info);
           }
@@ -691,6 +738,22 @@ impl Model {
       | Pending::InstructionsWrite(..) => {
         instructions::answered(self, &pending, result)
       }
+      Pending::Board => {
+        if let Ok(list) = parse::<p::BoardList>(result) {
+          self.board.unavailable = list.unavailable;
+          for e in list.entries {
+            self.board.add(e);
+          }
+        }
+      }
+      Pending::BoardPromoted => {
+        if let Ok(c) = parse::<p::Changed>(result) {
+          for n in c.notices {
+            self.notice(n.kind, n.text);
+          }
+        }
+        self.request(method::BOARD_LIST, json!({}), Pending::Board);
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -772,6 +835,11 @@ impl Model {
       h.model = info.model.clone();
       h.task = Some(info.task.clone());
       h.files_changed = info.files_changed;
+      h.reports = info.reports.clone();
+      if let Some(q) = &info.question {
+        h.transcript.question(q);
+      }
+      h.question = info.question.clone();
     }
     if fresh {
       // What it did before the window saw it.
@@ -884,9 +952,154 @@ impl Model {
         workspace,
         event,
       } => self.helper_event(&name, &workspace, *event),
+      Event::HelperQuestion {
+        name,
+        workspace,
+        question,
+      } => self.helper_question(&name, &workspace, question),
+      Event::HelperQuestionResolved {
+        name,
+        workspace,
+        id,
+        by,
+        answer,
+      } => {
+        self.with_helper(&name, &workspace, |h| {
+          if h.question.as_ref().is_some_and(|q| q.id == id) {
+            h.question = None;
+          }
+          h.transcript.question_resolved(id, by, answer.as_deref());
+        });
+      }
+      Event::HelperReport {
+        name,
+        workspace,
+        report,
+      } => self.helper_report(&name, &workspace, report),
+      Event::BoardPosted { entry } => self.board.add(entry),
+      // Only helper engines send it, to their orchestrator.
+      Event::TeamCall { .. } => {}
       other => {
         self.main.apply(&other);
       }
+    }
+  }
+
+  /// Runs `f` on helper `name`, added first if this window has not seen
+  /// it yet; counts what it added to the transcript as unread.
+  fn with_helper(
+    &mut self,
+    name: &str,
+    workspace: &str,
+    f: impl FnOnce(&mut Helper),
+  ) {
+    if self.helper(name).is_none() {
+      self
+        .helpers
+        .push(Helper::new(name, workspace, HelperState::Running));
+    }
+    let shown = self.tab == Tab::Helper(name.to_string());
+    let h = self.helper_mut(name).expect("added above");
+    let before = h.transcript.len();
+    f(h);
+    if !shown && h.transcript.len() > before {
+      h.unread += h.transcript.len() - before;
+    }
+  }
+
+  /// A helper asks its orchestrator; passed on to the user, it also
+  /// pops up.
+  fn helper_question(
+    &mut self,
+    name: &str,
+    workspace: &str,
+    question: HelperQuestion,
+  ) {
+    if question.escalated {
+      self.notice(
+        NoticeKind::Warning,
+        format!("helper {name} asks you: {}", question.question),
+      );
+    }
+    self.with_helper(name, workspace, |h| {
+      h.transcript.question(&question);
+      h.question = Some(question);
+    });
+  }
+
+  /// A helper's report; a warning or blocker marks it in the sidebar and
+  /// pops up.
+  fn helper_report(&mut self, name: &str, workspace: &str, r: HelperReport) {
+    use p::ReportKind;
+    if workspace.is_empty() {
+      // Overlapping claims of the orchestrator's own: a notice only.
+      self.notice(NoticeKind::Warning, r.text);
+      return;
+    }
+    let kind = match r.kind {
+      ReportKind::Warning | ReportKind::Blocker => NoticeKind::Warning,
+      _ => NoticeKind::Note,
+    };
+    if kind == NoticeKind::Warning {
+      self.notice(kind, format!("helper {name}: {}", r.text));
+    }
+    let shown = self.tab == Tab::Helper(name.to_string());
+    self.with_helper(name, workspace, |h| {
+      h.transcript.push(Entry::Note {
+        kind,
+        text: format!("{} · {}", r.kind.name(), r.text),
+      });
+      if r.kind.wakes() && !shown {
+        h.warning = Some(r.clone());
+      } else if r.kind == ReportKind::DoneEarly {
+        h.warning = None;
+      }
+      h.reports.push(r);
+      if h.reports.len() > REPORTS_KEPT {
+        h.reports.remove(0);
+      }
+    });
+  }
+
+  /// The user answers helper `name`'s open question with `text`.
+  /// Returns false when it asks nothing.
+  pub fn answer_question(&mut self, name: &str, text: &str) -> bool {
+    let text = text.trim();
+    let Some(id) = self
+      .helper(name)
+      .and_then(|h| h.question.as_ref())
+      .map(|q| q.id)
+    else {
+      return false;
+    };
+    if text.is_empty() || !self.ready() {
+      return false;
+    }
+    self.request(
+      method::HELPERS_ANSWER,
+      json!({"name": name, "id": id, "text": text}),
+      Pending::Plain,
+    );
+    true
+  }
+
+  /// Opens the board panel, with the board read again.
+  pub fn open_board(&mut self) {
+    if !self.ready() {
+      return;
+    }
+    self.dialog = Some(Dialog::Board);
+    self.request(method::BOARD_LIST, json!({}), Pending::Board);
+  }
+
+  /// Keeps board entry `id` (a decision or interface) as a project note.
+  pub fn keep_board_entry(&mut self, id: u64) {
+    if self.ready() {
+      self.request(
+        method::BOARD_PROMOTE,
+        json!({"ids": [id]}),
+        Pending::BoardPromoted,
+      );
     }
   }
 
@@ -1033,6 +1246,8 @@ impl Model {
         }
         self.request(method::TURN_SEND, params, Pending::Send(text, files));
       }
+      // A helper waiting on its question gets the text as the answer.
+      Tab::Helper(name) if self.answer_question(&name, &text) => {}
       Tab::Helper(name) => {
         self.request(
           method::HELPERS_SEND,
@@ -1513,6 +1728,8 @@ impl Model {
           return;
         };
         h.unread = 0;
+        // Its warning is seen now.
+        h.warning = None;
       }
       Tab::Workspace(name) => {
         let name = name.clone();
@@ -2432,9 +2649,10 @@ mod tests {
     );
     assert_eq!(m.helpers.len(), 1, "only this session's");
     let out = m.take_outbox();
-    assert_eq!(methods(&out), ["helpers/events"]);
+    // Their team board too.
+    assert_eq!(methods(&out), ["board/list", "helpers/events"]);
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {"events": [
+      &json!({"jsonrpc": "2.0", "id": out[1].id, "result": {"events": [
         {"type": "user_message", "text": "write the docs"},
         {"type": "assistant_delta", "text": "On it."}]}})
       .to_string(),
@@ -2630,6 +2848,129 @@ mod tests {
     let list = v.list.as_ref().unwrap();
     assert!(!list.enabled);
     assert_eq!(list.off.as_deref(), Some("no memory in a plain chat"));
+  }
+
+  fn helper_running(m: &mut Model, name: &str) {
+    m.line(&event(json!({"type": "helper_update", "name": name,
+      "workspace": format!("p-{name}"), "state": "running"})));
+    // The sidebar's workspaces are read again.
+    m.take_outbox();
+  }
+
+  #[test]
+  fn a_helpers_question_is_a_card_the_user_can_answer() {
+    let mut m = ready(true);
+    helper_running(&mut m, "api");
+    m.line(&event(json!({"type": "helper_question", "name": "api",
+      "workspace": "p-api", "question": {"id": 4,
+      "question": "cents or euros?", "options": ["cents", "euros"]}})));
+    let h = m.helper("api").unwrap();
+    assert_eq!(h.question.as_ref().unwrap().id, 4);
+    assert_eq!(h.unread, 1);
+    assert!(m.take_notices().is_empty(), "the orchestrator's to answer");
+    // Passed on to the user: a notice, the same card.
+    m.line(&event(json!({"type": "helper_question", "name": "api",
+      "workspace": "p-api", "question": {"id": 4,
+      "question": "cents or euros?", "options": ["cents", "euros"],
+      "escalated": true, "note": "a business decision"}})));
+    assert_eq!(m.take_notices().len(), 1);
+    let h = m.helper("api").unwrap();
+    assert_eq!(h.transcript.len(), 1);
+    assert!(matches!(
+      &h.transcript.items()[0].entry,
+      Entry::Question {
+        escalated: true,
+        end: None,
+        ..
+      }
+    ));
+    // In its view, the message field answers it.
+    m.select(Tab::Helper("api".into()));
+    assert!(m.submit("euros"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["helpers/answer"]);
+    let want = json!({"name": "api", "id": 4, "text": "euros"});
+    assert_eq!(out[0].params, want);
+    m.line(&event(
+      json!({"type": "helper_question_resolved", "name": "api",
+      "workspace": "p-api", "id": 4, "by": "user", "answer": "euros"}),
+    ));
+    let h = m.helper("api").unwrap();
+    assert!(h.question.is_none());
+    assert!(matches!(
+      &h.transcript.items()[0].entry,
+      Entry::Question { end: Some((p::QuestionEnd::User, Some(a))), .. }
+        if a == "euros"
+    ));
+    // Without a question, the field messages the helper again.
+    assert!(m.submit("thanks"));
+    assert_eq!(methods(&m.take_outbox()), ["helpers/send"]);
+    assert!(!m.answer_question("api", "late"));
+  }
+
+  #[test]
+  fn reports_mark_the_helper_until_its_view_is_shown() {
+    let mut m = ready(true);
+    helper_running(&mut m, "web");
+    for (kind, text) in [("progress", "halfway"), ("blocker", "no access")] {
+      m.line(&event(json!({"type": "helper_report", "name": "web",
+        "workspace": "p-web",
+        "report": {"kind": kind, "text": text, "at": 1}})));
+    }
+    let h = m.helper("web").unwrap();
+    assert_eq!(h.reports.len(), 2);
+    assert_eq!(h.warning.as_ref().unwrap().text, "no access");
+    assert_eq!(h.transcript.len(), 2);
+    let notices = m.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].0, NoticeKind::Warning);
+    m.select(Tab::Helper("web".into()));
+    assert!(m.helper("web").unwrap().warning.is_none());
+    // The orchestrator's own overlapping claim: a notice only.
+    m.line(&event(
+      json!({"type": "helper_report", "name": "orchestrator",
+      "workspace": "", "report": {"kind": "warning",
+      "text": "claims overlap on lib.rs", "at": 1}}),
+    ));
+    assert_eq!(m.take_notices().len(), 1);
+    assert!(m.helper("orchestrator").is_none());
+  }
+
+  #[test]
+  fn the_board_fills_from_events_and_keeps_entries_as_notes() {
+    let mut m = ready(true);
+    // Helpers of this session at the start: the board is read once.
+    let id = m.next_id;
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2, "result": {"helpers": [
+        {"workspace": "p-api", "short_name": "api", "state": "running",
+         "task": "t", "this_session": true,
+         "question": {"id": 1, "question": "which unit?"},
+         "reports": [{"kind": "warning", "text": "w", "at": 1}]}]}})
+      .to_string(),
+    );
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["board/list", "helpers/events"]);
+    assert!(m.helper("api").unwrap().question.is_some());
+    assert_eq!(m.helper("api").unwrap().reports.len(), 1);
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id, "result": {"entries": [
+        {"id": 1, "author": "orchestrator", "kind": "decision",
+         "text": "cents", "at": 5}]}})
+      .to_string(),
+    );
+    m.line(&event(json!({"type": "board_posted", "entry": {"id": 2,
+      "author": "api", "workspace": "p-api", "kind": "claim",
+      "text": "changing lib.rs", "paths": ["lib.rs"], "at": 6}})));
+    let ids: Vec<u64> = m.board.entries.iter().map(|e| e.id).collect();
+    assert_eq!(ids, [1, 2]);
+    m.open_board();
+    assert_eq!(m.dialog, Some(Dialog::Board));
+    assert_eq!(methods(&m.take_outbox()), ["board/list"]);
+    m.keep_board_entry(1);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["board/promote"]);
+    assert_eq!(out[0].params, json!({"ids": [1]}));
   }
 
   fn helper_asks(id: u64) -> String {

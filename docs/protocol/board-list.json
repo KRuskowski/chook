@@ -1,0 +1,112 @@
+{
+  "$defs": {
+    "BoardEntry": {
+      "description": "One entry of the team board.",
+      "properties": {
+        "at": {
+          "description": "Unix seconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "author": {
+          "description": "`orchestrator`, or the helper's name.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Counts up per project, from 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/BoardKind"
+        },
+        "paths": {
+          "description": "The files it is about, relative to the project.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "promoted": {
+          "description": "The project memory note it was kept as.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "workspace": {
+          "description": "The helper's workspace; none for the orchestrator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "author",
+        "kind",
+        "text",
+        "at"
+      ],
+      "type": "object"
+    },
+    "BoardKind": {
+      "description": "What a team board entry is.",
+      "oneOf": [
+        {
+          "const": "decision",
+          "description": "Something settled that others should follow.",
+          "type": "string"
+        },
+        {
+          "const": "interface",
+          "description": "A function, type, format or file layout others build on.",
+          "type": "string"
+        },
+        {
+          "const": "claim",
+          "description": "\"I am changing these files\": overlapping claims are reported.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "An open question for whoever knows.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else worth sharing.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The entries of the session's team board.",
+  "properties": {
+    "entries": {
+      "items": {
+        "$ref": "#/$defs/BoardEntry"
+      },
+      "type": "array"
+    },
+    "unavailable": {
+      "default": null,
+      "description": "Why the session has no board, if it has none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "entries"
+  ],
+  "title": "BoardList",
+  "type": "object"
+}

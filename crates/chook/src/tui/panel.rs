@@ -8,6 +8,10 @@
 //!    2 ● docs   done                                  2.0k tok $0.0012  1m02s
 //! ```
 //!
+//! A helper that waits for the answer to its question has a `?` for a
+//! dot and the question as its activity; one that reported a warning or
+//! a blocker the user has not looked at yet has a `!` and the report.
+//!
 //! With no helpers the panel takes no rows at all. It is never taller
 //! than [`MAX_ROWS`] (and less on a short terminal); the rows that do not
 //! fit are summed up in a last `+N more` row, and the window follows the
@@ -51,6 +55,10 @@ pub enum Dot {
   Running,
   /// Waits for an approval.
   Asking,
+  /// Waits for the answer to its question.
+  Question,
+  /// Reported a warning or a blocker the user has not looked at.
+  Warned,
   Done,
   Failed,
   Merged,
@@ -109,6 +117,12 @@ fn dot_of(h: &Helper) -> Dot {
   if h.asking.is_some() {
     return Dot::Asking;
   }
+  if h.question.is_some() {
+    return Dot::Question;
+  }
+  if h.warning.is_some() {
+    return Dot::Warned;
+  }
   match h.state {
     HelperState::Created | HelperState::Queued => Dot::Queued,
     HelperState::Running => Dot::Running,
@@ -122,6 +136,16 @@ fn dot_of(h: &Helper) -> Dot {
 fn activity_of(h: &Helper) -> String {
   if let Some(r) = &h.asking {
     return format!("asks: {} {}", r.verb, r.title);
+  }
+  if let Some(q) = &h.question {
+    return if q.escalated {
+      format!("asks you: {} · /answer {} …", q.question, h.name)
+    } else {
+      format!("asks the orchestrator: {}", q.question)
+    };
+  }
+  if let Some(r) = &h.warning {
+    return format!("{}: {}", r.kind.name(), r.text);
   }
   match h.state {
     HelperState::Created | HelperState::Queued => "queued".into(),
@@ -173,7 +197,9 @@ pub fn entries(
       name: h.name.clone(),
       dot: dot_of(h),
       activity: activity_of(h),
-      chick: h.state == HelperState::Running && h.asking.is_none(),
+      chick: h.state == HelperState::Running
+        && h.asking.is_none()
+        && h.question.is_none(),
       usage: usage_text(h),
       elapsed: chook_core::helpers::duration(secs),
     });
@@ -215,7 +241,8 @@ pub(crate) fn dot_style(dot: Dot, t: &theme::Theme) -> Style {
   match dot {
     Dot::Queued | Dot::Stopped => t.dim,
     Dot::Running | Dot::MainBusy => t.diff_added,
-    Dot::Asking => t.inline_code.bold(),
+    Dot::Asking | Dot::Question => t.inline_code.bold(),
+    Dot::Warned => t.diff_removed.bold(),
     Dot::Done | Dot::MainIdle => t.heading,
     Dot::Failed => t.diff_removed,
     Dot::Merged => t.ui.current,
@@ -230,6 +257,8 @@ fn dot_glyph(dot: Dot, frame: usize, spin: bool) -> &'static str {
       crate::anim::FRAMES[frame % crate::anim::FRAMES.len()]
     }
     Dot::Asking => "◆",
+    Dot::Question => "?",
+    Dot::Warned => "!",
     _ => "●",
   }
 }
@@ -344,8 +373,8 @@ fn row(
     row.push(Style::new(), " ");
   }
   let activity_style = match e.dot {
-    Dot::Asking => t.inline_code,
-    Dot::Failed => t.diff_removed,
+    Dot::Asking | Dot::Question => t.inline_code,
+    Dot::Failed | Dot::Warned => t.diff_removed,
     _ => t.dim,
   };
   let activity = wrap::truncate(&e.activity, room);
@@ -539,6 +568,61 @@ mod tests {
       assert_eq!(e[0].activity, word);
       assert_eq!(e[0].dot, dot);
     }
+  }
+
+  #[test]
+  fn questions_and_warnings_mark_the_row() {
+    use chook_protocol::{HelperQuestion, HelperReport, ReportKind};
+    let mut b = book(&["api"]);
+    let now = Instant::now();
+    let q = HelperQuestion {
+      id: 1,
+      question: "cents or euros?".into(),
+      options: Vec::new(),
+      escalated: false,
+      note: None,
+    };
+    b.question("api", "app-api", q.clone());
+    let e = entries(&b, None, Main::default(), now);
+    assert_eq!(e[0].dot, Dot::Question);
+    assert_eq!(e[0].activity, "asks the orchestrator: cents or euros?");
+    assert!(!e[0].chick);
+    b.question(
+      "api",
+      "app-api",
+      HelperQuestion {
+        escalated: true,
+        ..q
+      },
+    );
+    let e = entries(&b, None, Main::default(), now);
+    assert_eq!(e[0].activity, "asks you: cents or euros? · /answer api …");
+    let l = lines(&look(70), &e, 6, None, &Target::Main, STILL);
+    assert!(l[0].contains("? api"), "{l:?}");
+    b.question_resolved(
+      "api",
+      "app-api",
+      1,
+      chook_protocol::QuestionEnd::User,
+      Some("cents"),
+    );
+    b.report(
+      "api",
+      "app-api",
+      HelperReport {
+        kind: ReportKind::Blocker,
+        text: "no access to the price list".into(),
+        at: 0,
+      },
+    );
+    let e = entries(&b, None, Main::default(), now);
+    assert_eq!(e[0].dot, Dot::Warned);
+    assert_eq!(e[0].activity, "blocker: no access to the price list");
+    let l = lines(&look(70), &e, 6, None, &Target::Main, STILL);
+    assert!(l[0].contains("! api"), "{l:?}");
+    b.seen("app-api");
+    let e = entries(&b, None, Main::default(), now);
+    assert_eq!(e[0].dot, Dot::Running);
   }
 
   #[test]

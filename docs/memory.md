@@ -261,7 +261,7 @@ user_instruction_files = ["~/.claude/CLAUDE.md"]
 
 ## Where it is stored, and privacy
 
-The memory is kept in the `memory` folder of chook's data folder (`~/.local/share/chook/memory/` on Linux, `~/Library/Application Support/chook/memory/` on macOS, `%APPDATA%\chook\memory\` on Windows): `global/`, `projects/`, `workspaces/` and `agents/` hold one database each per layer, `models/` the local model. The folder is readable only by you. The file tools cannot reach it, even when chook runs in your home folder.
+The memory is kept in the `memory` folder of chook's data folder (`~/.local/share/chook/memory/` on Linux, `~/Library/Application Support/chook/memory/` on macOS, `%APPDATA%\chook\memory\` on Windows): `global/`, `projects/`, `workspaces/` and `agents/` hold one database each per layer, `models/` the local model, and `boards/` the team boards of helpers and their orchestrator, one database per project (not a layer: recall and the index never see it; see [subagents.md](subagents.md#questions-reports-and-the-team-board)). The folder is readable only by you. The file tools cannot reach it, even when chook runs in your home folder.
 
 Several chook programs can use the memory at the same time (chats in other terminals, helper agents, `chook --memory`): each opens a layer only for the moment it needs it and waits its turn, and sees what the others saved.
 

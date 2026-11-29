@@ -39,6 +39,9 @@ pub const DEFAULT_MAX_AGENTS: usize = 3;
 /// Minutes a helper agent may run, unless `subagent_timeout` says
 /// otherwise.
 pub const DEFAULT_SUBAGENT_TIMEOUT_MIN: u64 = 15;
+/// Seconds a helper waits for the answer to its question, unless
+/// `question_timeout` says otherwise.
+pub const DEFAULT_QUESTION_TIMEOUT_SECS: u64 = 300;
 
 /// How the key travels with each request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -359,6 +362,9 @@ pub struct FileConfig {
   pub subagent_model: Option<String>,
   /// Minutes a helper agent may run before it is stopped.
   pub subagent_timeout: Option<u64>,
+  /// Seconds a helper waits for the answer to a question it put to the
+  /// orchestrator before it decides itself.
+  pub question_timeout: Option<u64>,
   /// Where `chook --login` keeps keys: auto, keyring or file.
   pub key_store: Option<keystore::Mode>,
   #[serde(default)]
@@ -385,6 +391,8 @@ pub struct Subagents {
   pub max_agents: usize,
   pub model: Option<String>,
   pub timeout: std::time::Duration,
+  /// How long a helper's question waits for an answer.
+  pub question_timeout: std::time::Duration,
 }
 
 impl FileConfig {
@@ -405,6 +413,11 @@ impl FileConfig {
         60 * self
           .subagent_timeout
           .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_MIN),
+      ),
+      question_timeout: std::time::Duration::from_secs(
+        self
+          .question_timeout
+          .unwrap_or(DEFAULT_QUESTION_TIMEOUT_SECS),
       ),
     }
   }
@@ -745,6 +758,7 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
   for (key, value, max) in [
     ("max_agents", file.max_agents.map(|v| v as u64), 16),
     ("subagent_timeout", file.subagent_timeout, 24 * 60),
+    ("question_timeout", file.question_timeout, 24 * 60 * 60),
   ] {
     if let Some(value) = value
       && !(1..=max).contains(&value)
@@ -1281,6 +1295,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # subagent_model = "mistral-small"
 # Minutes a helper may work before it is stopped:
 # subagent_timeout = 15
+# Seconds a helper waits for the answer to a question it asks before it
+# decides itself:
+# question_timeout = 300
 
 # Where `chook --login` keeps keys: "auto" (the system keyring when one is
 # running, otherwise a file in the "keys" folder next to this file),

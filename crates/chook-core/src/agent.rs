@@ -37,6 +37,7 @@ use crate::permissions::{
 use crate::sandbox::{Located, Sandbox, Visibility, VisibilityFn};
 use crate::settings::Settings;
 use crate::supervisor;
+use crate::team;
 use crate::tools;
 use crate::workspace;
 
@@ -206,6 +207,8 @@ pub struct Agent {
   /// The instruction files for the system prompt and their editor; when
   /// set, the system prompt takes the instruction files from here.
   pub instructions: Option<Arc<crate::instruction_files::Editor>>,
+  /// A helper's way to its orchestrator (questions, reports, the board).
+  pub team: Option<Arc<team::Link>>,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -259,6 +262,7 @@ impl Agent {
       home: dirs::home_dir(),
       memory: None,
       instructions: None,
+      team: team::Link::for_helper(),
       events: SharedSink::default(),
       approver: nobody(),
     }
@@ -266,7 +270,12 @@ impl Agent {
 
   /// The session's memory and instruction files.
   pub fn with_memory(mut self, memory: SessionMemory) -> Agent {
-    self.memory = Some(Arc::new(memory));
+    let memory = Arc::new(memory);
+    // The team board lives in the memory.
+    if let Ok(h) = &self.helpers {
+      h.team().set_memory(Arc::clone(&memory));
+    }
+    self.memory = Some(memory);
     self
   }
 
@@ -331,6 +340,9 @@ impl Agent {
   ) {
     if let Ok(h) = &self.helpers {
       h.connect(events.clone(), interrupt);
+    }
+    if let Some(link) = &self.team {
+      link.connect(events.clone());
     }
     self.events = events;
     self.approver = approver;
@@ -492,6 +504,17 @@ impl Agent {
         }
       }
     }
+    if let Some(link) = &self.team {
+      list.extend(link.definitions());
+    } else if self.helpers.is_ok() && self.memory_on().is_some() {
+      // The board lives in the memory; keeping entries as notes writes it.
+      let promote = self.memory_writable();
+      list.extend(
+        team::main_definitions()
+          .into_iter()
+          .filter(|d| promote || d["function"]["name"] != "board_promote"),
+      );
+    }
     if let Some(m) = self.memory_on()
       && self.memory_readable()
     {
@@ -634,6 +657,9 @@ impl Agent {
     }
     if helpers::is_helper() {
       text.push_str(helpers::HELPER_PROMPT);
+      if self.team.as_ref().is_some_and(|l| l.has_board()) {
+        text.push_str(helpers::HELPER_BOARD_PROMPT);
+      }
     } else {
       text.push_str(&helpers::system_prompt(
         self.helpers.as_ref().map(|h| h.as_ref()),
@@ -744,7 +770,22 @@ impl Agent {
       out.push_str("\n\n");
       out.push_str(&note);
     }
+    if let Some(news) = self.team_news() {
+      out.push_str("\n\n");
+      out.push_str(&news);
+    }
     out
+  }
+
+  /// What the team has to say since the last tool result: news for a
+  /// helper (an overlapping claim), or the helpers' news for the
+  /// orchestrator (questions, warnings), each once.
+  fn team_news(&self) -> Option<String> {
+    match (&self.team, &self.helpers) {
+      (Some(link), _) => link.take_notices(),
+      (None, Ok(h)) => h.team().take_news(),
+      (None, Err(_)) => None,
+    }
   }
 
   /// Reminders the call brings up (a file they name was read or changed,
@@ -774,6 +815,9 @@ impl Agent {
   fn run_call_inner(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
     if helpers::is_tool(&call.name) {
       return self.run_helper_call(call, stopped);
+    }
+    if team::is_tool(&call.name) {
+      return self.run_team_call(call, stopped);
     }
     if memory::tools::is_memory_tool(&call.name) {
       return self.run_memory_call(call, stopped);
@@ -1393,10 +1437,19 @@ impl Agent {
       }
     }
     let h = self.helpers.as_ref().expect("checked above");
+    // A message to a helper waiting on its question answers it, or
+    // passes it on to the user.
+    let asks =
+      message && h.team().open_question(&h.resolve_any(&name)).is_some();
+    let escalate = args["escalate"].as_bool().unwrap_or(false);
     let label = match call.name.as_str() {
       "spawn_agent" => "starting a helper".to_string(),
       "wait_agents" => "waiting for helpers".to_string(),
       "agent_diff" => format!("looking at the changes of {name}"),
+      "message_agent" if asks && escalate => {
+        format!("passing {name}'s question on to you")
+      }
+      "message_agent" if asks => format!("answering {name}'s question"),
       "message_agent" => format!("sending helper {name} more instructions"),
       _ => "checking on helpers".to_string(),
     };
@@ -1416,6 +1469,10 @@ impl Agent {
         }
         "wait_agents" => "waited for helpers".to_string(),
         "agent_diff" => format!("looked at the changes of {name}"),
+        "message_agent" if asks && escalate => {
+          format!("passed {name}'s question on to you")
+        }
+        "message_agent" if asks => format!("answered {name}'s question"),
         "message_agent" => format!("sent helper {name} more instructions"),
         _ => "checked on helpers".to_string(),
       })
@@ -1436,6 +1493,87 @@ impl Agent {
     match line {
       Ok(text) => task.done(&text),
       Err(text) => task.fail(&text),
+    }
+    result
+  }
+
+  /// The team tools: a helper's go to its orchestrator; the
+  /// orchestrator's board tools run here, `board_promote` decided as
+  /// `memory:write` (it saves project notes).
+  fn run_team_call(&mut self, call: &ToolCall, stopped: &mut bool) -> String {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let label = team_label(&call.name, &args);
+    if let Some(link) = self.team.clone() {
+      let task = Task::start(&self.events, &call.name, &label);
+      let result = link.run(&call.name, &call.arguments);
+      match result.strip_prefix("Error: ") {
+        Some(e) => task.fail(&format!("{}: {}", call.name, first_line(e))),
+        None => task.done(&team_done(&call.name, &args, &result)),
+      }
+      return result;
+    }
+    let Ok(h) = self.helpers.clone() else {
+      self.skipped(&call.name, &format!("{}: no team here", call.name));
+      return "Not run: there is no team in this session (helpers are not \
+              available)."
+        .to_string();
+    };
+    if call.name == "board_promote" {
+      let v = self.decide(Class::Memory, &Subject::Name(MEMORY_WRITE));
+      self.sandbox.set_decision(Some(audit_decision(&v, None)));
+      match v.policy {
+        Policy::Deny => {
+          let text = self.refusal(&call.name, Class::Memory, &v);
+          self.skipped(
+            &call.name,
+            &format!("board_promote: {}", first_line(&text)),
+          );
+          return text;
+        }
+        Policy::Ask => {
+          let ids = args["ids"].to_string();
+          let pending = Pending {
+            title: "board_promote",
+            summary: "Keep these board entries as project notes:",
+            body: &ids,
+            verb: "remember?",
+            class: Class::Memory,
+            located: None,
+            glob: Some(MEMORY_WRITE),
+          };
+          match self.approve(&pending) {
+            Approval::Yes(key) => {
+              self
+                .sandbox
+                .set_decision(Some(audit_decision(&v, Some(key))));
+            }
+            other => {
+              return self.not_done(&call.name, None, &v, other, stopped);
+            }
+          }
+        }
+        Policy::Allow => {}
+      }
+    }
+    let task = Task::start(&self.events, &call.name, &label);
+    let result = h.team().run_main(&call.name, &call.arguments);
+    if call.name == "board_promote" {
+      // It writes the memory: recorded like the memory's own writes.
+      let failed = result.starts_with("Error:");
+      self.sandbox.record(
+        &call.name,
+        vec![args["ids"].to_string()],
+        if failed {
+          audit::Outcome::Error
+        } else {
+          audit::Outcome::Approved
+        },
+        failed.then_some(result.as_str()),
+      );
+    }
+    match result.strip_prefix("Error: ") {
+      Some(e) => task.fail(&format!("{}: {}", call.name, first_line(e))),
+      None => task.done(&team_done(&call.name, &args, &result)),
     }
     result
   }
@@ -1960,6 +2098,55 @@ impl Agent {
 
 /// The arguments of a memory call, as an object (empty when they are
 /// not one).
+/// The line of a team tool while it runs.
+fn team_label(tool: &str, args: &Value) -> String {
+  match tool {
+    "ask_orchestrator" => "asking the orchestrator".to_string(),
+    "report" => {
+      format!("reporting {}", args["kind"].as_str().unwrap_or("progress"))
+    }
+    "board_post" => format!(
+      "posting a {} on the board",
+      args["kind"].as_str().unwrap_or("note")
+    ),
+    "board_search" => "searching the board".to_string(),
+    "board_read" => "reading the board".to_string(),
+    _ => "keeping board entries as notes".to_string(),
+  }
+}
+
+/// The final line of a team tool.
+fn team_done(tool: &str, args: &Value, result: &str) -> String {
+  let text = |key: &str| clip(args[key].as_str().unwrap_or("").trim(), 60);
+  match tool {
+    "ask_orchestrator" => format!("asked: {}", text("question")),
+    "report" => format!(
+      "reported {}: {}",
+      args["kind"].as_str().unwrap_or("?"),
+      text("text")
+    ),
+    "board_post" => {
+      let id = result
+        .strip_prefix("Posted #")
+        .and_then(|r| r.split('.').next())
+        .unwrap_or("?");
+      let warn = if result.contains("overlaps") {
+        " · overlaps another claim"
+      } else {
+        ""
+      };
+      format!(
+        "posted #{id} [{}] {}{warn}",
+        args["kind"].as_str().unwrap_or("?"),
+        text("text")
+      )
+    }
+    "board_search" => format!("searched the board for {}", text("query")),
+    "board_read" => "read the board".to_string(),
+    _ => first_line(result),
+  }
+}
+
 fn memory_args(call: &ToolCall) -> Value {
   match serde_json::from_str::<Value>(&call.arguments) {
     Ok(v @ Value::Object(_)) => v,

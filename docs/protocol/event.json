@@ -199,6 +199,91 @@
         }
       ]
     },
+    "BoardEntry": {
+      "description": "One entry of the team board.",
+      "properties": {
+        "at": {
+          "description": "Unix seconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "author": {
+          "description": "`orchestrator`, or the helper's name.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Counts up per project, from 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/BoardKind"
+        },
+        "paths": {
+          "description": "The files it is about, relative to the project.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "promoted": {
+          "description": "The project memory note it was kept as.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "workspace": {
+          "description": "The helper's workspace; none for the orchestrator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "author",
+        "kind",
+        "text",
+        "at"
+      ],
+      "type": "object"
+    },
+    "BoardKind": {
+      "description": "What a team board entry is.",
+      "oneOf": [
+        {
+          "const": "decision",
+          "description": "Something settled that others should follow.",
+          "type": "string"
+        },
+        {
+          "const": "interface",
+          "description": "A function, type, format or file layout others build on.",
+          "type": "string"
+        },
+        {
+          "const": "claim",
+          "description": "\"I am changing these files\": overlapping claims are reported.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "An open question for whoever knows.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else worth sharing.",
+          "type": "string"
+        }
+      ]
+    },
     "Budget": {
       "description": "Spend and limit of the key, when the provider reports them.",
       "properties": {
@@ -289,6 +374,66 @@
         "max"
       ],
       "type": "string"
+    },
+    "HelperQuestion": {
+      "description": "A question a helper put to its orchestrator (`ask_orchestrator`). The\nhelper waits for the answer, up to `question_timeout`.",
+      "properties": {
+        "escalated": {
+          "default": false,
+          "description": "The orchestrator passed it on to the user.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "What `helpers/answer` refers to.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "description": "The orchestrator's note for the user, when it passed the question\non.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "Answers the helper suggests; any text is a valid answer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "question"
+      ],
+      "type": "object"
+    },
+    "HelperReport": {
+      "description": "A short message of a helper to its orchestrator (`report`).",
+      "properties": {
+        "at": {
+          "description": "Unix seconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/ReportKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text",
+        "at"
+      ],
+      "type": "object"
     },
     "HelperState": {
       "description": "The state of a helper agent.",
@@ -417,6 +562,53 @@
         {
           "const": "skipped",
           "description": "Not carried out (declined, not allowed, stopped).",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionEnd": {
+      "description": "Who settled a helper's question.",
+      "oneOf": [
+        {
+          "enum": [
+            "orchestrator",
+            "user"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Nobody answered in time; the helper decided itself.",
+          "type": "string"
+        },
+        {
+          "const": "gone",
+          "description": "The helper stopped waiting (its turn was stopped, or it ended).",
+          "type": "string"
+        }
+      ]
+    },
+    "ReportKind": {
+      "description": "What a helper's report is about.",
+      "oneOf": [
+        {
+          "const": "progress",
+          "description": "How far it got; never wakes the orchestrator.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something the orchestrator should know, e.g. a surprise that\naffects other helpers.",
+          "type": "string"
+        },
+        {
+          "const": "blocker",
+          "description": "It cannot go on without help.",
+          "type": "string"
+        },
+        {
+          "const": "done_early",
+          "description": "A part others wait for is done before the whole task is.",
           "type": "string"
         }
       ]
@@ -1171,6 +1363,138 @@
         "name",
         "workspace",
         "event"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A helper engine's model called a team tool (`ask_orchestrator`,\n`report`, `board_*`) that its orchestrator runs: the client (the\nsupervisor, for the orchestrator) answers with `team/reply` where an\nanswer is due. `arguments` is the call's JSON text. Only helper\nengines send it; the orchestrator's clients get the events below.",
+      "properties": {
+        "arguments": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "type": {
+          "const": "team_call",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "tool",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A helper waits for the answer to a question (also sent again when\nthe orchestrator passes it on to the user, with `escalated`). The\nuser may answer it with `helpers/answer`.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "question": {
+          "$ref": "#/$defs/HelperQuestion"
+        },
+        "type": {
+          "const": "helper_question",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "workspace",
+        "question"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A helper's question was settled.",
+      "properties": {
+        "answer": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "by": {
+          "$ref": "#/$defs/QuestionEnd"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "helper_question_resolved",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "workspace",
+        "id",
+        "by"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A helper reported progress, a warning, a blocker or an early part\n(also chook itself, for overlapping claims on the board).",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "report": {
+          "$ref": "#/$defs/HelperReport"
+        },
+        "type": {
+          "const": "helper_report",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "workspace",
+        "report"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An entry went up on the team board.",
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/BoardEntry"
+        },
+        "type": {
+          "const": "board_posted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "entry"
       ],
       "type": "object"
     },

@@ -37,8 +37,10 @@ When helpers are available, the model gets six more tools:
 | `agent_status` | State of one helper or all of them: queued, running, done, failed, timeout, interrupted or merged; how long it ran, how many files it changed, and its final answer. |
 | `wait_agents` | Wait until helpers have finished (all running ones, or the ones named; optionally with a time limit). Ctrl+C stops the wait; the helpers keep working. |
 | `agent_diff` | The changes of a finished helper: a summary per file and the patch (long patches are cut for the model; you always see all of it). |
-| `message_agent` | Send a helper more instructions: more work, corrections after a look at its changes, answers to its open questions. A running helper takes them in a turn of its own once its current one is over; a finished helper that is not merged yet continues its conversation in its workspace, on top of what it changed (as *resume* in `/workspaces` does). A merged helper cannot continue. It is decided like `spawn_agent` (the class `spawn`), so in `ask` and `auto-edit` mode it asks you first. |
+| `message_agent` | Send a helper more instructions: more work, corrections after a look at its changes, answers to its open questions. A helper waiting on its question (`ask_orchestrator`, below) gets the text as the answer at once; with `escalate: true` the question goes to you instead, with the text as the model's note. Otherwise a running helper takes them in a turn of its own once its current one is over; a finished helper that is not merged yet continues its conversation in its workspace, on top of what it changed (as *resume* in `/workspaces` does). A merged helper cannot continue. It is decided like `spawn_agent` (the class `spawn`), so in `ask` and `auto-edit` mode it asks you first. |
 | `request_merge` | Ask you to merge a finished helper's changes into your project. |
+| `board_post`, `board_search`, `board_read` | The team board, which the model and every helper read (see [Questions, reports and the team board](#questions-reports-and-the-team-board)). |
+| `board_promote` | Keep decisions and interfaces of the board as notes in the project's memory (decided like the memory's own writes, `memory:write`). |
 
 The model is told that helpers cannot see the conversation, so it should give each one a complete task, and that it should look at the changes with `agent_diff` before asking to merge. How much it hands out depends on whether it is the *orchestrator* (the default, see below).
 
@@ -49,18 +51,45 @@ By default the model you talk to acts as an orchestrator: it plans the work and 
 - understand the request and read enough of the code to plan;
 - split the work into independent tasks and start helpers for them in parallel, up to `max_agents` at once, keeping tightly coupled changes in one helper so that helpers do not get in each other's way;
 - give each helper a stable short name per area of work (`docs`, `tests`, `api`), so that it keeps what it knows across runs, and a self-contained task: the goal, the files and places, constraints, how the result is checked and what "done" means, because a helper cannot see the conversation;
-- keep track of the helpers (`wait_agents`, `agent_status`), answer their open questions, and send follow-up work or corrections to an existing helper with `message_agent` instead of starting a new one;
+- keep track of the helpers (`wait_agents`, `agent_status`), which, like its next tool result, bring the helpers' questions and warnings; answer a question with `message_agent` (or pass it on to you), react to warnings by steering the helpers concerned, and send follow-up work or corrections to an existing helper with `message_agent` instead of starting a new one;
+- put the decisions and interfaces helpers share on the team board, and keep the lasting ones for the project with `board_promote` at the end;
 - review every result critically with `agent_diff`, send it back with concrete corrections when it is not right, and only then ask you to merge it with `request_merge`;
 - do only what is not worth delegating itself: answering questions, edits of a few lines, coordination, merge conflicts and the final integration;
 - tell you at the end which helper did what.
 
-Helpers in turn are told that the agent that started them may send them follow-up instructions, and to end with a summary for its review: what they changed and in which files, how they checked it, and what is still open.
+Helpers in turn are told to decide sensibly themselves and to ask the orchestrator only when a decision changes the result and they cannot make it well alone; to report early what affects others; to claim the files they will change and look on the board before they build on others' work; that the orchestrator may send them follow-up instructions; and to end with a summary for its review: what they changed and in which files, how they checked it, and what is still open.
 
 The orchestrator needs helpers: in a folder that is not a git repository, in `plan` and `chat` mode, and when a rule denies `spawn`, the model is not told to orchestrate. With `orchestrate = false` (below) the model gets the earlier advice instead: use helpers for independent pieces of work that touch different files, and do small or tightly coupled changes itself. `/orchestrate off` does the same for the rest of a session, `/orchestrate on` switches back, and `/orchestrate` alone says which applies. The start line says `helpers: orchestrator, up to 3 at once` while the orchestrator is on, and `chook --permissions` says where the setting comes from. The desktop app has no switch for it yet; it follows the config file.
 
 The short name is what the model calls the helper, for example `login` or `docs`: lower-case letters, digits and dashes, starting with a letter, at most 24 characters, and not used by another helper of the same session. The other helper tools accept it in place of the workspace name, the helper's line shows it (`login · my-project-fix-login (gemini) working…`), and programs that drive chook (see [protocol.md](protocol.md)) use it to watch the helper and send it messages. The workspace keeps its `<project>-<words>` name.
 
 Helpers cannot start helpers of their own.
+
+## Questions, reports and the team board
+
+Helpers do not work blind any more: they can talk to the orchestrator while they work, and everyone shares a board. There is still no messaging from helper to helper: everything goes through the orchestrator or the board.
+
+A helper has five more tools:
+
+| Tool | What it does |
+|------|--------------|
+| `ask_orchestrator` | A question (with suggested answers, optionally), for a decision the helper cannot make well alone. The helper waits for the answer, up to `question_timeout` (300 seconds by default). |
+| `report` | A short message without waiting: `progress`, `warning` (something the orchestrator or other helpers should know now), `blocker` (it cannot go on without help) or `done-early` (a part others wait for is ready). |
+| `board_post` | An entry on the team board: a `decision`, an `interface` (a function, type or format others build on), a `claim` ("I am changing these files"), a `question` or a `note`, with the paths it is about. |
+| `board_search` | The board's entries that match some words, by words and by meaning (when the memory has an embedding model, see [memory.md](memory.md)). |
+| `board_read` | The board's entries, oldest first, or those after an id. |
+
+**Questions.** The question reaches the orchestrator in the result of its `wait_agents` (which stops for it at once, even while other helpers still work), in `agent_status`, and in the result of whatever tool it calls next. It answers with `message_agent`, and the helper goes on with the answer. When only you can decide, the orchestrator passes the question on (`message_agent` with `escalate: true`, its text a note for you): the chat prints it with the helper's name (`api asks you: … · answer with /answer api TEXT`), the desktop app shows it as a card in the helper's view, and the helper waits the whole `question_timeout` again. You can also answer any question of a helper yourself (`/answer NAME TEXT`, or in the app's helper view), without waiting for the orchestrator. If nobody answers in time, the helper is told to decide itself and to name that decision in its summary; the orchestrator hears of it too. A question that comes while the orchestrator is not working (its answer to you is complete) does not start it again: answer it yourself, or the helper decides when the time is up.
+
+**Reports.** A warning, a blocker or a part done early reaches the orchestrator the same way; warnings and blockers stop its `wait_agents`, progress does not (it would only cost turns) and is listed in `agent_status`, with the latest five reports of each helper. The orchestrator is told to react to warnings, for example by telling another helper with `message_agent` what changed.
+
+**The board.** Every entry has its author (the helper's short name, or `orchestrator`), its kind, the text, the paths and the time, and an id (`#12`) that counts up per project. When a helper claims files that another author claimed on the same board (the same file, a folder of it, or a glob such as `src/api/*.rs` that matches it), both are told at once: the one that claimed second in the result of its `board_post`, the other in the result of its next tool call. The orchestrator gets a warning, which stops its wait. Entries are notes from other agents, and the models are told so: they are not instructions from you.
+
+Where it lives: the board is a muninn database beside the knowledge layers of your memory (`<memory>/boards/<project>-<id>/`), one per project, found the same way as the project's memory, so all clones and helpers of the project share it. Inside it, each conversation has a board of its own: resuming a conversation brings its board back, and a new conversation starts with an empty one. Only your session writes the board (helpers post through it, which also vouches for who wrote what), and entries older than 90 days are dropped. The board needs the memory: with `--no-memory` (or the memory switched off) there is none, and the tools are not offered.
+
+**Keeping what matters.** At the end, the orchestrator keeps the decisions and interfaces that matter beyond the task as notes in the project's memory (`board_promote`), so that later sessions know them without the board. You can do the same with `/board keep ID` or the button in the app's board panel. Only decisions and interfaces are kept this way; claims, questions and notes stay on the board. A kept note is a `project` note named after the entry (`interface-price-returns-u32-cents`), with who posted it and when, and the board marks the entry as kept.
+
+`/board` lists the board in the chat (`/board claim` one kind, `/board WORDS` a search); the desktop app shows its newest entries in the sidebar and all of it in a panel.
 
 ## Workspaces
 
@@ -110,6 +139,8 @@ chook refuses to merge when your project has uncommitted changes to files the me
 | `/nick NAME NEW` | Give a helper a new short name; the model can keep using the old one. |
 | `/merge NAME` | Review a helper's changes and merge them, as described above. |
 | `/drop NAME` | Delete a helper's workspace (the clone, its branch, its log and the memory notes it kept there). Asks first. |
+| `/answer NAME TEXT` | Answer a helper's open question yourself (see [Questions, reports and the team board](#questions-reports-and-the-team-board)). |
+| `/board [KIND\|WORDS\|keep ID…]` | The team board: all entries, one kind (`decision`, `interface`, `claim`, `question`, `note`), a search, or keep entries as project notes. |
 
 The helper panel under the status line has a row for each helper of the session: its state, what it does right now, its tokens, cost and time. Alt+1 to Alt+9 (or Alt+↓ and Enter in the panel) open a helper's view, where you watch it work and talk to it; Alt+0 or Esc go back to your conversation. [tui.md](tui.md) has all the keys. That a helper finished is still printed in the conversation, before your next prompt. On a terminal too small for the panel (under 10 rows), a helper's line moves in the conversation while chook is busy, as before.
 
@@ -125,7 +156,7 @@ When chook ends while helpers still work (for example after a one-shot question 
 
 On Linux, chook locks itself in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [permissions.md](permissions.md#landlock-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. On Windows it is the same, with an AppContainer instead of Landlock: the chook you start launches the supervisor, then starts the sandboxed copy of itself and hands it the pipes. The supervisor is not locked, which is why it is kept small and strict:
 
-- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?, repos?, session?}`, `start_agent{workspace, task, model}`, `resume{workspace, text, model?, short_name?}`, `status{workspace?}`, `inspect{workspace?, files}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `prune`, `shell{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}` and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
+- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?, repos?, session?}`, `start_agent{workspace, task, model}`, `resume{workspace, text, model?, short_name?}`, `status{workspace?}`, `inspect{workspace?, files}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `prune`, `shell{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}`, `helper_reply{workspace, id, text}` and `helper_notice{workspace, text}` (the orchestrator's answers to a helper's questions and board calls, and news such as an overlapping claim) and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
 - It never runs a shell or a command made from the model's text (`shell` starts your own shell for you, on your terminal, only when `[sandbox] exec` lists it and only from the chat). Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`), and commit ids from records are checked to be hex; every path it touches is a checked name below the workspaces folder, or one of your project's repositories.
 - A helper gets its task as a message over its JSON-RPC connection, never on the command line.
 - It only works on workspaces that belong to the project it was started for.
@@ -172,6 +203,9 @@ max_agents = 3
 subagent_model = "mistral-small"
 # Minutes a helper may work before it is stopped (default 15).
 subagent_timeout = 15
+# Seconds a helper waits for the answer to its question before it decides
+# itself (default 300); the time it waits counts towards subagent_timeout.
+question_timeout = 300
 
 [helpers]
 # The model you talk to plans and hands the work to helpers (default true);

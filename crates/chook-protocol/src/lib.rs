@@ -220,6 +220,21 @@ pub mod method {
   /// [`crate::HelperRenameParams`] → [`crate::Changed`]: gives a helper
   /// of this session a new short name.
   pub const HELPERS_RENAME: &str = "helpers/rename";
+  /// [`crate::HelperAnswerParams`] → `{}`: the user answers a helper's
+  /// question (`helper_question`) directly.
+  pub const HELPERS_ANSWER: &str = "helpers/answer";
+  /// [`crate::BoardListParams`] → [`crate::BoardList`]: the entries of
+  /// the session's team board.
+  pub const BOARD_LIST: &str = "board/list";
+  /// [`crate::BoardPromoteParams`] → [`crate::Changed`]: keeps board
+  /// entries as notes in the project's memory.
+  pub const BOARD_PROMOTE: &str = "board/promote";
+  /// [`crate::TeamReplyParams`] → `{}`: the answer to a helper engine's
+  /// `team_call` (the supervisor sends it for the orchestrator).
+  pub const TEAM_REPLY: &str = "team/reply";
+  /// [`crate::TeamNoticeParams`] → `{}`: news for a helper engine's
+  /// model, added to its next tool result (the supervisor sends it).
+  pub const TEAM_NOTICE: &str = "team/notice";
   /// [`crate::MemoryListParams`] → [`crate::MemoryList`]: the facts the
   /// session sees, with its regions.
   pub const MEMORY_LIST: &str = "memory/list";
@@ -276,7 +291,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 41] = [
+  pub const ALL: [&str; 46] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -301,6 +316,11 @@ pub mod method {
     HELPERS_EVENTS,
     HELPERS_APPROVE,
     HELPERS_RENAME,
+    HELPERS_ANSWER,
+    BOARD_LIST,
+    BOARD_PROMOTE,
+    TEAM_REPLY,
+    TEAM_NOTICE,
     MEMORY_LIST,
     MEMORY_RECALL,
     MEMORY_GET,
@@ -645,6 +665,165 @@ pub struct HelperInfo {
   /// The folder of its copy of the project.
   #[serde(default)]
   pub path: Option<String>,
+  /// The question it waits to have answered, if any.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub question: Option<HelperQuestion>,
+  /// Its latest reports, oldest first (at most five).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub reports: Vec<HelperReport>,
+}
+
+/// A question a helper put to its orchestrator (`ask_orchestrator`). The
+/// helper waits for the answer, up to `question_timeout`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HelperQuestion {
+  /// What `helpers/answer` refers to.
+  pub id: u64,
+  pub question: String,
+  /// Answers the helper suggests; any text is a valid answer.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub options: Vec<String>,
+  /// The orchestrator passed it on to the user.
+  #[serde(default)]
+  pub escalated: bool,
+  /// The orchestrator's note for the user, when it passed the question
+  /// on.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+}
+
+/// Who settled a helper's question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionEnd {
+  Orchestrator,
+  User,
+  /// Nobody answered in time; the helper decided itself.
+  Timeout,
+  /// The helper stopped waiting (its turn was stopped, or it ended).
+  Gone,
+}
+
+/// What a helper's report is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+  /// How far it got; never wakes the orchestrator.
+  Progress,
+  /// Something the orchestrator should know, e.g. a surprise that
+  /// affects other helpers.
+  Warning,
+  /// It cannot go on without help.
+  Blocker,
+  /// A part others wait for is done before the whole task is.
+  DoneEarly,
+}
+
+impl ReportKind {
+  /// The name the tools and the user see, e.g. `done-early`.
+  pub fn name(self) -> &'static str {
+    match self {
+      ReportKind::Progress => "progress",
+      ReportKind::Warning => "warning",
+      ReportKind::Blocker => "blocker",
+      ReportKind::DoneEarly => "done-early",
+    }
+  }
+
+  /// Reads `progress`, `warning`, `blocker`, `done-early` (or
+  /// `done_early`).
+  pub fn parse(text: &str) -> Option<ReportKind> {
+    match text.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+      "progress" => Some(ReportKind::Progress),
+      "warning" => Some(ReportKind::Warning),
+      "blocker" => Some(ReportKind::Blocker),
+      "done-early" => Some(ReportKind::DoneEarly),
+      _ => None,
+    }
+  }
+
+  /// Whether it stops the orchestrator's `wait_agents`.
+  pub fn wakes(self) -> bool {
+    matches!(self, ReportKind::Warning | ReportKind::Blocker)
+  }
+}
+
+/// A short message of a helper to its orchestrator (`report`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HelperReport {
+  pub kind: ReportKind,
+  pub text: String,
+  /// Unix seconds.
+  pub at: i64,
+}
+
+/// What a team board entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BoardKind {
+  /// Something settled that others should follow.
+  Decision,
+  /// A function, type, format or file layout others build on.
+  Interface,
+  /// "I am changing these files": overlapping claims are reported.
+  Claim,
+  /// An open question for whoever knows.
+  Question,
+  /// Anything else worth sharing.
+  Note,
+}
+
+impl BoardKind {
+  pub const ALL: [BoardKind; 5] = [
+    BoardKind::Decision,
+    BoardKind::Interface,
+    BoardKind::Claim,
+    BoardKind::Question,
+    BoardKind::Note,
+  ];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      BoardKind::Decision => "decision",
+      BoardKind::Interface => "interface",
+      BoardKind::Claim => "claim",
+      BoardKind::Question => "question",
+      BoardKind::Note => "note",
+    }
+  }
+
+  pub fn parse(text: &str) -> Option<BoardKind> {
+    let text = text.trim().to_ascii_lowercase();
+    BoardKind::ALL.into_iter().find(|k| k.name() == text)
+  }
+}
+
+/// One entry of the team board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BoardEntry {
+  /// Counts up per project, from 1.
+  pub id: u64,
+  /// `orchestrator`, or the helper's name.
+  pub author: String,
+  /// The helper's workspace; none for the orchestrator.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub workspace: Option<String>,
+  pub kind: BoardKind,
+  pub text: String,
+  /// The files it is about, relative to the project.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  /// Unix seconds.
+  pub at: i64,
+  /// The project memory note it was kept as.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub promoted: Option<String>,
 }
 
 impl HelperInfo {
@@ -856,6 +1035,42 @@ pub enum Event {
     workspace: String,
     event: Box<Event>,
   },
+  /// A helper engine's model called a team tool (`ask_orchestrator`,
+  /// `report`, `board_*`) that its orchestrator runs: the client (the
+  /// supervisor, for the orchestrator) answers with `team/reply` where an
+  /// answer is due. `arguments` is the call's JSON text. Only helper
+  /// engines send it; the orchestrator's clients get the events below.
+  TeamCall {
+    id: u64,
+    tool: String,
+    arguments: String,
+  },
+  /// A helper waits for the answer to a question (also sent again when
+  /// the orchestrator passes it on to the user, with `escalated`). The
+  /// user may answer it with `helpers/answer`.
+  HelperQuestion {
+    name: String,
+    workspace: String,
+    question: HelperQuestion,
+  },
+  /// A helper's question was settled.
+  HelperQuestionResolved {
+    name: String,
+    workspace: String,
+    id: u64,
+    by: QuestionEnd,
+    #[serde(default)]
+    answer: Option<String>,
+  },
+  /// A helper reported progress, a warning, a blocker or an early part
+  /// (also chook itself, for overlapping claims on the board).
+  HelperReport {
+    name: String,
+    workspace: String,
+    report: HelperReport,
+  },
+  /// An entry went up on the team board.
+  BoardPosted { entry: BoardEntry },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
   /// A newer chook release is published (the daily look, see
@@ -1454,6 +1669,66 @@ pub struct HelperRenameParams {
   /// Lower-case letters, digits and dashes, starting with a letter, at
   /// most 24 characters; not used by another helper of the session.
   pub new_name: String,
+}
+
+/// The user's answer to a helper's question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HelperAnswerParams {
+  /// Short name or workspace name of the helper that asks.
+  pub name: String,
+  /// The `id` of its `helper_question`.
+  pub id: u64,
+  pub text: String,
+}
+
+/// Which entries of the team board.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BoardListParams {
+  /// Only entries with a higher id.
+  #[serde(default)]
+  pub since: Option<u64>,
+  #[serde(default)]
+  pub kind: Option<BoardKind>,
+  /// Words to look for (words and meaning); best match first. Without
+  /// one, all entries, oldest first.
+  #[serde(default)]
+  pub query: Option<String>,
+}
+
+/// The entries of the session's team board.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BoardList {
+  pub entries: Vec<BoardEntry>,
+  /// Why the session has no board, if it has none.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+}
+
+/// Board entries to keep as notes in the project's memory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BoardPromoteParams {
+  pub ids: Vec<u64>,
+}
+
+/// The answer to a helper engine's `team_call`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TeamReplyParams {
+  /// The `id` of the `team_call`.
+  pub id: u64,
+  /// What the tool call returns to the helper's model.
+  pub text: String,
+}
+
+/// News for a helper engine's model (an overlapping claim, say).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TeamNoticeParams {
+  pub text: String,
 }
 
 // Workspaces.
@@ -2159,6 +2434,12 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("helper-events.json", one::<HelperEvents>()),
     ("helper-approval-params.json", one::<HelperApprovalParams>()),
     ("helper-rename-params.json", one::<HelperRenameParams>()),
+    ("helper-answer-params.json", one::<HelperAnswerParams>()),
+    ("board-list-params.json", one::<BoardListParams>()),
+    ("board-list.json", one::<BoardList>()),
+    ("board-promote-params.json", one::<BoardPromoteParams>()),
+    ("team-reply-params.json", one::<TeamReplyParams>()),
+    ("team-notice-params.json", one::<TeamNoticeParams>()),
     ("memory-list-params.json", one::<MemoryListParams>()),
     ("memory-list.json", one::<MemoryList>()),
     ("memory-recall-params.json", one::<MemoryRecallParams>()),

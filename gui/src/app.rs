@@ -1034,12 +1034,12 @@ impl App {
       )
   }
 
-  /// The side panel (the memory, the instructions) is open.
+  /// The side panel (the memory, the instructions, the board) is open.
   pub fn panel_open(&self) -> bool {
     self.screen == Screen::Session
       && matches!(
         self.model.dialog,
-        Some(Dialog::Memory(_) | Dialog::Instructions(_))
+        Some(Dialog::Memory(_) | Dialog::Instructions(_) | Dialog::Board)
       )
   }
 
@@ -1767,6 +1767,32 @@ impl App {
       }
       ("sidebar", "toggle") => self.toggle_sidebar(),
       ("sidebar", "resize") => {}
+      // An option of a helper's question, in its view: the answer.
+      ("question", rest) => {
+        let picked = rest
+          .split_once(':')
+          .and_then(|(_, i)| i.parse::<usize>().ok());
+        if let (Some(name), Some(i)) = (&shown_helper, picked) {
+          let option = self
+            .model
+            .helper(name)
+            .and_then(|h| h.question.as_ref())
+            .and_then(|q| q.options.get(i).cloned());
+          if let Some(o) = option {
+            self.model.answer_question(name, &o);
+          }
+        }
+      }
+      ("board", "open") => {
+        self.interaction.focused_id = None;
+        self.model.open_board();
+      }
+      ("board", "close") => self.model.close_dialog(),
+      ("board-keep", id) => {
+        if let Ok(id) = id.parse::<u64>() {
+          self.model.keep_board_entry(id);
+        }
+      }
       ("side", i) => self.select_entry(arg_index(i)),
       ("side-act", rest) => {
         if let Some((verb, i)) = rest.split_once(':') {

@@ -5,8 +5,9 @@
 //! cards that changed and patches a streaming answer in place.
 
 use chook_protocol::{
-  ApprovalRequest, Attachment, Decision, Event, HistoryMessage, HistoryRole,
-  NoticeKind, Outcome, TurnOutcome, TurnSummary, Usage,
+  ApprovalRequest, Attachment, Decision, Event, HelperQuestion, HistoryMessage,
+  HistoryRole, NoticeKind, Outcome, QuestionEnd, TurnOutcome, TurnSummary,
+  Usage,
 };
 
 /// Where a line of work stands.
@@ -93,6 +94,17 @@ pub enum Entry {
   Note {
     kind: NoticeKind,
     text: String,
+  },
+  /// A helper's question to its orchestrator (`ask_orchestrator`) and,
+  /// once settled, who settled it and the answer.
+  Question {
+    id: u64,
+    question: String,
+    options: Vec<String>,
+    /// Passed on to the user, with the orchestrator's note.
+    escalated: bool,
+    note: Option<String>,
+    end: Option<(QuestionEnd, Option<String>)>,
   },
 }
 
@@ -248,6 +260,63 @@ impl Transcript {
 
   fn remove_where(&mut self, f: impl Fn(&Entry) -> bool) {
     self.items.retain(|i| !f(&i.entry));
+  }
+
+  /// A helper's question: a new entry, or the one it was (passed on to
+  /// the user now).
+  pub fn question(&mut self, q: &HelperQuestion) {
+    let found = self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Question { id, .. } if *id == q.id => Some(i.id),
+      _ => None,
+    });
+    let entry = Entry::Question {
+      id: q.id,
+      question: q.question.clone(),
+      options: q.options.clone(),
+      escalated: q.escalated,
+      note: q.note.clone(),
+      end: None,
+    };
+    match found {
+      Some(item) => self.update(item, |e| *e = entry),
+      None => {
+        self.push(entry);
+      }
+    }
+  }
+
+  /// A helper's question `id` was settled.
+  pub fn question_resolved(
+    &mut self,
+    want: u64,
+    by: QuestionEnd,
+    answer: Option<&str>,
+  ) {
+    let found = self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Question { id, end: None, .. } if *id == want => Some(i.id),
+      _ => None,
+    });
+    if let Some(item) = found {
+      self.update(item, |e| {
+        if let Entry::Question { end, .. } = e {
+          *end = Some((by, answer.map(str::to_string)));
+        }
+      });
+    }
+  }
+
+  /// The open question of this (helper's) conversation, if any: its
+  /// entry id and options.
+  pub fn open_question(&self) -> Option<(u64, &[String])> {
+    self.items.iter().rev().find_map(|i| match &i.entry {
+      Entry::Question {
+        id,
+        options,
+        end: None,
+        ..
+      } => Some((*id, options.as_slice())),
+      _ => None,
+    })
   }
 
   /// Folds or unfolds the reasoning of the assistant entry `id`.
@@ -566,6 +635,11 @@ impl Transcript {
       Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
+      | Event::TeamCall { .. }
+      | Event::HelperQuestion { .. }
+      | Event::HelperQuestionResolved { .. }
+      | Event::HelperReport { .. }
+      | Event::BoardPosted { .. }
       | Event::Notice { .. }
       | Event::UpdateAvailable { .. } => return false,
     }
@@ -632,6 +706,7 @@ mod tests {
         Entry::Turn { .. } => "turn",
         Entry::Error { .. } => "error",
         Entry::Note { .. } => "note",
+        Entry::Question { .. } => "question",
       })
       .collect()
   }
