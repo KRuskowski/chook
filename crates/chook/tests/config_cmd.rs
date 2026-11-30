@@ -77,8 +77,12 @@ impl Home {
       .args(args)
       .env_clear()
       .env("CHOOK_NO_MODEL_DOWNLOAD", "1");
-    if let Some(path) = std::env::var_os("PATH") {
-      cmd.env("PATH", path);
+    // Windows cannot open a network connection without SystemRoot ("The
+    // requested service provider could not be loaded", os error 10106).
+    for var in ["PATH", "SYSTEMROOT", "WINDIR"] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
     }
     let d = self.dir.path();
     cmd

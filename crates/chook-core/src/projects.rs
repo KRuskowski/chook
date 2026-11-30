@@ -325,7 +325,7 @@ fn canonical_or_parent(p: &Path) -> PathBuf {
   crate::paths::canonical(p).unwrap_or_else(|_| {
     match (p.parent().map(crate::paths::canonical), p.file_name()) {
       (Some(Ok(dir)), Some(name)) => dir.join(name),
-      _ => p.to_path_buf(),
+      _ => crate::paths::long(p),
     }
   })
 }

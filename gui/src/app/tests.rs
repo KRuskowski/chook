@@ -1904,13 +1904,15 @@ fn a_folder_added_in_the_popover_restarts_chook_and_saves_the_project() {
   assert_eq!(app.model.project(), Some("shop"));
   assert!(app.click("folders"));
   assert!(matches!(app.model.dialog, Some(Dialog::Folders)));
-  app.folder_input = "/w/web".into();
+  // Absolute as it is: on Windows `/w/web` is on the current drive.
+  let web = if cfg!(windows) { r"C:\w\web" } else { "/w/web" };
+  app.folder_input = web.into();
   assert!(app.click("folder-ro"));
   assert!(app.click("folder-add"));
   let sent = app.outbox();
   assert_eq!(sent.len(), 1);
   assert_eq!(sent[0].method, "folders/add");
-  assert_eq!(sent[0].params["path"], "/w/web");
+  assert_eq!(sent[0].params["path"], web);
   assert_eq!(sent[0].params["read_only"], true);
   // While it is on its way, nothing else goes out.
   assert!(!app.model.folders_add("/w/x", false));
@@ -1919,7 +1921,7 @@ fn a_folder_added_in_the_popover_restarts_chook_and_saves_the_project() {
     "project": "shop", "conversation": "c-1", "restart": "{\"r\":1}",
     "folders": [{"name": "api", "path": "/w/api", "writable": true},
                 {"name": "notes", "path": "/n", "writable": false},
-                {"name": "web", "path": "/w/web", "writable": false}]}}))]);
+                {"name": "web", "path": web, "writable": false}]}}))]);
   // The change goes into the project, and chook starts again with it.
   let session = app.session_id();
   assert_eq!(
@@ -1929,7 +1931,7 @@ fn a_folder_added_in_the_popover_restarts_chook_and_saves_the_project() {
       vec![
         "add".into(),
         "shop".into(),
-        "/w/web".into(),
+        web.into(),
         "--read-only".into()
       ],
       None
