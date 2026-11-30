@@ -134,7 +134,7 @@ When chook ended with an error, its last lines come first. If chook crashes, the
 
 Ctrl+G (your editor) and a shell in a workspace (`/workspaces`) get the whole window while they run, and the full screen comes back afterwards.
 
-The full screen works in kitty, xterm, GNOME Terminal, Konsole, WezTerm, Alacritty, foot, inside tmux and zellij (both pass the mouse on), and over ssh. Pictures of the conversation are lines (`[image: plot.png, …]`) in the full screen; use `--inline` in kitty, WezTerm or a sixel terminal to see them drawn.
+The full screen uses only what xterm-compatible terminals share (the alternate screen, SGR mouse reports, bracketed paste, OSC 52), so it is meant for kitty, xterm, GNOME Terminal, Konsole, WezTerm, Alacritty, foot, tmux, zellij and ssh sessions; it is tested in tmux. Pictures of the conversation are lines (`[image: plot.png, …]`) in the full screen; use `--inline` in kitty, WezTerm or a sixel terminal to see them drawn.
 
 ## Keys
 
