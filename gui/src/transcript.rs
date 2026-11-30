@@ -1111,7 +1111,11 @@ impl Transcript {
       | Event::DocumentIndexed { .. }
       | Event::Rewound(_)
       | Event::McpServer(_)
-      | Event::HookFinished { .. } => return false,
+      | Event::HookFinished { .. }
+      // The model's `user_message` follows when they go in.
+      | Event::MessageQueued { .. }
+      | Event::MessageInjected { .. }
+      | Event::QueuedMessageWithdrawn { .. } => return false,
     }
     true
   }

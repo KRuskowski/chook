@@ -26,7 +26,7 @@ Everything below the conversation is pinned to the bottom of the window, in this
 
 - **The conversation** uses the rest of the window. Lines that leave its top go into the terminal's own scrollback, so nothing printed ever disappears, and you scroll back with your terminal as usual.
 - **The task list** is the model's plan for a request of several steps (see [agent.md](agent.md#the-task-list)): a heading with how many steps are done, then a row per step, `✓` done, `▸` in progress (highlighted), `○` open, `!` blocked, with the helper working on it (`· login`) and a note. It is pinned like the box and takes no rows while there is no list. A long list shows the steps around the current one and says how many more there are. When the window is short, it folds to one line, `▸ 1/3 done · current: Review the session handling · login`; when there is no room even for that (and in a helper's view), it is not shown. Once every step is done it stays for 20 seconds, then goes until the model writes a new list.
-- **The input box** grows with long text (up to ten rows) and scrolls inside after that. While chook works it shows a dim `…`.
+- **The input box** grows with long text (up to ten rows) and scrolls inside after that. It stays yours while chook works: what you send then is queued for the model's next step and listed dimmed above the box (see [Typing while chook works](#typing-while-chook-works)).
 - **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent, how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
 - **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a dot in the colour of its state, its short name, what it does right now (a silly verb while it waits for its model, the file it reads, `asks: apply? edit_file a.rs` when it needs your yes, or `done`, `failed`, `merged`), its tokens and cost so far, and how long it has run. With the poultry on, a little chick pecks in front of every running helper. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
 
@@ -44,7 +44,7 @@ The colours come from the active theme (`/theme`): psychotropic by default, or o
 | Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
 | Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Backspace in the empty box | remove the last attached file |
-| Ctrl+C | empty the box, or stop an answer |
+| Ctrl+C | empty the box, or stop an answer (while chook works: the box first, if there is text in it) |
 | Ctrl+L | clear the screen |
 | Ctrl+O | the whole output of the last command the model ran (`/output`) |
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
@@ -52,7 +52,8 @@ The colours come from the active theme (`/theme`): psychotropic by default, or o
 | **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
 | **Alt+1** … **Alt+9** | watch helper 1 to 9 |
 | **Alt+0** | back to the main agent |
-| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent |
+| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent; while chook works, in the empty box: the last queued message back, or (nothing queued) stop the answer |
+| Up in the empty box while chook works | the last queued message back into the box |
 
 While a row of the panel is highlighted:
 
@@ -70,6 +71,29 @@ While a row of the panel is highlighted:
 These keys work in xterm, kitty, GNOME Terminal, Konsole, WezTerm, Alacritty, tmux and Windows Terminal, which send Alt+arrow and Ctrl+arrow as their own key codes and Alt+digit as Escape followed by the digit. On macOS, Terminal and iTerm2 need "Use Option as Meta key" (Terminal) or "Esc+" for the Option key (iTerm2) for the Alt keys; Ctrl+Up and Ctrl+Down work there only when Mission Control does not take them. Up and Down without a modifier always stay with the box's history.
 
 The panel keys also work while the main agent is busy, for example while it waits for its helpers: you can watch a helper, talk to it, and come back without stopping the main agent. `c` works at once then; `m`, `d` and `r` are done as soon as the answer is complete.
+
+## Typing while chook works
+
+The box keeps working while the model answers or runs tools: typing, editing, history (Up, Down, Ctrl+R), Tab completion, Ctrl+G, `@path` and `/attach`. The answer and the working line go on above it. Enter queues the message:
+
+```
+ ● read_file src/parse.rs
+   ⎿ 214 lines
+ ◝ Pecking… (gemini) 12s
+   › also check the tests
+   queued · will be sent after the current step · Esc/Up to edit
+ ╭──────────────────────────────────────────────────────────╮
+ │ > Type ahead · Enter queues it for the model's next step │
+ ╰──────────────────────────────────────────────────────────╯
+```
+
+It goes to the model after the current round of tool calls, or starts the next turn when the answer ends first; then it appears in the conversation like a question (`› also check the tests`). Up or Esc in the empty box takes the last queued message back for editing. Esc in the empty box with nothing queued stops the answer, as Ctrl+C does; Ctrl+C with text in the box empties the box first. Whatever was still queued when the answer stopped comes back into the box. Ctrl+D leaves only once the answer is done.
+
+When chook asks for your yes while you type, the question waits until you pause typing, and your text stays in the box; the question then has the keys (`y`, `n`, ...) until you answer it, and the box has them again after.
+
+Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
+
+On a window too short for the fixed box (under 10 rows) the box cannot stay up: keys typed while chook works wait for the next box, as before.
 
 ## Files and images
 

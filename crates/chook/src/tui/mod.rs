@@ -75,6 +75,15 @@ const LIVE: Duration = Duration::from_millis(50);
 const PANEL_FRAME: Duration = Duration::from_millis(100);
 /// Animation speed of the mascot and the picker's spinner.
 const TICK: Duration = Duration::from_millis(80);
+/// While the model works, the live box is drawn at least this often
+/// (the status line, the panel), and at once after a key.
+const LIVE_FRAME: Duration = Duration::from_millis(100);
+/// Most keys the live box takes at one look.
+const LIVE_KEYS: usize = 512;
+/// A question waits while keys come quicker than this.
+const SETTLE: Duration = Duration::from_millis(400);
+/// But not longer than this.
+const SETTLE_MAX: Duration = Duration::from_secs(4);
 /// Rows the conversation keeps above the footer, at least.
 const MIN_OUTPUT_ROWS: usize = 3;
 /// Below this many rows, the box is drawn inline instead of fixed.
@@ -643,6 +652,49 @@ pub struct Tui {
   next_hint: Option<String>,
   /// The task list as last drawn, to hide one that is all done.
   tasks: tasks::Shown,
+  /// The box while the main agent works, when it is live.
+  live: Option<Live>,
+}
+
+/// What the live box asks of the chat (see [`Tui::live_poll`]).
+#[derive(Debug, PartialEq)]
+pub enum LiveRead {
+  /// Enter: a message to queue, or a command.
+  Line(String),
+  /// Ctrl+G with this text; the result goes back into the box.
+  Editor(String),
+  /// Up or Esc on the empty box: the message queued last, back.
+  Withdraw,
+  /// Esc on the empty box with nothing queued: stop the answer.
+  Stop,
+  /// Ctrl+O: the last command's whole output.
+  ShowOutput,
+  /// A panel key.
+  Turn(TurnKey),
+}
+
+/// The box while the main agent works (see [`Tui::live_start`]).
+struct Live {
+  input: Input,
+  last_panel: Option<(usize, usize, Vec<String>)>,
+  /// The panel's rows as last drawn, for routing keys.
+  entries: Vec<Entry>,
+  /// Something changed since the last frame.
+  dirty: bool,
+  drawn: Option<Instant>,
+  /// When the last key came.
+  last_key: Option<Instant>,
+  /// Messages listed above the box at the last frame.
+  queued: usize,
+}
+
+/// `first`, then `second` on a line of its own, either of them empty.
+fn join_text(first: &str, second: &str) -> String {
+  match (first.trim().is_empty(), second.trim().is_empty()) {
+    (_, true) => first.to_string(),
+    (true, false) => second.to_string(),
+    (false, false) => format!("{}\n{second}", first.trim_end()),
+  }
 }
 
 /// An open helper view.
@@ -662,6 +714,9 @@ impl Drop for Tui {
       w.abort();
     }
     let _ = self.unwatch();
+    if self.live.take().is_some() {
+      let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    }
     self.turn_keys_off();
     let mut buf = String::new();
     if let Ok(mut f) = self.footer.lock() {
@@ -695,6 +750,7 @@ impl Tui {
       turn_keys: false,
       next_hint: None,
       tasks: tasks::Shown::default(),
+      live: None,
     }
   }
 
@@ -930,7 +986,8 @@ impl Tui {
   /// and returns what the user did.
   pub fn read(&mut self, prefill: &str, hooks: &Hooks) -> io::Result<Read> {
     let draft = self.draft.take().unwrap_or_default();
-    let prefill = if prefill.is_empty() { &draft } else { prefill };
+    let joined = join_text(prefill, &draft);
+    let prefill = joined.as_str();
     if !fixed_possible(ui::rows()) {
       return self.read_inline(prefill, hooks);
     }
@@ -964,58 +1021,9 @@ impl Tui {
         drop(raw.take());
         return self.read_inline(input.text.text(), hooks);
       }
-      let status = self.decorate((hooks.status)());
-      let entries = self.entries(&status);
-      self.focus.clamp(entries.len());
-      let full = self.look(rows);
-      let viewing = self.target();
-      let size = (full.columns, rows);
-      let panel = match last_panel.take() {
-        Some((c, r, lines)) if typed && (c, r) == size => lines,
-        _ => panel::lines(
-          &full,
-          &entries,
-          panel::cap(rows),
-          self.focus.selected,
-          &viewing,
-          panel_anim(),
-        ),
-      };
-      last_panel = Some((size.0, size.1, panel.clone()));
+      let entries =
+        self.draw_input(&mut input, hooks, &mut last_panel, typed, &[])?;
       typed = false;
-      let look = self.look(rows.saturating_sub(MIN_OUTPUT_ROWS + panel.len()));
-      let now = Instant::now();
-      let quiet = !input.text.is_empty()
-        || input.search.is_some()
-        || status.helpers > 0
-        || self.view.is_some();
-      let fact = self.facts.as_mut().and_then(|f| f.tick(now, quiet));
-      let hint = match (input.hint.as_deref(), fact) {
-        (Some(note), _) => Some(view::Hint::Note(note)),
-        (None, Some(fact)) => Some(view::Hint::Fact(fact)),
-        (None, None) => None,
-      };
-      let line = self.status_line(&look, &status, hint);
-      let to = self.view_name();
-      // Files go only with messages to the main agent.
-      let chips = if self.view.is_none() {
-        (hooks.chips)()
-      } else {
-        Vec::new()
-      };
-      input.chips = chips.len();
-      let mut view = view::input(
-        &look,
-        &mut input,
-        &self.history,
-        line,
-        to.as_deref(),
-        &chips,
-      );
-      view.lines.extend(panel);
-      let list = self.task_rows(&status);
-      with_tasks(&mut view, &full, &list);
-      self.show(&view)?;
       self.follow_view()?;
       // A helper's approval request: asked above the box, after the
       // view (if one is open) shows what led to it.
@@ -1091,7 +1099,8 @@ impl Tui {
         _ => Action::None,
       };
       match action {
-        Action::None => {}
+        // Only while the model works (the live box).
+        Action::None | Action::Withdraw | Action::Stop => {}
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Detach => {
           input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
@@ -1128,6 +1137,353 @@ impl Tui {
     drop(raw.take());
     self.remember(&read);
     Ok(read)
+  }
+
+  /// Draws the box with `input` and what goes around it (the status
+  /// line, the panel, the task list, the messages `queued` while the
+  /// model works); returns the panel's rows, which keys are routed by.
+  /// After a typed key (`typed`) the panel stays as last drawn
+  /// (`last_panel`), so the frame costs only the key's cells.
+  fn draw_input(
+    &mut self,
+    input: &mut Input,
+    hooks: &Hooks,
+    last_panel: &mut Option<(usize, usize, Vec<String>)>,
+    typed: bool,
+    queued: &[(String, bool)],
+  ) -> io::Result<Vec<Entry>> {
+    let rows = ui::rows();
+    let status = self.decorate((hooks.status)());
+    let entries = self.entries(&status);
+    self.focus.clamp(entries.len());
+    let full = self.look(rows);
+    let viewing = self.target();
+    let size = (full.columns, rows);
+    let panel = match last_panel.take() {
+      Some((c, r, lines)) if typed && (c, r) == size => lines,
+      _ => panel::lines(
+        &full,
+        &entries,
+        panel::cap(rows),
+        self.focus.selected,
+        &viewing,
+        panel_anim(),
+      ),
+    };
+    *last_panel = Some((size.0, size.1, panel.clone()));
+    let waiting = view::queued_rows(&full, queued);
+    let look = self
+      .look(rows.saturating_sub(MIN_OUTPUT_ROWS + panel.len() + waiting.len()));
+    let now = Instant::now();
+    let quiet = !input.text.is_empty()
+      || input.search.is_some()
+      || input.busy
+      || status.helpers > 0
+      || self.view.is_some();
+    let fact = self.facts.as_mut().and_then(|f| f.tick(now, quiet));
+    let hint = match (input.hint.as_deref(), fact) {
+      (Some(note), _) => Some(view::Hint::Note(note)),
+      (None, Some(fact)) => Some(view::Hint::Fact(fact)),
+      (None, None) => None,
+    };
+    let line = self.status_line(&look, &status, hint);
+    let to = self.view_name();
+    // Files go only with messages to the main agent.
+    let chips = if self.view.is_none() {
+      (hooks.chips)()
+    } else {
+      Vec::new()
+    };
+    input.chips = chips.len();
+    let mut view =
+      view::input(&look, input, &self.history, line, to.as_deref(), &chips);
+    view.lines.extend(panel);
+    if !waiting.is_empty() {
+      if let Some((row, _)) = &mut view.cursor {
+        *row += waiting.len();
+      }
+      view.lines.splice(0..0, waiting);
+    }
+    let list = self.task_rows(&status);
+    with_tasks(&mut view, &full, &list);
+    self.show(&view)?;
+    Ok(entries)
+  }
+
+  /// Makes the box live while the main agent works: keys go into it at
+  /// once (line buffering and echo are off; Ctrl+C still reaches the chat
+  /// as a signal), pastes arrive whole, and [`Tui::live_poll`] hands out
+  /// what the chat has to do. `prefill` (or the text left from a switch)
+  /// is put in. False where the box cannot stay up (a short window, input
+  /// that is not a terminal): keys then wait for the next box as before.
+  pub fn live_start(&mut self, prefill: &str) -> bool {
+    if self.live.is_some() {
+      return true;
+    }
+    let on = self.footer.lock().expect("footer").on;
+    if !on
+      || !fixed_possible(ui::rows())
+      || !std::io::IsTerminal::is_terminal(&io::stdin())
+    {
+      return false;
+    }
+    let draft = self.draft.take().unwrap_or_default();
+    let text = join_text(prefill, &draft);
+    if !self.turn_keys {
+      set_canonical(false);
+      self.turn_keys = true;
+    }
+    let _ = execute!(io::stdout(), event::EnableBracketedPaste);
+    self.footer.lock().expect("footer").input = true;
+    let mut input = Input::new(&text);
+    input.busy = true;
+    self.live = Some(Live {
+      input,
+      last_panel: None,
+      entries: Vec::new(),
+      dirty: true,
+      drawn: None,
+      last_key: None,
+      queued: 0,
+    });
+    true
+  }
+
+  /// Whether the box is live (see [`Tui::live_start`]).
+  pub fn live(&self) -> bool {
+    self.live.is_some()
+  }
+
+  /// The end of the main agent's work: the box gives up the keys, and
+  /// what is typed in it waits for the next [`Tui::read`].
+  pub fn live_end(&mut self, hooks: &Hooks) -> io::Result<()> {
+    let Some(live) = self.live.take() else {
+      return Ok(());
+    };
+    let text = live.input.text.text();
+    if !text.is_empty() {
+      let draft = self.draft.take().unwrap_or_default();
+      self.draft = Some(join_text(text, &draft));
+    }
+    let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    self.turn_keys_off();
+    self.footer.lock().expect("footer").input = false;
+    self.show_idle((hooks.status)())
+  }
+
+  /// The keys typed since the last call, put into the live box, and what
+  /// the chat has to do about them; draws the box when something changed
+  /// (or now and then, for the status line and the panel).
+  pub fn live_poll(
+    &mut self,
+    hooks: &Hooks,
+    queued: &[(String, bool)],
+  ) -> io::Result<Vec<LiveRead>> {
+    let Some(mut live) = self.live.take() else {
+      return Ok(Vec::new());
+    };
+    let got = self.live_keys(&mut live, hooks, queued);
+    self.live = Some(live);
+    got
+  }
+
+  /// Before a question above the box (an approval): every key typed so
+  /// far goes into the box, and while the user is still typing the
+  /// question waits until they pause (at most a few seconds), so that no
+  /// key meant for the box answers it. Then the question has the
+  /// keyboard until [`Tui::live_resume`].
+  pub fn live_pause(
+    &mut self,
+    hooks: &Hooks,
+    queued: &[(String, bool)],
+  ) -> io::Result<Vec<LiveRead>> {
+    let Some(mut live) = self.live.take() else {
+      return Ok(Vec::new());
+    };
+    let mut got = self.live_keys(&mut live, hooks, queued)?;
+    let start = Instant::now();
+    while live.last_key.is_some_and(|t| t.elapsed() < SETTLE)
+      && start.elapsed() < SETTLE_MAX
+    {
+      if live.input.hint.is_none() {
+        live.input.hint =
+          Some("a question is waiting: it shows when you pause typing".into());
+        live.dirty = true;
+      }
+      if event::poll(Duration::from_millis(40))? {
+        got.extend(self.live_keys(&mut live, hooks, queued)?);
+      }
+    }
+    live.input.hint =
+      Some("answer the question above · your text waits here".into());
+    live.drawn = None;
+    let result = self.live_keys(&mut live, hooks, queued);
+    let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    self.live = Some(live);
+    got.extend(result?);
+    Ok(got)
+  }
+
+  /// After the question: the box has the keys again.
+  pub fn live_resume(&mut self) {
+    let Some(live) = &mut self.live else {
+      return;
+    };
+    live.input.hint = None;
+    live.dirty = true;
+    let _ = execute!(io::stdout(), event::EnableBracketedPaste);
+    // The question's reader put back the settings it found; to be sure.
+    set_canonical(false);
+  }
+
+  /// Ctrl+C while the model works: empties the live box; false when it
+  /// was empty (then Ctrl+C stops the answer).
+  pub fn live_clear(&mut self) -> bool {
+    let Some(live) = &mut self.live else {
+      return false;
+    };
+    if live.input.text.is_empty() {
+      return false;
+    }
+    live.input.text.set("");
+    live.input.completion = None;
+    live.input.hint = Some("Ctrl+C again stops the answer".into());
+    live.dirty = true;
+    true
+  }
+
+  /// Puts `text` (a queued message taken back) into the live box, after
+  /// what is typed there; false when the box is not live.
+  pub fn live_put(&mut self, text: &str) -> bool {
+    let Some(live) = &mut self.live else {
+      return false;
+    };
+    let joined = join_text(live.input.text.text(), text);
+    live.input.text.set(&joined);
+    live.dirty = true;
+    true
+  }
+
+  /// A note in place of the live box's status line, until the next key.
+  pub fn live_hint(&mut self, text: impl Into<String>) {
+    if let Some(live) = &mut self.live {
+      live.input.hint = Some(text.into());
+      live.dirty = true;
+    }
+  }
+
+  fn live_keys(
+    &mut self,
+    live: &mut Live,
+    hooks: &Hooks,
+    queued: &[(String, bool)],
+  ) -> io::Result<Vec<LiveRead>> {
+    let mut got = Vec::new();
+    let mut typed = false;
+    live.input.queued = queued.len();
+    if live.queued != queued.len() {
+      live.queued = queued.len();
+      live.dirty = true;
+    }
+    for _ in 0..LIVE_KEYS {
+      let event = match self.typeahead.pop_front() {
+        Some(e) => Some(e),
+        None => next_event(Duration::ZERO)?,
+      };
+      let Some(event) = event else {
+        break;
+      };
+      live.dirty = true;
+      live.last_key = Some(Instant::now());
+      if let Some(m) = &mut self.mascot {
+        m.poke(Instant::now());
+      }
+      let key = match event {
+        Event::Key(key) => key,
+        Event::Paste(text) => {
+          self.focus.selected = None;
+          live.input.paste(&text, &mut self.history);
+          continue;
+        }
+        _ => continue,
+      };
+      let box_idle = live.input.text.is_empty()
+        && live.input.completion.is_none()
+        && live.input.search.is_none();
+      let input = &mut live.input;
+      match focus::route(key, &mut self.focus, &live.entries, false, box_idle) {
+        Routed::Input => {
+          typed = true;
+          match input.key(
+            key,
+            &mut self.history,
+            hooks.complete,
+            hooks.sendable,
+          ) {
+            Action::None => {}
+            Action::Submit(text) => {
+              self.remember(&Read::Line(text.clone()));
+              got.push(LiveRead::Line(text));
+            }
+            Action::Editor(text) => {
+              input.text.set("");
+              got.push(LiveRead::Editor(text));
+              break;
+            }
+            Action::Eof => {
+              input.hint = Some(
+                "Ctrl+D leaves once the answer is done · Ctrl+C stops it"
+                  .into(),
+              )
+            }
+            Action::ClearScreen => {
+              self.suspend()?;
+              execute!(
+                io::stdout(),
+                Clear(ClearType::All),
+                crossterm::cursor::MoveTo(0, 0)
+              )?;
+            }
+            Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
+            Action::Detach => {
+              input.hint = (hooks.detach)().map(|n| format!("removed {n}"))
+            }
+            Action::ShowOutput => got.push(LiveRead::ShowOutput),
+            Action::Withdraw => got.push(LiveRead::Withdraw),
+            Action::Stop => got.push(LiveRead::Stop),
+          }
+        }
+        Routed::Done => {}
+        Routed::Hint(text) => input.hint = Some(text),
+        Routed::Switch(Target::Main) => {
+          input.hint = Some("on screen already".into())
+        }
+        Routed::Switch(target) => {
+          got.push(LiveRead::Turn(TurnKey::Switch(target)));
+          break;
+        }
+        Routed::Act(Act::Rename, ws) => {
+          let book = self.book.lock().expect("book");
+          let name = book.get(&ws).map_or(ws.clone(), |h| h.name.clone());
+          input.text.set(&format!("/nick {name} "));
+          input.hint = Some(format!("type the new name for {name}"));
+        }
+        Routed::Act(act, ws) => got.push(LiveRead::Turn(TurnKey::Act(act, ws))),
+      }
+    }
+    let stale = live.drawn.is_none_or(|t| t.elapsed() >= LIVE_FRAME);
+    if (live.dirty || stale) && fixed_possible(ui::rows()) {
+      live.entries = self.draw_input(
+        &mut live.input,
+        hooks,
+        &mut live.last_panel,
+        typed,
+        queued,
+      )?;
+      live.dirty = false;
+      live.drawn = Some(Instant::now());
+    }
+    Ok(got)
   }
 
   /// Draws what the helper on screen did since the last look, at the end
@@ -1269,7 +1625,7 @@ impl Tui {
   /// switches the terminal's line buffering off, [`Tui::turn_keys_off`]
   /// back on.
   pub fn turn_key(&mut self) -> Option<TurnKey> {
-    if self.book.lock().expect("book").is_empty() {
+    if self.live.is_some() || self.book.lock().expect("book").is_empty() {
       return None;
     }
     let on = self.footer.lock().expect("footer").on;
@@ -1461,7 +1817,8 @@ impl Tui {
         _ => Action::None,
       };
       match action {
-        Action::None => {}
+        // Only while the model works (the live box).
+        Action::None | Action::Withdraw | Action::Stop => {}
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Detach => {
           input.hint = (hooks.detach)().map(|name| format!("removed {name}"))

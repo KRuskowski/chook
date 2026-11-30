@@ -237,6 +237,27 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 - `/attach`, `/detach`, `@path` and `/screenshot` attach files and screenshots to the next message (see [Images, PDFs and files](#images-pdfs-and-files)).
 - `/mcp` lists the MCP servers with their state and tools, approves a project's, switches one off or on, restarts one; `/mcp:SERVER:PROMPT` sends a server's prompt ([mcp.md](mcp.md#in-the-chat)).
 
+## Adding to a running turn
+
+You do not have to wait for the model to finish before you say more. While it works, the input box stays yours: type, edit, go through your history, attach files, open Ctrl+G. Press Enter and the message is *queued*: it shows dimmed above the box (`› also update the README`, under it `queued · will be sent after the current step · Esc/Up to edit`) and goes to the model at the next safe point of the turn:
+
+- **After the current step.** When the model has called tools, their results go back to it together with your message, marked as something you added while it worked, so it takes it into account for the task at hand instead of starting over. An answer that is being written is never cut off for it.
+- **Or as the next question.** If the model finishes its answer before such a point, your message starts the next turn, as if you had sent it then.
+- **Several messages** go in together, in the order you sent them.
+- **Changed your mind?** Up or Esc in the empty box takes the message you queued last back into the box, to edit it (Enter queues it again) or delete it. Once the model has it, it cannot be taken back (the box says so).
+- **Stopping.** Ctrl+C stops the turn as before (with text in the box it first empties the box). Esc in the empty box also stops it, but only when nothing is queued: with queued messages, Esc takes the last one back first. Whatever was still queued when the turn stopped comes back into the box, so nothing you typed is lost.
+- **Questions.** When chook needs your yes for a change while you are typing, the question waits until you pause, and what you typed stays in the box: a `y` or Enter meant for your message never answers the question. Then the question has the keys until it is answered.
+
+Commands typed during a turn either run at once or wait for the end of the turn:
+
+| Runs at once | Waits for the end of the turn |
+| --- | --- |
+| `/help`, `/commands`, `/output`, `/stop`, `/attach`, `/detach`, `/agents`, `/helpers`, `/watch`, `/main`, `/cancel`, `/nick`, `/answer`, `/board`, `/folders`, `/skills`, `/hooks`, `/theme NAME`, `/mode NAME` (and Shift+Tab: the next tool call is decided in the new mode) | everything that needs the session idle: `/model`, `/effort`, `/compact`, `/clear`, `/resume`, `/retry`, `/undo`, `/rewind`, `/init`, `/context`, `/rename`, `/permissions`, `/memory`, `/login`, `/exit`, custom commands and skills, and the pickers of `/mode` and `/theme` without a name |
+
+A command that waits is listed with the queued messages, marked `(after this turn)`, and runs once the turn (and the turns of messages queued before it) is over. So that the order stays as you typed it, a message typed after such a command waits for the end of the turn too.
+
+Messages that helpers get from their orchestrator take the same way: a running helper reads them after its current step ([subagents.md](subagents.md)). Programs using `chook serve` get the same behaviour from `turn/send` during a turn ([protocol.md](protocol.md#sending-during-a-turn)); the desktop app shows queued messages above its input box, and Esc or Up in the empty box takes the last one back there too.
+
 ## Options
 
 | Option | Meaning |

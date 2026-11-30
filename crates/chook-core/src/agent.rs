@@ -197,6 +197,85 @@ pub struct ClassRow {
 pub type Local = crate::context::tools::Done;
 
 /// The file tools of a session.
+/// The permission mode of an [`Agent`], switched from another thread: the
+/// next tool call is decided in the new mode.
+#[derive(Clone)]
+pub struct ModeSwitch(Arc<Mutex<State>>);
+
+impl ModeSwitch {
+  fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    self.0.lock().expect("permission state")
+  }
+
+  pub fn mode(&self) -> Mode {
+    self.state().mode
+  }
+
+  /// Switches the mode for the rest of the session.
+  pub fn set(&self, mode: Mode) {
+    let mut s = self.state();
+    s.mode = mode;
+    s.origin = Origin::Session;
+    if mode != Mode::Chat {
+      s.last_tools = mode;
+    }
+  }
+
+  /// The next mode (see [`Mode::next`]).
+  pub fn cycle(&self) -> Mode {
+    let next = self.mode().next();
+    self.set(next);
+    next
+  }
+
+  /// Decides a call of `class` on `subject` in the current mode.
+  pub fn decide(&self, class: Class, subject: &Subject) -> Verdict {
+    let s = self.state();
+    s.perms.decide(s.mode, s.origin, class, subject)
+  }
+}
+
+/// What a client may do with the agent while a turn runs on the
+/// session's task: switch the mode, start the user's editor.
+#[derive(Clone)]
+pub struct Outside {
+  pub modes: ModeSwitch,
+  supervisor: Option<Arc<Mutex<supervisor::Client>>>,
+  /// `[sandbox] exec`.
+  pub exec: Vec<String>,
+  /// The kernel lock is on.
+  pub locked: bool,
+}
+
+impl Outside {
+  /// [`Agent::run_editor`], from outside the session's task.
+  pub fn run_editor(&self, text: &str) -> Result<Result<String, String>> {
+    run_editor(&self.modes, self.supervisor.as_ref(), text)
+  }
+}
+
+/// Starts the user's editor through the supervisor, if the permissions
+/// allow it: the edited text, or why not.
+fn run_editor(
+  modes: &ModeSwitch,
+  supervisor: Option<&Arc<Mutex<supervisor::Client>>>,
+  text: &str,
+) -> Result<Result<String, String>> {
+  let verdict = modes.decide(Class::Exec, &Subject::Name("editor"));
+  if verdict.policy == Policy::Deny {
+    return Ok(Err(format!(
+      "starting the editor is not allowed: {}",
+      verdict.why()
+    )));
+  }
+  let sup = supervisor
+    .context("the supervisor is not running, so the editor cannot start")?;
+  sup
+    .lock()
+    .map_err(|_| anyhow!("the supervisor is not available"))?
+    .run_editor(text)
+}
+
 pub struct Agent {
   pub sandbox: Sandbox,
   state: Arc<Mutex<State>>,
@@ -550,11 +629,22 @@ impl Agent {
 
   /// Switches the mode for the rest of the session.
   pub fn set_mode(&self, mode: Mode) {
-    let mut s = self.state();
-    s.mode = mode;
-    s.origin = Origin::Session;
-    if mode != Mode::Chat {
-      s.last_tools = mode;
+    self.mode_switch().set(mode);
+  }
+
+  /// A handle that switches the mode from outside the session's task,
+  /// while a turn runs (Shift+Tab, `/mode`).
+  pub fn mode_switch(&self) -> ModeSwitch {
+    ModeSwitch(Arc::clone(&self.state))
+  }
+
+  /// The handle for a client while a turn runs (see [`Outside`]).
+  pub fn outside(&self) -> Outside {
+    Outside {
+      modes: self.mode_switch(),
+      supervisor: self.supervisor.clone(),
+      exec: self.exec.clone(),
+      locked: self.lock.active(),
     }
   }
 
@@ -581,9 +671,7 @@ impl Agent {
 
   /// Shift+Tab: the next mode (see [`Mode::next`]).
   pub fn cycle_mode(&self) -> Mode {
-    let next = self.mode().next();
-    self.set_mode(next);
-    next
+    self.mode_switch().cycle()
   }
 
   /// The mode `/agent on` returns to.
@@ -2062,21 +2150,7 @@ impl Agent {
   /// Ctrl+G while the lock is on: the supervisor starts the editor. The
   /// edited text, or why the input stays.
   pub fn run_editor(&self, text: &str) -> Result<Result<String, String>> {
-    let verdict = self.decide(Class::Exec, &Subject::Name("editor"));
-    if verdict.policy == Policy::Deny {
-      return Ok(Err(format!(
-        "starting the editor is not allowed: {}",
-        verdict.why()
-      )));
-    }
-    let sup = self
-      .supervisor
-      .as_ref()
-      .context("the supervisor is not running, so the editor cannot start")?;
-    sup
-      .lock()
-      .map_err(|_| anyhow!("the supervisor is not available"))?
-      .run_editor(text)
+    run_editor(&self.mode_switch(), self.supervisor.as_ref(), text)
   }
 
   /// `/screenshot`, only ever on the user's word: through the supervisor

@@ -33,7 +33,9 @@ use crate::theme;
 use crate::tui::book::Book;
 use crate::tui::focus::Act;
 use crate::tui::panel::Target;
-use crate::tui::{self, Hooks, Item, Picker, Read, Status, Tui, TurnKey};
+use crate::tui::{
+  self, Hooks, Item, LiveRead, Picker, Read, Status, Tui, TurnKey,
+};
 use crate::ui;
 
 const DIM: Style = Style::new().effects(Effects::DIMMED);
@@ -337,6 +339,12 @@ const KEYS: &[(&str, &str)] = &[
      the main agent",
   ),
   ("Ctrl+C", "clear the box, or stop an answer"),
+  (
+    "Enter while working",
+    "queue the message: it goes to the model after its current step (or \
+     starts the next turn); Up or Esc in the empty box takes the last one \
+     back; Esc with nothing queued stops the answer",
+  ),
   ("Ctrl+L", "clear the screen"),
   ("Ctrl+O", "the whole output of the last command (/output)"),
   ("Ctrl+D", "leave"),
@@ -1426,6 +1434,58 @@ struct Repl {
   pending: crate::attachments::Pending,
   /// How this terminal shows images.
   graphics: crate::attachments::Graphics,
+  /// What was typed while the model worked and waits, oldest first.
+  steer: Vec<Steer>,
+  /// Turns a message from the live box started (the one it was meant
+  /// for had just ended), still to be followed.
+  extra_turns: usize,
+  /// Keys of the live box that came during an approval, for after it.
+  live_later: Vec<LiveRead>,
+}
+
+/// Something typed while the model worked: a message queued in the
+/// engine (with its id), or a line the chat holds until the turn is over
+/// (a command that needs the session idle, and everything after it, so
+/// that the order stays).
+struct Steer {
+  id: Option<u64>,
+  text: String,
+  files: Vec<chook_core::attach::Attachment>,
+}
+
+/// How often the live box looks for keys while the model works.
+const LIVE_POLL: Duration = Duration::from_millis(25);
+
+/// Whether `command` runs at once while the model works. These only
+/// show something, or change what is safe to change mid-turn (the mode
+/// for the next tool call, files for the next message, helpers); the
+/// rest needs the session idle (a new or resumed conversation, the
+/// model, compacting, undo, dialogs) and waits for the end of the turn.
+fn runs_while_busy(command: &Command) -> bool {
+  matches!(
+    command,
+    Command::Help
+      | Command::Commands
+      | Command::Output(_)
+      | Command::Stop(_)
+      | Command::Attach(_)
+      | Command::Detach(_)
+      | Command::Agents
+      | Command::Helpers
+      | Command::Watch(_)
+      | Command::Main
+      | Command::Cancel(_)
+      | Command::Nick(..)
+      | Command::Answer(..)
+      | Command::Board(_)
+      | Command::Mode(Some(_))
+      | Command::Theme(Some(_))
+      | Command::Folders
+      | Command::Skills
+      | Command::Hooks(_)
+      | Command::Cluck
+      | Command::Egg
+  )
 }
 
 impl Repl {
@@ -1460,6 +1520,9 @@ impl Repl {
       restart: false,
       pending: crate::attachments::Pending::default(),
       graphics: crate::attachments::this_terminal(),
+      steer: Vec::new(),
+      extra_turns: 0,
+      live_later: Vec::new(),
     };
     repl.drain();
     // `@api/...` names a folder of a session with several.
@@ -1491,22 +1554,276 @@ impl Repl {
     }
   }
 
-  /// Draws the events of a turn until it ends; Ctrl+C cancels it.
+  /// Draws the events of a turn until it ends; Ctrl+C empties the live
+  /// box, or cancels the turn. [`Repl::follow_rest`] comes after it.
   async fn follow_turn(&mut self) -> TurnSummary {
-    let summary = self.follow_turn_inner().await;
-    if let Some(tui) = &mut self.tui {
-      tui.turn_keys_off();
-    }
-    summary
+    self
+      .follow_turn_inner(false)
+      .await
+      .expect("a turn that runs ends")
   }
 
-  async fn follow_turn_inner(&mut self) -> TurnSummary {
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+  /// After a turn: the turns that messages typed meanwhile started, then
+  /// the box gives the keys back.
+  async fn follow_rest(&mut self) {
     loop {
+      let summary = if self.extra_turns > 0 {
+        self.extra_turns -= 1;
+        self.follow_turn_inner(false).await
+      } else if self.steer.iter().any(|s| s.id.is_some()) {
+        self.follow_turn_inner(true).await
+      } else {
+        break;
+      };
+      if let Some(s) = summary {
+        self.footer(&s);
+        self.turn_notes(&s);
+        if let Some(back) = &s.returned {
+          self.put_back(back);
+        }
+      }
+    }
+    self.live_finish();
+  }
+
+  /// What a turn's end says, beyond its footer.
+  fn turn_notes(&self, s: &TurnSummary) {
+    match s.outcome {
+      TurnOutcome::Stopped if s.nothing => {
+        note("stopped before the answer began; the message was not kept")
+      }
+      TurnOutcome::Stopped => note(
+        "answer stopped; what happened so far stays in the conversation \
+         (/retry asks again)",
+      ),
+      TurnOutcome::Quit => note(
+        "stopped at your request; the conversation so far is kept (/retry \
+         asks again)",
+      ),
+      TurnOutcome::Rounds => warn(format!(
+        "stopped after {} rounds of tool calls without a final answer; say \
+         \"continue\" to let the model go on",
+        s.max_rounds
+      )),
+      TurnOutcome::Error => {
+        print_error_text(s.error.as_deref().unwrap_or("the request failed"))
+      }
+      TurnOutcome::Answer => {}
+    }
+  }
+
+  /// The box takes keys while the model works (see [`Tui::live_start`]).
+  fn live_begin(&mut self) {
+    if let Some(tui) = &mut self.tui {
+      tui.live_start("");
+    }
+  }
+
+  /// The box gives the keys back; what is typed in it stays for later.
+  fn live_finish(&mut self) {
+    let live = self.tui.as_ref().is_some_and(Tui::live);
+    if live {
+      if let Some(Err(e)) = self.with_tui(|tui, hooks| tui.live_end(hooks)) {
+        print_error(&e.into());
+      }
+    } else if let Some(tui) = &mut self.tui {
+      tui.turn_keys_off();
+    }
+  }
+
+  /// `text` back into the box: the live one, or the next one.
+  fn put_back(&mut self, text: &str) {
+    let live = self.tui.as_mut().is_some_and(|t| t.live_put(text));
+    if !live {
+      self.prefill = if self.prefill.trim().is_empty() {
+        text.to_string()
+      } else {
+        format!("{}\n{text}", self.prefill.trim_end())
+      };
+    }
+  }
+
+  /// A note in the live box's status line, or a line in the
+  /// conversation without one.
+  fn live_note(&mut self, text: &str) {
+    match &mut self.tui {
+      Some(tui) if tui.live() => tui.live_hint(text),
+      _ => note(text),
+    }
+  }
+
+  /// What waits, for the rows above the box: the text and whether it
+  /// waits for the end of the turn.
+  fn steer_rows(&self) -> Vec<(String, bool)> {
+    self
+      .steer
+      .iter()
+      .map(|s| (s.text.clone(), s.id.is_none()))
+      .collect()
+  }
+
+  /// The keys typed into the live box since the last look.
+  async fn live_tick(&mut self) {
+    let mut reads = std::mem::take(&mut self.live_later);
+    let rows = self.steer_rows();
+    match self.with_tui(|tui, hooks| tui.live_poll(hooks, &rows)) {
+      Some(Ok(more)) => reads.extend(more),
+      Some(Err(e)) => print_error(&e.into()),
+      None => {}
+    }
+    for read in reads {
+      // Boxed: an action may run a command that follows a turn again.
+      Box::pin(self.live_act(read)).await;
+    }
+  }
+
+  /// Does what a key of the live box asks for.
+  async fn live_act(&mut self, read: LiveRead) {
+    match read {
+      LiveRead::Line(line) => self.live_line(line).await,
+      LiveRead::Editor(text) => {
+        // The editor has the terminal; the answer goes on meanwhile and
+        // is drawn once it closes.
+        self.live_finish();
+        crate::anim::pause();
+        tui::set_echo(true);
+        let text = self.open_editor(text).await;
+        crate::anim::resume();
+        if let Some(tui) = &mut self.tui {
+          tui.live_start(&text);
+        }
+      }
+      LiveRead::Withdraw => self.withdraw_last(),
+      LiveRead::Stop => self.engine.cancel(),
+      LiveRead::ShowOutput => self.show_output(None),
+      LiveRead::Turn(TurnKey::Switch(Target::Helper(ws))) => {
+        self.live_finish();
+        self.watch_helper(ws, true).await;
+        self.live_begin();
+      }
+      LiveRead::Turn(TurnKey::Switch(Target::Main)) => {}
+      LiveRead::Turn(TurnKey::Act(Act::Cancel, ws)) => self.cancel_helper(&ws),
+      LiveRead::Turn(TurnKey::Act(act, ws)) => {
+        self.after_turn = Some((act, ws))
+      }
+    }
+  }
+
+  /// Enter in the live box: a message steers the turn (it is queued for
+  /// its next step); a command runs now if it can, else after the turn.
+  /// Once something waits for the end of the turn, everything typed
+  /// after it waits too, so that the order stays.
+  async fn live_line(&mut self, line: String) {
+    let holding = self.steer.iter().any(|s| s.id.is_none());
+    let input = parse_input(&line);
+    match input {
+      Input::Empty => {}
+      Input::Invalid(msg) => self.live_note(&msg),
+      Input::Text(text) if !holding => self.steer_message(text).await,
+      Input::Command(command) if !holding && runs_while_busy(&command) => {
+        if let Command::Watch(_) = command {
+          self.live_finish();
+          self.command(command).await;
+          self.live_begin();
+          return;
+        }
+        ui::echo(line.trim_end());
+        self.command(command).await;
+      }
+      _ => {
+        let name = line.split_whitespace().next().unwrap_or("").to_string();
+        self.steer.push(Steer {
+          id: None,
+          text: line,
+          files: Vec::new(),
+        });
+        let note = if name.starts_with('/') && !holding {
+          format!("{name} needs the session idle: it runs after this turn")
+        } else {
+          "this waits for the end of the turn, after what waits before it"
+            .to_string()
+        };
+        self.live_note(&note);
+      }
+    }
+  }
+
+  /// A message typed while the model works: queued for the turn's next
+  /// step, with the files attached to it.
+  async fn steer_message(&mut self, text: String) {
+    let Some(files) = self.files_for(&text).await else {
+      self.put_back(&text);
+      return;
+    };
+    if text.trim().is_empty() && files.is_empty() {
+      return;
+    }
+    let accepted = self.engine.send_with(text.clone(), files.clone());
+    match accepted.id {
+      Some(id) => self.steer.push(Steer {
+        id: Some(id),
+        text,
+        files,
+      }),
+      None => {
+        // The turn ended just now: the message starts the next one.
+        ui::echo(text.trim_end());
+        self.extra_turns += 1;
+      }
+    }
+  }
+
+  /// Up or Esc on the empty live box: what was queued last comes back
+  /// into it (with its files), unless the model has it already.
+  fn withdraw_last(&mut self) {
+    let Some(last) = self.steer.pop() else {
+      return;
+    };
+    let back = match last.id {
+      None => Some((last.text, last.files)),
+      Some(id) => self.engine.withdraw(Some(id)).map(|(_, t, f)| (t, f)),
+    };
+    match back {
+      Some((text, files)) => {
+        self.pending.restore(files);
+        self.put_back(&text);
+      }
+      None => self.live_note("that message went to the model already"),
+    }
+  }
+
+  /// The next line held for the end of the turn, if nothing is queued
+  /// in the engine before it.
+  fn next_held(&mut self) -> Option<Steer> {
+    match self.steer.first() {
+      Some(s) if s.id.is_none() => Some(self.steer.remove(0)),
+      _ => None,
+    }
+  }
+
+  /// Follows a turn until its end (None when `waiting` for a turn that
+  /// queued messages start, and they were all taken back instead).
+  async fn follow_turn_inner(
+    &mut self,
+    mut waiting: bool,
+  ) -> Option<TurnSummary> {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut keys = tokio::time::interval(LIVE_POLL);
+    keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    self.live_begin();
+    loop {
+      if waiting && !self.steer.iter().any(|s| s.id.is_some()) {
+        return None;
+      }
+      let live = self.tui.as_ref().is_some_and(Tui::live);
       let event = tokio::select! {
         e = self.events.recv() => e,
         _ = tokio::signal::ctrl_c() => {
-          self.engine.cancel();
+          // Text in the box goes first, as Ctrl+C does in the idle box.
+          let cleared = self.tui.as_mut().is_some_and(Tui::live_clear);
+          if !cleared {
+            self.engine.cancel();
+          }
           continue;
         }
         _ = tick.tick() => {
@@ -1516,9 +1833,13 @@ impl Repl {
           self.turn_tick().await;
           continue;
         }
+        _ = keys.tick(), if live => {
+          self.live_tick().await;
+          continue;
+        }
       };
       let Some(event) = event else {
-        return TurnSummary {
+        return Some(TurnSummary {
           outcome: TurnOutcome::Error,
           model: String::new(),
           usage: Default::default(),
@@ -1531,11 +1852,14 @@ impl Repl {
           max_rounds: 0,
           error: Some("the session ended".into()),
           limit: None,
-        };
+        });
       };
+      if let Event::MessageInjected { new_turn: true, .. } = &event {
+        waiting = false;
+      }
       if let Event::TurnFinished(summary) = event {
         self.end_request();
-        return summary;
+        return Some(summary);
       }
       self.on_event(event);
     }
@@ -1682,12 +2006,23 @@ impl Repl {
         Ok(())
       }
       Event::ApprovalRequested(request) => {
+        // What is being typed into the live box stays there: the question
+        // waits until the typing pauses, then has the keys.
+        let rows = self.steer_rows();
+        match self.with_tui(|tui, hooks| tui.live_pause(hooks, &rows)) {
+          Some(Ok(reads)) => self.live_later.extend(reads),
+          Some(Err(e)) => print_error(&e.into()),
+          None => {}
+        }
         crate::anim::background_hide();
         let legend = &mut self.legend_shown;
         let (decision, reason, choice) = tokio::task::block_in_place(|| {
           crate::approval::ask(&request, legend)
         });
         crate::anim::background_show();
+        if let Some(tui) = &mut self.tui {
+          tui.live_resume();
+        }
         self
           .engine
           .answer_approval(request.id, decision, reason, choice)
@@ -1939,6 +2274,28 @@ impl Repl {
         Ok(())
       }
       Event::TeamCall { .. } | Event::BoardPosted { .. } => Ok(()),
+      // The chat queued it and knows.
+      Event::MessageQueued { .. } => Ok(()),
+      Event::MessageInjected { ids, text, .. } => {
+        self
+          .steer
+          .retain(|s| !s.id.is_some_and(|id| ids.contains(&id)));
+        ui::echo(text.trim_end());
+        Ok(())
+      }
+      // Taken back by a cancel or a hook (the chat's own withdrawals are
+      // out of the list already): back into the box.
+      Event::QueuedMessageWithdrawn { id, text, reason } => {
+        if let Some(i) = self.steer.iter().position(|s| s.id == Some(id)) {
+          let s = self.steer.remove(i);
+          self.pending.restore(s.files);
+          self.put_back(&text);
+          if let Some(why) = reason {
+            note(format!("your queued message is back in the box: {why}"));
+          }
+        }
+        Ok(())
+      }
     };
     if let Err(e) = result {
       print_error(&e);
@@ -1983,8 +2340,41 @@ impl Repl {
     text: String,
     call: Option<chook_protocol::CustomCommandCall>,
   ) -> Asked {
+    let Some(files) = self.files_for(&text).await else {
+      self.prefill = text;
+      return Asked::Nothing;
+    };
+    if text.trim().is_empty() && files.is_empty() && call.is_none() {
+      return Asked::Nothing;
+    }
+    let sent = files.clone();
+    match call {
+      Some(call) => {
+        if let Err(e) = self.engine.send_command(call, files) {
+          self.pending.restore(sent);
+          return Asked::Error(e);
+        }
+      }
+      None => {
+        self.engine.send_with(text, files);
+      }
+    }
+    let s = self.follow_turn().await;
+    let asked = self.settle_turn(&s, sent);
+    self.follow_rest().await;
+    asked
+  }
+
+  /// The files for a message: those attached, and the `@path` words of
+  /// `text` that name files; without images when the model does not see
+  /// them and the user agrees. None when the user said no to something;
+  /// the files wait for the next message then.
+  async fn files_for(
+    &mut self,
+    text: &str,
+  ) -> Option<Vec<chook_core::attach::Attachment>> {
     let mut files = self.pending.take();
-    for word in crate::attachments::at_words(&text) {
+    for word in crate::attachments::at_words(text) {
       let cwd = std::env::current_dir().unwrap_or_default();
       let home = chook_core::paths::home_dir();
       let path = crate::attachments::resolve(&word, &cwd, home.as_deref());
@@ -2001,8 +2391,7 @@ impl Repl {
         Some(a) => files.push(a),
         None => {
           self.pending.restore(files);
-          self.prefill = text;
-          return Asked::Nothing;
+          return None;
         }
       }
     }
@@ -2025,30 +2414,23 @@ impl Repl {
       if !yes {
         note("not sent; /model picks a model that sees images");
         self.pending.restore(files);
-        self.prefill = text;
-        return Asked::Nothing;
+        return None;
       }
       files.retain(|a| !a.is_image());
     }
-    if text.trim().is_empty() && files.is_empty() && call.is_none() {
-      return Asked::Nothing;
-    }
-    let sent = files.clone();
-    match call {
-      Some(call) => {
-        if let Err(e) = self.engine.send_command(call, files) {
-          self.pending.restore(sent);
-          return Asked::Error(e);
-        }
-      }
-      None => {
-        self.engine.send_with(text, files);
-      }
-    }
-    let s = self.follow_turn().await;
-    self.footer(&s);
+    Some(files)
+  }
+
+  /// What came of the turn of a question: its footer and notes, the
+  /// question back into the box when the turn ended before any answer.
+  fn settle_turn(
+    &mut self,
+    s: &TurnSummary,
+    sent: Vec<chook_core::attach::Attachment>,
+  ) -> Asked {
+    self.footer(s);
     if let Some(back) = s.returned.clone() {
-      self.prefill = back;
+      self.put_back(&back);
       self.pending.restore(sent);
     }
     let continues = if self.one_shot {
@@ -2086,7 +2468,9 @@ impl Repl {
       }
       TurnOutcome::Error => Asked::Error(anyhow::anyhow!(
         "{}",
-        s.error.unwrap_or_else(|| "the request failed".into())
+        s.error
+          .clone()
+          .unwrap_or_else(|| "the request failed".into())
       )),
     };
     if matches!(asked, Asked::Nothing) && s.returned.is_some() {
@@ -2110,6 +2494,7 @@ impl Repl {
       }
       _ => {}
     }
+    self.follow_rest().await;
   }
 
   /// `/undo`: puts back what the last turn that changed files changed.
@@ -2412,6 +2797,7 @@ impl Repl {
       }
       TurnOutcome::Answer => {}
     }
+    self.follow_rest().await;
   }
 
   /// Ends the session: helpers that still run are stopped, and what the
@@ -2487,6 +2873,14 @@ impl Repl {
       crate::anim::background_flush();
       if let Some((act, ws)) = self.after_turn.take() {
         self.helper_act(act, ws).await;
+        continue;
+      }
+      // What was typed for after the turn, in order.
+      if let Some(held) = self.next_held() {
+        ui::echo(held.text.trim_end());
+        if !self.handle(parse_input(&held.text)).await {
+          break;
+        }
         continue;
       }
       let prefill = std::mem::take(&mut self.prefill);

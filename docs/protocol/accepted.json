@@ -2,6 +2,24 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A request that starts work in the background.",
   "properties": {
+    "id": {
+      "description": "A message of `turn/send` that waits for the running turn: its id\n(for `turn/withdraw`; `message_queued` carries it too).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "position": {
+      "description": "Its place among the messages that wait, 0 first.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "queued": {
       "description": "It waits behind a turn that is still running.",
       "type": "boolean"

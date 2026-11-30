@@ -856,9 +856,10 @@ impl Helpers {
       match self.message(&workspace, text) {
         Ok(()) => {
           return Ok(format!(
-            "Sent to `{workspace}`; it takes the message in a turn of its \
-             own once its current one is over. Call wait_agents to wait \
-             for it."
+            "Sent to `{workspace}`; it reads the message as soon as its \
+             current step is done (after its running tool calls), or in a \
+             turn of its own if it finishes first. Call wait_agents to \
+             wait for it."
           ));
         }
         // It may have finished in the meantime.

@@ -23,6 +23,12 @@ pub enum Action {
   Detach,
   /// Show the whole output of the last command (Ctrl+O).
   ShowOutput,
+  /// While the model works: the message queued last back into the box
+  /// (Up or Esc on the empty box).
+  Withdraw,
+  /// While the model works: stop it (Esc on the empty box, nothing
+  /// queued).
+  Stop,
 }
 
 /// Completion candidates shown under the box.
@@ -61,6 +67,11 @@ pub struct Input {
   pub width: usize,
   /// Files waiting for the message (their chips are in the box).
   pub chips: usize,
+  /// The model works: Enter queues the text (see [`Action::Withdraw`]
+  /// and [`Action::Stop`] for Up and Esc).
+  pub busy: bool,
+  /// Messages queued while the model works.
+  pub queued: usize,
 }
 
 /// True unless the text opens a `"""` block that is not closed yet.
@@ -135,6 +146,9 @@ impl Input {
         return Action::None;
       }
       _ => self.completion = None,
+    }
+    if let Some(action) = self.busy_key(key) {
+      return action;
     }
     let t = &mut self.text;
     let edits = !matches!(
@@ -212,6 +226,30 @@ impl Input {
       _ => {}
     }
     Action::None
+  }
+
+  /// Up and Esc while the model works. On the empty box, Up takes the
+  /// last queued message back (history otherwise), and Esc takes it back
+  /// too, or stops the model when nothing is queued. With text in the
+  /// box Esc does nothing but say so: the text is never lost by it.
+  fn busy_key(&mut self, key: KeyEvent) -> Option<Action> {
+    if !self.busy || !key.modifiers.is_empty() {
+      return None;
+    }
+    let empty = self.text.is_empty();
+    match key.code {
+      KeyCode::Up if empty && self.queued > 0 => Some(Action::Withdraw),
+      KeyCode::Esc if empty && self.queued > 0 => Some(Action::Withdraw),
+      KeyCode::Esc if empty => Some(Action::Stop),
+      KeyCode::Esc => {
+        self.hint = Some(
+          "Esc on the empty box stops the answer · Ctrl+C empties the box"
+            .into(),
+        );
+        Some(Action::None)
+      }
+      _ => None,
+    }
   }
 
   /// Up: the row above, or the previous history entry on the first row.
@@ -559,5 +597,36 @@ mod tests {
     assert_eq!(common_prefix(&words(&["/model", "/models"])), "/model");
     assert_eq!(common_prefix(&words(&["abc", "abd", "x"])), "");
     assert_eq!(common_prefix(&words(&["äb", "äc"])), "ä");
+  }
+
+  #[test]
+  fn while_busy_up_and_esc_take_queued_messages_back_or_stop() {
+    let mut b = Box::new(&["older"]);
+    b.input.busy = true;
+    // Nothing queued: Up is history, Esc stops.
+    assert_eq!(b.press(key(KeyCode::Up)), Action::None);
+    assert_eq!(b.text(), "older");
+    b.input.text.set("");
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::Stop);
+    // Queued: both take the last one back, on the empty box only.
+    b.input.queued = 2;
+    assert_eq!(b.press(key(KeyCode::Up)), Action::Withdraw);
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::Withdraw);
+    b.typed("draft");
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::None);
+    assert_eq!(b.text(), "draft", "Esc never drops typed text");
+    assert!(b.input.hint.as_deref().unwrap().contains("Ctrl+C"));
+    // Enter still submits: the chat queues it.
+    assert_eq!(b.press(key(KeyCode::Enter)), Action::Submit("draft".into()));
+    // An open completion takes Esc first.
+    b.typed("/mo");
+    assert_eq!(b.press(key(KeyCode::Tab)), Action::None);
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::None);
+    assert!(b.input.completion.is_none());
+    // Not busy: neither does anything special.
+    let mut idle = Box::new(&[]);
+    idle.input.queued = 1;
+    assert_eq!(idle.press(key(KeyCode::Esc)), Action::None);
+    assert_eq!(idle.press(key(KeyCode::Up)), Action::None);
   }
 }

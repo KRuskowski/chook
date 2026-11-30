@@ -203,12 +203,19 @@ pub mod method {
   /// history` on; else `enabled` is false and there are no hits).
   pub const HISTORY_SEARCH: &str = "history/search";
   /// [`crate::SendParams`] → [`crate::Accepted`]. The turn runs in the
-  /// background; its events follow, ending with `turn_finished`.
+  /// background; its events follow, ending with `turn_finished`. Sent
+  /// while a turn runs, the message waits (`queued`, with its `id`) and
+  /// goes into that turn after its current round of tool calls, or
+  /// starts the next turn when that one ends first.
   pub const TURN_SEND: &str = "turn/send";
   /// No params → [`crate::Accepted`]: asks the last question again.
   pub const TURN_RETRY: &str = "turn/retry";
-  /// No params → `{}`. Stops what the running turn waits for.
+  /// No params → `{}`. Stops what the running turn waits for; queued
+  /// messages are taken back (`queued_message_withdrawn`).
   pub const TURN_CANCEL: &str = "turn/cancel";
+  /// [`crate::WithdrawParams`] → [`crate::Withdrawn`]: takes back a
+  /// message that waits for the running turn (see `turn/send`).
+  pub const TURN_WITHDRAW: &str = "turn/withdraw";
   /// [`crate::AnswerParams`] → `{}`.
   pub const APPROVAL_ANSWER: &str = "approval/answer";
   /// [`crate::ListModelsParams`] → [`crate::ModelList`].
@@ -1345,6 +1352,37 @@ pub enum Event {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<Attachment>,
   },
+  /// A message sent while a turn ran (`turn/send`) waits for the next
+  /// safe point of that turn: `id` for `turn/withdraw`, `position` its
+  /// place in the queue (0 first).
+  MessageQueued {
+    id: u64,
+    position: u32,
+    text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<Attachment>,
+  },
+  /// Queued messages went into the conversation, joined in the order they
+  /// were sent (`text`): into the running turn after its `step`-th round
+  /// of tool calls (between the tool results and the next request), or,
+  /// with `new_turn`, as the question of a turn of their own, because
+  /// the turn they waited for ended first. A `user_message` follows.
+  MessageInjected {
+    ids: Vec<u64>,
+    text: String,
+    step: u32,
+    #[serde(default)]
+    new_turn: bool,
+  },
+  /// A queued message was taken back before the model saw it: by
+  /// `turn/withdraw`, or (`reason` says why) because the turn was
+  /// stopped or a hook refused it. `text` is for the input box.
+  QueuedMessageWithdrawn {
+    id: u64,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+  },
   /// A request to the model started (the terminal UI shows a spinner).
   RequestStarted { model: String },
   /// The model started writing a tool call.
@@ -2331,6 +2369,46 @@ pub mod attach {
 pub struct Accepted {
   /// It waits behind a turn that is still running.
   pub queued: bool,
+  /// A message of `turn/send` that waits for the running turn: its id
+  /// (for `turn/withdraw`; `message_queued` carries it too).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<u64>,
+  /// Its place among the messages that wait, 0 first.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub position: Option<u32>,
+}
+
+impl Accepted {
+  /// Started at once (`queued` false), or waiting behind other work.
+  pub fn now(queued: bool) -> Accepted {
+    Accepted {
+      queued,
+      ..Accepted::default()
+    }
+  }
+}
+
+/// `turn/withdraw`: takes a queued message back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WithdrawParams {
+  /// The message's id; none for the one sent last.
+  #[serde(default)]
+  pub id: Option<u64>,
+}
+
+/// The result of `turn/withdraw`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Withdrawn {
+  /// False when there was no such message waiting any more (it went to
+  /// the model already, or was taken back before).
+  pub withdrawn: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<u64>,
+  /// Its text, for the input box.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4161,6 +4239,8 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("send-params.json", one::<SendParams>()),
     ("attachment.json", one::<Attachment>()),
     ("accepted.json", one::<Accepted>()),
+    ("withdraw-params.json", one::<WithdrawParams>()),
+    ("withdrawn.json", one::<Withdrawn>()),
     ("answer-params.json", one::<AnswerParams>()),
     ("list-models-params.json", one::<ListModelsParams>()),
     ("model-list.json", one::<ModelList>()),

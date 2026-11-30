@@ -8,6 +8,13 @@
 //! runs, and do not queue: [`Engine::cancel`], [`Engine::answer_approval`],
 //! [`Engine::status`] and the helper commands.
 //!
+//! A message sent while a turn runs is the exception among the commands:
+//! it *steers* that turn. It waits in the session's queue of messages
+//! ([`Engine::send_with`]) until the turn reaches a safe point, after a
+//! round of tool calls (between their results and the next request to the
+//! model), and goes in there; when the turn ends first, it starts the
+//! next turn. [`Engine::withdraw`] takes one back before that.
+//!
 //! Everything the session does is reported to the [`Sink`] given at the
 //! start, as protocol [`Event`]s; the terminal UI renders them, `chook
 //! serve` forwards them as JSON-RPC notifications.
@@ -126,6 +133,49 @@ pub struct PermissionsView {
 type Job = Box<dyn for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, ()> + Send>;
 type Answer = agent::Answer;
 
+/// A message sent while a turn ran, waiting for the turn's next safe
+/// point (see [`Engine::send_with`]).
+struct Queued {
+  id: u64,
+  text: String,
+  attachments: Vec<crate::attach::Attachment>,
+}
+
+/// The messages that wait for the running turn, oldest first.
+#[derive(Default)]
+struct Steering {
+  items: VecDeque<Queued>,
+  last_id: u64,
+}
+
+/// Joins queued messages, in the order they were sent, into one: their
+/// ids, the text and the files.
+fn join_queued(
+  items: Vec<Queued>,
+) -> (Vec<u64>, String, Vec<crate::attach::Attachment>) {
+  let ids = items.iter().map(|q| q.id).collect();
+  let text = items
+    .iter()
+    .map(|q| q.text.trim_end())
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
+  let files = items.into_iter().flat_map(|q| q.attachments).collect();
+  (ids, text, files)
+}
+
+/// Takes back every queued message, telling the client why.
+fn withdraw_all(shared: &Shared, reason: &str) {
+  let mut steering = shared.steering.lock().expect("steering");
+  for q in steering.items.drain(..) {
+    shared.sink.emit(Event::QueuedMessageWithdrawn {
+      id: q.id,
+      text: q.text,
+      reason: Some(reason.to_string()),
+    });
+  }
+}
+
 struct Shared {
   sink: SharedSink,
   interrupt: Arc<Interrupt>,
@@ -169,6 +219,12 @@ struct Shared {
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
+  /// Messages sent while a turn ran, for its next safe point.
+  steering: Mutex<Steering>,
+  /// The running turn was cancelled: nothing more goes into it.
+  stopping: AtomicBool,
+  /// The agent's mode and the user's editor while a turn runs.
+  outside: Option<agent::Outside>,
   sandbox: p::SandboxReport,
 }
 
@@ -246,6 +302,9 @@ impl Engine {
       hooked_helpers: Mutex::new(std::collections::HashSet::new()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
+      steering: Mutex::new(Steering::default()),
+      stopping: AtomicBool::new(false),
+      outside: session.agent.as_ref().map(|a| a.outside()),
       sandbox,
     });
     shared_sink.set(logging_sink(Arc::downgrade(&shared), sink));
@@ -371,17 +430,91 @@ impl Engine {
     self.send_with(text, Vec::new())
   }
 
-  /// Sends a message with files (see [`crate::attach`]).
+  /// Sends a message with files (see [`crate::attach`]). While a turn
+  /// runs (or is about to), the message waits in the session's queue
+  /// (`message_queued`, the result has its id) and goes into that turn
+  /// at its next safe point, after a round of tool calls; when the turn
+  /// ends first, the waiting messages start the next turn together.
   pub fn send_with(
     &self,
     text: String,
     attachments: Vec<crate::attach::Attachment>,
   ) -> Accepted {
-    let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
-    let job: Job =
-      Box::new(move |st| Box::pin(st.turn(Some((text, attachments)), None)));
+    let mut steering = self.shared.steering.lock().expect("steering");
+    if self.shared.turns.load(Ordering::SeqCst) == 0
+      && steering.items.is_empty()
+    {
+      self.shared.turns.fetch_add(1, Ordering::SeqCst);
+      drop(steering);
+      let job: Job =
+        Box::new(move |st| Box::pin(st.turn(Some((text, attachments)), None)));
+      let _ = self.tx.send(job);
+      return Accepted::now(false);
+    }
+    steering.last_id += 1;
+    let id = steering.last_id;
+    let position = steering.items.len() as u32;
+    let model = self.shared.status.lock().expect("status").model.clone();
+    let vision = crate::models::info(&model).vision != Some(false);
+    let infos = attachments
+      .iter()
+      .map(|f| f.info(&model, vision, true))
+      .collect();
+    // Said before the turn can take it, so `message_queued` always comes
+    // before `message_injected`.
+    self.shared.sink.emit(Event::MessageQueued {
+      id,
+      position,
+      text: text.clone(),
+      attachments: infos,
+    });
+    steering.items.push_back(Queued {
+      id,
+      text,
+      attachments,
+    });
+    drop(steering);
+    // Starts the next turn with what is still queued once the running one
+    // is over; finds nothing when it all went into that turn.
+    let job: Job = Box::new(|st| Box::pin(st.run_queued()));
     let _ = self.tx.send(job);
-    Accepted { queued }
+    Accepted {
+      queued: true,
+      id: Some(id),
+      position: Some(position),
+    }
+  }
+
+  /// Takes back the queued message `id` (the one sent last without an
+  /// id) before the model saw it: its id, text and files. None when no
+  /// such message waits any more.
+  pub fn withdraw(
+    &self,
+    id: Option<u64>,
+  ) -> Option<(u64, String, Vec<crate::attach::Attachment>)> {
+    let mut steering = self.shared.steering.lock().expect("steering");
+    let at = match id {
+      Some(id) => steering.items.iter().position(|q| q.id == id)?,
+      None => steering.items.len().checked_sub(1)?,
+    };
+    let q = steering.items.remove(at)?;
+    self.shared.sink.emit(Event::QueuedMessageWithdrawn {
+      id: q.id,
+      text: q.text.clone(),
+      reason: None,
+    });
+    Some((q.id, q.text, q.attachments))
+  }
+
+  /// The messages that wait for the running turn: id and text, oldest
+  /// first.
+  pub fn queued(&self) -> Vec<(u64, String)> {
+    let steering = self.shared.steering.lock().expect("steering");
+    steering
+      .items
+      .iter()
+      .map(|q| (q.id, q.text.clone()))
+      .collect()
   }
 
   /// Sends a custom command (`/name arguments`): its text as the message,
@@ -402,7 +535,7 @@ impl Engine {
       Box::pin(st.turn(Some((text, attachments)), Some(expanded)))
     });
     let _ = self.tx.send(job);
-    Ok(Accepted { queued })
+    Ok(Accepted::now(queued))
   }
 
   fn catalog(&self) -> Result<&Arc<crate::custom_commands::Catalog>> {
@@ -543,13 +676,17 @@ impl Engine {
     let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
     let job: Job = Box::new(move |st| Box::pin(st.turn(None, None)));
     let _ = self.tx.send(job);
-    Accepted { queued }
+    Accepted::now(queued)
   }
 
   /// Stops what the running turn waits for: the model's answer (the turn
   /// ends, keeping what arrived), an approval (answered `quit`), or
-  /// `wait_agents` (the wait ends, the model goes on).
+  /// `wait_agents` (the wait ends, the model goes on). Messages queued
+  /// for the turn are taken back (`queued_message_withdrawn`), for the
+  /// client to put back into its input.
   pub fn cancel(&self) {
+    self.shared.stopping.store(true, Ordering::SeqCst);
+    withdraw_all(&self.shared, "the turn was stopped");
     self.shared.interrupt.fire();
     if let Some(link) = &self.shared.team {
       link.cancel();
@@ -738,7 +875,7 @@ impl Engine {
     let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
     let job: Job = Box::new(move |st| Box::pin(st.init_turn()));
     let _ = self.tx.send(job);
-    Accepted { queued }
+    Accepted::now(queued)
   }
 
   /// Names the current conversation.
@@ -805,19 +942,62 @@ impl Engine {
     self.call_sync(move |st| st.set_effort(effort))
   }
 
-  /// Switches the mode for the rest of the session.
+  /// Switches the mode for the rest of the session. While a turn runs,
+  /// at once: its next tool call is decided in the new mode.
   pub fn set_mode(
     &self,
     mode: Mode,
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
-    self.call_sync(move |st| st.set_mode(mode))
+    use futures_util::future::{Either, ready};
+    match self.mode_now(|m| {
+      m.set(mode);
+      mode
+    }) {
+      Some(mode) => Either::Left(ready(Ok(Changed::note(format!(
+        "mode {mode}: {}",
+        mode.about()
+      ))))),
+      None => Either::Right(self.call_sync(move |st| st.set_mode(mode))),
+    }
   }
 
-  /// The next mode (Shift+Tab); the text says what happened.
+  /// The next mode (Shift+Tab); the text says what happened. While a
+  /// turn runs, at once, like [`Engine::set_mode`].
   pub fn cycle_mode(
     &self,
   ) -> impl Future<Output = Result<String>> + Send + 'static {
-    self.call_sync(|st| st.cycle_mode())
+    use futures_util::future::{Either, ready};
+    match self.mode_now(|m| m.cycle()) {
+      Some(mode) => {
+        Either::Left(ready(Ok(format!("mode {mode}: {}", mode.about()))))
+      }
+      None => Either::Right(self.call_sync(|st| st.cycle_mode())),
+    }
+  }
+
+  /// The agent's handle while a turn runs (the session's task is busy
+  /// with it); None otherwise, or without file tools.
+  fn busy_outside(&self) -> Option<&agent::Outside> {
+    let outside = self.shared.outside.as_ref()?;
+    self.shared.busy.load(Ordering::SeqCst).then_some(outside)
+  }
+
+  /// Changes the mode with `f` right away when a turn runs (the session's
+  /// task is busy with it), and reports the new status; None otherwise.
+  fn mode_now(
+    &self,
+    f: impl FnOnce(&agent::ModeSwitch) -> Mode,
+  ) -> Option<Mode> {
+    let outside = self.busy_outside()?;
+    let mode = f(&outside.modes);
+    let status = {
+      let mut stored = self.shared.status.lock().expect("status");
+      stored.mode = mode.into();
+      stored.busy = true;
+      stored.clone()
+    };
+    self.shared.sink.emit(Event::StatusChanged(status));
+    Some(mode)
   }
 
   /// `/agent`, `/agent on`, `/agent off`.
@@ -969,24 +1149,35 @@ impl Engine {
     &self,
     program: &'static str,
   ) -> impl Future<Output = Result<EditorAccess>> + Send + 'static {
-    self.call_sync(move |st| match &st.session.agent {
-      Some(a) => {
-        let v = a.decide(Class::Exec, &Subject::Name(program));
-        EditorAccess {
-          exec: a.exec.clone(),
-          policy: Some((v.policy, v.why())),
-          locked: a.lock.active(),
+    use futures_util::future::{Either, ready};
+    if let Some(o) = self.busy_outside() {
+      let v = o.modes.decide(Class::Exec, &Subject::Name(program));
+      return Either::Left(ready(Ok(EditorAccess {
+        exec: o.exec.clone(),
+        policy: Some((v.policy, v.why())),
+        locked: o.locked,
+      })));
+    }
+    Either::Right(self.call_sync(move |st| {
+      match &st.session.agent {
+        Some(a) => {
+          let v = a.decide(Class::Exec, &Subject::Name(program));
+          EditorAccess {
+            exec: a.exec.clone(),
+            policy: Some((v.policy, v.why())),
+            locked: a.lock.active(),
+          }
         }
+        None => EditorAccess {
+          exec: config::current_or_first_file_config()
+            .ok()
+            .and_then(|f| f.sandbox.and_then(|s| s.exec))
+            .unwrap_or_else(|| config::DEFAULT_EXEC.map(String::from).to_vec()),
+          policy: None,
+          locked: false,
+        },
       }
-      None => EditorAccess {
-        exec: config::current_or_first_file_config()
-          .ok()
-          .and_then(|f| f.sandbox.and_then(|s| s.exec))
-          .unwrap_or_else(|| config::DEFAULT_EXEC.map(String::from).to_vec()),
-        policy: None,
-        locked: false,
-      },
-    })
+    }))
   }
 
   /// Ctrl+G under the kernel lock: the supervisor starts the editor. The
@@ -995,11 +1186,18 @@ impl Engine {
     &self,
     text: String,
   ) -> impl Future<Output = Result<Result<String, String>>> + Send + 'static {
+    use futures_util::future::Either;
+    // While a turn runs (Ctrl+G in the box then), not behind it.
+    if let Some(outside) = self.busy_outside().cloned() {
+      return Either::Left(async move {
+        tokio::task::block_in_place(|| outside.run_editor(&text))
+      });
+    }
     let f = self.call_sync(move |st| match &st.session.agent {
       Some(a) => tokio::task::block_in_place(|| a.run_editor(&text)),
       None => Err(anyhow!("this chat has no supervisor")),
     });
-    async move { f.await? }
+    Either::Right(async move { f.await? })
   }
 
   /// `/screenshot` (the user's word only): the PNG, or None when the user
@@ -2861,6 +3059,7 @@ impl State {
     custom: Option<crate::custom_commands::Expanded>,
   ) {
     self.shared.busy.store(true, Ordering::SeqCst);
+    self.shared.stopping.store(false, Ordering::SeqCst);
     self.shared.interrupt.reset();
     // Instruction files written since the last turn apply from now on.
     if let Some(editor) = &self.shared.instructions {
@@ -2877,10 +3076,94 @@ impl State {
       self.leave_command(saved);
     }
     self.stop_hooks(&summary);
+    // `q` at an approval stops the work: what waited for it goes back to
+    // the client, as with a cancel.
+    if summary.outcome == TurnOutcome::Quit {
+      withdraw_all(&self.shared, "the turn was stopped");
+    }
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
     self.shared.sink.emit(Event::TurnFinished(summary));
     self.publish_status();
+  }
+
+  /// The job behind each queued message: once the turn it waited for is
+  /// over, whatever still waits starts a turn of its own (all of it
+  /// together). Nothing when it went into that turn already.
+  async fn run_queued(&mut self) {
+    let items: Vec<Queued> = {
+      let mut steering = self.shared.steering.lock().expect("steering");
+      if steering.items.is_empty() {
+        return;
+      }
+      // Counted before the queue is empty, so that a message sent now
+      // waits for this turn too.
+      self.shared.turns.fetch_add(1, Ordering::SeqCst);
+      steering.items.drain(..).collect()
+    };
+    let (ids, text, files) = join_queued(items);
+    self.shared.sink.emit(Event::MessageInjected {
+      ids,
+      text: text.clone(),
+      step: 0,
+      new_turn: true,
+    });
+    self.turn(Some((text, files)), None).await;
+  }
+
+  /// The safe point of a turn, after the `step`-th round of tool calls:
+  /// messages the user sent meanwhile go into the conversation here,
+  /// between the round's results and the next request. Nothing after a
+  /// cancel; they start the next turn then, unless taken back.
+  fn inject_queued(&mut self, step: usize) {
+    if self.shared.stopping.load(Ordering::SeqCst) {
+      return;
+    }
+    let items: Vec<Queued> = {
+      let mut steering = self.shared.steering.lock().expect("steering");
+      steering.items.drain(..).collect()
+    };
+    if items.is_empty() {
+      return;
+    }
+    let texts: Vec<(u64, String)> =
+      items.iter().map(|q| (q.id, q.text.clone())).collect();
+    let (ids, text, files) = join_queued(items);
+    let context = match self.prompt_hooks(&text, files.len()) {
+      Ok(context) => context,
+      Err((name, why)) => {
+        let reason = format!("the hook `{name}` refused it: {why}");
+        self.notice(
+          NoticeKind::Warning,
+          format!("the message you added was not sent: {reason}"),
+        );
+        for (id, text) in texts {
+          self.shared.sink.emit(Event::QueuedMessageWithdrawn {
+            id,
+            text,
+            reason: Some(reason.clone()),
+          });
+        }
+        return;
+      }
+    };
+    let files = self.prepare_files(files);
+    let infos = self.attachment_infos(&files);
+    let mut entry = Entry::user_with(text.clone(), files);
+    entry.context = context;
+    entry.steered = true;
+    self.conv.messages.push(entry);
+    self.shared.sink.emit(Event::MessageInjected {
+      ids,
+      text: text.clone(),
+      step: step as u32,
+      new_turn: false,
+    });
+    self.shared.sink.emit(Event::UserMessage {
+      text,
+      attachments: infos,
+    });
+    self.save();
   }
 
   /// Applies a custom command's model, effort and tools for its turn;
@@ -3302,6 +3585,8 @@ impl State {
           break Ok(End::Cost);
         }
       }
+      // What the user sent meanwhile, before the next request.
+      self.inject_queued(rounds);
     };
     let added = self.conv.messages.len() > start;
     if let Some(total) = &total

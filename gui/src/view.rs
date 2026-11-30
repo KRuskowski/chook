@@ -1457,7 +1457,7 @@ fn composer(app: &App) -> Widget {
   let mut area = Widget::text_area(COMPOSER_ID);
   let placeholder = match &m.tab {
     Tab::Main if m.busy() => {
-      "Message (queued until the turn is done; Esc stops it)".to_string()
+      "Message (goes in after the current step; Esc stops)".to_string()
     }
     Tab::Main => "Message chook (Enter sends, Shift+Enter: new line)".into(),
     Tab::Helper(name) => format!("Message for {name} (Enter sends)"),
@@ -1636,9 +1636,15 @@ fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
     if i > 0 {
       r = r.add("  ·  ", c.text_disabled);
     }
-    let one = q.lines().next().unwrap_or_default();
+    let one = q.text.lines().next().unwrap_or_default();
     r = r.add(&ui::fit(one, FontFace::Sans, 12.5, 240.0), c.text_secondary);
   }
+  r = r
+    .add("   sent after the current step · ", c.text_disabled)
+    .kbd("Esc", c.text_secondary)
+    .add(" or ", c.text_disabled)
+    .kbd("↑", c.text_secondary)
+    .add(" to edit", c.text_disabled);
   Some(r.label(12.5))
 }
 

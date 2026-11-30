@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`turn/withdraw`: takes a queued message back.",
+  "properties": {
+    "id": {
+      "default": null,
+      "description": "The message's id; none for the one sent last.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "WithdrawParams",
+  "type": "object"
+}

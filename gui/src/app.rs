@@ -552,7 +552,12 @@ impl App {
       self.toasts.push(format!("{icon}  {prefix}{text}"), k, secs);
     }
     if let Some(text) = self.model.composer_refill.take() {
-      self.composer = text;
+      // What was typed meanwhile stays, in front.
+      self.composer = if self.composer.trim().is_empty() {
+        text
+      } else {
+        format!("{}\n\n{text}", self.composer.trim_end())
+      };
     }
     if let Some((change, changed)) = self.model.restart.take() {
       self.popover_anchor = None;
@@ -1538,6 +1543,14 @@ impl App {
     if self.slash_key(ev) {
       return;
     }
+    // Up on the empty composer takes the message queued last back.
+    if plain_key(ev) == Some(Key::Up)
+      && self.focus_is(COMPOSER_ID)
+      && self.composer.is_empty()
+      && self.model.withdraw_last()
+    {
+      return;
+    }
     if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string) {
       self.shortcut(&action);
       return;
@@ -1782,6 +1795,11 @@ impl App {
     match action {
       "escape" => {
         if self.menu.take().is_some() {
+          return;
+        }
+        // With messages queued, Esc on the empty composer takes the last
+        // one back for editing; otherwise it stops the turn.
+        if self.composer.trim().is_empty() && self.model.withdraw_last() {
           return;
         }
         if !self.model.cancel_turn() {

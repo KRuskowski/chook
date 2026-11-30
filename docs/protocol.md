@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods and `history/search` are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. Two exceptions: a `turn/send` with text during a turn steers that turn (see [Sending during a turn](#sending-during-a-turn)), and `mode/set` during a turn applies at once, from the turn's next tool call on. `turn/cancel`, `turn/withdraw`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods and `history/search` are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
 
 ## Methods
 
@@ -53,9 +53,10 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn |
 | `session/delete` | `{id}` | `{id, title, archive, documents, history, checkpoints}`: deletes a saved conversation with its archive, its documents, its passages in the conversation history and its checkpoints (ask the user first); the booleans say what there was besides the conversation. Error `-32000` for the current conversation, an unknown id, or one another chook process has open |
 | `history/search` | `{query, limit?}` | `HistorySearchResult`: passages of earlier conversations that match `query` (see [Long conversations](#long-conversations)); answered at once, also during a turn |
-| `turn/send` | `{text, attachments?, command?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some. `command` `{name, arguments}` sends a custom command instead of `text` (see [Custom commands and skills](#custom-commands-and-skills)); an unknown one fails with `-32000` |
+| `turn/send` | `{text, attachments?, command?}` | `{queued, id?, position?}`; the turn runs in the background, its events end with `turn_finished`. Sent while a turn runs, the message waits (`queued: true` with its `id` and `position`) and goes into that turn at its next step (see [Sending during a turn](#sending-during-a-turn)). `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some. `command` `{name, arguments}` sends a custom command instead of `text` (see [Custom commands and skills](#custom-commands-and-skills)); an unknown one fails with `-32000` |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
-| `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
+| `turn/cancel` | none | `{}`: stops what the running turn waits for (see below); messages queued for it come back with `queued_message_withdrawn` |
+| `turn/withdraw` | `{id?}` | `{withdrawn, id?, text?}`: takes back a queued message (the one sent last without `id`) before the model saw it; `withdrawn: false` when it went in already |
 | `approval/answer` | `{id, decision, reason?}` | `{}`; error `-32000` for an id nobody waits for |
 | `model/list` | `{refresh?, wait_secs?}` | `{models: [ModelInfo]}` |
 | `model/set` | `{model, effort?}` | Changed |
@@ -150,6 +151,29 @@ The estimates follow each provider's rules (the Claude API counts 28 × 28 pixel
 ### Cancelling
 
 `turn/cancel` stops what the turn waits for at that moment: the model's answer (the turn ends with outcome `stopped`, keeping what arrived), an approval (answered `quit`, the turn ends with `quit`), or `wait_agents` (the wait ends and the model carries on with the helpers still running, as Ctrl+C does in the terminal). A cancel that comes while a tool runs stops the next of those waits in the same turn.
+
+### Sending during a turn
+
+A `turn/send` (text and attachments; not a custom command, which waits for the turn and runs as a turn of its own) that arrives while a turn runs does not wait for the turn to end. Like typing into Claude Code while it works, the message *steers* the running turn:
+
+1. It waits in the session's queue. The result is `{"queued": true, "id": 3, "position": 0}` and an event `message_queued` `{id, position, text, attachments?}` comes first. A client shows it as pending, for example dimmed under the conversation.
+2. At the turn's next safe point, after the current round of tool calls (between their results and the next request to the model), every waiting message goes in, in the order sent, joined by blank lines into one user message: `message_injected` `{ids, text, step, new_turn: false}` (`step`: the rounds of tool calls done in this turn), then `user_message`. The model gets it marked as something the user added while it worked, so it takes it as news for the task at hand. A request that streams is never cut off for it, and a `UserPromptSubmit` hook sees it like a question (one that refuses it sends it back, below).
+3. When the turn ends before such a point (the model answered without tools, or a limit stopped it), the waiting messages start the next turn together: `turn_finished` of the old turn, then `message_injected` with `new_turn: true` and `step: 0`, then the new turn's events as for any question.
+4. `turn/withdraw` `{id}` takes one back before it went in (`{id?}` without an id: the one sent last); `queued_message_withdrawn` `{id, text}` follows. `turn/cancel` takes all of them back, and so does `q` at an approval; their `queued_message_withdrawn` events have `reason` (`the turn was stopped`, or the hook that refused them), so the client can put the text back into its input box.
+
+Messages a helper gets from its orchestrator (`message_agent`, `helpers/message`) reach the helper's engine as `turn/send` and take the same way: a running helper reads them after its current step. Out of a turn, `turn/send` starts a turn as always (`{"queued": false}`).
+
+```
+> {"jsonrpc":"2.0","id":7,"method":"turn/send","params":{"text":"also update the README"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"message_queued","id":1,"position":0,"text":"also update the README"}}
+< {"jsonrpc":"2.0","id":7,"result":{"queued":true,"id":1,"position":0}}
+< ... tool_finished of the running round ...
+< {"jsonrpc":"2.0","method":"event","params":{"type":"message_injected","ids":[1],"text":"also update the README","step":2,"new_turn":false}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"user_message","text":"also update the README"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"request_started","model":"..."}}
+```
+
+The JSON Schemas are `accepted.json`, `withdraw-params.json`, `withdrawn.json` and the three events in `event.json`.
 
 ### Approvals
 
@@ -426,7 +450,10 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `type` | Fields | When |
 | --- | --- | --- |
 | `session_started` | `id?, title?, resumed, messages, notes` | at the start, after `session/new` and `session/resume`; `notes` are lines for under the banner (agent status, recap) |
-| `user_message` | `text, attachments?` | the question went into the conversation, with its files |
+| `user_message` | `text, attachments?` | the question went into the conversation, with its files (also messages added during a turn, after their `message_injected`) |
+| `message_queued` | `id, position, text, attachments?` | a message sent during a turn waits for its next step (see [Sending during a turn](#sending-during-a-turn)) |
+| `message_injected` | `ids, text, step, new_turn` | queued messages went in: into the running turn after `step` rounds of tool calls, or (`new_turn`) as the question of the next turn |
+| `queued_message_withdrawn` | `id, text, reason?` | a queued message was taken back: by `turn/withdraw`, or (`reason`) by a cancel or a hook; `text` is for the input box |
 | `request_started` | `model` | a request to the model began (show a spinner) |
 | `tool_preparing` | `name` | the model started writing a tool call |
 | `reasoning_delta` | `text` | a piece of the model's reasoning |

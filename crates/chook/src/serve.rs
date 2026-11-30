@@ -621,6 +621,17 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       }
     }),
     method::TURN_RETRY => ready(value(engine.retry())),
+    method::TURN_WITHDRAW => with_params!(p::WithdrawParams, |p| {
+      let withdrawn = match engine.withdraw(p.id) {
+        Some((id, text, _)) => p::Withdrawn {
+          withdrawn: true,
+          id: Some(id),
+          text: Some(text),
+        },
+        None => p::Withdrawn::default(),
+      };
+      ready(value(withdrawn))
+    }),
     method::TURN_CANCEL => {
       engine.cancel();
       ready(Ok(json!({})))

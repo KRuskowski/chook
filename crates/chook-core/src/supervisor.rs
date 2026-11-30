@@ -816,6 +816,23 @@ impl Link {
 /// Where a helper's relayed events go.
 type Relay = Box<dyn Fn(p::Event) + Send>;
 
+/// How many of the messages sent to a helper (`turn/send`) `event` settles:
+/// a turn that ended settles the message it was the turn of; messages
+/// that went into a running turn are settled when they went in (several
+/// that started a turn of their own: all but the one its end settles);
+/// one taken back is settled too. None for every other event.
+fn sends_done(event: &p::Event) -> Option<usize> {
+  match event {
+    p::Event::TurnFinished(_) | p::Event::QueuedMessageWithdrawn { .. } => {
+      Some(1)
+    }
+    p::Event::MessageInjected { ids, new_turn, .. } => {
+      Some(ids.len().saturating_sub(usize::from(*new_turn)))
+    }
+    _ => None,
+  }
+}
+
 /// What a helper said, read from its JSON-RPC stream.
 #[derive(Default)]
 struct Followed {
@@ -897,13 +914,15 @@ fn follow(
         if let Some(e) = &t.error {
           out.error = Some(e.clone());
         }
-        let mut l = link.lock().unwrap();
-        l.turns = l.turns.saturating_sub(1);
-        if l.turns == 0 {
-          l.close();
-        }
       }
       _ => {}
+    }
+    if let Some(done) = sends_done(&event).filter(|&n| n > 0) {
+      let mut l = link.lock().unwrap();
+      l.turns = l.turns.saturating_sub(done);
+      if l.turns == 0 {
+        l.close();
+      }
     }
     if let Some(relay) = &relay {
       relay(event);
@@ -2931,6 +2950,29 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn queued_messages_settle_their_sends() {
+    let injected = |ids: Vec<u64>, new_turn: bool| p::Event::MessageInjected {
+      ids,
+      text: "x".into(),
+      step: 1,
+      new_turn,
+    };
+    // Two went into the running turn: both settled, its end settles its
+    // own message.
+    assert_eq!(sends_done(&injected(vec![1, 2], false)), Some(2));
+    // Three started a turn of their own, whose end settles one of them.
+    assert_eq!(sends_done(&injected(vec![3, 4, 5], true)), Some(2));
+    assert_eq!(sends_done(&injected(vec![6], true)), Some(0));
+    let back = p::Event::QueuedMessageWithdrawn {
+      id: 7,
+      text: "x".into(),
+      reason: None,
+    };
+    assert_eq!(sends_done(&back), Some(1));
+    assert_eq!(sends_done(&p::Event::ToolsFinished), None);
+  }
 
   #[test]
   fn requests_round_trip_as_json_lines() {

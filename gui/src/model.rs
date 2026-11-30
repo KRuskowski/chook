@@ -286,6 +286,14 @@ impl SessionRow {
   }
 }
 
+/// A message sent while a turn ran, waiting for the turn's next step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+  /// The engine's id once it said it (`message_queued`).
+  pub id: Option<u64>,
+  pub text: String,
+}
+
 /// What a request was for, to route its response.
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
@@ -294,6 +302,8 @@ enum Pending {
   /// fails.
   Send(String, Vec<p::AttachmentInput>),
   HelperSend(String),
+  /// `turn/withdraw`: a queued message back into the composer.
+  Withdraw,
   Answer,
   Models,
   /// A request whose result is `Changed` (notices).
@@ -414,7 +424,7 @@ pub struct Model {
   pub approval_stage: ApprovalStage,
   pub dialog: Option<Dialog>,
   /// Messages sent while a turn ran, not yet in the conversation.
-  pub queued: Vec<String>,
+  pub queued: Vec<Queued>,
   /// Text for the composer: a question the engine handed back, or a
   /// message that could not be sent.
   pub composer_refill: Option<String>,
@@ -674,11 +684,19 @@ impl Model {
         Ok(init) => self.initialized(init),
         Err(e) => self.phase = Phase::Failed(format!("initialize: {e}")),
       },
-      Pending::Send(text, _) => {
-        if let Ok(a) = parse::<p::Accepted>(result)
-          && !a.queued
+      Pending::Send(text, _) => match parse::<p::Accepted>(result) {
+        Ok(a) if !a.queued => self.queued.retain(|q| q.text != text),
+        Ok(p::Accepted { id: Some(id), .. }) => self.queued_id(&text, id),
+        _ => {}
+      },
+      Pending::Withdraw => {
+        if let Ok(w) = parse::<p::Withdrawn>(result)
+          && !w.withdrawn
         {
-          self.queued.retain(|q| *q != text);
+          self.notice(
+            NoticeKind::Note,
+            "that message went to the model already".to_string(),
+          );
         }
       }
       Pending::Models => {
@@ -918,14 +936,14 @@ impl Model {
     match pending {
       Pending::Initialize => self.phase = Phase::Failed(message),
       Pending::Send(text, files) => {
-        self.queued.retain(|q| *q != text);
-        self.composer_refill = Some(text);
+        self.queued.retain(|q| q.text != text);
+        self.refill(text);
         self.files_refill = files;
         self.notice(NoticeKind::Error, message);
       }
       Pending::HelperSend(text) => {
-        self.queued.retain(|q| *q != text);
-        self.composer_refill = Some(text);
+        self.queued.retain(|q| q.text != text);
+        self.refill(text);
         self.notice(NoticeKind::Error, message);
       }
       Pending::Models => {
@@ -1180,8 +1198,33 @@ impl Model {
           }
         }
       }
+      Event::MessageQueued { id, ref text, .. } => self.queued_id(text, id),
+      Event::MessageInjected { ref ids, .. } => {
+        self
+          .queued
+          .retain(|q| !q.id.is_some_and(|id| ids.contains(&id)));
+      }
+      Event::QueuedMessageWithdrawn {
+        id,
+        ref text,
+        ref reason,
+      } => {
+        self.queued.retain(|q| q.id != Some(id));
+        self.refill(text.clone());
+        if let Some(why) = reason {
+          self.notice(
+            NoticeKind::Note,
+            format!("your queued message is back in the box: {why}"),
+          );
+        }
+      }
       Event::UserMessage { ref text, .. } => {
-        if let Some(i) = self.queued.iter().position(|q| q == text) {
+        // A server without ids: by the text.
+        if let Some(i) = self
+          .queued
+          .iter()
+          .position(|q| q.id.is_none() && q.text == *text)
+        {
           self.queued.remove(i);
         }
         // An indexing that did not finish said why in a notice.
@@ -1564,7 +1607,10 @@ impl Model {
     match self.tab.clone() {
       Tab::Main => {
         if self.busy() {
-          self.queued.push(text.clone());
+          self.queued.push(Queued {
+            id: None,
+            text: text.clone(),
+          });
         }
         self.last_files = files.clone();
         let mut params = json!({"text": text});
@@ -1610,6 +1656,51 @@ impl Model {
   /// Whether `model` sees images, as the model list says.
   pub fn model_vision(&self, model: &str) -> Option<bool> {
     self.models.iter().find(|m| m.id == model)?.vision
+  }
+
+  /// Takes the message queued last back for the composer (Esc or Up on
+  /// the empty composer); false when there is none to take back yet.
+  pub fn withdraw_last(&mut self) -> bool {
+    if !self.ready() || self.tab != Tab::Main {
+      return false;
+    }
+    let Some(id) = self.queued.last().and_then(|q| q.id) else {
+      return false;
+    };
+    self.request(
+      method::TURN_WITHDRAW,
+      json!({ "id": id }),
+      Pending::Withdraw,
+    );
+    true
+  }
+
+  /// The engine numbered a queued message.
+  fn queued_id(&mut self, text: &str, id: u64) {
+    if self.queued.iter().any(|q| q.id == Some(id)) {
+      return;
+    }
+    match self
+      .queued
+      .iter_mut()
+      .find(|q| q.id.is_none() && q.text == text)
+    {
+      Some(q) => q.id = Some(id),
+      None => self.queued.push(Queued {
+        id: Some(id),
+        text: text.to_string(),
+      }),
+    }
+  }
+
+  /// Text for the composer, after what is waiting for it already.
+  fn refill(&mut self, text: String) {
+    self.composer_refill = Some(match self.composer_refill.take() {
+      Some(before) if !before.trim().is_empty() => {
+        format!("{before}\n\n{text}")
+      }
+      _ => text,
+    });
   }
 
   /// Stops what the running turn waits for. Returns false when no turn
@@ -2658,21 +2749,74 @@ mod tests {
     assert_eq!(s.budget.spend, Some(2.5));
   }
 
+  fn texts(m: &Model) -> Vec<&str> {
+    m.queued.iter().map(|q| q.text.as_str()).collect()
+  }
+
   #[test]
   fn messages_sent_during_a_turn_are_queued_until_they_start() {
     let mut m = ready(false);
     m.line(&event(json!({"type": "user_message", "text": "first"})));
     assert!(m.submit("second"));
-    assert_eq!(m.queued, ["second"]);
+    assert_eq!(texts(&m), ["second"]);
     m.take_outbox();
     m.line(
       &json!({"jsonrpc": "2.0", "id": 2,
                    "result": {"queued": true}})
       .to_string(),
     );
-    assert_eq!(m.queued, ["second"], "still waiting");
+    assert_eq!(texts(&m), ["second"], "still waiting");
     m.line(&event(json!({"type": "user_message", "text": "second"})));
     assert!(m.queued.is_empty());
+  }
+
+  /// Sends `text` during a turn; the engine queues it as `id`.
+  fn queue(m: &mut Model, text: &str, id: u64) {
+    assert!(m.submit(text));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::TURN_SEND]);
+    m.line(&event(json!({"type": "message_queued", "id": id,
+      "position": 0, "text": text})));
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]),
+              "result": {"queued": true, "id": id, "position": 0}})
+      .to_string(),
+    );
+  }
+
+  #[test]
+  fn queued_messages_leave_the_chip_when_they_go_in_together() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "user_message", "text": "first"})));
+    queue(&mut m, "one", 1);
+    queue(&mut m, "two", 2);
+    let ids: Vec<_> = m.queued.iter().map(|q| q.id).collect();
+    assert_eq!(ids, [Some(1), Some(2)]);
+    m.line(&event(json!({"type": "message_injected", "ids": [1, 2],
+      "text": "one\n\ntwo", "step": 1, "new_turn": false})));
+    assert!(m.queued.is_empty());
+  }
+
+  #[test]
+  fn up_or_esc_takes_the_last_queued_message_back_into_the_composer() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "user_message", "text": "first"})));
+    queue(&mut m, "one", 1);
+    queue(&mut m, "two", 2);
+    assert!(m.withdraw_last());
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::TURN_WITHDRAW]);
+    assert_eq!(out[0].params, json!({"id": 2}));
+    m.line(&event(json!({"type": "queued_message_withdrawn", "id": 2,
+      "text": "two"})));
+    assert_eq!(texts(&m), ["one"]);
+    assert_eq!(m.composer_refill.as_deref(), Some("two"));
+    // A cancel brings the rest back, after it.
+    m.line(&event(json!({"type": "queued_message_withdrawn", "id": 1,
+      "text": "one", "reason": "the turn was stopped"})));
+    assert!(m.queued.is_empty());
+    assert_eq!(m.composer_refill.as_deref(), Some("two\n\none"));
+    assert!(!m.withdraw_last(), "nothing left");
   }
 
   #[test]
@@ -3274,7 +3418,7 @@ mod tests {
     assert_eq!(methods(&out), ["helpers/rename"]);
     assert_eq!(out[0].params, json!({"name": "login", "new_name": "auth"}));
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {"notices": [
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {"notices": [
         {"kind": "note", "text": "login is now auth"}]}})
       .to_string(),
     );
@@ -3296,7 +3440,7 @@ mod tests {
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["session/history"]);
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {
         "id": "c1", "title": "fix add", "messages": [
           {"role": "user", "text": "fix add"},
           {"role": "assistant", "text": "",
@@ -3392,7 +3536,8 @@ mod tests {
     full["repos"][0]["files"] = json!([{"path": "index.html", "added": 3,
                                        "removed": 1}]);
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": full}).to_string(),
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": full})
+        .to_string(),
     );
     let shown = m.shown_workspace().unwrap();
     assert_eq!(shown.repos[0].files.len(), 1);
@@ -3416,7 +3561,7 @@ mod tests {
     assert_eq!(methods(&out), ["workspaces/merge"]);
     assert_eq!(out[0].params, json!({"name": "shop-price"}));
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {"notices": [
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {"notices": [
         {"kind": "note", "text": "Merged `shop-price`"}]}})
       .to_string(),
     );
@@ -3467,7 +3612,7 @@ mod tests {
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["workspaces/prune"]);
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {
         "dropped": ["shop-price"], "removed": ["shop-price"],
         "notices": [{"kind": "note", "text": "deleted 1"}]}})
       .to_string(),
@@ -3477,7 +3622,7 @@ mod tests {
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["workspaces/list"]);
     m.line(
-      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {
         "workspaces": [], "repos": []}})
       .to_string(),
     );

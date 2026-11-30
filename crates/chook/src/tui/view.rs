@@ -22,6 +22,11 @@ const MAX_CANDIDATES: usize = 6;
 const MAX_ITEMS: usize = 10;
 
 const PLACEHOLDER: &str = "Ask anything · /help for commands";
+/// While the model works.
+const BUSY_PLACEHOLDER: &str =
+  "Type ahead · Enter queues it for the model's next step";
+/// Most queued messages listed above the box; more are counted.
+const MAX_QUEUED: usize = 3;
 
 /// Lines to draw, and where the cursor goes (row, column).
 #[derive(Debug, Default)]
@@ -230,6 +235,7 @@ pub fn input(
     let (row_text, w) = if text.is_empty() && searching.is_none() {
       let placeholder = match to {
         Some(name) => format!("Message {name} · Esc back to main"),
+        None if input.busy => BUSY_PLACEHOLDER.to_string(),
         None => PLACEHOLDER.to_string(),
       };
       let p = truncate(&placeholder, text_w);
@@ -283,6 +289,46 @@ pub fn input(
     lines,
     cursor: Some(cursor),
   }
+}
+
+/// What waits for the model above the box, dim: a row per queued message
+/// (`› text`), commands that wait for the end of the turn marked so, and
+/// a line that says when they go and how to edit them. `items` are the
+/// text and whether it waits for the end of the turn.
+pub fn queued_rows(look: &Look, items: &[(String, bool)]) -> Vec<String> {
+  if items.is_empty() {
+    return Vec::new();
+  }
+  let t = theme::current();
+  let width = look.columns.saturating_sub(4);
+  let mut rows = Vec::new();
+  let shown = if items.len() > MAX_QUEUED {
+    MAX_QUEUED - 1
+  } else {
+    items.len()
+  };
+  for (text, after) in &items[..shown] {
+    let first = text.lines().next().unwrap_or_default();
+    let more = if text.lines().nth(1).is_some() {
+      " …"
+    } else {
+      ""
+    };
+    let when = if *after { "  (after this turn)" } else { "" };
+    let row = truncate(&format!("› {first}{more}{when}"), width);
+    rows.push(format!("  {}", look.paint(t.dim, &row)));
+  }
+  if items.len() > shown {
+    let row = format!("+ {} more queued", items.len() - shown);
+    rows.push(format!("  {}", look.paint(t.dim, &row)));
+  }
+  let note = if items.iter().all(|(_, after)| *after) {
+    "queued · runs after the current turn · Esc/Up to edit"
+  } else {
+    "queued · will be sent after the current step · Esc/Up to edit"
+  };
+  rows.push(format!("  {}", look.paint(t.dim, &truncate(note, width))));
+  rows
 }
 
 /// Most chip rows in the box; more files are counted on the last.
@@ -528,6 +574,36 @@ mod tests {
       assert!(line.starts_with(' '), "{line:?}");
       assert!(wrap::width(line) < columns, "{line:?}");
     }
+  }
+
+  #[test]
+  fn queued_messages_are_listed_with_when_they_go() {
+    assert!(queued_rows(&look(60), &[]).is_empty());
+    let items = vec![
+      ("check the size too\nand the date".to_string(), false),
+      ("/compact".to_string(), true),
+    ];
+    let rows: Vec<String> = queued_rows(&look(80), &items)
+      .iter()
+      .map(|l| crate::wrap::strip_ansi(l))
+      .collect();
+    assert_eq!(rows[0], "  › check the size too …");
+    assert_eq!(rows[1], "  › /compact  (after this turn)");
+    assert!(rows[2].contains("after the current step · Esc/Up to edit"));
+    let many: Vec<(String, bool)> =
+      (0..5).map(|i| (format!("m{i}"), false)).collect();
+    let rows = queued_rows(&look(60), &many);
+    assert_eq!(rows.len(), 4, "two, a count and the note: {rows:#?}");
+    assert!(crate::wrap::strip_ansi(&rows[2]).contains("+ 3 more queued"));
+    let mut input = Input::new("");
+    input.busy = true;
+    let v =
+      super::input(&look(70), &mut input, &History::default(), None, None, &[]);
+    let box_row = crate::wrap::strip_ansi(&v.lines[1]);
+    assert!(
+      box_row.contains("Type ahead · Enter queues it"),
+      "{box_row}"
+    );
   }
 
   #[test]

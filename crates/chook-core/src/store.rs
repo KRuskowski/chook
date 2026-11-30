@@ -23,6 +23,13 @@ use crate::config;
 /// model sees on later turns and in saved transcripts.
 pub const STOPPED_MARK: &str = "[answer stopped by the user]";
 
+/// Put in front of a message the user sent while the model worked, which
+/// went in between a round's tool results and the next request (see
+/// [`Entry::steered`]), so the model takes it as news for the task at
+/// hand rather than a new question.
+pub const STEERED_MARK: &str = "[The user added this while you were working; take it into account for \
+   the current task:]";
+
 /// One message of a conversation, with what chook knows about it beyond
 /// what the API needs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -62,6 +69,11 @@ pub struct Entry {
   /// `SessionStart`; see docs/hooks.md), sent after the question.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub context: Option<String>,
+  /// A message the user sent while the turn ran, put in between a
+  /// round's tool results and the next request; the model gets it with
+  /// [`STEERED_MARK`] in front.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub steered: bool,
 }
 
 /// Passages of the summarized part of a conversation (and of earlier
@@ -216,6 +228,7 @@ impl Entry {
       attachments: Vec::new(),
       recalled: None,
       context: None,
+      steered: false,
     }
   }
 
@@ -269,6 +282,7 @@ impl Entry {
       attachments: Vec::new(),
       recalled: None,
       context: None,
+      steered: false,
     }
   }
 
@@ -310,6 +324,8 @@ impl Entry {
       format!("{}{sep}{STOPPED_MARK}", self.content)
     } else if let Some(r) = &self.recalled {
       format!("{}\n\n{}", r.text.trim_end(), self.content)
+    } else if self.steered {
+      format!("{STEERED_MARK}\n{}", self.content)
     } else {
       self.content.clone()
     };

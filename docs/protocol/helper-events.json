@@ -797,6 +797,106 @@
           "type": "object"
         },
         {
+          "description": "A message sent while a turn ran (`turn/send`) waits for the next\nsafe point of that turn: `id` for `turn/withdraw`, `position` its\nplace in the queue (0 first).",
+          "properties": {
+            "attachments": {
+              "items": {
+                "$ref": "#/$defs/Attachment"
+              },
+              "type": "array"
+            },
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "position": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "position",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Queued messages went into the conversation, joined in the order they\nwere sent (`text`): into the running turn after its `step`-th round\nof tool calls (between the tool results and the next request), or,\nwith `new_turn`, as the question of a turn of their own, because\nthe turn they waited for ended first. A `user_message` follows.",
+          "properties": {
+            "ids": {
+              "items": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "new_turn": {
+              "default": false,
+              "type": "boolean"
+            },
+            "step": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_injected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "ids",
+            "text",
+            "step"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A queued message was taken back before the model saw it: by\n`turn/withdraw`, or (`reason` says why) because the turn was\nstopped or a hook refused it. `text` is for the input box.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "queued_message_withdrawn",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A request to the model started (the terminal UI shows a spinner).",
           "properties": {
             "model": {

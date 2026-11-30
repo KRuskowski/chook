@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The result of `turn/withdraw`.",
+  "properties": {
+    "id": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "text": {
+      "description": "Its text, for the input box.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "withdrawn": {
+      "description": "False when there was no such message waiting any more (it went to\nthe model already, or was taken back before).",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "withdrawn"
+  ],
+  "title": "Withdrawn",
+  "type": "object"
+}
