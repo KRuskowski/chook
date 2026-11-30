@@ -1731,7 +1731,7 @@ fn carry(
     .as_ref()
     .and_then(|c| c.claude_user)
     .unwrap_or(false)
-    && let Some(home) = dirs::home_dir()
+    && let Some(home) = chook_core::paths::home_dir()
   {
     read_only.push(home.join(".claude/commands"));
     read_only.push(home.join(".claude/skills"));

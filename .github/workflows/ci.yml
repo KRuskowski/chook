@@ -123,7 +123,9 @@ jobs:
       # no global git config (the tests set up their repositories
       # themselves). Where the runner has a desktop the user would see,
       # the check that a screenshot without one is refused is left out (it
-      # would open the snipping overlay); the supervisor test says so.
+      # would open the snipping overlay); the supervisor test says so. The
+      # hooks tests in tests/hooks_serve.rs are written for /bin/sh and
+      # show as ignored here (see that file).
       - run: cargo test --workspace --locked
         env:
           CHOOK_NO_MODEL_DOWNLOAD: "1"
