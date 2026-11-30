@@ -21,9 +21,18 @@ use crate::keystore;
 pub enum Kind {
   Bool,
   Choice(&'static [&'static str]),
-  Int { min: i64, max: i64 },
-  Float { min: f64, max: f64 },
+  Int {
+    min: i64,
+    max: i64,
+  },
+  Float {
+    min: f64,
+    max: f64,
+  },
   Text,
+  /// A list of text: given as a TOML array (`["a", "b"]`) or one entry
+  /// per line (or separated by commas).
+  List,
 }
 
 impl Kind {
@@ -34,6 +43,7 @@ impl Kind {
       Kind::Int { .. } => "int",
       Kind::Float { .. } => "float",
       Kind::Text => "text",
+      Kind::List => "list",
     }
   }
 }
@@ -98,6 +108,22 @@ pub const SETTINGS: &[Setting] = &[
   ),
   setting("updates.check", Kind::Bool, "true"),
   setting("updates.apply", Kind::Bool, "true"),
+  setting("run.enabled", Kind::Bool, "true"),
+  setting(
+    "run.network",
+    Kind::Choice(&["none", "provider", "any"]),
+    "provider",
+  ),
+  setting(
+    "run.network_commands",
+    Kind::List,
+    "[\"git clone*\", \"git fetch*\", \"git pull*\", \"git ls-remote*\", \
+     \"git submodule update*\"]",
+  ),
+  setting("run.protect_git", Kind::Bool, "true"),
+  setting("run.timeout", Kind::Int { min: 1, max: 86400 }, "120"),
+  setting("run.max_timeout", Kind::Int { min: 1, max: 86400 }, "600"),
+  setting("run.background", Kind::Int { min: 0, max: 32 }, "4"),
 ];
 
 /// The setting `key` names: one of [`SETTINGS`], or a provider's
@@ -153,6 +179,43 @@ pub fn parse_value(key: &str, value: &str) -> Result<toml_edit::Value> {
       Ok(n) if (min..=max).contains(&n) => n.into(),
       _ => bail!("{key} is a number from {min} to {max}, not `{value}`"),
     },
+    Kind::List => {
+      let entries: Vec<String> = if value.starts_with('[') {
+        let doc: toml_edit::DocumentMut = format!("v = {value}")
+          .parse()
+          .map_err(|_| anyhow!("{key} is a list like [\"a\", \"b\"]"))?;
+        let list = doc["v"]
+          .as_array()
+          .ok_or_else(|| anyhow!("{key} is a list like [\"a\", \"b\"]"))?;
+        list
+          .iter()
+          .map(|v| {
+            v.as_str()
+              .map(str::to_string)
+              .ok_or_else(|| anyhow!("{key} holds text only"))
+          })
+          .collect::<Result<_>>()?
+      } else {
+        value
+          .split(['\n', ','])
+          .map(str::trim)
+          .filter(|e| !e.is_empty())
+          .map(str::to_string)
+          .collect()
+      };
+      let mut list = toml_edit::Array::new();
+      for e in entries {
+        let e = crate::run::cmdline::normalize_glob(&e);
+        if key == "run.network_commands" {
+          crate::run::network_glob(&e)
+            .map_err(|why| anyhow!("{key}: {why}"))?;
+        }
+        if !list.iter().any(|v| v.as_str() == Some(e.as_str())) {
+          list.push(e);
+        }
+      }
+      toml_edit::Value::Array(list)
+    }
     Kind::Text => {
       if value.is_empty() {
         bail!("{key} cannot be empty; unset it instead");
@@ -538,6 +601,59 @@ tier = \"frontier\"   # mine
     assert!(out.contains("[providers.local]"), "{out}");
     assert!(out.contains("url = \"http://localhost:8080/v1\""), "{out}");
     assert!(!out.contains("\n[providers]\n"), "{out}");
+  }
+
+  #[test]
+  fn the_commands_settings_are_written_and_read_back() {
+    let out = edited(
+      "",
+      &[
+        ("run.network", Some("none")),
+        (
+          "run.network_commands",
+          Some("[\"git clone*\", \"npm   install*\"]"),
+        ),
+        ("run.timeout", Some("300")),
+        ("run.protect_git", Some("false")),
+      ],
+    )
+    .unwrap();
+    let doc: toml_edit::DocumentMut = out.parse().unwrap();
+    assert_eq!(get(&doc, "run.network").as_deref(), Some("none"));
+    assert_eq!(
+      get(&doc, "run.network_commands").as_deref(),
+      Some("[\"git clone*\", \"npm install*\"]")
+    );
+    assert_eq!(get(&doc, "run.timeout").as_deref(), Some("300"));
+    // The file loads with them, as chook reads it.
+    let file: crate::config::FileConfig = toml::from_str(&out).unwrap();
+    let run = file.run.unwrap();
+    assert_eq!(run.network, Some(crate::run::Network::None));
+    assert_eq!(run.network_commands.unwrap().len(), 2);
+    // One per line works too; an empty list is a list.
+    let v =
+      parse_value("run.network_commands", "cargo fetch\ngit pull*").unwrap();
+    assert_eq!(v.to_string(), "[\"cargo fetch\", \"git pull*\"]");
+    let v = parse_value("run.network_commands", "[]").unwrap();
+    assert_eq!(v.to_string(), "[]");
+    assert!(parse_value("run.network", "some").is_err());
+    assert!(parse_value("run.network_commands", "[\"[x\"]").is_err());
+  }
+
+  #[test]
+  fn a_network_command_is_added_to_the_defaults() {
+    let mut doc: toml_edit::DocumentMut = "# mine\n".parse().unwrap();
+    assert!(
+      crate::config::add_network_command_to_doc(&mut doc, "npm install*")
+        .unwrap()
+    );
+    assert!(
+      !crate::config::add_network_command_to_doc(&mut doc, "npm  install*")
+        .unwrap()
+    );
+    let list = get(&doc, "run.network_commands").unwrap();
+    assert!(list.contains("git clone*") && list.contains("npm install*"));
+    assert!(doc.to_string().contains("# mine"));
   }
 
   #[test]

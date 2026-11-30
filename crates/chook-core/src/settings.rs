@@ -858,6 +858,16 @@ fn run_settings(
   if let Some(n) = c.network {
     run.network = n;
   }
+  if let Some(list) = &c.network_commands {
+    for glob in list {
+      crate::run::network_glob(glob)
+        .map_err(|e| fail(format!("network_commands: {e}")))?;
+    }
+    run.network_commands = list
+      .iter()
+      .map(|g| crate::run::cmdline::normalize_glob(g))
+      .collect();
+  }
   if let Some(t) = c.max_timeout {
     if t == 0 {
       return Err(fail("max_timeout must be at least 1 (seconds)".into()));
@@ -1846,8 +1856,28 @@ url = \"http://evil.example/v1\"
     let d = dirs();
     let s = resolve_in(&d, "", None);
     assert!(s.run.enabled);
-    assert_eq!(s.run.network, RunNet::None);
+    // Online by default (HTTPS and DNS), with git's fetching commands
+    // listed for those who switch the network off.
+    assert_eq!(s.run.network, RunNet::Provider);
+    assert!(s.run.network_commands.contains(&"git clone*".to_string()));
     assert_eq!(s.run.timeout.as_secs(), crate::run::DEFAULT_TIMEOUT);
+    // A project cannot list commands of its own for the network.
+    let s = resolve_in(
+      &d,
+      "[run]\nnetwork = \"none\"\nnetwork_commands = [\"npm  install*\"]\n",
+      Some("[run]\nnetwork = \"any\"\nnetwork_commands = [\"curl*\"]\n"),
+    );
+    assert_eq!(s.run.network, RunNet::None);
+    assert_eq!(s.run.network_commands, ["npm install*"]);
+    let e = resolve(
+      &user("[run]\nnetwork_commands = [\"[x\"]\n"),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("network_commands"), "{e}");
     let s = resolve_in(
       &d,
       "[run]\nnetwork = \"any\"\ntimeout = 300\nmax_timeout = 900\n\

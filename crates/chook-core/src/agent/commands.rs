@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chook_protocol::Outcome;
+use chook_protocol::{Decision, NoticeKind, Outcome};
 use serde_json::Value;
 
 use super::{
@@ -14,7 +14,28 @@ use crate::audit::{self, CommandRecord};
 use crate::client::ToolCall;
 use crate::events::Task;
 use crate::permissions::{Class, Mode, Policy, Verdict};
+use crate::run::wire::NetSetup;
 use crate::run::{self, RunTools, cmdline};
+
+/// A command to run, as the call gave it.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+  command: &'a str,
+  line: &'a cmdline::Line,
+  cwd: &'a std::path::Path,
+  shown: &'a str,
+  timeout: Option<Duration>,
+  background: bool,
+}
+
+/// The user's answer when a command failed without the network.
+enum NetAnswer {
+  /// Run it again with more network.
+  Yes,
+  /// Not again; why, for the model.
+  No(String),
+  Quit,
+}
 
 /// Longest command line taken.
 const COMMAND_MAX: usize = 16 * 1024;
@@ -224,14 +245,256 @@ impl Agent {
           }
         }
         let task = Task::step(&self.events, &call.name, &label);
-        self.execute(
-          &tools, task, &command, &cwd, &shown, timeout, background, stopped,
-        )
+        let run = Run {
+          command: &command,
+          line: &line,
+          cwd: &cwd,
+          shown: &shown,
+          timeout,
+          background,
+        };
+        self.execute_online(&tools, task, &run, stopped)
       }
-      Policy::Allow => self.execute(
-        &tools, task, &command, &cwd, &shown, timeout, background, stopped,
-      ),
+      Policy::Allow => {
+        let run = Run {
+          command: &command,
+          line: &line,
+          cwd: &cwd,
+          shown: &shown,
+          timeout,
+          background,
+        };
+        self.execute_online(&tools, task, &run, stopped)
+      }
     }
+  }
+
+  /// Runs an allowed command with the network it gets (its own when
+  /// `network_commands` or the session's grants list it); when it fails
+  /// without the network it needed, asks the user whether to run it
+  /// again with the network (see [`Agent::ask_network`]): with HTTPS
+  /// first, and when that fails too, with every port.
+  fn execute_online(
+    &mut self,
+    tools: &RunTools,
+    task: Task,
+    run: &Run,
+    stopped: &mut bool,
+  ) -> String {
+    let network = tools.network_for(run.line);
+    let mut used = network.clone().unwrap_or_else(|| tools.base());
+    let (mut text, mut id) = self.execute(tools, task, run, network, stopped);
+    let mut before = String::new();
+    loop {
+      if *stopped || run.background {
+        return format!("{before}{text}");
+      }
+      let Some(info) = id.and_then(|id| tools.commands.info(id)) else {
+        return format!("{before}{text}");
+      };
+      let failed = info.finish.as_ref().is_some_and(|f| {
+        f.failed.is_none() && !f.stopped && !f.timed_out && f.code != Some(0)
+      });
+      if !failed || used == NetSetup::Any {
+        return format!("{before}{text}");
+      }
+      let output = info.output.text();
+      let Some(sign) = run::network_failure(&output) else {
+        return format!("{before}{text}");
+      };
+      let ssh = run::ssh_failure(&output);
+      let wider = tools.wider_than(&used);
+      let Some(next) = wider.first().cloned().filter(|_| !ssh) else {
+        let hint = if ssh {
+          "Commands cannot use SSH (no SSH agent, no keys, port 22 only \
+           when the user allows every port): use the https:// URL of the \
+           repository instead."
+            .to_string()
+        } else {
+          format!(
+            "It looks like this command needed the network ({sign}); it \
+             had {}. The user can change `[run] network` (or list it in \
+             `[run] network_commands`) or run it themselves.",
+            used.describe()
+          )
+        };
+        return format!("{before}{text}\n{hint}");
+      };
+      match self.ask_network(tools, run, &sign, &used, &next) {
+        NetAnswer::Yes => {
+          let label =
+            format!("running `{}` again", super::clip(run.command, 60));
+          let task = Task::start(&self.events, "run_command", &label);
+          before.push_str(&format!(
+            "The run with {} failed for want of the network ({sign}). The \
+             user allowed {} for it, and it ran again.\n",
+            used.describe(),
+            next.describe()
+          ));
+          (text, id) =
+            self.execute(tools, task, run, Some(next.clone()), stopped);
+          used = next;
+        }
+        NetAnswer::No(why) => return format!("{before}{text}\n{why}"),
+        NetAnswer::Quit => {
+          *stopped = true;
+          return format!("{before}{text}\nThe user stopped this answer.");
+        }
+      }
+    }
+  }
+
+  /// Asks whether to run a command that failed for want of the network
+  /// again with `next` (HTTPS, or every port): once (`y`), for this
+  /// session (`s`, the command's rule), or always (`p`, the rule in
+  /// `[run] network_commands` of the user's config, which gives HTTPS).
+  /// Nobody to ask (a script without a terminal) keeps it as it was.
+  fn ask_network(
+    &mut self,
+    tools: &RunTools,
+    run: &Run,
+    sign: &str,
+    used: &NetSetup,
+    next: &NetSetup,
+  ) -> NetAnswer {
+    let mut have = tools.settings.network_commands.clone();
+    if let Ok(g) = tools.grants.lock() {
+      have.extend(
+        g.iter()
+          .filter(|(_, n)| next.within(n))
+          .map(|(glob, _)| glob.clone()),
+      );
+    }
+    if *next == NetSetup::Any {
+      // The listed commands have HTTPS only.
+      have.clear();
+    }
+    let mut globs = run::network_globs_for(run.line, &have);
+    if globs.is_empty() {
+      globs = vec![cmdline::exact_glob(run.line)];
+    }
+    let https = tools.https.as_ref() == Some(next);
+    let what = if https {
+      "the internet (HTTPS and DNS)".to_string()
+    } else {
+      "every port (SSH, local servers too)".to_string()
+    };
+    // `p` writes `network_commands`, which give HTTPS.
+    let mut answers = vec![Decision::Yes, Decision::Session];
+    if https {
+      answers.push(Decision::Permanent);
+    }
+    answers.extend([Decision::No, Decision::Quit]);
+    let listed = globs
+      .iter()
+      .map(|g| format!("\"{g}\""))
+      .collect::<Vec<_>>()
+      .join(", ");
+    let file = self.user_file.clone().unwrap_or_else(|| {
+      crate::config::config_path()
+        .unwrap_or_else(|| std::path::PathBuf::from("the config file"))
+    });
+    let request = chook_protocol::ApprovalRequest {
+      id: 0,
+      title: format!("network for `{}`", super::clip(run.command, 70)),
+      summary: format!(
+        "This command needs {what}: it failed with {} ({sign}). Run it \
+         again with {}?",
+        used.describe(),
+        next.describe()
+      ),
+      diff: run.command.to_string(),
+      verb: "run again with the network?".to_string(),
+      class: Class::Run.name().to_string(),
+      target: format!("network for {}", globs.join(", ")),
+      answers,
+      session_rule: Some(format!(
+        "{} for {} in this session",
+        next.describe(),
+        globs.join(", ")
+      )),
+      permanent_rule: https
+        .then(|| format!("[run]\nnetwork_commands = [..., {listed}]")),
+      permanent_file: https.then(|| file.display().to_string()),
+      choices: Vec::new(),
+    };
+    let answer = (self.approver)(request);
+    match answer.decision {
+      Decision::Yes => NetAnswer::Yes,
+      Decision::Session | Decision::Permanent => {
+        if let Ok(mut g) = tools.grants.lock() {
+          for glob in &globs {
+            g.push((glob.clone(), next.clone()));
+          }
+        }
+        self.events.notice(
+          NoticeKind::Approval,
+          format!(
+            "{} for {} in this session",
+            next.describe(),
+            globs.join(", ")
+          ),
+        );
+        if answer.decision == Decision::Permanent {
+          for glob in &globs {
+            match self.save_network_command(glob) {
+              Ok((text, path, already)) => self.events.notice(
+                NoticeKind::Approval,
+                format!(
+                  "{} {text} in {}",
+                  if already { "already had" } else { "added" },
+                  path.display()
+                ),
+              ),
+              Err(e) => self.events.notice(
+                NoticeKind::Approval,
+                format!("could not save it in the config: {e:#}"),
+              ),
+            }
+          }
+        }
+        NetAnswer::Yes
+      }
+      Decision::No | Decision::Decline => {
+        let mut why = "The user did not allow the network for it.".to_string();
+        if let Some(r) = answer.reason.as_deref().map(str::trim)
+          && !r.is_empty()
+        {
+          why.push_str(&format!(" Their reason: {r}"));
+        }
+        NetAnswer::No(why)
+      }
+      Decision::Quit => NetAnswer::Quit,
+      Decision::Unavailable => NetAnswer::No(format!(
+        "It looks like it needed the network ({sign}); it had {}, and \
+         nobody could be asked ({NO_APPROVAL}). Commands listed in `[run] \
+         network_commands` get HTTPS.",
+        used.describe()
+      )),
+    }
+  }
+
+  /// Saves `glob` in `[run] network_commands`: through the supervisor
+  /// while the lock keeps the session from the config file.
+  fn save_network_command(
+    &self,
+    glob: &str,
+  ) -> anyhow::Result<(String, std::path::PathBuf, bool)> {
+    use anyhow::Context;
+    if self.lock.active() {
+      let sup = self.supervisor.as_ref().context(
+        "the sandbox lock keeps chook out of its config folder and the \
+         supervisor is not running",
+      )?;
+      return sup
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the supervisor is not available"))?
+        .add_network_command(glob);
+    }
+    let path = crate::config::config_path()
+      .context("this system has no config folder")?;
+    let added = crate::config::add_network_command_at(&path, glob)?;
+    Ok((format!("network_commands += \"{glob}\""), path, !added))
   }
 
   /// The folder a command starts in, and how the model sees it: `cwd`
@@ -270,20 +533,25 @@ impl Agent {
     Ok((located.abs, shown))
   }
 
-  /// Runs an allowed command and waits for it (a background one for
-  /// [`BACKGROUND_LOOK`]).
-  #[allow(clippy::too_many_arguments)]
+  /// Runs an allowed command with `network` (none: the default) and
+  /// waits for it (a background one for [`BACKGROUND_LOOK`]). The result
+  /// for the model, and the command's id once it started.
   fn execute(
     &mut self,
     tools: &RunTools,
     task: Task,
-    command: &str,
-    cwd: &std::path::Path,
-    shown: &str,
-    timeout: Option<Duration>,
-    background: bool,
+    run: &Run,
+    network: Option<NetSetup>,
     stopped: &mut bool,
-  ) -> String {
+  ) -> (String, Option<u64>) {
+    let Run {
+      command,
+      cwd,
+      shown,
+      timeout,
+      background,
+      ..
+    } = *run;
     let title = format!("ran `{}`", super::clip(command, 70));
     let mut record = CommandRecord {
       command: command.to_string(),
@@ -306,15 +574,19 @@ impl Agent {
         record,
       );
       task.finish(Outcome::Failed, Some(&title), Some(&first_line(&text)));
-      return text;
+      return (text, None);
     }
-    let id = match tools.commands.start(
+    let id = match tools.commands.start_with(
       command,
       cwd,
       shown,
-      timeout,
-      background,
-      Some(task.id().to_string()),
+      run::commands::StartOptions {
+        timeout,
+        background,
+        line: Some(task.id().to_string()),
+        network,
+        ..Default::default()
+      },
     ) {
       Ok(id) => id,
       Err(e) => {
@@ -327,7 +599,7 @@ impl Agent {
           record,
         );
         task.finish(Outcome::Failed, Some(&title), Some(&first_line(&text)));
-        return text;
+        return (text, None);
       }
     };
     record.id = Some(id);
@@ -344,7 +616,7 @@ impl Agent {
     }
     let Some(info) = tools.commands.info(id) else {
       task.finish(Outcome::Failed, Some(&title), Some("lost"));
-      return "The command's record was lost.".into();
+      return ("The command's record was lost.".into(), Some(id));
     };
     let output_limit = tools.settings.output_limit;
     if background && info.finish.is_none() {
@@ -382,7 +654,7 @@ impl Agent {
           text.trim_end_matches('\n')
         ));
       }
-      return out;
+      return (out, Some(id));
     }
     // Mark everything as read: the result carries it.
     let _ = tools
@@ -427,7 +699,7 @@ impl Agent {
       _ => Outcome::Failed,
     };
     task.finish(outcome, Some(&title), Some(&detail));
-    text
+    (text, Some(id))
   }
 
   /// Waits for command `id` (at most `limit`); true when the user

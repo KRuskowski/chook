@@ -14,7 +14,7 @@ use chook_protocol::{
 use gloomy_core::animation::Effect;
 use gloomy_core::fonts::FontFace;
 use gloomy_core::layout::{Align, Direction, Justify, Layout};
-use gloomy_core::layout_engine::set_bounds;
+use gloomy_core::layout_engine::{measure_height, set_bounds};
 use gloomy_core::overlay::{self, ModalStyle, Placement};
 use gloomy_core::style::BoxStyle;
 use gloomy_core::tab_bar::{TabBarItem, TabBarStyle, TabStatus};
@@ -25,8 +25,8 @@ use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 
 use crate::app::{App, Screen};
 use crate::model::{
-  ApprovalStage, Asked, Dialog, Model, Phase, SessionRow, Tab, WorkspaceStage,
-  effort_name, mode_name,
+  ApprovalStage, Asked, Dialog, Model, Phase, PickRow, SessionRow, Tab,
+  WorkspaceStage, effort_name, mode_name,
 };
 use crate::motion;
 use crate::transcript::{Entry, Item, ToolState, Web};
@@ -1087,13 +1087,26 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       "How hard the model thinks  ·  click to change".into(),
     ));
   }
+  // A mode other than the default holds for this session only.
+  let only_now = m.default_mode.is_some_and(|d| d != s.mode);
+  let mut mode = Rich::new()
+    .icon(mode_icon(s.mode), mode_color(s.mode))
+    .add(mode_name(s.mode), mode_color(s.mode));
+  if only_now {
+    mode = mode.add(" · this session", dim);
+  }
+  let default_note = match m.default_mode {
+    Some(d) if only_now => {
+      format!("  ·  new sessions start in **{}**", mode_name(d))
+    }
+    _ => String::new(),
+  };
   out.push(piece(
-    Rich::new()
-      .icon(mode_icon(s.mode), mode_color(s.mode))
-      .add(mode_name(s.mode), mode_color(s.mode)),
+    mode,
     "status:mode",
     format!(
-      "{}  ·  click to pick, <kbd>Shift+Tab</kbd> for the next mode",
+      "{}{default_note}  ·  click to pick, <kbd>Shift+Tab</kbd> for the \
+       next mode",
       mode_tip(s.mode)
     ),
   ));
@@ -1347,7 +1360,7 @@ pub fn status_line(m: &Model, theme: &Theme) -> Rich {
 /// The size of the Send/Stop button: a square as tall as the one-line
 /// composer.
 const MORPH_W: f32 = 44.0;
-const MORPH_H: f32 = 41.6;
+pub(crate) const MORPH_H: f32 = 41.6;
 /// The size of its icons.
 const MORPH_ICON: f32 = 19.0;
 
@@ -1721,6 +1734,13 @@ pub fn session(app: &App, list: Widget) -> Widget {
   let mut body = ui::column(0.0, vec![list]);
   ui::set_flex(&mut body, 1.0);
   ui::set_id(&mut body, BODY_ID);
+  // The conversation's area clips what it holds: nothing of the
+  // transcript or the splash draws over the composer, the status line,
+  // a side panel or the sidebar. (It never scrolls itself: what it holds
+  // fills it, and the app keeps its offset at 0.)
+  if let Widget::Container { scrollable, .. } = &mut body {
+    *scrollable = true;
+  }
   app.effect(
     BODY_ID,
     Effect::fade(0.35 + 0.65 * shift)
@@ -2570,27 +2590,247 @@ fn centered(children: Vec<Widget>, width: f32) -> Widget {
 /// The chick of the splash and the start screen. It hops in once when
 /// the screen appears (no loop: an idle window stays idle).
 fn mascot(app: &App) -> Widget {
+  mascot_sized(app, 40.0)
+}
+
+/// The chick, `size` pixels high.
+fn mascot_sized(app: &App, size: f32) -> Widget {
   let hop = app.tween_from("mascot", 0.0, 1.0, 0.6);
-  let lift = (hop * std::f32::consts::PI).sin() * 10.0 * (1.0 - hop * 0.4);
+  let lift =
+    (hop * std::f32::consts::PI).sin() * size * 0.25 * (1.0 - hop * 0.4);
   let face = if hop < 0.98 { "(^>" } else { "(•>" };
-  let chick = ui::label_in(face, 40.0, pal().khaki, Some("bold"));
+  let chick = ui::label_in(face, size, pal().khaki, Some("bold"));
   let mut holder = ui::column(0.0, vec![chick]);
   ui::set_id(&mut holder, "mascot");
   app.effect("mascot", Effect::fade(0.3 + 0.7 * hop).shifted(0.0, -lift));
   holder
 }
 
+/// The id of the splash's scrolling column.
+pub const SPLASH_ID: &str = "splash";
+
 /// The splash in place of an empty transcript: the chicken, a fact, the
 /// sandbox report and the session's notes. While starting or after a
-/// failure it says so.
+/// failure it says so. It sits in the middle of the conversation's area
+/// when there is room; in a low window a compact form (a small chick,
+/// the report in a line or two with the rest behind Details, the keys
+/// behind ?) takes its place, and what is still too tall scrolls. The
+/// conversation's area clips it either way.
 pub fn splash(app: &App) -> Widget {
+  // The conversation's area as the last layout had it, else a guess.
+  let room = app.splash_room.unwrap_or_else(|| {
+    Vec2::new(app.size.x - panel_width(app), app.size.y - 200.0)
+  });
+  let width = (room.x - 48.0).clamp(240.0, 640.0);
+  let full = splash_children(app, width);
+  let ready = matches!(app.model.phase, Phase::Ready);
+  // Measured as it would be laid out, with the column's padding.
+  let tall = measure_height(&splash_column(full.clone(), width), width)
+    + 2.0 * SPLASH_PAD
+    > room.y;
+  let fits = |c: &Vec<Widget>| {
+    measure_height(&splash_column(c.clone(), width), width) + 2.0 * SPLASH_PAD
+      <= room.y
+  };
+  let children = if ready && tall {
+    // What fits of the rest: the fact, then the keys.
+    [(true, true), (true, false), (false, false)]
+      .into_iter()
+      .map(|(fact, keys)| compact_splash(app, fact, keys))
+      .find(|c| fits(c))
+      .unwrap_or_else(|| compact_splash(app, false, false))
+  } else {
+    full
+  };
+  let mut outer = ui::container(
+    Layout {
+      direction: Direction::Column,
+      justify_content: Justify::Center,
+      align_items: Align::Center,
+      ..Layout::default()
+    },
+    SPLASH_PAD,
+    BoxStyle::default(),
+    vec![splash_column(children, width)],
+  );
+  ui::set_flex(&mut outer, 1.0);
+  if let Widget::Container { scrollable, id, .. } = &mut outer {
+    *scrollable = true;
+    *id = Some(SPLASH_ID.into());
+  }
+  outer
+}
+
+/// Space around the splash in its area.
+const SPLASH_PAD: f32 = 12.0;
+
+/// The splash's column, `width` wide.
+fn splash_column(children: Vec<Widget>, width: f32) -> Widget {
+  let mut inner = ui::column(10.0, children);
+  if let Widget::Container { width: w, .. } = &mut inner {
+    *w = Some(width);
+  }
+  ui::set_flex(&mut inner, 0.0);
+  inner
+}
+
+/// The splash in a low window: the chick and the version in a line,
+/// with buttons for the details and the keys; the sandbox report as one
+/// or two lines of text (all of it behind Details).
+fn compact_splash(app: &App, fact: bool, keys_shown: bool) -> Vec<Widget> {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let version = m
+    .server
+    .as_ref()
+    .map(|s| format!("  {}", s.version))
+    .unwrap_or_default();
+  let title = Rich::new()
+    .bold("chook", c.text)
+    .add(&version, c.text_disabled)
+    .label(18.0);
+  let details = if app.splash_details {
+    "Less"
+  } else {
+    "Details"
+  };
+  let mut more = ui::icon_button(
+    if app.splash_details {
+      Icon::ChevronUp
+    } else {
+      Icon::ChevronDown
+    },
+    details,
+    "splash:details",
+    Look::Flat,
+    theme,
+  );
+  ui::ease_hover(&mut more, app.hover("splash:details"));
+  let mut top = vec![mascot_sized(app, 22.0), title, ui::spacer(), more];
+  if !keys_shown {
+    let mut keys = ui::icon_button(
+      Icon::CircleHelp,
+      "",
+      "splash:keys",
+      if app.splash_keys {
+        Look::Selected
+      } else {
+        Look::Flat
+      },
+      theme,
+    );
+    ui::ease_hover(&mut keys, app.hover("splash:keys"));
+    top.push(keys);
+  }
+  let mut children = vec![ui::row(10.0, 34.0, top)];
+  if fact && let Some(f) = m.server.as_ref().and_then(|s| s.fact.as_ref()) {
+    let mut st = small_md(theme, c.text_secondary, 13.0);
+    st.emphasis = Some(pal().sand);
+    children.push(ui::markdown(
+      Some("fact".into()),
+      &format!("*Did you know:* {f}"),
+      st,
+    ));
+  }
+  if app.splash_details {
+    children.push(sandbox_card(m, theme));
+    if let Some(n) = session_notes(m) {
+      children.push(ui::markdown(
+        Some("notes".into()),
+        &n,
+        small_md(theme, c.text_secondary, 12.5),
+      ));
+    }
+  } else if let Some(line) = sandbox_line(m) {
+    children.push(ui::markdown(
+      Some("report".into()),
+      &line,
+      small_md(theme, c.text_secondary, 12.5),
+    ));
+  }
+  if let Some(b) = instructions_button(app) {
+    children.push(b);
+  }
+  if keys_shown || app.splash_keys {
+    children.push(keys_hint(theme));
+  }
+  children
+}
+
+/// The sandbox report in a line or two: the project, the folder, the
+/// lock, the network, the model and the mode.
+fn sandbox_line(m: &Model) -> Option<String> {
+  let server = m.server.as_ref()?;
+  let sb = &server.sandbox;
+  let mut parts = Vec::new();
+  if let Some(p) = &sb.project {
+    parts.push(format!("**{p}**"));
+  }
+  match (&sb.root, sb.folders.len()) {
+    (_, n) if n > 1 => parts.push(format!("{n} folders")),
+    (Some(root), _) => parts.push(format!("`{root}`")),
+    (None, _) => parts.push("a plain chat".to_string()),
+  }
+  parts.push(sb.lock.clone());
+  if let Some(n) = &sb.network {
+    parts.push(n.clone());
+  }
+  if let Some(s) = &m.status {
+    parts.push(format!("{} via {}", s.model, s.provider));
+    parts.push(mode_name(s.mode).to_string());
+  }
+  Some(parts.join("  ·  "))
+}
+
+/// The notes of the session's start, as one text.
+fn session_notes(m: &Model) -> Option<String> {
+  m.main.items().iter().find_map(|i| match &i.entry {
+    Entry::Session { notes, .. } if !notes.is_empty() => {
+      Some(notes.join("\n\n"))
+    }
+    _ => None,
+  })
+}
+
+/// With file tools: the way to the instruction files.
+fn instructions_button(app: &App) -> Option<Widget> {
+  if app.model.status.as_ref().is_none_or(|s| s.memory.is_none()) {
+    return None;
+  }
+  let mut b = ui::icon_button(
+    Icon::NotebookPen,
+    "Tell chook how you like to work",
+    "instructions",
+    Look::Flat,
+    &app.theme,
+  );
+  ui::ease_hover(&mut b, app.hover("instructions"));
+  Some(ui::row(0.0, 34.0, vec![b]))
+}
+
+/// The keys of the session, as the splash explains them.
+pub const KEYS_HINT: &str = "Type below and press <kbd>Enter</kbd>. \
+  <kbd>Shift+Enter</kbd> starts a new line, <kbd>Esc</kbd> stops a running \
+  answer, <kbd>Ctrl+M</kbd> picks the model, <kbd>Shift+Tab</kbd> the \
+  mode, <kbd>Ctrl+O</kbd> opens a saved conversation, <kbd>Ctrl+T</kbd> a \
+  new tab, <kbd>Ctrl+B</kbd> the sidebar.";
+
+fn keys_hint(theme: &Theme) -> Widget {
+  ui::markdown(
+    None,
+    KEYS_HINT,
+    small_md(theme, theme.colors.text_disabled, 12.5),
+  )
+}
+
+/// The splash's full form (see [`splash`]).
+fn splash_children(app: &App, width: f32) -> Vec<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   let p = pal();
   let m = &app.model;
-  let room = app.size.x - panel_width(app);
-  let width = (room - 80.0).clamp(280.0, 640.0);
-  let mut children = vec![ui::spacer_fixed(24.0), mascot(app)];
+  let mut children = vec![mascot(app)];
   let version = m
     .server
     .as_ref()
@@ -2701,43 +2941,20 @@ pub fn splash(app: &App) -> Widget {
       }
       children.push(ui::spacer_fixed(6.0));
       children.push(sandbox_card(m, theme));
-      let notes = m.main.items().iter().find_map(|i| match &i.entry {
-        Entry::Session { notes, .. } if !notes.is_empty() => {
-          Some(notes.join("\n\n"))
-        }
-        _ => None,
-      });
-      if let Some(n) = notes {
+      if let Some(n) = session_notes(m) {
         children.push(ui::markdown(
           Some("notes".into()),
           &n,
           small_md(theme, c.text_secondary, 12.5),
         ));
       }
-      // With file tools: the way to the instruction files.
-      if m.status.as_ref().is_some_and(|s| s.memory.is_some()) {
-        let mut b = ui::icon_button(
-          Icon::NotebookPen,
-          "Tell chook how you like to work",
-          "instructions",
-          Look::Flat,
-          theme,
-        );
-        ui::ease_hover(&mut b, app.hover("instructions"));
-        children.push(ui::row(0.0, 34.0, vec![b]));
+      if let Some(b) = instructions_button(app) {
+        children.push(b);
       }
-      children.push(ui::markdown(
-        None,
-        "Type below and press <kbd>Enter</kbd>. <kbd>Shift+Enter</kbd> \
-         starts a new line, <kbd>Esc</kbd> stops a running answer, \
-         <kbd>Ctrl+M</kbd> picks the model, <kbd>Shift+Tab</kbd> the mode, \
-         <kbd>Ctrl+O</kbd> opens a saved conversation, <kbd>Ctrl+T</kbd> a \
-         new tab, <kbd>Ctrl+B</kbd> the sidebar.",
-        small_md(theme, c.text_disabled, 12.5),
-      ));
+      children.push(keys_hint(theme));
     }
   }
-  centered(children, width)
+  children
 }
 
 /// Seconds after which a start counts as slow.
@@ -3653,34 +3870,65 @@ pub fn working_row(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let p = pal();
-  let step = app.step();
+  let t = motion::time(app.step());
   let secs = app.turn_secs();
   let verb = format!("{}…", motion::verb(secs));
-  let mut line = Rich::new()
-    .bold(motion::chick(step), p.khaki)
-    .add("   ", c.text)
-    .append(motion::shimmer(
-      &verb,
-      step % (verb.chars().count() + 6),
-      mix(c.text_secondary, c.background, 0.2),
-      p.khaki,
-    ));
-  if secs >= 1.0 {
-    line = line.add(&format!("  ·  {:.0} s", secs.floor()), c.text_disabled);
-  }
-  // Grain for the chick: dots that hop as it pecks.
-  let hop = |n: usize| {
-    if (step / 2 + n).is_multiple_of(4) {
-      "•"
-    } else {
-      "·"
+  let size = 14.0;
+  // Each part in a slot of its own, as wide as its widest form: the
+  // chick's poses, the verbs and the seconds differ in width, and
+  // nothing after them may move when they change.
+  let slot = |mut w: Widget, width: f32| {
+    if let Widget::Label { width: lw, .. } = &mut w {
+      *lw = width;
     }
+    w
   };
-  line = line.add(
-    &format!("   {} {} {}", hop(0), hop(1), hop(2)),
-    mix(p.sand, c.background, 0.3),
-  );
-  indented(line.label(14.0))
+  let chick_w = motion::CHICK
+    .iter()
+    .map(|f| Rich::new().bold(f, p.khaki).width(size))
+    .fold(0.0, f32::max)
+    .ceil()
+    + 2.0;
+  let verb_w = motion::VERBS
+    .iter()
+    .map(|v| Rich::new().add(&format!("{v}…"), c.text).width(size))
+    .fold(0.0, f32::max)
+    .ceil()
+    + 2.0;
+  let chick = Rich::new().bold(motion::chick(t), p.khaki).label(size);
+  let shimmer = motion::shimmer(
+    &verb,
+    motion::band(t, verb.chars().count()),
+    mix(c.text_secondary, c.background, 0.2),
+    p.khaki,
+  )
+  .label(size);
+  let mut parts = vec![slot(chick, chick_w), slot(shimmer, verb_w)];
+  let clock = if secs >= 1.0 {
+    format!("·  {:.0} s", secs.floor())
+  } else {
+    String::new()
+  };
+  let clock_w = Rich::new()
+    .add("·  0000 s", c.text_disabled)
+    .width(size)
+    .ceil()
+    + 2.0;
+  parts.push(slot(
+    Rich::new().add(&clock, c.text_disabled).label(size),
+    clock_w,
+  ));
+  // Grain for the chick: dots that brighten and fade one after another.
+  let mut grain = Rich::new();
+  for n in 0..3 {
+    let k = motion::grain(t, n);
+    let color = mix(mix(p.sand, c.background, 0.75), p.sand, k);
+    grain = grain.add(if n == 0 { "•" } else { " •" }, color);
+  }
+  parts.push(grain.label(size));
+  let mut row = ui::row(12.0, WORKING_SLOT_HEIGHT, parts);
+  ui::set_flex(&mut row, 0.0);
+  indented(row)
 }
 
 /// The body, width and side of the open popover, if one is open.
@@ -4008,95 +4256,102 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
         .label(13.0),
     );
   }
-  // Show at most this many rows around the highlighted one.
-  let max_rows = ((app.size.y - 300.0) / 32.0).clamp(3.0, 14.0) as usize;
-  let start = picker
-    .selected
-    .saturating_sub(max_rows / 2)
-    .min(m.models.len().saturating_sub(max_rows));
-  for (i, info) in m.models.iter().enumerate().skip(start).take(max_rows) {
-    let marker = if info.current {
-      ui::icon(Icon::Check, 14.0, c.success)
-    } else {
-      ui::label(" ", 13.0, c.text)
-    };
-    let mut pieces = vec![
-      (8.0, marker),
-      (
-        28.0,
-        ui::label_in(
-          &ui::fit(&info.id, FontFace::SansBold, 14.0, inner * 0.36 - 22.0),
-          14.0,
-          c.text,
-          Some("bold"),
-        ),
-      ),
-    ];
-    // Whether it sees images.
-    match info.vision {
-      Some(true) => {
-        pieces.push((inner * 0.40 - 24.0, ui::icon(Icon::Eye, 14.0, p_lav())))
+  let mut search = Widget::text_area(MODELS_SEARCH_ID);
+  if let Widget::TextArea {
+    placeholder,
+    max_lines,
+    style,
+    value,
+    ..
+  } = &mut search
+  {
+    *placeholder = "Type to find a model: name, family, tier".into();
+    *max_lines = 1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 7.0;
+    *value = picker.query.clone();
+  }
+  children.push(search);
+  let rows = m.picker_rows();
+  let mut lines = Vec::new();
+  for r in &rows {
+    match r {
+      PickRow::Family(f) => lines.push(model_family_heading(f, theme)),
+      PickRow::Model(i) => {
+        let info = &m.models[*i];
+        lines.push(model_row(
+          app,
+          info,
+          *i,
+          *i == picker.selected,
+          any_context,
+          inner,
+        ));
       }
-      Some(false) => pieces.push((
-        inner * 0.40 - 24.0,
-        ui::icon(Icon::EyeOff, 14.0, c.text_disabled),
-      )),
-      None => {}
     }
-    if info.tier.is_some() {
-      pieces.push((
-        inner * 0.40,
-        Rich::new()
-          .icon(Icon::Sparkles, tier_color(info.tier))
-          .add(tier_name(info.tier), tier_color(info.tier))
-          .label(12.5),
-      ));
-    }
-    // With windows to show, the levels and the price make room for them.
-    let (levels_x, price_x) = if any_context {
-      (0.54, 0.79)
-    } else {
-      (0.56, 0.84)
-    };
-    let levels =
-      info
-        .levels
-        .iter()
-        .enumerate()
-        .fold(Rich::new(), |r, (i, l)| {
-          let r = if i > 0 { r.add(" ", c.text) } else { r };
-          r.add(level_short(*l), effort_color(*l))
-        });
-    if !levels.is_empty() {
-      pieces.push((inner * levels_x, levels.label(12.5)));
-    }
-    if let Some(n) = info.context {
-      pieces.push((
-        inner * 0.93,
-        ui::label(&crate::model::short(n), 12.5, c.text_disabled),
-      ));
-    }
-    if let Some(price) = info.price {
-      pieces.push((
-        inner * price_x,
-        ui::label(
-          &format!("${} / ${}", trim(price.input), trim(price.output)),
-          12.5,
+  }
+  if rows.is_empty() && !m.models.is_empty() {
+    lines.push(
+      Rich::new()
+        .icon(Icon::Search, c.text_disabled)
+        .add(
+          &format!("No model matches “{}”.", picker.query),
           c.text_secondary,
-        ),
-      ));
-    }
-    let action = format!("pick:{i}");
-    let mut row = ui::clickable_row(
-      inner,
-      30.0,
-      pieces,
-      &action,
-      i == picker.selected,
-      theme,
+        )
+        .label(13.0),
     );
-    ui::ease_hover_row(&mut row, app.hover(&action));
-    children.push(row);
+  }
+  // The list takes the height the window has (the rest of the card is
+  // about 190 high), and scrolls.
+  let content = model_list_height(&rows);
+  let room = (app.size.y - 90.0 - MODEL_CARD_REST).max(3.0 * MODEL_ROW_STEP);
+  let mut list = ui::column(MODEL_LIST_GAP, lines);
+  if let Widget::Container {
+    height,
+    scrollable,
+    id,
+    ..
+  } = &mut list
+  {
+    *height = Some(content.min(room).max(MODEL_ROW_STEP));
+    *scrollable = true;
+    *id = Some(MODEL_LIST_ID.into());
+  }
+  children.push(list);
+  let shown = m.picker_order().len();
+  let hidden = m.picker_hidden();
+  let mut foot = Rich::new();
+  if content > room {
+    let off = app
+      .interaction
+      .scroll_offsets
+      .get(MODEL_LIST_ID)
+      .map_or(0.0, |o| o.y);
+    let below = model_rows_below(&rows, off + room);
+    if below > 0 {
+      foot = foot
+        .icon(Icon::ChevronDown, c.text_disabled)
+        .add(&format!("{below} more below · ",), c.text_secondary);
+    }
+    foot = foot.add(
+      &format!("{shown} models · scroll, or type to narrow them"),
+      c.text_disabled,
+    );
+  }
+  if hidden > 0 {
+    if !foot.is_empty() {
+      foot = foot.add("  ·  ", c.text_disabled);
+    }
+    foot = foot.add(
+      &format!(
+        "{hidden} model{} for embeddings not shown",
+        if hidden == 1 { "" } else { "s" }
+      ),
+      c.text_disabled,
+    );
+  }
+  if !foot.is_empty() {
+    children.push(foot.label(12.0));
   }
   if let Some(info) = m.models.get(picker.selected)
     && !info.levels.is_empty()
@@ -4117,6 +4372,162 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
     ));
   }
   ui::column(6.0, children)
+}
+
+/// The id of the model picker's search field.
+pub const MODELS_SEARCH_ID: &str = "model-search";
+/// The id of the model picker's scrolling list.
+pub const MODEL_LIST_ID: &str = "model-list";
+/// A model's line and the gap after it; a family's heading.
+pub const MODEL_ROW: f32 = 30.0;
+pub const MODEL_LIST_GAP: f32 = 2.0;
+pub const MODEL_ROW_STEP: f32 = MODEL_ROW + MODEL_LIST_GAP;
+pub const MODEL_HEADING: f32 = 22.0;
+/// The model card without its list: title, search, effort, notes.
+const MODEL_CARD_REST: f32 = 200.0;
+
+/// The height of the picker's list with all of `rows`.
+pub fn model_list_height(rows: &[PickRow]) -> f32 {
+  rows
+    .iter()
+    .map(|r| match r {
+      PickRow::Family(_) => MODEL_HEADING + MODEL_LIST_GAP,
+      PickRow::Model(_) => MODEL_ROW_STEP,
+    })
+    .sum::<f32>()
+    - MODEL_LIST_GAP
+}
+
+/// Where the line of model `i` starts and ends in the picker's list.
+pub fn model_row_span(rows: &[PickRow], i: usize) -> Option<(f32, f32)> {
+  let mut y = 0.0;
+  for r in rows {
+    match r {
+      PickRow::Family(_) => y += MODEL_HEADING + MODEL_LIST_GAP,
+      PickRow::Model(j) if *j == i => return Some((y, y + MODEL_ROW)),
+      PickRow::Model(_) => y += MODEL_ROW_STEP,
+    }
+  }
+  None
+}
+
+/// How many models start below `bottom` in the list.
+fn model_rows_below(rows: &[PickRow], bottom: f32) -> usize {
+  let mut y = 0.0;
+  let mut n = 0;
+  for r in rows {
+    match r {
+      PickRow::Family(_) => y += MODEL_HEADING + MODEL_LIST_GAP,
+      PickRow::Model(_) => {
+        if y + MODEL_ROW > bottom + 1.0 {
+          n += 1;
+        }
+        y += MODEL_ROW_STEP;
+      }
+    }
+  }
+  n
+}
+
+/// A family's heading in the model picker.
+fn model_family_heading(family: &str, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let l = ui::label_in(
+    &format!("  {}", family.to_uppercase()),
+    11.0,
+    c.text_disabled,
+    Some("bold"),
+  );
+  ui::row(0.0, MODEL_HEADING, vec![l])
+}
+
+/// One model in the picker: whether it is in use, its name, whether it
+/// sees images, its tier, effort levels, price and window.
+fn model_row(
+  app: &App,
+  info: &chook_protocol::ModelInfo,
+  i: usize,
+  selected: bool,
+  any_context: bool,
+  inner: f32,
+) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let marker = if info.current {
+    ui::icon(Icon::Check, 14.0, c.success)
+  } else {
+    ui::label(" ", 13.0, c.text)
+  };
+  let mut pieces = vec![
+    (8.0, marker),
+    (
+      28.0,
+      ui::label_in(
+        &ui::fit(&info.id, FontFace::SansBold, 14.0, inner * 0.36 - 22.0),
+        14.0,
+        c.text,
+        Some("bold"),
+      ),
+    ),
+  ];
+  // Whether it sees images.
+  match info.vision {
+    Some(true) => {
+      pieces.push((inner * 0.40 - 24.0, ui::icon(Icon::Eye, 14.0, p_lav())))
+    }
+    Some(false) => pieces.push((
+      inner * 0.40 - 24.0,
+      ui::icon(Icon::EyeOff, 14.0, c.text_disabled),
+    )),
+    None => {}
+  }
+  if info.tier.is_some() {
+    pieces.push((
+      inner * 0.40,
+      Rich::new()
+        .icon(Icon::Sparkles, tier_color(info.tier))
+        .add(tier_name(info.tier), tier_color(info.tier))
+        .label(12.5),
+    ));
+  }
+  // With windows to show, the levels and the price make room for them.
+  let (levels_x, price_x) = if any_context {
+    (0.54, 0.79)
+  } else {
+    (0.56, 0.84)
+  };
+  let levels = info
+    .levels
+    .iter()
+    .enumerate()
+    .fold(Rich::new(), |r, (i, l)| {
+      let r = if i > 0 { r.add(" ", c.text) } else { r };
+      r.add(level_short(*l), effort_color(*l))
+    });
+  if !levels.is_empty() {
+    pieces.push((inner * levels_x, levels.label(12.5)));
+  }
+  if let Some(n) = info.context {
+    pieces.push((
+      inner * 0.93,
+      ui::label(&crate::model::short(n), 12.5, c.text_disabled),
+    ));
+  }
+  if let Some(price) = info.price {
+    pieces.push((
+      inner * price_x,
+      ui::label(
+        &format!("${} / ${}", trim(price.input), trim(price.output)),
+        12.5,
+        c.text_secondary,
+      ),
+    ));
+  }
+  let action = format!("pick:{i}");
+  let mut row =
+    ui::clickable_row(inner, MODEL_ROW, pieces, &action, selected, theme);
+  ui::ease_hover_row(&mut row, app.hover(&action));
+  row
 }
 
 /// The effort meter of the model in use: click or drag along it, or the
@@ -4180,6 +4591,46 @@ pub fn mode_popover(app: &App, inner: f32) -> Widget {
       ui::clickable_row(inner, 32.0, pieces, &action, i == *selected, theme);
     ui::ease_hover_row(&mut row, app.hover(&action));
     children.push(row);
+  }
+  // The mode in use, for new sessions too.
+  if let Some(now) = now {
+    match m.default_mode {
+      Some(d) if d == now => children.push(
+        Rich::new()
+          .icon(Icon::Check, c.text_disabled)
+          .add(
+            &format!(
+              "{} is also the mode new sessions start in",
+              mode_name(now)
+            ),
+            c.text_disabled,
+          )
+          .label(12.0),
+      ),
+      _ => {
+        let mut b = ui::icon_button(
+          Icon::Star,
+          &format!("Use {} for new sessions too", mode_name(now)),
+          "mode-default",
+          Look::Normal,
+          theme,
+        );
+        ui::ease_hover(&mut b, app.hover("mode-default"));
+        children.push(ui::row(0.0, 34.0, vec![b]));
+        if now == chook_protocol::Mode::Yolo {
+          children.push(
+            Rich::new()
+              .icon(Icon::TriangleAlert, c.warning)
+              .add(
+                "New sessions would run everything without asking; deny \
+                 rules and the sandbox still hold.",
+                c.text_secondary,
+              )
+              .label(12.0),
+          );
+        }
+      }
+    }
   }
   ui::column(4.0, children)
 }

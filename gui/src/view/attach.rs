@@ -317,11 +317,19 @@ pub fn composer_tools(app: &App) -> Vec<Widget> {
     if !show {
       continue;
     }
-    let mut b = ui::icon_button(icon, "", action, Look::Flat, theme);
+    // As high as the field on one line and the Send button: their icons
+    // sit on the field's middle, and on its last line when it grows (the
+    // row lines them up at the bottom).
+    let label = ui::with_icon(icon, "");
+    let mut b = ui::button_sized(
+      &label,
+      action,
+      Look::Flat,
+      theme,
+      36.0,
+      crate::view::MORPH_H,
+    );
     ui::ease_hover(&mut b, app.hover(action));
-    if let Widget::Button { bounds, .. } = &mut b {
-      bounds.height = 40.0;
-    }
     out.push(b);
   }
   out

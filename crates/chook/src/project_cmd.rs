@@ -222,6 +222,8 @@ pub struct SessionFolders {
   pub resume: Option<String>,
   /// This session was restarted with other folders.
   pub restarted: bool,
+  /// The mode the session had before a restart: it keeps it.
+  pub mode: Option<chook_core::permissions::Mode>,
 }
 
 /// The folders of the session the command line asks for: a restart's,
@@ -230,6 +232,10 @@ pub struct SessionFolders {
 pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
   let guard = Guard::system();
   let restart = chook_core::relaunch::restart_state().transpose()?;
+  let mode = restart
+    .as_ref()
+    .and_then(|r| r.mode.as_deref())
+    .and_then(|m| crate::settings::parse_mode(m).ok());
   if let Some(r) = &restart
     && let Some(folders) = r.checked(&guard)?
   {
@@ -242,6 +248,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
       project,
       resume: r.resume.clone(),
       restarted: true,
+      mode,
     });
   }
   let (resume, restarted) = match restart {
@@ -275,6 +282,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
     project,
     resume,
     restarted,
+    mode,
   })
 }
 

@@ -1181,6 +1181,10 @@ fn start_tools(
   let user_path = config::config_path();
   let mut flags = cli.settings_flags();
   flags.default_mode = session.project.as_ref().and_then(|p| p.mode);
+  // A restart keeps the mode the session was in, as `--mode` would.
+  if flags.mode.is_none() {
+    flags.mode = session.mode;
+  }
   let settings = settings::resolve_folders(
     file,
     user_path.as_deref(),

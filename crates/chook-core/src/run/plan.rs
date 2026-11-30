@@ -38,10 +38,11 @@ pub const FORWARD_MAX: u64 = 8 * 1024 * 1024;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
-  /// No network at all (the default).
-  #[default]
+  /// No network at all.
   None,
-  /// TCP only to the provider's ports, like the session.
+  /// TCP only to HTTPS (443), DNS and the provider's and the proxy's
+  /// ports, like the session (the default).
+  #[default]
   Provider,
   /// Not restricted.
   Any,
@@ -158,6 +159,10 @@ pub struct Inputs {
   pub network: Network,
   /// The provider's TCP ports, for `network = "provider"`.
   pub provider_ports: Vec<u16>,
+  /// Commands may be given more network than `network`, one at a time
+  /// (`network_commands`, or a yes after a command failed without it):
+  /// where the runner can hold each command to its own network (Linux).
+  pub per_command: bool,
   pub shell: Shell,
   /// Keep the repositories' `.git` folders read only.
   pub protect_git: bool,
@@ -427,6 +432,30 @@ fn project_grants(root: &Path, protected: &[PathBuf]) -> (Vec<PathBuf>, bool) {
   (out, true)
 }
 
+/// The TCP ports of `network = "provider"` for commands: HTTPS (443),
+/// and the session's own (the provider's, DNS, a proxy's).
+pub fn https_ports(provider_ports: &[u16]) -> Vec<u16> {
+  let mut ports = vec![443];
+  for p in provider_ports {
+    if !ports.contains(p) {
+      ports.push(*p);
+    }
+  }
+  if !ports.contains(&53) {
+    ports.push(53);
+  }
+  ports
+}
+
+/// What the runner makes of a network setting.
+pub fn net_setup(network: Network, provider_ports: &[u16]) -> NetSetup {
+  match network {
+    Network::None => NetSetup::None,
+    Network::Provider => NetSetup::Ports(https_ports(provider_ports)),
+    Network::Any => NetSetup::Any,
+  }
+}
+
 /// The runner's setup for `inputs`.
 pub fn setup(inputs: &Inputs) -> Setup {
   let home = inputs.home.as_deref();
@@ -452,11 +481,15 @@ pub fn setup(inputs: &Inputs) -> Setup {
   let mut read_write = Vec::new();
   let mut exec = Vec::new();
   let mut read_only_inside = Vec::new();
+  let mut git_dirs = Vec::new();
   for (folder, writable) in inputs.all_folders() {
     if writable {
       read_write.extend(project_grants(&folder, &inputs.protected).0);
       if inputs.protect_git {
-        read_only_inside.extend(git_dirs(&folder));
+        for git in repositories(&folder) {
+          read_only_inside.extend(git_protected(&git));
+          git_dirs.push(git);
+        }
       }
     } else {
       // A read-only folder: its programs may run, nothing changes.
@@ -511,13 +544,14 @@ pub fn setup(inputs: &Inputs) -> Setup {
   cwd_roots.extend(inputs.extra_write.iter().cloned());
   cwd_roots.extend(inputs.extra_read.iter().cloned());
   cwd_roots.extend(inputs.run_write.iter().cloned());
-  let network = match inputs.network {
-    Network::None => NetSetup::None,
-    Network::Provider => NetSetup::Ports(inputs.provider_ports.clone()),
-    Network::Any => NetSetup::Any,
-  };
+  let network = net_setup(inputs.network, &inputs.provider_ports);
+  let max_network = (inputs.per_command && inputs.network != Network::Any)
+    .then_some(NetSetup::Any);
   Setup {
     read_only_inside,
+    git_dirs,
+    max_network,
+    proxy_env: proxy_environment(std::env::vars_os()),
     shell: inputs.shell.argv(),
     env: environment(inputs),
     cwd_roots,
@@ -534,9 +568,65 @@ pub fn setup(inputs: &Inputs) -> Setup {
   }
 }
 
+/// What of a repository's `.git` stays read only for commands: what git
+/// runs programs from or takes settings from, so that a command cannot
+/// leave something there that git would run later outside the sandbox,
+/// when the user (or chook's merge of a helper) runs git:
+///
+/// - `hooks/`: the hooks themselves.
+/// - `config` (and `config.worktree`): `core.hooksPath`, `core.fsmonitor`,
+///   `core.sshCommand`, aliases, the filter, diff and merge drivers that
+///   `.gitattributes` may name, credential helpers, `include.path`.
+/// - `info/`: `info/attributes`, which names drivers like
+///   `.gitattributes` does (they are only defined in a config, which
+///   stays read only, so this is a second fence), and `info/exclude`.
+/// - `commondir` where it exists (a linked worktree's pointer to the
+///   repository whose config applies). One a command creates is taken
+///   out again by the runner (see `runner`).
+/// - The same in the repositories of submodules (`modules/*`, nested)
+///   and of linked worktrees (`worktrees/*`).
+///
+/// Everything else (objects, refs, the index, `HEAD`, logs, the stash)
+/// can be changed: commands can commit, check out, stash and merge. The
+/// `hooks` and `info` folders are created (empty) when missing, as `git
+/// init` does, so that they can be made read only.
+pub fn git_protected(git: &Path) -> Vec<PathBuf> {
+  let mut out = Vec::new();
+  for dir in ["hooks", "info"] {
+    let p = git.join(dir);
+    if !p.exists() {
+      let _ = std::fs::create_dir(&p);
+    }
+  }
+  fn add(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    for name in ["hooks", "info", "config", "config.worktree", "commondir"] {
+      let p = dir.join(name);
+      if p.exists() {
+        out.push(p);
+      }
+    }
+    if depth > 4 {
+      return;
+    }
+    for sub in ["modules", "worktrees"] {
+      let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+        continue;
+      };
+      for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+          add(&p, out, depth + 1);
+        }
+      }
+    }
+  }
+  add(git, &mut out, 0);
+  out
+}
+
 /// The `.git` folders of the project: its own, and those of the folders
 /// in it (a project of several repositories).
-fn git_dirs(root: &Path) -> Vec<PathBuf> {
+pub fn repositories(root: &Path) -> Vec<PathBuf> {
   let mut out = Vec::new();
   let mut candidates = vec![root.to_path_buf()];
   if let Ok(entries) = std::fs::read_dir(root) {
@@ -550,6 +640,17 @@ fn git_dirs(root: &Path) -> Vec<PathBuf> {
     }
   }
   out
+}
+
+/// The proxy variables of chook's own environment (none whose name
+/// looks like a secret), for commands with the network on.
+pub fn proxy_environment(
+  vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+  vars
+    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+    .filter(|(k, _)| ENV_PROXY.contains(&k.as_str()) && !secret_name(k))
+    .collect()
 }
 
 /// The commands' environment (see the module docs).
@@ -637,7 +738,7 @@ fn environment_from(
     }
   }
   if inputs.network == Network::None {
-    set(&mut env, "CARGO_NET_OFFLINE", "true".to_string());
+    set(&mut env, super::wire::CARGO_OFFLINE, "true".to_string());
   }
   for entry in &inputs.env {
     match entry.split_once('=') {
@@ -690,6 +791,7 @@ mod tests {
   fn the_environment_keeps_no_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let mut i = inputs(dir.path());
+    i.network = Network::None;
     i.env = vec!["MY_FLAG".into(), "EXTRA=1".into()];
     let vars = [
       ("PATH", "/usr/bin"),
@@ -706,6 +808,16 @@ mod tests {
       ("CARGO_TARGET_DIR", "/elsewhere"),
     ]
     .map(|(k, v)| (k.into(), v.into()));
+    let online = environment_from(
+      &Inputs {
+        network: Network::Provider,
+        ..i.clone()
+      },
+      vars.clone().into_iter(),
+    );
+    // The network is on (the default): the proxy, and cargo online.
+    assert!(online.iter().any(|(k, _)| k == "HTTPS_PROXY"));
+    assert!(!online.iter().any(|(k, _)| k == "CARGO_NET_OFFLINE"));
     let env = environment_from(&i, vars.into_iter());
     let get =
       |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -737,6 +849,63 @@ mod tests {
     assert!(check_env_entry("CHOOK_X").is_err());
     assert!(check_env_entry("A B").is_err());
     assert!(check_env_entry("RUST_LOG=debug").is_ok());
+  }
+
+  #[test]
+  fn only_what_git_runs_programs_from_stays_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let git = root.join(".git");
+    for d in ["objects", "refs/heads", "modules/lib/hooks", "worktrees/wt"] {
+      std::fs::create_dir_all(git.join(d)).unwrap();
+    }
+    for f in [
+      "config",
+      "HEAD",
+      "index",
+      "modules/lib/config",
+      "worktrees/wt/commondir",
+      "worktrees/wt/HEAD",
+    ] {
+      std::fs::write(git.join(f), "").unwrap();
+    }
+    let mut i = inputs(dir.path());
+    i.root = root.clone();
+    i.protect_git = true;
+    let s = setup(&i);
+    let ro = &s.read_only_inside;
+    for p in [
+      "hooks",
+      "info",
+      "config",
+      "modules/lib/hooks",
+      "modules/lib/config",
+      "worktrees/wt/commondir",
+    ] {
+      assert!(ro.contains(&git.join(p)), "{p} not read only: {ro:?}");
+    }
+    for p in ["objects", "refs", "HEAD", "index", "worktrees/wt/HEAD"] {
+      assert!(
+        !ro.iter().any(|r| git.join(p).starts_with(r)),
+        "{p} read only: {ro:?}"
+      );
+    }
+    // The missing hooks and info folders were made, as git init does.
+    assert!(git.join("hooks").is_dir() && git.join("info").is_dir());
+    assert_eq!(s.git_dirs, std::slice::from_ref(&git));
+    // Commands may be given more network one at a time.
+    assert_eq!(s.max_network, None);
+    i.per_command = true;
+    i.network = Network::None;
+    assert_eq!(setup(&i).max_network, Some(NetSetup::Any));
+    assert_eq!(setup(&i).network, NetSetup::None);
+  }
+
+  #[test]
+  fn https_is_port_443_dns_and_the_sessions_ports() {
+    assert_eq!(https_ports(&[443, 53]), [443, 53]);
+    assert_eq!(https_ports(&[8080, 53, 3128]), [443, 8080, 53, 3128]);
+    assert_eq!(https_ports(&[]), [443, 53]);
   }
 
   #[test]

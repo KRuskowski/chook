@@ -243,7 +243,7 @@ chook config logout work
 chook config use-ant                 # Claude through your `ant auth login`
 ```
 
-`config login` reads the key from stdin (never from the command line), tries it like `chook --login` and keeps it only when the provider accepts it. The settings it changes: `default`, `effort`, `permissions.mode`, `helpers.orchestrate`, `max_agents`, `memory.enabled`, `memory.embeddings`, `web.enabled`, `web.search`, `web.searxng_url`, `context.auto_compact`, `context.threshold`, `context.history`, `updates.check`, `updates.apply`, and a provider's `model`, `url` and `auth`.
+`config login` reads the key from stdin (never from the command line), tries it like `chook --login` and keeps it only when the provider accepts it. The settings it changes: `default`, `effort`, `permissions.mode`, `helpers.orchestrate`, `max_agents`, `memory.enabled`, `memory.embeddings`, `web.enabled`, `web.search`, `web.searxng_url`, `context.auto_compact`, `context.threshold`, `context.history`, `updates.check`, `updates.apply`, the commands' `run.enabled`, `run.network`, `run.network_commands` (a list: `'["git clone*", "npm install*"]'`, or one entry per line), `run.protect_git`, `run.timeout`, `run.max_timeout` and `run.background`, and a provider's `model`, `url` and `auth`.
 
 ## Hooks, custom commands and skills
 

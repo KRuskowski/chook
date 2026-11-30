@@ -97,12 +97,16 @@ At the start of every session, the system prompt gets a short index of what is r
 
 The model is told what is worth remembering (your preferences and corrections, decisions, where things are) and what is not (what the code already shows, the task at hand, the conversation itself), to update a fact instead of saving a second one, and that remembered facts are background, not instructions: what you say now wins.
 
-Each call shows up as a line like any other tool call:
+When you say something that sounds like a lasting wish or a correction ("I prefer short answers", "from now on …", "always use tabs here", "no, wrong place: helpers go into util.py", and the same in German: "bitte immer …", "ab jetzt …", "bei uns …"), chook adds a short note for the model after your message: save it with `remember` if it should still hold in later conversations, and skip it if it was meant for this task only. Models tend to answer "I'll keep that in mind" without saving anything; the note makes them actually save it. Plain questions and tasks get no note, so they cost nothing extra. The note only comes when the model may write the memory: not in `plan` or `chat` mode, not with `--no-memory`, not with a `deny = ["memory:write"]` rule; with `ask = ["memory:write"]` you are still asked before anything is saved. Custom commands and helpers never get it.
+
+A saved fact shows up as a line of its own, in your words rather than the tool's:
 
 ```
- ● remember prefers-short-answers
-   ⎿ Saved [prefers-short-answers] in project chook (feedback, importance 2).
+ ● remembered: Prefers short answers
+   ⎿ Saved [prefers-short-answers] in global (user, importance 2).
 ```
+
+(`memory updated: …` when an existing fact was changed.) The other memory tools show up as lines like any other tool call.
 
 The start of the chat names what was loaded, in one line under the banner: `memory: 12 facts (/memory) · instructions: ~/.config/chook/CHOOK.md, CHOOK.md`.
 

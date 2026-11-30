@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::sys;
-use super::wire::{MAX_INPUT, MAX_STDOUT, Message, Request, Setup};
+use super::wire::{MAX_INPUT, MAX_STDOUT, Message, NetSetup, Request, Setup};
 
 /// The hidden first argument that turns chook into the runner.
 pub const ARG: &str = "__runner";
@@ -66,6 +66,11 @@ struct Runner {
   out: Out,
   setup: Setup,
   confined: sys::Confined,
+  /// The most network one command may get.
+  max_network: NetSetup,
+  /// The repositories' `.git` folders that had no `commondir` when the
+  /// runner started (see [`Runner::guard_git`]).
+  git_watch: Vec<std::path::PathBuf>,
   cmds: Mutex<HashMap<u64, Cmd>>,
 }
 
@@ -104,11 +109,27 @@ pub fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
+  let max_network = report
+    .max_network
+    .clone()
+    .unwrap_or_else(|| setup.network.clone());
+  let git_watch = if report.git_gap().is_none() {
+    setup
+      .git_dirs
+      .iter()
+      .filter(|g| !g.join("commondir").exists())
+      .cloned()
+      .collect()
+  } else {
+    Vec::new()
+  };
   send(&out, &Message::Ready { report });
   let runner = Arc::new(Runner {
     out,
     setup,
     confined,
+    max_network,
+    git_watch,
     cmds: Mutex::new(HashMap::new()),
   });
   {
@@ -132,7 +153,8 @@ pub fn main() -> ExitCode {
         timeout_ms,
         input,
         split,
-      }) => runner.start(id, &command, &cwd, timeout_ms, input, split),
+        network,
+      }) => runner.start(id, &command, &cwd, timeout_ms, input, split, network),
       Ok(Request::Stop { id }) => runner.stop(id),
       Ok(Request::Shutdown) => break,
       Err(e) => send(
@@ -154,6 +176,7 @@ pub fn main() -> ExitCode {
 impl Runner {
   /// Starts a command. Runs on the main thread, which lives as long as the
   /// runner: on Linux the commands die with the thread that started them.
+  #[allow(clippy::too_many_arguments)]
   fn start(
     self: &Arc<Self>,
     id: u64,
@@ -162,6 +185,7 @@ impl Runner {
     timeout_ms: Option<u64>,
     input: Option<String>,
     split: bool,
+    network: Option<NetSetup>,
   ) {
     let failed = |message: String| {
       send(&self.out, &Message::Failed { id, message });
@@ -190,8 +214,30 @@ impl Runner {
       drop(cmds);
       return failed(format!("command {id} exists already"));
     }
+    // Its network, and the environment that goes with it.
+    let net = network.unwrap_or_else(|| self.setup.network.clone());
+    if !net.within(&self.max_network) {
+      drop(cmds);
+      return failed(format!(
+        "this system cannot give one command more network than the others \
+         ({} asked, {} at most)",
+        net.describe(),
+        self.max_network.describe()
+      ));
+    }
+    let own;
+    let setup = if net == self.setup.network {
+      &self.setup
+    } else {
+      own = Setup {
+        env: self.setup.env_for(&net),
+        network: net,
+        ..self.setup.clone()
+      };
+      &own
+    };
     let spawned = self.confined.spawn(
-      &self.setup,
+      setup,
       command,
       cwd,
       input.as_deref().map(str::as_bytes),
@@ -352,7 +398,46 @@ impl Runner {
       c.proc.kill();
     }
     self.confined.sweep(&live);
+    for note in self.guard_git() {
+      self.note(id, &note);
+    }
     self.report(&mut cmds, id);
+  }
+
+  /// Takes out a `commondir` a command created in a repository's `.git`:
+  /// git would take the repository's settings (and hooks) from the folder
+  /// it names, which a command can fill. Returns what was done, for the
+  /// command's output.
+  fn guard_git(&self) -> Vec<String> {
+    let mut notes = Vec::new();
+    for git in &self.git_watch {
+      let planted = git.join("commondir");
+      if std::fs::symlink_metadata(&planted).is_err() {
+        continue;
+      }
+      let done = match std::fs::remove_file(&planted) {
+        Ok(()) => "removed it".to_string(),
+        Err(e) => format!("could not remove it ({e}); delete it yourself"),
+      };
+      notes.push(format!(
+        "[chook: a command created {}, which would make git read its \
+         settings and hooks from elsewhere; chook {done}]",
+        planted.display()
+      ));
+    }
+    notes
+  }
+
+  /// Adds `text` as a line of command `id`'s output.
+  fn note(&self, id: u64, text: &str) {
+    send(
+      &self.out,
+      &Message::Output {
+        id,
+        data: format!("\n{text}\n"),
+        skipped: 0,
+      },
+    );
   }
 
   /// Sends `Exited` once the command ended and its output is in.
@@ -394,10 +479,21 @@ impl Runner {
   /// Kills commands at their time limit and after a stop's grace, and
   /// reports those whose output did not finish coming.
   fn watchdog(&self) {
+    let mut ticks: u32 = 0;
     loop {
       std::thread::sleep(TICK);
+      ticks = ticks.wrapping_add(1);
       let mut cmds = self.cmds.lock().expect("commands");
       let now = Instant::now();
+      // About once a second, while commands run (a background one).
+      if ticks.is_multiple_of(20) && !cmds.is_empty() {
+        let notes = self.guard_git();
+        for note in &notes {
+          for id in cmds.keys() {
+            self.note(*id, note);
+          }
+        }
+      }
       let ids: Vec<u64> = cmds.keys().copied().collect();
       for id in ids {
         let Some(c) = cmds.get_mut(&id) else { continue };

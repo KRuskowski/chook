@@ -70,6 +70,7 @@ chook-gui starts chook in the project folder you choose and talks to it in the b
 - [docs/scripting.md](docs/scripting.md): JSON output, exit codes and limits for scripts and CI
 - [docs/windows.md](docs/windows.md): what differs on Windows
 - [docs/updates.md](docs/updates.md): how chook tells you about new versions, what it sends, and the plans for updating
+- [docs/evals.md](docs/evals.md): measuring with real models whether they use the memory and helpers where it helps
 - [docs/themes.md](docs/themes.md), [docs/effort.md](docs/effort.md), [docs/architecture.md](docs/architecture.md)
 - [CHANGELOG.md](CHANGELOG.md)
 
