@@ -592,6 +592,13 @@ async fn compact_summarizes_with_the_model_and_archives_what_it_left_out() {
     .content
     .push_str(" (the staging port is 5433)");
   let settings = Settings::default();
+  let counts = std::sync::Mutex::new(Vec::new());
+  let counted = |t: &crate::chat::Turn| {
+    counts
+      .lock()
+      .unwrap()
+      .push((t.prompt_tokens, t.completion_tokens));
+  };
   let job = Job {
     reason: CompactReason::Manual,
     focus: Some("the q files".into()),
@@ -603,6 +610,7 @@ async fn compact_summarizes_with_the_model_and_archives_what_it_left_out() {
     archive: Some(&archive),
     scale: 1.0,
     started: &|| {},
+    counted: Some(&counted),
   };
   let before = conversation_tokens(&conv, "mock-model");
   let o =
@@ -626,6 +634,8 @@ async fn compact_summarizes_with_the_model_and_archives_what_it_left_out() {
   // summarized, the focus; nothing of what is kept.
   let bodies = seen.lock().unwrap().clone();
   assert_eq!(bodies.len(), 1);
+  // Its tokens were counted as soon as it ended.
+  assert_eq!(*counts.lock().unwrap(), vec![(Some(900), Some(60))]);
   assert_eq!(bodies[0]["model"], "mock-cheap");
   assert!(bodies[0].get("tools").is_none());
   let prompt = bodies[0]["messages"][1]["content"].as_str().unwrap();
@@ -697,6 +707,7 @@ async fn automatic_compaction_cuts_outputs_down_before_it_summarizes() {
     archive: None,
     scale: 1.0,
     started: &|| {},
+    counted: None,
   };
   let o =
     compact::compact(&job, &mut conv, &client(&url), &Interrupt::default())
@@ -1566,6 +1577,7 @@ async fn a_summary_keeps_the_task_list_and_later_requests_carry_it() {
     archive: None,
     scale: 1.0,
     started: &|| {},
+    counted: None,
   };
   let o =
     compact::compact(&job, &mut conv, &client(&url), &Interrupt::default())

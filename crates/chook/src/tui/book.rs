@@ -37,9 +37,12 @@ pub struct Helper {
   pub activity: String,
   /// A silly verb for its current request (stays for the request).
   pub verb: &'static str,
-  /// Prompt plus completion tokens of its finished turns.
+  /// Prompt plus completion tokens of its turns so far, the running one
+  /// up to its last request.
   pub tokens: u64,
   pub cost: Option<f64>,
+  /// Tokens and cost of its finished turns.
+  finished: (u64, Option<f64>),
   pub started: Instant,
   /// When it reached a final state.
   pub ended: Option<Instant>,
@@ -73,6 +76,7 @@ impl Helper {
       verb: verb_for(workspace, 0),
       tokens: 0,
       cost: None,
+      finished: (0, None),
       started: now,
       ended: None,
       asking: None,
@@ -399,13 +403,15 @@ impl Book {
           h.asked = false;
         }
       }
-      Event::TurnFinished(s) => {
-        let u = &s.usage;
-        h.tokens +=
-          u.prompt_tokens.unwrap_or(0) + u.completion_tokens.unwrap_or(0);
-        if let Some(c) = u.cost {
-          h.cost = Some(h.cost.unwrap_or(0.0) + c);
+      // Its answer so far, after each request.
+      Event::UsageUpdated(u) => {
+        if let Some(turn) = &u.turn {
+          (h.tokens, h.cost) = plus(h.finished, turn);
         }
+      }
+      Event::TurnFinished(s) => {
+        h.finished = plus(h.finished, &s.usage);
+        (h.tokens, h.cost) = h.finished;
         h.activity = "waiting for its next message".into();
       }
       _ => {}
@@ -461,6 +467,20 @@ impl Book {
   pub fn running(&self) -> usize {
     self.helpers.iter().filter(|h| h.active()).count()
   }
+}
+
+/// Tokens and cost with those of `u` added.
+fn plus(
+  (tokens, cost): (u64, Option<f64>),
+  u: &chook_protocol::Usage,
+) -> (u64, Option<f64>) {
+  let tokens =
+    tokens + u.prompt_tokens.unwrap_or(0) + u.completion_tokens.unwrap_or(0);
+  let cost = match (cost, u.cost) {
+    (Some(a), Some(b)) => Some(a + b),
+    (a, b) => a.or(b),
+  };
+  (tokens, cost)
 }
 
 #[cfg(test)]
@@ -536,6 +556,67 @@ mod tests {
     assert_eq!(h.model.as_deref(), Some("m"));
     assert_eq!(b.resolve("login").as_deref(), Some("app-login"));
     assert_eq!(b.resolve("app-login").as_deref(), Some("app-login"));
+  }
+
+  fn so_far(prompt: u64, completion: u64, cost: f64) -> Event {
+    let turn = Usage {
+      prompt_tokens: Some(prompt),
+      completion_tokens: Some(completion),
+      cost: Some(cost),
+      ..Usage::default()
+    };
+    Event::UsageUpdated(Box::new(chook_protocol::UsageUpdate {
+      source: chook_protocol::UsageSource::Answer,
+      request: Usage::default(),
+      turn: Some(turn),
+      session_cost: Some(cost),
+      helpers_cost: None,
+      context: Default::default(),
+      budget: Default::default(),
+    }))
+  }
+
+  #[test]
+  fn a_helpers_tokens_and_cost_move_with_each_request() {
+    let mut b = book_with_login();
+    b.event("login", "app-login", so_far(100, 10, 0.001));
+    let h = b.get("app-login").unwrap();
+    assert_eq!((h.tokens, h.cost), (110, Some(0.001)));
+    b.event("login", "app-login", so_far(300, 30, 0.003));
+    let h = b.get("app-login").unwrap();
+    assert_eq!((h.tokens, h.cost), (330, Some(0.003)));
+    // The end of the turn settles it, without counting it twice.
+    b.event(
+      "login",
+      "app-login",
+      Event::TurnFinished(TurnSummary {
+        outcome: TurnOutcome::Answer,
+        model: "m".into(),
+        usage: Usage {
+          prompt_tokens: Some(300),
+          completion_tokens: Some(30),
+          cost: Some(0.003),
+          ..Usage::default()
+        },
+        budget: Default::default(),
+        interrupted: false,
+        added: true,
+        nothing: false,
+        returned: None,
+        retry: false,
+        max_rounds: 30,
+        error: None,
+        limit: None,
+        summarized: false,
+      }),
+    );
+    let h = b.get("app-login").unwrap();
+    assert_eq!((h.tokens, h.cost), (330, Some(0.003)));
+    // The next turn adds to it.
+    b.event("login", "app-login", so_far(50, 5, 0.0005));
+    let h = b.get("app-login").unwrap();
+    assert_eq!(h.tokens, 385);
+    assert!((h.cost.unwrap() - 0.0035).abs() < 1e-12);
   }
 
   #[test]
