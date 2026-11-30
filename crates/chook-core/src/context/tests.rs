@@ -768,6 +768,56 @@ async fn an_archive_survives_a_reopen_and_ignores_changed_messages() {
   );
 }
 
+/// A process started while an archive is open holds a copy of its lock
+/// until it starts its program (on Unix; moments). Reopening right after
+/// a close waits for that instead of failing, while other threads (other
+/// tests, chook's own commands) start processes all the time.
+#[test]
+fn an_archive_reopens_at_once_while_processes_start() {
+  use std::sync::atomic::AtomicBool;
+  let dir = TempDir::new();
+  let path = dir.0.join("c.archive");
+  let conv = agent_conversation();
+  let stop = Arc::new(AtomicBool::new(false));
+  let exe = std::env::current_exe().unwrap();
+  let starters: Vec<_> = (0..4)
+    .map(|_| {
+      let (stop, exe) = (Arc::clone(&stop), exe.clone());
+      std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+          // Lists no test: starts and ends at once.
+          let _ = std::process::Command::new(&exe)
+            .args(["--list", "no-such-test-at-all"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        }
+      })
+    })
+    .collect();
+  let mut failed = None;
+  for i in 0..200 {
+    match Archive::open(&path, None) {
+      Ok(a) => {
+        if i == 0 {
+          a.index(&conv, &[0, 1]).unwrap();
+        }
+      }
+      Err(e) => {
+        failed = Some(format!("reopen {i}: {e:#}"));
+        break;
+      }
+    }
+  }
+  stop.store(true, Ordering::SeqCst);
+  for t in starters {
+    t.join().unwrap();
+  }
+  assert!(failed.is_none(), "{}", failed.unwrap_or_default());
+  let a = Archive::open(&path, None).unwrap();
+  assert_eq!(a.messages().unwrap(), vec![1, 2]);
+}
+
 #[test]
 fn recall_picks_relevant_passages_from_the_summarized_part_only() {
   let dir = TempDir::new();
