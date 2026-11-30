@@ -252,9 +252,12 @@ impl Server {
 
 impl Drop for Server {
   fn drop(&mut self) {
-    if self.stdin.is_some() {
-      let _ = self.send("shutdown", json!({}));
-      self.stdin = None;
+    // Never panics: it may run while a failed test unwinds, and a panic
+    // then aborts the whole test binary (on Windows with 0xc0000409,
+    // STATUS_STACK_BUFFER_OVERRUN) before any test's output is shown.
+    if let Some(mut stdin) = self.stdin.take() {
+      let msg = json!({"jsonrpc": "2.0", "id": 0, "method": "shutdown"});
+      let _ = writeln!(stdin, "{msg}").and_then(|()| stdin.flush());
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {

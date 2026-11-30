@@ -110,6 +110,8 @@ struct Server {
   child: Child,
   stdin: Option<ChildStdin>,
   lines: Receiver<Value>,
+  /// What chook wrote to stderr, for the message when it stops.
+  stderr: Arc<Mutex<String>>,
   next_id: i64,
 }
 
@@ -125,7 +127,7 @@ impl Server {
       .current_dir(project)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
-      .stderr(Stdio::null());
+      .stderr(Stdio::piped());
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);
@@ -167,6 +169,19 @@ impl Server {
       .env("CHOOK_API_KEY", "sk-test");
     let mut child = cmd.spawn().expect("start chook serve");
     let stdout = child.stdout.take().unwrap();
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let mut err = child.stderr.take().unwrap();
+    let into = Arc::clone(&stderr);
+    thread::spawn(move || {
+      let mut buf = [0u8; 4096];
+      while let Ok(n) = err.read(&mut buf) {
+        if n == 0 {
+          break;
+        }
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        into.lock().unwrap().push_str(&text);
+      }
+    });
     let (tx, rx) = channel();
     thread::spawn(move || {
       for line in BufReader::new(stdout).lines() {
@@ -182,6 +197,7 @@ impl Server {
       stdin: child.stdin.take(),
       child,
       lines: rx,
+      stderr,
       next_id: 1,
     };
     let init = server.call(
@@ -204,11 +220,26 @@ impl Server {
     id
   }
 
-  fn next(&self) -> Value {
+  fn next(&mut self) -> Value {
     match self.lines.recv_timeout(STEP) {
       Ok(v) => v,
       Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
-      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+      Err(RecvTimeoutError::Disconnected) => {
+        // How it ended and what it said, so that a failure elsewhere (CI)
+        // explains itself.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+          match self.child.try_wait() {
+            Ok(Some(status)) => break format!("{status}"),
+            _ if Instant::now() >= deadline => break "still running".into(),
+            _ => thread::sleep(Duration::from_millis(50)),
+          }
+        };
+        // Its last lines may still be on their way to the reader.
+        thread::sleep(Duration::from_millis(200));
+        let stderr = self.stderr.lock().unwrap().clone();
+        panic!("chook serve stopped ({status}); its stderr:\n{stderr}")
+      }
     }
   }
 
@@ -244,9 +275,12 @@ impl Server {
 
 impl Drop for Server {
   fn drop(&mut self) {
-    if self.stdin.is_some() {
-      let _ = self.send("shutdown", json!({}));
-      self.stdin = None;
+    // Never panics: it may run while a failed test unwinds, and a panic
+    // then aborts the whole test binary (on Windows with 0xc0000409,
+    // STATUS_STACK_BUFFER_OVERRUN) before any test's output is shown.
+    if let Some(mut stdin) = self.stdin.take() {
+      let msg = json!({"jsonrpc": "2.0", "id": 0, "method": "shutdown"});
+      let _ = writeln!(stdin, "{msg}").and_then(|()| stdin.flush());
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
