@@ -642,7 +642,7 @@ mod tests {
       6,
       None,
       &Target::Main,
-      Anim { frame: 2, ..fun },
+      Anim { frame: 6, ..fun },
     );
     assert_ne!(l, l2, "it moves");
     let spin = Anim {
