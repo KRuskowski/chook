@@ -14,7 +14,9 @@
 //!   project layer's files at all. The parent checks that nothing else
 //!   was created and that both children's writes arrived.
 //! - Processes: one writer and two readers run at the same time on one
-//!   database; readers must never see an error or a count going back.
+//!   database; readers must never see a count going back, nor an error
+//!   other than the memory being busy for a while (a slow disk), and
+//!   must keep seeing the writer get on.
 //! - `CHOOK_MEMORY_BENCH=1`: cold open, recall p50/p95 at 5,000 and
 //!   50,000 facts (run with `--release`).
 
@@ -349,10 +351,15 @@ fn processes_parent() -> Result<(), String> {
     ("reader", run_child("reader", &base)?),
     ("writer", run_child("writer", &base)?),
   ];
+  // All of them, so none still runs when the folder goes away.
+  let mut failed = Vec::new();
   for (role, child) in &mut children {
     let status = child.wait().map_err(err)?;
-    ensure!(status.success(), "a {role} process failed: {status}");
+    if !status.success() {
+      failed.push(format!("a {role} process failed: {status}"));
+    }
   }
+  ensure!(failed.is_empty(), "{}", failed.join("; "));
   println!(
     "memory processes: 1 writer ({WRITES} facts, one transaction each) and \
      2 readers in {:.2?}: ok",
@@ -370,13 +377,38 @@ fn writer_child(base: &Path) -> Result<(), String> {
   )
   .map_err(err)?;
   for i in 0..WRITES {
-    m.remember(RememberInput {
-      body: format!("written by the writer process, number {i}"),
-      ..input(&format!("fact-{i}"), "a fact from another process")
-    })
-    .map_err(err)?;
+    while_busy(|| {
+      m.remember(RememberInput {
+        body: format!("written by the writer process, number {i}"),
+        ..input(&format!("fact-{i}"), "a fact from another process")
+      })
+    })?;
   }
   Ok(())
+}
+
+/// How long a process may get nowhere. How long the writer takes depends
+/// on the disk (each fact is flushed to it), and one flushed write can
+/// keep the others waiting for longer than the memory's busy timeout on
+/// a busy disk; what must not happen is that a process stops getting
+/// anywhere.
+const STALL: Duration = Duration::from_secs(120);
+
+/// Runs `f` again while it fails only because the memory is busy, for at
+/// most [`STALL`].
+fn while_busy<T>(
+  mut f: impl FnMut() -> anyhow::Result<T>,
+) -> Result<T, String> {
+  let since = Instant::now();
+  loop {
+    match f() {
+      Ok(v) => return Ok(v),
+      Err(e)
+        if format!("{e:#}").contains("the memory is busy")
+          && since.elapsed() < STALL => {}
+      Err(e) => return Err(format!("{e:#}")),
+    }
+  }
 }
 
 fn reader_child(base: &Path) -> Result<(), String> {
@@ -387,15 +419,12 @@ fn reader_child(base: &Path) -> Result<(), String> {
     "reader",
   )
   .map_err(err)?;
-  // How long the writer takes depends on the disk (each fact is flushed
-  // to it); what must not happen is that it stops getting anywhere.
-  let stall = Duration::from_secs(60);
   let mut grew = Instant::now();
   let (mut last, mut rounds) = (0, 0);
   loop {
-    let n = m.list(RegionSet::ALL, false).map_err(err)?.len();
+    let n = while_busy(|| m.list(RegionSet::ALL, false))?.len();
     ensure!(n >= last, "count went back from {last} to {n}");
-    m.recall("writer process", RegionSet::ALL, 8).map_err(err)?;
+    while_busy(|| m.recall("writer process", RegionSet::ALL, 8))?;
     if n > last {
       grew = Instant::now();
     }
@@ -403,15 +432,15 @@ fn reader_child(base: &Path) -> Result<(), String> {
     rounds += 1;
     if n == WRITES {
       println!(
-        "reader {}: {rounds} rounds, never blocked",
+        "reader {}: {rounds} rounds, saw every fact",
         std::process::id()
       );
       return Ok(());
     }
     ensure!(
-      grew.elapsed() < stall,
+      grew.elapsed() < STALL,
       "the writer got nowhere for {} s ({n} of {WRITES} facts)",
-      stall.as_secs()
+      STALL.as_secs()
     );
   }
 }

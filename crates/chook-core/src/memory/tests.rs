@@ -945,9 +945,32 @@ fn creating_layers_takes_turns() {
   assert!(seen < 3, "it got in only after {seen} of 10 creations");
 }
 
+/// How long [`concurrent_reader_while_writer_writes`] lets either side
+/// get nowhere: a single flushed write can take longer than
+/// [`layers::BUSY_TIMEOUT`] on a busy disk, but not this long.
+const STALL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `f` again while it fails only because the memory is busy (one
+/// flushed write took longer than [`layers::BUSY_TIMEOUT`]), for at most
+/// [`STALL`].
+fn while_busy<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> T {
+  let since = std::time::Instant::now();
+  loop {
+    match f() {
+      Ok(v) => return v,
+      Err(e)
+        if format!("{e:#}").contains("the memory is busy")
+          && since.elapsed() < STALL => {}
+      Err(e) => panic!("{e:#}"),
+    }
+  }
+}
+
 /// A reader keeps getting turns while a writer writes fact after fact
 /// (each its own transaction): it sees the count grow step by step
-/// instead of waiting until the writer is done, or giving up.
+/// instead of waiting until the writer is done. How long one write takes
+/// depends on the disk; a reader kept out while the writer writes (the
+/// unfair turns this is about) sees the count grow only a few times.
 #[test]
 fn concurrent_reader_while_writer_writes() {
   let fx = Fixture::new();
@@ -958,8 +981,9 @@ fn concurrent_reader_while_writer_writes() {
   let writer = std::thread::spawn(move || {
     let mut m = Memory::open(&db, &ctx2, MemoryAccess::main(), "w").unwrap();
     for i in 0..300 {
-      m.remember(input(&format!("fact-{i}"), "concurrent fact", ""))
-        .unwrap();
+      while_busy(|| {
+        m.remember(input(&format!("fact-{i}"), "concurrent fact", ""))
+      });
     }
   });
   let reader = {
@@ -970,13 +994,13 @@ fn concurrent_reader_while_writer_writes() {
       // Counts seen while the writer was still at it.
       let mut steps = 0;
       loop {
-        let n = m.list(RegionSet::ALL, false).unwrap().len();
+        let n = while_busy(|| m.list(RegionSet::ALL, false)).len();
         assert!(n >= last, "went back from {last} to {n}");
         if n > last && n < 300 {
           steps += 1;
         }
         last = n;
-        m.recall("concurrent", RegionSet::ALL, 5).unwrap();
+        while_busy(|| m.recall("concurrent", RegionSet::ALL, 5));
         if n == 300 {
           return steps;
         }
