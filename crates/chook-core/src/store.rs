@@ -82,6 +82,10 @@ pub struct Entry {
   /// [`STEERED_MARK`] in front.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub steered: bool,
+  /// For an answer that calls tools: the model's reasoning, kept for
+  /// models that want it back while they work (gpt-oss).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reasoning: Option<String>,
 }
 
 /// Passages of the summarized part of a conversation (and of earlier
@@ -237,6 +241,7 @@ impl Entry {
       recalled: None,
       context: None,
       steered: false,
+      reasoning: None,
     }
   }
 
@@ -291,6 +296,7 @@ impl Entry {
       recalled: None,
       context: None,
       steered: false,
+      reasoning: None,
     }
   }
 
@@ -299,6 +305,14 @@ impl Entry {
   pub fn with_blocks(self, blocks: Option<serde_json::Value>) -> Entry {
     Entry {
       blocks: blocks.filter(|_| !self.interrupted),
+      ..self
+    }
+  }
+
+  /// The same answer with the reasoning that led to it (none if empty).
+  pub fn with_reasoning(self, reasoning: String) -> Entry {
+    Entry {
+      reasoning: Some(reasoning).filter(|r| !r.trim().is_empty()),
       ..self
     }
   }
@@ -351,6 +365,7 @@ impl Entry {
         self.blocks.clone()
       },
       attachments: self.attachments.clone(),
+      reasoning: self.reasoning.clone(),
       ..Message::new(&self.role, content)
     }
   }

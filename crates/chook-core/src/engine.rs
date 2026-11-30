@@ -4024,9 +4024,17 @@ impl State {
         });
       }
       let calls = turn.tool_calls;
+      let invalid = turn.invalid;
+      // gpt-oss wants the reasoning behind its calls back while it works.
+      let reasoning = if crate::models::is_gpt_oss(&model) {
+        turn.reasoning
+      } else {
+        String::new()
+      };
       self.conv.messages.push(
         Entry::tool_calls(turn.content, &model, calls.clone())
-          .with_blocks(turn.blocks),
+          .with_blocks(turn.blocks)
+          .with_reasoning(reasoning),
       );
       // Asked to sum up, the model called tools: they do not run, and it
       // is asked once more without them.
@@ -4062,6 +4070,25 @@ impl State {
       } else {
         None
       };
+      // Calls the model wrote as text that do not fit the tools are not
+      // run; the model is told what is wrong instead.
+      for (id, error) in &invalid {
+        if let Some(c) = calls.iter().find(|c| &c.id == id) {
+          self.notice(
+            NoticeKind::Warning,
+            format!(
+              "{}: not run, {}",
+              c.name,
+              error.split(". ").next().unwrap_or(error)
+            ),
+          );
+        }
+      }
+      let runnable: Vec<crate::client::ToolCall> = calls
+        .iter()
+        .filter(|c| !invalid.iter().any(|(id, _)| id == &c.id))
+        .cloned()
+        .collect();
       let conv = &mut self.conv;
       let shared = &self.shared;
       let history = self.shared.history.clone();
@@ -4071,8 +4098,9 @@ impl State {
         .as_mut()
         .filter(|a| a.mode() != Mode::Chat)
       {
+        _ if runnable.is_empty() => agent::Ran::default(),
         Some(agent) => tokio::task::block_in_place(|| {
-          agent.run_calls_with(&calls, &mut |call| {
+          agent.run_calls_with(&runnable, &mut |call| {
             if crate::tasks::is_tool(&call.name) {
               let done = crate::tasks::run(&call.arguments, &mut conv.tasks);
               if !done.failed {
@@ -4090,7 +4118,7 @@ impl State {
           })
         }),
         None => agent::Ran {
-          results: calls
+          results: runnable
             .iter()
             .map(|c| {
               (
@@ -4107,11 +4135,21 @@ impl State {
       };
       let mut files: HashMap<String, Vec<crate::attach::Attachment>> =
         ran.attachments.into_iter().collect();
-      let mut results = ran.results;
-      let repeat =
-        self.watch_loops(&mut guard, &calls, &mut results, &ran.failed);
+      let mut failed = ran.failed;
+      let mut ran_results = ran.results;
+      let mut results = Vec::with_capacity(calls.len());
+      for c in &calls {
+        if let Some((_, error)) = invalid.iter().find(|(id, _)| id == &c.id) {
+          failed.push(c.id.clone());
+          results.push((c.id.clone(), format!("Not run: {error}")));
+        } else if let Some(i) = ran_results.iter().position(|r| r.0 == c.id) {
+          results.push(ran_results.remove(i));
+        }
+      }
+      results.append(&mut ran_results);
+      let repeat = self.watch_loops(&mut guard, &calls, &mut results, &failed);
       for (id, result) in results {
-        let failed = ran.failed.contains(&id);
+        let failed = failed.contains(&id);
         let given = files.remove(&id).unwrap_or_default();
         if !given.is_empty() {
           sink.emit(Event::ToolAttachments {

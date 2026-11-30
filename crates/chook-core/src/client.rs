@@ -16,8 +16,10 @@ use serde_json::{Value, json};
 
 use crate::anthropic;
 use crate::attach::Attachment;
+use crate::callids::{self, IdRule};
 use crate::config::{Auth, Protocol, Provider};
 use crate::effort::Effort;
+use crate::textcalls::TextCalls;
 
 /// One message of a request. Assistant messages may carry the tool calls
 /// the model made; `role: "tool"` messages answer one call each.
@@ -46,6 +48,11 @@ pub struct Message {
   /// and [`crate::anthropic::convert_messages`].
   #[serde(skip)]
   pub attachments: Vec<Attachment>,
+  /// For an assistant message: the reasoning the model gave with it,
+  /// kept for models that want it back (gpt-oss, see
+  /// [`openai_messages_for`]).
+  #[serde(skip)]
+  pub reasoning: Option<String>,
 }
 
 impl Message {
@@ -58,6 +65,7 @@ impl Message {
       blocks: None,
       is_error: false,
       attachments: Vec::new(),
+      reasoning: None,
     }
   }
 }
@@ -90,10 +98,33 @@ impl Serialize for Message {
 /// the model follow the run of tool messages in a user message of their
 /// own, and the tool result says so.
 pub fn openai_messages(messages: &[Message], vision: bool) -> Vec<Value> {
+  openai_messages_for(messages, vision, false)
+}
+
+/// [`openai_messages`]; with `reasoning`, the assistant messages since
+/// the last answer without tool calls carry their reasoning as
+/// `reasoning_content`. gpt-oss expects the reasoning that led to its
+/// tool calls back while it works through them; its chat template drops
+/// that of earlier answers. Other servers may refuse the field.
+pub fn openai_messages_for(
+  messages: &[Message],
+  vision: bool,
+  reasoning: bool,
+) -> Vec<Value> {
   let mut out = Vec::with_capacity(messages.len());
   let mut images: Vec<(String, &Attachment)> = Vec::new();
+  let chain_from = messages
+    .iter()
+    .rposition(|m| m.role == "assistant" && m.tool_calls.is_none())
+    .map_or(0, |i| i + 1);
   for (i, m) in messages.iter().enumerate() {
     let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    if reasoning
+      && i >= chain_from
+      && let Some(r) = m.reasoning.as_deref().filter(|r| !r.is_empty())
+    {
+      v["reasoning_content"] = json!(r);
+    }
     if !m.attachments.is_empty() {
       if m.role == "tool" {
         let mut text = m.content.clone();
@@ -255,6 +286,14 @@ pub enum Event {
   /// A complete tool call, sent after the model has finished writing it.
   /// Calls come in the order the model numbered them.
   ToolCall(ToolCall),
+  /// A call the model wrote as text (see [`crate::textcalls`]) that
+  /// cannot run as it is: an unknown tool, arguments that are no JSON or
+  /// do not fit the schema. It is not run; the model gets `error` as
+  /// its failed result.
+  InvalidToolCall {
+    call: ToolCall,
+    error: String,
+  },
   /// The answer's content blocks as the Claude Messages API sent them, to
   /// be sent back unchanged (see [`Message::blocks`]).
   Blocks(Value),
@@ -360,6 +399,10 @@ pub struct Client {
   /// The Claude API refused thinking blocks that no longer match the
   /// conversation; later requests ask for them to be dropped instead.
   drop_mismatched_thinking: Arc<AtomicBool>,
+  /// Models that refused a tool call id the way Mistral's API does,
+  /// though their name does not say Mistral (a gateway alias); later
+  /// requests to them send Mistral's kind of ids.
+  mistral_ids: Arc<Mutex<Vec<String>>>,
 }
 
 impl Client {
@@ -381,6 +424,7 @@ impl Client {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect(),
       drop_mismatched_thinking: Arc::new(AtomicBool::new(false)),
+      mistral_ids: Arc::new(Mutex::new(Vec::new())),
     })
   }
 
@@ -628,6 +672,15 @@ impl Client {
     ))
   }
 
+  /// The rule for the tool call ids `model` takes.
+  fn id_rule(&self, model: &str) -> IdRule {
+    let learned = self
+      .mistral_ids
+      .lock()
+      .is_ok_and(|m| m.iter().any(|x| x == model));
+    IdRule::for_model(self.protocol, model, learned)
+  }
+
   /// Starts a streaming chat completion. Resolves once the gateway has
   /// answered with headers (which can take ~40 s on a cold start).
   pub async fn chat(
@@ -637,13 +690,43 @@ impl Client {
     tools: Option<&Value>,
     opts: &Options,
   ) -> Result<ChatStream> {
-    if self.protocol == Protocol::Anthropic {
-      return self.chat_anthropic(model, messages, tools, opts).await;
+    loop {
+      let rule = self.id_rule(model);
+      // The ids of other models' calls, made to fit this model.
+      let fitted = callids::fit(messages, rule);
+      let messages = fitted.as_deref().unwrap_or(messages);
+      if self.protocol == Protocol::Anthropic {
+        return self.chat_anthropic(model, messages, tools, opts).await;
+      }
+      match self.chat_openai(model, messages, tools, opts).await {
+        // Mistral's API refused an id: from now on this model gets
+        // Mistral's kind, and the request goes once more.
+        Err(e)
+          if rule != IdRule::Mistral
+            && e.downcast_ref::<IdsRefused>().is_some() =>
+        {
+          if let Ok(mut m) = self.mistral_ids.lock() {
+            m.push(model.to_string());
+          }
+        }
+        result => return result,
+      }
     }
+  }
+
+  /// [`Client::chat`] for the OpenAI protocol.
+  async fn chat_openai(
+    &self,
+    model: &str,
+    messages: &[Message],
+    tools: Option<&Value>,
+    opts: &Options,
+  ) -> Result<ChatStream> {
     let vision = crate::models::info(model).vision != Some(false);
+    let reasoning = crate::models::is_gpt_oss(model);
     let mut body = json!({
       "model": model,
-      "messages": openai_messages(messages, vision),
+      "messages": openai_messages_for(messages, vision, reasoning),
       "stream": !opts.whole,
     });
     if !opts.whole {
@@ -665,16 +748,27 @@ impl Client {
     let resp = self
       .send(|| self.authed(self.http.post(&url)).json(&body))
       .await?;
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+      let text = resp.text().await.unwrap_or_default();
+      if callids::is_mistral_id_error(&text) {
+        return Err(anyhow!(IdsRefused(explain_error(400, &text))));
+      }
+      return Err(http_error(400, &text));
+    }
     let resp = check(resp).await?;
     let budget = budget_from_headers(resp.headers());
+    let text_calls = TextCalls::new(tools);
     if opts.whole {
       let text = resp
         .text()
         .await
         .context("connection to the provider broke")?;
-      return Ok(ChatStream::finished(parse_whole(&text)?, budget));
+      let events = recover_calls(parse_whole(&text)?, text_calls);
+      return Ok(ChatStream::finished(events, budget));
     }
-    Ok(ChatStream::new(resp, None, budget))
+    let mut stream = ChatStream::new(resp, None, budget);
+    stream.text_calls = Some(text_calls);
+    Ok(stream)
   }
 
   /// [`Client::chat`] for the Claude Messages API.
@@ -736,6 +830,19 @@ impl Client {
     }
   }
 }
+
+/// The provider refused a tool call id the way Mistral's API does; the
+/// text is the explained error.
+#[derive(Debug)]
+struct IdsRefused(String);
+
+impl std::fmt::Display for IdsRefused {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl std::error::Error for IdsRefused {}
 
 /// The `id`s of a model list (`{"data": [{"id": ...}, ...]}`).
 fn model_ids(body: &Value) -> Vec<String> {
@@ -920,6 +1027,8 @@ pub struct ChatStream {
   calls: CallAssembler,
   /// Set for the Claude Messages API, which has its own events.
   decoder: Option<Box<anthropic::Decoder>>,
+  /// Set for the OpenAI protocol: finds tool calls written as text.
+  text_calls: Option<TextCalls>,
   queue: Vec<Event>,
   done: bool,
   pub budget: Budget,
@@ -936,6 +1045,7 @@ impl ChatStream {
       parser: SseParser::default(),
       calls: CallAssembler::default(),
       decoder: decoder.map(Box::new),
+      text_calls: None,
       queue: Vec::new(),
       done: false,
       budget,
@@ -949,6 +1059,7 @@ impl ChatStream {
       parser: SseParser::default(),
       calls: CallAssembler::default(),
       decoder: None,
+      text_calls: None,
       queue: events,
       done: true,
       budget,
@@ -979,7 +1090,15 @@ impl ChatStream {
               self.done = true;
               break;
             }
-            self.queue.extend(parse_chunk(&payload, &mut self.calls)?);
+            let events = parse_chunk(&payload, &mut self.calls)?;
+            match &mut self.text_calls {
+              Some(t) => {
+                for e in events {
+                  self.queue.extend(t.push(e));
+                }
+              }
+              None => self.queue.extend(events),
+            }
           }
         }
         None => self.done = true,
@@ -987,9 +1106,13 @@ impl ChatStream {
       if self.done {
         match &mut self.decoder {
           Some(decoder) => self.queue.extend(decoder.finish()?),
-          None => self
-            .queue
-            .extend(self.calls.finish().into_iter().map(Event::ToolCall)),
+          None => {
+            let native = self.calls.finish();
+            if let Some(t) = &mut self.text_calls {
+              self.queue.extend(t.finish(!native.is_empty()));
+            }
+            self.queue.extend(native.into_iter().map(Event::ToolCall));
+          }
         }
       }
     }
@@ -1107,6 +1230,18 @@ impl CallAssembler {
       })
       .collect()
   }
+}
+
+/// `events` of a whole answer with the tool calls written as text taken
+/// out of its text (see [`crate::textcalls`]).
+fn recover_calls(events: Vec<Event>, mut text_calls: TextCalls) -> Vec<Event> {
+  let native = events.iter().any(|e| matches!(e, Event::ToolCall(_)));
+  let mut out = Vec::new();
+  for e in events {
+    out.extend(text_calls.push(e));
+  }
+  out.extend(text_calls.finish(native));
+  out
 }
 
 /// The events of a complete (non-streamed) chat completion response.

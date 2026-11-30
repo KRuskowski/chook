@@ -427,6 +427,33 @@ fn lookup(model: &str, configured: &[(String, ModelConfig)]) -> Info {
   info
 }
 
+/// Mistral's models (on Mistral's API or a reseller's), after any
+/// `vendor/` prefix: their API takes only tool call ids of nine letters
+/// and digits.
+const MISTRAL: &[&str] = &[
+  "mistral*",
+  "magistral*",
+  "codestral*",
+  "devstral*",
+  "ministral*",
+  "pixtral*",
+  "mixtral*",
+  "open-mistral*",
+  "open-mixtral*",
+];
+
+/// True for a Mistral model, by its name.
+pub fn is_mistral(model: &str) -> bool {
+  let base = base_name(model);
+  MISTRAL.iter().any(|p| glob(p, base))
+}
+
+/// True for OpenAI's open-weight gpt-oss models, which want the
+/// reasoning of their earlier tool calls back (`reasoning_content`).
+pub fn is_gpt_oss(model: &str) -> bool {
+  glob("gpt-oss*", base_name(model))
+}
+
 /// What is known about `model`.
 pub fn info(model: &str) -> Info {
   lookup(model, &CONFIGURED.read().expect("models lock"))

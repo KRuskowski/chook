@@ -86,6 +86,15 @@ fn answer(mut stream: TcpStream, log: &Mutex<Vec<Value>>, router: &Router) {
   let req: Value = serde_json::from_slice(&body).unwrap_or_default();
   log.lock().unwrap().push(req.clone());
   let deltas = router(&req);
+  if let Some((status, body)) = deltas.first().and_then(as_error) {
+    let _ = write!(
+      stream,
+      "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    );
+    return;
+  }
   let _ = write!(
     stream,
     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -100,6 +109,17 @@ fn answer(mut stream: TcpStream, log: &Mutex<Vec<Value>>, router: &Router) {
     "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
      \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
   );
+}
+
+/// An answer that is an HTTP error instead of a stream: `status` (e.g.
+/// "400 Bad Request") with `body`.
+pub fn http_error(status: &str, body: Value) -> Vec<Value> {
+  vec![json!({"__http_error": status, "__body": body})]
+}
+
+fn as_error(delta: &Value) -> Option<(String, String)> {
+  let status = delta["__http_error"].as_str()?;
+  Some((status.to_string(), delta["__body"].to_string()))
 }
 
 pub fn text(t: &str) -> Vec<Value> {
