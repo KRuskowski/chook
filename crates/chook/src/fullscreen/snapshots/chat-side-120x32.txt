@@ -1,32 +1,32 @@
- (•> chook proj   Chat  Agents 1  Memory  Workspaces  Tasks 1/3  Board  Files                                    ◨ side
-╭─ Chat · Fix the login ─────────────────────────────────────────────────────────────────╮╭─ Overview ─────────────────╮
-│ › question 36                                                                          ││ Agents · 2                 │
-│ ● answer line 37                                                                       ││ ● login                 41s│
-│ ● answer line 38                                                                       ││ ✓ api                  asks│
-│ › question 39                                                                          ││                            │
-│ ● answer line 40                                                                       ││ Tasks · 1/3                │
-│ ● answer line 41                                                                       ││ ✓ Read the login code      │
-│ › question 42                                                                          ││ ▸ Review the session handli│
-│ ● answer line 43                                                                       ││ ○ Write the summary        │
-│ ● answer line 44                                                                       ││                            │
-│ › question 45                                                                          ││ Memory                     │
-│ ● answer line 46                                                                       ││ 14 facts in the index      │
-│ ● answer line 47                                                                       ││ CHOOK.md                   │
-│ › question 48                                                                          ││                            │
-│ ● answer line 49                                                                       ││ session $0.0123            │
-│ ● answer line 50                                                                       ││                            │
-│ › question 51                                                                          ││                            │
-│ ● answer line 52                                                                       ││                            │
-│ ● answer line 53                                                                       ││                            │
-│ › question 54                                                                          ││                            │
-│ ● answer line 55                                                                       ││                            │
-│ ● answer line 56                                                                       ││                            │
-│ › question 57                                                                          ││                            │
-│ ● answer line 58                                                                       ││                            │
-│ ● answer line 59                                                                       ││                            │
-│ ╭────────────────────────────────────────────────────────────────────────────────────╮ ││                            │
-│ │ > Ask anything · /help for commands                                                │ ││                            │
-│ ╰────────────────────────────────────────────────────────────────────────────────────╯ ││                            │
-│  (•> gemini · auto-edit                                                                ││                            │
-╰────────────────────────────────────────────────────────────────────────────────────────╯╰────────────────────────────╯
- Ctrl+T tabs   PgUp scroll   drag copies   Shift+drag terminal's selection   Ctrl+Z suspend                           ×
+ (•> chook proj   Chat  Agents 1  Memory  Workspaces  Tasks 1/3  Board  Files                     Fix the login  ◨ side
+ ● answer line 34                                                                         │ Agents · 2
+ ● answer line 35                                                                         │ ● login                  41s
+ › question 36                                                                            │ ✓ api                   asks
+ ● answer line 37                                                                         │
+ ● answer line 38                                                                         │ Tasks · 1/3
+ › question 39                                                                            │ ✓ Read the login code
+ ● answer line 40                                                                         │ ▸ Review the session handlin
+ ● answer line 41                                                                         │ ○ Write the summary
+ › question 42                                                                            │
+ ● answer line 43                                                                         │ Memory
+ ● answer line 44                                                                         │ 14 facts in the index
+ › question 45                                                                            │ CHOOK.md
+ ● answer line 46                                                                         │
+ ● answer line 47                                                                         │ session $0.0123
+ › question 48                                                                            │
+ ● answer line 49                                                                         │
+ ● answer line 50                                                                         │
+ › question 51                                                                            │
+ ● answer line 52                                                                         │
+ ● answer line 53                                                                         │
+ › question 54                                                                            │
+ ● answer line 55                                                                         │
+ ● answer line 56                                                                         │
+ › question 57                                                                            │
+ ● answer line 58                                                                         │
+ ● answer line 59                                                                         │
+ ╭─────────────────────────────────────────────────────────────────────────────────────╮  │
+ │ > Ask anything · /help for commands                                                 │  │
+ ╰─────────────────────────────────────────────────────────────────────────────────────╯  │
+  (•> gemini · auto-edit                                                                  │
+ Alt+1…7 tabs  PgUp scroll  Alt+W into the side pane  drag copies  Ctrl+Z suspend  Shift+drag terminal's selection    ×

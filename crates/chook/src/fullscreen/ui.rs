@@ -7,9 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::grid::{
-  BOLD, Cell, Grid, REVERSE, Rect, Style, UNDERLINE, text_width,
-};
+use super::grid::{BOLD, Grid, REVERSE, Rect, Style, UNDERLINE, text_width};
 use super::keys::{
   ALT, BUTTON_LEFT, CTRL, Code, Key, Mouse, MouseKind, SHIFT, Token,
 };
@@ -23,9 +21,6 @@ pub const MIN_COLS: usize = 40;
 pub const MIN_ROWS: usize = 10;
 /// From this height on there is a hint bar (when it is on).
 const HINT_ROWS: usize = 14;
-/// From this size on the panes have frames (when they are on).
-const FRAME_ROWS: usize = 16;
-const FRAME_COLS: usize = 50;
 /// From this width on the side pane can be open.
 const SIDE_COLS: usize = 80;
 /// Lines one turn of the mouse wheel scrolls.
@@ -34,13 +29,14 @@ const WHEEL: isize = 3;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long a note stays in the hint bar.
 pub const TOAST: Duration = Duration::from_secs(4);
+/// Between two keys of the hint bar.
+const HINT_GAP: usize = 2;
 
 /// What the user chose to see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prefs {
   pub side: bool,
   pub hints: bool,
-  pub frames: bool,
 }
 
 impl Default for Prefs {
@@ -48,23 +44,23 @@ impl Default for Prefs {
     Prefs {
       side: false,
       hints: true,
-      frames: true,
     }
   }
 }
 
-/// Where the parts go on a window of a given size.
+/// Where the parts go on a window of a given size. There are no frames:
+/// the tab bar is the first row, the hint bar the last, and the side
+/// pane is set off by a dim vertical line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
   pub top: Option<Rect>,
-  /// The conversation pane with its frame.
-  pub main: Rect,
-  /// Inside the frame: the chat's screen.
+  /// The chat's screen (a tab's list covers its upper part).
   pub inner: Rect,
+  /// The side pane, its line in the first column.
   pub side: Option<Rect>,
+  /// The side pane's content.
   pub side_inner: Option<Rect>,
   pub hints: Option<Rect>,
-  pub framed: bool,
 }
 
 pub fn layout(cols: usize, rows: usize, prefs: Prefs) -> Layout {
@@ -72,12 +68,10 @@ pub fn layout(cols: usize, rows: usize, prefs: Prefs) -> Layout {
   if cols < MIN_COLS || rows < MIN_ROWS {
     return Layout {
       top: None,
-      main: full,
       inner: full,
       side: None,
       side_inner: None,
       hints: None,
-      framed: false,
     };
   }
   let top = Rect::new(0, 0, cols, 1);
@@ -88,24 +82,15 @@ pub fn layout(cols: usize, rows: usize, prefs: Prefs) -> Layout {
   let side_w = (cols / 4).clamp(26, 42);
   let side = (prefs.side && cols >= SIDE_COLS)
     .then(|| Rect::new(cols - side_w, body.y, side_w, body.h));
-  let main = Rect::new(0, body.y, cols - side.map_or(0, |s| s.w), body.h);
-  let framed = prefs.frames && rows >= FRAME_ROWS && main.w >= FRAME_COLS;
-  let inner = if framed { main.inner() } else { main };
-  let side_inner = side.map(|s| {
-    if framed {
-      s.inner()
-    } else {
-      Rect::new(s.x + 1, s.y, s.w - 1, s.h)
-    }
-  });
+  // A column of space between the chat and the side pane's line.
+  let inner = Rect::new(0, body.y, cols - side.map_or(0, |s| s.w + 1), body.h);
+  let side_inner = side.map(|s| Rect::new(s.x + 2, s.y, s.w - 2, s.h));
   Layout {
     top: Some(top),
-    main,
     inner,
     side,
     side_inner,
     hints,
-    framed,
   }
 }
 
@@ -120,6 +105,40 @@ pub enum Mode {
   Search,
   /// After Ctrl+T: keys pick a tab.
   Tabs,
+}
+
+/// Where the keys go: the pane on the left (the chat or a tab's list),
+/// or the side pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+  Main,
+  Side,
+}
+
+/// A row of the side pane that the keys can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideItem {
+  /// A heading: opens its tab.
+  Heading(Tab),
+  /// A helper: watches it.
+  Helper(usize),
+}
+
+/// A key in the hint bar: the key, what it does, and what a click on it
+/// does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hint {
+  pub key: String,
+  pub what: String,
+  pub target: Option<Target>,
+}
+
+fn hint(key: &str, what: &str) -> Hint {
+  Hint {
+    key: key.into(),
+    what: what.into(),
+    target: None,
+  }
 }
 
 /// What is under the mouse.
@@ -149,6 +168,8 @@ pub struct Palette {
   pub bold: Style,
   pub selection: Style,
   pub active_tab: Style,
+  /// The "new output" button.
+  pub pill: Style,
 }
 
 impl Palette {
@@ -171,7 +192,8 @@ impl Palette {
       warn: plain(t.inline_code),
       bold: Style::PLAIN.with(BOLD),
       selection,
-      active_tab: accent.with(REVERSE | BOLD),
+      active_tab: accent.with(BOLD | UNDERLINE),
+      pill: accent.with(REVERSE | BOLD),
     }
   }
 
@@ -203,6 +225,9 @@ pub struct Ui {
   pub place: String,
   /// The chat has a list open (`/model`), which takes PgUp and PgDn.
   pub picker: bool,
+  pub focus: Focus,
+  /// The selected row of the side pane (see [`side_items`]).
+  pub side_sel: usize,
   pal: Palette,
   hits: Vec<(Rect, Target)>,
   drag: Option<Pos>,
@@ -223,6 +248,8 @@ impl Ui {
       hover: None,
       place: String::new(),
       picker: false,
+      focus: Focus::Main,
+      side_sel: 0,
       pal: Palette::new(colors),
       hits: Vec::new(),
       drag: None,
@@ -251,6 +278,7 @@ impl Ui {
 
   /// Shows `tab`; what to ask the engine for it.
   pub fn show(&mut self, tab: Tab) -> Vec<Effect> {
+    self.focus = Focus::Main;
     if self.tab == tab {
       return Vec::new();
     }
@@ -293,15 +321,13 @@ impl Ui {
       self.toast = None;
     }
     let l = self.layout();
+    if l.side.is_none() {
+      self.focus = Focus::Main;
+    }
     let mut g = Grid::new(self.cols, self.rows);
     self.hits.clear();
     if let Some(top) = l.top {
-      self.top_bar(&mut g, top);
-    }
-    if l.framed {
-      let title = self.pane_title();
-      let info = self.pane_info(term);
-      frame(&mut g, l.main, &title, &info, true, &self.pal);
+      self.top_bar(&mut g, top, term);
     }
     let conv_rows = split(term).min(l.inner.h);
     let conv = Rect::new(l.inner.x, l.inner.y, l.inner.w, conv_rows);
@@ -311,6 +337,15 @@ impl Ui {
       l.inner.w,
       l.inner.h - conv_rows,
     );
+    let hints = self.hints();
+    // A tab's keys are in the hint bar; those that do not fit there (all
+    // of them without one) are shown under the tab's list.
+    let in_bar = match l.hints {
+      // In the side pane, the tab's keys are not at work.
+      _ if self.focus == Focus::Side => usize::MAX,
+      Some(h) => buttons_in_bar(&hints, h.w),
+      None => 0,
+    };
     let mut cursor = None;
     if self.tab == Tab::Chat {
       self.viewer.draw(term, &mut g, l.inner, self.pal.accent);
@@ -333,63 +368,52 @@ impl Ui {
         conv.w.saturating_sub(2),
         conv.h.saturating_sub(2),
       );
-      self.draw_sheet(&mut g, conv, &sheet);
+      self.draw_sheet(&mut g, conv, &sheet, in_bar);
     }
     self.hits.push((footer, Target::Footer));
     if let (Some(side), Some(inner)) = (l.side, l.side_inner) {
-      if l.framed {
-        frame(&mut g, side, "Overview", "", false, &self.pal);
+      let style = if self.focus == Focus::Side {
+        self.pal.accent
       } else {
-        for y in side.y..side.bottom() {
-          g.text(side.x, y, "│", self.pal.dim, 1);
-        }
+        self.pal.dim
+      };
+      for y in side.y..side.bottom() {
+        g.text(side.x, y, "│", style, 1);
       }
       self.side_pane(&mut g, inner);
     }
     if let Some(h) = l.hints {
-      self.hint_bar(&mut g, h);
+      self.hint_bar(&mut g, h, hints);
     }
     if let Some((x, y)) = self.hover {
       self.highlight_hover(&mut g, x, y);
     }
-    if self.mode != Mode::Normal || self.tab != Tab::Chat {
+    if self.mode != Mode::Normal
+      || self.tab != Tab::Chat
+      || self.focus == Focus::Side
+    {
       cursor = None;
     }
     (g, cursor)
   }
 
-  fn pane_title(&self) -> String {
-    match self.tab {
-      Tab::Chat => {
-        let title = self
-          .panels
-          .data
-          .status
-          .as_ref()
-          .and_then(|s| s.title.clone())
-          .unwrap_or_default();
-        if title.is_empty() {
-          "Chat".into()
-        } else {
-          format!("Chat · {title}")
-        }
-      }
-      t => t.title().into(),
+  /// Where the conversation is, while the user looks further up.
+  fn scroll_info(&self, term: &Term) -> Option<String> {
+    if self.tab != Tab::Chat || self.viewer.following() {
+      return None;
     }
+    Some(format!(
+      "↑ {} of {} lines back",
+      self.viewer.offset,
+      term.history_len()
+    ))
   }
 
-  fn pane_info(&self, term: &Term) -> String {
-    if self.tab != Tab::Chat {
-      return String::new();
-    }
-    if !self.viewer.following() {
-      let total = term.history_len();
-      return format!("↑ {} of {total} lines back", self.viewer.offset);
-    }
-    String::new()
-  }
-
-  fn top_bar(&mut self, g: &mut Grid, r: Rect) {
+  /// The tab bar: chook and the folder, the tabs as plain words (the
+  /// current one underlined in the accent colour), and on the right what
+  /// the chat does, how far back the conversation is scrolled, and the
+  /// side pane's button.
+  fn top_bar(&mut self, g: &mut Grid, r: Rect, term: &Term) {
     let pal = self.pal;
     g.fill(r, pal.text);
     let mut x = r.x;
@@ -403,41 +427,80 @@ impl Ui {
       x += g.text(x, r.y, &format!("{} ", self.place), pal.dim, r.right() - x);
     }
     x += g.text(x, r.y, " ", pal.text, 1);
-    // The right end: what the chat does, the side pane's button.
     let status = self.panels.data.status.as_ref();
     let busy = status.is_some_and(|s| s.busy);
-    let mut right: Vec<(String, Style, Option<Target>)> = Vec::new();
+    // The right end; when it does not fit, the least needed part goes
+    // first (the number is how much it is needed).
+    let mut right: Vec<(String, Style, Option<Target>, u8)> = Vec::new();
+    let scroll = self.scroll_info(term);
+    if let Some(info) = &scroll {
+      right.push((format!("{info}  "), pal.accent, None, 3));
+    }
     if busy {
-      right.push(("● working ".into(), pal.accent, None));
+      right.push(("● working  ".into(), pal.accent, None, 2));
     }
     if !self.prefs.hints {
-      right.push((" ? keys ".into(), pal.dim, Some(Target::HintsToggle)));
+      right.push(("? keys ".into(), pal.dim, Some(Target::HintsToggle), 1));
     }
     let side = if self.prefs.side {
-      " ◨ side "
+      "◨ side "
     } else {
-      " ◧ side "
+      "◧ side "
     };
-    right.push((side.into(), pal.dim, Some(Target::SideToggle)));
+    right.push((side.into(), pal.dim, Some(Target::SideToggle), 4));
+    // Room for the tabs' full names first, then at least their letters.
+    let full_tabs: usize = self
+      .tab_labels(usize::MAX)
+      .iter()
+      .map(|(_, l)| text_width(l))
+      .sum();
+    let width = |right: &[(String, Style, Option<Target>, u8)]| {
+      right.iter().map(|(t, ..)| text_width(t)).sum::<usize>()
+    };
+    if scroll.is_some() && x + full_tabs + width(&right) > r.right() {
+      right[0].0 = format!("↑ {}/{}  ", self.viewer.offset, term.history_len());
+    }
+    let too_wide = |right: &[(String, Style, Option<Target>, u8)]| {
+      x + width(right) + 8 > r.right()
+    };
+    while right.len() > 1 && too_wide(&right) {
+      if let Some(i) = right.iter().position(|e| e.3 == 3)
+        && !right[i].0.contains('/')
+      {
+        // The short form of the scroll position first.
+        right[i].0 =
+          format!("↑ {}/{}  ", self.viewer.offset, term.history_len());
+        continue;
+      }
+      let least = (0..right.len()).min_by_key(|&i| right[i].3).unwrap_or(0);
+      right.remove(least);
+    }
     let right_w: usize = right.iter().map(|(t, ..)| text_width(t)).sum();
-    let room = (r.right()).saturating_sub(x + right_w + 1);
+    let room = r.right().saturating_sub(x + right_w + 1);
     let labels = self.tab_labels(room);
     for (tab, label) in labels {
       let w = text_width(&label);
       if x + w > r.right().saturating_sub(right_w) {
         break;
       }
-      let style = if tab == self.tab {
-        pal.active_tab
+      let word = label.trim();
+      if tab == self.tab {
+        g.text(x + 1, r.y, word, pal.active_tab, w);
       } else {
-        pal.text
-      };
-      g.text(x, r.y, &label, style, w);
+        g.text(x + 1, r.y, word, pal.dim, w);
+      }
       self.hits.push((Rect::new(x, r.y, w, 1), Target::Tab(tab)));
       x += w;
     }
-    let mut rx = r.right().saturating_sub(right_w);
-    for (text, style, target) in right {
+    // The conversation's title, quietly, where it fits.
+    let title = status.and_then(|s| s.title.clone()).unwrap_or_default();
+    let rx = r.right().saturating_sub(right_w);
+    let tw = text_width(&title);
+    if !title.is_empty() && x + 4 + tw <= rx && self.tab == Tab::Chat {
+      g.text(rx - 2 - tw, r.y, &title, pal.dim, tw);
+    }
+    let mut rx = rx;
+    for (text, style, target, _) in right {
       let w = g.text(rx, r.y, &text, style, r.right() - rx);
       if let Some(t) = target {
         self.hits.push((Rect::new(rx, r.y, w, 1), t));
@@ -510,7 +573,7 @@ impl Ui {
       if conv.w > w + 2 {
         let x = conv.right() - w - 1;
         let y = conv.bottom() - 1;
-        g.text(x, y, pill, pal.active_tab, w);
+        g.text(x, y, pill, pal.pill, w);
         self.hits.insert(0, (Rect::new(x, y, w, 1), Target::Pill));
       }
     }
@@ -532,15 +595,44 @@ impl Ui {
     }
   }
 
-  fn draw_sheet(&mut self, g: &mut Grid, area: Rect, sheet: &Sheet) {
-    if area.h < 3 || area.w < 10 {
+  /// A tab's content: its heading, the list (or a text), and under it
+  /// the question that waits, or the tab's keys from the `in_bar`th on
+  /// (the hint bar has the others).
+  fn draw_sheet(
+    &mut self,
+    g: &mut Grid,
+    area: Rect,
+    sheet: &Sheet,
+    in_bar: usize,
+  ) {
+    if area.h < 2 || area.w < 10 {
       return;
     }
     let pal = self.pal;
     let x0 = area.x + 1;
     let w = area.w - 2;
     spans(g, x0, area.y, &sheet.heading, &pal, w);
-    let list = Rect::new(area.x, area.y + 1, area.w, area.h - 2);
+    // The keys below the list, in rows.
+    let mut key_rows: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut x = x0;
+    for (i, b) in sheet.buttons.iter().enumerate().skip(in_bar) {
+      let bw = text_width(b.key) + 1 + text_width(b.label);
+      if key_rows.is_empty() || x + bw > area.right() {
+        key_rows.push(Vec::new());
+        x = x0;
+      }
+      key_rows.last_mut().expect("a row").push((i, x));
+      x += bw + HINT_GAP;
+    }
+    let below = if self.panels.ask.is_some() {
+      1
+    } else {
+      key_rows.len().min(2)
+    };
+    let below = below.min(area.h.saturating_sub(2));
+    let list = Rect::new(area.x, area.y + 1, area.w, area.h - 1 - below);
+    // Where the list is, at the heading's right end.
+    let mut info = String::new();
     if sheet.rows.is_empty() {
       if let Some(e) = &sheet.empty {
         for (i, piece) in
@@ -555,9 +647,11 @@ impl Ui {
         Some(_) => 0,
         None => sheet.scroll,
       };
+      // With the focus in the side pane the row stays marked, quietly.
+      let focused = self.focus == Focus::Main;
       for (i, row) in sheet.rows.iter().enumerate().skip(start).take(list.h) {
         let y = list.y + i - start;
-        if sheet.selected == Some(i) {
+        if sheet.selected == Some(i) && focused {
           g.fill(Rect::new(list.x, y, list.w, 1), pal.selection);
           spans(g, x0, y, row, &pal, w);
           g.restyle(Rect::new(list.x, y, list.w, 1), |s| Style {
@@ -565,6 +659,9 @@ impl Ui {
             flags: s.flags | pal.selection.flags,
             ..s
           });
+        } else if sheet.selected == Some(i) {
+          spans(g, x0, y, row, &pal, w);
+          g.restyle(Rect::new(list.x, y, list.w, 1), |s| s.with(BOLD));
         } else {
           spans(g, x0, y, row, &pal, w);
         }
@@ -574,19 +671,27 @@ impl Ui {
             .push((Rect::new(list.x, y, list.w, 1), Target::Row(i)));
         }
       }
-      if sheet.selected.is_none() && sheet.rows.len() > list.h {
-        let more = format!(
-          " {}-{} of {} ",
-          start + 1,
-          (start + list.h).min(sheet.rows.len()),
-          sheet.rows.len()
-        );
-        let mw = text_width(&more);
-        g.text(area.right() - mw - 1, area.y, &more, pal.dim, mw);
+      if sheet.rows.len() > list.h {
+        info = match sheet.selected {
+          Some(sel) => format!(" {}/{} ", sel + 1, sheet.rows.len()),
+          None => format!(
+            " {}-{} of {} ",
+            start + 1,
+            (start + list.h).min(sheet.rows.len()),
+            sheet.rows.len()
+          ),
+        };
       }
     }
-    // The buttons, or the question that waits.
-    let y = area.bottom() - 1;
+    if !info.is_empty() {
+      let mw = text_width(&info);
+      g.text(area.right() - mw - 1, area.y, &info, pal.dim, mw);
+    }
+    if below == 0 {
+      return;
+    }
+    // The question that waits, or the keys.
+    let y = area.bottom() - below;
     match &self.panels.ask {
       Some(Ask::Confirm { text, .. }) => {
         let w2 = g.text(x0, y, text, pal.warn.with(BOLD), w);
@@ -598,33 +703,51 @@ impl Ui {
         g.text(x0 + w2 + w3, y, " ", pal.text.with(REVERSE), 1);
       }
       None => {
-        let mut x = x0;
-        for (i, b) in sheet.buttons.iter().enumerate() {
-          let label = format!(" {} {} ", b.key, b.label);
-          let bw = text_width(&label);
-          if x + bw > area.right() {
-            break;
+        for (row, keys) in key_rows.iter().take(below).enumerate() {
+          for &(i, x) in keys {
+            let b = &sheet.buttons[i];
+            let bw = text_width(b.key) + 1 + text_width(b.label);
+            let bw = bw.min(area.right().saturating_sub(x));
+            let kw = g.text(x, y + row, b.key, pal.accent.with(BOLD), bw);
+            g.text(x + kw + 1, y + row, b.label, pal.dim, bw);
+            self
+              .hits
+              .push((Rect::new(x, y + row, bw, 1), Target::Button(i)));
           }
-          let kw = text_width(b.key) + 1;
-          g.text(x, y, &label, pal.dim, bw);
-          g.text(x + 1, y, b.key, pal.accent.with(BOLD), kw);
-          self.hits.push((Rect::new(x, y, bw, 1), Target::Button(i)));
-          x += bw + 1;
         }
       }
     }
   }
 
+  /// The overview next to the conversation: the helpers, the task list,
+  /// the memory, the context window and the cost. With the focus there,
+  /// the selected row (see [`side_items`]) is marked.
   fn side_pane(&mut self, g: &mut Grid, r: Rect) {
     let pal = self.pal;
     let d = self.panels.data.clone();
-    let w = r.w.saturating_sub(1);
-    let x = r.x + 1;
+    let w = r.w;
+    let x = r.x;
     let mut y = r.y;
     let end = r.bottom();
+    let items = side_items(&d);
+    let picked = (self.focus == Focus::Side)
+      .then(|| items.get(self.side_sel.min(items.len().saturating_sub(1))))
+      .flatten()
+      .copied();
+    let mark = |g: &mut Grid, y: usize, item: SideItem| {
+      if picked == Some(item) {
+        let row = Rect::new(r.x.saturating_sub(1), y, r.w + 1, 1);
+        g.restyle(row, |s| Style {
+          bg: pal.selection.bg,
+          flags: s.flags | pal.selection.flags,
+          ..s
+        });
+      }
+    };
     let mut heading = |g: &mut Grid, y: &mut usize, text: &str, tab: Tab| {
       if *y < end {
         g.text(x, *y, text, pal.bold, w);
+        mark(g, *y, SideItem::Heading(tab));
         self
           .hits
           .push((Rect::new(r.x, *y, r.w, 1), Target::SideTab(tab)));
@@ -659,6 +782,7 @@ impl Ui {
       if w > ww + 15 {
         g.text(x + w - ww, y, &what, pal.dim, ww);
       }
+      mark(g, y, SideItem::Helper(i));
       helper_rows.push((Rect::new(r.x, y, r.w, 1), Target::SideHelper(i)));
       y += 1;
     }
@@ -676,6 +800,7 @@ impl Ui {
         .count();
       let text = format!("Tasks · {done}/{}", tasks.len());
       g.text(x, y, &text, pal.bold, w);
+      mark(g, y, SideItem::Heading(Tab::Tasks));
       self
         .hits
         .push((Rect::new(r.x, y, r.w, 1), Target::SideTab(Tab::Tasks)));
@@ -695,6 +820,7 @@ impl Ui {
       && y < end
     {
       g.text(x, y, "Memory", pal.bold, w);
+      mark(g, y, SideItem::Heading(Tab::Memory));
       self
         .hits
         .push((Rect::new(r.x, y, r.w, 1), Target::SideTab(Tab::Memory)));
@@ -742,10 +868,9 @@ impl Ui {
     }
   }
 
-  fn hint_bar(&mut self, g: &mut Grid, r: Rect) {
+  fn hint_bar(&mut self, g: &mut Grid, r: Rect, hints: Vec<Hint>) {
     let pal = self.pal;
     g.fill(r, pal.text);
-    let pairs = self.hints();
     let close = " × ";
     let cw = text_width(close);
     let limit = r.right().saturating_sub(cw);
@@ -753,15 +878,17 @@ impl Ui {
     let toast = self.toast.as_ref().map(|(t, _)| t.clone());
     let toast_w = toast.as_ref().map_or(0, |t| text_width(t) + 2);
     let room = limit.saturating_sub(toast_w);
-    for (key, what) in pairs {
-      let need = text_width(key) + 1 + text_width(&what) + 3;
+    for h in hints {
+      let need = text_width(&h.key) + 1 + text_width(&h.what);
       if x + need > room {
         break;
       }
-      x += g.text(x, r.y, key, pal.accent.with(BOLD), need);
-      x += g.text(x, r.y, " ", pal.dim, 1);
-      x += g.text(x, r.y, &what, pal.dim, need);
-      x += g.text(x, r.y, "   ", pal.dim, 3);
+      let kw = g.text(x, r.y, &h.key, pal.accent.with(BOLD), need);
+      g.text(x + kw + 1, r.y, &h.what, pal.dim, need);
+      if let Some(t) = h.target {
+        self.hits.push((Rect::new(x, r.y, need, 1), t));
+      }
+      x += need + HINT_GAP;
     }
     if let Some(t) = toast {
       let tx = limit.saturating_sub(toast_w).max(x);
@@ -773,60 +900,93 @@ impl Ui {
       .push((Rect::new(limit, r.y, cw, 1), Target::HintsToggle));
   }
 
-  /// The keys of the moment, for the hint bar.
-  pub fn hints(&self) -> Vec<(&'static str, String)> {
-    let s = |t: &str| t.to_string();
+  /// The keys of the moment, for the hint bar: those of the place the
+  /// focus is in first, the ways elsewhere after them.
+  pub fn hints(&self) -> Vec<Hint> {
+    let tabs = hint("Alt+1…7", "tabs");
     match self.mode {
       Mode::Tabs => vec![
-        ("←→", s("tab")),
-        ("c a m w t b f", s("pick")),
-        ("s", s("side pane")),
-        ("?", s("hints")),
-        ("Esc", s("done")),
+        hint("←→", "tab"),
+        hint("1…7 c a m w t b f", "pick"),
+        hint("s", "side pane"),
+        hint("?", "hints"),
+        hint("Esc", "done"),
       ],
       Mode::Search => vec![
-        ("type", s("to search")),
-        ("Enter", s("keep")),
-        ("Esc", s("cancel")),
+        hint("type", "to search"),
+        hint("Enter", "keep"),
+        hint("Esc", "cancel"),
       ],
       Mode::Scroll => vec![
-        ("↑↓ PgUp PgDn", s("scroll")),
-        ("Home End", s("top, end")),
-        ("/", s("search")),
-        ("n N", s("next, previous")),
-        ("Esc", s("back")),
+        hint("↑↓ PgUp PgDn", "scroll"),
+        hint("Home End", "top, end"),
+        hint("/", "search"),
+        hint("n N", "next, previous"),
+        hint("Esc", "back"),
+        tabs,
       ],
+      Mode::Normal if self.focus == Focus::Side => {
+        let items = side_items(&self.panels.data);
+        let open = match items.get(self.side_sel) {
+          Some(SideItem::Helper(_)) => "watch",
+          _ => "open",
+        };
+        vec![
+          hint("↑↓", "move"),
+          hint("Enter", open),
+          hint("Esc", "back"),
+          hint("Alt+S", "close"),
+          tabs,
+        ]
+      }
       Mode::Normal if self.tab != Tab::Chat => {
         if let Some(ask) = &self.panels.ask {
           return match ask {
-            Ask::Confirm { .. } => vec![("y", s("yes")), ("n", s("no"))],
+            Ask::Confirm { .. } => vec![hint("y", "yes"), hint("n", "no")],
             Ask::Line { .. } => {
-              vec![("Enter", s("done")), ("Esc", s("cancel"))]
+              vec![hint("Enter", "done"), hint("Esc", "cancel")]
             }
           };
         }
-        let mut v = vec![("↑↓", s("select"))];
         let sheet = self.panels.sheet(self.tab, 80, 10);
-        for b in sheet.buttons.iter().take(4) {
-          v.push((b.key, s(b.label)));
+        let mut v: Vec<Hint> = sheet
+          .buttons
+          .iter()
+          .enumerate()
+          .map(|(i, b)| Hint {
+            key: b.key.into(),
+            what: b.label.into(),
+            target: Some(Target::Button(i)),
+          })
+          .collect();
+        if !sheet.buttons.iter().any(|b| b.act == panels::Act::Back) {
+          v.push(hint("Esc", "chat"));
         }
-        v.push(("Tab", s("next tab")));
-        v.push(("Esc", s("chat")));
+        v.push(hint("↑↓", "move"));
+        v.push(tabs);
+        if self.layout().side.is_some() {
+          v.push(hint("→", "side pane"));
+        }
         v
       }
       Mode::Normal if !self.viewer.following() => vec![
-        ("wheel PgUp", s("scroll")),
-        ("End", s("back to the end")),
-        ("drag", s("copies")),
-        ("Ctrl+T", s("tabs")),
+        hint("PgUp PgDn", "scroll"),
+        hint("End", "back to the end"),
+        hint("drag", "copies"),
+        tabs,
       ],
-      Mode::Normal => vec![
-        ("Ctrl+T", s("tabs")),
-        ("PgUp", s("scroll")),
-        ("drag", s("copies")),
-        ("Shift+drag", s("terminal's selection")),
-        ("Ctrl+Z", s("suspend")),
-      ],
+      Mode::Normal => {
+        let mut v = vec![tabs, hint("PgUp", "scroll")];
+        if self.layout().side.is_some() {
+          v.push(hint("Alt+W", "into the side pane"));
+        } else {
+          v.push(hint("Alt+S", "side pane"));
+        }
+        v.push(hint("drag", "copies"));
+        v.push(hint("Ctrl+Z", "suspend"));
+        v.push(hint("Shift+drag", "terminal's selection"));
+        v
+      }
     }
   }
 
@@ -924,6 +1084,11 @@ impl Ui {
     if ctrl('z') && self.mode != Mode::Search {
       return vec![Effect::Suspend];
     }
+    if self.mode != Mode::Search
+      && let Some(effects) = self.global_key(key)
+    {
+      return effects;
+    }
     match self.mode {
       Mode::Tabs => return self.tabs_key(key, raw),
       Mode::Search => return self.search_key(term, key),
@@ -934,15 +1099,18 @@ impl Ui {
       self.mode = Mode::Tabs;
       return Vec::new();
     }
+    if self.focus == Focus::Side {
+      return self.side_key(key, raw);
+    }
     if self.tab != Tab::Chat {
-      if self.panels.ask.is_none() {
-        match key.code {
-          Code::Tab if key.mods == 0 => {
-            return vec![Effect::Show(self.tab.next(false))];
-          }
-          Code::BackTab => return vec![Effect::Show(self.tab.next(true))],
-          _ => {}
-        }
+      // Right: into the side pane, when it is open.
+      if key.code == Code::Right
+        && key.mods == 0
+        && self.panels.ask.is_none()
+        && self.layout().side.is_some()
+      {
+        self.focus = Focus::Side;
+        return Vec::new();
       }
       let page = self.page(term).saturating_sub(2);
       if let Some(effects) = self.panels.key(self.tab, key, page) {
@@ -986,6 +1154,110 @@ impl Ui {
     }
     self.viewer.selection = None;
     vec![Effect::Forward(raw)]
+  }
+
+  /// The keys that work everywhere (but while a search is typed): pick a
+  /// tab (Alt+1 to Alt+7, F1 to F7), the one before or after (Ctrl+PgUp,
+  /// Ctrl+PgDn; Alt+Left and Alt+Right outside the chat, where they move
+  /// by words), open or close the side pane (Alt+S), and go into it and
+  /// back (Alt+W).
+  fn global_key(&mut self, key: Key) -> Option<Vec<Effect>> {
+    let nth = |n: usize| Tab::ALL.get(n.wrapping_sub(1)).copied();
+    let word_keys = self.tab == Tab::Chat && self.focus == Focus::Main;
+    let pick = match (key.code, key.mods) {
+      (Code::Char(c @ '1'..='7'), ALT) => nth(usize::from(c as u8 - b'0')),
+      (Code::F(n @ 1..=7), 0) => nth(usize::from(n)),
+      (Code::PageUp, CTRL) => Some(self.tab.next(true)),
+      (Code::PageDown, CTRL) => Some(self.tab.next(false)),
+      (Code::Left, ALT) if !word_keys => Some(self.tab.next(true)),
+      (Code::Right, ALT) if !word_keys => Some(self.tab.next(false)),
+      _ => None,
+    };
+    if let Some(tab) = pick {
+      if self.mode == Mode::Tabs {
+        self.mode = Mode::Normal;
+      }
+      return Some(vec![Effect::Show(tab)]);
+    }
+    let narrow = || {
+      Effect::Toast(format!(
+        "the side pane needs a window of {SIDE_COLS} columns"
+      ))
+    };
+    match (key.code, key.mods) {
+      (Code::Char('s' | 'S'), ALT) => {
+        self.prefs.side = !self.prefs.side;
+        if !self.prefs.side {
+          self.focus = Focus::Main;
+          return Some(Vec::new());
+        }
+        if self.cols < SIDE_COLS {
+          return Some(vec![narrow()]);
+        }
+        Some(Vec::new())
+      }
+      (Code::Char('w' | 'W'), ALT) => {
+        if self.focus == Focus::Side {
+          self.focus = Focus::Main;
+          return Some(Vec::new());
+        }
+        if self.cols < SIDE_COLS || self.layout().top.is_none() {
+          return Some(vec![narrow()]);
+        }
+        self.prefs.side = true;
+        self.focus = Focus::Side;
+        self.mode = Mode::Normal;
+        Some(Vec::new())
+      }
+      _ => None,
+    }
+  }
+
+  /// A key while the side pane has the focus.
+  fn side_key(&mut self, key: Key, raw: Vec<u8>) -> Vec<Effect> {
+    let items = side_items(&self.panels.data);
+    let last = items.len().saturating_sub(1);
+    self.side_sel = self.side_sel.min(last);
+    let plain = key.mods & (CTRL | ALT) == 0;
+    match key.code {
+      Code::Up | Code::Char('k') if plain => {
+        self.side_sel = self.side_sel.saturating_sub(1);
+      }
+      Code::Down | Code::Char('j') if plain => {
+        self.side_sel = (self.side_sel + 1).min(last);
+      }
+      Code::Home | Code::PageUp => self.side_sel = 0,
+      Code::End | Code::PageDown => self.side_sel = last,
+      Code::Enter if plain => {
+        self.focus = Focus::Main;
+        return match items.get(self.side_sel) {
+          Some(SideItem::Heading(t)) => vec![Effect::Show(*t)],
+          Some(SideItem::Helper(i)) => match self.panels.data.helpers.get(*i) {
+            Some(h) => vec![
+              Effect::Show(Tab::Chat),
+              Effect::Command(format!("/watch {}", h.name())),
+            ],
+            None => Vec::new(),
+          },
+          None => Vec::new(),
+        };
+      }
+      Code::Esc | Code::Left | Code::Tab | Code::BackTab if plain => {
+        self.focus = Focus::Main;
+      }
+      _ if key.text().is_some() => {
+        // Typing goes to the chat, as in a tab.
+        self.focus = Focus::Main;
+        let mut out = Vec::new();
+        if self.tab != Tab::Chat {
+          out.push(Effect::Show(Tab::Chat));
+        }
+        out.push(Effect::Forward(raw));
+        return out;
+      }
+      _ => {}
+    }
+    Vec::new()
   }
 
   fn tabs_key(&mut self, key: Key, raw: Vec<u8>) -> Vec<Effect> {
@@ -1156,6 +1428,7 @@ impl Ui {
         }
       }
       MouseKind::Press(BUTTON_LEFT) => {
+        self.focus = Focus::Main;
         let double = self.last_click.is_some_and(|(t, x, y)| {
           now.duration_since(t) < DOUBLE_CLICK && x == m.x && y == m.y
         });
@@ -1319,87 +1592,36 @@ fn spans(
   }
 }
 
-/// A rounded frame around `r` with `title` in its top edge and `info`
-/// at the right of it.
-fn frame(
-  g: &mut Grid,
-  r: Rect,
-  title: &str,
-  info: &str,
-  focused: bool,
-  pal: &Palette,
-) {
-  if r.w < 4 || r.h < 2 {
-    return;
+/// The rows of the side pane the keys can select, in their order: the
+/// Agents heading, each helper, the Tasks heading (when there is a task
+/// list) and the Memory heading (once the chat said how it is).
+pub fn side_items(d: &panels::Data) -> Vec<SideItem> {
+  let mut v = vec![SideItem::Heading(Tab::Agents)];
+  v.extend((0..d.helpers.len()).map(SideItem::Helper));
+  if d.status.as_ref().is_some_and(|s| !s.tasks.is_empty()) {
+    v.push(SideItem::Heading(Tab::Tasks));
   }
-  let style = if focused { pal.accent } else { pal.dim };
-  let (x0, x1, y0, y1) = (r.x, r.right() - 1, r.y, r.bottom() - 1);
-  for x in x0 + 1..x1 {
-    g.set(
-      x,
-      y0,
-      Cell {
-        ch: '─',
-        width: 1,
-        style,
-      },
-    );
-    g.set(
-      x,
-      y1,
-      Cell {
-        ch: '─',
-        width: 1,
-        style,
-      },
-    );
+  if d.status.is_some() {
+    v.push(SideItem::Heading(Tab::Memory));
   }
-  for y in y0 + 1..y1 {
-    g.set(
-      x0,
-      y,
-      Cell {
-        ch: '│',
-        width: 1,
-        style,
-      },
-    );
-    g.set(
-      x1,
-      y,
-      Cell {
-        ch: '│',
-        width: 1,
-        style,
-      },
-    );
-  }
-  for (x, y, ch) in [(x0, y0, '╭'), (x1, y0, '╮'), (x0, y1, '╰'), (x1, y1, '╯')]
-  {
-    g.set(
-      x,
-      y,
-      Cell {
-        ch,
-        width: 1,
-        style,
-      },
-    );
-  }
-  let room = r.w.saturating_sub(6);
-  let title = fit(title, room);
-  let tw = g.text(
-    x0 + 2,
-    y0,
-    &format!(" {title} "),
-    style.with(BOLD),
-    room + 2,
-  );
-  if !info.is_empty() {
-    let info = format!(" {} ", fit(info, r.w.saturating_sub(tw + 8)));
-    let iw = text_width(&info);
-    if x0 + 2 + tw + 2 + iw < x1 {
-      g.text(x1 - 1 - iw, y0, &info, pal.accent, iw);
+  v
+}
+
+/// How many of a tab's keys (the hints with a button, which come
+/// first) fit into a hint bar `w` wide.
+fn buttons_in_bar(hints: &[Hint], w: usize) -> usize {
+  let limit = w.saturating_sub(3);
+  let mut x = 1;
+  let mut n = 0;
+  for h in hints {
+    let need = text_width(&h.key) + 1 + text_width(&h.what);
+    if x + need > limit {
+      break;
     }
+    if matches!(h.target, Some(Target::Button(_))) {
+      n += 1;
+    }
+    x += need + HINT_GAP;
   }
+  n
 }
