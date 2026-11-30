@@ -110,12 +110,27 @@ impl Confined {
     setup: &Setup,
     command: &str,
     cwd: &Path,
-  ) -> Result<(Proc, File)> {
+    input: Option<&[u8]>,
+    split: bool,
+  ) -> Result<(Proc, File, Option<File>)> {
     let Some(program) = setup.shell.first() else {
       bail!("no shell is set");
     };
     let (reader, writer) = std::io::pipe().context("cannot make a pipe")?;
-    let nul = File::open("NUL").context("cannot open NUL")?;
+    // stdin: NUL, or a pipe a thread writes the input into.
+    let (stdin, feed) = match input {
+      Some(bytes) => {
+        let (r, w) = std::io::pipe().context("cannot make a pipe")?;
+        (File::from(OwnedHandle::from(r)), Some((w, bytes.to_vec())))
+      }
+      None => (File::open("NUL").context("cannot open NUL")?, None),
+    };
+    let (stdout_r, stdout_w) = if split {
+      let (r, w) = std::io::pipe().context("cannot make a pipe")?;
+      (Some(File::from(OwnedHandle::from(r))), Some(w))
+    } else {
+      (None, None)
+    };
     let job = appcontainer::command_job()?;
     let env: Vec<(OsString, OsString)> = setup
       .env
@@ -129,13 +144,23 @@ impl Confined {
       cwd,
       &env,
       [
-        nul.as_raw_handle(),
-        writer.as_raw_handle(),
+        stdin.as_raw_handle(),
+        stdout_w
+          .as_ref()
+          .map_or(writer.as_raw_handle(), |w| w.as_raw_handle()),
         writer.as_raw_handle(),
       ],
       &job,
     )?;
     drop(writer);
+    drop(stdout_w);
+    drop(stdin);
+    if let Some((mut w, bytes)) = feed {
+      std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = w.write_all(&bytes);
+      });
+    }
     Ok((
       Proc {
         pid,
@@ -143,6 +168,7 @@ impl Confined {
         job: Arc::new(job),
       },
       File::from(OwnedHandle::from(reader)),
+      stdout_r,
     ))
   }
 

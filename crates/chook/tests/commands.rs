@@ -66,6 +66,10 @@ fn main() -> ExitCode {
     ("nothing outlives the session", nothing_outlives_session),
     ("works in every folder of a project", every_folder),
     ("builds and tests a Rust project with cargo", cargo_builds),
+    (
+      "a hook gets its input and answers on stdout apart",
+      hook_input_and_stdout,
+    ),
   ];
   let mut failed = 0;
   for (name, check) in checks {
@@ -241,6 +245,52 @@ fn runs_and_reports(w: &World) -> Check {
   )?;
   ensure!(code == Some(0) && out == "y\n", "{code:?} {out}");
   ensure!(w.root.join("made.txt").exists(), "made.txt missing");
+  Ok(())
+}
+
+fn hook_input_and_stdout(w: &World) -> Check {
+  let input =
+    format!("{{\"event\":\"Stop\",\"pad\":\"{}\"}}", "x".repeat(70_000));
+  let id = w
+    .commands
+    .start_with(
+      "wc -c; echo to-stderr >&2; head -c 12",
+      &w.root,
+      ".",
+      commands::StartOptions {
+        timeout: Some(Duration::from_secs(20)),
+        input: Some(input.clone()),
+        split: true,
+        hidden: true,
+        ..commands::StartOptions::default()
+      },
+    )
+    .map_err(|e| format!("{e:#}"))?;
+  ensure!(
+    w.commands.wait(id, Some(Duration::from_secs(30))),
+    "the hook did not end"
+  );
+  let info = w.commands.info(id).ok_or("no record")?;
+  let stdout = info.stdout.clone().unwrap_or_default();
+  // All of the input arrived (more than a pipe holds), on stdin only.
+  ensure!(
+    stdout.trim() == input.len().to_string(),
+    "stdout {stdout:?}"
+  );
+  ensure!(
+    info.output.text() == "to-stderr\n",
+    "stderr {:?}",
+    info.output.text()
+  );
+  ensure!(
+    w.commands.list().iter().all(|c| c.id != id),
+    "a hidden command is listed"
+  );
+  w.commands.forget(id);
+  ensure!(w.commands.info(id).is_none(), "not forgotten");
+  // Without input, stdin is empty.
+  let (code, out) = w.output("cat; echo end")?;
+  ensure!(code == Some(0) && out == "end\n", "{code:?} {out:?}");
   Ok(())
 }
 

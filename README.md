@@ -22,7 +22,8 @@ An AI assistant that works on your files, in a window or in the terminal, with a
 - **Web pages and search.** The model reads the pages you name or it finds, cut down to their content, and searches the web (Claude's own search, or SearXNG, Brave or Tavily). Each new site asks you first, and pages on your own computer or in your private network are not read unless you allow it. See [docs/web.md](docs/web.md).
 - **Images, PDFs and files.** Attach screenshots, photos, PDFs and text files (`-a`, `@path`, `/screenshot`, or drop and paste them in the desktop app); the model also looks at the images in your project. Images are scaled down and sent without their metadata; large documents are indexed on your computer and searched instead of sent whole. See [docs/agent.md](docs/agent.md#images-pdfs-and-files) and [docs/documents.md](docs/documents.md).
 - **A desktop app and a terminal app.** The same engine behind both: saved conversations to resume, `/model` with effort levels and prices, Ctrl+G for your editor, colour themes, signed updates that install themselves, and a chicken fact at every start.
-- **Scriptable.** `git diff | chook "review this"` works from the shell. `chook serve --stdio` lets other programs drive it ([docs/protocol.md](docs/protocol.md)).
+- **Hooks, custom commands and skills.** Commands of yours that run on events (format what the model wrote, refuse a call, add context), in the commands' sandbox; a project's run only once you approve them. Prompts kept as Markdown files become `/commands` (Claude Code's `.claude/commands` too), and skills the model loads when a task calls for them. See [docs/hooks.md](docs/hooks.md) and [docs/custom-commands.md](docs/custom-commands.md).
+- **Scriptable.** `git diff | chook "review this"` works from the shell; `--output json` or `stream-json` for scripts and CI, with exit codes, `--max-turns` and `--max-cost` ([docs/scripting.md](docs/scripting.md)). `chook serve --stdio` lets other programs drive it ([docs/protocol.md](docs/protocol.md)).
 
 ## Install
 
@@ -63,6 +64,9 @@ chook-gui starts chook in the project folder you choose and talks to it in the b
 - [docs/context.md](docs/context.md): long conversations: the context meter, compaction and the conversation's archive
 - [docs/mcp.md](docs/mcp.md): MCP servers, their approval and their sandbox
 - [docs/web.md](docs/web.md): reading web pages and searching the web, and what leaves your computer
+- [docs/hooks.md](docs/hooks.md): hooks, what they can and cannot do
+- [docs/custom-commands.md](docs/custom-commands.md): custom slash commands and skills
+- [docs/scripting.md](docs/scripting.md): JSON output, exit codes and limits for scripts and CI
 - [docs/windows.md](docs/windows.md): what differs on Windows
 - [docs/updates.md](docs/updates.md): how chook tells you about new versions, what it sends, and the plans for updating
 - [docs/themes.md](docs/themes.md), [docs/effort.md](docs/effort.md), [docs/architecture.md](docs/architecture.md)

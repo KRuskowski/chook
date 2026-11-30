@@ -1565,6 +1565,13 @@
           "description": "The answer was cut off.",
           "type": "boolean"
         },
+        "limit": {
+          "description": "A limit of the session stopped the turn: `max_cost` (the cost limit\nwas reached; outcome `stopped`) or `max_rounds` (outcome `rounds`,\nwith a limit set for the session rather than the built-in one).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "max_rounds": {
           "default": 0,
           "description": "Rounds of tool calls the turn may take at most.",
@@ -2584,6 +2591,77 @@
         "duration_ms",
         "output_bytes",
         "output_lines"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A hook ran (see docs/hooks.md); its line came as `tool_started` and\n`tool_finished` with tool `hook` before this. `outcome` is `ok`,\n`denied` (it refused the call or the prompt: `reason`) or `failed`\n(`reason` says why); `context` says it added text to the model's\ncontext.",
+      "properties": {
+        "context": {
+          "default": false,
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "event": {
+          "type": "string"
+        },
+        "exit_code": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "message": {
+          "default": null,
+          "description": "What the hook wants the user to see.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "description": "`user` or `project`.",
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "reason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": {
+          "default": null,
+          "description": "The tool of a `PreToolUse` or `PostToolUse` hook.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "const": "hook_finished",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "event",
+        "origin",
+        "outcome",
+        "duration_ms"
       ],
       "type": "object"
     },

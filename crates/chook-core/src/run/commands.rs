@@ -67,6 +67,26 @@ pub struct Info {
   pub output: Capture,
   /// The tool line (`ToolStarted` id) it belongs to.
   pub line: Option<String>,
+  /// What it printed on stdout, for a command started with its stdout
+  /// apart (a hook); then `output` holds its stderr.
+  pub stdout: Option<String>,
+  /// Not one of the model's commands (a hook): no events, not listed.
+  pub hidden: bool,
+}
+
+/// How [`Commands::start_with`] starts a command.
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+  pub timeout: Option<Duration>,
+  pub background: bool,
+  /// The tool line it belongs to.
+  pub line: Option<String>,
+  /// What it reads on stdin.
+  pub input: Option<String>,
+  /// Keep its stdout apart (see [`Info::stdout`]).
+  pub split: bool,
+  /// Not one of the model's commands: no events, not in [`Commands::list`].
+  pub hidden: bool,
 }
 
 struct Entry {
@@ -292,17 +312,26 @@ impl Commands {
         timed_out,
         stopped,
         duration_ms,
-      } => Some((
-        id,
-        Finish {
-          code,
-          signal,
-          timed_out,
-          stopped,
-          duration: Duration::from_millis(duration_ms),
-          failed: None,
-        },
-      )),
+        stdout,
+      } => {
+        if stdout.is_some() {
+          let mut st = self.inner.state.lock().expect("state");
+          if let Some(e) = st.cmds.get_mut(&id) {
+            e.info.stdout = stdout;
+          }
+        }
+        Some((
+          id,
+          Finish {
+            code,
+            signal,
+            timed_out,
+            stopped,
+            duration: Duration::from_millis(duration_ms),
+            failed: None,
+          },
+        ))
+      }
       Message::Failed { id, message } => {
         let duration = self
           .info(id)
@@ -326,7 +355,7 @@ impl Commands {
     // The last output and the end go out before anyone waiting sees the
     // command as ended, so that clients get them before the tool's line.
     self.flush_events(true);
-    if let Some(info) = self.info(id) {
+    if let Some(info) = self.info(id).filter(|i| !i.hidden) {
       self.emit(Event::CommandFinished {
         id,
         exit_code: f.code,
@@ -353,6 +382,10 @@ impl Commands {
     {
       let mut st = self.inner.state.lock().expect("state");
       for e in st.cmds.values_mut() {
+        if e.info.hidden {
+          e.unsent.clear();
+          continue;
+        }
         if e.unsent.is_empty() || !now && e.last_emit.elapsed() < EMIT_EVERY {
           continue;
         }
@@ -369,7 +402,9 @@ impl Commands {
   }
 
   fn emit_finished(&self, id: u64) {
-    let Some(info) = self.info(id) else { return };
+    let Some(info) = self.info(id).filter(|i| !i.hidden) else {
+      return;
+    };
     let Some(f) = info.finish else { return };
     self.emit(Event::CommandFinished {
       id,
@@ -406,6 +441,35 @@ impl Commands {
     background: bool,
     line: Option<String>,
   ) -> Result<u64> {
+    self.start_with(
+      command,
+      cwd,
+      shown,
+      StartOptions {
+        timeout,
+        background,
+        line,
+        ..StartOptions::default()
+      },
+    )
+  }
+
+  /// [`Commands::start`] with all the options.
+  pub fn start_with(
+    &self,
+    command: &str,
+    cwd: &Path,
+    shown: &str,
+    opts: StartOptions,
+  ) -> Result<u64> {
+    let StartOptions {
+      timeout,
+      background,
+      line,
+      input,
+      split,
+      hidden,
+    } = opts;
     self.threads();
     let id = {
       let mut st = self.inner.state.lock().expect("state");
@@ -426,6 +490,8 @@ impl Commands {
             finish: None,
             output: Capture::default(),
             line: line.clone(),
+            stdout: None,
+            hidden,
           },
           unsent: String::new(),
           last_emit: Instant::now(),
@@ -435,18 +501,22 @@ impl Commands {
       );
       id
     };
-    self.emit(Event::CommandStarted {
-      id,
-      command: command.to_string(),
-      cwd: shown.to_string(),
-      background,
-      tool_id: line,
-    });
+    if !hidden {
+      self.emit(Event::CommandStarted {
+        id,
+        command: command.to_string(),
+        cwd: shown.to_string(),
+        background,
+        tool_id: line,
+      });
+    }
     let sent = self.send(&Request::Start {
       id,
       command: command.to_string(),
       cwd: cwd.to_path_buf(),
       timeout_ms: timeout.map(|t| t.as_millis() as u64),
+      input,
+      split,
     });
     if let Err(e) = sent {
       let mut st = self.inner.state.lock().expect("state");
@@ -510,10 +580,26 @@ impl Commands {
     st.cmds.get(&id).map(|e| e.info.clone())
   }
 
-  /// Every command of the session, oldest first.
+  /// Every command of the session (not the hidden ones), oldest first.
   pub fn list(&self) -> Vec<Info> {
     let st = self.inner.state.lock().expect("state");
-    st.cmds.values().map(|e| e.info.clone()).collect()
+    st.cmds
+      .values()
+      .filter(|e| !e.info.hidden)
+      .map(|e| e.info.clone())
+      .collect()
+  }
+
+  /// Forgets a hidden command that ended (its output is not kept).
+  pub fn forget(&self, id: u64) {
+    let mut st = self.inner.state.lock().expect("state");
+    if st
+      .cmds
+      .get(&id)
+      .is_some_and(|e| e.info.hidden && e.info.finish.is_some())
+    {
+      st.cmds.remove(&id);
+    }
   }
 
   /// The commands that still run in the background.

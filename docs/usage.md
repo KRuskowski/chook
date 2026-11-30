@@ -213,7 +213,13 @@ How to get it:
 
 `chook-gui ~/projects/app` opens a folder directly; without one, the app starts with a list of recent folders. The keys, screenshots and how it is built are in [gui/README.md](../gui/README.md).
 
+## Hooks, custom commands and skills
+
+Hooks are commands of yours that chook runs on events: format what the model wrote, refuse a call, add the current branch to every question ([hooks.md](hooks.md)). Custom commands are prompts kept as Markdown files that you type as `/name`, and skills are instructions the model loads when a task calls for them ([custom-commands.md](custom-commands.md)). `/hooks` and `/skills` list them.
+
 ## Driving chook from other programs
+
+For scripts and CI, `--output json` prints one summary at the end and `--output stream-json` every event as a line; exit codes, `--max-turns` and `--max-cost` are in [scripting.md](scripting.md).
 
 `chook serve --stdio` runs chook's engine as a JSON-RPC 2.0 server on standard input and output, one message per line: a program starts it, sends `initialize` and then messages, and gets the answer as it is written, the tool calls, approval requests to answer and the token counts as events. It takes the same options as a chat (`-m`, `--mode`, `--root`, ...), and on Linux it locks itself into the project folder before it reads anything, like chook in the terminal. [docs/protocol.md](protocol.md) describes the methods and events; `scripts/serve-client.py` is a small example client.
 

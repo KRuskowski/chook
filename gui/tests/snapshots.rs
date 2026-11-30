@@ -1957,3 +1957,125 @@ fn approving_a_projects_mcp_server() {
     .expect("sent");
   assert_eq!(approve.params["server"], "db");
 }
+
+/// A session whose custom commands are listed (asked for when `/` is
+/// typed), with a hook's line in the conversation.
+fn with_custom_commands() -> App {
+  let mut app = session(false);
+  app.pump([event(json!({"type": "user_message",
+    "text": "Fix add() in src/calc.rs"}))]);
+  app.pump([
+    event(
+      json!({"type": "tool_started", "id": "t1", "tool": "edit_file",
+      "label": "editing src/calc.rs"}),
+    ),
+    event(
+      json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+      "title": "edit src/calc.rs", "detail": "+1 -1", "tool": "edit_file"}),
+    ),
+    event(json!({"type": "tool_started", "id": "t2", "tool": "hook",
+      "label": "hook rustfmt · PostToolUse"})),
+    event(
+      json!({"type": "tool_finished", "id": "t2", "outcome": "done",
+      "title": "hook `rustfmt` (PostToolUse)", "detail": "ok · 0.2 s",
+      "tool": "hook"}),
+    ),
+    event(json!({"type": "tool_started", "id": "t3", "tool": "hook",
+      "label": "hook no-lock-files · PreToolUse"})),
+    event(
+      json!({"type": "tool_finished", "id": "t3", "outcome": "failed",
+      "title": "hook `no-lock-files` (PreToolUse)",
+      "detail": "refused: lock files are generated; change the manifest",
+      "tool": "hook"}),
+    ),
+    event(json!({"type": "assistant_delta",
+      "text": "Fixed: `add` adds now. The formatter ran over the file."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "claude-opus", "usage": {"elapsed_ms": 900},
+      "interrupted": false, "added": true, "nothing": false,
+      "retry": false, "max_rounds": 30})),
+  ]);
+  app.model.want_custom();
+  let id = app
+    .outbox()
+    .iter()
+    .find(|r| r.method == "custom_commands/list")
+    .map(|r| r.id.clone())
+    .expect("custom_commands/list");
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "commands": [
+      {"name": "release-notes", "description": "Draft the release notes \
+        from the changelog", "argument_hint": "VERSION",
+       "origin": "project", "path": "/p/.chook/commands/release-notes.md",
+       "allowed_tools": ["Read"]},
+      {"name": "review", "description": "Review a file for bugs and \
+        unclear names", "argument_hint": "FILE [FOCUS]", "origin": "user",
+       "path": "/c/commands/review.md", "allowed_tools": []},
+      {"name": "fix-issue", "description": "Fix an issue by its number",
+       "argument_hint": "NUMBER", "origin": "claude-project",
+       "path": "/p/.claude/commands/fix-issue.md", "allowed_tools": []}
+    ], "skills": [], "problems": []}}))]);
+  app
+}
+
+#[test]
+fn custom_commands_above_the_composer() {
+  let mut app = with_custom_commands();
+  app.composer = "/re".into();
+  app.interaction.focused_id = Some("composer".into());
+  let found: Vec<&str> = app
+    .model
+    .slash_matches("/re")
+    .iter()
+    .map(|c| c.name.as_str())
+    .collect();
+  assert_eq!(found, ["release-notes", "review"]);
+  check("slash", &mut app);
+  // A click puts the command in the composer for its arguments.
+  assert!(app.click("slash:review"));
+  assert_eq!(app.composer, "/review ");
+}
+
+#[test]
+fn approving_a_projects_hook() {
+  let mut app = session(false);
+  app.pump([event(json!({"type": "session_started", "resumed": false,
+    "messages": 0, "notes": ["the project has 1 hook that does not run \
+      until you approve it: fmt (/hooks)"]}))]);
+  let id = app
+    .outbox()
+    .iter()
+    .find(|r| r.method == "hooks/list")
+    .map(|r| r.id.clone())
+    .expect("hooks/list");
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "hooks": [{"name": "fmt", "event": "PostToolUse",
+      "matcher": "write|edit:**/*.rs", "run": "rustfmt {path}",
+      "timeout_secs": 60, "fail_closed": false, "origin": "project",
+      "source": "/home/me/calc/.chook/config.toml:1", "approved": false,
+      "state": "needs_approval",
+      "approval": "runs: rustfmt {path}\nwhen: PostToolUse matching \
+        write|edit:**/*.rs\nin the command sandbox (the project, the \
+        toolchains; the network as [run] network says), at most 60 s"}],
+    "problems": []}}))]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  // The app menu offers it; a click on the entry closes the menu.
+  assert!(app.click("app-menu"));
+  let menu = app.menu.take().expect("the menu");
+  assert!(
+    menu.items.iter().any(|i| i.action == "hook:approve:fmt"),
+    "the hook in the menu"
+  );
+  assert!(app.click("hook:approve:fmt"));
+  assert!(!app.outbox().iter().any(|r| r.method == "hooks/approve"));
+  check("hook-approve", &mut app);
+  assert!(app.click("hookok:confirm"));
+  let sent = app.outbox();
+  let approve = sent
+    .iter()
+    .find(|r| r.method == "hooks/approve")
+    .expect("sent");
+  assert_eq!(approve.params["name"], "fmt");
+}

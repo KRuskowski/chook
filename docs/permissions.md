@@ -130,9 +130,10 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator));
 - `[mcp] enabled = false`, which starts no MCP servers in the project ([mcp.md](mcp.md));
 - `[run] enabled = false`, a stricter `[run] network`, a shorter `timeout` or `max_timeout`, fewer `background` commands, a smaller `output_limit` ([commands.md](commands.md#settings));
-- `[web] enabled = false`, `search = "off"` and `allow_private = false` ([web.md](web.md#permissions)).
+- `[web] enabled = false`, `search = "off"` and `allow_private = false` ([web.md](web.md#permissions));
+- `[custom_commands] enabled = false`, `claude = false` or `skills = false`: no custom commands and skills at all, none of Claude Code's, or no skills ([custom-commands.md](custom-commands.md#settings)).
 
-A project's MCP servers come from its `.mcp.json`, not from this file, and run only after you approve them ([mcp.md](mcp.md#a-projects-servers-mcpjson)).
+A project's MCP servers come from its `.mcp.json`, not from this file, and run only after you approve them ([mcp.md](mcp.md#a-projects-servers-mcpjson)). The file's `[[hooks]]` are read too, and likewise run only after you approved each one's exact definition ([hooks.md](hooks.md#a-projects-hooks)). A project's own command files can only put words in a message ([custom-commands.md](custom-commands.md#where-they-come-from-and-which-one-wins)).
 
 Everything else in the file is ignored: `allow` rules, a looser mode, `extra_read`, `extra_write`, `[run] read`, `write`, `env` and `shell`, `landlock = false`, `appcontainer = false`, `network = "any"`, names in `instruction_files` that your list does not have, `user_instruction_files`, providers and any other setting. chook names the file and every ignored key in one line when it starts:
 
@@ -256,6 +257,12 @@ MCP servers have a host of their own, `chook __mcp-host`, started before the loc
 
 The supervisor starts whenever the file tools and the Landlock lock (on Windows, the AppContainer) are on, and in a git repository for the helpers. Without the lock chook does these things itself.
 
+## Hooks, custom commands and scripts
+
+- **Hooks** ([hooks.md](hooks.md)) can refuse a call (`PreToolUse`) or a question, never allow one: a hook's `allow` leaves the call to the mode and the rules above, deny rules hold, and a hook runs in the commands' sandbox. They need no permission of their own, since they are yours; a project's run only once approved.
+- **Custom commands** ([custom-commands.md](custom-commands.md)) can limit an answer's tools with `allowed-tools`; that only narrows what the mode and rules allow. `use_skill`, which loads a skill's text, needs no permission.
+- **Scripts** (`--output json`, [scripting.md](scripting.md)): nobody can be asked, so a call that needs a yes is refused and chook exits with code 3; `--yes`, `--mode` and `--allow` decide beforehand what may run.
+
 ## The audit log
 
 Every tool call is appended to `audit.log` in chook's data folder, one JSON line each. Besides the tool, the paths and the outcome, each line records the decision, the rule that made it and where that rule came from, and your answer if you were asked:
@@ -266,4 +273,7 @@ Every tool call is appended to `audit.log` in chook's data folder, one JSON line
 {"time":"2026-11-29T10:02:11.402Z","tool":"run_command","paths":[],"outcome":"approved","bytes":512,"decision":"allow","rule":"allow run:cargo test*","source":"user /home/me/.config/chook/config.toml:4","command":"cargo test -p parser","cwd":".","id":3,"exit":0,"ended":"exit 0","duration_ms":4210}
 {"time":"2026-11-29T10:02:44.318Z","tool":"mcp__github__create_issue","paths":["github:create_issue"],"outcome":"approved","bytes":0,"decision":"ask","source":"mode auto-edit (built-in default)","answer":"y"}
 {"time":"2026-11-29T21:05:44.210Z","tool":"web_fetch","paths":["https://docs.rs/serde"],"outcome":"approved","bytes":9480,"decision":"ask","source":"mode auto-edit (built-in default)","answer":"s","url":"https://docs.rs/serde","final_url":"https://docs.rs/serde/latest/serde/","status":200,"received":120344}
+{"time":"2026-11-30T10:12:44.020Z","tool":"hook:PreToolUse","paths":["deps.lock"],"outcome":"denied","bytes":0,"detail":"lock files are generated","decision":"denied","rule":"hook no-lock-files","source":"user /home/me/.config/chook/config.toml:8","command":"echo 'lock files are generated' >&2; exit 2","cwd":".","id":4,"exit":2,"ended":"exit 2","duration_ms":21}
 ```
+
+Hooks are logged with the tool `hook:<event>`: what they were about, their command line, how they ended and what they decided ([hooks.md](hooks.md#the-audit-log)). A call a hook refused has a line of its own too, `denied` with the hook's reason.

@@ -171,6 +171,10 @@ A project's `.chook/config.toml` may only make this stricter: `enabled = false`,
 
 Commands are not available when chook runs in your whole home folder or in `/` (they would reach all of it; the startup line says so), and in a plain chat (`--chat`).
 
+## Hooks
+
+[Hooks](hooks.md), commands of yours that run on events (after the model edited a file, before a call runs), go through the same runner and the same sandbox, with the same `[run] network` and shell. They are not the model's commands: they need no `run` permission, are not listed by `/commands`, and come as lines of their own.
+
 ## For programs that drive chook
 
 `chook serve` reports commands as events (`command_started`, `command_output`, `command_finished`) and has `commands/list`, `commands/output` and `commands/stop` ([protocol.md](protocol.md#commands)).

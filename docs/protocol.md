@@ -10,7 +10,7 @@
 chook serve --stdio [options]
 ```
 
-The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-P/--project NAME`, `--add-dir DIR`, `--add-dir-read-only DIR`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
+The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-P/--project NAME`, `--add-dir DIR`, `--add-dir-read-only DIR`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`, `--no-hooks`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
 
 Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs (the model's commands go to the runner it started before the lock, see [commands.md](commands.md)), and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
 
@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*` methods and the `instructions/*` methods are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
 
 ## Methods
 
@@ -51,7 +51,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
 | `session/checkpoints` | none | `CheckpointList`: every question of the conversation with the files its turn changed (see [Checkpoints](#checkpoints)) |
 | `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn |
-| `turn/send` | `{text, attachments?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some |
+| `turn/send` | `{text, attachments?, command?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some. `command` `{name, arguments}` sends a custom command instead of `text` (see [Custom commands and skills](#custom-commands-and-skills)); an unknown one fails with `-32000` |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
 | `approval/answer` | `{id, decision, reason?}` | `{}`; error `-32000` for an id nobody waits for |
@@ -107,6 +107,10 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `commands/list` | none | `CommandList`: the model's commands of this session, running ones first (see [Commands](#commands)) |
 | `commands/output` | `{id, since?}` | `CommandOutput`: what command `id` printed from byte `since` (default 0) |
 | `commands/stop` | `{id}` | `{}`: stops a running command and everything it started |
+| `hooks/list` | none | `HookList`: the session's hooks with their state (see [Hooks](#hooks)) |
+| `hooks/approve` | `{name}` | Changed; the user approves a project's hook (`all`: every one waiting) for this project. Only on the user's word, after showing its `approval` |
+| `custom_commands/list` | none | `CustomCommandList`: the custom commands and skills (see [Custom commands and skills](#custom-commands-and-skills)) |
+| `custom_commands/expand` | `{name, arguments?}` | `CustomCommandText`: the command's text with its arguments filled in, and what it sets for its turn |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -446,6 +450,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `command_started` | `id, command, cwd, background, tool_id?` | the model's command `id` started; `tool_id` is the `tool_started` line of its `run_command` call, which a client may draw as the command's card instead |
 | `command_output` | `id, text` | more output of command `id` (stdout and stderr together, colour codes taken out), a few times a second at most |
 | `command_finished` | `id, exit_code?, signal?, timed_out, stopped, error?, duration_ms, output_bytes, output_lines` | command `id` and everything it started have ended; `error` when it could not start |
+| `hook_finished` | `name, event, origin, outcome, reason?, context, message?, exit_code?, duration_ms, tool?` | a hook ran (after its `tool_started` and `tool_finished` lines with tool `hook`); see [Hooks](#hooks) |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url, note?` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page, `note` a sentence on what happens next, e.g. that it is downloaded and installed at the next start); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |
@@ -458,13 +463,50 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 
-`usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
+`turn_finished` has `limit` when a limit of the session stopped the turn: `max_cost` (with outcome `stopped`) or `max_rounds` (outcome `rounds`; see [scripting.md](scripting.md#limits)). `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
 
 ## Commands
 
 The model's commands ([commands.md](commands.md)) are reported as they run: `command_started`, then `command_output` events as it prints, then `command_finished`. A foreground command belongs to its `run_command` call (`tool_id`), whose `tool_finished` follows; a background one goes on after its call, until it ends or `commands/stop`. Approving a command is an `approval_requested` with `class: "run"` and `verb: "run?"`; its `diff` is the command line.
 
 `CommandInfo` is `{id, command, cwd, background, running, seconds, exit_code?, state, output_bytes, output_lines}`; `state` is `running`, `exit 0`, `exit 1`, `timed out`, `stopped`, `killed by signal 9` or `not started: …`. `CommandList` is `{commands: [CommandInfo], unavailable?, sandbox?}`: `unavailable` says why the session has no commands, `sandbox` how they are confined (`commands: Landlock ABI 7, no network`). `CommandOutput` is `{command: CommandInfo, text, end}`: chook keeps the first 64 KB and the last 192 KB of every command's output, and a line `[… 3.4 MB left out …]` stands for what is no longer kept; `end` is the offset for the next `since`. Commands of helpers come inside their `helper` events; `commands/*` are about the session's own.
+
+## Hooks
+
+[Hooks](hooks.md) are the user's commands that run on events. Each that runs comes as a line of work like a tool call (`tool_started` and `tool_finished` with tool `hook`, title ``hook `NAME` (EVENT)``, detail `ok · 0.2 s`, `refused: …` or `failed: …`), then a `hook_finished` event with the details: `origin` `user` or `project`; `outcome` `ok`, `denied` (it refused the call or the question, `reason` says why) or `failed` (`reason` says why); `context` whether it added text for the model; `message` what it has to say to the user; `tool` the call of a `PreToolUse` or `PostToolUse` hook. A question a `UserPromptSubmit` hook refused ends with `turn_finished` with `nothing`, `returned` and the hook's reason in `error`.
+
+| Type | Fields |
+| --- | --- |
+| `HookList` | `hooks: [HookInfo], problems: [string], unavailable?` |
+| `HookInfo` | `name, event, matcher?, run, timeout_secs, fail_closed, origin, source, approved, state, approval?` |
+
+`state` is `ready`, `needs_approval` (a project's hook not approved for this definition: it does not run) or `off` (it cannot run in this session: no command runner, `--no-hooks`, a project's hook without a command sandbox). `approval` is, for a project's hook, what approving it lets it do, for a dialog. The JSON Schemas are `hook-list.json` and `hook-params.json` (`hooks/approve`).
+
+## Custom commands and skills
+
+[Custom commands](custom-commands.md) are Markdown files whose text becomes a message; skills are instructions the model loads with `use_skill` (a tool line like any other).
+
+| Type | Fields |
+| --- | --- |
+| `CustomCommandList` | `commands: [CustomCommandInfo], skills: [SkillInfo], problems: [string]` |
+| `CustomCommandInfo` | `name, description?, argument_hint?, origin, path, allowed_tools: [string], model?, effort?` |
+| `SkillInfo` | `name, description, origin, path` |
+| `CustomCommandCall` | `name, arguments` (everything after the name, as typed; default empty) |
+| `CustomCommandText` | `text, allowed_tools, model?, effort?` |
+
+`origin` is `user`, `claude-user`, `project` or `claude-project`; `problems` names files that could not be used and names taken by another file. `turn/send` with `command` sends the expanded text (the `user_message` event carries it) with the command's tools, model and effort for that turn only; a `notice` says what it set. The JSON Schemas are `custom-command-list.json`, `custom-command-call.json` and `custom-command-text.json`.
+
+```text
+> {"jsonrpc":"2.0","id":5,"method":"custom_commands/list"}
+< {"jsonrpc":"2.0","id":5,"result":{"commands":[{"name":"review","description":"Review a file","argument_hint":"FILE","origin":"user","path":"/home/me/.config/chook/commands/review.md","allowed_tools":[],"model":null,"effort":null}],"skills":[],"problems":[]}}
+> {"jsonrpc":"2.0","id":6,"method":"turn/send","params":{"text":"","command":{"name":"review","arguments":"src/parse.rs"}}}
+< {"jsonrpc":"2.0","id":6,"result":{"queued":false}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"user_message","text":"Review src/parse.rs carefully. …"}}
+```
+
+## Scripting
+
+`chook --output stream-json` ([scripting.md](scripting.md)) prints these same events, one per line, without the JSON-RPC envelope, and a `RunResult` ([run-result.json](protocol/run-result.json)) as the last line; `--input stream-json` reads `SendParams` lines.
 
 ## Example
 

@@ -30,6 +30,23 @@
         }
       },
       "type": "object"
+    },
+    "CustomCommandCall": {
+      "description": "A custom command with its arguments.",
+      "properties": {
+        "arguments": {
+          "default": "",
+          "description": "Everything after the name, as typed.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -42,8 +59,19 @@
       },
       "type": "array"
     },
+    "command": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CustomCommandCall"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A custom command to send instead of `text` (`/review src`): the\nengine expands it and applies its tools, model and effort for this\nturn (see [`CustomCommandText`])."
+    },
     "text": {
-      "description": "The question; may be empty when there are attachments.",
+      "description": "The question; may be empty when there are attachments. With\n`command`, ignored.",
       "type": "string"
     }
   },

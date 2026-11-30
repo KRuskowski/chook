@@ -439,6 +439,21 @@ pub struct RunConfig {
   pub protect_git: Option<bool>,
 }
 
+/// `[custom_commands]` of the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomCommandsConfig {
+  /// Custom commands and skills at all (default true).
+  pub enabled: Option<bool>,
+  /// Read Claude Code's `.claude/commands/` and `.claude/skills/` in
+  /// projects too (default true).
+  pub claude: Option<bool>,
+  /// Read `~/.claude/commands/` and `~/.claude/skills/` (default false).
+  pub claude_user: Option<bool>,
+  /// Offer skills to the model (default true).
+  pub skills: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -489,6 +504,16 @@ pub struct FileConfig {
   /// `[mcp]`: MCP servers (see docs/mcp.md).
   pub mcp: Option<crate::mcp::config::McpConfig>,
   pub web: Option<WebConfig>,
+  /// `[[hooks]]`: commands run when something happens in a session (see
+  /// docs/hooks.md), checked by [`crate::hooks::parse_list`].
+  #[serde(default)]
+  pub hooks: Vec<toml::Value>,
+  /// Read the hooks of projects (`.chook/config.toml`) at all; each still
+  /// needs approving (default true).
+  pub project_hooks: Option<bool>,
+  /// `[custom_commands]`: custom slash commands and skills (see
+  /// docs/custom-commands.md).
+  pub custom_commands: Option<CustomCommandsConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -712,6 +737,9 @@ pub fn parse_file_config(text: &str) -> Result<FileConfig> {
   let mut file: FileConfig =
     toml::from_str(text).map_err(|e| anyhow!(describe_toml_error(text, &e)))?;
   validate(text, &file)?;
+  if !file.hooks.is_empty() {
+    crate::hooks::parse_list(text, Path::new(""), crate::hooks::Origin::User)?;
+  }
   file.text = Some(text.into());
   Ok(file)
 }
@@ -1551,6 +1579,31 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # key_env = "BRAVE_API_KEY"
 # allow_private = false
 
+# Hooks (docs/hooks.md): commands of yours that run when something
+# happens: PreToolUse (may refuse a call), PostToolUse (after a call: a
+# formatter, the tests), UserPromptSubmit and SessionStart (may add
+# context), Stop, HelperStart, HelperStop. They run in the commands'
+# sandbox; {path} is the file of the call. A project's hooks (in its
+# .chook/config.toml) run only once approved with /hooks;
+# `project_hooks = false` at the top of this file ignores them.
+#
+# [[hooks]]
+# event = "PostToolUse"
+# match = "write|edit:**/*.rs"
+# run = "rustfmt {path}"
+# timeout = 60
+
+# Custom commands and skills (docs/custom-commands.md): Markdown files in
+# commands/ and skills/ next to this file, and in a project's
+# .chook/commands/ and .chook/skills/. claude reads a project's
+# .claude/commands/ and .claude/skills/ too, claude_user ~/.claude/'s.
+#
+# [custom_commands]
+# enabled = true
+# claude = true
+# claude_user = false
+# skills = true
+
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
 #
@@ -1843,6 +1896,11 @@ mod tests {
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
     assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
+    assert_eq!(cfg.hooks.len(), 1);
+    assert_eq!(
+      cfg.custom_commands.as_ref().unwrap().claude_user,
+      Some(false)
+    );
     let sub = cfg.subagents();
     assert_eq!(sub.timeout, std::time::Duration::from_secs(15 * 60));
     assert_eq!(sub.workspaces_dir, Some(expand_tilde("~/chook-workspaces")));
