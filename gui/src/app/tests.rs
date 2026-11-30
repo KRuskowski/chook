@@ -2387,3 +2387,97 @@ fn chook_started_again_keeps_the_sessions_mode() {
   // A second time replaces it rather than adding one more.
   assert_eq!(launch.with_mode("ask").args, ["--mode", "ask"]);
 }
+
+/// The Markdown of the transcript's cards.
+fn card_markdown(app: &App) -> Vec<String> {
+  let mut out = Vec::new();
+  walk(&app.ui, &mut |w| {
+    if let Widget::Markdown { source, .. } = w {
+      out.push(source.clone());
+    }
+  });
+  out
+}
+
+#[test]
+fn a_long_change_shows_its_first_lines_until_asked() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  let diff: String = (0..300).map(|i| format!("+line {i}\n")).collect();
+  app.pump([
+    event(json!({"type": "user_message", "text": "write big.rs"})),
+    event(json!({"type": "change_shown", "title": "big.rs",
+      "summary": "+300", "diff": diff})),
+  ]);
+  app.frame(size(), 0.0);
+  let diff_of = |app: &App| {
+    card_markdown(app)
+      .into_iter()
+      .find(|m| m.contains("+line 0"))
+      .expect("the diff")
+  };
+  let folded = diff_of(&app);
+  assert!(folded.contains("+line 23") && !folded.contains("+line 24\n"));
+  assert!(folded.contains("276 more lines"), "{folded}");
+  let toggle = spot_action(&app, "change:toggle:");
+  click_at(&mut app, &toggle, &mut clip);
+  app.frame(size(), 0.0);
+  assert!(diff_of(&app).contains("+line 299"));
+  assert!(texts(&app).iter().any(|t| t == "Show less"));
+  // A short one is shown whole, without a button.
+  let mut app = ready();
+  app.pump([
+    event(json!({"type": "user_message", "text": "fix a.rs"})),
+    event(json!({"type": "change_shown", "title": "a.rs",
+      "summary": "+1 -1", "diff": "-x\n+y\n"})),
+  ]);
+  app.frame(size(), 0.0);
+  assert!(!texts(&app).iter().any(|t| t.starts_with("Show all")));
+}
+
+/// The first action shown that starts with `prefix`.
+fn spot_action(app: &App, prefix: &str) -> String {
+  let mut found = None;
+  walk(&app.ui, &mut |w| {
+    if let Widget::Button { action: a, .. } = w
+      && a.starts_with(prefix)
+      && found.is_none()
+    {
+      found = Some(a.clone());
+    }
+  });
+  found.unwrap_or_else(|| panic!("no {prefix}… shown"))
+}
+
+#[test]
+fn a_resumed_conversation_says_it_is_loading_and_why_it_failed() {
+  let mut app = ready();
+  app.pump([event(json!({"type": "session_started", "id": "c1",
+    "resumed": true, "messages": 271, "notes": []}))]);
+  let out = app.outbox();
+  let history = out
+    .iter()
+    .find(|r| r.method == "session/history")
+    .expect("history asked");
+  app.frame(size(), 0.0);
+  // Not the empty start page: the list, saying what comes.
+  assert!(app.list_tab.is_some(), "the start page instead of the list");
+  assert!(
+    texts(&app)
+      .iter()
+      .any(|t| t.contains("Loading the conversation… (271 messages)")),
+    "{:?}",
+    texts(&app)
+  );
+  app.pump([line(json!({"jsonrpc": "2.0", "id": history.id,
+    "error": {"code": -32000, "message": "cannot read c1.json"}}))]);
+  app.frame(size(), 0.0);
+  assert!(app.list_tab.is_some());
+  assert!(
+    card_markdown(&app)
+      .iter()
+      .any(|m| m.contains("could not be shown: cannot read c1.json")),
+    "{:?}",
+    card_markdown(&app)
+  );
+}

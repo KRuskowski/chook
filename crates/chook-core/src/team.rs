@@ -1031,8 +1031,7 @@ impl Hub {
           },
           _ => Slot::Failed(format!(
             "the memory is off{}",
-            m.off
-              .as_deref()
+            m.off_reason()
               .map(|w| format!(" ({w})"))
               .unwrap_or_default()
           )),

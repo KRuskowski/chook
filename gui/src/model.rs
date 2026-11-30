@@ -232,6 +232,9 @@ pub enum Dialog {
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
+  /// Ask before leaving a conversation chook still works on: for a new
+  /// one (`None`) or the saved conversation `id`.
+  ConfirmSwitch(Option<String>),
   /// A new short name for a helper.
   RenameHelper(String),
   /// The memory view: the layers side by side or the link graph, a
@@ -515,6 +518,12 @@ pub struct Model {
   pub restart: Option<(FolderChange, p::FoldersChanged)>,
   /// A change of folders is on its way.
   pub folders_busy: bool,
+  /// `session/new` or `session/resume` was sent: the next
+  /// `session_started` replaces the transcript.
+  switching: bool,
+  /// The conversation whose history was asked for (see
+  /// [`Model::check_history`]).
+  history_for: Option<String>,
 }
 
 impl Default for Model {
@@ -563,6 +572,8 @@ impl Model {
       custom: Vec::new(),
       hooks: Vec::new(),
       custom_asked: false,
+      switching: false,
+      history_for: None,
     };
     m.request(
       method::INITIALIZE,
@@ -757,6 +768,8 @@ impl Model {
         self.refresh_workspaces();
       }
       Pending::SessionInfo => {
+        // `switching` stays until the conversation's `session_started`,
+        // which may come before or after this answer.
         if let Ok(info) = parse::<p::SessionInfo>(result) {
           for note in info.notes {
             self.notice(NoticeKind::Note, note);
@@ -1009,6 +1022,14 @@ impl Model {
       Pending::Rewind(_) | Pending::Checkpoints(_) => {
         rewind::failed(self, pending, message)
       }
+      Pending::SessionInfo => {
+        self.switching = false;
+        self.notice(NoticeKind::Error, message);
+      }
+      Pending::History => {
+        self.main.loading_failed(&message);
+        self.notice(NoticeKind::Error, message);
+      }
       _ => self.notice(NoticeKind::Error, message),
     }
   }
@@ -1180,7 +1201,10 @@ impl Model {
 
   fn event(&mut self, event: Event) {
     match event {
-      Event::StatusChanged(s) => self.status = Some(s),
+      Event::StatusChanged(s) => {
+        self.status = Some(s);
+        self.check_history();
+      }
       Event::Notice { kind, text } => self.notice(kind, text),
       Event::UpdateAvailable {
         version,
@@ -1271,6 +1295,7 @@ impl Model {
         }
       }
       Event::SessionStarted {
+        ref id,
         resumed,
         messages,
         ref notes,
@@ -1287,9 +1312,24 @@ impl Model {
         }
         self.queued.clear();
         self.approvals.retain(|a| a.helper.is_some());
-        self.main.apply(&event);
+        // Only what this window asked for replaces what it shows; a
+        // conversation that starts by itself goes below (its banner says
+        // which), so nothing on show disappears.
+        if std::mem::take(&mut self.switching) || !self.main.has_messages() {
+          self.main.apply(&event);
+        } else {
+          self.main.start_below(&event);
+          self.notice(
+            NoticeKind::Warning,
+            "chook started another conversation; the one above is saved \
+             (the history button lists it)",
+          );
+        }
+        self.history_for = id.clone();
         if resumed && messages > 0 {
-          // The earlier messages, to show the conversation in full.
+          // The earlier messages, to show the conversation in full; until
+          // they are here, the view says they are coming.
+          self.main.start_loading(messages);
           self.request(method::SESSION_HISTORY, Value::Null, Pending::History);
         }
       }
@@ -2123,12 +2163,69 @@ impl Model {
     self.set_mode(MODES[(i + 1) % MODES.len()]);
   }
 
+  /// Starts a new conversation. While chook works on this one, asks
+  /// first ([`Dialog::ConfirmSwitch`]): the engine would start it only
+  /// when the turn is over, emptying the view long after the click.
   pub fn new_session(&mut self) {
-    if self.ready() {
-      self.dialog = None;
-      self.tab = Tab::Main;
-      self.request(method::SESSION_NEW, Value::Null, Pending::SessionInfo);
+    if !self.ready() {
+      return;
     }
+    if self.busy() {
+      self.dialog = Some(Dialog::ConfirmSwitch(None));
+      return;
+    }
+    self.dialog = None;
+    self.tab = Tab::Main;
+    self.switching = true;
+    self.request(method::SESSION_NEW, Value::Null, Pending::SessionInfo);
+  }
+
+  /// The answer to [`Dialog::ConfirmSwitch`]: stops the turn, then
+  /// starts the new conversation or resumes the one asked for.
+  pub fn switch_confirmed(&mut self) {
+    let Some(Dialog::ConfirmSwitch(to)) = self.dialog.take() else {
+      return;
+    };
+    self.cancel_turn();
+    self.tab = Tab::Main;
+    self.switching = true;
+    match to {
+      None => {
+        self.request(method::SESSION_NEW, Value::Null, Pending::SessionInfo)
+      }
+      Some(id) => self.request(
+        method::SESSION_RESUME,
+        json!({"id": id}),
+        Pending::SessionInfo,
+      ),
+    }
+  }
+
+  /// The history of the conversation on show was asked for (a rewind
+  /// reloads it).
+  pub(super) fn mark_history_asked(&mut self) {
+    if let Some(id) = self.status.as_ref().and_then(|s| s.conversation.clone())
+    {
+      self.history_for = Some(id);
+    }
+  }
+
+  /// The status names a saved conversation of which the view shows
+  /// nothing (it was emptied, or its history never came): shows it
+  /// again from `session/history`, once per conversation.
+  fn check_history(&mut self) {
+    let Some(id) = self.status.as_ref().and_then(|s| s.conversation.clone())
+    else {
+      return;
+    };
+    if self.switching
+      || self.main.has_messages()
+      || self.history_for.as_ref() == Some(&id)
+    {
+      return;
+    }
+    self.history_for = Some(id);
+    self.request(method::SESSION_HISTORY, Value::Null, Pending::History);
   }
 
   /// Opens the list of saved conversations.
@@ -2294,8 +2391,13 @@ impl Model {
     let Some(id) = id else {
       return;
     };
+    if self.busy() {
+      self.dialog = Some(Dialog::ConfirmSwitch(Some(id)));
+      return;
+    }
     self.dialog = None;
     self.tab = Tab::Main;
+    self.switching = true;
     self.request(
       method::SESSION_RESUME,
       json!({"id": id}),
@@ -3025,6 +3127,133 @@ mod tests {
     assert_eq!(m.take_outbox()[0].params["name"], "release notes");
     m.new_session();
     assert_eq!(methods(&m.take_outbox()), ["session/new"]);
+  }
+
+  /// A conversation with a question and part of an answer, chook still
+  /// at work on it.
+  fn working() -> Model {
+    let mut m = ready(true);
+    m.line(&event(json!({"type": "session_started", "id": null,
+      "resumed": false, "messages": 0, "notes": []})));
+    m.line(&event(
+      json!({"type": "user_message", "text": "fix the bugs"}),
+    ));
+    m.line(&event(json!({"type": "request_started", "model": "big"})));
+    m.line(&event(json!({"type": "assistant_delta", "text": "On it."})));
+    m.take_outbox();
+    m
+  }
+
+  fn questions(m: &Model) -> Vec<String> {
+    m.main
+      .items()
+      .iter()
+      .filter_map(|i| match &i.entry {
+        Entry::User { text, .. } => Some(text.clone()),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn leaving_a_conversation_chook_works_on_is_asked_first() {
+    // A click on New (or a saved conversation) during a turn used to be
+    // queued by the engine until the turn was over, then emptied the
+    // view minutes later, out of the blue.
+    let mut m = working();
+    m.new_session();
+    assert!(m.take_outbox().is_empty(), "nothing sent before the answer");
+    assert_eq!(m.dialog, Some(Dialog::ConfirmSwitch(None)));
+    m.close_dialog();
+    assert!(m.take_outbox().is_empty());
+    assert_eq!(questions(&m), ["fix the bugs"]);
+    // Stop and switch: the turn stops, then the new conversation.
+    m.new_session();
+    m.switch_confirmed();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["turn/cancel", "session/new"]);
+    // The answer may come before the event (they travel apart).
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[1].id, "result": {
+        "messages": 0, "notes": []}})
+      .to_string(),
+    );
+    m.line(&event(json!({"type": "session_started", "id": null,
+      "resumed": false, "messages": 0, "notes": []})));
+    assert!(questions(&m).is_empty(), "asked for: the view starts over");
+    // Resuming another one asks the same way.
+    let mut m = working();
+    m.resume(Some("b".into()));
+    assert!(m.take_outbox().is_empty());
+    m.switch_confirmed();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["turn/cancel", "session/resume"]);
+    assert_eq!(out[1].params["id"], "b");
+  }
+
+  #[test]
+  fn a_conversation_the_window_did_not_ask_for_goes_below() {
+    let mut m = working();
+    m.line(&event(json!({"type": "session_started", "id": "c2",
+      "resumed": false, "messages": 0, "notes": []})));
+    assert_eq!(questions(&m), ["fix the bugs"], "nothing disappears");
+    let banners = m
+      .main
+      .items()
+      .iter()
+      .filter(|i| matches!(i.entry, Entry::Session { .. }))
+      .count();
+    assert_eq!(banners, 2);
+    assert!(
+      m.take_notices()
+        .iter()
+        .any(|(k, t)| *k == NoticeKind::Warning && t.contains("another"))
+    );
+    // Its history goes under its own banner.
+    m.line(&event(json!({"type": "session_started", "id": "c3",
+      "resumed": true, "messages": 1, "notes": []})));
+    let out = m.take_outbox();
+    let id = out
+      .iter()
+      .find(|r| r.method == "session/history")
+      .expect("history asked")
+      .id
+      .clone();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id, "result": {"messages": [
+        {"role": "user", "text": "earlier question"}], "compactions": []}})
+      .to_string(),
+    );
+    assert_eq!(questions(&m), ["fix the bugs", "earlier question"]);
+  }
+
+  #[test]
+  fn a_saved_conversation_the_view_shows_nothing_of_comes_back() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "session_started", "id": null,
+      "resumed": false, "messages": 0, "notes": []})));
+    m.take_outbox();
+    let status = |id: &str| {
+      event(json!({"type": "status_changed", "model": "big",
+        "provider": "work", "mode": "ask", "tools": true, "busy": false,
+        "helpers": [], "conversation": id}))
+    };
+    m.line(&status("c1"));
+    assert_eq!(methods(&m.take_outbox()), ["session/history"]);
+    // Once.
+    m.line(&status("c1"));
+    assert!(m.take_outbox().is_empty());
+    // A conversation on show is not loaded again.
+    let mut m = working();
+    m.line(&status("c4"));
+    assert!(m.take_outbox().is_empty());
+    // Nor one whose history a resume asked for already.
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "session_started", "id": "c5",
+      "resumed": true, "messages": 3, "notes": []})));
+    assert_eq!(methods(&m.take_outbox()), ["session/history"]);
+    m.line(&status("c5"));
+    assert!(m.take_outbox().is_empty());
   }
 
   #[test]

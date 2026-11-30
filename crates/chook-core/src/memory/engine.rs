@@ -389,6 +389,75 @@ impl Memory {
     Ok(memory)
   }
 
+  /// Whether opening the memory in `dir` for `ctx` with full access
+  /// ([`MemoryAccess::main`]) writes nothing: no older memory waits to be
+  /// converted, and every layer the view needs is there as it should be.
+  /// Creating a layer flushes some twenty files and folders, which on a
+  /// busy disk takes seconds each; a session that would have to opens its
+  /// memory in the background instead (see `SessionMemory`).
+  pub fn opens_without_writing(dir: &Path, ctx: &Context) -> bool {
+    use super::layers::{self, LayerInfo};
+    if super::migrate::pending(dir) {
+      return false;
+    }
+    let Ok(all) = layers::scan(dir) else {
+      return false;
+    };
+    let of_kind = |kind: RegionKind| {
+      all.iter().filter(move |i| i.meta.kind == kind.as_str())
+    };
+    if of_kind(RegionKind::Global).next().is_none() {
+      return false;
+    }
+    // As `resolve_project` finds a project: by key, else by folder, and
+    // only when nothing about it would be written.
+    let project = |p: &ProjectRef| -> Option<&LayerInfo> {
+      let key = project_key(p);
+      let named = crate::projects::named_project(&p.root).is_some();
+      let path =
+        (!named).then(|| canonical(&p.root).to_string_lossy().into_owned());
+      let found = of_kind(RegionKind::Project)
+        .find(|i| i.meta.key == key)
+        .or_else(|| {
+          let path = path.as_ref()?;
+          of_kind(RegionKind::Project)
+            .find(|i| i.meta.path.as_ref() == Some(path))
+        })?;
+      let m = &found.meta;
+      let same = m.key == key
+        && m.name == project_name(p)
+        && m.path == path
+        && m.remote == p.remote;
+      same.then_some(found)
+    };
+    if let Some(p) = &ctx.project
+      && project(p).is_none()
+    {
+      return false;
+    }
+    if let Some(ws) = &ctx.workspace {
+      let key = workspace_key(ws);
+      let Some(found) =
+        of_kind(RegionKind::Workspace).find(|i| i.meta.key == key)
+      else {
+        return false;
+      };
+      for p in &ws.projects {
+        match project(p) {
+          Some(info) if found.meta.projects.contains(&info.meta.id) => {}
+          _ => return false,
+        }
+      }
+    }
+    if let (Some(name), Some(home)) = (&ctx.agent, ctx.home_project()) {
+      let key = agent_key(&project_key(home), name);
+      if !of_kind(RegionKind::Agent).any(|i| i.meta.key == key) {
+        return false;
+      }
+    }
+    true
+  }
+
   /// A handle that sees every layer, with full access: for export,
   /// import, statistics and maintenance, never for the model.
   pub fn open_admin(dir: &Path) -> Result<Memory> {

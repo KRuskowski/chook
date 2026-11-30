@@ -968,8 +968,12 @@ impl App {
       k.1 = STALE;
     }
     sync(&mut cache, self.model.shown(), &self.theme);
-    let splash =
-      tab == Tab::Main && !self.model.main.has_messages() && active.is_none();
+    // Not while a resumed conversation's messages are on their way: the
+    // list says so (an empty start page looked like a lost conversation).
+    let splash = tab == Tab::Main
+      && !self.model.main.has_messages()
+      && !self.model.main.loading()
+      && active.is_none();
     if splash {
       self.lists.insert(tab, cache);
       self.list_tab = None;
@@ -1167,6 +1171,28 @@ impl App {
         body,
         size,
         &view::modal_style(&theme, 520.0),
+      ));
+    } else if let Some(Dialog::ConfirmSwitch(to)) = &self.model.dialog {
+      let what = match to {
+        None => "start a new conversation",
+        Some(_) => "switch to the other conversation",
+      };
+      let body = view::confirm(
+        &format!("{}  chook is still working", ui_icon::TriangleAlert),
+        &format!(
+          "To {what}, chook stops its work on this one first. The \
+           conversation stays saved; the history button brings it back."
+        ),
+        &[
+          ("Keep working", "switch:keep"),
+          ("Stop and switch", "switch:confirm"),
+        ],
+        &theme,
+      );
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, 460.0),
       ));
     } else if let Some(Dialog::ConfirmDrop(name)) = &self.model.dialog {
       let body = view::confirm(
@@ -1389,6 +1415,7 @@ impl App {
           self.model.dialog,
           Some(
             Dialog::ConfirmDrop(_)
+              | Dialog::ConfirmSwitch(_)
               | Dialog::ConfirmMcp(_)
               | Dialog::ConfirmHook(_)
               | Dialog::Rewind(_)
@@ -1532,6 +1559,8 @@ impl App {
           self.model.mcp_approve_confirmed();
         } else if matches!(self.model.dialog, Some(Dialog::ConfirmHook(_))) {
           self.model.hook_approve_confirmed();
+        } else if matches!(self.model.dialog, Some(Dialog::ConfirmSwitch(_))) {
+          self.model.switch_confirmed();
         } else {
           self.model.helper_drop_confirmed();
         }
@@ -2700,6 +2729,8 @@ impl App {
         }
       }
       ("drop", "keep") => self.model.close_dialog(),
+      ("switch", "keep") => self.model.close_dialog(),
+      ("switch", "confirm") => self.model.switch_confirmed(),
       ("rewind", what) => {
         use chook_protocol::RewindConflicts as C;
         match what {
@@ -2744,6 +2775,14 @@ impl App {
         }
       }
       ("compact", "now") => self.model.compact_now(),
+      ("change", rest) => match rest.split_once(':') {
+        Some(("toggle", id)) => {
+          if let Ok(id) = id.parse() {
+            self.model.shown_mut().toggle_change(id);
+          }
+        }
+        _ => return false,
+      },
       ("command", rest) => match rest.split_once(':') {
         Some(("toggle", id)) => {
           if let Ok(id) = id.parse() {

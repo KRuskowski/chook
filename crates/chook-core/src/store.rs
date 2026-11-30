@@ -6,6 +6,10 @@
 //! `chook -c` can pick it up; `chook --resume` lists them all (see
 //! [`Store::list`]). The data dir is `config::data_dir()` in normal use and
 //! any directory in tests.
+//!
+//! A session saves through a [`Saver`]: the files are written and flushed
+//! to disk on a thread of its own, so that a busy disk, where one flush
+//! can take seconds, never holds up the conversation.
 
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
@@ -853,20 +857,31 @@ impl Store {
   /// Writes the conversation and makes it the latest one. Assigns an id on
   /// the first save. Returns the file written.
   pub fn save(&self, conv: &mut Conversation) -> Result<PathBuf> {
+    let id = self.prepare(conv)?;
+    self.write(&id, conv)
+  }
+
+  /// What [`Store::save`] does before writing: the time of the save, and
+  /// the id on the first save.
+  fn prepare(&self, conv: &mut Conversation) -> Result<String> {
     let dir = self.conversations();
     fs::create_dir_all(&dir)
       .with_context(|| format!("cannot create {}", dir.display()))?;
     conv.updated = Local::now();
-    let id = match &conv.id {
-      Some(id) => id.clone(),
+    match &conv.id {
+      Some(id) => Ok(id.clone()),
       None => {
         let id = self.reserve_id(&conv.created)?;
         conv.id = Some(id.clone());
-        id
+        Ok(id)
       }
-    };
+    }
+  }
+
+  /// Writes conversation `id` and makes it the latest one.
+  fn write(&self, id: &str, conv: &Conversation) -> Result<PathBuf> {
     let json = serde_json::to_string_pretty(conv)?;
-    let path = dir.join(format!("{id}.json"));
+    let path = self.conversations().join(format!("{id}.json"));
     write_atomic(&path, &json)?;
     write_atomic(&self.last_path(), &json)?;
     Ok(path)
@@ -898,11 +913,7 @@ impl Store {
   /// The conversation saved as `<id>.json`. Later saves go to the same
   /// file.
   pub fn load(&self, id: &str) -> Result<Conversation> {
-    let plain = !id.is_empty()
-      && !id.starts_with('.')
-      && !id.contains(['/', '\\', ':'])
-      && !id.contains(char::is_whitespace);
-    if !plain {
+    if !plain_id(id) {
       anyhow::bail!(
         "`{id}` is not the ID of a saved conversation; `chook --resume` \
          lists them"
@@ -984,6 +995,23 @@ impl Store {
     Ok(out)
   }
 
+  /// The model of saved conversation `id`, if it was with `provider`.
+  /// Reads only those two fields: a long conversation is megabytes.
+  pub fn model_of(&self, id: &str, provider: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Head {
+      provider: String,
+      model: String,
+    }
+    if !plain_id(id) {
+      return None;
+    }
+    let path = self.conversations().join(format!("{id}.json"));
+    let text = fs::read_to_string(path).ok()?;
+    let head: Head = serde_json::from_str(&text).ok()?;
+    (head.provider == provider).then_some(head.model)
+  }
+
   /// The model of the latest conversation, if it was with `provider`.
   pub fn last_model(&self, provider: &str) -> Option<String> {
     let conv = self.load_last().ok()??;
@@ -1021,6 +1049,167 @@ impl Store {
   }
 }
 
+/// An id of a saved conversation, not a path.
+fn plain_id(id: &str) -> bool {
+  !id.is_empty()
+    && !id.starts_with('.')
+    && !id.contains(['/', '\\', ':'])
+    && !id.contains(char::is_whitespace)
+}
+
+/// Saves conversations on a thread of its own (see the module docs). Of
+/// the states of a conversation handed over while an earlier one was
+/// written, only the newest is written. Dropping it waits until
+/// everything handed over is on disk.
+pub struct Saver {
+  root: PathBuf,
+  queue: std::sync::Arc<SaveQueue>,
+  thread: Option<std::thread::JoinHandle<()>>,
+  /// Runs before each write in the background (tests: a slow disk).
+  before_write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct SaveQueue {
+  state: std::sync::Mutex<SaveState>,
+  changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SaveState {
+  /// Conversations waiting to be written, by id, oldest first.
+  waiting: Vec<(String, Box<Conversation>)>,
+  /// One is being written.
+  writing: bool,
+  /// The saver is dropped: the thread ends once nothing waits.
+  closing: bool,
+  /// The last failure, not reported yet.
+  failed: Option<String>,
+}
+
+impl Saver {
+  pub fn new(store: &Store) -> Saver {
+    Saver {
+      root: store.root.clone(),
+      queue: Default::default(),
+      thread: None,
+      before_write: None,
+    }
+  }
+
+  /// Gives the conversation its save time (and on its first save its id)
+  /// and has it written. Fails when the id cannot be reserved, or with
+  /// what an earlier write in the background failed with.
+  pub fn save(&mut self, conv: &mut Conversation) -> Result<()> {
+    let store = Store::new(&self.root);
+    let id = store.prepare(conv)?;
+    let copy = Box::new(conv.clone());
+    let failed = {
+      let mut st = self.lock();
+      match st.waiting.iter_mut().find(|(w, _)| *w == id) {
+        Some((_, waiting)) => *waiting = copy,
+        None => st.waiting.push((id, copy)),
+      }
+      st.failed.take()
+    };
+    self.queue.changed.notify_all();
+    if self.thread.is_none() {
+      let queue = std::sync::Arc::clone(&self.queue);
+      let before = self.before_write.clone();
+      let spawned = std::thread::Builder::new()
+        .name("chook-save".into())
+        .spawn(move || write_forever(&store, &queue, before.as_deref()));
+      match spawned {
+        Ok(t) => self.thread = Some(t),
+        // No thread: written here, as before.
+        Err(_) => self.write_waiting(&Store::new(&self.root)),
+      }
+    }
+    match failed {
+      Some(why) => Err(anyhow::anyhow!(why)),
+      None => Ok(()),
+    }
+  }
+
+  /// Waits until everything handed over is written (before the files are
+  /// read, and at the end).
+  pub fn flush(&self) {
+    if self.thread.is_none() {
+      return;
+    }
+    let mut st = self.lock();
+    while !st.waiting.is_empty() || st.writing {
+      st = self
+        .queue
+        .changed
+        .wait(st)
+        .unwrap_or_else(|e| e.into_inner());
+    }
+  }
+
+  fn lock(&self) -> std::sync::MutexGuard<'_, SaveState> {
+    self.queue.state.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
+  fn write_waiting(&self, store: &Store) {
+    let waiting = std::mem::take(&mut self.lock().waiting);
+    for (id, conv) in waiting {
+      if let Err(e) = store.write(&id, &conv) {
+        self.lock().failed = Some(format!("{e:#}"));
+      }
+    }
+  }
+}
+
+impl Drop for Saver {
+  fn drop(&mut self) {
+    self.lock().closing = true;
+    self.queue.changed.notify_all();
+    if let Some(t) = self.thread.take() {
+      let _ = t.join();
+    }
+  }
+}
+
+/// The saver's thread: writes what waits, oldest first, until the saver
+/// is dropped and nothing waits any more.
+fn write_forever(
+  store: &Store,
+  queue: &SaveQueue,
+  before: Option<&(dyn Fn() + Send + Sync)>,
+) {
+  let lock = || queue.state.lock().unwrap_or_else(|e| e.into_inner());
+  loop {
+    let next = {
+      let mut st = lock();
+      loop {
+        if !st.waiting.is_empty() {
+          st.writing = true;
+          break Some(st.waiting.remove(0));
+        }
+        if st.closing {
+          break None;
+        }
+        st = queue.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+      }
+    };
+    let Some((id, conv)) = next else {
+      return;
+    };
+    if let Some(f) = before {
+      f();
+    }
+    let result = store.write(&id, &conv);
+    let mut st = lock();
+    st.writing = false;
+    if let Err(e) = result {
+      st.failed = Some(format!("{e:#}"));
+    }
+    drop(st);
+    queue.changed.notify_all();
+  }
+}
+
 /// The model of the latest saved conversation, if it was with `provider`.
 pub fn last_model(provider: &str) -> Option<String> {
   Store::open()?.last_model(provider)
@@ -1028,8 +1217,7 @@ pub fn last_model(provider: &str) -> Option<String> {
 
 /// The model of the saved conversation `id`, if it was with `provider`.
 pub fn model_of(id: &str, provider: &str) -> Option<String> {
-  let conv = Store::open()?.load(id).ok()?;
-  (conv.provider == provider).then_some(conv.model)
+  Store::open()?.model_of(id, provider)
 }
 
 /// Writes via a temporary file and a rename, so a crash never leaves a
@@ -1087,6 +1275,66 @@ mod tests {
     let file: Conversation =
       serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(file, conv);
+  }
+
+  #[test]
+  fn a_slow_disk_does_not_hold_up_saving() {
+    use std::sync::mpsc;
+    let tmp = TempDir::new();
+    let store = Store::new(&tmp.0);
+    // Each write waits for a go, as on a disk where a flush takes
+    // seconds; a save used to wait for both files to be flushed.
+    let (go, wait) = mpsc::channel::<()>();
+    let (entered, writing) = mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let entered = std::sync::Mutex::new(entered);
+    let writes = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&writes);
+    let mut saver = Saver::new(&store);
+    saver.before_write = Some(std::sync::Arc::new(move || {
+      entered.lock().unwrap().send(()).unwrap();
+      wait.lock().unwrap().recv().unwrap();
+      counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let mut conv = sample("m1");
+    let start = std::time::Instant::now();
+    saver.save(&mut conv).unwrap();
+    let id = conv.id.clone().expect("an id at once");
+    writing.recv().unwrap();
+    // While the first write waits, two more saves: only the newest of
+    // them is written.
+    conv.messages.push(Entry::user("second"));
+    saver.save(&mut conv).unwrap();
+    conv.messages.push(Entry::user("third"));
+    saver.save(&mut conv).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    go.send(()).unwrap();
+    writing.recv().unwrap();
+    go.send(()).unwrap();
+    saver.flush();
+    assert_eq!(writes.load(Ordering::SeqCst), 2);
+    let back = store.load(&id).unwrap();
+    assert_eq!(back.messages.len(), conv.messages.len());
+    assert_eq!(store.load_last().unwrap().unwrap().messages.len(), 4);
+    // Dropping it writes what waits.
+    let mut saver = Saver::new(&store);
+    conv.messages.push(Entry::user("fourth"));
+    saver.save(&mut conv).unwrap();
+    drop(saver);
+    assert_eq!(store.load(&id).unwrap().messages.len(), 5);
+  }
+
+  #[test]
+  fn the_model_of_a_conversation_is_read_without_the_rest() {
+    let tmp = TempDir::new();
+    let store = Store::new(&tmp.0);
+    let mut conv = sample("m1");
+    store.save(&mut conv).unwrap();
+    let id = conv.id.unwrap();
+    assert_eq!(store.model_of(&id, "acme").as_deref(), Some("m1"));
+    assert_eq!(store.model_of(&id, "other"), None);
+    assert_eq!(store.model_of("../x", "acme"), None);
+    assert_eq!(store.model_of("missing", "acme"), None);
   }
 
   #[test]
