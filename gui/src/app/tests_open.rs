@@ -158,6 +158,8 @@ fn report(keyed: bool) -> Value {
       {"key": "memory.enabled", "kind": "bool", "default": "true"},
       {"key": "max_agents", "kind": "int", "default": "3", "min": 1.0,
        "max": 16.0},
+      {"key": "agent.max_rounds", "kind": "int", "default": "200",
+       "min": 0.0, "max": 100000.0},
       {"key": "context.threshold", "kind": "float", "default": "0.8"}
     ]
   })

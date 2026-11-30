@@ -1045,12 +1045,14 @@ impl Transcript {
         return false;
       }
       Event::ApprovalRequested(req) => self.approval(req),
-      Event::ContinueRequested(req) => self.push(Entry::Continue {
-        id: req.id,
-        text: req.text.clone(),
-        more: req.more.clone(),
-        answer: None,
-      }),
+      Event::ContinueRequested(req) => {
+        self.push(Entry::Continue {
+          id: req.id,
+          text: req.text.clone(),
+          more: req.more.clone(),
+          answer: None,
+        });
+      }
       Event::ContinueResolved { id, keep_going } => {
         let found = self.items.iter().rev().find_map(|i| match &i.entry {
           Entry::Continue { id: c, .. } if c == id => Some(i.id),

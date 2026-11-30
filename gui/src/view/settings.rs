@@ -164,6 +164,9 @@ fn control(app: &App, row: &Row) -> Widget {
         format!("{} %", (v * 100.0).round())
       } else if key == "agent.max_rounds" && now == "0" {
         "no limit".to_string()
+      } else if key == "agent.max_rounds" && now.is_empty() {
+        // A chook that does not report it yet: its default.
+        "200".to_string()
       } else {
         now
       };

@@ -12,12 +12,12 @@ mod common;
 use std::path::Path;
 use std::time::Instant;
 
-use common::{STEP, Server, fits, text, tool_call, tool_names, tool_results};
+use common::{LIMIT, Server, fits, text, tool_call, tool_names, tool_results};
 use serde_json::{Value, json};
 
 /// One test at a time: each starts a whole session (sandbox, supervisor,
-/// memory), and several at once on a busy machine run into the time
-/// limit of a step.
+/// memory), which is slow on a busy machine; one after the other keeps
+/// the load of the run down.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -80,7 +80,7 @@ fn start(
 /// Reads events until one of type `kind`; returns it. Every event is
 /// checked against the schema and kept in `events`.
 fn until(server: &mut Server, events: &mut Vec<Value>, kind: &str) -> Value {
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "no {kind}: {events:#?}");
     let msg = server.next();

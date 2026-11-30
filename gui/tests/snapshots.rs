@@ -2224,6 +2224,7 @@ fn config_report(keyed: bool) -> chook_protocol::ConfigReport {
       {"key": "permissions.mode", "kind": "choice", "default": "auto-edit"},
       {"key": "helpers.orchestrate", "kind": "bool", "default": "true"},
       {"key": "max_agents", "kind": "int", "default": "3"},
+      {"key": "agent.max_rounds", "kind": "int", "default": "200"},
       {"key": "memory.enabled", "kind": "bool", "default": "true"},
       {"key": "memory.embeddings", "kind": "choice", "default": "local"},
       {"key": "web.enabled", "kind": "bool", "default": "true"},

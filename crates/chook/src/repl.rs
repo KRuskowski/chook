@@ -1727,8 +1727,18 @@ impl Repl {
           crate::approval::ask_continue(&request.text, &request.more)
         });
         crate::anim::background_show();
-        // Nobody to ask (no terminal): stop, with a summary.
-        self.engine.answer_continue(request.id, go.unwrap_or(false))
+        use crate::approval::Continue;
+        match go {
+          Continue::Go => self.engine.answer_continue(request.id, true),
+          // Nobody to ask (no terminal): stop, with a summary.
+          Continue::Stop | Continue::NoTerminal => {
+            self.engine.answer_continue(request.id, false)
+          }
+          Continue::Cancel => {
+            self.engine.cancel();
+            Ok(())
+          }
+        }
       }
       Event::ContinueResolved { .. } => Ok(()),
       Event::Notice { kind, text } => {

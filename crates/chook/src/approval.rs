@@ -262,11 +262,24 @@ pub fn parse_continue(line: &str) -> Option<bool> {
   }
 }
 
+/// The answer to "keep going?" on the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Continue {
+  Go,
+  /// Stop, and have the model sum up.
+  Stop,
+  /// Ctrl+C or the end of input: stop the turn at once.
+  Cancel,
+  /// There is no terminal to ask on.
+  NoTerminal,
+}
+
 /// Asks on the terminal device whether a question that reached a limit
-/// goes on (`more`: what that gives, e.g. `another 200 rounds`). `None`
-/// without a terminal; Ctrl+C stops.
-pub fn ask_continue(text: &str, more: &str) -> Option<bool> {
-  let mut tty = Terminal::open()?;
+/// goes on (`more`: what that gives, e.g. `another 200 rounds`).
+pub fn ask_continue(text: &str, more: &str) -> Continue {
+  let Some(mut tty) = Terminal::open() else {
+    return Continue::NoTerminal;
+  };
   let colors = colors_enabled();
   let shown = if colors {
     format!("{BOLD}{text}{Reset}")
@@ -282,12 +295,13 @@ pub fn ask_continue(text: &str, more: &str) -> Option<bool> {
   loop {
     match tty.read_line(&prompt) {
       Line::Text(t) => match parse_continue(&t) {
-        Some(go) => return Some(go),
+        Some(true) => return Continue::Go,
+        Some(false) => return Continue::Stop,
         None => tty.say(&format!(
           "{INDENT}press Enter to go on, or n to stop and get a summary"
         )),
       },
-      Line::Interrupted | Line::Eof => return Some(false),
+      Line::Interrupted | Line::Eof => return Continue::Cancel,
     }
   }
 }
@@ -704,6 +718,17 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn keep_going_is_enter_and_stopping_is_n() {
+    for go in ["", " ", "y", "Yes", "c", "continue"] {
+      assert_eq!(parse_continue(go), Some(true), "{go:?}");
+    }
+    for stop in ["n", "No", "q", "stop"] {
+      assert_eq!(parse_continue(stop), Some(false), "{stop:?}");
+    }
+    assert_eq!(parse_continue("maybe"), None);
+  }
 
   fn with_choices(ids: &[&str]) -> ApprovalRequest {
     ApprovalRequest {

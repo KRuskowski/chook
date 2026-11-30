@@ -136,29 +136,52 @@ fn approval_buttons_answer_too() {
 
 #[test]
 fn a_question_at_a_limit_is_a_card_with_its_answers() {
+  // The transcript's cards, as the list holds them.
+  fn shows(app: &mut App, action: &str) -> bool {
+    let Some(Widget::VirtualList { items, .. }) =
+      find_list_mut(&mut app.ui, LIST_ID)
+    else {
+      return false;
+    };
+    let mut found = false;
+    for item in items.iter() {
+      walk(item, &mut |w| {
+        if let Widget::Button { action: a, .. } = w
+          && a == action
+        {
+          found = true;
+        }
+      });
+    }
+    found
+  }
   let mut app = ready();
-  let mut clip = MemoryClipboard::new();
   let asked = |id: u64| {
     event(json!({"type": "continue_requested", "id": id,
       "reason": "rounds", "rounds": 200,
       "text": "chook has used 200 rounds of tools on this question. Keep \
                going?", "more": "another 200 rounds"}))
   };
-  app.pump([asked(5)]);
+  app.pump([
+    event(json!({"type": "user_message", "text": "look around"})),
+    asked(5),
+  ]);
   settled(&mut app);
-  click_at(&mut app, "continue:5:go", &mut clip);
+  assert!(shows(&mut app, "continue:5:go"));
+  assert!(shows(&mut app, "continue:5:stop"));
+  assert!(app.click("continue:5:go"));
   let out = app.outbox();
   assert_eq!(methods(&out), ["turn/continue"]);
   assert_eq!(out[0].params, json!({"id": 5, "keep_going": true}));
   app.pump([
-    event(json!({"type": "continue_resolved", "id": 5,
-                         "keep_going": true})),
+    event(json!({"type": "continue_resolved", "id": 5, "keep_going": true})),
     asked(6),
   ]);
   settled(&mut app);
   // Answered, the first card has no buttons any more.
-  assert!(spot(&app, "continue:5:go").is_none());
-  click_at(&mut app, "continue:6:stop", &mut clip);
+  assert!(!shows(&mut app, "continue:5:go"));
+  assert!(shows(&mut app, "continue:6:stop"));
+  assert!(app.click("continue:6:stop"));
   let out = app.outbox();
   assert_eq!(out[0].params, json!({"id": 6, "keep_going": false}));
 }
