@@ -2273,6 +2273,7 @@ impl Repl {
       }
       Event::ApprovalResolved { .. }
       | Event::StatusChanged(_)
+      | Event::UsageUpdated(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
       | Event::McpServer(_)
@@ -5294,9 +5295,14 @@ fn status_line(s: &chook_protocol::Status) -> Status {
     helpers: s.helpers.len(),
     spend: s.budget.spend,
     budget: s.budget.max,
-    session_cost: s.session_cost,
+    session_cost: chat::total_cost(s.session_cost, s.helpers_cost),
     fun: fun::enabled(),
-    last: s.last.as_ref().map(chat::last_text),
+    // While the model works, its answer so far; then the last answer.
+    last: s
+      .turn
+      .as_ref()
+      .map(chat::turn_text)
+      .or_else(|| s.last.as_ref().map(chat::last_text)),
     context: s.context.as_ref().and_then(context_meter),
     busy: s.busy,
     viewing: None,
@@ -5723,6 +5729,41 @@ mod tests {
 
   fn cmd(c: Command) -> Input {
     Input::Command(c)
+  }
+
+  /// The status line follows the engine's status during a turn: after
+  /// each request the session's cost (its helpers' included), the
+  /// context meter and the answer's tokens so far.
+  #[test]
+  fn the_status_line_moves_during_a_turn() {
+    let mut s: chook_protocol::Status = serde_json::from_value(
+      serde_json::json!({"model": "m", "provider": "work", "mode": "ask",
+        "tools": true, "busy": true, "session_cost": 0.01,
+        "last": {"prompt_tokens": 211, "completion_tokens": 108,
+                 "elapsed_ms": 1500},
+        "context": {"window": 100000, "used": 20000, "auto_compact": true,
+                    "threshold": 0.8}}),
+    )
+    .unwrap();
+    let before = status_line(&s).line(200);
+    assert!(before.contains("session $0.01 "), "{before}");
+    assert!(before.contains("ctx 20%"), "{before}");
+    assert!(before.contains("last 211→108"), "{before}");
+    // Two more requests of the running turn, and a helper at work.
+    s.session_cost = Some(0.03);
+    s.helpers_cost = Some(0.02);
+    s.turn = Some(chook_protocol::Usage {
+      prompt_tokens: Some(41_200),
+      completion_tokens: Some(2_100),
+      cost: Some(0.02),
+      ..Default::default()
+    });
+    s.context.as_mut().unwrap().used = 35_000;
+    let during = status_line(&s).line(200);
+    assert!(during.contains("session $0.05"), "{during}");
+    assert!(during.contains("ctx 35%"), "{during}");
+    assert!(during.contains("this answer 41k→2.1k"), "{during}");
+    assert!(!during.contains("last"), "{during}");
   }
 
   #[test]

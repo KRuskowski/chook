@@ -55,7 +55,7 @@ The schema is [protocol/run-result.json](protocol/run-result.json).
 
 ## `--output stream-json`
 
-Prints every event of the run as it happens, one JSON object per line, and the same result object as the last line. The events are those of `chook serve` ([protocol.md](protocol.md#events)), with the same schema ([protocol/event.json](protocol/event.json)): `session_started`, `user_message`, `request_started`, `assistant_delta` (pieces of the answer), `tool_started` and `tool_finished`, `command_output`, `approval_requested` (answered at once, see below), `hook_finished`, `notice`, `turn_finished`, … A script that reads it line by line sees progress as it comes; one that only wants the end takes the last line.
+Prints every event of the run as it happens, one JSON object per line, and the same result object as the last line. The events are those of `chook serve` ([protocol.md](protocol.md#events)), with the same schema ([protocol/event.json](protocol/event.json)): `session_started`, `user_message`, `request_started`, `assistant_delta` (pieces of the answer), `tool_started` and `tool_finished`, `command_output`, `approval_requested` (answered at once, see below), `hook_finished`, `notice`, `usage_updated` (tokens and cost after each request to the model, with the question's totals so far and what the session cost), `turn_finished`, … A script that reads it line by line sees progress as it comes; one that only wants the end takes the last line.
 
 ```sh
 chook --output stream-json "rename parse to parse_line everywhere" --yes \
