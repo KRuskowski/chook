@@ -152,12 +152,58 @@ pub enum ApprovalStage {
 /// The model picker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picker {
-  /// Row of the highlighted model.
+  /// The highlighted model (its place in [`Model::models`]).
   pub selected: usize,
   /// The effort chosen for it.
   pub effort: Option<Effort>,
   /// `model/list` is on its way.
   pub loading: bool,
+  /// What is typed in its search field: only models whose name, family
+  /// or tier has every word are listed.
+  pub query: String,
+}
+
+/// A line of the model picker: a family's heading or a model (its place
+/// in [`Model::models`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickRow {
+  Family(String),
+  Model(usize),
+}
+
+/// The family of a model, for the picker's sections: `Gemini`, `Llama`,
+/// `gpt-oss`, `Claude`, ... from its name (a vendor's prefix such as
+/// `meta/` left out).
+pub fn model_family(id: &str) -> String {
+  let name = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+  let first = name
+    .split(['-', '_', '.', ':', ' '])
+    .next()
+    .unwrap_or("")
+    .trim_end_matches(|c: char| c.is_ascii_digit());
+  if name.starts_with("gpt-oss") {
+    return "gpt-oss".into();
+  }
+  match first {
+    "gpt" | "chatgpt" | "o" | "davinci" => "OpenAI".into(),
+    "mistral" | "mixtral" | "codestral" | "ministral" | "magistral"
+    | "devstral" | "pixtral" | "voxtral" => "Mistral".into(),
+    "deepseek" => "DeepSeek".into(),
+    "gpt4all" => "GPT4All".into(),
+    "" => "Other".into(),
+    f => {
+      let mut c = f.chars();
+      match c.next() {
+        Some(h) => h.to_uppercase().chain(c).collect(),
+        None => "Other".into(),
+      }
+    }
+  }
+}
+
+/// Models that make embeddings, not answers: not offered for chat.
+pub fn embedding_model(id: &str) -> bool {
+  id.to_ascii_lowercase().contains("embed")
 }
 
 /// A dialog other than an approval. The window shows the model, effort,
@@ -405,6 +451,9 @@ pub struct Model {
   pub server: Option<ServerInfo>,
   pub models: Vec<ModelInfo>,
   pub status: Option<Status>,
+  /// The mode new sessions start in (`permissions.mode` of the config
+  /// file, or its default), once the app read it.
+  pub default_mode: Option<Mode>,
   pub main: Transcript,
   pub helpers: Vec<Helper>,
   pub tab: Tab,
@@ -485,6 +534,7 @@ impl Model {
       server: None,
       models: Vec::new(),
       status: None,
+      default_mode: None,
       main: Transcript::new(),
       helpers: Vec::new(),
       tab: Tab::Main,
@@ -1752,6 +1802,7 @@ impl Model {
       selected,
       effort: self.status.as_ref().and_then(|s| s.effort),
       loading: true,
+      query: String::new(),
     }));
     self.request(
       method::MODEL_LIST,
@@ -1760,16 +1811,119 @@ impl Model {
     );
   }
 
-  /// Moves the picker's highlight by `delta` rows.
+  /// The picker's lines: the models for chat that match its search,
+  /// by family (the family of the model in use first, then by name),
+  /// each family under its heading when there are several. Models for
+  /// embeddings are left out.
+  pub fn picker_rows(&self) -> Vec<PickRow> {
+    let query = match &self.dialog {
+      Some(Dialog::Models(p)) => p.query.to_lowercase(),
+      _ => String::new(),
+    };
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let provider = self
+      .status
+      .as_ref()
+      .map(|s| s.provider.to_lowercase())
+      .unwrap_or_default();
+    let current = self.current_model().map(model_family);
+    let mut families: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, m) in self.models.iter().enumerate() {
+      if embedding_model(&m.id) {
+        continue;
+      }
+      let family = model_family(&m.id);
+      let tier = m.tier.map(|t| format!("{t:?}")).unwrap_or_default();
+      let hay =
+        format!("{} {} {} {}", m.id, family, tier, provider).to_lowercase();
+      if !words.iter().all(|w| hay.contains(w)) {
+        continue;
+      }
+      match families.iter_mut().find(|(f, _)| *f == family) {
+        Some((_, list)) => list.push(i),
+        None => families.push((family, vec![i])),
+      }
+    }
+    families
+      .sort_by_key(|(f, _)| (Some(f) != current.as_ref(), f.to_lowercase()));
+    let headed = families.len() > 1;
+    let mut rows = Vec::new();
+    for (family, list) in families {
+      if headed {
+        rows.push(PickRow::Family(family));
+      }
+      rows.extend(list.into_iter().map(PickRow::Model));
+    }
+    rows
+  }
+
+  /// The models the picker lists, in its order.
+  pub fn picker_order(&self) -> Vec<usize> {
+    self
+      .picker_rows()
+      .into_iter()
+      .filter_map(|r| match r {
+        PickRow::Model(i) => Some(i),
+        PickRow::Family(_) => None,
+      })
+      .collect()
+  }
+
+  /// The models left out of the picker: those for embeddings.
+  pub fn picker_hidden(&self) -> usize {
+    self
+      .models
+      .iter()
+      .filter(|m| embedding_model(&m.id))
+      .count()
+  }
+
+  /// Types into the picker's search: the highlight stays on its model
+  /// while it matches, else goes to the first that does.
+  pub fn picker_filter(&mut self, text: &str) {
+    if let Some(Dialog::Models(p)) = &mut self.dialog {
+      p.query = text.to_string();
+    }
+    let order = self.picker_order();
+    let at = match &self.dialog {
+      Some(Dialog::Models(p)) => p.selected,
+      _ => return,
+    };
+    if !order.contains(&at)
+      && let Some(first) = order.first()
+    {
+      self.picker_highlight(*first);
+    }
+  }
+
+  /// Moves the picker's highlight by `delta` lines of its list (around
+  /// at the ends).
   pub fn picker_move(&mut self, delta: i32) {
+    let order = self.picker_order();
+    let Some(Dialog::Models(picker)) = &self.dialog else {
+      return;
+    };
+    if order.is_empty() {
+      return;
+    }
+    let n = order.len() as i64;
+    let to = match order.iter().position(|i| *i == picker.selected) {
+      Some(at) => (at as i64 + delta as i64).rem_euclid(n),
+      None => 0,
+    };
+    self.picker_highlight(order[to as usize]);
+  }
+
+  /// Highlights model `i` (its place in [`Model::models`]) with the
+  /// effort it would get.
+  fn picker_highlight(&mut self, i: usize) {
     let n = self.models.len();
     let status_effort = self.status.as_ref().and_then(|s| s.effort);
     let current = self.current_model().map(str::to_string);
     if let Some(Dialog::Models(picker)) = &mut self.dialog
-      && n > 0
+      && i < n
     {
-      let i = (picker.selected as i64 + delta as i64).rem_euclid(n as i64);
-      picker.selected = i as usize;
+      picker.selected = i;
       let m = &self.models[picker.selected];
       picker.effort = if current.as_deref() == Some(m.id.as_str()) {
         status_effort
@@ -1786,13 +1940,9 @@ impl Model {
     }
   }
 
-  /// Highlights row `i`.
+  /// Highlights model `i` (its place in [`Model::models`]).
   pub fn picker_select(&mut self, i: usize) {
-    let at = match &self.dialog {
-      Some(Dialog::Models(p)) => p.selected as i32,
-      _ => return,
-    };
-    self.picker_move(i as i32 - at);
+    self.picker_highlight(i);
   }
 
   /// Moves the picker's effort by `delta` levels of the highlighted model.
@@ -1824,6 +1974,14 @@ impl Model {
   /// Applies the picker: `model/set`, or `effort/set` when only the
   /// level changed. Closes the dialog.
   pub fn picker_apply(&mut self) {
+    let order = self.picker_order();
+    if !matches!(self.dialog, Some(Dialog::Models(_))) {
+      return;
+    }
+    // Nothing matches the search: nothing to apply.
+    if order.is_empty() && !self.models.is_empty() {
+      return;
+    }
     let Some(Dialog::Models(picker)) = self.dialog.take() else {
       return;
     };

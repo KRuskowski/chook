@@ -193,9 +193,11 @@ fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
   let _gpu = gpu();
   // The embedded fonts only, whatever the machine has installed.
   gloomy_core::fonts::set_system_fallback(false);
+  // The window's size is the app's (most are W × H).
+  let (w, h) = (app.size.x as u32, app.size.y as u32);
   let mut r = match HeadlessRenderer::new(HeadlessConfig {
-    width: W,
-    height: H,
+    width: w,
+    height: h,
     force_fallback_adapter: true,
     ..Default::default()
   }) {
@@ -207,7 +209,7 @@ fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
       return None;
     }
   };
-  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.frame(Vec2::new(w as f32, h as f32), 0.0);
   // Everything that slides or fades in has arrived.
   app.settle();
   let image = r
@@ -2234,7 +2236,18 @@ fn config_report(keyed: bool) -> chook_protocol::ConfigReport {
       {"key": "context.history", "kind": "choice", "default": "off"},
       {"key": "updates.check", "kind": "bool", "default": "true"},
       {"key": "updates.apply", "kind": "bool", "value": "false",
-       "default": "true"}
+       "default": "true"},
+      {"key": "run.enabled", "kind": "bool", "default": "true"},
+      {"key": "run.network", "kind": "choice", "value": "none",
+       "default": "provider", "choices": ["none", "provider", "any"]},
+      {"key": "run.network_commands", "kind": "list",
+       "value": "[\"git clone*\", \"git fetch*\", \"git pull*\", \"npm install*\"]",
+       "default": "[\"git clone*\", \"git fetch*\", \"git pull*\", \"git ls-remote*\", \"git submodule update*\"]"},
+      {"key": "run.protect_git", "kind": "bool", "default": "true"},
+      {"key": "run.timeout", "kind": "int", "default": "120"},
+      {"key": "run.max_timeout", "kind": "int", "value": "1200",
+       "default": "600"},
+      {"key": "run.background", "kind": "int", "default": "4"}
     ]
   });
   serde_json::from_value(v).unwrap()
@@ -2328,6 +2341,21 @@ fn settings_behaviour() {
 }
 
 #[test]
+fn settings_commands() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Commands, true);
+  app.settings_view.as_mut().unwrap().netcmd_text = "cargo fetch".into();
+  check("settings-commands", &mut app);
+}
+
+/// Karl's window: the compact splash in place of the full one.
+#[test]
+fn the_splash_in_a_low_window() {
+  let mut app = crowded_session(1512.0, 611.0);
+  check("splash-low", &mut app);
+}
+
+#[test]
 fn settings_search() {
   use chook_gui::app::Section;
   let mut app = settings_at(Section::Behaviour, true);
@@ -2369,4 +2397,399 @@ fn a_start_that_failed() {
     Incoming::Closed("chook serve ended: exit status: 1".into()),
   ]);
   check("start-failed", &mut app);
+}
+
+// The splash in windows of every size: nothing of it may draw outside
+// the conversation's area (over the composer, the status line, the
+// sidebar or a side panel).
+
+/// A session as Karl's was when the splash drew over the composer: a
+/// project, a long line about the helpers, two notes, the instruction
+/// files, the sidebar.
+fn crowded_session(w: f32, h: f32) -> App {
+  let mut app = App::session(Vec2::new(w, h), Path::new("/home/me/calc"));
+  app.settings.sidebar = true;
+  app.outbox();
+  app.pump([
+    line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": true,
+                       "reasoning": true, "helper_approvals": true,
+                       "documents": true},
+      "models": [{"id": "gemini", "levels": [], "current": true}],
+      "status": {"model": "gemini", "provider": "work", "mode": "auto-edit",
+                 "tools": true, "busy": false, "helpers": []},
+      "sandbox": {"project": "Calc", "root": "/home/me/projects/calc",
+                  "locked": true, "lock": "Landlock fully enforced (ABI 7)",
+                  "network": "network: TCP only to ports 443, 53",
+                  "helpers": false,
+                  "helpers_note": "the project folder is not the top of a \
+                    git repository and holds none (helpers work in git \
+                    clones of it)"},
+      "fact": "Old chook saying: never merge on a full moon or a Friday."
+    }})),
+    event(json!({"type": "session_started", "resumed": false,
+      "messages": 0,
+      "notes": ["agent mode · project Calc · root ~/projects/calc · \
+                 auto-edit · Landlock fully enforced (ABI 7) · network: \
+                 TCP only to ports 443, 53 · commands: Landlock ABI 7, \
+                 network: TCP only to ports 443, 53",
+                "instructions: ~/.config/chook/CHOOK.md"]})),
+    with_memory(),
+  ]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 3, "result": {
+    "workspaces": [], "repos": []}}))]);
+  app
+}
+
+/// The widget with `id` in `w`, mutably.
+fn by_id_mut<'a>(
+  w: &'a mut gloomy_core::Widget,
+  id: &str,
+) -> Option<&'a mut gloomy_core::Widget> {
+  if let gloomy_core::Widget::Container { id: Some(i), .. } = w
+    && i == id
+  {
+    return Some(w);
+  }
+  if let gloomy_core::Widget::Container { children, .. } = w {
+    for c in children {
+      if let Some(found) = by_id_mut(c, id) {
+        return Some(found);
+      }
+    }
+  }
+  None
+}
+
+/// Renders `tree` in a `w` × `h` window.
+fn render_tree(
+  tree: &mut gloomy_core::Widget,
+  app: &App,
+  w: u32,
+  h: u32,
+) -> Option<image::RgbaImage> {
+  let _gpu = gpu();
+  gloomy_core::fonts::set_system_fallback(false);
+  let mut r = match HeadlessRenderer::new(HeadlessConfig {
+    width: w,
+    height: h,
+    force_fallback_adapter: true,
+    ..Default::default()
+  }) {
+    Ok(r) => r,
+    Err(e) => {
+      let required =
+        adapter_required(std::env::var_os(REQUIRE_ADAPTER).as_deref());
+      no_adapter("splash-sizes", &e, required);
+      return None;
+    }
+  };
+  Some(
+    r.render_with_overlay(tree, None, Some(&app.interaction), None)
+      .expect("render"),
+  )
+}
+
+/// Pixels outside the conversation's area that may differ (see below).
+const STRAY_PIXELS: usize = 24;
+
+/// Renders `app` in a `w` × `h` window twice: as it is, and with the
+/// conversation's area emptied. Outside that area the two must be the
+/// same, pixel for pixel: whatever differs was drawn by the splash
+/// where it does not belong. The renders go to `CHOOK_GUI_DUMP` (a
+/// folder), when set, to be looked at.
+fn nothing_outside_the_conversation(name: &str, app: &mut App, w: u32, h: u32) {
+  use gloomy_core::text_area::absolute_bounds;
+  app.frame(Vec2::new(w as f32, h as f32), 0.0);
+  app.settle();
+  let body = absolute_bounds(&app.ui, &app.interaction, "transcript-body")
+    .expect("the conversation's area");
+  let mut full = app.ui.clone();
+  let Some(shown) = render_tree(&mut full, app, w, h) else {
+    return;
+  };
+  let mut empty = app.ui.clone();
+  if let Some(gloomy_core::Widget::Container { children, .. }) =
+    by_id_mut(&mut empty, "transcript-body")
+  {
+    children.clear();
+  }
+  let bare = render_tree(&mut empty, app, w, h).unwrap();
+  if let Some(dir) = std::env::var_os("CHOOK_GUI_DUMP") {
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    shown.save(dir.join(format!("{name}.png"))).unwrap();
+  }
+  // The area, a pixel wider for the edges' smoothing.
+  let inside = |x: u32, y: u32| {
+    let (x, y) = (x as f32, y as f32);
+    x >= body.x - 1.0
+      && x <= body.x + body.width + 1.0
+      && y >= body.y - 1.0
+      && y <= body.y + body.height + 1.0
+  };
+  let mut stray = Vec::new();
+  for (x, y, p) in shown.enumerate_pixels() {
+    if inside(x, y) {
+      continue;
+    }
+    let q = bare.get_pixel(x, y);
+    let far = (0..3).any(|i| (p[i] as i32 - q[i] as i32).abs() > 24);
+    if far {
+      stray.push((x, y));
+    }
+  }
+  // A few pixels of text elsewhere come out a little different when the
+  // glyph atlas holds other text (a render of the same tree twice is the
+  // same); a stray button or line of text is hundreds.
+  assert!(
+    stray.len() <= STRAY_PIXELS,
+    "{name}: {} pixels drawn outside the conversation's area \
+     ({body:?}), first at {:?}",
+    stray.len(),
+    stray.first()
+  );
+  // And the composer and the status line are below the area.
+  let composer =
+    absolute_bounds(&app.ui, &app.interaction, "composer").unwrap();
+  assert!(composer.y >= body.y + body.height, "{name}: {composer:?}");
+}
+
+#[test]
+fn the_splash_stays_in_its_area_at_every_size() {
+  for (w, h) in [(1512, 611), (1100, 700), (900, 500), (1920, 1080)] {
+    let mut app = crowded_session(w as f32, h as f32);
+    nothing_outside_the_conversation(
+      &format!("splash-{w}x{h}"),
+      &mut app,
+      w,
+      h,
+    );
+  }
+  // With the Instructions panel beside it.
+  let mut app = crowded_session(1100.0, 600.0);
+  app.click("instructions");
+  nothing_outside_the_conversation("splash-panel", &mut app, 1100, 600);
+  // Too low even for the compact form, with the details open: it
+  // scrolls, as far as its end and no further, and stays in its area.
+  use gloomy_core::text_area::absolute_bounds;
+  let (w, h) = (820u32, 400u32);
+  let mut app = crowded_session(w as f32, h as f32);
+  app.frame(Vec2::new(w as f32, h as f32), 0.0);
+  assert!(app.click("splash:details"));
+  app.frame(Vec2::new(w as f32, h as f32), 0.0);
+  let area = absolute_bounds(&app.ui, &app.interaction, "splash").unwrap();
+  let middle = Vec2::new(area.x + area.width / 2.0, area.y + 40.0);
+  app.scroll(middle, 5000.0);
+  app.frame(Vec2::new(w as f32, h as f32), 0.0);
+  let end = app.interaction.scroll_offsets["splash"].y;
+  assert!(end > 50.0, "it did not scroll: {end}");
+  app.scroll(middle, 5000.0);
+  assert_eq!(
+    app.interaction.scroll_offsets["splash"].y, end,
+    "past its end"
+  );
+  nothing_outside_the_conversation("splash-scrolled", &mut app, w, h);
+  app.scroll(middle, -10000.0);
+  assert_eq!(app.interaction.scroll_offsets["splash"].y, 0.0);
+}
+
+// The model picker with the sixteen models of a gateway.
+
+fn gateway(w: f32, h: f32) -> App {
+  let ids = [
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-3-pro-preview",
+    "gemini-embedding-001",
+    "gemma-3-27b",
+    "gemma-3-12b",
+    "llama-3.3-70b",
+    "llama-4-maverick",
+    "gpt-oss-120b",
+    "gpt-oss-20b",
+    "mistral-small",
+    "mistral-medium",
+    "mistral-large",
+    "claude-sonnet",
+  ];
+  let models: Vec<Value> = ids
+    .iter()
+    .enumerate()
+    .map(|(i, id)| {
+      json!({"id": id, "levels": if i % 3 == 0 { json!(["low", "high"]) }
+                                 else { json!([]) },
+             "vision": i % 2 == 0, "price": {"input": 0.1 + i as f64 * 0.2,
+             "output": 0.4 + i as f64}, "current": *id == "gemini-2.5-flash"})
+    })
+    .collect();
+  let mut app = App::session(Vec2::new(w, h), Path::new("/home/me/calc"));
+  app.outbox();
+  app.pump([
+    line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": false,
+                       "reasoning": true},
+      "models": models,
+      "status": {"model": "gemini-2.5-flash", "provider": "work",
+                 "mode": "ask", "tools": true, "busy": false,
+                 "helpers": []},
+      "sandbox": {"root": "/home/me/projects/calc", "locked": true,
+                  "lock": "Landlock fully enforced (ABI 7)",
+                  "helpers": false}}})),
+    started(),
+  ]);
+  app.outbox();
+  app.model.open_models();
+  app.outbox();
+  if let Some(Dialog::Models(p)) = &mut app.model.dialog {
+    p.loading = false;
+  }
+  app
+}
+
+#[test]
+fn the_model_picker_in_a_low_window() {
+  let mut app = gateway(1512.0, 611.0);
+  check("models-low", &mut app);
+}
+
+#[test]
+fn the_model_picker_in_a_tall_window() {
+  let mut app = gateway(1920.0, 1080.0);
+  check("models-tall", &mut app);
+}
+
+// The line above the message field while chook works: nothing in it may
+// move sideways while the chick pecks.
+
+/// Where ink starts in each run of columns of `img` within `r` (x, y,
+/// w, h): the columns that differ from the background, grouped where
+/// gaps of at least `gap` pixels part them.
+fn ink_runs(
+  img: &image::RgbaImage,
+  r: (u32, u32, u32, u32),
+  gap: u32,
+) -> Vec<(u32, u32)> {
+  let bg = *img.get_pixel(r.0 + 1, r.1 + 1);
+  let inked = |x: u32| {
+    (r.1..r.1 + r.3).any(|y| {
+      let p = img.get_pixel(x, y);
+      (0..3).any(|i| (p[i] as i32 - bg[i] as i32).abs() > 40)
+    })
+  };
+  let mut runs: Vec<(u32, u32)> = Vec::new();
+  let mut blank = gap;
+  for x in r.0..r.0 + r.2 {
+    if inked(x) {
+      match runs.last_mut() {
+        Some(last) if blank < gap => last.1 = x,
+        _ => runs.push((x, x)),
+      }
+      blank = 0;
+    } else {
+      blank += 1;
+    }
+  }
+  runs
+}
+
+#[test]
+fn the_working_line_stands_still_while_the_chick_pecks() {
+  use gloomy_core::text_area::absolute_bounds;
+  let mut app = session(true);
+  app.pump([event(json!({"type": "user_message", "text": "go"}))]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  let mut lefts = Vec::new();
+  let mut strip: Vec<image::RgbaImage> = Vec::new();
+  // A peck and a half, a frame every 1/15 s.
+  for _ in 0..18 {
+    app.frame(Vec2::new(W as f32, H as f32), 1.0 / 15.0);
+    let b = absolute_bounds(&app.ui, &app.interaction, "working-slot")
+      .expect("the working line");
+    let Some(img) = render("working", &mut app) else {
+      return;
+    };
+    let r = (
+      b.x as u32,
+      b.y as u32,
+      (b.width as u32).min(420),
+      b.height as u32,
+    );
+    let runs = ink_runs(&img, r, 9);
+    assert!(runs.len() >= 2, "chick and verb: {runs:?}");
+    lefts.push((runs[0].0, runs[1].0));
+    strip.push(image::imageops::crop_imm(&img, r.0, r.1, r.2, r.3).to_image());
+  }
+  if let Some(dir) = std::env::var_os("CHOOK_GUI_DUMP") {
+    let (w, h) = (strip[0].width(), strip[0].height());
+    let mut all = image::RgbaImage::new(w, h * strip.len() as u32);
+    for (i, f) in strip.iter().enumerate() {
+      image::imageops::replace(&mut all, f, 0, (i as u32 * h) as i64);
+    }
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    all.save(dir.join("working-strip.png")).unwrap();
+  }
+  let first = lefts[0];
+  assert!(
+    lefts.iter().all(|l| *l == first),
+    "the chick or the verb moved sideways: {lefts:?}"
+  );
+}
+
+// The buttons left of the message field: their icons sit in the middle
+// of the field's height, as the Send button's does.
+
+#[test]
+fn the_composers_buttons_are_centred_on_the_field() {
+  use gloomy_core::text_area::absolute_bounds;
+  for (w, h) in [(1512u32, 611u32), (900, 700)] {
+    let mut app =
+      App::session(Vec2::new(w as f32, h as f32), Path::new("/home/me/calc"));
+    app.outbox();
+    app.pump([init(true), started()]);
+    app.outbox();
+    app.frame(Vec2::new(w as f32, h as f32), 0.0);
+    let Some(img) = render("composer-buttons", &mut app) else {
+      return;
+    };
+    let field = absolute_bounds(&app.ui, &app.interaction, "composer").unwrap();
+    let middle = field.y + field.height / 2.0;
+    for action in ["attach:pick", "attach:screenshot", "editor:open"] {
+      let at = (0..field.x as i32)
+        .flat_map(|x| {
+          (field.y as i32..(field.y + field.height) as i32).map(move |y| (x, y))
+        })
+        .map(|(x, y)| Vec2::new(x as f32, y as f32))
+        .find(|p| app.hit(*p).as_deref() == Some(action))
+        .unwrap_or_else(|| panic!("no {action} beside the field"));
+      // The button's columns: those that report it on the field's
+      // middle line.
+      let xs: Vec<u32> = (0..field.x as u32)
+        .filter(|x| {
+          app.hit(Vec2::new(*x as f32, middle)).as_deref() == Some(action)
+        })
+        .collect();
+      assert!(!xs.is_empty(), "{action} is not level with the field");
+      let r = (
+        xs[0],
+        field.y as u32,
+        (xs[xs.len() - 1] - xs[0] + 1).max(1),
+        field.height as u32,
+      );
+      let (_, y0, _, y1) = ink(&img, r);
+      let dy = (y0 + y1) * 0.5 - middle;
+      assert!(
+        dy.abs() <= 1.0,
+        "{w}x{h} {action} at {at:?}: the icon is {dy:+.1} px off the \
+         field's middle"
+      );
+    }
+  }
 }

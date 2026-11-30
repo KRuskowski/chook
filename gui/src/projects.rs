@@ -75,6 +75,18 @@ impl Launch {
     next
   }
 
+  /// The same, in `mode` (`--mode`, replacing one given before): a
+  /// session started again keeps the mode it was in.
+  pub fn with_mode(&self, mode: &str) -> Launch {
+    let mut next = self.clone();
+    if let Some(i) = next.args.iter().position(|a| a == "--mode") {
+      next.args.drain(i..(i + 2).min(next.args.len()));
+    }
+    next.args.push("--mode".into());
+    next.args.push(mode.into());
+    next
+  }
+
   /// The saved project this launch opens, if any.
   pub fn project_name(&self) -> Option<&str> {
     let i = self.args.iter().position(|a| a == "-P")?;
