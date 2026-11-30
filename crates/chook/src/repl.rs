@@ -58,300 +58,6 @@ const LIST_WAIT: Duration = Duration::from_secs(90);
 /// How many events `/watch` prints.
 const WATCH_EVENTS: usize = 20;
 
-/// Slash commands for help and completion: name, arguments, description.
-const COMMANDS: &[(&str, &str, &str)] = &[
-  ("/help", "", "this list"),
-  (
-    "/model",
-    "[name] [effort]",
-    "switch the model and its effort (a list without a name: ↑↓ model, \
-     ←→ effort)",
-  ),
-  ("/models", "", "list the provider's models"),
-  (
-    "/system",
-    "[text|off]",
-    "show, set or remove the system prompt",
-  ),
-  (
-    "/clear",
-    "",
-    "start a new conversation (the old one stays saved)",
-  ),
-  (
-    "/resume",
-    "[ID]",
-    "switch to an earlier conversation (a list without an ID)",
-  ),
-  (
-    "/rename",
-    "NAME",
-    "give this conversation a name for /resume",
-  ),
-  (
-    "/sessions",
-    "[rm ID]",
-    "the saved conversations; rm deletes one with its archive, documents, \
-     history and checkpoints (asks first)",
-  ),
-  (
-    "/history",
-    "[search WORDS]",
-    "search the text of earlier conversations (with [context] history on)",
-  ),
-  ("/retry", "", "drop the last answer and ask again"),
-  (
-    "/undo",
-    "",
-    "put back the files the last turn that changed files changed (asks \
-     first)",
-  ),
-  (
-    "/rewind",
-    "",
-    "go back to before a question: its files, the conversation, or both \
-     (asks first)",
-  ),
-  (
-    "/compact",
-    "[focus]",
-    "summarize the conversation so far to free the context window",
-  ),
-  ("/context", "", "what fills the model's context window"),
-  ("/usage", "", "spend and budget of the key"),
-  (
-    "/login",
-    "[provider]",
-    "enter an API key, keep it, and switch to that provider (also /api)",
-  ),
-  ("/api", "[provider]", ""),
-  (
-    "/logout",
-    "[provider]",
-    "remove a stored API key (asks first)",
-  ),
-  (
-    "/save",
-    "[file]",
-    "save the conversation as a Markdown file",
-  ),
-  ("/copy", "", "copy the last answer to the clipboard"),
-  (
-    "/attach",
-    "[PATH]",
-    "attach an image, a PDF or a text file to the next message (a list \
-     without a path; also @path in a message)",
-  ),
-  (
-    "/detach",
-    "[N|all]",
-    "remove the last attached file, the Nth, or all",
-  ),
-  (
-    "/screenshot",
-    "[full]",
-    "take a screenshot (you pick the area) and attach it; full for the \
-     whole screen",
-  ),
-  (
-    "/theme",
-    "[name]",
-    "switch the colour theme (a list without a name)",
-  ),
-  (
-    "/mode",
-    "[name] [--default]",
-    "chat, plan, ask, auto-edit or yolo (a list without a name); \
-     --default: for new sessions too",
-  ),
-  (
-    "/permissions",
-    "",
-    "what the model may do: classes, rules, session settings",
-  ),
-  (
-    "/agent",
-    "[on|off]",
-    "file tools status; off is /mode chat, on goes back",
-  ),
-  (
-    "/agents",
-    "",
-    "helper agents of this project and their state",
-  ),
-  (
-    "/orchestrate",
-    "[on|off]",
-    "the model as orchestrator: it plans and hands the work to helpers",
-  ),
-  (
-    "/workspaces",
-    "",
-    "manage helper workspaces: state, changes, size; merge, resume, \
-     rename, open, drop, prune",
-  ),
-  (
-    "/merge",
-    "NAME",
-    "review a helper's changes and merge them into the project",
-  ),
-  ("/drop", "NAME", "delete a helper's workspace (asks first)"),
-  (
-    "/helpers",
-    "",
-    "this session's helpers: state, what they do, tokens, cost, time",
-  ),
-  (
-    "/watch",
-    "NAME",
-    "watch a helper: its output, live, and the box talks to it",
-  ),
-  ("/main", "", "back to the main agent from a helper's view"),
-  (
-    "/cancel",
-    "NAME",
-    "stop a helper; its changes so far are kept",
-  ),
-  ("/nick", "NAME NEW", "give a helper a new short name"),
-  (
-    "/answer",
-    "NAME TEXT",
-    "answer a helper's question yourself (the panel shows ? at it)",
-  ),
-  (
-    "/board",
-    "[KIND|WORDS|keep ID…]",
-    "the team board of helpers and orchestrator: all, one kind, a \
-     search, or keep entries as project notes",
-  ),
-  (
-    "/commands",
-    "",
-    "the commands the model ran: state, time, output size",
-  ),
-  (
-    "/output",
-    "[ID]",
-    "the whole output of a command (the last one without an ID; also \
-     Ctrl+O)",
-  ),
-  (
-    "/stop",
-    "ID",
-    "stop a running command and everything it started",
-  ),
-  (
-    "/memory",
-    "[search WORDS|reminders]",
-    "what chook remembers: browse the layers, search, move, forget (see \
-     docs/memory.md)",
-  ),
-  (
-    "/documents",
-    "[keep NAME [project|global]|forget NAME]",
-    "large files the model searches instead of reading whole: list them, \
-     keep one for the project, forget one",
-  ),
-  (
-    "/mcp",
-    "[NAME]",
-    "MCP servers: their state, tools and prompts; approve a project's, \
-     switch one off or on, restart it (/mcp:SERVER:PROMPT runs a prompt)",
-  ),
-  (
-    "/hooks",
-    "[approve NAME|all]",
-    "hooks: what runs on which event, and approving a project's hooks",
-  ),
-  (
-    "/skills",
-    "",
-    "the skills the model can load, and the custom commands",
-  ),
-  (
-    "/instructions",
-    "[global|project]",
-    "your standing instructions (CHOOK.md): which apply here; with an \
-     argument, edit yours or the project's in your editor",
-  ),
-  (
-    "/init",
-    "",
-    "let the model look through the project and propose a CHOOK.md (or \
-     improvements to the one there), shown for your approval",
-  ),
-  (
-    "/folders",
-    "",
-    "the session's folders and what the model may do there",
-  ),
-  (
-    "/add-dir",
-    "[--read-only] PATH",
-    "add a folder: chook starts again with it, in this conversation",
-  ),
-  (
-    "/remove-dir",
-    "NAME",
-    "leave a folder out: chook starts again without it",
-  ),
-  ("/cluck", "", "a chicken fact"),
-  ("/exit", "", "leave (also /quit or Ctrl+D)"),
-  ("/quit", "", ""),
-];
-
-const KEYS: &[(&str, &str)] = &[
-  (
-    "Alt+Enter",
-    "new line (also Shift+Enter where the terminal tells them apart, and \
-     Ctrl+J); or start a block with \"\"\" and end it with \"\"\"",
-  ),
-  (
-    "Tab",
-    "complete commands, and model names and effort levels after /model",
-  ),
-  (
-    "Left, Right",
-    "in the /model list: the effort level of the highlighted model",
-  ),
-  (
-    "Shift+Tab",
-    "next mode: auto-edit, ask, plan, chat, yolo (shown in the status line)",
-  ),
-  (
-    "Ctrl+G",
-    "edit the input in your text editor ($VISUAL or $EDITOR)",
-  ),
-  (
-    "@path, Tab",
-    "attach a file to the message; Tab completes the path; Backspace in \
-     the empty box removes the last attached file",
-  ),
-  ("Up, Ctrl+R", "earlier input; Ctrl+R searches it"),
-  (
-    "Alt+Down, Alt+Up",
-    "select a helper in the panel under the status line (also Ctrl+Down \
-     and Ctrl+Up); then Enter watches it, c cancels, m merges, d drops, r \
-     renames, Esc goes back to the box",
-  ),
-  (
-    "Alt+1 … Alt+9",
-    "watch helper 1 to 9; Alt+0, Esc on an empty box or /main go back to \
-     the main agent (in the full screen, Alt+1 … Alt+7 pick its tabs: \
-     watch helpers from the Agents tab, Alt+2)",
-  ),
-  ("Ctrl+C", "clear the box, or stop an answer"),
-  (
-    "Enter while working",
-    "queue the message: it goes to the model after its current step (or \
-     starts the next turn); Up or Esc in the empty box takes the last one \
-     back; Esc with nothing queued stops the answer",
-  ),
-  ("Ctrl+L", "clear the screen"),
-  ("Ctrl+O", "the whole output of the last command (/output)"),
-  ("Ctrl+D", "leave"),
-];
-
 /// The first question of a run: its text, a file piped in, and the
 /// files of `-a`.
 pub struct First {
@@ -462,7 +168,8 @@ enum SystemArg {
 
 #[derive(Debug, PartialEq)]
 enum Command {
-  Help,
+  /// `/help [NAME]`.
+  Help(Option<String>),
   /// `/commands`.
   Commands,
   /// `/output [ID]`.
@@ -605,7 +312,7 @@ fn parse_input(line: &str) -> Input {
     Input::Empty
   } else if let Some(escaped) = text.strip_prefix("//") {
     Input::Text(format!("/{escaped}"))
-  } else if text.starts_with('/') {
+  } else if text.starts_with('/') && line.starts_with('/') {
     parse_command(text)
   } else {
     Input::Text(text.to_string())
@@ -623,7 +330,7 @@ fn parse_command(text: &str) -> Input {
     None => Input::Command(command),
   };
   match name {
-    "/help" | "/?" => plain(Command::Help),
+    "/help" | "/?" => Input::Command(Command::Help(arg)),
     "/model" => {
       let words: Vec<&str> =
         arg.as_deref().unwrap_or("").split_whitespace().collect();
@@ -674,7 +381,7 @@ fn parse_command(text: &str) -> Input {
     "/init" => plain(Command::Init),
     "/compact" => Input::Command(Command::Compact(arg)),
     "/context" => plain(Command::Context),
-    "/usage" => plain(Command::Usage),
+    "/usage" | "/cost" => plain(Command::Usage),
     "/save" => Input::Command(Command::Save(arg)),
     "/copy" => plain(Command::Copy),
     "/attach" => Input::Command(Command::Attach(arg)),
@@ -928,20 +635,13 @@ pub(crate) fn custom_description(candidate: &str) -> Option<String> {
 }
 
 fn unknown_command(name: &str) -> String {
-  let close: Vec<&str> = COMMANDS
-    .iter()
-    .map(|c| c.0)
-    .filter(|c| c.starts_with(name) || name.starts_with(c))
-    .collect();
-  let hint = match close.as_slice() {
-    [] => String::new(),
-    [one] => format!(" Did you mean {one}?"),
-    many => format!(" Did you mean {}?", many.join(" or ")),
-  };
-  format!(
-    "unknown command {name}.{hint} /help lists the commands; to send a \
-     message that starts with /, write // instead."
-  )
+  chook_protocol::commands::unknown(name)
+}
+
+/// The custom commands of the session, for the list under the box and
+/// `/help`.
+pub(crate) fn custom_commands() -> Vec<crate::slash::Custom> {
+  CUSTOM.lock().expect("custom").clone()
 }
 
 /// Completion candidates for `line` with the cursor at `pos`: the position
@@ -971,9 +671,10 @@ fn complete_input(
     return (pos, Vec::new());
   }
   let Some((name, rest)) = before.split_once(char::is_whitespace) else {
-    let mut names: Vec<String> = COMMANDS
+    let mut names: Vec<String> = chook_protocol::commands::COMMANDS
       .iter()
-      .map(|c| c.0)
+      .filter(|c| !c.hidden)
+      .map(|c| c.name)
       .filter(|c| c.starts_with(before))
       .map(str::to_string)
       .collect();
@@ -1479,6 +1180,37 @@ struct Repl {
   extra_turns: usize,
   /// Keys of the live box that came during an approval, for after it.
   live_later: Vec<LiveRead>,
+  /// Lists for the menu under the box that take a while to make.
+  menu_cache: Arc<MenuCache>,
+}
+
+/// Lists for the menu under the box, kept for a few seconds so that
+/// typing does not read them again at every key.
+#[derive(Default)]
+struct MenuCache {
+  /// Id, title, details.
+  sessions: Cached<Vec<(String, String, String)>>,
+  /// Name, model.
+  providers: Cached<Vec<(String, String)>>,
+}
+
+/// A list and when it was made.
+type Cached<T> = Mutex<Option<(Instant, T)>>;
+
+/// How long [`MenuCache`] keeps a list.
+const MENU_CACHE: Duration = Duration::from_secs(10);
+
+/// The list in `slot` while it is fresh, else made anew by `make`.
+fn cached<T: Clone>(slot: &Cached<T>, make: impl FnOnce() -> T) -> T {
+  let mut slot = slot.lock().expect("menu cache");
+  if let Some((at, list)) = slot.as_ref()
+    && at.elapsed() < MENU_CACHE
+  {
+    return list.clone();
+  }
+  let list = make();
+  *slot = Some((Instant::now(), list.clone()));
+  list
 }
 
 /// Something typed while the model worked: a message queued in the
@@ -1493,38 +1225,6 @@ struct Steer {
 
 /// How often the live box looks for keys while the model works.
 const LIVE_POLL: Duration = Duration::from_millis(25);
-
-/// Whether `command` runs at once while the model works. These only
-/// show something, or change what is safe to change mid-turn (the mode
-/// for the next tool call, files for the next message, helpers); the
-/// rest needs the session idle (a new or resumed conversation, the
-/// model, compacting, undo, dialogs) and waits for the end of the turn.
-fn runs_while_busy(command: &Command) -> bool {
-  matches!(
-    command,
-    Command::Help
-      | Command::Commands
-      | Command::Output(_)
-      | Command::Stop(_)
-      | Command::Attach(_)
-      | Command::Detach(_)
-      | Command::Agents
-      | Command::Helpers
-      | Command::Watch(_)
-      | Command::Main
-      | Command::Cancel(_)
-      | Command::Nick(..)
-      | Command::Answer(..)
-      | Command::Board(_)
-      | Command::Mode(Some(_))
-      | Command::Theme(Some(_))
-      | Command::Folders
-      | Command::Skills
-      | Command::Hooks(_)
-      | Command::Cluck
-      | Command::Egg
-  )
-}
 
 impl Repl {
   fn new(
@@ -1561,6 +1261,7 @@ impl Repl {
       steer: Vec::new(),
       extra_turns: 0,
       live_later: Vec::new(),
+      menu_cache: Arc::default(),
     };
     repl.drain();
     // A question at a limit asks on the terminal (see `on_event`).
@@ -1754,9 +1455,15 @@ impl Repl {
     let input = parse_input(&line);
     match input {
       Input::Empty => {}
-      Input::Invalid(msg) => self.live_note(&msg),
+      Input::Invalid(msg) => {
+        // Never lost: back into the box, to be put right.
+        self.live_note(&msg);
+        self.put_back(line.trim_end());
+      }
       Input::Text(text) if !holding => self.steer_message(text).await,
-      Input::Command(command) if !holding && runs_while_busy(&command) => {
+      Input::Command(command)
+        if !holding && chook_protocol::commands::runs_while_busy(&line) =>
+      {
         if let Command::Watch(_) = command {
           self.live_finish();
           self.command(command).await;
@@ -2084,6 +1791,8 @@ impl Repl {
         }
       }
       Event::ContinueResolved { .. } => Ok(()),
+      // Only `chook serve` says so; the terminal's commands come here.
+      Event::RequestWaiting { .. } => Ok(()),
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
         Ok(())
@@ -2273,6 +1982,7 @@ impl Repl {
       }
       Event::ApprovalResolved { .. }
       | Event::StatusChanged(_)
+      | Event::UsageUpdated(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
       | Event::McpServer(_)
@@ -2967,6 +2677,13 @@ impl Repl {
         }
       };
       let input = parse_input(&line);
+      if let Input::Invalid(msg) = &input {
+        // A mistyped command is never sent: it waits in the box, to be
+        // put right.
+        warn(msg);
+        self.prefill = line.trim_end().to_string();
+        continue;
+      }
       if !matches!(input, Input::Empty) {
         ui::echo(line.trim_end());
       }
@@ -3099,9 +2816,75 @@ impl Repl {
       };
       let files = self.pending.clone();
       let detach = move || files.remove(None).map(|a| a.name);
+      let menu_models = self.engine.models();
+      let models = move || {
+        menu_models.start(false);
+        menu_models.poll()
+      };
+      let engine = self.engine.clone();
+      let cache = self.menu_cache.clone();
+      let sessions = move || {
+        cached(&cache.sessions, || {
+          tokio::runtime::Handle::current()
+            .block_on(engine.list_sessions())
+            .map(|list| {
+              let now = chrono::Local::now();
+              list
+                .sessions
+                .iter()
+                .map(chook_core::proto::summary_of)
+                .map(|s| (s.id.clone(), s.title.clone(), s.details(now)))
+                .collect()
+            })
+            .unwrap_or_default()
+        })
+      };
+      let book = self.book.clone();
+      let helpers = move || {
+        let book = book.lock().expect("book");
+        book
+          .helpers()
+          .iter()
+          .map(|h| {
+            let state = format!("{:?}", h.state).to_lowercase();
+            let about = if h.activity.is_empty() {
+              state
+            } else {
+              format!("{state} · {}", h.activity)
+            };
+            (h.name.clone(), about)
+          })
+          .collect()
+      };
+      let cache = self.menu_cache.clone();
+      let providers = move || {
+        cached(&cache.providers, || {
+          let Ok(file) = chook_core::config::load_file_config() else {
+            return Vec::new();
+          };
+          chook_core::config::all_providers(&file)
+            .into_iter()
+            .map(|d| (d.name, d.model.unwrap_or_default()))
+            .collect()
+        })
+      };
+      let now = self.engine.status();
+      let sources = crate::slash::Sources {
+        models: &models,
+        model: now.model.clone(),
+        mode: Mode::from(now.mode).name().to_string(),
+        theme: theme::active_name(),
+        sessions: &sessions,
+        helpers: &helpers,
+        providers: &providers,
+        custom: custom_commands(),
+      };
+      let suggest =
+        |text: &str, busy: bool| crate::slash::suggest(text, busy, &sources);
       let hooks = Hooks {
         status: &status,
         complete: &complete,
+        suggest: &suggest,
         sendable: input_complete,
         pending: &pending,
         print_pending: &print_pending,
@@ -3379,7 +3162,7 @@ impl Repl {
 
   async fn command(&mut self, command: Command) {
     match command {
-      Command::Help => print_help(),
+      Command::Help(name) => print_help(name.as_deref()),
       Command::Model(None, _) | Command::Effort(None) => {
         self.pick_model().await
       }
@@ -4597,7 +4380,7 @@ impl Repl {
         *later = self.book_name(&name).map(|ws| (Act::Drop, ws));
         return later.is_none();
       }
-      Input::Command(Command::Help) => say(
+      Input::Command(Command::Help(_)) => say(
         &mut self.tui,
         &format!(
           "in a helper's view: type to message it · /main, Esc or Alt+0 go \
@@ -5294,9 +5077,14 @@ fn status_line(s: &chook_protocol::Status) -> Status {
     helpers: s.helpers.len(),
     spend: s.budget.spend,
     budget: s.budget.max,
-    session_cost: s.session_cost,
+    session_cost: chat::total_cost(s.session_cost, s.helpers_cost),
     fun: fun::enabled(),
-    last: s.last.as_ref().map(chat::last_text),
+    // While the model works, its answer so far; then the last answer.
+    last: s
+      .turn
+      .as_ref()
+      .map(chat::turn_text)
+      .or_else(|| s.last.as_ref().map(chat::last_text)),
     context: s.context.as_ref().and_then(context_meter),
     busy: s.busy,
     viewing: None,
@@ -5620,6 +5408,9 @@ fn context_report(r: &chook_protocol::ContextReport) -> String {
       r.model
     ),
   };
+  if r.during_turn {
+    out.push_str("as of the running turn's last step\n");
+  }
   out.push('\n');
   let total: u64 = r.parts.iter().map(|p| p.tokens).sum::<u64>().max(1);
   for p in r.parts.iter().filter(|p| p.tokens > 0) {
@@ -5689,31 +5480,23 @@ fn effort_name(e: chook_protocol::Effort) -> String {
     .unwrap_or_default()
 }
 
-fn print_help() {
+/// `/help [NAME]` (see [`crate::slash::help`]).
+fn print_help(name: Option<&str>) {
   let colors = stdout_colors();
-  let (on, off) = if colors {
-    (format!("{COMMAND}"), format!("{Reset}"))
-  } else {
-    (String::new(), String::new())
-  };
-  let hang = " ".repeat(22);
-  for (name, args, what) in COMMANDS.iter().filter(|c| !c.2.is_empty()) {
-    // A long usage keeps a space before its text.
-    let usage = format!("{name} {args} ");
-    ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
-  }
-  let custom = CUSTOM.lock().expect("custom").clone();
-  if !custom.is_empty() {
-    println!();
-    println!("  Custom commands (Markdown files; see /skills):");
-    for (name, hint, what) in custom {
-      let usage = format!("/{name} {hint} ");
-      ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
+  let paint = |text: &str| {
+    if colors {
+      format!("{COMMAND}{text}{Reset}")
+    } else {
+      text.to_string()
     }
-  }
-  println!();
-  for (key, what) in KEYS {
-    ui::print_text(&format!("  {on}{key:<20}{off}{what}"), &hang);
+  };
+  match crate::slash::help(name, &custom_commands(), &paint) {
+    Ok(lines) => {
+      for (line, hang) in lines {
+        ui::print_text(&line, &" ".repeat(hang));
+      }
+    }
+    Err(e) => warn(e),
   }
 }
 
@@ -5723,6 +5506,50 @@ mod tests {
 
   fn cmd(c: Command) -> Input {
     Input::Command(c)
+  }
+
+  /// The status line follows the engine's status during a turn: after
+  /// each request the session's cost (its helpers' included), the
+  /// context meter and the answer's tokens so far.
+  #[test]
+  fn the_status_line_moves_during_a_turn() {
+    let mut s: chook_protocol::Status = serde_json::from_value(
+      serde_json::json!({"model": "m", "provider": "work", "mode": "ask",
+        "tools": true, "busy": true, "session_cost": 0.01,
+        "last": {"prompt_tokens": 211, "completion_tokens": 108,
+                 "elapsed_ms": 1500},
+        "context": {"window": 100000, "used": 20000, "auto_compact": true,
+                    "threshold": 0.8}}),
+    )
+    .unwrap();
+    let before = status_line(&s).line(200);
+    assert!(before.contains("session $0.01 "), "{before}");
+    assert!(before.contains("ctx 20%"), "{before}");
+    assert!(before.contains("last 211→108"), "{before}");
+    // Two more requests of the running turn, and a helper at work.
+    s.session_cost = Some(0.03);
+    s.helpers_cost = Some(0.02);
+    s.turn = Some(chook_protocol::Usage {
+      prompt_tokens: Some(41_200),
+      completion_tokens: Some(2_100),
+      cost: Some(0.02),
+      ..Default::default()
+    });
+    s.context.as_mut().unwrap().used = 35_000;
+    let during = status_line(&s).line(200);
+    assert!(during.contains("session $0.05"), "{during}");
+    assert!(during.contains("ctx 35%"), "{during}");
+    assert!(during.contains("this answer 41k→2.1k"), "{during}");
+    assert!(!during.contains("last"), "{during}");
+  }
+
+  #[test]
+  fn context_and_rename_run_during_a_turn_and_switching_waits() {
+    use chook_protocol::commands::runs_while_busy;
+    assert!(runs_while_busy("/context"));
+    assert!(runs_while_busy("/rename x"));
+    assert!(!runs_while_busy("/model"));
+    assert!(!runs_while_busy("/compact"));
   }
 
   #[test]
@@ -5800,7 +5627,7 @@ mod tests {
 
   #[test]
   fn commands_parse() {
-    assert_eq!(parse_input("/help"), cmd(Command::Help));
+    assert_eq!(parse_input("/help"), cmd(Command::Help(None)));
     assert_eq!(parse_input("/model"), cmd(Command::Model(None, None)));
     assert_eq!(
       parse_input("/model  mistral-small "),
@@ -5978,13 +5805,92 @@ mod tests {
     };
     assert!(msg.contains("unknown command /mod."), "{msg}");
     assert!(
-      msg.contains("Did you mean /model or /models or /mode?"),
+      msg.contains("Did you mean /mode, /model or /models?"),
       "{msg}"
     );
     let Input::Invalid(msg) = parse_input("/frobnicate x") else {
       panic!("expected an error");
     };
     assert!(!msg.contains("Did you mean"), "{msg}");
+    // A typo is never sent to the model either.
+    let Input::Invalid(msg) = parse_input("/usge") else {
+      panic!("expected an error");
+    };
+    assert!(msg.contains("Did you mean /usage?"), "{msg}");
+    assert!(msg.contains("write // or a space first"), "{msg}");
+  }
+
+  #[test]
+  fn a_slash_after_a_space_or_doubled_is_a_message() {
+    assert_eq!(parse_input(" /usage"), Input::Text("/usage".into()));
+    assert_eq!(parse_input("//usage"), Input::Text("/usage".into()));
+    assert_eq!(parse_input("/usage"), cmd(Command::Usage));
+    assert_eq!(parse_input("/cost"), cmd(Command::Usage));
+    assert_eq!(
+      parse_input("/help model"),
+      cmd(Command::Help(Some("model".into())))
+    );
+    assert_eq!(
+      parse_input("/? keys"),
+      cmd(Command::Help(Some("keys".into())))
+    );
+  }
+
+  /// The names `parse_command` matches, read from its source: every
+  /// `"/name"` in the pattern of a match arm.
+  fn parsed_names() -> Vec<String> {
+    let src = include_str!("repl.rs");
+    let start = src.find("fn parse_command(").expect("parse_command");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").expect("its end")];
+    let mut names = Vec::new();
+    for line in body.lines() {
+      let line = line.trim();
+      if !line.starts_with('"') || !line.contains("=>") {
+        continue;
+      }
+      let pattern = &line[..line.find("=>").unwrap()];
+      for part in pattern.split('|') {
+        let part = part.trim().trim_matches('"');
+        if part.starts_with('/') && !part.contains(':') {
+          names.push(part.to_string());
+        }
+      }
+    }
+    names
+  }
+
+  #[test]
+  fn every_command_the_chat_handles_is_in_the_catalogue_and_back() {
+    use chook_protocol::commands::{COMMANDS, find};
+    let parsed = parsed_names();
+    assert!(parsed.len() > 50, "{parsed:?}");
+    for name in &parsed {
+      let c = find(name);
+      assert!(c.is_some(), "{name} is handled but not in the catalogue");
+    }
+    for c in COMMANDS {
+      for name in std::iter::once(&c.name).chain(c.aliases) {
+        assert!(
+          parsed.iter().any(|p| p == name),
+          "{name} is in the catalogue but the chat does not handle it"
+        );
+        // And it really parses as a command: never a message, never
+        // unknown.
+        let line = if c.required() {
+          format!("{name} x y")
+        } else {
+          name.to_string()
+        };
+        match parse_input(&line) {
+          Input::Command(_) => {}
+          Input::Invalid(msg) => {
+            assert!(!msg.contains("unknown command"), "{line}: {msg}")
+          }
+          other => panic!("{line}: {other:?}"),
+        }
+      }
+    }
   }
 
   #[test]
@@ -6048,7 +5954,7 @@ mod tests {
       cmd(Command::Custom("zz-review".into(), String::new()))
     );
     // Built-in commands win; unknown ones stay errors.
-    assert_eq!(parse_input("/help"), cmd(Command::Help));
+    assert_eq!(parse_input("/help"), cmd(Command::Help(None)));
     assert!(matches!(parse_input("/zz-other"), Input::Invalid(_)));
     let (start, found) = complete_input("/zz", 3, Vec::new);
     assert_eq!((start, found), (0, vec!["/zz-review".to_string()]));
@@ -6065,7 +5971,7 @@ mod tests {
     assert_eq!(start, 0);
     assert_eq!(found, vec!["/model", "/models", "/mode"]);
     let (_, found) = complete_input("/he", 3, Vec::new);
-    assert_eq!(found, vec!["/help", "/helpers"]);
+    assert_eq!(found, vec!["/helpers", "/help"]);
     let (_, found) = complete_input("hello", 5, || panic!("not needed"));
     assert!(found.is_empty());
   }
@@ -6110,7 +6016,10 @@ mod tests {
 
   #[test]
   fn custom_commands_cannot_take_a_built_in_name() {
-    for (name, _, _) in COMMANDS {
+    let catalogue = chook_protocol::commands::COMMANDS.iter();
+    let names =
+      catalogue.flat_map(|c| std::iter::once(&c.name).chain(c.aliases));
+    for name in names.filter(|n| **n != "/?") {
       let name = name.trim_start_matches('/');
       assert!(
         chook_core::custom_commands::RESERVED.contains(&name),

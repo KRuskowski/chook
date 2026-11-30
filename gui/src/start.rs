@@ -285,6 +285,9 @@ pub const SIDEBAR_MAX: f32 = 520.0;
 /// reduced_motion = false
 /// editor_line_numbers = true   # the editors (Instructions, Ctrl+G)
 /// editor_wrap = true
+/// zoom = 100               # percent, 67 to 200 (Ctrl+= / Ctrl+-)
+/// code_size = 14           # code and the editors, pixels at 100 %
+/// conversation_size = 14   # messages and answers
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -299,6 +302,12 @@ pub struct Settings {
   pub editor_line_numbers: bool,
   /// The editors wrap long lines (else they scroll sideways).
   pub editor_wrap: bool,
+  /// The whole window's zoom in percent (Ctrl+= / Ctrl+- / Ctrl+0).
+  pub zoom: u32,
+  /// The size of code and of the editors' text, in pixels at 100 %.
+  pub code_size: f32,
+  /// The size of the conversation's messages and answers.
+  pub conversation_size: f32,
 }
 
 impl Default for Settings {
@@ -311,6 +320,9 @@ impl Default for Settings {
       reduced_motion: false,
       editor_line_numbers: true,
       editor_wrap: true,
+      zoom: crate::sizes::ZOOM_DEFAULT,
+      code_size: crate::sizes::CODE_DEFAULT,
+      conversation_size: crate::sizes::CONVERSATION_DEFAULT,
     }
   }
 }
@@ -359,6 +371,27 @@ impl Settings {
         "reduced_motion" => parse_bool(value, &mut s.reduced_motion),
         "editor_line_numbers" => parse_bool(value, &mut s.editor_line_numbers),
         "editor_wrap" => parse_bool(value, &mut s.editor_wrap),
+        "zoom" => {
+          if let Ok(z) = value.parse::<f32>()
+            && z.is_finite()
+          {
+            s.zoom = crate::sizes::clamp_zoom(z.round().max(0.0) as u32);
+          }
+        }
+        "code_size" => {
+          s.code_size = crate::sizes::clamp_size(
+            value.parse().unwrap_or(f32::NAN),
+            crate::sizes::CODE_RANGE,
+            crate::sizes::CODE_DEFAULT,
+          );
+        }
+        "conversation_size" => {
+          s.conversation_size = crate::sizes::clamp_size(
+            value.parse().unwrap_or(f32::NAN),
+            crate::sizes::CONVERSATION_RANGE,
+            crate::sizes::CONVERSATION_DEFAULT,
+          );
+        }
         _ => {}
       }
     }
@@ -380,14 +413,23 @@ impl Settings {
        # the editors (Instructions, Ctrl+G): line numbers, long lines \
        wrapped\n\
        editor_line_numbers = {}\n\
-       editor_wrap = {}\n",
+       editor_wrap = {}\n\
+       # sizes: the whole window's zoom in percent (67 to 200), and the \
+       pixel sizes of code\n\
+       # (with the editors) and of the conversation's text at 100 %\n\
+       zoom = {}\n\
+       code_size = {}\n\
+       conversation_size = {}\n",
       self.tabs.name(),
       if self.sidebar { "shown" } else { "hidden" },
       self.sidebar_width.round(),
       self.theme.name(),
       self.reduced_motion,
       self.editor_line_numbers,
-      self.editor_wrap
+      self.editor_wrap,
+      self.zoom,
+      self.code_size,
+      self.conversation_size
     )
   }
 }
@@ -426,8 +468,20 @@ mod tests {
       reduced_motion: true,
       editor_line_numbers: false,
       editor_wrap: false,
+      zoom: 125,
+      code_size: 16.5,
+      conversation_size: 15.0,
     };
     assert_eq!(Settings::parse(&s.to_text()), s);
+    // Sizes: within their ranges, defaults for what is not a number.
+    let p =
+      Settings::parse("zoom = 900\ncode_size = 3\nconversation_size = big\n");
+    assert_eq!(p.zoom, 200);
+    assert_eq!(p.code_size, crate::sizes::CODE_RANGE.0);
+    assert_eq!(p.conversation_size, crate::sizes::CONVERSATION_DEFAULT);
+    let p = Settings::parse("zoom = 105\nconversation_size = 30.2\n");
+    assert_eq!(p.zoom, 105);
+    assert_eq!(p.conversation_size, crate::sizes::CONVERSATION_RANGE.1);
     let odd = "tabs = never\nsidebar = \"wide\"\nsidebar_width = 9999\n\
                colour = 3\n# tabs = always\njunk\n";
     let p = Settings::parse(odd);

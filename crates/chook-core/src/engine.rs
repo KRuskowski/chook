@@ -8,6 +8,14 @@
 //! runs, and do not queue: [`Engine::cancel`], [`Engine::answer_approval`],
 //! [`Engine::status`] and the helper commands.
 //!
+//! Reads never wait for a turn either. While a turn (or another long job:
+//! a compaction, a merge, a model switch) holds the session's task, they
+//! answer from a snapshot the task publishes at every step (see
+//! [`live`]): the saved conversations, the current conversation's
+//! history, its context report and checkpoints. Out of a turn they still
+//! go through the task, so they see every command sent before them.
+//! [`Engine::occupied`] tells a client that a command will wait.
+//!
 //! A message sent while a turn runs is the exception among the commands:
 //! it *steers* that turn. It waits in the session's queue of messages
 //! ([`Engine::send_with`]) until the turn reaches a safe point, after a
@@ -51,6 +59,10 @@ use crate::memory::session::SessionMemory;
 use crate::memory::{FactEdit, RegionKind, RegionSet, RememberInput};
 use crate::permissions::{Class, Mode, Policy, Rule, Subject};
 use crate::store::{CompactReason, Conversation, Entry, Store};
+
+mod live;
+
+use live::Live;
 
 /// How long `set_model` waits for the model list to check the name.
 const CHECK_WAIT: Duration = Duration::from_secs(3);
@@ -188,6 +200,8 @@ struct Shared {
   approvals: Mutex<HashMap<u64, std::sync::mpsc::Sender<Answer>>>,
   next_approval: AtomicU64,
   status: Mutex<Status>,
+  /// What the session and its helpers cost so far.
+  costs: Mutex<Costs>,
   models: Arc<Models>,
   helpers: Option<Arc<Helpers>>,
   helpers_error: Option<String>,
@@ -236,6 +250,135 @@ struct Shared {
   /// The agent's mode and the user's editor while a turn runs.
   outside: Option<agent::Outside>,
   sandbox: p::SandboxReport,
+  /// What reads answer from while a long job holds the session's task
+  /// (see [`live`]); replaced whole, never changed.
+  live: Mutex<Arc<Live>>,
+  /// Long jobs besides turns (a compaction, a merge, a model switch)
+  /// queued or running.
+  long: AtomicUsize,
+  /// The data folder with the saved conversations, if there is one.
+  store_root: Option<PathBuf>,
+  /// What waits to be written of the conversations.
+  saves: Option<crate::store::Saves>,
+  /// What the files were before each change, for `session/checkpoints`.
+  checkpoints: Option<Arc<crate::checkpoints::Recorder>>,
+  /// A name for the current conversation given while a long job ran; it
+  /// goes into the conversation at the job's next step.
+  rename: Mutex<Option<String>>,
+}
+
+/// Counts a long job from when it is queued until it is done (or
+/// dropped unrun).
+struct LongJob(Arc<Shared>);
+
+impl LongJob {
+  fn new(shared: &Arc<Shared>) -> LongJob {
+    shared.long.fetch_add(1, Ordering::SeqCst);
+    LongJob(Arc::clone(shared))
+  }
+}
+
+impl Drop for LongJob {
+  fn drop(&mut self) {
+    self.0.long.fetch_sub(1, Ordering::SeqCst);
+  }
+}
+
+impl Shared {
+  /// What the session's helpers cost so far, when one reported a cost.
+  fn helpers_cost(&self) -> Option<f64> {
+    self.costs.lock().expect("costs").totals().1
+  }
+
+  /// The stored status with what changes without the session's task:
+  /// whether a turn runs, the helpers at work and their cost.
+  fn status_now(&self) -> Status {
+    let mut status = self.status.lock().expect("status").clone();
+    status.busy = self.busy.load(Ordering::SeqCst);
+    if let Some(h) = &self.helpers {
+      status.helpers = h.busy();
+    }
+    status.helpers_cost = self.helpers_cost();
+    status
+  }
+
+  /// Puts the costs as they are now into the stored status and reports
+  /// it when that changed it (a helper's request or a summary ended
+  /// while the session's task is busy elsewhere).
+  fn publish_costs(&self) {
+    let changed = {
+      let mut stored = self.status.lock().expect("status");
+      let (own, helpers) = self.costs.lock().expect("costs").totals();
+      let changed =
+        stored.session_cost != own || stored.helpers_cost != helpers;
+      stored.session_cost = own;
+      stored.helpers_cost = helpers;
+      changed
+    };
+    if changed {
+      self
+        .sink
+        .emit(Event::StatusChanged(Box::new(self.status_now())));
+    }
+  }
+}
+
+/// What a session and its helpers cost, kept where both the session's
+/// task and the helpers' relay (another thread) reach it.
+#[derive(Debug, Default)]
+struct Costs {
+  /// The session's own requests: answers, summaries, embeddings.
+  own: Option<f64>,
+  /// Each helper's, by workspace.
+  helpers: HashMap<String, HelperCost>,
+}
+
+/// What one helper cost: its engines that ended (a resumed helper runs
+/// a new one), and the one that runs now.
+#[derive(Debug, Default, Clone, Copy)]
+struct HelperCost {
+  ended: f64,
+  running: f64,
+}
+
+impl Costs {
+  fn add(&mut self, dollars: f64) {
+    *self.own.get_or_insert(0.0) += dollars;
+  }
+
+  /// The session's own cost and its helpers' (none until a helper
+  /// reported one).
+  fn totals(&self) -> (Option<f64>, Option<f64>) {
+    let helpers = (!self.helpers.is_empty())
+      .then(|| self.helpers.values().map(|h| h.ended + h.running).sum());
+    (self.own, helpers)
+  }
+
+  /// Takes one of a helper's own events; true when its cost changed.
+  /// Its engine reports what it cost so far with each request; a new
+  /// engine (`session_started`) starts from nothing again.
+  fn helper_event(&mut self, workspace: &str, event: &Event) -> bool {
+    match event {
+      Event::SessionStarted { .. } => {
+        if let Some(h) = self.helpers.get_mut(workspace) {
+          h.ended += h.running;
+          h.running = 0.0;
+        }
+        false
+      }
+      Event::UsageUpdated(u) => {
+        let Some(own) = u.session_cost else {
+          return false;
+        };
+        let now = own + u.helpers_cost.unwrap_or(0.0);
+        let h = self.helpers.entry(workspace.to_string()).or_default();
+        let changed = h.running != now;
+        h.running = now;
+        changed
+      }
+      _ => false,
+    }
+  }
 }
 
 /// A handle to a running session. Cheap to clone; all clones talk to the
@@ -283,12 +426,23 @@ impl Engine {
       _ => None,
     };
     let history = open_history(&session, store.as_ref());
+    let saver = store.as_ref().map(crate::store::Saver::new);
+    let live = Live {
+      conv: conv.clone(),
+      context: live::ContextInputs {
+        model: session.model.clone(),
+        ..live::ContextInputs::default()
+      },
+      archive: None,
+      checkpoints_unavailable: None,
+    };
     let shared = Arc::new(Shared {
       sink: shared_sink.clone(),
       interrupt: Arc::clone(&interrupt),
       approvals: Mutex::new(HashMap::new()),
       next_approval: AtomicU64::new(1),
       status: Mutex::new(placeholder_status(&session)),
+      costs: Mutex::new(Costs::default()),
       models,
       helpers,
       helpers_error,
@@ -318,6 +472,12 @@ impl Engine {
       stopping: AtomicBool::new(false),
       outside: session.agent.as_ref().map(|a| a.outside()),
       sandbox,
+      live: Mutex::new(Arc::new(live)),
+      long: AtomicUsize::new(0),
+      store_root: store.as_ref().map(|s| s.root().to_path_buf()),
+      saves: saver.as_ref().map(crate::store::Saver::view),
+      checkpoints: checkpoints.clone(),
+      rename: Mutex::new(None),
     });
     shared_sink.set(logging_sink(Arc::downgrade(&shared), sink));
     if let Some(agent) = &mut session.agent {
@@ -327,16 +487,15 @@ impl Engine {
         Arc::clone(&interrupt),
       );
     }
-    let saver = store.as_ref().map(crate::store::Saver::new);
     let mut st = State {
       session,
       conv,
       store,
       saver,
       save_warned: false,
-      session_cost: None,
       budget: Budget::default(),
       last: None,
+      turn: None,
       reported: None,
       archive: None,
       archive_warned: false,
@@ -364,12 +523,15 @@ impl Engine {
       });
     }
     st.publish_status();
+    st.publish_live();
     st.note_session();
     st.start_history();
     let task = tokio::spawn(async move {
       st.session_start_hooks("start");
+      st.publish_live();
       while let Some(job) = rx.recv().await {
         job(&mut st).await;
+        st.publish_live();
       }
       st.stop();
     });
@@ -407,6 +569,43 @@ impl Engine {
     self.call(move |st| Box::pin(async move { f(st) }))
   }
 
+  /// [`Engine::call`] for a job that may take long (a compaction, a
+  /// merge waiting for the user, a model switch): reads answer from the
+  /// snapshot while it is queued or runs (see [`Engine::occupied`]).
+  fn call_long<R: Send + 'static>(
+    &self,
+    f: impl for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, R> + Send + 'static,
+  ) -> impl Future<Output = Result<R>> + Send + 'static {
+    let long = LongJob::new(&self.shared);
+    self.call(move |st| {
+      Box::pin(async move {
+        let _long = long;
+        f(st).await
+      })
+    })
+  }
+
+  /// Whether a turn or another long job (a compaction, a merge, a model
+  /// switch) runs or waits on the session's task. Commands sent now wait
+  /// for it (a client can say so); reads answer at once, from the state
+  /// as of its last step.
+  pub fn occupied(&self) -> bool {
+    self.shared.turns.load(Ordering::SeqCst) > 0
+      || self.shared.busy.load(Ordering::SeqCst)
+      || self.shared.long.load(Ordering::SeqCst) > 0
+  }
+
+  /// The snapshot reads answer from during a long job.
+  fn live(&self) -> Arc<Live> {
+    Arc::clone(&self.shared.live.lock().expect("live"))
+  }
+
+  /// The name given to the current conversation during a long job, not
+  /// in it yet.
+  fn pending_rename(&self) -> Option<String> {
+    self.shared.rename.lock().expect("rename").clone()
+  }
+
   /// Waits until what the session does at its start (the `SessionStart`
   /// hooks) and every command queued before is done.
   pub fn settled(&self) -> impl Future<Output = Result<()>> + Send + 'static {
@@ -421,12 +620,7 @@ impl Engine {
 
   /// The session as it is now; never waits for a turn.
   pub fn status(&self) -> Status {
-    let mut status = self.shared.status.lock().expect("status").clone();
-    status.busy = self.shared.busy.load(Ordering::SeqCst);
-    if let Some(h) = &self.shared.helpers {
-      status.helpers = h.busy();
-    }
-    status
+    self.shared.status_now()
   }
 
   /// How the engine is confined, for `initialize`.
@@ -785,12 +979,29 @@ impl Engine {
     async move { f.await? }
   }
 
-  /// The saved conversations, newest first.
+  /// The saved conversations, newest first. Never waits for a turn or
+  /// for the disk; out of a turn, after the commands sent before it.
   pub fn list_sessions(
     &self,
   ) -> impl Future<Output = Result<SessionList>> + Send + 'static {
-    let f = self.call_sync(|st| st.list_sessions());
-    async move { f.await? }
+    let before = (!self.occupied()).then(|| self.settled());
+    let shared = Arc::clone(&self.shared);
+    async move {
+      if let Some(before) = before {
+        before.await?;
+      }
+      let renamed = shared.rename.lock().expect("rename").clone();
+      let current = shared.live.lock().expect("live").conv.id.clone();
+      let renamed = current.zip(renamed);
+      tokio::task::spawn_blocking(move || {
+        live::list_saved(
+          shared.store_root.as_deref(),
+          shared.saves.as_ref(),
+          renamed,
+        )
+      })
+      .await?
+    }
   }
 
   /// Deletes the saved conversation `id` (not the current one) with its
@@ -799,8 +1010,25 @@ impl Engine {
     &self,
     id: String,
   ) -> impl Future<Output = Result<p::SessionDeleted>> + Send + 'static {
-    let f = self.call_sync(move |st| st.delete_session(&id));
-    async move { f.await? }
+    use futures_util::future::Either;
+    if !self.occupied() {
+      let f = self.call_sync(move |st| st.delete_session(&id));
+      return Either::Left(async move { f.await? });
+    }
+    // During a turn: another conversation's files, at once.
+    let shared = Arc::clone(&self.shared);
+    Either::Right(async move {
+      let current = shared.live.lock().expect("live").conv.id.clone();
+      tokio::task::spawn_blocking(move || {
+        live::delete_saved(
+          shared.store_root.as_deref(),
+          shared.saves.as_ref(),
+          current.as_deref(),
+          &id,
+        )
+      })
+      .await?
+    })
   }
 
   /// Searches the text of earlier conversations (`history/search`,
@@ -861,12 +1089,27 @@ impl Engine {
     })
   }
 
-  /// The messages of the current conversation.
+  /// The messages of the current conversation; during a turn, as of
+  /// its last step.
   pub fn history(
     &self,
   ) -> impl Future<Output = Result<chook_protocol::History>> + Send + 'static
   {
-    self.call_sync(|st| crate::proto::history(&st.conv))
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(
+        self.call_sync(|st| crate::proto::history(&st.conv)),
+      );
+    }
+    let live = self.live();
+    let renamed = self.pending_rename();
+    Either::Right(async move {
+      let mut h = crate::proto::history(&live.conv);
+      if renamed.is_some() {
+        h.title = renamed;
+      }
+      Ok(h)
+    })
   }
 
   /// Compacts the conversation now (`/compact`): old outputs become
@@ -876,15 +1119,31 @@ impl Engine {
     &self,
     focus: Option<String>,
   ) -> impl Future<Output = Result<p::Compacted>> + Send + 'static {
-    let f = self.call(move |st| Box::pin(st.compact_now(focus)));
+    let f = self.call_long(move |st| Box::pin(st.compact_now(focus)));
     async move { f.await? }
   }
 
-  /// What fills the model's context window (`/context`).
+  /// What fills the model's context window (`/context`). During a turn
+  /// the numbers are those of its last request (`during_turn`).
   pub fn context(
     &self,
   ) -> impl Future<Output = Result<p::ContextReport>> + Send + 'static {
-    self.call_sync(|st| st.context_report())
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(self.call_sync(|st| st.context_report()));
+    }
+    let live = self.live();
+    let history = self.shared.history.clone();
+    Either::Right(async move {
+      let mut r = live::report_of(
+        &live.context,
+        &live.conv,
+        live.archive.as_ref(),
+        history.as_deref(),
+      );
+      r.during_turn = true;
+      Ok(r)
+    })
   }
 
   /// The conversation's questions with what each turn changed
@@ -892,21 +1151,41 @@ impl Engine {
   pub fn checkpoints(
     &self,
   ) -> impl Future<Output = Result<p::CheckpointList>> + Send + 'static {
-    self
-      .call_sync(|st| st.checkpoint_list())
-      .map(|r| r.and_then(|x| x))
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(self.call_sync(|st| st.checkpoint_list()));
+    }
+    let live = self.live();
+    let rec = self.shared.checkpoints.clone();
+    Either::Right(async move {
+      let unavailable = live.checkpoints_unavailable.clone();
+      Ok(live::checkpoints_of(&live.conv, rec.as_ref(), unavailable))
+    })
   }
 
   /// Puts the files back as they were before a turn and/or takes the
   /// conversation back to before it (`/rewind`, `/undo`). Waits for a
-  /// running turn.
+  /// running turn; a dry run does not.
   pub fn rewind(
     &self,
     params: p::RewindParams,
   ) -> impl Future<Output = Result<p::Rewound>> + Send + 'static {
-    self
-      .call_sync(move |st| st.rewind(params))
-      .map(|r| r.and_then(|x| x))
+    use futures_util::future::Either;
+    if !(params.dry_run && self.occupied()) {
+      return Either::Left(
+        self
+          .call_sync(move |st| st.rewind(params))
+          .map(|r| r.and_then(|x| x)),
+      );
+    }
+    let live = self.live();
+    let rec = self.shared.checkpoints.clone();
+    Either::Right(async move {
+      tokio::task::spawn_blocking(move || {
+        live::rewind_preview(&live, rec.as_ref(), &params)
+      })
+      .await?
+    })
   }
 
   /// `/init`: a turn in which the model looks through the project and
@@ -919,12 +1198,34 @@ impl Engine {
     Accepted::now(queued)
   }
 
-  /// Names the current conversation.
+  /// Names the current conversation. During a turn at once: the name
+  /// goes into the conversation (and its file) at the turn's next step.
   pub fn rename(
     &self,
     name: String,
   ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
-    self.call_sync(move |st| st.rename(&name))
+    use futures_util::future::{Either, ready};
+    if !self.occupied() {
+      return Either::Left(self.call_sync(move |st| st.rename(&name)));
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    *self.shared.rename.lock().expect("rename") = Some(name.clone());
+    let status = {
+      let mut stored = self.shared.status.lock().expect("status");
+      stored.title = Some(name.clone());
+      stored.clone()
+    };
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
+    let live = self.live();
+    Either::Right(ready(Ok(SessionInfo {
+      id: live.conv.id.clone(),
+      title: Some(name.clone()),
+      messages: live.conv.messages.len() as u64,
+      notes: vec![format!("renamed to “{name}”")],
+    })))
   }
 
   /// Plans a change of the session's folders: adds or leaves out one.
@@ -972,7 +1273,7 @@ impl Engine {
     model: String,
     effort: Option<Effort>,
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
-    self.call(move |st| Box::pin(st.set_model(model, effort)))
+    self.call_long(move |st| Box::pin(st.set_model(model, effort)))
   }
 
   /// The effort for the current model, moved to a level it takes.
@@ -1026,6 +1327,12 @@ impl Engine {
     }
   }
 
+  /// Whether `mode/set` applies at once now: while a turn runs (with
+  /// file tools); otherwise it goes through the session's task.
+  pub fn mode_applies_now(&self) -> bool {
+    self.busy_outside().is_some()
+  }
+
   /// The agent's handle while a turn runs (the session's task is busy
   /// with it); None otherwise, or without file tools.
   fn busy_outside(&self) -> Option<&agent::Outside> {
@@ -1047,7 +1354,10 @@ impl Engine {
       stored.busy = true;
       stored.clone()
     };
-    self.shared.sink.emit(Event::StatusChanged(status));
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
     Some(mode)
   }
 
@@ -1622,12 +1932,18 @@ impl Engine {
     &self,
     name: String,
   ) -> impl Future<Output = Result<String>> + Send + 'static {
-    self.call_sync(move |st| match st.session.agent.as_mut() {
-      None => "helpers need the file tools (this chat was started with --chat)"
-        .to_string(),
-      Some(agent) => {
-        tokio::task::block_in_place(|| agent.merge_helper(&name, true)).0
-      }
+    self.call_long(move |st| {
+      Box::pin(async move {
+        match st.session.agent.as_mut() {
+          None => {
+            "helpers need the file tools (this chat was started with --chat)"
+              .to_string()
+          }
+          Some(agent) => {
+            tokio::task::block_in_place(|| agent.merge_helper(&name, true)).0
+          }
+        }
+      })
     })
   }
 
@@ -2210,7 +2526,7 @@ fn publish_tasks(shared: &Shared, tasks: &[p::TaskItem]) {
   shared.sink.emit(Event::TasksUpdated {
     tasks: tasks.to_vec(),
   });
-  shared.sink.emit(Event::StatusChanged(status));
+  shared.sink.emit(Event::StatusChanged(Box::new(status)));
 }
 
 fn plural(n: usize) -> &'static str {
@@ -2221,6 +2537,9 @@ fn plural(n: usize) -> &'static str {
 /// everything on to the client's sink.
 fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
   Arc::new(move |event: Event| {
+    // A helper's request ended: the session's total moves on with it,
+    // right after the helper's own event.
+    let mut costs_moved = None;
     if let Event::Helper {
       workspace, event, ..
     } = &event
@@ -2235,6 +2554,14 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
         list.push_back((**event).clone());
       }
       helper_approval(&shared, workspace, event);
+      let moved = shared
+        .costs
+        .lock()
+        .expect("costs")
+        .helper_event(workspace, event);
+      if moved {
+        costs_moved = Some(shared);
+      }
     }
     if let Event::HelperUpdate {
       name,
@@ -2248,6 +2575,9 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
       helper_hooks(&shared, name, workspace, *state, model.as_deref());
     }
     sink(event);
+    if let Some(shared) = costs_moved {
+      shared.publish_costs();
+    }
   })
 }
 
@@ -2397,7 +2727,9 @@ fn placeholder_status(session: &Session) -> Status {
     helpers: Vec::new(),
     budget: p::Budget::default(),
     session_cost: None,
+    helpers_cost: None,
     last: None,
+    turn: None,
     conversation: None,
     title: None,
     memory: None,
@@ -2502,12 +2834,13 @@ struct State {
   /// Writes the conversation in the background (see `store::Saver`).
   saver: Option<crate::store::Saver>,
   save_warned: bool,
-  /// What this session's answers cost, when the provider says.
-  session_cost: Option<f64>,
-  /// Spend and budget of the key from the last answer's headers.
+  /// Spend and budget of the key: the spend the provider reported at the
+  /// start of the last turn, with what the turn cost since.
   budget: Budget,
   /// Tokens and time of the last complete answer.
   last: Option<p::Usage>,
+  /// The running turn's requests so far (see [`Status::turn`]).
+  turn: Option<p::Usage>,
   /// The provider's count of the last request's prompt, with chook's
   /// estimate of it, to scale later estimates.
   reported: Option<ctx::Reported>,
@@ -2618,6 +2951,9 @@ impl State {
 
   /// The status as the protocol shows it.
   fn status(&self) -> Status {
+    // A name given during a turn shows before it is in the conversation.
+    let renamed = self.shared.rename.lock().expect("rename").clone();
+    let title = renamed.or_else(|| self.conv.title.clone());
     let mode = match &self.session.agent {
       None => Mode::Chat,
       Some(a) => a.mode(),
@@ -2640,10 +2976,12 @@ impl State {
         spend: self.budget.spend,
         max: self.budget.max,
       },
-      session_cost: self.session_cost,
+      session_cost: self.own_cost(),
+      helpers_cost: self.shared.helpers_cost(),
       last: self.last.clone(),
+      turn: self.turn.clone(),
       conversation: self.conv.id.clone(),
-      title: self.conv.title.clone(),
+      title,
       memory: self.shared.memory.as_ref().map(|m| p::MemoryStatus {
         enabled: m.is_on(),
         facts: m.facts_loaded() as u64,
@@ -2730,14 +3068,13 @@ impl State {
   /// tools, everything).
   fn estimate(&self) -> (u64, u64) {
     let tools = self.tools_now();
-    let model = &self.session.model;
-    let vision = crate::models::info(model).vision != Some(false);
-    let system = self
-      .system_text(tools.is_some())
-      .map(|t| ctx::estimate_message(&Message::new("system", t), model, vision))
-      .unwrap_or(0);
-    let fixed = system + ctx::estimate_tools(tools.as_ref());
-    (fixed, fixed + ctx::conversation_tokens(&self.conv, model))
+    let system = self.system_text(tools.is_some());
+    live::estimate_of(
+      &self.session.model,
+      tools.as_ref(),
+      system.as_deref(),
+      &self.conv,
+    )
   }
 
   /// Tokens the next request takes, and whether that rests on the
@@ -2745,28 +3082,74 @@ impl State {
   fn context_used(&self) -> (u64, bool) {
     let n = self.conv.compactions.len();
     let (_, estimate) = self.estimate();
-    let reported = self.reported.as_ref().is_some_and(|r| r.compactions == n);
-    (
-      ctx::calibrated(estimate, self.reported.as_ref(), n),
-      reported,
-    )
+    live::used_of(estimate, self.reported.as_ref(), n)
   }
 
   /// The system prompt of the next request: the agent's instructions (or
   /// only the instruction files without tools) in front of the user's.
   fn system_text(&self, with_tools: bool) -> Option<String> {
-    let front = self.session.agent.as_ref().and_then(|a| {
+    live::system_text_of(self.front(with_tools), self.conv.system.as_ref())
+  }
+
+  /// What goes in front of the conversation's system prompt: the agent's
+  /// instructions with tools, the instruction files without.
+  fn front(&self, with_tools: bool) -> Option<String> {
+    self.session.agent.as_ref().and_then(|a| {
       if with_tools {
         Some(a.system_prompt())
       } else {
         a.instructions_prompt()
       }
-    });
-    match (front, &self.conv.system) {
-      (Some(f), Some(own)) => Some(format!("{f}\n\n{own}")),
-      (Some(f), None) => Some(f),
-      (None, own) => own.clone(),
+    })
+  }
+
+  /// What the context report needs besides the conversation.
+  fn context_inputs(&self) -> live::ContextInputs {
+    let tools = self.tools_now();
+    let (instructions, memory) = match &self.session.agent {
+      Some(a) if tools.is_some() => a.prompt_parts(),
+      Some(a) => (a.instructions_prompt(), None),
+      None => (None, None),
+    };
+    live::ContextInputs {
+      model: self.session.model.clone(),
+      front: self.front(tools.is_some()),
+      tools,
+      instructions,
+      memory,
+      reported: self.reported,
     }
+  }
+
+  /// Puts a name given during a long job into the conversation; true
+  /// when there was one.
+  fn take_rename(&mut self) -> bool {
+    let Some(name) = self.shared.rename.lock().expect("rename").take() else {
+      return false;
+    };
+    self.conv.title = Some(name);
+    true
+  }
+
+  /// Publishes what reads see while a long job holds the session's task
+  /// (see [`live`]); a name given meanwhile goes in (and is saved) first.
+  fn publish_live(&mut self) {
+    if self.take_rename() && !self.conv.messages.is_empty() {
+      // Publishes once saved.
+      self.save();
+      return;
+    }
+    let archive = match (&self.archive, &self.conv.id) {
+      (Some((open, a)), Some(id)) if open == id => Some(Arc::clone(a)),
+      _ => None,
+    };
+    let live = Live {
+      conv: self.conv.clone(),
+      context: self.context_inputs(),
+      archive,
+      checkpoints_unavailable: self.checkpoints_unavailable(),
+    };
+    *self.shared.live.lock().expect("live") = Arc::new(live);
   }
 
   /// The archive of the current conversation, opened on first use; None
@@ -2825,6 +3208,32 @@ impl State {
         reason: reason.into(),
       })
     };
+    // Each summary request is counted as it ends; the window is as full
+    // as before until the compaction is done.
+    let shared = Arc::clone(&self.shared);
+    let (context, turn) = (self.context_status(), self.turn.clone());
+    let budget = p::Budget {
+      spend: self.budget.spend,
+      max: self.budget.max,
+    };
+    let counted = move |request: &Turn| {
+      if let Some(c) = request.cost {
+        shared.costs.lock().expect("costs").add(c);
+      }
+      let (own, helpers) = shared.costs.lock().expect("costs").totals();
+      shared
+        .sink
+        .emit(Event::UsageUpdated(Box::new(p::UsageUpdate {
+          source: p::UsageSource::Compaction,
+          request: request.usage(),
+          turn: turn.clone(),
+          session_cost: own,
+          helpers_cost: helpers,
+          context: context.clone(),
+          budget: budget.clone(),
+        })));
+      shared.publish_costs();
+    };
     let job = compact::Job {
       reason,
       focus,
@@ -2841,6 +3250,7 @@ impl State {
         .map(|r| r.ratio())
         .unwrap_or(1.0),
       started: &started,
+      counted: Some(&counted),
     };
     let interrupt = Arc::clone(&self.shared.interrupt);
     let outcome =
@@ -2849,9 +3259,6 @@ impl State {
     let Some(o) = outcome else {
       return Ok(None);
     };
-    if let Some(cost) = o.usage.as_ref().and_then(|t| t.cost) {
-      *self.session_cost.get_or_insert(0.0) += cost;
-    }
     self.reported = None;
     self.save();
     self.history_index(false);
@@ -2977,80 +3384,18 @@ impl State {
 
   /// `/context`: what fills the window, part by part.
   fn context_report(&mut self) -> p::ContextReport {
-    let s = ctx::settings();
-    let tools = self.tools_now();
-    let model = self.session.model.clone();
-    let request = self.request(tools.is_some());
-    let (instructions, memory) = match &self.session.agent {
-      Some(a) if tools.is_some() => a.prompt_parts(),
-      Some(a) => (a.instructions_prompt(), None),
-      None => (None, None),
+    let inputs = self.context_inputs();
+    let archive = if self.conv.compaction().is_some() {
+      self.open_archive()
+    } else {
+      None
     };
-    let est =
-      |t: &Option<String>| t.as_deref().map(ctx::estimate_text).unwrap_or(0);
-    let summary = self.conv.compaction().and_then(|c| c.summary.clone());
-    let mut b = ctx::Breakdown::of(
-      &request,
-      tools.as_ref(),
-      &model,
-      est(&instructions),
-      est(&memory),
-      summary.as_deref(),
-    );
-    let recalled: u64 = self
-      .conv
-      .sent()
-      .iter()
-      .filter_map(|e| e.recalled.as_ref())
-      .map(|r| ctx::estimate_text(&r.text))
-      .sum();
-    b.recalled = recalled;
-    b.messages = b.messages.saturating_sub(recalled);
-    let part = |name: &str, tokens: u64| p::ContextPart {
-      name: name.to_string(),
-      tokens,
-    };
-    let parts = vec![
-      part("system prompt", b.system),
-      part("instructions", b.instructions),
-      part("memory index", b.memory),
-      part("tools", b.tools),
-      part("summary", b.summary),
-      part("messages", b.messages),
-      part("tool results", b.tool_results),
-      part("attachments", b.attachments),
-      part("recalled", b.recalled),
-    ];
-    let (used, reported) = self.context_used();
-    let compacted = self.conv.compaction().cloned();
-    let archive = compacted.as_ref().and_then(|_| self.open_archive());
-    let left_out = compacted
-      .as_ref()
-      .map(|c| c.upto + c.elided.iter().filter(|&&i| i >= c.upto).count())
-      .unwrap_or(0);
-    p::ContextReport {
-      model,
-      window: self.window(),
-      used,
-      reported,
-      parts,
-      compactions: self.conv.compactions.len() as u32,
-      summary: compacted.and_then(|c| c.summary),
-      archived_messages: left_out as u64,
-      archived_passages: archive.as_ref().map(|a| a.len() as u64).unwrap_or(0),
-      meaning: archive.as_ref().is_some_and(|a| a.meaning()),
-      auto_compact: s.auto_compact,
-      threshold: s.threshold,
-      auto_recall: s.auto_recall,
-      compact_model: s.compact_model,
-      history: self
-        .shared
-        .history
-        .as_ref()
-        .map_or("off", |h| h.mode().name())
-        .to_string(),
-      history_recall: self.shared.history.is_some() && s.history_recall,
-    }
+    live::report_of(
+      &inputs,
+      &self.conv,
+      archive.as_ref(),
+      self.shared.history.as_deref(),
+    )
   }
 
   /// Stores the status for [`Engine::status`] and reports a change.
@@ -3065,44 +3410,102 @@ impl State {
       .as_ref()
       .is_some_and(|a| a.documents_on().is_some());
     self.shared.indexing.store(indexing, Ordering::SeqCst);
-    let status = self.status();
+    let mut status = self.status();
     let changed = {
       let mut stored = self.shared.status.lock().expect("status");
+      // The helpers' relay may have moved their cost on meanwhile; read
+      // under the lock, the newest one is stored last.
+      status.helpers_cost = self.shared.helpers_cost();
       let changed = *stored != status;
       *stored = status.clone();
       changed
     };
     if changed {
-      self.shared.sink.emit(Event::StatusChanged(status));
+      self
+        .shared
+        .sink
+        .emit(Event::StatusChanged(Box::new(status)));
     }
   }
 
-  /// Notes the cost and budget of an answer for the status.
-  fn account(&mut self, total: &Turn) {
-    if let Some(cost) = total.cost {
-      *self.session_cost.get_or_insert(0.0) += cost;
+  /// What the session's own requests cost so far.
+  fn own_cost(&self) -> Option<f64> {
+    self.shared.costs.lock().expect("costs").own
+  }
+
+  /// Adds dollars to what the session's own requests cost.
+  fn add_cost(&self, cost: Option<f64>) {
+    if let Some(c) = cost {
+      self.shared.costs.lock().expect("costs").add(c);
     }
-    // Embeddings a provider computed for meaning search (opt-in) count
-    // towards the session's cost when it says what they cost.
-    if let Some(cost) = self
+  }
+
+  /// Counts a request that ended: its cost goes to the session's, the
+  /// running turn (`turn`, its requests so far) and the key's budget
+  /// move on, and the clients hear of it at once (`usage_updated`, then
+  /// the status), not only when the turn is over.
+  fn count_request(
+    &mut self,
+    source: p::UsageSource,
+    request: &Turn,
+    turn: Option<&Turn>,
+  ) {
+    self.add_cost(request.cost);
+    self.add_cost(self.take_embedding_cost());
+    if let Some(t) = turn {
+      self.turn = Some(t.usage());
+      if let (Some(spend), Some(max)) = (t.budget.spend, t.budget.max) {
+        self.budget = Budget {
+          spend: Some(spend + t.cost.unwrap_or(0.0)),
+          max: Some(max),
+        };
+      }
+    }
+    self.emit_usage(source, request.usage());
+    self.publish_status();
+  }
+
+  /// Reports what the session used so far, after `request`.
+  fn emit_usage(&self, source: p::UsageSource, request: p::Usage) {
+    let update = p::UsageUpdate {
+      source,
+      request,
+      turn: self.turn.clone(),
+      session_cost: self.own_cost(),
+      helpers_cost: self.shared.helpers_cost(),
+      context: self.context_status(),
+      budget: p::Budget {
+        spend: self.budget.spend,
+        max: self.budget.max,
+      },
+    };
+    self.shared.sink.emit(Event::UsageUpdated(Box::new(update)));
+  }
+
+  /// What embeddings a provider computed for meaning search (opt-in)
+  /// cost since the last look, when it says.
+  fn take_embedding_cost(&self) -> Option<f64> {
+    self
       .shared
       .memory
       .as_ref()
       .and_then(|m| m.take_embedding_usage().cost)
-    {
-      *self.session_cost.get_or_insert(0.0) += cost;
+  }
+
+  /// Notes the last complete answer for the status, at the end of a
+  /// turn; its requests were counted as they ended
+  /// ([`State::count_request`]).
+  fn account(&mut self, total: &Turn) {
+    // Embeddings a provider computed for meaning search (opt-in) count
+    // towards the session's cost when it says what they cost.
+    if let Some(cost) = self.take_embedding_cost() {
+      self.add_cost(Some(cost));
       if let Some(spend) = &mut self.budget.spend {
         *spend += cost;
       }
     }
     if !total.interrupted {
       self.last = Some(total.usage());
-    }
-    if let (Some(spend), Some(max)) = (total.budget.spend, total.budget.max) {
-      self.budget = Budget {
-        spend: Some(spend + total.cost.unwrap_or(0.0)),
-        max: Some(max),
-      };
     }
   }
 
@@ -3118,57 +3521,33 @@ impl State {
   }
 
   fn save(&mut self) {
-    let Some(saver) = &mut self.saver else { return };
-    self.conv.model = self.session.model.clone();
-    let saved = saver.save(&mut self.conv);
-    if let Some(rec) = &self.checkpoints {
-      rec.set_conversation(self.conv.id.as_deref());
+    self.take_rename();
+    if let Some(saver) = &mut self.saver {
+      self.conv.model = self.session.model.clone();
+      let saved = saver.save(&mut self.conv);
+      if let Some(rec) = &self.checkpoints {
+        rec.set_conversation(self.conv.id.as_deref());
+      }
+      if let Err(e) = saved
+        && !self.save_warned
+      {
+        self.shared.sink.notice(
+          NoticeKind::Warning,
+          format!("cannot save the conversation: {e:#}"),
+        );
+        self.save_warned = true;
+      }
     }
-    if let Err(e) = saved
-      && !self.save_warned
-    {
-      self.shared.sink.notice(
-        NoticeKind::Warning,
-        format!("cannot save the conversation: {e:#}"),
-      );
-      self.save_warned = true;
-    }
+    // Reads during the turn see each step.
+    self.publish_live();
   }
 
   /// The request for the next round: with tools, the agent's instructions
   /// go in front of the system prompt; without, earlier tool calls are sent
   /// as plain text.
   fn request(&self, with_tools: bool) -> Vec<Message> {
-    if !with_tools {
-      let mut request = self.conv.request_without_tools();
-      // The instruction files apply in chat mode too.
-      if let Some(text) = self
-        .session
-        .agent
-        .as_ref()
-        .and_then(|a| a.instructions_prompt())
-      {
-        match request.first_mut() {
-          Some(first) if first.role == "system" => {
-            first.content = format!("{text}\n\n{}", first.content);
-          }
-          _ => request.insert(0, Message::new("system", text)),
-        }
-      }
-      return request;
-    }
-    let mut request = self.conv.request();
-    let prompt = match &self.session.agent {
-      Some(agent) => agent.system_prompt(),
-      None => return request,
-    };
-    match request.first_mut() {
-      Some(first) if first.role == "system" => {
-        first.content = format!("{prompt}\n\n{}", first.content);
-      }
-      _ => request.insert(0, Message::new("system", prompt)),
-    }
-    request
+    // The instruction files apply in chat mode too.
+    live::request_of(&self.conv, with_tools, self.front(with_tools).as_deref())
   }
 
   /// One turn: a new question (`Some`) or a retry of the last one;
@@ -3187,7 +3566,9 @@ impl State {
       editor.live.begin_turn();
     }
     let saved = custom.as_ref().map(|c| self.enter_command(c));
+    self.turn = None;
     self.publish_status();
+    self.publish_live();
     let summary = match question {
       Some((text, files)) => {
         self.ask_question(text, files, custom.is_some()).await
@@ -3211,6 +3592,7 @@ impl State {
     }
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
+    self.turn = None;
     self.shared.sink.emit(Event::TurnFinished(summary));
     self.publish_status();
   }
@@ -3501,6 +3883,8 @@ impl State {
         Some(w) if w.no_tools => None,
         _ => self.tools_now(),
       };
+      // Reads during the turn see the conversation as sent.
+      self.publish_live();
       let request = self.request(tools.is_some());
       let opts = self.session.request_options();
       let estimated = self.estimate().1;
@@ -3581,8 +3965,9 @@ impl State {
             first.elapsed = Duration::ZERO;
             match &mut total {
               Some(t) => t.add(&first),
-              None => total = Some(first),
+              None => total = Some(first.clone()),
             }
+            self.count_request(p::UsageSource::Answer, &first, total.as_ref());
           }
           Err(e) => break Err(e),
         }
@@ -3591,6 +3976,7 @@ impl State {
         Some(t) => t.add(&turn),
         None => total = Some(turn.clone()),
       }
+      self.count_request(p::UsageSource::Answer, &turn, total.as_ref());
       if !turn.searches.is_empty()
         && let Some(agent) = &self.session.agent
       {
@@ -4395,50 +4781,20 @@ impl State {
   }
 
   /// Every question of the conversation, with what its turn changed.
-  fn checkpoint_list(&self) -> Result<p::CheckpointList> {
-    let records = self
-      .checkpoints
-      .as_ref()
-      .map(|r| r.turns())
-      .unwrap_or_default();
-    let mut turns = Vec::new();
-    for (i, e) in self.conv.messages.iter().enumerate() {
-      if e.role != "user" {
-        continue;
-      }
-      let number = turns.len() as u32 + 1;
-      let record = records.iter().find(|r| r.turn == i);
-      turns.push(crate::proto::checkpoint_turn(i, number, &e.content, record));
-    }
-    Ok(p::CheckpointList {
-      turns,
-      unavailable: self.checkpoints_unavailable(),
-      bytes: self.checkpoints.as_ref().map(|r| r.used()).unwrap_or(0),
-      limit: self.checkpoints.as_ref().map(|r| r.limit()).unwrap_or(0),
-    })
+  fn checkpoint_list(&self) -> p::CheckpointList {
+    live::checkpoints_of(
+      &self.conv,
+      self.checkpoints.as_ref(),
+      self.checkpoints_unavailable(),
+    )
   }
 
   /// `session/rewind`.
   fn rewind(&mut self, params: p::RewindParams) -> Result<p::Rewound> {
     use crate::checkpoints::OnConflict;
-    let turn = usize::try_from(params.turn).unwrap_or(usize::MAX);
-    if self
-      .conv
-      .messages
-      .get(turn)
-      .is_none_or(|e| e.role != "user")
-    {
-      bail!(
-        "there is no question {} in this conversation; session/checkpoints \
-         lists them",
-        params.turn
-      );
-    }
-    let files = params.scope != p::RewindScope::Conversation;
-    let conversation = params.scope != p::RewindScope::Files;
-    if files && let Some(why) = self.checkpoints_unavailable() {
-      bail!("file changes cannot be undone: {why}");
-    }
+    let unavailable = self.checkpoints_unavailable();
+    let (turn, files, conversation) =
+      live::rewind_target(&self.conv, &params, unavailable.as_deref())?;
     let mut out = p::Rewound {
       turn: params.turn,
       dry_run: params.dry_run,
@@ -4446,23 +4802,7 @@ impl State {
     };
     if files && let Some(rec) = &self.checkpoints {
       let report = if params.dry_run {
-        let plan = rec.plan(turn);
-        crate::checkpoints::Report {
-          applied: false,
-          steps: plan
-            .steps
-            .into_iter()
-            .map(|s| {
-              let o = match &s.conflict {
-                Some(why) => crate::checkpoints::Outcome::Conflict(why.clone()),
-                None => crate::checkpoints::Outcome::Done,
-              };
-              (s, o)
-            })
-            .collect(),
-          merges: plan.merges,
-          unrecorded: plan.unrecorded,
-        }
+        live::preview(rec, turn)
       } else {
         let on_conflict = match params.conflicts {
           p::RewindConflicts::Stop => OnConflict::Stop,
@@ -4504,53 +4844,7 @@ impl State {
       self.publish_status();
     }
     out.messages = self.conv.messages.len() as u64;
-    let note = |kind, text: String| p::NoticeLine { kind, text };
-    if stopped {
-      out.notices.push(note(
-        NoticeKind::Warning,
-        format!(
-          "nothing was changed: {} changed by something else since chook \
-           changed {}",
-          if out.conflicts == 1 {
-            "1 file was".to_string()
-          } else {
-            format!("{} files were", out.conflicts)
-          },
-          if out.conflicts == 1 { "it" } else { "them" }
-        ),
-      ));
-    }
-    for m in &out.merges {
-      out.notices.push(note(
-        NoticeKind::Note,
-        format!(
-          "the work of helper {} was merged as commit {}; chook does not \
-           undo merges, run `{}` to revert it",
-          m.helper,
-          m.commit.get(..10).unwrap_or(&m.commit),
-          m.revert
-        ),
-      ));
-    }
-    if !out.unrecorded.is_empty() {
-      out.notices.push(note(
-        NoticeKind::Warning,
-        format!(
-          "chook did not keep the earlier state of {}, so {} as {}",
-          out.unrecorded.join(", "),
-          if out.unrecorded.len() == 1 {
-            "it stays"
-          } else {
-            "they stay"
-          },
-          if out.unrecorded.len() == 1 {
-            "it is"
-          } else {
-            "they are"
-          }
-        ),
-      ));
-    }
+    live::rewind_notices(&mut out, stopped);
     if !params.dry_run && out.applied {
       self.shared.sink.emit(Event::Rewound(out.clone()));
     }
@@ -4750,39 +5044,12 @@ impl State {
   /// Deletes the saved conversation `id` with all that belongs to it;
   /// not the current one.
   fn delete_session(&mut self, id: &str) -> Result<p::SessionDeleted> {
-    self.flush();
-    let Some(store) = &self.store else {
-      bail!("this system has no data folder for conversations");
-    };
-    if self.conv.id.as_deref() == Some(id) {
-      bail!(
-        "`{id}` is the conversation of this session; start or resume \
-         another one first"
-      );
-    }
-    let d = store.delete(id)?;
-    Ok(p::SessionDeleted {
-      id: id.to_string(),
-      title: d.title,
-      archive: d.archive,
-      documents: d.documents,
-      history: d.history,
-      checkpoints: d.checkpoints,
-    })
-  }
-
-  fn list_sessions(&self) -> Result<SessionList> {
-    self.flush();
-    let Some(store) = &self.store else {
-      return Ok(SessionList::default());
-    };
-    Ok(SessionList {
-      sessions: store
-        .list()?
-        .iter()
-        .map(crate::proto::session_summary)
-        .collect(),
-    })
+    live::delete_saved(
+      self.store.as_ref().map(Store::root),
+      self.shared.saves.as_ref(),
+      self.conv.id.as_deref(),
+      id,
+    )
   }
 
   fn rename(&mut self, name: &str) -> SessionInfo {
@@ -5372,5 +5639,49 @@ mod tests {
     assert_eq!(preview("short", 10), "short");
     assert_eq!(preview("\nfirst\nsecond", 10), "first …");
     assert_eq!(preview("abcdefghijkl", 5), "abcde…");
+  }
+
+  fn spent(session_cost: f64) -> Event {
+    Event::UsageUpdated(Box::new(p::UsageUpdate {
+      source: p::UsageSource::Answer,
+      request: p::Usage::default(),
+      turn: None,
+      session_cost: Some(session_cost),
+      helpers_cost: None,
+      context: p::ContextStatus::default(),
+      budget: p::Budget::default(),
+    }))
+  }
+
+  fn started() -> Event {
+    Event::SessionStarted {
+      id: None,
+      title: None,
+      resumed: true,
+      messages: 4,
+      notes: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn helpers_cost_follows_each_request_and_survives_a_new_engine() {
+    let mut c = Costs::default();
+    assert_eq!(c.totals(), (None, None));
+    c.add(0.5);
+    // A helper's engine reports its running total with each request.
+    assert!(!c.helper_event("p-login", &started()));
+    assert!(c.helper_event("p-login", &spent(0.25)));
+    assert!(c.helper_event("p-login", &spent(0.75)));
+    assert!(!c.helper_event("p-login", &spent(0.75)));
+    assert!(c.helper_event("p-api", &spent(0.5)));
+    assert_eq!(c.totals(), (Some(0.5), Some(1.25)));
+    // Resumed, the helper runs a new engine, which counts from nothing:
+    // what the old one cost stays.
+    assert!(!c.helper_event("p-login", &started()));
+    assert!(c.helper_event("p-login", &spent(0.25)));
+    assert_eq!(c.totals(), (Some(0.5), Some(1.5)));
+    // Other events do not move it.
+    assert!(!c.helper_event("p-api", &Event::ToolsFinished));
+    assert_eq!(c.totals(), (Some(0.5), Some(1.5)));
   }
 }

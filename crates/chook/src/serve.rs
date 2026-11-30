@@ -496,6 +496,15 @@ async fn serve(
       break;
     }
     let id = request.id.clone();
+    // Said before the request is queued, so it always comes before the
+    // answer.
+    if waits(&engine, &request.method, &request.params) {
+      let event = Event::RequestWaiting {
+        id: id.clone(),
+        method: request.method.clone(),
+      };
+      let _ = out_tx.send(line(&Notification::event(&event)));
+    }
     let reply = dispatch(&engine, &request.method, request.params);
     let out_tx = out_tx.clone();
     tokio::spawn(async move {
@@ -522,6 +531,30 @@ async fn serve(
 }
 
 type Reply = BoxFuture<'static, Result<Value, RpcError>>;
+
+/// Whether request `name` changes the session in a way that waits for
+/// the running turn (or compaction, or merge) right now. Reads never
+/// wait (see docs/protocol.md, "During a turn").
+pub(crate) fn waits(engine: &Engine, name: &str, params: &Value) -> bool {
+  let flag = |key: &str| params.get(key).and_then(Value::as_bool);
+  let queued = match name {
+    method::SESSION_NEW
+    | method::SESSION_RESUME
+    | method::SESSION_COMPACT
+    | method::MODEL_SET
+    | method::EFFORT_SET
+    | method::HELPERS_ORCHESTRATE
+    | method::HELPERS_MERGE
+    | method::WORKSPACES_MERGE => true,
+    method::SESSION_REWIND => flag("dry_run") != Some(true),
+    // Applies at once during a turn, unless it is the new default too.
+    method::MODE_SET => {
+      flag("default") == Some(true) || !engine.mode_applies_now()
+    }
+    _ => false,
+  };
+  queued && engine.occupied()
+}
 
 fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
   RpcError {
@@ -720,14 +753,16 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_DROP => with_params!(p::HelperParams, |p| {
       ready(engine.drop_helper(&p.name).map_err(failed).and_then(value))
     }),
+    // Reads of the memory run off the reader's way: a search may embed
+    // the query, and the database may be busy with a turn's tool call.
     method::MEMORY_LIST => with_params!(p::MemoryListParams, |p| {
-      ready(engine.memory_list(p).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_list(p).map_err(failed))
     }),
     method::MEMORY_RECALL => with_params!(p::MemoryRecallParams, |p| {
-      ready(engine.memory_recall(p).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_recall(p).map_err(failed))
     }),
     method::MEMORY_GET => with_params!(p::MemoryNameParams, |p| {
-      ready(engine.memory_get(&p.name).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_get(&p.name).map_err(failed))
     }),
     method::MEMORY_REMEMBER => with_params!(p::MemoryRememberParams, |p| {
       ready(engine.memory_remember(p).map_err(failed).and_then(value))
@@ -752,7 +787,7 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       ready(engine.memory_update(p).map_err(failed).and_then(value))
     }),
     method::MEMORY_LAYERS => {
-      ready(engine.memory_layers().map_err(failed).and_then(value))
+      off_thread(engine, |e| e.memory_layers().map_err(failed))
     }
     method::MEMORY_MOVE => with_params!(p::MemoryMoveParams, |p| {
       ready(engine.memory_move(p).map_err(failed).and_then(value))
@@ -761,10 +796,10 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       ready(engine.memory_forget_many(p).map_err(failed).and_then(value))
     }),
     method::MEMORY_GRAPH => with_params!(p::MemoryGraphParams, |p| {
-      ready(engine.memory_graph(p).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_graph(p).map_err(failed))
     }),
     method::DOCUMENTS_LIST => {
-      ready(engine.documents_list().map_err(failed).and_then(value))
+      off_thread(engine, |e| e.documents_list().map_err(failed))
     }
     method::DOCUMENTS_KEEP => with_params!(p::DocumentKeepParams, |p| {
       let to = p.to.unwrap_or(p::DocumentScope::Project);

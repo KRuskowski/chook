@@ -243,6 +243,15 @@ impl Server {
     }
   }
 
+  /// The next message, if one comes within `wait`.
+  pub fn next_within(&self, wait: Duration) -> Option<Value> {
+    match self.lines.recv_timeout(wait) {
+      Ok(v) => Some(v),
+      Err(RecvTimeoutError::Timeout) => None,
+      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+    }
+  }
+
   /// Sends a request and reads until its response; events on the way go
   /// to `events`.
   pub fn call(

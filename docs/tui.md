@@ -92,7 +92,7 @@ In both looks, everything below the conversation is pinned to the bottom (of the
 - **The conversation** uses the rest of the pane or window. Lines that leave its top go into the pane's scrollback (full screen) or the terminal's own (inline), so nothing printed disappears.
 - **The task list** is the model's plan for a request of several steps (see [agent.md](agent.md#the-task-list)): a heading with how many steps are done, then a row per step, `✓` done, `▸` in progress (highlighted), `○` open, `!` blocked, with the helper working on it (`· login`) and a note. It is pinned like the box and takes no rows while there is no list. A long list shows the steps around the current one and says how many more there are. When the window is short, it folds to one line, `▸ 1/3 done · current: Review the session handling · login`; when there is no room even for that (and in a helper's view), it is not shown. Once every step is done it stays for 20 seconds, then goes until the model writes a new list.
 - **The input box** grows with long text (up to ten rows) and scrolls inside after that. It stays yours while chook works: what you send then is queued for the model's next step and listed dimmed above the box (see [Typing while chook works](#typing-while-chook-works)).
-- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent, how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
+- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent (with the session's helpers), how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. While the model works these move on after each of its requests, and the tokens of the answer so far (`this answer 41k→2.1k`) take the place of the last answer's. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
 - **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a dot in the colour of its state, its short name, what it does right now (a silly verb while it waits for its model, the file it reads, `asks: apply? edit_file a.rs` when it needs your yes, or `done`, `failed`, `merged`), its tokens and cost so far, and how long it has run. With the poultry on, a little chick pecks in front of every running helper. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
 
 On a pane or window shorter than 10 rows the box is drawn right under the conversation instead, without the panel; from 14 rows on there is a status line.
@@ -173,8 +173,9 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | Key | What it does |
 |---|---|
 | Enter | send |
+| `/` at the start of the box | the list of commands (see [The list of commands](#the-list-of-commands)) |
 | Alt+Enter, Shift+Enter, Ctrl+J | new line (Shift+Enter where the terminal tells it from Enter) |
-| Tab, Shift+Tab | complete commands, model names and `@` paths; without completions, Shift+Tab switches the mode |
+| Tab, Shift+Tab | take the command or value chosen in the list; complete `@` paths and the path after `/attach`; without a list or completions, Shift+Tab switches the mode |
 | Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
 | Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Backspace in the empty box | remove the last attached file |
@@ -206,6 +207,37 @@ These keys work in xterm, kitty, GNOME Terminal, Konsole, WezTerm, Alacritty, tm
 
 The panel keys also work while the main agent is busy, for example while it waits for its helpers: you can watch a helper, talk to it, and come back without stopping the main agent. `c` works at once then; `m`, `d` and `r` are done as soon as the answer is complete.
 
+## The list of commands
+
+Type `/` at the start of the box and a list of the commands opens under it, each with its arguments and what it does. Typing filters it: commands whose name starts with what you typed come first, then names that contain it or have its letters in order, then commands whose description has a word starting with it (`/key` finds `/login`, which enters an API key). Your custom commands are in it too, with their descriptions.
+
+```
+ ╭──────────────────────────────────────────────────────────────────────────╮
+ │ > /mo                                                                    │
+ ╰──────────────────────────────────────────────────────────────────────────╯
+  › /model     [name] [effort]     switch the model and its effort (a list …
+    /models                        list the provider's models
+    /mode      [name] [--default]  what the model may do: chat, plan, ask, …
+    /memory    [search WORDS|rem…  what chook remembers: browse the layers, …
+    /remove-dir  NAME              leave a folder out: chook starts again …
+    ↑↓ choose · Tab complete · Enter run · Esc close · /help model for details
+```
+
+| Key | What it does |
+|---|---|
+| Up, Down (Ctrl+P, Ctrl+N; Shift+Tab goes up) | choose |
+| Tab | put the chosen command into the box, with a space when arguments follow; the list then shows the values of its argument |
+| Enter | run the chosen command; one that needs an argument (`/rename NAME`) is put in for it instead. A command name typed in full runs as typed |
+| Esc | close the list (it opens again when you type) |
+
+After the command's name the list turns to its argument: `/model` lists the provider's models with their tier (light, standard, frontier), price, context window and effort levels, and after a model its effort levels; `/mode` the modes with what each allows; `/theme` the themes; `/effort` the levels; `/resume` the saved conversations by title (Enter takes its ID); `/watch`, `/answer`, `/cancel`, `/nick`, `/merge` and `/drop` the helpers; `/login` and `/logout` the providers; `/help` the commands and topics; and commands with fixed words (`/memory search`, `/agent on`, `/sessions rm`, ...) those words. The one in use is marked `●`. `@path` and the path after `/attach` keep their own completion with Tab. Choosing a value with the arrows and pressing Enter runs the command with it (`/model gpt-oss`); `/model ` with Enter but nothing chosen opens the model picker as before.
+
+While chook works, commands that wait for the end of the turn say `(after this turn)` in the list. Up and Down bring back earlier input as before: a command from the history shows no list, so Up goes on through it.
+
+A message that should start with a slash is written with `//` (`//usr/bin is …` sends `/usr/bin is …`) or with a space first. A command chook does not know is never sent to the model: it says so, suggests the closest commands (`unknown command /usge. Did you mean /usage?`) and leaves the text in the box to be put right.
+
+`/help` lists the commands by group, `/help NAME` explains one (usage, arguments, examples, related commands), `/help all` lists every command with what it does, and `/help keys`, `/help modes`, `/help helpers`, `/help memory`, `/help commands` (the model's commands and their network), `/help limits` and `/help steering` explain those topics. The desktop app's list above its message field comes from the same list of commands.
+
 ## Typing while chook works
 
 The box keeps working while the model answers or runs tools: typing, editing, history (Up, Down, Ctrl+R), Tab completion, Ctrl+G, `@path` and `/attach`. The answer and the working line go on above it. Enter queues the message:
@@ -225,7 +257,7 @@ It goes to the model after the current round of tool calls, or starts the next t
 
 When chook asks for your yes while you type, the question waits until you pause typing, and your text stays in the box; the question then has the keys (`y`, `n`, ...) until you answer it, and the box has them again after.
 
-Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
+Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/context`, `/rename`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
 
 On a window too short for the fixed box (under 10 rows) the box cannot stay up: keys typed while chook works wait for the next box, as before.
 

@@ -270,6 +270,11 @@ fn run(args: Args) -> anyhow::Result<()> {
   let waker = window.waker()?;
   let wake: Wake = Arc::new(move || waker.wake());
   let mut app = App::choose(size, recent);
+  // Up and Down in the composer: what was sent, here and in the
+  // terminal chat (they share the file).
+  app.history = chook_protocol::history::History::load(
+    chook_gui::update::chook_data_dir().map(|d| d.join("history.txt")),
+  );
   if args.reduced_motion {
     app.set_reduced_motion(true);
   }
@@ -327,6 +332,10 @@ fn run(args: Args) -> anyhow::Result<()> {
       let mut st = s1.borrow_mut();
       st.exchange();
       let dt = ctx.dt.min(0.25);
+      // The user's zoom (Ctrl+= / Ctrl+-), on top of the desktop's
+      // scale; the app lays out in the zoomed window's logical pixels.
+      let zoom = st.app.window_zoom(win.unzoomed_size());
+      win.set_zoom(ctx.queue, zoom);
       let size = win.renderer.size();
       let app = &mut st.app;
       if app.frame(size, dt) {
@@ -439,6 +448,11 @@ fn run(args: Args) -> anyhow::Result<()> {
         MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
         MouseScrollDelta::PixelDelta(p) => (-p.x as f32, -p.y as f32),
       };
+      // Ctrl and the wheel zoom, as in a web browser.
+      if st.mods.control_key() {
+        st.app.zoom_wheel(dy);
+        return;
+      }
       // Shift turns the wheel sideways (an editor with long lines).
       let (dx, dy) = if st.mods.shift_key() && dx == 0.0 {
         (dy, 0.0)

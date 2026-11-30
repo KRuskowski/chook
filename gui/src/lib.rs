@@ -13,6 +13,7 @@
 //!   model, still without a window.
 //! - [`view`], [`ui`], [`highlight`]: the gloomy widgets.
 //! - [`motion`]: the chick, the shimmer and the animations' timings.
+//! - [`sizes`]: the window's zoom and the sizes of code and text.
 //! - [`rpc`]: the child process and its reader threads.
 //! - [`hub`]: one child process per session (tab), between them and
 //!   the app.
@@ -31,6 +32,7 @@ pub mod motion;
 pub mod picker;
 pub mod projects;
 pub mod rpc;
+pub mod sizes;
 pub mod start;
 pub mod transcript;
 pub mod ui;

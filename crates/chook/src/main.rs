@@ -27,6 +27,7 @@ mod render;
 mod repl;
 mod serve;
 mod sessions_cmd;
+mod slash;
 mod theme;
 mod tui;
 mod ui;

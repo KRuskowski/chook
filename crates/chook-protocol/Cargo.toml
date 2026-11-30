@@ -18,6 +18,9 @@ serde.workspace = true
 serde_json.workspace = true
 schemars = { workspace = true, optional = true }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [[example]]
 name = "schema"
 required-features = ["schema"]

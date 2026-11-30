@@ -222,7 +222,9 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
   }
   // (The row of switches under the field is 6 px taller than text.)
   room -= 6.0;
-  let lines = (room / 19.0).clamp(4.0, 30.0) as usize;
+  // A line of the editor: 19 pixels at the default code size.
+  let line_h = ui::text_sizes().code_px(19.0);
+  let lines = (room / line_h).clamp(4.0, 30.0) as usize;
   if view.preview {
     let text = app.instr_text.trim();
     let shown = if text.is_empty() {
@@ -250,7 +252,7 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
       vec![preview],
     );
     if let Widget::Container { height, .. } = &mut card {
-      *height = Some(lines as f32 * 19.0 + 20.0);
+      *height = Some(lines as f32 * line_h + 20.0);
     }
     children.push(card);
   } else {
@@ -279,7 +281,7 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
       *submit = SubmitMode::Never;
       *monospace = true;
       *clear_on_submit = false;
-      *font_size = 14.0;
+      *font_size = ui::text_sizes().code_px(14.0);
     }
     super::editor::markdown_field(app, &mut field);
     children.push(field);
