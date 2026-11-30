@@ -203,6 +203,33 @@ Enter on a server shows what can be done with it, with its command line (for a p
 
 A call of an MCP tool shows as a line with the server, the tool and its arguments, then the first line of the result; Ctrl+C stops a call that takes too long and tells the server.
 
+## Hooks
+
+`/hooks` lists the session's [hooks](hooks.md): name, event, `match`, where it comes from and whether it runs (`ready`, `waits for approval`, `off`), with its command line. `/hooks approve NAME` (or `all`) shows what a project's hook would run and when, and asks before it approves it for this project.
+
+Each hook that runs is a line of its own, like a tool call:
+
+```
+ ● hook `fmt` (PostToolUse)
+   ⎿ ok · 0.2 s · added context
+```
+
+## Custom commands and skills
+
+[Custom commands](custom-commands.md) are typed like the built-in ones: `/review src/parse.rs`. Tab completes their names, and the list under the box shows each one's argument hint and description:
+
+```
+ ╭──────────────────────────────────────────────────────────╮
+ │ > /re                                                    │
+ ╰──────────────────────────────────────────────────────────╯
+      /rename
+      /resume
+      /retry
+      /review  FILE · Review a file for bugs and unclear names
+```
+
+`/help` lists them after the built-in commands, `/skills` lists the skills and the commands with where they come from and what their front matter sets (tools, model, effort). A command that sets them says so in a line before the answer (`/audit for this answer: model claude-haiku-5-5 · tools Read, Grep`).
+
 ## Folders
 
 | Command | What it does |
