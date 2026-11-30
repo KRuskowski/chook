@@ -994,6 +994,35 @@ fn handbook_results(docs: &Documents, run: &str) -> Vec<(String, Value)> {
   out
 }
 
+/// Runs the test `name` (its path below the crate, e.g.
+/// `documents::tests::x`) again in a process of its own with muninn's
+/// scalar distance kernels, unless this is that process; true when the
+/// caller is done. Results recorded to the last digit must not depend on
+/// the CPU: muninn picks AVX-512, AVX2 or NEON kernels by what the CPU
+/// has, and their sums differ in the last bits (so a similarity of
+/// 0.602939 on one is 0.602940 on another, and a tie falls the other
+/// way). It reads `MUNINN_ISA` once per process, hence the new one.
+pub(crate) fn with_scalar_kernels(name: &str) -> bool {
+  const CHILD: &str = "CHOOK_TEST_SCALAR_KERNELS";
+  if std::env::var_os(CHILD).is_some() {
+    assert_eq!(muninn::simd::kernels().isa, muninn::simd::Isa::Scalar);
+    return false;
+  }
+  let out = std::process::Command::new(std::env::current_exe().unwrap())
+    .args(["--exact", name, "--include-ignored", "--test-threads", "1"])
+    .arg("--nocapture")
+    .env(CHILD, "1")
+    .env("MUNINN_ISA", "scalar")
+    .output()
+    .unwrap();
+  let text = String::from_utf8_lossy(&out.stdout).to_string()
+    + &String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "{name} with scalar kernels:\n{text}");
+  // It ran, and not as filtered out.
+  assert!(text.contains("1 passed"), "{text}");
+  true
+}
+
 /// Compares `lines` (a name and a value each) with the golden file
 /// `name` in `src/testdata/retrieval/`, one line each;
 /// `CHOOK_BLESS_RETRIEVAL=1` writes it.
@@ -1032,6 +1061,10 @@ pub(crate) fn golden(name: &str, lines: &[(String, Value)]) {
 /// with a kept document in a second set.
 #[test]
 fn search_results_match_the_golden_file() {
+  let test = "documents::tests::search_results_match_the_golden_file";
+  if with_scalar_kernels(test) {
+    return;
+  }
   let data = data_dir();
   let work = tempfile::tempdir().unwrap();
   let docs = Documents::open(data.path(), Some(&project(work.path())));
@@ -1109,6 +1142,10 @@ fn copy_dir(from: &Path, to: &Path) {
 #[test]
 #[ignore = "writes the fixture"]
 fn write_v1_documents_fixture() {
+  let test = "documents::tests::write_v1_documents_fixture";
+  if with_scalar_kernels(test) {
+    return;
+  }
   let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(V1_DOCUMENTS);
   let _ = std::fs::remove_dir_all(&root);
   let data = root.join("data");
@@ -1135,6 +1172,10 @@ fn write_v1_documents_fixture() {
 /// working: listed, searched with the same results, and written to.
 #[test]
 fn documents_stored_before_still_work() {
+  let test = "documents::tests::documents_stored_before_still_work";
+  if with_scalar_kernels(test) {
+    return;
+  }
   let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(V1_DOCUMENTS);
   let tmp = tempfile::tempdir().unwrap();
   copy_dir(&fixture.join("data"), tmp.path());
