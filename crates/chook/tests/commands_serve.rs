@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(60);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 // A scripted provider.
 
@@ -221,9 +224,9 @@ impl Server {
   }
 
   fn next(&mut self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => {
         // How it ended and what it said, so that a failure elsewhere (CI)
         // explains itself.
@@ -252,7 +255,7 @@ impl Server {
     events: &mut Vec<Value>,
   ) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -445,7 +448,7 @@ fn commands_are_reported_listed_and_read() {
   server.ok("turn/send", json!({"text": "run it"}));
   let mut events = Vec::new();
   let mut asked = 0;
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();
@@ -605,7 +608,7 @@ fn network_turn(
   server.ok("turn/send", json!({"text": "list the remote"}));
   let mut events = Vec::new();
   let mut asked = Vec::new();
-  let deadline = Instant::now() + STEP * 2;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();
@@ -838,4 +841,71 @@ fn without_anyone_to_ask_the_network_stays_off() {
     "{}",
     results[0]
   );
+}
+
+/// `path` by its abbreviated Windows name (an "8.3" name such as
+/// `RUNNER~1`); None where the volume gives none.
+#[cfg(windows)]
+fn short_name(path: &Path) -> Option<std::path::PathBuf> {
+  use std::os::windows::process::CommandExt;
+  let out = Command::new("cmd")
+    .raw_arg(format!(
+      "/d /c for %I in (\"{}\") do @echo %~sI",
+      path.display()
+    ))
+    .output()
+    .ok()?;
+  let short = std::path::PathBuf::from(
+    String::from_utf8_lossy(&out.stdout).trim().to_string(),
+  );
+  (out.status.success() && short != path && short.is_dir()).then_some(short)
+}
+
+/// Windows puts abbreviated names into `TEMP` for long user names
+/// (`C:\Users\RUNNER~1\AppData\Local\Temp`), and the sandboxed session
+/// could not use a folder given that way: "cannot use ...: Access is
+/// denied" (seen on Windows Server 2025; Windows 11 resolves such a path
+/// in the sandbox, see tests/appcontainer.rs in chook-core for what it
+/// refuses there). Here the project, the home and the data folder are all
+/// given by their abbreviated names, as the current folder and with
+/// `--root`.
+#[cfg(windows)]
+#[test]
+fn windows_works_in_a_folder_given_by_its_short_name() {
+  let home = tempfile::tempdir().unwrap();
+  let long = home.path().join("averylongprojectfolder");
+  std::fs::create_dir_all(&long).unwrap();
+  let (Some(short), Some(short_home)) =
+    (short_name(&long), short_name(home.path()))
+  else {
+    eprintln!(
+      "skipped: this volume gives folders no abbreviated (8.3) names; see \
+       `fsutil 8dot3name query`"
+    );
+    return;
+  };
+  assert!(short.to_string_lossy().contains('~'), "{}", short.display());
+  let want = chook_core::paths::canonical(&long).unwrap();
+  // Not on this computer, so that the session is confined (see
+  // windows_says_that_git_is_not_protected).
+  let url = "http://192.0.2.1:9/v1";
+  let root = short.display().to_string();
+  for (cwd, extra) in [
+    (short.as_path(), &[][..]),
+    (short_home.as_path(), &["--root", root.as_str()][..]),
+  ] {
+    let mut server = Server::start(&short_home, cwd, url, extra);
+    let list = server.ok("commands/list", json!({}));
+    let line = list["sandbox"].as_str().unwrap_or_default().to_string();
+    let status = server.ok("status", json!({}));
+    assert!(
+      line.starts_with("commands: AppContainer chook.run."),
+      "{line}\n{status:#}"
+    );
+    assert_eq!(
+      status["folders"][0]["path"].as_str(),
+      want.to_str(),
+      "{status:#}"
+    );
+  }
 }

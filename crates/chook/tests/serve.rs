@@ -15,8 +15,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(30);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 /// The bodies of the chat requests the mock got.
 type Seen = Arc<Mutex<Vec<Value>>>;
@@ -264,16 +267,16 @@ impl Server {
   }
 
   fn next(&self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
     }
   }
 
   /// Reads until the response to `id`; the events on the way are kept.
   fn response(&self, id: i64, events: &mut Vec<Value>) -> Value {
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {id}");
       let msg = self.next();
@@ -350,7 +353,7 @@ fn a_whole_turn_over_json_rpc() {
 
   // Events until the turn is over; the approval is answered on the way.
   let mut answered = false;
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   let summary = loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();
@@ -483,7 +486,7 @@ fn a_whole_turn_over_json_rpc() {
   assert_eq!(server.response(bad, &mut events)["error"]["code"], -32601);
   let bye = server.send("shutdown", json!({}));
   assert_eq!(server.response(bye, &mut events)["result"], json!({}));
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   let status = loop {
     if let Some(s) = server.child.try_wait().unwrap() {
       break s;
@@ -518,7 +521,7 @@ fn a_declined_write_is_not_applied_and_the_reason_reaches_the_model() {
   let init = server.response(init, &mut events);
   assert_eq!(init["result"]["fact"], Value::Null, "{init}");
   server.send("turn/send", json!({"text": "write the notes"}));
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline);
     let msg = server.next();
@@ -567,7 +570,7 @@ fn wait_event(
   what: &str,
   pred: impl Fn(&Value) -> bool,
 ) -> Value {
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "no {what} in {events:#?}");
     let msg = server.next();
@@ -853,7 +856,7 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Runs one turn to its end, answering nothing (yolo).
 fn finish_turn(server: &Server, events: &mut Vec<Value>) -> Value {
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();

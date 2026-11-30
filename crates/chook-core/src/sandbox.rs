@@ -397,7 +397,7 @@ impl Sandbox {
       let p = crate::paths::canonical(p).unwrap_or_else(|_| {
         match (p.parent().map(crate::paths::canonical), p.file_name()) {
           (Some(Ok(dir)), Some(name)) => dir.join(name),
-          _ => p.clone(),
+          _ => crate::paths::long(p),
         }
       });
       if !self.protected.contains(&p) {

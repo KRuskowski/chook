@@ -180,6 +180,26 @@ fn with_home(cmd: &mut Command, home: &Path) {
     .env("CHOOK_API_KEY", "sk-test")
     // Tests never download the local model.
     .env("CHOOK_NO_MODEL_DOWNLOAD", "1");
+  // Windows finds no data folder in a cleared environment (it ignores
+  // APPDATA there), and its programs need these to start.
+  #[cfg(windows)]
+  {
+    cmd.env("CHOOK_DATA_DIR", home.join("data"));
+    for var in [
+      "SystemDrive",
+      "ComSpec",
+      "PATHEXT",
+      "LOCALAPPDATA",
+      "USERNAME",
+      "USERDOMAIN",
+      "COMPUTERNAME",
+      "ProgramData",
+    ] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
+    }
+  }
 }
 
 /// Sends what the app wants sent and takes in what arrived, until

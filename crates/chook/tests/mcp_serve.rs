@@ -22,8 +22,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(60);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 // A scripted provider.
 
@@ -184,9 +187,9 @@ impl Server {
   }
 
   fn next(&self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
     }
   }
@@ -200,7 +203,7 @@ impl Server {
     events: &mut Vec<Value>,
   ) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -223,7 +226,7 @@ impl Server {
   /// Reads events until the turn is over; approvals are answered with
   /// `answer`, which returns the `approval/answer` params.
   fn finish_turn(&mut self, answer: &mut dyn FnMut(&Value) -> Value) {
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "the turn never finished");
       let msg = self.next();
@@ -467,7 +470,7 @@ fn a_locked_session_runs_its_servers_fenced_in() {
   let (url, seen) = provider(router);
   let mut server = Server::start(&home_path, &project, &url, &[]);
   // Ready, with its tool.
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   let list = loop {
     let list = server.ok("mcp/list", json!({}));
     if list["servers"][0]["state"] == "ready" {
@@ -549,7 +552,7 @@ fn a_projects_server_waits_for_the_users_approval() {
   assert!(tool_result(&seen).is_none(), "a tool ran");
   let changed = server.ok("mcp/approve", json!({"server": "sh"}));
   fits("changed.json", &changed);
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     let list = server.ok("mcp/list", json!({}));
     if list["servers"][0]["state"] == "ready" {

@@ -1525,6 +1525,13 @@ fn spawn_inner(
   if unsafe { GetConsoleCP() } == 0 {
     flags |= CREATE_NO_WINDOW;
   }
+  // The current folder with its abbreviated parts spelled out (see
+  // crate::paths::long): the process could not do that itself.
+  let cwd = std::env::current_dir()
+    .ok()
+    .map(|d| (crate::paths::long(&d), d))
+    .filter(|(long, given)| long != given)
+    .map(|(long, _)| wide(long));
   // SAFETY: zeroed is a valid empty PROCESS_INFORMATION.
   let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
   // SAFETY: all pointers are valid for the call; the command line buffer
@@ -1538,7 +1545,7 @@ fn spawn_inner(
       1,
       flags,
       block.as_ptr() as *const c_void,
-      null(),
+      cwd.as_ref().map_or(null(), |c| c.as_ptr()),
       &si.StartupInfo,
       &mut pi,
     )
@@ -1912,6 +1919,9 @@ struct Handoff {
   runner_error: Option<String>,
   /// For the startup line.
   detail: String,
+  /// Paths spelled out and made canonical (see [`crate::paths::long`]).
+  #[serde(default)]
+  paths: crate::paths::Known,
 }
 
 static HANDOFF: OnceLock<Handoff> = OnceLock::new();
@@ -1957,8 +1967,9 @@ pub fn receive_handoff() {
   let mut pipe = unsafe { File::from_raw_handle(handle as RawHandle) };
   let mut text = String::new();
   if pipe.read_to_string(&mut text).is_ok()
-    && let Ok(handoff) = serde_json::from_str::<Handoff>(&text)
+    && let Ok(mut handoff) = serde_json::from_str::<Handoff>(&text)
   {
+    crate::paths::add_known(std::mem::take(&mut handoff.paths));
     let _ = HANDOFF.set(handoff);
   }
 }
@@ -2237,6 +2248,25 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
       ),
     },
   };
+  // Spelled out here, so that the long forms handed over include the
+  // current folder (the copy starts in it, see `spawn_inner`) and the
+  // folders the copy finds in its environment.
+  if let Ok(cwd) = std::env::current_dir() {
+    crate::paths::long(&cwd);
+  }
+  for var in [
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    crate::config::CONFIG_ENV,
+    crate::config::DATA_DIR_ENV,
+  ] {
+    if let Some(value) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+      crate::paths::long(Path::new(&value));
+    }
+  }
   let handoff = Handoff {
     config: carry.config,
     provider: Some((carry.provider, carry.key)),
@@ -2255,6 +2285,7 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
     }),
     runner_error,
     detail,
+    paths: crate::paths::known(),
   };
   let (reader, mut writer) = std::io::pipe().context("cannot create a pipe")?;
   let mut inherit = vec![reader.as_raw_handle()];

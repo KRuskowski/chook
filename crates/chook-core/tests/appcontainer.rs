@@ -77,6 +77,10 @@ mod windows {
   /// In the AppContainer: runs `ops` and writes one line per operation,
   /// `ok` or `denied <error>`, to `results`.
   fn probe(args: &[String]) {
+    // What the warden hands over (see abbreviated_paths_...).
+    if let Ok(text) = std::env::var(KNOWN_ENV) {
+      chook_core::paths::add_known(serde_json::from_str(&text).unwrap());
+    }
     let results = PathBuf::from(&args[0]);
     let mut out = String::new();
     for spec in &args[1..] {
@@ -96,6 +100,9 @@ mod windows {
           .status()
           .map(drop),
         "t" => scratch_probe(path),
+        "p" => chook_core::paths::canonical(path).map(drop),
+        "n" => long_path_name(path),
+        "s" => spelled_out(path),
         _ => Ok(()),
       };
       match result {
@@ -104,6 +111,56 @@ mod windows {
       }
     }
     std::fs::write(results, out).unwrap();
+  }
+
+  /// `s`: whether chook spells out every abbreviated part of `path`.
+  fn spelled_out(path: &Path) -> std::io::Result<()> {
+    let long = chook_core::paths::long(path);
+    if long.to_string_lossy().contains('~') || !long.exists() {
+      return Err(std::io::Error::other(format!(
+        "not spelled out: {}",
+        long.display()
+      )));
+    }
+    Ok(())
+  }
+
+  /// `n`: what Windows' GetLongPathNameW says about `path`.
+  fn long_path_name(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> =
+      path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input; the buffer holds `buf.len()` units.
+    let n = unsafe {
+      windows_sys::Win32::Storage::FileSystem::GetLongPathNameW(
+        wide.as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+      )
+    };
+    if n == 0 {
+      return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+  }
+
+  /// `path` as GetShortPathNameW gives it.
+  fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> =
+      path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input; the buffer holds `buf.len()` units.
+    let n = unsafe {
+      windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+        wide.as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+      )
+    };
+    assert!(n != 0 && (n as usize) < buf.len());
+    PathBuf::from(OsString::from_wide(&buf[..n as usize]))
   }
 
   /// `t`: chook's temporary folder in data folder `data`, as a session
@@ -137,11 +194,24 @@ mod windows {
   /// Runs the probe in `session` (or unconfined, see the module docs) and
   /// returns its result lines.
   fn run_probe(session: &Session, results: &Path, ops: &[String]) -> String {
+    run_probe_with(session, results, ops, &[])
+  }
+
+  /// [`run_probe`] with more environment variables.
+  fn run_probe_with(
+    session: &Session,
+    results: &Path,
+    ops: &[String],
+    env: &[(OsString, OsString)],
+  ) -> String {
     let exe = std::env::current_exe().unwrap();
     let mut args: Vec<OsString> = vec!["--probe".into(), results.into()];
     args.extend(ops.iter().map(OsString::from));
     if std::env::var_os("CHOOK_TEST_UNCONFINED").is_some() {
-      let status = std::process::Command::new(&exe).args(&args).status();
+      let status = std::process::Command::new(&exe)
+        .args(&args)
+        .envs(env.iter().cloned())
+        .status();
       assert!(status.unwrap().success());
     } else {
       let mut line = quote_arg(exe.as_os_str());
@@ -149,7 +219,7 @@ mod windows {
         line.push(" ");
         line.push(quote_arg(a));
       }
-      let child = session.spawn(&exe, &line, &[], &[]).unwrap();
+      let child = session.spawn(&exe, &line, env, &[]).unwrap();
       assert_eq!(child.wait(), 0, "the probe failed");
     }
     std::fs::read_to_string(results).unwrap()
@@ -168,6 +238,65 @@ mod windows {
         if ok { "success" } else { "access denied" }
       ))
     }
+  }
+
+  /// The paths the probe is handed, as chook's warden hands them over.
+  const KNOWN_ENV: &str = "CHOOK_TEST_KNOWN_PATHS";
+
+  /// Windows can give a folder an abbreviated (8.3) second name, and
+  /// `TEMP` uses them for long user names (`C:\Users\RUNNER~1`). Inside
+  /// the AppContainer Windows refuses to spell them out, so the sandbox
+  /// takes the long forms that the unconfined process found and handed
+  /// over (chook_core::paths::known); without them it cannot.
+  fn abbreviated_paths_use_what_the_warden_spelled_out() -> Result<(), String> {
+    let f = Fixture::new("short");
+    std::fs::create_dir_all(f.path("averylongfoldername/inner")).unwrap();
+    std::fs::write(f.path("averylongfoldername/inner/f.txt"), "x").unwrap();
+    let long = chook_core::paths::canonical(f.path("averylongfoldername"))
+      .map_err(|e| e.to_string())?;
+    let short = short_path(&long);
+    if !short.to_string_lossy().contains('~') {
+      println!(
+        "skipped: this volume gives folders no abbreviated (8.3) names; \
+         see `fsutil 8dot3name query`"
+      );
+      return Ok(());
+    }
+    // Unconfined, as chook's warden does it before the sandbox starts.
+    let spelled = chook_core::paths::long(&short.join("inner"));
+    if spelled != long.join("inner") {
+      return Err(format!(
+        "{} was spelled out as {}",
+        short.display(),
+        spelled.display()
+      ));
+    }
+    let known = serde_json::to_string(&chook_core::paths::known()).unwrap();
+    let session = Session::create(
+      "test",
+      &[Grant::new(&long, Access::ReadWrite), exe_grant()],
+      &[],
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    let inner = short.join("inner");
+    let ops = [op("n", &inner), op("s", &inner), op("p", &inner)];
+    let results = long.join("results.txt");
+    let alone = run_probe(&session, &results, &ops);
+    let handed = run_probe_with(
+      &session,
+      &results,
+      &ops,
+      &[(KNOWN_ENV.into(), known.into())],
+    );
+    session.close().map_err(|e| format!("{e:#}"))?;
+    // Windows' own way is refused in the AppContainer, so on its own the
+    // sandbox cannot spell the path out...
+    expect(&alone, &op("n", &inner), false)?;
+    expect(&alone, &op("s", &inner), false)?;
+    // ...and with what the warden found it can, and uses it.
+    expect(&handed, &op("s", &inner), true)?;
+    expect(&handed, &op("p", &inner), true)?;
+    Ok(())
   }
 
   fn exe_grant() -> Grant {
@@ -549,7 +678,11 @@ mod windows {
         cfg.join("config.toml"),
       );
     }
-    let tests: [(&str, Test); 7] = [
+    let tests: [(&str, Test); 8] = [
+      (
+        "abbreviated_paths_use_what_the_warden_spelled_out",
+        abbreviated_paths_use_what_the_warden_spelled_out,
+      ),
       (
         "confined_process_is_held_to_its_folders",
         confined_process_is_held_to_its_folders,
