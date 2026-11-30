@@ -291,6 +291,26 @@ impl Drop for Server {
   }
 }
 
+/// Opens `path` as a virus scanner or the search indexer may, on Windows:
+/// without sharing its deletion, so that it cannot be replaced while it
+/// is open. Other systems have no such readers: nothing is held there.
+#[cfg(windows)]
+fn hold(path: &Path) -> Option<std::fs::File> {
+  use std::os::windows::fs::OpenOptionsExt;
+  // FILE_SHARE_READ only.
+  let file = std::fs::OpenOptions::new()
+    .read(true)
+    .share_mode(0x1)
+    .open(path)
+    .unwrap();
+  Some(file)
+}
+
+#[cfg(not(windows))]
+fn hold(_: &Path) -> Option<std::fs::File> {
+  None
+}
+
 /// A scratch HOME with a project folder and the config.
 fn scratch(name: &str, config: &str) -> PathBuf {
   let dir = std::env::temp_dir()
@@ -336,16 +356,30 @@ fn a_full_window_is_compacted_and_resume_sends_the_compacted_state() {
   assert_eq!(ctx["auto_compact"], true);
 
   let mut compacted = Vec::new();
+  let mut held = None;
   for (i, mark) in ["FIRST-QUESTION", "SECOND", "THIRD", "FOURTH"]
     .iter()
     .enumerate()
   {
+    if i == 3 {
+      // Another program reads the saved conversation meanwhile, so that
+      // the last answer is still being saved when the session ends.
+      let id = server.call("status", json!({}))["result"]["conversation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+      held = hold(&dir.join("data/conversations").join(format!("{id}.json")));
+    }
     let events = server.turn(&filler(mark, 1_500));
     let done = of_type(&events, "turn_finished");
     assert_eq!(done[0]["outcome"], "answer", "turn {i}: {events:?}");
     compacted
       .extend(of_type(&events, "context_compacted").into_iter().cloned());
   }
+  let released = thread::spawn(move || {
+    thread::sleep(Duration::from_millis(500));
+    drop(held);
+  });
   assert!(!compacted.is_empty(), "no compaction");
   let c = &compacted[0];
   assert_eq!(c["reason"], "auto");
@@ -412,7 +446,11 @@ fn a_full_window_is_compacted_and_resume_sends_the_compacted_state() {
     .as_str()
     .unwrap()
     .to_string();
-  drop(server);
+  // The session ends as a client ends it: what is still being saved is
+  // written first.
+  server.call("shutdown", json!({}));
+  assert!(server.child.wait().unwrap().success());
+  released.join().unwrap();
 
   // A new process: what it sends is the compacted state.
   let before = seen.lock().unwrap().len();
@@ -429,6 +467,7 @@ fn a_full_window_is_compacted_and_resume_sends_the_compacted_state() {
   let text = text_of(after[0]);
   assert!(text.contains("SUMMARY-MARK"), "{text}");
   assert!(!text.contains("FIRST-QUESTION"));
+  assert!(text.contains("FOURTH"), "{text}");
   assert!(text.contains("FIFTH"));
   // The saved file keeps every message.
   let saved = std::fs::read_to_string(
