@@ -87,8 +87,12 @@ fn started() -> Incoming {
 /// A session in a project folder, initialized. Its requests so far:
 /// `initialize` (1), `helpers/list` (2) and `workspaces/list` (3).
 fn session(helpers: bool) -> App {
-  let mut app =
-    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/calc"));
+  session_at(Vec2::new(W as f32, H as f32), helpers)
+}
+
+/// [`session`] in a window of `size` logical pixels.
+fn session_at(size: Vec2, helpers: bool) -> App {
+  let mut app = App::session(size, Path::new("/home/me/calc"));
   app.outbox();
   app.pump([init(helpers), started()]);
   app.outbox();
@@ -191,16 +195,30 @@ fn gpu() -> std::sync::MutexGuard<'static, ()> {
 
 /// Renders the app's trees, or returns None without an adapter.
 fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
+  render_zoomed(name, app, 1.0)
+}
+
+/// Renders the app's trees zoomed by `zoom`, as the window does: the
+/// app lays out in its logical size, the picture has `zoom` times as
+/// many pixels each way.
+fn render_zoomed(
+  name: &str,
+  app: &mut App,
+  zoom: f32,
+) -> Option<image::RgbaImage> {
   let _gpu = gpu();
   // The embedded fonts only, whatever the machine has installed.
   gloomy_core::fonts::set_system_fallback(false);
-  // The window's size is the app's (most are W × H).
-  let (w, h) = (app.size.x as u32, app.size.y as u32);
+  // The window's size is the app's (most are W × H) times the zoom.
+  let (w, h) = (
+    (app.size.x * zoom).round() as u32,
+    (app.size.y * zoom).round() as u32,
+  );
   let mut r = match HeadlessRenderer::new(HeadlessConfig {
     width: w,
     height: h,
     force_fallback_adapter: true,
-    ..Default::default()
+    scale_factor: zoom,
   }) {
     Ok(r) => r,
     Err(e) => {
@@ -210,7 +228,7 @@ fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
       return None;
     }
   };
-  app.frame(Vec2::new(w as f32, h as f32), 0.0);
+  app.frame(app.size, 0.0);
   // Everything that slides or fades in has arrived.
   app.settle();
   let image = r
@@ -226,7 +244,12 @@ fn render(name: &str, app: &mut App) -> Option<image::RgbaImage> {
 
 /// Compares with the golden `name`, writing it when missing.
 fn check(name: &str, app: &mut App) {
-  let Some(actual) = render(name, app) else {
+  check_zoomed(name, app, 1.0);
+}
+
+/// [`check`] for the app zoomed by `zoom` (see [`render_zoomed`]).
+fn check_zoomed(name: &str, app: &mut App, zoom: f32) {
+  let Some(actual) = render_zoomed(name, app, zoom) else {
     return;
   };
   let dir = snapshots();
@@ -393,7 +416,14 @@ fn the_folders_of_a_project() {
 
 #[test]
 fn streaming_transcript_with_code() {
-  let mut app = session(true);
+  let mut app = transcript_app(Vec2::new(W as f32, H as f32));
+  check("transcript", &mut app);
+}
+
+/// The transcript of a turn that read files and is writing its answer,
+/// in a window of `size` logical pixels.
+fn transcript_app(size: Vec2) -> App {
+  let mut app = session_at(size, true);
   app.pump(transcript_lines());
   // The reasoning unfolded.
   let id = app
@@ -403,7 +433,7 @@ fn streaming_transcript_with_code() {
     .find(|i| matches!(i.entry, chook_gui::transcript::Entry::Assistant { .. }))
     .map(|i| i.id)
     .unwrap();
-  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.frame(size, 0.0);
   assert!(app.click(&format!("reasoning:{id}")));
   app.composer = "Also add a test for negative numbers".into();
   app.toasts.push(
@@ -411,7 +441,7 @@ fn streaming_transcript_with_code() {
     gloomy_core::overlay::ToastKind::Info,
     10.0,
   );
-  check("transcript", &mut app);
+  app
 }
 
 /// A turn that reads the web: a search, a page indexed, a page given
@@ -543,14 +573,20 @@ fn approval_card_with_diff() {
 
 #[test]
 fn model_picker() {
-  let mut app = session(true);
+  let mut app = model_picker_at(Vec2::new(W as f32, H as f32));
+  check("models", &mut app);
+}
+
+/// The model picker open, in a window of `size` logical pixels.
+fn model_picker_at(size: Vec2) -> App {
+  let mut app = session_at(size, true);
   app.model.open_models();
   app.outbox();
   if let Some(Dialog::Models(p)) = &mut app.model.dialog {
     p.loading = false;
   }
   app.model.picker_move(-1);
-  check("models", &mut app);
+  app
 }
 
 #[test]
@@ -2295,7 +2331,16 @@ fn the_start_screen_without_a_folder_dialog() {
 }
 
 fn settings_at(section: chook_gui::app::Section, keyed: bool) -> App {
-  let mut app = App::choose(Vec2::new(W as f32, H as f32), recent());
+  settings_sized(section, keyed, Vec2::new(W as f32, H as f32))
+}
+
+/// [`settings_at`] in a window of `size` logical pixels.
+fn settings_sized(
+  section: chook_gui::app::Section,
+  keyed: bool,
+  size: Vec2,
+) -> App {
+  let mut app = App::choose(size, recent());
   app.config.report = Some(config_report(keyed));
   app.open_settings(section);
   app.glue.clear();
@@ -2333,6 +2378,22 @@ fn settings_appearance() {
   use chook_gui::app::Section;
   let mut app = settings_at(Section::Appearance, true);
   check("settings-appearance", &mut app);
+}
+
+/// The size rows from the keyboard: Tab rings the row that has the
+/// keys, the arrows changed it.
+#[test]
+fn settings_sizes_from_the_keyboard() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Appearance, true);
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  let key = |k| gloomy_core::input::InputEvent::key(k, Modifiers::NONE);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  for k in [Key::Tab, Key::Tab, Key::Right, Key::Right] {
+    app.input(&key(k), &mut clip);
+  }
+  assert_eq!(app.settings.code_size, 16.0);
+  check("settings-sizes-keys", &mut app);
 }
 
 #[test]
@@ -2886,4 +2947,111 @@ fn the_larger_editor_without_wrapping() {
   press(&mut app, Key::Home, Modifiers::NONE);
   assert_eq!(scrolled(&app), 0.0);
   check("editor-long-lines", &mut app);
+}
+
+// The whole window zoomed (Ctrl+= / Ctrl+-): the window keeps its
+// W × H pixels, the app lays out in W / zoom × H / zoom logical pixels,
+// and gloomy draws them larger.
+
+/// The logical size of the W × H window at `zoom`.
+fn zoomed(zoom: f32) -> Vec2 {
+  Vec2::new(W as f32 / zoom, H as f32 / zoom)
+}
+
+#[test]
+fn the_transcript_zoomed_to_80_and_150_percent() {
+  for (zoom, name) in
+    [(0.8, "zoom-80-transcript"), (1.5, "zoom-150-transcript")]
+  {
+    let mut app = transcript_app(zoomed(zoom));
+    check_zoomed(name, &mut app, zoom);
+  }
+}
+
+#[test]
+fn settings_zoomed_to_80_and_150_percent() {
+  use chook_gui::app::Section;
+  for (zoom, name) in [(0.8, "zoom-80-settings"), (1.5, "zoom-150-settings")] {
+    let mut app = settings_sized(Section::Appearance, true, zoomed(zoom));
+    app.settings.zoom = (zoom * 100.0).round() as u32;
+    check_zoomed(name, &mut app, zoom);
+  }
+}
+
+#[test]
+fn the_model_picker_zoomed_to_80_and_150_percent() {
+  for (zoom, name) in [(0.8, "zoom-80-models"), (1.5, "zoom-150-models")] {
+    let mut app = model_picker_at(zoomed(zoom));
+    check_zoomed(name, &mut app, zoom);
+  }
+}
+
+/// Larger code and conversation text in the transcript.
+#[test]
+fn the_transcript_with_larger_code_and_text() {
+  let mut app = session(true);
+  app.settings.code_size = 17.0;
+  app.settings.conversation_size = 16.0;
+  app.pump(transcript_lines());
+  check("text-sizes", &mut app);
+}
+
+/// A point in logical pixels that reports `action` in a window of
+/// `size`, searched on a grid.
+fn find_in(app: &App, action: &str, size: Vec2) -> Option<Vec2> {
+  (0..size.x as i32)
+    .step_by(2)
+    .flat_map(|x| (0..size.y as i32).step_by(2).map(move |y| (x, y)))
+    .map(|(x, y)| Vec2::new(x as f32, y as f32))
+    .find(|p| app.hit(*p).as_deref() == Some(action))
+}
+
+/// At 150 % a click lands on the button drawn under the pointer: the
+/// pixels that change when the pointer rests on a button (its hover
+/// colour), taken back to the app's logical pixels the way the window
+/// reports the mouse, all hit that button.
+#[test]
+fn at_150_percent_a_click_lands_on_the_button_drawn_there() {
+  let zoom = 1.5;
+  let size = zoomed(zoom);
+  let mut app = App::choose(size, recent());
+  // Only the hover may change: no blinking caret, and no tooltip (the
+  // wait for the renderer may last longer than its delay).
+  app.interaction.caret.enabled = false;
+  app.tooltips.delay = Duration::from_secs(3600);
+  app.frame(size, 0.0);
+  let action = "open-folder";
+  let Some(plain) = render_zoomed("zoom-hit", &mut app, zoom) else {
+    return;
+  };
+  let at = find_in(&app, action, size).expect("the button");
+  app.pointer_move(at);
+  let Some(hovered) = render_zoomed("zoom-hit", &mut app, zoom) else {
+    return;
+  };
+  assert_eq!(plain.dimensions(), (W, H));
+  let mut changed = 0;
+  let mut on_it = 0;
+  for (x, y, p) in hovered.enumerate_pixels() {
+    let q = plain.get_pixel(x, y);
+    let differs = (0..3).any(|i| p[i].abs_diff(q[i]) > 8);
+    if !differs {
+      continue;
+    }
+    changed += 1;
+    let at = gloomy_app::physical_to_logical(
+      x as f64 + 0.5,
+      y as f64 + 0.5,
+      1.0,
+      zoom,
+    );
+    if app.hit(at).as_deref() == Some(action) {
+      on_it += 1;
+    }
+  }
+  // The button is about 150 × 36 logical pixels: thousands of pixels.
+  assert!(changed > 2000, "the hover changed {changed} pixels");
+  // Its anti-aliased rim may fall a fraction of a pixel outside.
+  let share = on_it as f64 / changed as f64;
+  assert!(share > 0.97, "{on_it} of {changed} pixels hit {action}");
 }

@@ -2030,7 +2030,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
-      let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
+      let mut body = ui::markdown(body_id, text, ui::conversation_style(theme));
       if let Widget::Markdown {
         fit_width,
         max_width_fraction,
@@ -2115,7 +2115,8 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
           theme,
         ));
         if *show_reasoning {
-          let mut s = small_md(theme, c.text_secondary, 13.0);
+          let size = ui::text_sizes().conversation_px(13.0);
+          let mut s = small_md(theme, c.text_secondary, size);
           s.emphasis = Some(c.text_secondary);
           children.push(ui::markdown(
             Some(format!("e{id}-reasoning")),
@@ -2125,7 +2126,11 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         }
       }
       if !text.is_empty() || reasoning.is_empty() {
-        children.push(ui::markdown(body_id, text, ui::markdown_style(theme)));
+        children.push(ui::markdown(
+          body_id,
+          text,
+          ui::conversation_style(theme),
+        ));
       }
       card(BoxStyle::default(), children)
     }
