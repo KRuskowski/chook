@@ -239,6 +239,20 @@ impl Meta {
   }
 }
 
+/// When a workspace's record last changed: its last update, else when its
+/// helper finished, else when it was made.
+pub fn last_change(meta: &Meta) -> DateTime<Local> {
+  meta.updated.or(meta.finished).unwrap_or(meta.created)
+}
+
+/// True for a workspace whose helper finished without its work being
+/// merged, and that did not change for `days` days: chook lists it as
+/// stale, and `/prune stale` deletes it after asking.
+pub fn is_stale(meta: &Meta, days: u32, now: DateTime<Local>) -> bool {
+  meta.state.finished()
+    && now - last_change(meta) >= chrono::Duration::days(i64::from(days))
+}
+
 // Names.
 
 /// Lower-case letters, digits and single dashes, for names and slugs.
@@ -1396,6 +1410,34 @@ impl Workspaces {
     Ok(paths)
   }
 
+  /// Uncommitted changes in a workspace's clones (untracked files
+  /// included), with several repositories as `<repo>/<path>`: work that
+  /// is in no commit yet, such as what the user changed in a shell
+  /// there. Clones that are gone count as clean.
+  pub fn uncommitted(&self, meta: &Meta) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for repo in meta.repo_list() {
+      let clone = self.clone_path(meta, &repo.name)?;
+      if !clone.is_dir() {
+        continue;
+      }
+      let status = git(
+        &clone,
+        Trust::Workspace,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      )?;
+      let mut records = status.split('\0').filter(|r| !r.is_empty());
+      while let Some(record) = records.next() {
+        let (code, path) = record.split_at(record.len().min(3));
+        out.push(prefixed(meta, &repo.name, path));
+        if code.starts_with('R') || code.starts_with('C') {
+          records.next();
+        }
+      }
+    }
+    Ok(out)
+  }
+
   /// Uncommitted files in the root that a merge of `files` would touch.
   pub fn blocking_files(&self, files: &[String]) -> Result<Vec<String>> {
     self.blocking_in(&self.root, files)
@@ -1987,10 +2029,23 @@ fn merge_one(repo: &Path, message: &str) -> Result<String> {
 /// such as the objects `git clone --local` shares with the project, count
 /// fully), symbolic links not followed. Unreadable parts are skipped.
 pub fn disk_usage(path: &Path) -> u64 {
+  disk_usage_until(path, None).unwrap_or(0)
+}
+
+/// [`disk_usage`], given up when `deadline` passes first (`None`): a
+/// large workspace on a slow disk takes seconds to walk, and a list
+/// that waits for it must not.
+pub fn disk_usage_until(
+  path: &Path,
+  deadline: Option<std::time::Instant>,
+) -> Option<u64> {
   let mut seen = std::collections::HashSet::new();
   let mut total = 0u64;
   let mut stack = vec![path.to_path_buf()];
   while let Some(dir) = stack.pop() {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+      return None;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
       continue;
     };
@@ -2008,7 +2063,7 @@ pub fn disk_usage(path: &Path) -> u64 {
       }
     }
   }
-  total
+  Some(total)
 }
 
 #[cfg(unix)]
@@ -2475,6 +2530,71 @@ mod tests {
       std::fs::read_to_string(f.ws.root.join("README")).unwrap(),
       "edited by the user\n"
     );
+  }
+
+  #[test]
+  fn a_merged_workspace_can_go_without_losing_its_commits() {
+    let f = fixture();
+    let meta = helper_edit(&f, "fix", "calc.py", "x = 1\n");
+    let clone = f.ws.repo_path(&meta).unwrap();
+    let head = tgit(&clone, &["rev-parse", "HEAD"]);
+    f.ws.merge(&meta).unwrap();
+    f.ws.delete(&meta.name).unwrap();
+    assert!(!f.ws.path(&meta.name).unwrap().exists());
+    // The helper's commit is the merge commit's second parent: it stays
+    // in the project's history without the workspace or any branch.
+    assert_eq!(tgit(&f.ws.root, &["rev-parse", "HEAD^2"]), head);
+    tgit(&f.ws.root, &["merge-base", "--is-ancestor", &head, "HEAD"]);
+    assert_eq!(
+      tgit(&f.ws.root, &["log", "-1", "--format=%s", &head]),
+      "fix"
+    );
+  }
+
+  #[test]
+  fn uncommitted_work_in_a_clone_is_found() {
+    let f = fixture();
+    let meta = f.ws.create("look", Some("look")).unwrap();
+    assert_eq!(f.ws.uncommitted(&meta).unwrap(), Vec::<String>::new());
+    let clone = f.ws.repo_path(&meta).unwrap();
+    std::fs::write(clone.join("calc.py"), "edited in a shell\n").unwrap();
+    std::fs::write(clone.join("new.txt"), "new\n").unwrap();
+    let mut found = f.ws.uncommitted(&meta).unwrap();
+    found.sort();
+    assert_eq!(found, ["calc.py", "new.txt"]);
+    // Committed, it is a change of the branch instead.
+    f.ws.commit_changes(&meta, "x").unwrap();
+    assert!(f.ws.uncommitted(&meta).unwrap().is_empty());
+  }
+
+  #[test]
+  fn finished_unmerged_workspaces_go_stale_after_some_days() {
+    let f = fixture();
+    let mut meta = f.ws.create("old", Some("old")).unwrap();
+    let now = Local::now();
+    meta.updated = Some(now - chrono::Duration::days(20));
+    for (state, stale) in [
+      (State::Done, true),
+      (State::Failed, true),
+      (State::Timeout, true),
+      (State::Interrupted, true),
+      (State::Merged, false),
+      (State::Dropped, false),
+      (State::Running, false),
+      (State::Queued, false),
+    ] {
+      meta.state = state;
+      assert_eq!(is_stale(&meta, 14, now), stale, "{state:?}");
+    }
+    meta.state = State::Done;
+    assert!(!is_stale(&meta, 21, now));
+    meta.updated = Some(now - chrono::Duration::days(2));
+    assert!(!is_stale(&meta, 14, now));
+    // Without an update the end of its run counts, else its making.
+    meta.updated = None;
+    meta.finished = Some(now - chrono::Duration::days(15));
+    assert_eq!(last_change(&meta), meta.finished.unwrap());
+    assert!(is_stale(&meta, 14, now));
   }
 
   #[test]
@@ -3143,6 +3263,11 @@ mod multi_tests {
       assert_eq!(disk_usage(&dir), 1250, "links not followed, a once");
     }
     assert_eq!(disk_usage(&tmp.path().join("missing")), 0);
+    // A walk that runs out of time says so instead of a number too small.
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert_eq!(disk_usage_until(&dir, Some(past)), None);
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert_eq!(disk_usage_until(&dir, Some(later)), Some(disk_usage(&dir)));
     assert_eq!(human_size(812), "812 B");
     assert_eq!(human_size(4_100), "4.1 KB");
     assert_eq!(human_size(12_400_000), "12 MB");

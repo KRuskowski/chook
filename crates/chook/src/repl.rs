@@ -216,6 +216,8 @@ enum Command {
   Workspaces,
   Merge(String),
   Drop(String),
+  /// `/prune [stale]`: true for the stale ones.
+  Prune(bool),
   /// `/watch NAME`: a helper's view (without the input box: its last
   /// events).
   Watch(String),
@@ -511,6 +513,11 @@ fn parse_command(text: &str) -> Input {
           .into(),
       ),
       arg => Input::Command(Command::Instructions(arg)),
+    },
+    "/prune" => match arg.as_deref() {
+      None => Input::Command(Command::Prune(false)),
+      Some("stale") => Input::Command(Command::Prune(true)),
+      Some(_) => Input::Invalid("use /prune or /prune stale".into()),
     },
     "/merge" | "/drop" => match arg {
       Some(a) if !a.contains(char::is_whitespace) => {
@@ -3223,6 +3230,7 @@ impl Repl {
       Command::Workspaces => self.workspaces().await,
       Command::Merge(name) => self.merge(name).await,
       Command::Drop(name) => self.drop_helper(name),
+      Command::Prune(stale) => self.prune_workspaces(stale),
       Command::Watch(name) => match self.book_name(&name) {
         Some(ws) if self.tui.is_some() => self.watch_helper(ws, false).await,
         _ => self.watch(&name),
@@ -3979,7 +3987,8 @@ impl Repl {
         },
         Err(e) => warn(format!("{e:#}")),
       },
-      Some(Action::Prune) => self.prune_workspaces(),
+      Some(Action::Prune) => self.prune_workspaces(false),
+      Some(Action::PruneStale) => self.prune_workspaces(true),
     }
   }
 
@@ -4026,22 +4035,43 @@ impl Repl {
     }
   }
 
-  /// `prune` in `/workspaces`: asks once, then drops the merged
-  /// workspaces and forgets the dropped ones.
-  fn prune_workspaces(&mut self) {
+  /// `prune` in `/workspaces` and `/prune`: asks once, then drops the
+  /// merged workspaces and forgets the dropped ones; with `stale`
+  /// (`prune stale`, `/prune stale`) the stale ones, naming each.
+  fn prune_workspaces(&mut self, stale: bool) {
     let list = match self.engine.list_workspaces() {
       Ok(list) => list,
       Err(e) => return print_error(&e),
     };
-    let Some(about) = crate::workspaces_dialog::prune_about(&list.workspaces)
-    else {
-      return note("nothing to prune");
+    let about = if stale {
+      crate::workspaces_dialog::stale_about(&list)
+    } else {
+      crate::workspaces_dialog::prune_about(&list.workspaces)
     };
+    let Some(about) = about else {
+      return note(if stale {
+        "no stale workspaces"
+      } else {
+        "nothing to prune"
+      });
+    };
+    if stale {
+      let now = chrono::Local::now();
+      let old: Vec<_> = list
+        .workspaces
+        .iter()
+        .filter(|w| w.stale && !w.live)
+        .cloned()
+        .collect();
+      for item in crate::workspaces_dialog::rows(&old, now) {
+        ui::print_text(&format!("{}  {}", item.name, item.about), "    ");
+      }
+    }
     let prompt = format!("{about} (their folders and memory notes)? [y/N]: ");
     match tokio::task::block_in_place(|| crate::approval::confirm(&prompt)) {
       None => warn("there is no terminal to confirm on"),
       Some(false) => note("nothing was pruned"),
-      Some(true) => match self.engine.prune_workspaces() {
+      Some(true) => match self.engine.prune_workspaces(stale) {
         Ok(pruned) => {
           for ws in &pruned.dropped {
             self.book.lock().expect("book").remove(ws);
@@ -5756,6 +5786,9 @@ mod tests {
     );
     assert!(matches!(parse_input("/merge"), Input::Invalid(_)));
     assert!(matches!(parse_input("/drop a b"), Input::Invalid(_)));
+    assert_eq!(parse_input("/prune"), cmd(Command::Prune(false)));
+    assert_eq!(parse_input("/prune stale"), cmd(Command::Prune(true)));
+    assert!(matches!(parse_input("/prune all"), Input::Invalid(_)));
     assert_eq!(parse_input("/exit"), cmd(Command::Exit));
     assert_eq!(parse_input("/folders"), cmd(Command::Folders));
     assert_eq!(

@@ -297,6 +297,11 @@ fn a_restart_carries_folders_and_conversation() {
         .unwrap(),
     ),
     mode: Some("yolo".into()),
+    run: Some(crate::run::SessionRun {
+      network: Some(crate::run::Network::None),
+      network_commands: Some(vec!["npm ci".into()]),
+      protect_git: Some(false),
+    }),
   };
   let back = Restart::from_env(&r.to_env()).unwrap();
   assert_eq!(back, r);

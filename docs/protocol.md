@@ -39,7 +39,7 @@ The engine runs a turn (and a compaction, a merge it waits on the user for, a mo
 
 **Reads answer at once, also during a turn.** `status`, `session/list`, `session/history`, `session/context`, `session/checkpoints`, `session/rewind` with `dry_run: true`, `history/search`, `model/list`, `helpers/list`, `helpers/events`, `board/list`, `memory/list`, `memory/recall`, `memory/get`, `memory/layers`, `memory/graph`, `workspaces/list`, `workspaces/get`, `instructions/list`, `instructions/read`, `documents/list`, `mcp/list`, `commands/list`, `commands/output`, `hooks/list`, `custom_commands/list`, `custom_commands/expand`. During a turn the ones about the current conversation (`session/history`, `session/context`, `session/checkpoints`, a dry-run rewind) see it as of the turn's last step: the engine publishes a consistent copy before each request to the model and after each round of tool calls, so a read never sees half a change. `session/context` then has `during_turn: true` (the numbers are those of the turn's last request). `session/list` lists the saved conversations from their files, with the newest state of the current one even when it is not on disk yet; it waits neither for the turn nor for the disk. Out of a turn, reads see every command sent before them.
 
-**Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`.
+**Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`, `sandbox/set` when it needs no restart (from the next command on).
 
 **Changes that wait for the turn.** `session/new`, `session/resume`, `session/compact`, `session/rewind` (not a dry run), `model/set`, `effort/set`, `mode/set` with `default: true`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`. They queue and run after the turn, in the order they arrived; their answer comes then. When one arrives while a turn (or another long job) runs, the server first sends the event `request_waiting` `{id, method}` with the request's id, so a client can show "after this turn" instead of a spinner:
 
@@ -50,7 +50,7 @@ The engine runs a turn (and a compaction, a merge it waits on the user for, a mo
 < {"jsonrpc":"2.0","id":12,"result":{"notices":[...]}}
 ```
 
-Starting a turn queues in its own way: `turn/retry`, `instructions/init` and `turn/send` with a custom command answer at once with `{queued: true}` when a turn runs and start after it. `folders/add` and `folders/remove` are refused during a turn (error `-32000`): the client restarts the engine for them.
+Starting a turn queues in its own way: `turn/retry`, `instructions/init` and `turn/send` with a custom command answer at once with `{queued: true}` when a turn runs and start after it. `folders/add` and `folders/remove` are refused during a turn (error `-32000`): the client restarts the engine for them; so is a `sandbox/set` that needs a restart.
 
 A command that waits applies after everything sent before it, but reads sent after it do not wait for it: a `session/history` sent after a `session/resume` that waits for the turn still shows the conversation of the turn.
 
@@ -115,7 +115,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `workspaces/drop` | `{name}` | Changed; deletes the workspace's folder and its memory notes; its record stays as `dropped` (ask the user first) |
 | `workspaces/rename` | `{name, new_name}` | Changed; a new short name for any workspace of the project |
 | `workspaces/resume` | `{name, text, model?}` | Changed; a new turn of a finished helper in its workspace, continuing its conversation |
-| `workspaces/prune` | none | `WorkspacePruned`: drops every merged workspace and forgets the dropped ones (ask the user first) |
+| `workspaces/prune` | none, or `{stale}` | `WorkspacePruned`: drops every merged workspace and forgets the dropped ones; with `stale: true` also drops the stale ones, unmerged work included (ask the user first) |
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
@@ -130,6 +130,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `mcp/prompt` | `{server, prompt, arguments?}` | `{text}`: a server's prompt with its arguments (`{name: value}`), as the text of a message to send; waits for the server |
 | `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
 | `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
+| `sandbox/set` | `{network?, network_commands?, protect_git?}` | `SandboxChanged`: changes the commands' network or the protection of `.git` for this session (see [The sandbox](#the-sandbox)); answered at once, also during a turn |
 | `commands/list` | none | `CommandList`: the model's commands of this session, running ones first (see [Commands](#commands)) |
 | `commands/output` | `{id, since?}` | `CommandOutput`: what command `id` printed from byte `since` (default 0) |
 | `commands/stop` | `{id}` | `{}`: stops a running command and everything it started |
@@ -144,7 +145,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, context?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know), `context` is its context window in tokens (absent when chook does not know it).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, helpers_cost?, last?: Usage, turn?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `session_cost` is what the session's own requests cost so far (answers, summaries), `helpers_cost` what its helpers cost on top of it (absent until a helper reported a cost; the session's total is the two together); `last` is the last complete answer, `turn` the running turn so far (absent between turns). All of them move on after every request of a turn, see [Usage during a turn](#usage-during-a-turn). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers).
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, helpers_cost?, last?: Usage, turn?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `session_cost` is what the session's own requests cost so far (answers, summaries), `helpers_cost` what its helpers cost on top of it (absent until a helper reported a cost; the session's total is the two together); `last` is the last complete answer, `turn` the running turn so far (absent between turns). All of them move on after every request of a turn, see [Usage during a turn](#usage-during-a-turn). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers). `sandbox` is what holds the session in now (`SandboxStatus`, absent in a chat without file tools, see [The sandbox](#the-sandbox)); `workspaces` is what the project's helper workspaces take, `{count, disk_bytes, disk_pending, merged, stale: [name], stale_days}` (`WorkspaceUsage`, absent without helpers): how many have a folder, their size together as measured so far (`disk_pending` while some are still measured), how many merged ones are left, and the stale ones by name; a client can show a hint when the size grows large or `stale` is not empty, and offer `workspaces/prune` with `stale`.
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
@@ -201,7 +202,7 @@ The JSON Schemas are `accepted.json`, `withdraw-params.json`, `withdrawn.json` a
 
 When a call needs the user's yes, the engine sends `approval_requested` and waits. The request carries what the terminal shows: `title` (`edit_file calc.py`), `summary` (`Edit calc.py (+1 -1)`), `diff`, the question `verb` (`apply?`, `read?`, `start it?`, `merge?`), the permission `class`, the `target` an `s` answer covers (`edit of calc.py`), the `answers` that make sense, the `session_rule` an `s` adds and the `permanent_rule` a `p` writes to `permanent_file`. Ask for confirmation before sending `permanent`. The engine reports the rule it added as a notice of kind `approval`. A client that cannot ask anybody answers `unavailable`; the model is then told that the user has to allow such changes beforehand.
 
-Some requests offer several ways to say yes: they carry `choices`, a list of `{id, label}`, and `answers` is then `["yes", "no"]`. Show the labels; answer `{"id": ..., "decision": "yes", "choice": "<id>"}`, or `no`. A `yes` without a `choice` takes the first. Today the only such request comes after a successful `helpers/merge` (or `request_merge`) when the helper saved notes in its workspace's memory: `verb` is `keep them?`, `class` is `memory`, `diff` lists the notes one per line (`- [name] (kind) — description`), and the choices are `project` (keep them for the project) and `global` (for every project). `no` leaves them in the workspace, where `helpers/drop` deletes them. In `yolo` mode no question comes; they are kept for the project. What happened is reported as a notice and in the merge's result.
+Some requests offer several ways to say yes: they carry `choices`, a list of `{id, label}`, and `answers` is then `["yes", "no"]`. Show the labels; answer `{"id": ..., "decision": "yes", "choice": "<id>"}`, or `no`. A `yes` without a `choice` takes the first. Today the only such request comes after a successful `helpers/merge` (or `request_merge`) when the helper saved notes in its workspace's memory: `verb` is `keep them?`, `class` is `memory`, `diff` lists the notes one per line (`- [name] (kind) — description`), and the choices are `project` (keep them for the project) and `global` (for every project). `no` leaves them in the workspace, which is deleted right after the merge (unless the user keeps merged workspaces, `[helpers] keep_merged`; then `helpers/drop` deletes them with it). In `yolo` mode no question comes; they are kept for the project. What happened is reported as a notice and in the merge's result.
 
 ### Limits of a question
 
@@ -320,22 +321,23 @@ The `workspaces/*` methods are for a workspace manager (a desktop app's equivale
 
 | Type | Fields |
 | --- | --- |
-| `WorkspaceList` | `workspaces: [WorkspaceInfo]` (oldest first), `unavailable?`, `workspaces_dir?`, `repos: [name]` (the project's repositories, in merge order) |
-| `WorkspaceInfo` | `name, short_name?, state, task, last_task?, model?, branch, session?, this_session, live, created, updated?, started?, finished?, elapsed_secs?, disk_bytes?, path?, multi, repos: [WorkspaceRepo], files_changed?, added?, removed?, error?, summary?, adopted` |
+| `WorkspaceList` | `workspaces: [WorkspaceInfo]` (oldest first), `unavailable?`, `workspaces_dir?`, `repos: [name]` (the project's repositories, in merge order), `disk_bytes?` (all folders together), `disk_pending`, `stale_days?`, `keep_merged` |
+| `WorkspaceInfo` | `name, short_name?, state, task, last_task?, model?, branch, session?, this_session, live, created, updated?, started?, finished?, elapsed_secs?, disk_bytes?, disk_pending, stale, path?, multi, repos: [WorkspaceRepo], files_changed?, added?, removed?, error?, summary?, adopted` |
 | `WorkspaceRepo` | `name, source, path, base_commit, base_branch?, into?, ahead?, behind?, files_changed?, added?, removed?, merged_commit?, files: [WorkspaceFile]` |
 | `WorkspaceFile` | `path, added?, removed?` |
-| `WorkspacePruned` | `dropped: [name], removed: [name], notices: [{kind, text}]` |
+| `WorkspacePruned` | `dropped: [name], removed: [name], freed_bytes, notices: [{kind, text}]` |
 
 - `state` is one of the helper states above, `dropped` included. `live`: a helper works or waits in it right now. `this_session`: it was started or resumed in this session (so `helpers/*` and `helper` events know it). `session` is the id of the conversation that started it (`session/list`). `adopted`: it was made by an older chook and taken in from its folder.
 - `multi`: it holds clones of several repositories; `repos` lists them in merge order (a one-repository workspace has one entry, named like the project). `path` is the helper's folder: its clone, or the folder of its clones.
 - Per repository: `source` is your repository, `path` the clone, `base_commit` and `base_branch` where the clone started, `into` the branch of your repository now (what a merge goes into), `ahead` the commits the workspace made, `behind` the commits your repository got since `base_commit`, `files_changed`, `added` and `removed` the diffstat of the workspace's changes, `merged_commit` the merge commit once that repository is merged. `files` (only from `workspaces/get`) lists each changed file relative to the repository, with `added` and `removed` lines (`null` for a binary file).
-- The totals `files_changed`, `added` and `removed` add up the repositories; `disk_bytes` is what the workspace's folder takes (files counted once; objects shared with your repositories through hard links count fully). Values that cannot be had are `null`: a dropped workspace has no folder, so no counts and no size.
+- The totals `files_changed`, `added` and `removed` add up the repositories; `disk_bytes` is what the workspace's folder takes (files counted once; objects shared with your repositories through hard links count fully). Values that cannot be had are `null`: a dropped workspace has no folder, so no counts and no size. Sizes are measured off the request's way: chook answers with the size it measured before, measures what it does not know yet for a moment, and leaves the rest to a thread of its own; such a workspace has `disk_pending: true` (with the older size, or none), and so does the list. Ask again a second later to get them; a list never waits for a large workspace on a slow disk.
+- `stale`: the helper finished, its work was never merged, and the workspace did not change for `stale_days` days (`[helpers] stale_days`, 14 by default). `keep_merged`: merged workspaces are kept; otherwise they are deleted right after the merge, so a merged one shows up only as `dropped`.
 - Times are RFC 3339 strings.
 - `workspaces/merge` with several repositories merges them in order and stops at the first that fails (after checking all of them first: nothing is merged when one has uncommitted changes in the way, a conflict or a merge in progress). The notices then say which were merged; `state` stays `done` until all are, and merging again merges the rest. `merged_commit` tells them apart.
 - `workspaces/drop` refuses a workspace a helper works in (cancel it first with `helpers/cancel`). `workspaces/resume` takes a workspace whose helper has finished (`done`, `failed`, `timeout`, `interrupted`); merged and dropped ones cannot be resumed. `workspaces/rename` checks `new_name` like `helpers/rename`.
-- `workspaces/prune` leaves workspaces alone that are not merged or dropped. `dropped` names the merged workspaces whose folders (and memory notes) it deleted; `removed` the records it removed (the dropped workspaces and the ones just pruned).
+- `workspaces/prune` leaves workspaces alone that are not merged or dropped. `dropped` names the merged workspaces whose folders (and memory notes) it deleted; `removed` the records it removed (the dropped workspaces and the ones just pruned); `freed_bytes` what the deleted folders took. With `{"stale": true}` it also deletes the stale workspaces (their records stay, as `dropped`): their changes were never merged, so ask the user first and list them.
 
-The JSON Schemas are `workspace-list.json`, `workspace-info.json`, `workspace-params.json` (`workspaces/get`, `merge`, `drop`), `workspace-rename-params.json`, `workspace-resume-params.json` and `workspace-pruned.json` in [protocol/](protocol/).
+The JSON Schemas are `workspace-list.json`, `workspace-info.json`, `workspace-params.json` (`workspaces/get`, `merge`, `drop`), `workspace-rename-params.json`, `workspace-resume-params.json` `workspace-prune-params.json` and `workspace-pruned.json` in [protocol/](protocol/).
 
 ```text
 > {"jsonrpc":"2.0","id":5,"method":"workspaces/list"}
@@ -343,9 +345,9 @@ The JSON Schemas are `workspace-list.json`, `workspace-info.json`, `workspace-pa
 > {"jsonrpc":"2.0","id":6,"method":"workspaces/merge","params":{"name":"price"}}
 < {"jsonrpc":"2.0","method":"event","params":{"type":"approval_requested","id":4,"title":"merge helper shop-price","summary":"Merge helper shop-price into web (main), api (main) (2 files, +2 -2)","diff":"# repository web (1 file, +1 -1)\ndiff --git a/web/index.html b/web/index.html\n...","verb":"merge?","class":"merge",...}}
 > {"jsonrpc":"2.0","id":7,"method":"approval/answer","params":{"id":4,"decision":"yes"}}
-< {"jsonrpc":"2.0","id":6,"result":{"notices":[{"kind":"note","text":"Merged `shop-price`: web into main (af7ffce44d), api into main (3fb0cffe71) (2 files). Its workspace stays until the user drops it (/drop shop-price)."}]}}
-> {"jsonrpc":"2.0","id":8,"method":"workspaces/prune"}
-< {"jsonrpc":"2.0","id":8,"result":{"dropped":["shop-price"],"removed":["shop-price"],"notices":[{"kind":"note","text":"deleted 1 merged workspace"}]}}
+< {"jsonrpc":"2.0","id":6,"result":{"notices":[{"kind":"note","text":"Merged `shop-price`: web into main (af7ffce44d), api into main (3fb0cffe71) (2 files). Its workspace was deleted after the merge (freed 64.7 KB); its commits stay in the project's history."}]}}
+> {"jsonrpc":"2.0","id":8,"method":"workspaces/prune","params":{"stale":true}}
+< {"jsonrpc":"2.0","id":8,"result":{"dropped":["shop-cache"],"removed":["shop-price"],"freed_bytes":412000000,"notices":[{"kind":"note","text":"deleted 1 workspace and forgot 1 dropped one, freed 412 MB"}]}}
 ```
 
 ## Instruction files
@@ -477,6 +479,36 @@ The JSON Schemas are `folder-add-params.json`, `folder-remove-params.json` and `
 ```text
 > {"jsonrpc":"2.0","id":8,"method":"folders/add","params":{"path":"/home/me/notes","read_only":true}}
 < {"jsonrpc":"2.0","id":8,"result":{"project":null,"folders":[{"name":"api","path":"/home/me/api","writable":true},{"name":"notes","path":"/home/me/notes","writable":false}],"conversation":"2026-11-29-1412-3f9a","restart":"{...}"}}
+```
+
+## The sandbox
+
+`status.sandbox` (`SandboxStatus`) says in words for the user what holds the session in now, and what `sandbox/set` can change:
+
+| Type | Fields |
+| --- | --- |
+| `SandboxStatus` | `locked` (the kernel confines chook itself), `lock` (`Landlock fully enforced (ABI 7)`, or why it is off), `network?` (chook's own network, absent when it is not restricted), `folders: [SandboxFolder]`, `commands?: CommandSandbox`, `commands_off?` (why the session has no commands) |
+| `SandboxFolder` | `path`, `writable`, `kind`: `project` (a folder of the session), `extra` (`[sandbox] extra_read`/`extra_write`) or `commands` (`[run] read`/`write`) |
+| `CommandSandbox` | `confined` (false: commands run as the user and each one asks), `mechanism`, `layers` (`["Landlock ABI 7", "seccomp filter", "user namespace"]`; on Windows `["AppContainer …", "job object"]`), `network`, `network_text` (`network: TCP only to ports 443, 53`), `network_commands`, `network_live` (a change of the network holds from the next command on; false: it needs a restart), `network_max?` and `network_max_why?` (the most a project's file allows, and the file), `protect_git`, `git_protected` (in force now), `protect_git_fixed?` (why it cannot be switched here), `timeout_secs`, `max_timeout_secs`, `gaps` (what does not hold on this system, for warnings: `.git is not protected: …`, `commands cannot open NUL`, `no user namespaces here: …`) |
+
+`network` (`CommandNetwork`) is one of `none` (no network for any command), `listed` (none, except HTTPS for the commands of `network_commands`), `provider` (HTTPS and DNS) and `any`: `[run] network` and `network_commands` of [commands.md](commands.md#settings) as one choice.
+
+`sandbox/set` changes them for the rest of the session (`SandboxSetParams`: any of `network`, `network_commands`, `protect_git`); the config file stays as it is (a client writes it with `chook config set run.network …`, see [Settings outside a session](#settings-outside-a-session)). What it takes:
+
+- **The network** is decided for each command. Where the runner gives each command its own (Linux with the seccomp filter: `network_live`), a change holds from the next command on, also while a turn runs, and the model's system prompt says so from its next request. Elsewhere (Windows: one AppContainer has the network or not) it needs a restart. `listed` with an empty list takes git's defaults.
+- **`protect_git`** is a mount namespace of the runner's, set up when it starts: a change always needs a restart. On Windows, where `.git` cannot be protected, it is refused.
+- **A project's `.chook/config.toml` can only tighten**: more network than its `[run] network` allows (`network_max`), or `protect_git = false` when it sets `true`, is refused with error `-32000` and the file in the message. Less is always fine. Commands that are not confined (no Landlock, `--no-lockdown`) have no network to change; that is refused too.
+
+The answer is `SandboxChanged`: `{notices, sandbox, restart?}`. Without `restart` the change holds now and `sandbox` shows it (a `status_changed` event follows). With `restart` nothing has changed yet: as after `folders/add` (see [Folders](#folders)) the client starts `chook serve` again with `CHOOK_RESTART` set to it, and the new engine has the change, its folders, its mode and the conversation. A restart is refused while a turn runs or helpers work. Changes made with `sandbox/set` also carry over a restart for other reasons (a folder added), within what the project's file allows; helpers keep the settings of the config file.
+
+The JSON Schemas are `sandbox-set-params.json` and `sandbox-changed.json` in [protocol/](protocol/), and `status.json` for `SandboxStatus`.
+
+```text
+> {"jsonrpc":"2.0","id":9,"method":"sandbox/set","params":{"network":"none"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"status_changed",...,"sandbox":{...,"commands":{...,"network":"none","network_text":"no network",...}}}}
+< {"jsonrpc":"2.0","id":9,"result":{"notices":[{"kind":"note","text":"commands have no network from the next command on"}],"sandbox":{...}}}
+> {"jsonrpc":"2.0","id":10,"method":"sandbox/set","params":{"protect_git":false}}
+< {"jsonrpc":"2.0","id":10,"result":{"notices":[...],"sandbox":{...},"restart":"{...}"}}
 ```
 
 ## Events

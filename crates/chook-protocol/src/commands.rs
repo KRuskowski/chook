@@ -233,6 +233,11 @@ impl Command {
 const ON_OFF: &[(&str, &str)] =
   &[("on", "switch it on"), ("off", "switch it off")];
 
+const PRUNE_WORDS: &[(&str, &str)] = &[(
+  "stale",
+  "finished, never merged, unchanged for [helpers] stale_days",
+)];
+
 /// Every command, in the order of the lists.
 pub const COMMANDS: &[Command] = &[
   // Session.
@@ -626,6 +631,15 @@ pub const COMMANDS: &[Command] = &[
   .values(Values::Helpers)
   .see("/merge"),
   cmd(
+    "/prune",
+    Group::Helpers,
+    "[stale]",
+    "delete merged workspaces; stale: those never merged and unchanged \
+     for days (asks first)",
+  )
+  .values(Values::Words(PRUNE_WORDS))
+  .see("/workspaces, /drop"),
+  cmd(
     "/workspaces",
     Group::Helpers,
     "",
@@ -787,6 +801,7 @@ pub const TOPICS: &[Topic] = &[
       \x20 /cancel NAME     stop one; its changes are kept\n\
       \x20 /merge NAME      review its changes and take them\n\
       \x20 /drop NAME       delete its workspace\n\
+      \x20 /prune [stale]   delete merged (or stale) workspaces\n\
       \x20 /orchestrate on  the model plans and hands the work out\n\
       Keys: Alt+Down and Alt+Up select a helper, Alt+1 … Alt+9 watch one. \
       More: docs/subagents.md.",

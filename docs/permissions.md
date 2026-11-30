@@ -41,6 +41,8 @@ A mode chosen in a session holds for that session, also when chook starts it aga
 | `delete` | deny | deny | ask | ask | allow |
 | `spawn` | deny | deny | ask | ask | allow |
 | `merge` | deny | deny | ask | ask | allow |
+| `helpers:drop` | deny | deny | allow | allow | allow |
+| `helpers:discard` | deny | deny | ask | ask | ask |
 | `run` | deny | deny | ask | ask | allow |
 | `exec` | allow | allow | allow | allow | allow |
 | `memory:read` | deny | allow | allow | allow | allow |
@@ -50,7 +52,7 @@ A mode chosen in a session holds for that session, also when chook starts it aga
 | `web` (a site no rule names) | deny | ask | ask | ask | allow |
 | `web:search` | deny | allow | allow | allow | allow |
 
-For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does. Deleting asks in `auto-edit` mode inside the project too, since it is the one change that removes something; `allow = ["delete"]` (or `delete:build/**`) lets it go ahead without asking, and `/undo` brings a deleted file back either way ([agent.md](agent.md#undoing-changes-checkpoints)).
+For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Deleting a helper's workspace that holds nothing unmerged (`helpers:drop`: its work was merged, or it changed nothing) loses nothing, so it goes without asking; deleting one whose changes were never merged (`helpers:discard`) asks in every mode, `yolo` included, so the model never throws away work without your yes; `allow = ["helpers:discard"]` (or `s` at the question) lets it go ahead, `deny = ["helpers"]` keeps the model from deleting any workspace, also the automatic deletion after a merge ([subagents.md](subagents.md#cleaning-up)). Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does. Deleting asks in `auto-edit` mode inside the project too, since it is the one change that removes something; `allow = ["delete"]` (or `delete:build/**`) lets it go ahead without asking, and `/undo` brings a deleted file back either way ([agent.md](agent.md#undoing-changes-checkpoints)).
 
 A call that touches several paths is decided for each of them, and the strictest answer counts: `move_file` from `src/a.rs` to `lib/a.rs` needs `edit` on `src/a.rs` and `write` on `lib/a.rs`, plus `delete` on `lib/a.rs` when it replaces a file there; moving a folder is decided for every file in it too, so `deny = ["edit:src/secret/**"]` also keeps `src` from being moved. One question covers the whole call, and `s` or `p` at it adds a rule for each path that asked (`allow edit:src/a.rs, allow write:lib/a.rs`). A rule written for `write` or `edit` before this version does not cover `delete`: a deny for changes to a folder (`deny = ["edit:vendor/**", "write:vendor/**"]`) wants `"delete:vendor/**"` next to it.
 
@@ -64,6 +66,7 @@ A call that touches several paths is decided for each of them, and the strictest
 | `delete` | `delete_file`, and a file that `move_file` replaces (`overwrite: true`) | the path |
 | `spawn` | `spawn_agent`, starting a [helper agent](subagents.md), and `message_agent`, giving one more work | the helper's name, or `<helper>@<repository>` |
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
+| `helpers` | `drop_agent` and `cleanup_agents`, deleting [helpers' workspaces](subagents.md#cleaning-up), and the deletion of a merged helper's workspace after the merge | `drop` (nothing unmerged is lost) or `discard` (changes that were never merged would be lost) |
 | `run` | `run_command`, the model's [commands](commands.md) (`command_output` and `stop_command` need no permission) | the command line, normalized; `*` matches anything, spaces and `/` included. A line of several commands runs without asking only when each of them is allowed ([details](commands.md#permissions)) |
 | `exec` | programs chook starts for you: your editor for Ctrl+G, your shell in a helper's workspace (`/workspaces`) | the program, `editor` or `shell` |
 | `memory` | the [memory](memory.md) tools: `recall`, `memory_get` (`memory:read`) and `remember`, `link_memories`, `forget_memory`, `supersede_memory` (`memory:write`) | `read` or `write` |
@@ -82,7 +85,7 @@ ask = ["write", "edit:Cargo.toml"]
 deny = ["read:secrets", "edit:Cargo.lock", "read:~/notes/private/**", "run:git push*"]
 ```
 
-A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `run` rules match command lines: `allow = ["run:cargo test*"]` lets the tests run without asking, `deny = ["run:git push*"]` refuses pushing; within one place (your config file, say), `run` and `run:*` only count for commands no other rule there names. `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether. `mcp` rules are `mcp`, `mcp:<server>` or `mcp:<server>:<tool>`, with globs in both parts: `allow = ["mcp:github:get_*"]`, `deny = ["mcp:*:delete_*"]`. `web` rules name sites: `allow = ["web:docs.rs", "web:*.github.com"]`, `deny = ["web:*.internal"]`; `web:*` is every site but not searching, `web:search` is searching, `web` both. `net`, reserved for this before, is the same class.
+A rule is `"<class>"` for the whole class, or `"<class>:<glob>"` for part of it. In a project of several repositories, `spawn` and `merge` rules can name a repository: `ask = ["merge:*@api"]` asks before any helper's changes go into `api`, and a deny for one repository refuses the whole start or merge ([workspaces.md](workspaces.md#permissions)). `run` rules match command lines: `allow = ["run:cargo test*"]` lets the tests run without asking, `deny = ["run:git push*"]` refuses pushing; within one place (your config file, say), `run` and `run:*` only count for commands no other rule there names. `helpers` rules are `helpers`, `helpers:drop` or `helpers:discard`: `ask = ["helpers:drop"]` asks before any workspace is deleted, `deny = ["helpers:discard"]` keeps unmerged work out of the model's reach. `memory` rules are `memory`, `memory:read` or `memory:write`: `deny = ["memory:write"]` lets the model read the memory but not change it, `deny = ["memory"]` takes the memory away from it altogether. `mcp` rules are `mcp`, `mcp:<server>` or `mcp:<server>:<tool>`, with globs in both parts: `allow = ["mcp:github:get_*"]`, `deny = ["mcp:*:delete_*"]`. `web` rules name sites: `allow = ["web:docs.rs", "web:*.github.com"]`, `deny = ["web:*.internal"]`; `web:*` is every site but not searching, `web:search` is searching, `web` both. `net`, reserved for this before, is the same class.
 
 Path globs:
 
@@ -99,7 +102,7 @@ A `deny` rule for reading also keeps the files out of `list_files` and `search`.
 Mistakes in a rule are reported with the file and line, with a suggestion for typos:
 
 ```
-error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, delete, spawn, merge, run, exec, memory, mcp, web
+error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, delete, spawn, merge, helpers, run, exec, memory, mcp, web
 ```
 
 ## Where rules come from, and which one wins
@@ -131,7 +134,7 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings));
 - `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator));
 - `[mcp] enabled = false`, which starts no MCP servers in the project ([mcp.md](mcp.md));
-- `[run] enabled = false`, a stricter `[run] network`, a shorter `timeout` or `max_timeout`, fewer `background` commands, a smaller `output_limit` ([commands.md](commands.md#settings));
+- `[run] enabled = false`, a stricter `[run] network`, a shorter `timeout` or `max_timeout`, fewer `background` commands, a smaller `output_limit` ([commands.md](commands.md#settings)); its `network` and `protect_git = true` also hold against changes for the running session (the desktop app's sandbox popover, `sandbox/set`), see [commands.md](commands.md#for-the-running-session);
 - `[web] enabled = false`, `search = "off"` and `allow_private = false` ([web.md](web.md#permissions));
 - `[custom_commands] enabled = false`, `claude = false` or `skills = false`: no custom commands and skills at all, none of Claude Code's, or no skills ([custom-commands.md](custom-commands.md#settings)).
 
@@ -186,6 +189,8 @@ extra_write = ["~/scratch"] # more folders it may read and change
 exec = ["editor", "screenshot"]  # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces), "screenshot" (/screenshot); [] none
 network = "provider"       # or "any"
 ```
+
+In the desktop app, a click on `sandboxed` in the status line shows all of this for the running session in plain words (the lock and how strong it is, the folders, chook's own network and the commands' sandbox, with what does not hold on this system) and changes the commands' network and the protection of `.git` ([commands.md](commands.md#for-the-running-session)).
 
 ### Path checks (every system)
 

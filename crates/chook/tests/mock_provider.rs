@@ -1501,6 +1501,11 @@ fn landlock_part(text: &str) -> Option<String> {
 fn agent_delegates_to_a_helper_and_merges_after_approval() {
   let sb = Sandbox::new("helpers-merge");
   let project = sb.git_project("calc.py", CALC_BEFORE);
+  // Merged workspaces stay, so that the helper's log can be read below.
+  sb.write_config(&format!(
+    "workspaces_dir = {}\n[helpers]\nkeep_merged = true\n",
+    toml_path(&sb.workspaces())
+  ));
   let seen = Arc::new(Mutex::new(None));
   let mock =
     MockServer::routed(helper_router(project.clone(), Arc::clone(&seen)));
@@ -1620,6 +1625,19 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
     stdout(&listed)
   );
   assert!(stdout(&listed).contains("merged"), "{}", stdout(&listed));
+  // With its size, also as JSON.
+  let listed = sb.run(&["--workspaces", "--output", "json"], &[]);
+  assert_ok(&listed);
+  let list: serde_json::Value =
+    serde_json::from_str(&stdout(&listed)).expect("one JSON object");
+  let w = &list["workspaces"][0];
+  assert_eq!(w["name"], "project-fix-add");
+  assert_eq!(w["state"], "merged");
+  assert_eq!(w["stale"], false);
+  let bytes = w["disk_bytes"].as_u64().expect("a size");
+  assert!(bytes > 1000, "{list:#}");
+  assert_eq!(list["disk_bytes"], bytes);
+  assert_eq!(list["stale_days"], 14);
 }
 
 #[test]

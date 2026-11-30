@@ -159,6 +159,10 @@ pub enum Act {
   Undo,
   Rewind,
   Refresh,
+  /// Delete the merged workspaces (asks first).
+  Prune,
+  /// Delete the stale workspaces, unmerged work included (asks first).
+  PruneStale,
   /// The facts of the next knowledge layer (Tab in the Memory tab).
   NextLayer,
   PrevLayer,
@@ -201,6 +205,8 @@ pub enum Pending {
   WsDrop(String),
   WsRename(String),
   WsResume(String),
+  /// `workspaces/prune`; true with the stale ones.
+  WsPrune(bool),
   Forget(String),
   Describe(String),
   Recall,
@@ -660,10 +666,23 @@ impl Panels {
       None => s.empty = Some("looking…".into()),
       Some(Err(e)) => s.empty = Some(e.clone()),
       Some(Ok(list)) => {
+        let stale = list.workspaces.iter().filter(|w| w.stale).count();
         s.heading = vec![
           (
-            format!("Workspaces · {}", list.workspaces.len()),
+            format!(
+              "Workspaces · {}{}",
+              list.workspaces.len(),
+              crate::workspaces_dialog::total_title(list)
+            ),
             Role::Bold,
+          ),
+          (
+            if stale > 0 {
+              format!(" · {stale} stale")
+            } else {
+              String::new()
+            },
+            Role::Warn,
           ),
           (
             list
@@ -674,6 +693,7 @@ impl Panels {
             Role::Dim,
           ),
         ];
+        let now = chrono::Local::now();
         let name_w = list
           .workspaces
           .iter()
@@ -696,7 +716,13 @@ impl Panels {
           if w.live {
             facts.push_str(" · live");
           }
-          let fixed = 2 + name_w + 2 + 12 + 2 + 30;
+          let cols = crate::workspaces_dialog::columns(w, now);
+          let (state, state_role) = if w.stale {
+            (format!("{} stale", word(&w.state)), Role::Warn)
+          } else {
+            (word(&w.state), role)
+          };
+          let fixed = 2 + name_w + 2 + 14 + 2 + 8 + 2 + 4 + 2 + 30;
           let task_w = width.saturating_sub(fixed).max(8);
           s.rows.push(vec![
             (format!("{dot} "), role),
@@ -705,7 +731,11 @@ impl Panels {
               Role::Bold,
             ),
             ("  ".into(), Role::Text),
-            (pad(&word(&w.state), 12), role),
+            (pad(&state, 14), state_role),
+            ("  ".into(), Role::Text),
+            (pad(&cols[5], 8), Role::Text),
+            ("  ".into(), Role::Text),
+            (pad(&cols[6], 4), Role::Dim),
             ("  ".into(), Role::Text),
             (pad(&facts, 30), Role::Dim),
             (fit(&one_line(&w.task), task_w), Role::Text),
@@ -739,6 +769,16 @@ impl Panels {
         key: "d",
         label: "drop",
         act: Act::Drop,
+      },
+      Button {
+        key: "p",
+        label: "prune",
+        act: Act::Prune,
+      },
+      Button {
+        key: "P",
+        label: "prune stale",
+        act: Act::PruneStale,
       },
       Button {
         key: "g",
@@ -1414,6 +1454,28 @@ impl Panels {
           _ => Vec::new(),
         }
       }
+      Tab::Workspaces if matches!(act, Act::Prune | Act::PruneStale) => {
+        let Some(Ok(list)) = &self.data.workspaces else {
+          return Vec::new();
+        };
+        let stale = act == Act::PruneStale;
+        let about = if stale {
+          crate::workspaces_dialog::stale_about(list)
+        } else {
+          crate::workspaces_dialog::prune_about(&list.workspaces)
+        };
+        match about {
+          Some(about) => {
+            self.ask = Some(Ask::Confirm {
+              text: format!("{about}?"),
+              then: Pending::WsPrune(stale),
+            });
+            Vec::new()
+          }
+          None if stale => toast("no stale workspaces".into()),
+          None => toast("nothing to prune".into()),
+        }
+      }
       Tab::Workspaces => {
         let Some(w) = self.selected_workspace() else {
           return Vec::new();
@@ -1686,6 +1748,7 @@ impl Panels {
       then,
       Pending::WsMerge(_)
         | Pending::WsDrop(_)
+        | Pending::WsPrune(_)
         | Pending::Forget(_)
         | Pending::Keep(_)
     );
@@ -1712,6 +1775,11 @@ impl Panels {
         format!("dropped {name}"),
         p::method::WORKSPACES_DROP,
         json!({"name": name}),
+      ),
+      Pending::WsPrune(stale) => rpc(
+        "pruned".into(),
+        p::method::WORKSPACES_PRUNE,
+        json!({"stale": stale}),
       ),
       Pending::WsRename(name) => rpc(
         format!("{name} is now {text}"),

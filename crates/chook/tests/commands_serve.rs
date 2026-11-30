@@ -120,6 +120,17 @@ struct Server {
 
 impl Server {
   fn start(home: &Path, project: &Path, url: &str, extra: &[&str]) -> Server {
+    Server::start_env(home, project, url, extra, &[])
+  }
+
+  /// [`Server::start`] with more environment variables.
+  fn start_env(
+    home: &Path,
+    project: &Path,
+    url: &str,
+    extra: &[&str],
+    vars: &[(&str, &str)],
+  ) -> Server {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd
       .args(["serve", "--stdio", "--url", url, "-m", "m"])
@@ -170,6 +181,9 @@ impl Server {
       .env("CHOOK_DATA_DIR", home.join("data"))
       .env("CHOOK_CONFIG", home.join("config.toml"))
       .env("CHOOK_API_KEY", "sk-test");
+    for (k, v) in vars {
+      cmd.env(k, v);
+    }
     let mut child = cmd.spawn().expect("start chook serve");
     let stdout = child.stdout.take().unwrap();
     let stderr = Arc::new(Mutex::new(String::new()));
@@ -908,4 +922,194 @@ fn windows_works_in_a_folder_given_by_its_short_name() {
       "{status:#}"
     );
   }
+}
+
+// The sandbox of a running session: `sandbox/set` (Linux, where each
+// command gets its own network).
+
+/// The provider: one `git ls-remote` of its own address per question,
+/// then an answer.
+#[cfg(target_os = "linux")]
+fn remote_router(
+  url: Arc<Mutex<String>>,
+) -> impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static {
+  move |req: &Value| {
+    let messages = req["messages"].as_array().cloned().unwrap_or_default();
+    if messages.last().is_some_and(|m| m["role"] == "tool") {
+      return text("done");
+    }
+    let n = messages.iter().filter(|m| m["role"] == "tool").count();
+    let base = url.lock().unwrap().trim_end_matches("/v1").to_string();
+    let args = json!({ "command": format!("git ls-remote {base}/r.git") });
+    vec![json!({"tool_calls": [{"index": 0, "id": format!("c{n}"),
+      "function": {"name": "run_command",
+                   "arguments": args.to_string()}}]})]
+  }
+}
+
+/// One question; network questions are answered with no. Returns the
+/// events and the questions.
+#[cfg(target_os = "linux")]
+fn ask_once(server: &mut Server, text: &str) -> (Vec<Value>, Vec<Value>) {
+  server.ok("turn/send", json!({ "text": text }));
+  let mut events = Vec::new();
+  let mut asked = Vec::new();
+  loop {
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    if event["type"] == "approval_requested" {
+      asked.push(event.clone());
+      server.send(
+        "approval/answer",
+        json!({"id": event["id"], "decision": "no"}),
+      );
+      continue;
+    }
+    let done = event["type"] == "turn_finished";
+    events.push(event);
+    if done {
+      return (events, asked);
+    }
+  }
+}
+
+/// A session against the remote router in `home`/app with `config`.
+#[cfg(target_os = "linux")]
+fn remote_session(home: &Path, config: &str) -> Server {
+  let project = home.join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  std::fs::write(home.join("config.toml"), config).unwrap();
+  let shared = Arc::new(Mutex::new(String::new()));
+  let (url, _) = provider(remote_router(Arc::clone(&shared)));
+  *shared.lock().unwrap() = url.clone();
+  Server::start(home, &project, &url, &["--allow", "run:git*"])
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_network_change_holds_from_the_next_command_on() {
+  let home = tempfile::tempdir().unwrap();
+  let mut server = remote_session(
+    home.path(),
+    "[run]\nnetwork = \"none\"\nnetwork_commands = []\n",
+  );
+  let status = server.ok("status", json!({}));
+  fits("status.json", &status);
+  let commands = &status["sandbox"]["commands"];
+  assert_eq!(commands["network"], "none", "{status:#}");
+  assert_eq!(commands["network_live"], true, "{status:#}");
+  let (events, asked) = ask_once(&mut server, "list the remote");
+  assert_eq!(asked.len(), 1, "{asked:#?}");
+  let out = outputs(&events);
+  assert!(offline(&out[0]), "online without the network: {}", out[0]);
+  // HTTPS for this session: the provider's port is one of its ports.
+  let changed = server.ok("sandbox/set", json!({"network": "provider"}));
+  fits("sandbox-changed.json", &changed);
+  assert!(changed["restart"].is_null(), "{changed:#}");
+  assert_eq!(changed["sandbox"]["commands"]["network"], "provider");
+  let text = changed["notices"][0]["text"].as_str().unwrap();
+  assert!(text.contains("next command"), "{changed:#}");
+  let (events, asked) = ask_once(&mut server, "again");
+  assert!(asked.is_empty(), "{asked:#?}");
+  let out = outputs(&events);
+  assert_eq!(out.len(), 1, "{out:#?}");
+  assert!(!offline(&out[0]), "still offline: {}", out[0]);
+  let status = server.ok("status", json!({}));
+  assert_eq!(status["sandbox"]["commands"]["network"], "provider");
+  // The config file is not touched.
+  let config = std::fs::read_to_string(home.path().join("config.toml"));
+  assert!(config.unwrap().contains("network = \"none\""));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_can_be_taken_away_from_a_session_that_had_all_of_it() {
+  let home = tempfile::tempdir().unwrap();
+  let mut server = remote_session(home.path(), "[run]\nnetwork = \"any\"\n");
+  let (events, asked) = ask_once(&mut server, "list the remote");
+  assert!(asked.is_empty(), "{asked:#?}");
+  assert!(!offline(&outputs(&events)[0]));
+  let changed = server.ok("sandbox/set", json!({"network": "none"}));
+  assert!(changed["restart"].is_null(), "{changed:#}");
+  assert_eq!(changed["sandbox"]["commands"]["network"], "none");
+  let (events, _) = ask_once(&mut server, "again");
+  let out = outputs(&events);
+  assert!(
+    offline(&out[0]),
+    "online after the network was taken: {}",
+    out[0]
+  );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_file_keeps_the_session_from_loosening() {
+  let home = tempfile::tempdir().unwrap();
+  let project = home.path().join("app");
+  std::fs::create_dir_all(project.join(".chook")).unwrap();
+  std::fs::write(
+    project.join(".chook/config.toml"),
+    "[run]\nnetwork = \"none\"\nprotect_git = true\n",
+  )
+  .unwrap();
+  let mut server = remote_session(home.path(), "");
+  let status = server.ok("status", json!({}));
+  let commands = &status["sandbox"]["commands"];
+  // The listed commands keep HTTPS, as with the project's file alone.
+  assert_eq!(commands["network"], "listed", "{status:#}");
+  assert_eq!(commands["network_max"], "listed", "{status:#}");
+  let why = commands["network_max_why"].as_str().unwrap();
+  assert!(why.contains(".chook"), "{why}");
+  assert!(
+    commands["protect_git_fixed"]
+      .as_str()
+      .is_some_and(|w| w.contains("protect_git = true")),
+    "{status:#}"
+  );
+  for params in [
+    json!({"network": "provider"}),
+    json!({"network": "any"}),
+    json!({"protect_git": false}),
+  ] {
+    let reply = server.call("sandbox/set", params.clone(), &mut Vec::new());
+    assert_eq!(error_code(&reply), -32000, "{params}: {reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("only"), "{params}: {message}");
+  }
+  // Tightening is fine.
+  let changed = server.ok("sandbox/set", json!({"network": "none"}));
+  assert_eq!(changed["sandbox"]["commands"]["network"], "none");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_git_protection_changes_with_a_restart_that_keeps_it() {
+  let home = tempfile::tempdir().unwrap();
+  let mut server = remote_session(home.path(), "");
+  let changed = server.ok(
+    "sandbox/set",
+    json!({"protect_git": false, "network_commands": ["npm ci"]}),
+  );
+  fits("sandbox-changed.json", &changed);
+  let restart = changed["restart"].as_str().expect("a restart").to_string();
+  let r: Value = serde_json::from_str(&restart).unwrap();
+  assert_eq!(r["run"]["protect_git"], false, "{r:#}");
+  drop(server);
+  let project = home.path().join("app");
+  let (url, _) = provider(|_: &Value| text("done"));
+  let mut server = Server::start_env(
+    home.path(),
+    &project,
+    &url,
+    &[],
+    &[("CHOOK_RESTART", &restart)],
+  );
+  let status = server.ok("status", json!({}));
+  let commands = &status["sandbox"]["commands"];
+  assert_eq!(commands["protect_git"], false, "{status:#}");
+  assert_eq!(commands["git_protected"], false, "{status:#}");
+  assert_eq!(commands["network_commands"], json!(["npm ci"]));
 }

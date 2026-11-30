@@ -49,6 +49,8 @@ pub use plan::{Network, Shell};
 /// command may start in.
 pub struct RunTools {
   pub commands: Commands,
+  /// `[run]` as the session started with it; the network as it is now is
+  /// [`RunTools::live`].
   pub settings: RunSettings,
   /// The project and the extra folders (canonical).
   pub roots: Vec<PathBuf>,
@@ -59,14 +61,118 @@ pub struct RunTools {
   /// More network for commands in this session, from the user's `s` after
   /// a command failed without it: (rule, network).
   pub grants: std::sync::Mutex<Vec<(String, wire::NetSetup)>>,
+  /// The network of commands as the session has it now (`sandbox/set`).
+  live: std::sync::RwLock<LiveNet>,
+  /// The network the runner gives a command that asks for none: its
+  /// setup's; `None` where it is not known (a runner handed over).
+  start: Option<wire::NetSetup>,
+  /// What the session changed (`sandbox/set`, also before a restart),
+  /// for the next restart to keep.
+  session: std::sync::Mutex<SessionRun>,
+}
+
+/// The network of a session's commands: `[run] network`, and the
+/// commands of `network_commands` that get HTTPS while it is `none`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveNet {
+  pub network: Network,
+  /// The listed commands get HTTPS (only with `network` none).
+  pub listed: bool,
+  /// The list, also while it is not used (to come back to).
+  pub commands: Vec<String>,
+}
+
+impl LiveNet {
+  /// From `[run]`: listed when the list is not empty.
+  pub fn of(settings: &RunSettings) -> LiveNet {
+    LiveNet {
+      network: settings.network,
+      listed: !settings.network_commands.is_empty(),
+      commands: settings.network_commands.clone(),
+    }
+  }
+
+  /// The commands that get HTTPS whatever the network.
+  pub fn listed(&self) -> &[String] {
+    if self.network == Network::None && !self.listed {
+      &[]
+    } else {
+      &self.commands
+    }
+  }
 }
 
 impl RunTools {
+  /// The tools of a started runner: `start` is the network its setup
+  /// gives a command (none when it is not known).
+  pub fn new(
+    commands: Commands,
+    settings: RunSettings,
+    roots: Vec<PathBuf>,
+    https: Option<wire::NetSetup>,
+    start: Option<wire::NetSetup>,
+  ) -> RunTools {
+    RunTools {
+      live: std::sync::RwLock::new(LiveNet::of(&settings)),
+      session: std::sync::Mutex::new(settings.session.clone()),
+      commands,
+      settings,
+      roots,
+      https,
+      grants: Default::default(),
+      start,
+    }
+  }
+
+  /// The network of commands now.
+  pub fn live(&self) -> LiveNet {
+    self
+      .live
+      .read()
+      .map(|l| l.clone())
+      .unwrap_or_else(|e| e.into_inner().clone())
+  }
+
+  /// Whether a change of the network applies to the next command: the
+  /// runner gives each command its own, up to every port.
+  pub fn network_live(&self) -> bool {
+    self.commands.report.confined
+      && self.start.is_some()
+      && self.commands.report.max_network == Some(wire::NetSetup::Any)
+  }
+
+  /// Changes the network for the commands from now on; false (and
+  /// nothing changed) where the runner cannot (see
+  /// [`RunTools::network_live`]).
+  pub fn set_live(&self, live: LiveNet) -> bool {
+    if !self.network_live() {
+      return false;
+    }
+    match self.live.write() {
+      Ok(mut l) => *l = live,
+      Err(e) => *e.into_inner() = live,
+    }
+    true
+  }
+
+  /// What the session changed, for a restart to keep.
+  pub fn session_run(&self) -> SessionRun {
+    self.session.lock().map(|s| s.clone()).unwrap_or_default()
+  }
+
+  /// Notes what the session changed (see [`RunTools::session_run`]).
+  pub fn note_session(&self, f: impl FnOnce(&mut SessionRun)) {
+    if let Ok(mut s) = self.session.lock() {
+      f(&mut s);
+    }
+  }
+
   /// For the status line: `commands: Landlock ABI 7, no network`.
   pub fn describe(&self) -> String {
-    let mut line = describe(&self.commands.report);
-    let listed = &self.settings.network_commands;
-    if self.settings.network == Network::None
+    let live = self.live();
+    let mut line = describe_with(&self.commands.report, &self.network_text());
+    let listed = live.listed();
+    if live.network == Network::None
       && !listed.is_empty()
       && self.commands.report.max_network.is_some()
     {
@@ -83,9 +189,28 @@ impl RunTools {
     line
   }
 
+  /// The runner's words for the network commands get now, e.g. `no
+  /// network` (see [`wire::Report::network`]).
+  pub fn network_text(&self) -> String {
+    let r = &self.commands.report;
+    let base = self.base();
+    if !r.confined || Some(&base) == self.start.as_ref() {
+      return r.network.clone();
+    }
+    // A kernel without network rules (Landlock before ABI 4) cannot hold
+    // TCP to some ports.
+    let unlimited = r.gaps.iter().any(|g| g.starts_with("TCP not limited"));
+    match base {
+      wire::NetSetup::Ports(_) if unlimited => {
+        "network: not limited to the provider's ports".to_string()
+      }
+      n => n.describe(),
+    }
+  }
+
   /// The network the runner gives a command without asking for one.
   pub fn base(&self) -> wire::NetSetup {
-    match self.settings.network {
+    match self.live().network {
       Network::None => wire::NetSetup::None,
       Network::Any => wire::NetSetup::Any,
       Network::Provider => self
@@ -100,10 +225,24 @@ impl RunTools {
   /// user allowed it for this session. `None`: the default.
   pub fn network_for(&self, line: &cmdline::Line) -> Option<wire::NetSetup> {
     let max = self.commands.report.max_network.as_ref()?;
+    let wanted = self.wanted(line);
+    // The runner's own default needs no word; anything else, also less
+    // than it after the session took the network away, is sent.
+    (Some(&wanted) != self.start.as_ref() && wanted.within(max))
+      .then_some(wanted)
+  }
+
+  /// The network `line` runs with: the session's, or more when it is
+  /// listed in `network_commands` or the user allowed it for this
+  /// session.
+  pub fn wanted(&self, line: &cmdline::Line) -> wire::NetSetup {
     let base = self.base();
     let mut wanted = base.clone();
+    if self.commands.report.max_network.is_none() {
+      return wanted;
+    }
     if let Some(https) = &self.https
-      && network_listed(line, &self.settings.network_commands)
+      && network_listed(line, self.live().listed())
       && base.within(https)
     {
       wanted = https.clone();
@@ -116,7 +255,7 @@ impl RunTools {
         wanted = net;
       }
     }
-    (wanted != base && wanted.within(max)).then_some(wanted)
+    wanted
   }
 
   /// What more network a command that ran with `used` could be given,
@@ -143,8 +282,13 @@ impl RunTools {
 /// The runner's part of the status line: `commands: Landlock ABI 7, no
 /// network`, and that `.git` is not protected where it is not.
 pub fn describe(r: &wire::Report) -> String {
+  describe_with(r, &r.network)
+}
+
+/// [`describe`] with the network as the session has it now.
+fn describe_with(r: &wire::Report, network: &str) -> String {
   let mut line = if r.confined {
-    format!("commands: {}, {}", r.mechanism, r.network)
+    format!("commands: {}, {network}", r.mechanism)
   } else {
     format!("commands: {} (each one asks)", r.mechanism)
   };
@@ -392,13 +536,13 @@ pub fn start(
     roots.extend(settings.extra_write.iter().cloned());
     roots.extend(settings.extra_read.iter().cloned());
     roots.extend(settings.run.write.iter().cloned());
-    return Ok(RunTools {
-      commands: commands::handed(Box::new(stdin), Box::new(stdout), report),
-      settings: settings.run.clone(),
+    return Ok(RunTools::new(
+      commands::handed(Box::new(stdin), Box::new(stdout), report),
+      settings.run.clone(),
       roots,
-      https: None,
-      grants: Default::default(),
-    });
+      None,
+      None,
+    ));
   }
   let prepared = prepare(settings, sandbox, protected, provider_ports)?;
   let commands = match std::env::current_exe() {
@@ -406,13 +550,13 @@ pub fn start(
     Err(e) => Err(anyhow::anyhow!("cannot find chook itself: {e}")),
   };
   match commands {
-    Ok(commands) => Ok(RunTools {
+    Ok(commands) => Ok(RunTools::new(
       commands,
-      settings: prepared.settings,
-      roots: prepared.roots,
-      https: Some(prepared.https),
-      grants: Default::default(),
-    }),
+      prepared.settings,
+      prepared.roots,
+      Some(prepared.https),
+      Some(prepared.setup.network.clone()),
+    )),
     Err(e) => {
       if let Some(t) = &prepared.setup.temp {
         let _ = std::fs::remove_dir_all(t);
@@ -451,6 +595,105 @@ pub struct RunSettings {
   /// Commands that get HTTPS (`network = "provider"`) whatever `network`
   /// says: globs like `run` rules, e.g. `git clone*`.
   pub network_commands: Vec<String>,
+  /// What the project's `.chook/config.toml` holds the session to.
+  pub limits: ProjectLimits,
+  /// What a session changed (`sandbox/set`) before it restarted, applied
+  /// over the config's settings.
+  pub session: SessionRun,
+}
+
+/// What a project's `.chook/config.toml` holds a session's `[run]` to:
+/// the session cannot loosen it (`sandbox/set`), only the config file or
+/// the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectLimits {
+  /// The strictest `network` a project file sets, and the file.
+  pub network: Option<(Network, PathBuf)>,
+  /// The project file that sets `protect_git = true`.
+  pub protect_git: Option<PathBuf>,
+}
+
+/// The commands' sandbox as a session changed it (`sandbox/set`); a
+/// restart takes it over (see `projects::Restart`).
+#[derive(
+  Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+pub struct SessionRun {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network: Option<Network>,
+  /// The commands that get HTTPS with the network off; empty with the
+  /// network off for all of them.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network_commands: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protect_git: Option<bool>,
+}
+
+impl SessionRun {
+  pub fn is_empty(&self) -> bool {
+    *self == SessionRun::default()
+  }
+}
+
+impl RunSettings {
+  /// Whether the session may give commands `network`: a project file's
+  /// network is the most it may (with `none` the listed commands still
+  /// get HTTPS, as with the project's file alone). The error says why
+  /// not.
+  pub fn network_allowed(&self, network: Network) -> Result<(), String> {
+    match &self.limits.network {
+      Some((max, file)) if network > *max => Err(format!(
+        "{} sets [run] network = \"{}\", and a project's file can only \
+         tighten",
+        file.display(),
+        max.name()
+      )),
+      _ => Ok(()),
+    }
+  }
+
+  /// Whether the session may switch the protection of `.git` to `on`.
+  pub fn protect_git_allowed(&self, on: bool) -> Result<(), String> {
+    match &self.limits.protect_git {
+      Some(file) if !on => Err(format!(
+        "{} sets [run] protect_git = true, and a project's file can only \
+         tighten",
+        file.display()
+      )),
+      _ => Ok(()),
+    }
+  }
+
+  /// Applies what a session changed before its restart, as far as the
+  /// project's limits allow; what was left out, in a few words each.
+  pub fn apply_session(&mut self, s: &SessionRun) -> Vec<String> {
+    let mut left_out = Vec::new();
+    let mut kept = SessionRun::default();
+    if let Some(list) = &s.network_commands {
+      self.network_commands = list.clone();
+      kept.network_commands = Some(list.clone());
+    }
+    if let Some(n) = s.network {
+      match self.network_allowed(n) {
+        Ok(()) => {
+          self.network = n;
+          kept.network = Some(n);
+        }
+        Err(why) => left_out.push(why),
+      }
+    }
+    if let Some(on) = s.protect_git {
+      match self.protect_git_allowed(on) {
+        Ok(()) => {
+          self.protect_git = on;
+          kept.protect_git = Some(on);
+        }
+        Err(why) => left_out.push(why),
+      }
+    }
+    self.session = kept;
+    left_out
+  }
 }
 
 /// The default `network_commands`: git's commands that read from a
@@ -488,6 +731,8 @@ impl Default for RunSettings {
         .iter()
         .map(|s| s.to_string())
         .collect(),
+      limits: ProjectLimits::default(),
+      session: SessionRun::default(),
     }
   }
 }
@@ -728,15 +973,19 @@ pub fn is_tool(name: &str) -> bool {
   matches!(name, "run_command" | "command_output" | "stop_command")
 }
 
-/// The part of the system prompt about commands.
-pub fn prompt(settings: &RunSettings, report: &wire::Report) -> String {
-  let listed =
-    report.max_network.is_some() && !settings.network_commands.is_empty();
-  let network = match settings.network {
+/// The part of the system prompt about commands, with their network as
+/// the session has it now (`live`).
+pub fn prompt(
+  settings: &RunSettings,
+  live: &LiveNet,
+  report: &wire::Report,
+) -> String {
+  let listed = report.max_network.is_some() && !live.listed().is_empty();
+  let network = match live.network {
     Network::None if listed => format!(
       "there is no network, except HTTPS for these commands: {} (the user \
        may allow it for others when they fail without it)",
-      settings.network_commands.join(", ")
+      live.listed().join(", ")
     ),
     Network::None => "there is no network".to_string(),
     Network::Provider => "the network is limited to HTTPS (port 443) and \
@@ -932,6 +1181,34 @@ mod tests {
   }
 
   #[test]
+  fn a_restart_keeps_the_sessions_changes_within_the_projects_limits() {
+    let mut s = RunSettings {
+      network: Network::None,
+      limits: ProjectLimits {
+        network: Some((Network::None, PathBuf::from("/p/.chook/c.toml"))),
+        protect_git: Some(PathBuf::from("/p/.chook/c.toml")),
+      },
+      ..RunSettings::default()
+    };
+    let asked = SessionRun {
+      network: Some(Network::Any),
+      network_commands: Some(vec!["npm ci".into()]),
+      protect_git: Some(false),
+    };
+    let left_out = s.apply_session(&asked);
+    assert_eq!(left_out.len(), 2, "{left_out:?}");
+    assert!(left_out[0].contains("only tighten"), "{left_out:?}");
+    assert_eq!(s.network, Network::None);
+    assert!(s.protect_git);
+    assert_eq!(s.network_commands, ["npm ci"]);
+    // Only what held is kept for the next restart.
+    assert_eq!(s.session.network, None);
+    assert_eq!(s.session.network_commands, Some(vec!["npm ci".into()]));
+    let live = LiveNet::of(&s);
+    assert_eq!(live.listed(), ["npm ci"]);
+  }
+
+  #[test]
   fn network_commands_match_every_part_of_a_line() {
     let git = DEFAULT_NETWORK_COMMANDS;
     assert!(listed("git clone https://github.com/a/b", git));
@@ -1064,15 +1341,19 @@ mod tests {
       confined: true,
       ..wire::Report::default()
     };
-    assert!(!prompt(&settings, &report).contains("NUL"));
+    assert!(
+      !prompt(&settings, &LiveNet::of(&settings), &report).contains("NUL")
+    );
     report.gaps.push(wire::NUL_GAP.into());
-    let text = prompt(&settings, &report);
+    let text = prompt(&settings, &LiveNet::of(&settings), &report);
     assert!(
       text.contains("`>nul` and `2>nul` fail with \"Access is denied\""),
       "{text}"
     );
     // Not confined: commands run as the user, who can open NUL.
     report.confined = false;
-    assert!(!prompt(&settings, &report).contains("NUL"));
+    assert!(
+      !prompt(&settings, &LiveNet::of(&settings), &report).contains("NUL")
+    );
   }
 }

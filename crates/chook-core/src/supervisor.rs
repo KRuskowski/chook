@@ -255,8 +255,20 @@ pub enum Request {
     #[serde(default)]
     files: bool,
   },
-  /// Drops every merged workspace and forgets the dropped ones.
-  Prune,
+  /// What the workspaces take on disk, cheaply: the records and the
+  /// sizes measured before; sizes not known yet are measured for at most
+  /// `budget_ms`, the rest in the background.
+  Usage {
+    #[serde(default)]
+    budget_ms: u64,
+  },
+  /// Drops every merged workspace and forgets the dropped ones; with
+  /// `stale_days`, also drops finished workspaces whose work was never
+  /// merged and that did not change for that many days.
+  Prune {
+    #[serde(default)]
+    stale_days: Option<u32>,
+  },
   /// The user's shell in a workspace folder, on the user's terminal.
   Shell {
     workspace: String,
@@ -407,7 +419,8 @@ impl Request {
         | Request::RenameHelper { .. }
         | Request::Resume { .. }
         | Request::Inspect { .. }
-        | Request::Prune
+        | Request::Usage { .. }
+        | Request::Prune { .. }
         | Request::Shell { .. }
     )
   }
@@ -484,6 +497,26 @@ pub struct Details {
   /// A helper of this supervisor works (or waits) in it.
   #[serde(default)]
   pub live: bool,
+  /// Its size is being measured; `disk_bytes` is older or missing.
+  #[serde(default)]
+  pub disk_pending: bool,
+}
+
+/// A workspace with what it takes on disk, from [`Request::Usage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+  #[serde(flatten)]
+  pub info: Info,
+  /// What its folder takes, as last measured; `None` without a folder or
+  /// before it was measured.
+  #[serde(default)]
+  pub disk_bytes: Option<u64>,
+  /// Its size is being measured.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// A helper of this supervisor works (or waits) in it.
+  #[serde(default)]
+  pub live: bool,
 }
 
 /// A workspace's changes, plus what would stop a merge.
@@ -497,6 +530,10 @@ pub struct DiffInfo {
   pub into: Option<String>,
   /// Uncommitted files in the project that the merge would touch.
   pub blocking: Vec<String>,
+  /// Uncommitted changes in the workspace's own clones (work in no
+  /// commit, such as edits made in a shell there).
+  #[serde(default)]
+  pub uncommitted: Vec<String>,
   pub task: String,
   pub model: Option<String>,
   /// With several repositories: the branch each would be merged into.
@@ -536,6 +573,9 @@ pub enum Reply {
   Inspected {
     workspaces: Vec<Details>,
   },
+  Usage {
+    workspaces: Vec<Usage>,
+  },
   Diff(DiffInfo),
   Merged {
     workspace: String,
@@ -558,6 +598,9 @@ pub enum Reply {
   Pruned {
     dropped: Vec<String>,
     removed: Vec<String>,
+    /// What the deleted folders took.
+    #[serde(default)]
+    freed: u64,
   },
   /// The shell ended.
   ShellDone {
@@ -565,6 +608,9 @@ pub enum Reply {
   },
   Deleted {
     workspace: String,
+    /// What its folder took, as far as known.
+    #[serde(default)]
+    freed: Option<u64>,
   },
   /// The message went to the helper.
   Sent {
@@ -966,7 +1012,13 @@ struct Supervisor {
   /// Serialises metadata writes of the helper threads and the main loop.
   meta_lock: Mutex<()>,
   threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+  /// What the workspaces take, measured off the requests' way.
+  sizes: crate::sizes::Sizes,
 }
+
+/// How long one request may spend measuring workspaces it has no size
+/// of yet; the rest are measured in the background.
+const SIZE_BUDGET: Duration = Duration::from_millis(150);
 
 /// `chook __supervisor`: serves requests on stdin until it closes.
 pub fn main() -> ExitCode {
@@ -1110,6 +1162,7 @@ impl Supervisor {
       wake: Condvar::new(),
       meta_lock: Mutex::new(()),
       threads: Mutex::new(Vec::new()),
+      sizes: crate::sizes::Sizes::default(),
     })
   }
 
@@ -1161,7 +1214,8 @@ impl Supervisor {
       Request::Inspect { workspace, files } => {
         self.inspect(workspace.as_deref(), files)
       }
-      Request::Prune => self.prune(),
+      Request::Prune { stale_days } => self.prune(stale_days),
+      Request::Usage { budget_ms } => self.usage(budget_ms),
       Request::Shell { workspace } => self.shell(&workspace),
       Request::StartAgent {
         workspace,
@@ -1592,14 +1646,65 @@ impl Supervisor {
     };
     let live: Vec<String> =
       self.sched.lock().unwrap().runs.keys().cloned().collect();
+    let deadline = Instant::now() + SIZE_BUDGET;
     let workspaces = metas
       .into_iter()
-      .map(|m| self.details(m, files, &live))
+      .map(|m| self.details(m, files, &live, deadline))
       .collect();
     Ok(Reply::Inspected { workspaces })
   }
 
-  fn details(&self, meta: Meta, files: bool, live: &[String]) -> Details {
+  /// The size of a workspace's folder (see [`crate::sizes`]); none when
+  /// it has no folder any more.
+  fn size(
+    &self,
+    meta: &Meta,
+    live: bool,
+    deadline: Option<Instant>,
+  ) -> crate::sizes::Size {
+    let folder = self.ws().path(&meta.name).ok().filter(|p| p.is_dir());
+    match folder {
+      Some(f) if meta.state != State::Dropped => {
+        let stamp = meta.updated.or(meta.finished);
+        self.sizes.get(&meta.name, &f, stamp, live, deadline)
+      }
+      _ => crate::sizes::Size::default(),
+    }
+  }
+
+  /// Every workspace of the project with what it takes on disk, from the
+  /// records alone (no git).
+  fn usage(&self, budget_ms: u64) -> Result<Reply> {
+    let metas = {
+      let _guard = self.meta_lock.lock().unwrap();
+      self.ws().list_all()
+    };
+    let live: Vec<String> =
+      self.sched.lock().unwrap().runs.keys().cloned().collect();
+    let deadline = Instant::now() + Duration::from_millis(budget_ms.min(5000));
+    let workspaces = metas
+      .into_iter()
+      .map(|meta| {
+        let is_live = live.contains(&meta.name);
+        let size = self.size(&meta, is_live, Some(deadline));
+        Usage {
+          info: self.info(meta),
+          disk_bytes: size.bytes,
+          disk_pending: size.pending,
+          live: is_live,
+        }
+      })
+      .collect();
+    Ok(Reply::Usage { workspaces })
+  }
+
+  fn details(
+    &self,
+    meta: Meta,
+    files: bool,
+    live: &[String],
+    deadline: Instant,
+  ) -> Details {
     let ws = self.ws();
     let folder = ws.path(&meta.name).ok().filter(|p| p.is_dir());
     let gone = folder.is_none() || meta.state == State::Dropped;
@@ -1647,35 +1752,57 @@ impl Supervisor {
         .and_then(|(_, b)| b);
       repos.push(status);
     }
-    let disk_bytes = (!gone)
-      .then(|| folder.as_deref().map(workspace::disk_usage))
-      .flatten();
     let is_live = live.contains(&meta.name);
+    let size = if gone {
+      crate::sizes::Size::default()
+    } else {
+      self.size(&meta, is_live, Some(deadline))
+    };
     Details {
       info: self.info(meta),
       repo_status: repos,
-      disk_bytes,
+      disk_bytes: size.bytes,
       live: is_live,
+      disk_pending: size.pending,
     }
   }
 
   /// Drops every merged workspace (not one a helper works in) and forgets
-  /// the dropped ones.
-  fn prune(&self) -> Result<Reply> {
+  /// the dropped ones; with `stale_days`, also drops the finished ones
+  /// that were not merged and did not change for that long (the client
+  /// asked the user first).
+  fn prune(&self, stale_days: Option<u32>) -> Result<Reply> {
     let live: Vec<String> =
       self.sched.lock().unwrap().runs.keys().cloned().collect();
     let _guard = self.meta_lock.lock().unwrap();
     let (mut dropped, mut removed) = (Vec::new(), Vec::new());
-    for meta in self.ws().list_all() {
+    let mut freed = 0;
+    let now = chrono::Local::now();
+    for mut meta in self.ws().list_all() {
       if live.contains(&meta.name) {
         continue;
       }
+      let stale =
+        stale_days.is_some_and(|days| workspace::is_stale(&meta, days, now));
       match meta.state {
+        _ if stale => {
+          let folder = self.ws().path(&meta.name)?;
+          if folder.is_dir() {
+            freed += self.freed(&meta.name, &folder);
+            self.ws().delete(&meta.name)?;
+          }
+          self.sizes.forget(&meta.name);
+          meta.state = State::Dropped;
+          self.ws().save(&meta)?;
+          dropped.push(meta.name.clone());
+        }
         State::Merged => {
           let folder = self.ws().path(&meta.name)?;
           if folder.is_dir() {
+            freed += self.freed(&meta.name, &folder);
             self.ws().delete(&meta.name)?;
           }
+          self.sizes.forget(&meta.name);
           dropped.push(meta.name.clone());
           self.ws().registry().remove(&meta.name)?;
           removed.push(meta.name.clone());
@@ -1690,7 +1817,20 @@ impl Supervisor {
         self.short_names.lock().unwrap().remove(s);
       }
     }
-    Ok(Reply::Pruned { dropped, removed })
+    Ok(Reply::Pruned {
+      dropped,
+      removed,
+      freed,
+    })
+  }
+
+  /// What a folder about to be deleted takes: the size known, else
+  /// measured now.
+  fn freed(&self, name: &str, folder: &Path) -> u64 {
+    self
+      .sizes
+      .last(name)
+      .unwrap_or_else(|| workspace::disk_usage(folder))
   }
 
   /// The user's shell in a workspace folder, on the user's terminal;
@@ -1813,6 +1953,7 @@ impl Supervisor {
     let meta = self.finished_meta(name, "looking at its changes")?;
     let diff = self.ws().diff(&meta)?;
     let blocking = self.ws().blocking(&meta)?;
+    let uncommitted = self.ws().uncommitted(&meta)?;
     let into_repos = self.ws().into_branches(&meta);
     let into = if meta.multi() {
       into_repos.first().and_then(|(_, b)| b.clone())
@@ -1824,6 +1965,7 @@ impl Supervisor {
       diff,
       into,
       blocking,
+      uncommitted,
       task: meta.task.clone(),
       model: meta.model.clone(),
       into_repos,
@@ -1882,7 +2024,10 @@ impl Supervisor {
     if meta.state == State::Dropped {
       bail!("`{name}` was dropped already");
     }
+    let folder = self.ws().path(name)?;
+    let freed = folder.is_dir().then(|| self.freed(name, &folder));
     self.ws().delete(name)?;
+    self.sizes.forget(name);
     let _guard = self.meta_lock.lock().unwrap();
     if meta.state == State::Created {
       // Never started (a failed spawn): nothing worth remembering.
@@ -1896,6 +2041,7 @@ impl Supervisor {
     }
     Ok(Reply::Deleted {
       workspace: name.to_string(),
+      freed,
     })
   }
 
@@ -3065,7 +3211,11 @@ mod tests {
         workspace: None,
         files: true,
       },
-      Request::Prune,
+      Request::Prune { stale_days: None },
+      Request::Prune {
+        stale_days: Some(14),
+      },
+      Request::Usage { budget_ms: 150 },
       Request::Shell {
         workspace: "p-fix".into(),
       },
@@ -3152,6 +3302,11 @@ mod tests {
     assert_eq!(
       serde_json::from_str::<Request>(line).unwrap(),
       Request::Status { workspace: None }
+    );
+    // A prune from an older parent (no fields) is the plain prune.
+    assert_eq!(
+      serde_json::from_str::<Request>(r#"{"op":"prune"}"#).unwrap(),
+      Request::Prune { stale_days: None }
     );
   }
 

@@ -107,7 +107,7 @@ Each tab is a list. Up and Down (or `j` and `k`, or the wheel), PgUp, PgDn, Home
 |---|---|---|
 | Agents (Alt+2) | the session's helpers: state, what they do or ask, their task, changed files, time | Enter or `w` watch (the helper's view), `m` message (typed below the list, sent as `helpers/send`), `a` answer its question, `c` cancel, `M` merge, `d` drop, `r` rename |
 | Memory (Alt+3) | the knowledge layers (the agent's notes, the workspace, the project, global, helpers' notes) with their facts; Enter lists a layer's facts, Enter on a fact shows it in full | Enter read, Tab and Shift+Tab the next and the previous layer, `/` search (by words, meaning or file name), `e` change the one-line description, `x` forget, `t` mark a reminder done or open again, `g` look again, Esc back a step |
-| Workspaces (Alt+4) | every helper workspace of the project, newest first: state, commits ahead and behind, changed files, its task | Enter or `w` watch (a helper at work), `M` merge, `u` resume with a new message, `r` rename, `d` drop, `g` look again |
+| Workspaces (Alt+4) | every helper workspace of the project, newest first: state (`stale` for a finished one never merged and unchanged for `stale_days`), size on disk (`…` while it is measured), age, commits ahead and behind, changed files, its task; the title has the total and how many are stale | Enter or `w` watch (a helper at work), `M` merge, `u` resume with a new message, `r` rename, `d` drop, `p` prune (delete the merged ones), `P` prune stale (delete the stale ones, unmerged work included), `g` look again; the last three ask first |
 | Tasks (Alt+5) | the model's task list | Enter or `w` watches the helper working on that step |
 | Board (Alt+6) | the team board, newest first | Enter reads an entry, `k` keeps it as a note in the project's memory, `g` look again |
 | Files (Alt+7) | the files each question changed, newest first | Enter shows the file's diff (against the last commit, by git), `u` undo (`/undo`), `r` rewind (`/rewind`), `g` look again |
@@ -393,7 +393,8 @@ Ctrl+C while a command runs stops it, and the answer with it. A command the mode
 | `/board [KIND\|WORDS\|keep ID…]` | the team board: all, one kind, a search, or keep entries as project notes |
 | `/agents` | all helper workspaces of the project, also from earlier sessions |
 | `/orchestrate [on\|off]` | whether the model plans and hands the work to helpers (the orchestrator) or does most of it itself, for this session |
-| `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |
+| `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age, and the total in its title; Enter on one to watch, merge, resume, rename, open, drop it; `prune` and `prune stale` at the end (see [workspaces.md](workspaces.md)) |
+| `/prune [stale]` | delete the merged workspaces; `stale`: the stale ones (finished, never merged, unchanged for `stale_days`), listed first; asks once |
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 

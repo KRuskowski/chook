@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "CommandNetwork": {
+      "description": "The network of the model's commands, from none to all of it.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No network for any command (`[run] network = \"none\"` with an empty\n`network_commands`).",
+          "type": "string"
+        },
+        {
+          "const": "listed",
+          "description": "No network, except HTTPS for the commands of `network_commands`.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "HTTPS and DNS for every command (`network = \"provider\"`).",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "Not restricted (`network = \"any\"`).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Params of `sandbox/set`: what to change, the rest stays.",
+  "properties": {
+    "network": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandNetwork"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The commands' network."
+    },
+    "network_commands": {
+      "description": "The commands that get HTTPS with the network off (globs like `run`\nrules, e.g. `npm install*`).",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "protect_git": {
+      "description": "Keep the hooks and settings of `.git` read only for commands.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "title": "SandboxSetParams",
+  "type": "object"
+}

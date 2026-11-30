@@ -798,7 +798,7 @@ impl App {
   }
 
   /// A `chook config` change.
-  fn config_set(
+  pub(super) fn config_set(
     &mut self,
     field: &str,
     changes: Vec<(String, Option<String>)>,

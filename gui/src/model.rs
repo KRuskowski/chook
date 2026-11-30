@@ -22,6 +22,7 @@ mod documents;
 mod instructions;
 mod memory;
 mod rewind;
+mod sandbox;
 mod slash;
 
 pub use context::{ContextView, compacted_line, meter, short};
@@ -31,6 +32,9 @@ pub use instructions::{
 };
 pub use memory::{MemoryEdit, MemoryMode, MemoryView, fact_ref};
 pub use rewind::{CheckpointsFor, RewindView};
+pub use sandbox::{
+  NETWORKS, SandboxRow, SandboxView, network_name, parse_network,
+};
 pub use slash::{APP_COMMANDS, Slash, SlashItem, app_action};
 
 /// What the reader threads deliver.
@@ -279,6 +283,8 @@ pub enum Dialog {
   /// Going back to before a question: its files, the conversation or
   /// both (see `rewind.rs`).
   Rewind(Box<RewindView>),
+  /// What holds the session in, with its controls (see `sandbox.rs`).
+  Sandbox(Box<SandboxView>),
 }
 
 /// The session's team board, kept up to date by `board_posted`.
@@ -331,6 +337,9 @@ pub enum WorkspaceStage {
   List,
   ConfirmDrop(String),
   ConfirmPrune,
+  /// Delete the stale workspaces (finished, never merged, unchanged for
+  /// a while), their unmerged work included.
+  ConfirmPruneStale,
   /// A new short name for the workspace (the app's text field).
   Rename(String),
   /// The next message for a finished helper (the app's text field).
@@ -430,6 +439,8 @@ enum Pending {
   Checkpoints(CheckpointsFor),
   /// `session/rewind`; true for a dry run.
   Rewind(bool),
+  /// `sandbox/set`.
+  Sandbox,
   Plain,
 }
 
@@ -551,6 +562,9 @@ pub struct Model {
   pub restart: Option<(FolderChange, p::FoldersChanged)>,
   /// A change of folders is on its way.
   pub folders_busy: bool,
+  /// A change of the sandbox needs chook to start again: the value for
+  /// `CHOOK_RESTART`, for the app.
+  pub sandbox_restart: Option<String>,
   /// `session/new` or `session/resume` was sent: the next
   /// `session_started` replaces the transcript.
   switching: bool,
@@ -590,6 +604,7 @@ impl Model {
       composer_refill: None,
       restart: None,
       folders_busy: false,
+      sandbox_restart: None,
       files_refill: Vec::new(),
       last_files: Vec::new(),
       notices: Vec::new(),
@@ -1034,6 +1049,7 @@ impl Model {
           Err(e) => self.notice(NoticeKind::Error, format!("folders: {e}")),
         }
       }
+      Pending::Sandbox => sandbox::answered(self, result),
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -1067,6 +1083,7 @@ impl Model {
         self.folders_busy = false;
         self.notice(NoticeKind::Warning, message);
       }
+      Pending::Sandbox => sandbox::failed(self, message),
       Pending::InstructionsList
       | Pending::InstructionsRead(_)
       | Pending::InstructionsWrite(..) => {
@@ -2725,6 +2742,28 @@ impl Model {
     true
   }
 
+  /// The stale workspaces of the list: finished, never merged, unchanged
+  /// for the project's `stale_days`.
+  pub fn stale_workspaces(&self) -> Vec<&WorkspaceInfo> {
+    let Some(list) = &self.workspaces.list else {
+      return Vec::new();
+    };
+    list
+      .workspaces
+      .iter()
+      .filter(|w| w.stale && !w.live)
+      .collect()
+  }
+
+  /// Some workspace sizes are still being measured.
+  pub fn workspaces_measuring(&self) -> bool {
+    self
+      .workspaces
+      .list
+      .as_ref()
+      .is_some_and(|l| l.disk_pending)
+  }
+
   /// Asks for the workspaces again (the sidebar lists them).
   pub fn open_workspaces(&mut self) {
     if self.ready() {
@@ -2845,6 +2884,11 @@ impl Model {
       WorkspaceStage::ConfirmPrune => self.request(
         method::WORKSPACES_PRUNE,
         Value::Null,
+        Pending::WorkspacePruned,
+      ),
+      WorkspaceStage::ConfirmPruneStale => self.request(
+        method::WORKSPACES_PRUNE,
+        json!({"stale": true}),
         Pending::WorkspacePruned,
       ),
       WorkspaceStage::Rename(name) => {

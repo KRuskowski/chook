@@ -224,6 +224,9 @@ pub struct SessionFolders {
   pub restarted: bool,
   /// The mode the session had before a restart: it keeps it.
   pub mode: Option<chook_core::permissions::Mode>,
+  /// What the session changed of its commands' sandbox before a
+  /// restart: it keeps it too.
+  pub run: Option<chook_core::run::SessionRun>,
 }
 
 /// The folders of the session the command line asks for: a restart's,
@@ -236,6 +239,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
     .as_ref()
     .and_then(|r| r.mode.as_deref())
     .and_then(|m| crate::settings::parse_mode(m).ok());
+  let run = restart.as_ref().and_then(|r| r.run.clone());
   if let Some(r) = &restart
     && let Some(folders) = r.checked(&guard)?
   {
@@ -249,6 +253,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
       resume: r.resume.clone(),
       restarted: true,
       mode,
+      run,
     });
   }
   let (resume, restarted) = match restart {
@@ -283,6 +288,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
     resume,
     restarted,
     mode,
+    run,
   })
 }
 
