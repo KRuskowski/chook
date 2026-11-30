@@ -1561,14 +1561,15 @@ fn indexing(m: &Model, theme: &Theme) -> Option<Widget> {
   )
 }
 
-/// Most custom commands the list above the composer shows.
+/// Most commands the list above the composer shows.
 const SLASH_ROWS: usize = 8;
 
-/// The custom commands that fit the `/name` being typed in the
-/// composer, with their argument hints and descriptions: a click (or
-/// Tab, ↑↓ to choose) puts one in the composer.
+/// The commands that fit the `/name` being typed in the composer (the
+/// built-in ones the app runs, and the custom ones), with their
+/// arguments and descriptions: a click (or Tab or Enter, ↑↓ to choose)
+/// runs a built-in one or puts a custom one in the composer.
 fn slash_list(app: &App) -> Option<Widget> {
-  if app.model.tab != Tab::Main {
+  if app.model.tab != Tab::Main || !app.slash_open() {
     return None;
   }
   let found = app.model.slash_matches(&app.composer);
@@ -1583,21 +1584,19 @@ fn slash_list(app: &App) -> Option<Widget> {
   let mut rows = vec![
     Rich::new()
       .icon(Icon::WandSparkles, pal().khaki)
-      .bold("Custom commands", c.text)
-      .add("   Tab puts it in · ↑↓ choose", c.text_disabled)
+      .bold("Commands", c.text)
+      .add(
+        "   Tab or Enter takes it · ↑↓ choose · Esc closes",
+        c.text_disabled,
+      )
       .label(12.0),
   ];
   let start = selected.saturating_sub(SLASH_ROWS - 1);
   for (i, cmd) in found.iter().enumerate().skip(start).take(SLASH_ROWS) {
     let name = format!("/{}", cmd.name);
-    let hint = cmd.argument_hint.clone().unwrap_or_default();
-    let what = cmd.description.clone().unwrap_or_default();
-    let origin = match cmd.origin.as_str() {
-      "user" => "yours",
-      "claude-user" => "yours (Claude Code)",
-      "claude-project" => "project (Claude Code)",
-      _ => "project",
-    };
+    let hint = cmd.hint.clone();
+    let what = cmd.about.clone();
+    let origin = cmd.origin;
     let name_w = width * 0.26;
     let hint_w = width * 0.16;
     let action = format!("slash:{}", cmd.name);

@@ -22,6 +22,7 @@ mod documents;
 mod instructions;
 mod memory;
 mod rewind;
+mod slash;
 
 pub use context::{ContextView, compacted_line, meter, short};
 pub use documents::{DocumentsView, Indexing, extent, scope_label};
@@ -30,6 +31,7 @@ pub use instructions::{
 };
 pub use memory::{MemoryEdit, MemoryMode, MemoryView, fact_ref};
 pub use rewind::{CheckpointsFor, RewindView};
+pub use slash::{APP_COMMANDS, Slash, SlashItem, app_action};
 
 /// What the reader threads deliver.
 #[derive(Debug, Clone, PartialEq)]
@@ -542,6 +544,8 @@ pub struct Model {
   pub hooks: Vec<p::HookInfo>,
   /// `custom_commands/list` was sent.
   custom_asked: bool,
+  /// Its answer came (or its error): an unknown `/name` is unknown.
+  custom_loaded: bool,
   /// The engine accepted a change of folders: the app starts it again
   /// with the restart (see docs/protocol.md#folders).
   pub restart: Option<(FolderChange, p::FoldersChanged)>,
@@ -604,6 +608,7 @@ impl Model {
       custom: Vec::new(),
       hooks: Vec::new(),
       custom_asked: false,
+      custom_loaded: false,
       switching: false,
       history_for: None,
       waiting: HashMap::new(),
@@ -767,6 +772,9 @@ impl Model {
       return;
     };
     self.waiting.remove(&id);
+    if matches!(pending, Pending::CustomCommands) {
+      self.custom_loaded = true;
+    }
     if let Some(e) = r.error {
       self.failed(pending, e.message);
       return;
@@ -1123,23 +1131,6 @@ impl Model {
       Value::Null,
       Pending::CustomCommands,
     );
-  }
-
-  /// The custom commands whose name starts with what the composer holds
-  /// (`/re` lists `/review`), while the name is typed: none once a space
-  /// follows it, and none for `//`.
-  pub fn slash_matches(&self, composer: &str) -> Vec<&p::CustomCommandInfo> {
-    let Some(typed) = composer.strip_prefix('/') else {
-      return Vec::new();
-    };
-    if typed.starts_with('/') || typed.contains(char::is_whitespace) {
-      return Vec::new();
-    }
-    self
-      .custom
-      .iter()
-      .filter(|c| c.name.starts_with(typed))
-      .collect()
   }
 
   /// `/name arguments` of a custom command, when `text` is one.
@@ -1768,6 +1759,16 @@ impl Model {
     if (text.trim().is_empty() && files.is_empty()) || !self.ready() {
       return false;
     }
+    // A slash command is never sent as a message by mistake.
+    let text = match self.slash(&text) {
+      Slash::Send(text) => text,
+      // The app runs these before it gets here.
+      Slash::App(_) => return false,
+      Slash::Refuse(why) => {
+        self.refuse(why);
+        return false;
+      }
+    };
     if !files.is_empty() && self.tab != Tab::Main {
       self.notice(
         NoticeKind::Warning,
@@ -4323,7 +4324,8 @@ mod tests {
     let names = |c: &str| -> Vec<String> {
       m.slash_matches(c).iter().map(|c| c.name.clone()).collect()
     };
-    assert_eq!(names("/re"), ["review", "release-notes"]);
+    // The built-in ones the app runs come first, from the catalogue.
+    assert_eq!(names("/re"), ["resume", "review", "release-notes"]);
     assert_eq!(names("/rev"), ["review"]);
     assert!(names("/review src").is_empty(), "the name is typed");
     assert!(names("//re").is_empty());
@@ -4336,9 +4338,42 @@ mod tests {
       out[0].params["command"],
       json!({"name": "review", "arguments": "src/a.rs tests"})
     );
-    assert!(m.submit("/unknown thing"));
+    // An unknown command is never sent to the model.
+    assert!(!m.submit("/unknown thing"));
+    assert!(m.take_outbox().is_empty());
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("unknown command /unknown"), "{why}");
+    // A built-in one the app has no view for neither.
+    assert!(!m.submit("/compact"));
+    assert!(m.take_outbox().is_empty());
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("/compact works in the terminal chat"), "{why}");
+    // A typo is answered with the closest commands.
+    assert!(!m.submit("/usge"));
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("Did you mean /usage?"), "{why}");
+    // `//text` and a leading space send text that starts with a slash.
+    assert!(m.submit("//usage of the word"));
     let out = m.take_outbox();
-    assert!(out[0].params.get("command").is_none());
+    assert_eq!(out[0].params["text"], json!("/usage of the word"));
+    assert!(m.submit(" /usage"));
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["text"], json!(" /usage"));
+  }
+
+  #[test]
+  fn slash_commands_wait_for_the_custom_list_before_refusing() {
+    let mut m = ready(false);
+    m.take_outbox();
+    assert!(!m.submit("/review a.rs"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::CUSTOM_COMMANDS_LIST]);
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("press Enter again"), "{why}");
+    // Built-in commands are known without it.
+    assert_eq!(m.slash("/cost"), Slash::App("usage"));
+    assert_eq!(m.slash("/new"), Slash::App("new"));
+    assert_eq!(m.slash("hello"), Slash::Send("hello".into()));
   }
 
   #[test]

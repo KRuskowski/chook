@@ -1215,7 +1215,10 @@ impl Engine {
       stored.title = Some(name.clone());
       stored.clone()
     };
-    self.shared.sink.emit(Event::StatusChanged(Box::new(status)));
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
     let live = self.live();
     Either::Right(ready(Ok(SessionInfo {
       id: live.conv.id.clone(),
