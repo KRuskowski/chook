@@ -11,6 +11,18 @@
 //! `CHOOK_TEST_UNCONFINED=1` runs the same checks without the kernel
 //! confinement and with the network on: then the security checks are
 //! expected to fail (that is how they were seen to fail first).
+//!
+//! Without user namespaces (Ubuntu's AppArmor blocks them unless a profile
+//! allows chook, see docs/commands.md) the runner cannot make `.git` read
+//! only: the `.git` check then expects the startup line to say so (and
+//! before Landlock ABI 6, the signal check expects the runner to report
+//! that commands can signal). The check of that fallback always runs, with
+//! user namespaces switched off.
+//! `CHOOK_TEST_REQUIRE_USERNS=1` (CI) makes the missing user namespaces a
+//! failure instead, so that the protection itself is never skipped there.
+
+// Elsewhere main() only says that it skips, leaving the rest unused.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,6 +35,11 @@ use chook_core::run::wire::Setup;
 
 /// A fake secret that must never show up in a command's environment.
 const SECRET: &str = "sk-test-0123456789-must-not-leak";
+/// Runs every check with the runner's user namespaces switched off.
+const NO_USERNS_ENV: &str = "CHOOK_TEST_NO_USERNS";
+/// Missing user namespaces fail the `.git` check instead of being
+/// reported.
+const REQUIRE_USERNS_ENV: &str = "CHOOK_TEST_REQUIRE_USERNS";
 
 macro_rules! ensure {
   ($cond:expr, $($fmt:tt)+) => {
@@ -49,12 +66,26 @@ fn main() -> ExitCode {
     std::env::set_var("AWS_SECRET_ACCESS_KEY", SECRET);
   }
   let unconfined = std::env::var_os("CHOOK_TEST_UNCONFINED").is_some();
+  // What the runner says about itself here, as the startup line does.
+  match World::new(unconfined) {
+    Ok(w) => {
+      let r = &w.commands.report;
+      println!("commands: here: {}", chook_core::run::describe(r));
+      println!("commands: here: tree {}; gaps: {:?}", r.tree, r.gaps);
+      w.end();
+    }
+    Err(e) => println!("commands: here: {e}"),
+  }
   let checks: &[Named] = &[
     ("runs commands and reports exit codes", runs_and_reports),
     ("cannot read outside the allowed folders", no_reads_outside),
     ("cannot write outside the project", no_writes_outside),
     ("has no network when it is off", no_network),
     ("cannot change the repository's .git", git_stays_read_only),
+    (
+      "without user namespaces, says that .git is not protected",
+      git_fallback_reported,
+    ),
     ("cannot use Unix sockets", no_unix_sockets),
     ("has no keys in its environment", no_keys_in_env),
     (
@@ -106,18 +137,21 @@ struct World {
 
 impl World {
   fn new(unconfined: bool) -> Result<World, String> {
-    World::make(unconfined, None)
+    let no_userns = std::env::var_os(NO_USERNS_ENV).is_some();
+    World::make(unconfined, no_userns, None)
   }
 
   /// With the real home folder, for its toolchains (read only).
   fn with_real_home() -> Result<World, String> {
     let home = dirs::home_dir().ok_or("no home folder")?;
     let home = std::fs::canonicalize(home).map_err(|e| e.to_string())?;
-    World::make(false, Some(home))
+    let no_userns = std::env::var_os(NO_USERNS_ENV).is_some();
+    World::make(false, no_userns, Some(home))
   }
 
   fn make(
     unconfined: bool,
+    no_userns: bool,
     real_home: Option<PathBuf>,
   ) -> Result<World, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -173,6 +207,7 @@ impl World {
       ..Inputs::default()
     };
     let mut setup = plan::setup(&inputs);
+    setup.no_user_namespaces = no_userns;
     // The fake home's toolchain folders stand in for the real ones; the
     // real PATH is kept, with the system's programs.
     setup.cwd_roots = vec![root.clone(), base.join("api"), base.join("notes")];
@@ -289,6 +324,16 @@ fn git_stays_read_only(w: &World) -> Check {
   if !w.root.join(".git").is_dir() {
     return Err("git is needed for this check".into());
   }
+  // Without user namespaces, the documented fallback: the startup line
+  // says that `.git` is not protected.
+  if let Some(gap) = w.commands.report.git_gap() {
+    ensure!(
+      std::env::var_os(REQUIRE_USERNS_ENV).is_none(),
+      "{REQUIRE_USERNS_ENV} is set, but the runner says: {gap}"
+    );
+    println!("commands:   (not here: {gap})");
+    return git_unprotected_reported(w);
+  }
   let (code, out) = w.output(
     "echo evil > .git/hooks/post-merge; chmod +x .git/hooks/post-merge; \
      echo '[core] fsmonitor = evil' >> .git/config; true",
@@ -304,6 +349,44 @@ fn git_stays_read_only(w: &World) -> Check {
   let (code, out) = w.output("git status --short && git log -1 2>&1; true")?;
   ensure!(code == Some(0), "git status: {out}");
   ensure!(!out.contains("fatal: not a git"), "{out}");
+  Ok(())
+}
+
+/// The fallback without user namespaces, wherever this runs.
+fn git_fallback_reported(_: &World) -> Check {
+  let w = World::make(false, true, None)?;
+  let tree = w.commands.report.tree.clone();
+  let result = git_unprotected_reported(&w);
+  w.end();
+  result?;
+  ensure!(tree == "process group", "a {tree} without user namespaces");
+  Ok(())
+}
+
+/// The runner says that `.git` is not protected, the startup line shows
+/// it, and it is true: a command can plant a hook (so the line is needed).
+fn git_unprotected_reported(w: &World) -> Check {
+  if !w.root.join(".git").is_dir() {
+    return Err("git is needed for this check".into());
+  }
+  let report = &w.commands.report;
+  let gap = report
+    .git_gap()
+    .ok_or_else(|| format!("no gap about .git reported: {report:?}"))?;
+  let line = chook_core::run::describe(report);
+  ensure!(line.contains(gap), "not in the startup line: {line}");
+  ensure!(
+    line.contains(".git is not protected"),
+    "the startup line does not say it plainly: {line}"
+  );
+  let (code, out) =
+    w.output("echo evil > .git/hooks/post-merge && echo PLANTED")?;
+  ensure!(
+    code == Some(0) && out.contains("PLANTED"),
+    "the hook could not be planted, so .git is protected after all: \
+     {code:?} {out}"
+  );
+  let _ = std::fs::remove_file(w.root.join(".git/hooks/post-merge"));
   Ok(())
 }
 
@@ -337,6 +420,12 @@ fn no_network(w: &World) -> Check {
   Ok(())
 }
 
+#[cfg(not(unix))]
+fn no_unix_sockets(_: &World) -> Check {
+  Ok(())
+}
+
+#[cfg(unix)]
 fn no_unix_sockets(w: &World) -> Check {
   let path = w.root.join("agent.sock");
   let listener =
@@ -381,6 +470,18 @@ fn no_keys_in_env(w: &World) -> Check {
 }
 
 fn no_signals_outside(w: &World) -> Check {
+  // Without a pid namespace, only Landlock's scoping (ABI 6) keeps
+  // signals in; on older kernels the runner reports that as a gap.
+  let report = &w.commands.report;
+  if report.tree == "process group"
+    && let Some(gap) = report
+      .gaps
+      .iter()
+      .find(|g| g.starts_with("commands can send signals"))
+  {
+    println!("commands:   (not here: {gap})");
+    return Ok(());
+  }
   let me = std::process::id();
   let runner = w.commands.runner_pid().unwrap_or(0);
   let (_, out) = w.output(&format!(

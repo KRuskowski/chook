@@ -1,0 +1,20 @@
+# AppArmor profile for chook: allows nothing more than running unconfined,
+# and lets chook use user namespaces, which Ubuntu 23.10 and later refuse
+# to unprivileged programs without such a profile. chook's command runner
+# needs them to keep the repositories' .git read only for the model's
+# commands, and to end every process a command starts (docs/commands.md).
+#
+# The Debian package installs it as /etc/apparmor.d/chook. For chook
+# installed elsewhere (the tar.gz), change the path below to where chook
+# is, copy the file to /etc/apparmor.d/ and load it:
+#   sudo apparmor_parser -r /etc/apparmor.d/chook
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile chook /usr/bin/chook flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/chook>
+}

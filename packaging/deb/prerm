@@ -1,0 +1,19 @@
+#!/bin/sh
+#
+# Unloads and removes the AppArmor profile that postinst installed. In
+# prerm rather than postrm: a package with a postrm stays known to dpkg
+# after `apt remove` until it is purged.
+
+set -e
+
+profile=/etc/apparmor.d/chook
+
+if [ "$1" = "remove" ] && [ -e "${profile}" ]; then
+  if command -v apparmor_parser > /dev/null 2>&1 \
+    && aa-enabled --quiet 2> /dev/null; then
+    apparmor_parser --remove "${profile}" > /dev/null 2>&1 || true
+  fi
+  rm -f "${profile}" /var/cache/apparmor/*/chook
+fi
+
+exit 0
