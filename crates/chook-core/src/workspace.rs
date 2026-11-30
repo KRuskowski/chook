@@ -1163,8 +1163,11 @@ impl Workspaces {
   ) -> Result<()> {
     let clone = folder.join(&repo.name);
     let mut cmd = git_command(&self.dir, Trust::Workspace);
+    // No `--local`: a plain path already clones locally with hard links,
+    // and git copies the objects when hard links fail (another file
+    // system). `--local` would make that a fatal error instead.
     cmd
-      .args(["clone", "--local", "--quiet", "--no-checkout"])
+      .args(["clone", "--quiet", "--no-checkout"])
       .arg(&repo.path)
       .arg(&clone);
     let out = run(cmd)?;
@@ -2301,6 +2304,35 @@ mod tests {
       .unwrap_err()
       .to_string();
     assert!(err.contains("inside the project"), "{err}");
+  }
+
+  /// The workspaces folder often lives on another file system than the
+  /// project (data folder on `/`, projects on a separate disk). Hard
+  /// links cannot cross that, so the clone has to copy instead of
+  /// failing with "Invalid cross-device link".
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn create_works_when_workspaces_live_on_another_file_system() {
+    use std::os::unix::fs::MetadataExt;
+    let f = fixture();
+    let shm = Path::new("/dev/shm");
+    let Ok(other) = tempfile::tempdir_in(shm) else {
+      eprintln!("skipped: no /dev/shm");
+      return;
+    };
+    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    if dev(&f.ws.root) == dev(other.path()) {
+      eprintln!("skipped: /dev/shm is on the project's file system");
+      return;
+    }
+    let ws = Workspaces::open(&f.ws.root, &other.path().join("ws")).unwrap();
+    let meta = ws.create("Fix add in calc.py", Some("fix add")).unwrap();
+    let repo = ws.repo_path(&meta).unwrap();
+    assert!(repo.join("calc.py").is_file());
+    assert_eq!(
+      tgit(&repo, &["symbolic-ref", "--short", "HEAD"]),
+      "myproj-fix-add"
+    );
   }
 
   #[test]
