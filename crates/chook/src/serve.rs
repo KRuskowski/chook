@@ -549,7 +549,7 @@ fn ready(r: Result<Value, RpcError>) -> Reply {
 
 /// Runs a method. The engine command is issued right here, before the
 /// returned future is polled, so commands keep the order they came in.
-fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
+pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
   macro_rules! with_params {
     ($t:ty, |$p:ident| $body:expr) => {
       match params::<$t>(raw) {

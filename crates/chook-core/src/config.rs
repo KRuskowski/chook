@@ -165,6 +165,34 @@ pub enum FooterMode {
   Never,
 }
 
+/// How the interactive chat uses the terminal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiMode {
+  /// The whole window: tabs, a pane with its own scrollback, the mouse.
+  #[default]
+  #[serde(alias = "full-screen", alias = "full")]
+  Fullscreen,
+  /// Below the shell's output: the conversation goes into the
+  /// terminal's own scrollback.
+  Inline,
+}
+
+/// `[tui]` of the config file: the chat's look on a terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuiConfig {
+  /// `"fullscreen"` (default) or `"inline"`.
+  pub mode: Option<TuiMode>,
+  /// The side pane with the helpers, the task list and the memory is
+  /// open at the start (default false).
+  pub side: Option<bool>,
+  /// The bar with the keys at the bottom (default true).
+  pub hints: Option<bool>,
+  /// Frames around the panes (default true).
+  pub frames: Option<bool>,
+}
+
 /// Which network connections a locked session may open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -527,6 +555,9 @@ pub struct FileConfig {
   /// `[custom_commands]`: custom slash commands and skills (see
   /// docs/custom-commands.md).
   pub custom_commands: Option<CustomCommandsConfig>,
+  /// `[tui]`: full screen or inline, and the full screen's parts (see
+  /// docs/tui.md).
+  pub tui: Option<TuiConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1665,6 +1696,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # claude = true
 # claude_user = false
 # skills = true
+
+# The chat on a terminal (docs/tui.md): "fullscreen" takes the whole
+# window, with tabs, a pane with its own scrollback and the mouse;
+# "inline" stays below your shell's output (also: chook --inline).
+#
+# [tui]
+# mode = "fullscreen"
+# side = false
+# hints = true
+# frames = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
