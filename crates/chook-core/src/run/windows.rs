@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
-use super::wire::{NetSetup, Report, Setup};
+use super::wire::{GIT_GAP, NetSetup, Report, Setup};
 use crate::appcontainer;
 
 type Done = Box<dyn FnOnce(Option<i32>, Option<i32>) + Send>;
@@ -61,6 +61,9 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
     }
     (NetSetup::Any, true) => "network not restricted".to_string(),
   };
+  if let Some(gap) = git_gap(setup, inside) {
+    gaps.push(gap);
+  }
   let mechanism = match (inside, profile) {
     (true, Some(p)) => format!("AppContainer {p}"),
     (true, None) => "AppContainer".to_string(),
@@ -79,6 +82,22 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
       gaps,
     },
   ))
+}
+
+/// Why the repositories' `.git` are not read only for confined commands:
+/// an AppContainer is opened to the whole project folder, and an entry
+/// that denies part of it is ignored for the container (see
+/// `appcontainer`). So a command could leave a hook or a git setting
+/// there that git runs later outside the sandbox. None when no `.git` was
+/// to be protected, or when the commands are not confined (each one asks
+/// then).
+fn git_gap(setup: &Setup, inside: bool) -> Option<String> {
+  (inside && !setup.read_only_inside.is_empty()).then(|| {
+    format!(
+      "{GIT_GAP}: Windows cannot make it read only for commands (see \
+       \"What it does not cover\" in chook's docs/commands.md)"
+    )
+  })
 }
 
 /// The command line for `CreateProcessW`: `cmd.exe /d /s /c "<command>"`
@@ -173,6 +192,30 @@ mod tests {
     assert_eq!(
       line.to_string_lossy(),
       "C:\\Windows\\System32\\cmd.exe /d /s /c \"echo \"a b\" && dir\""
+    );
+  }
+
+  #[test]
+  fn the_startup_line_says_that_git_is_not_protected() {
+    let mut setup = Setup::default();
+    assert_eq!(git_gap(&setup, true), None, "no .git to protect");
+    setup.read_only_inside = vec!["C:\\p\\.git".into()];
+    // Not confined: each command asks anyway.
+    assert_eq!(git_gap(&setup, false), None);
+    let report = Report {
+      confined: true,
+      mechanism: "AppContainer".into(),
+      network: "no network".into(),
+      gaps: git_gap(&setup, true).into_iter().collect(),
+      ..Report::default()
+    };
+    let line = super::super::describe(&report);
+    assert!(
+      line.starts_with(
+        "commands: AppContainer, no network, .git is not protected: \
+         Windows cannot make it read only"
+      ),
+      "{line}"
     );
   }
 }

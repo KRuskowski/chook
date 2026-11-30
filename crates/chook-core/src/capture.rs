@@ -13,7 +13,9 @@
 //!   `maim` (`-s` for an area) on X11, when installed.
 //! - **Windows**: the system's snipping overlay (`ms-screenclip:`), which
 //!   puts the snip on the clipboard; chook waits for the clipboard to
-//!   change and takes the image from it.
+//!   change and takes the image from it. Only on the desktop the user
+//!   sees: from a remote shell or a service the overlay would open where
+//!   nobody can answer it.
 //! - **macOS**: `screencapture -i` (area) or `screencapture`.
 //!
 //! When none of these is there, the error says so.
@@ -96,7 +98,28 @@ fn platform(area: bool) -> Result<Shot> {
 
 #[cfg(windows)]
 fn platform(_area: bool) -> Result<Shot> {
+  if !has_desktop() {
+    anyhow::bail!(
+      "no way to take a screenshot here: this session has no desktop the \
+       user sees (a remote shell or a service)"
+    );
+  }
   windows::snip(WAIT)
+}
+
+/// Whether this process runs on the desktop the user sees, where a
+/// screenshot can be taken: on Windows its window station is the visible
+/// one (not under ssh or as a service); elsewhere always true (Linux and
+/// macOS find out by trying).
+pub fn has_desktop() -> bool {
+  #[cfg(windows)]
+  {
+    windows::visible_window_station()
+  }
+  #[cfg(not(windows))]
+  {
+    true
+  }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -319,6 +342,35 @@ mod windows {
   #[link(name = "user32")]
   unsafe extern "system" {
     fn GetClipboardSequenceNumber() -> u32;
+  }
+
+  /// Whether this process's window station is the interactive one.
+  pub fn visible_window_station() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+      GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS,
+      USEROBJECTFLAGS,
+    };
+    // USEROBJECTFLAGS.dwFlags of the interactive window station (winuser.h;
+    // windows-sys has it under UI_WindowsAndMessaging).
+    const WSF_VISIBLE: u32 = 1;
+    let mut flags = USEROBJECTFLAGS {
+      fInherit: 0,
+      fReserved: 0,
+      dwFlags: 0,
+    };
+    let mut needed = 0u32;
+    // SAFETY: the pseudo handle needs no closing; `flags` is as large as
+    // the length passed.
+    let ok = unsafe {
+      GetUserObjectInformationW(
+        GetProcessWindowStation(),
+        UOI_FLAGS,
+        (&raw mut flags).cast(),
+        std::mem::size_of::<USEROBJECTFLAGS>() as u32,
+        &mut needed,
+      )
+    };
+    ok != 0 && flags.dwFlags & WSF_VISIBLE != 0
   }
 
   /// The snipping overlay; the snip comes back on the clipboard.

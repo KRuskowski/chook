@@ -490,6 +490,8 @@ fn repo(dir: &Path, file: &str, text: &str) {
   tgit(dir, &["config", "user.name", "Test Person"]);
   tgit(dir, &["config", "user.email", "test@example.com"]);
   tgit(dir, &["config", "commit.gpgsign", "false"]);
+  // Line endings as written, whatever the system git config says.
+  tgit(dir, &["config", "core.autocrlf", "false"]);
   std::fs::write(dir.join(file), text).unwrap();
   tgit(dir, &["add", "-A"]);
   tgit(dir, &["commit", "-q", "-m", "initial"]);
@@ -503,7 +505,9 @@ fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {
     .prefix("chook-workspaces-")
     .tempdir()
     .unwrap();
-  let home = std::fs::canonicalize(tmp.path()).unwrap();
+  // Not std's form: on Windows that is `\\?\C:\...`, which is not the
+  // form chook shows (and so never shown as `~`).
+  let home = chook_core::paths::canonical(tmp.path()).unwrap();
   let shop = home.join("shop");
   repo(&shop.join("api"), "lib.rs", API_BEFORE);
   repo(&shop.join("web"), "index.html", WEB_BEFORE);

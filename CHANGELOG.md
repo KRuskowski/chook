@@ -111,6 +111,10 @@
 - The app's own settings file, `chook-gui/settings.toml` in your settings folder, holds the tab bar setting (`tabs = "auto"`, `"always"` or `"never"`) and the sidebar's state and width.
 
 - The desktop app now also runs on Linux computers with an ARM64 processor, such as a Raspberry Pi with a 64-bit system or an ARM laptop: the ARM64 AppImage includes it, and there is a Debian and Ubuntu package for it (`chook-gui_<version>-1_arm64.deb`), also in chook's apt repository.
+- On Windows, the line at the start now says when the model's commands could change your repositories' `.git` folder (`.git is not protected`), as it already did on Linux systems where chook cannot prevent that. Windows cannot make that folder read only for the commands, so a command could leave a git hook there that runs later outside the sandbox; look at `.git/hooks` and `.git/config` after work you did not watch.
+- On Windows, `~` in chook's settings and project files now means the same home folder that Windows uses for your programs' settings (`%USERPROFILE%`). On almost every computer that is the folder it was before; where `USERPROFILE` points somewhere else, chook used to look for your files in two different places.
+- On Windows, asking for a screenshot from a remote shell (such as ssh) now says right away that there is no desktop to take it from, instead of waiting three minutes for a snipping tool nobody can see.
+- On Windows, a path that goes through a file as if it were a folder (`notes.txt/more`) now gets the message that a part of the path is a file, as on Linux, instead of "does not exist".
 
 ## 0.1.0
 

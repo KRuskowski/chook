@@ -704,7 +704,7 @@ impl Summary {
     let Some(root) = &self.root else {
       return String::new();
     };
-    match dirs::home_dir().and_then(|h| {
+    match crate::paths::home_dir().and_then(|h| {
       Path::new(root)
         .strip_prefix(&h)
         .ok()
@@ -1410,7 +1410,7 @@ mod tests {
     s.root = None;
     s.messages = 4;
     assert_eq!(s.details(now), "2 h ago · gemini · work · 4 messages");
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = crate::paths::home_dir() {
       s.root = Some(home.join("proj").display().to_string());
       let sep = std::path::MAIN_SEPARATOR;
       assert_eq!(s.folder(), format!("~{sep}proj"));

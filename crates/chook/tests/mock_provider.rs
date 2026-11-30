@@ -232,8 +232,8 @@ impl Sandbox {
   }
 
   /// Like `run`, in `dir` and without a controlling terminal (a new
-  /// session on Unix), so chook cannot ask for approval even when the
-  /// tests run in a terminal.
+  /// session on Unix, no console on Windows), so chook cannot ask for
+  /// approval even when the tests run in a terminal.
   fn run_detached(
     &self,
     dir: &Path,
@@ -252,6 +252,13 @@ impl Sandbox {
           Ok(())
         });
       }
+    }
+    // Windows: no console, which chook would ask on (CONIN$) and wait.
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      const DETACHED_PROCESS: u32 = 0x0000_0008;
+      cmd.creation_flags(DETACHED_PROCESS);
     }
     cmd.output().expect("run chook")
   }
@@ -280,6 +287,10 @@ impl Sandbox {
       .env("XDG_DATA_HOME", self.dir.join("xdg-data"))
       .env("CHOOK_CONFIG", self.config())
       .env("NO_COLOR", "1");
+    // Windows finds its data folder through the shell, not APPDATA: name
+    // it, where the tests look for it elsewhere.
+    #[cfg(windows)]
+    cmd.env("CHOOK_DATA_DIR", self.dir.join("xdg-data").join("chook"));
     for (k, v) in env {
       cmd.env(k, v);
     }
@@ -868,8 +879,16 @@ fn commands_run_as_the_rules_say_and_are_audited() {
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 2, "{reqs:#?}");
   let ok = tool_result(&reqs[1], "c_ok");
-  assert!(ok.contains("hello-from-a-command"), "{ok}");
-  assert!(ok.contains("exit 0"), "{ok}");
+  // On Windows the provider on this computer keeps the session out of its
+  // AppContainer, and commands that are not confined always ask: so
+  // nobody can allow even the allowed one here.
+  let unconfined = cfg!(windows);
+  if unconfined {
+    assert!(ok.contains("Not run"), "{ok}");
+  } else {
+    assert!(ok.contains("hello-from-a-command"), "{ok}");
+    assert!(ok.contains("exit 0"), "{ok}");
+  }
   let denied = tool_result(&reqs[1], "c_deny");
   assert!(denied.contains("deny run:git push*"), "{denied}");
   // Nobody can be asked here.
@@ -887,8 +906,12 @@ fn commands_run_as_the_rules_say_and_are_audited() {
     .collect();
   assert_eq!(commands.len(), 3, "{audit:#?}");
   assert_eq!(commands[0]["command"], "echo hello-from-a-command");
-  assert_eq!(commands[0]["exit"], 0);
-  assert_eq!(commands[0]["rule"], "allow run:echo*");
+  if unconfined {
+    assert_eq!(commands[0]["outcome"], "denied", "{audit:#?}");
+  } else {
+    assert_eq!(commands[0]["exit"], 0);
+    assert_eq!(commands[0]["rule"], "allow run:echo*");
+  }
   assert_eq!(commands[1]["outcome"], "denied");
   assert_eq!(commands[2]["outcome"], "denied");
 }
@@ -1271,7 +1294,12 @@ fn permissions_flag_prints_the_effective_rules() {
     "{text}"
   );
   assert!(text.contains("deny read:secrets/**"), "{text}");
-  assert!(text.contains("ports 8443, 53"), "{text}");
+  if cfg!(windows) {
+    // An AppContainer gets the whole network or none.
+    assert!(text.contains("not limited to the provider"), "{text}");
+  } else {
+    assert!(text.contains("ports 8443, 53"), "{text}");
+  }
 }
 
 #[test]
@@ -1355,6 +1383,8 @@ impl Sandbox {
     tgit(&dir, &["config", "user.name", "Test Person"]);
     tgit(&dir, &["config", "user.email", "test@example.com"]);
     tgit(&dir, &["config", "commit.gpgsign", "false"]);
+    // Line endings as written, whatever the system git config says.
+    tgit(&dir, &["config", "core.autocrlf", "false"]);
     tgit(&dir, &["add", "-A"]);
     tgit(&dir, &["commit", "-q", "-m", "initial"]);
     self.write_config(&format!(
@@ -1434,11 +1464,13 @@ fn helper_router(
 }
 
 /// The `Landlock ...` part of an agent-mode status line.
+/// The lock's part of the startup line in `text` (Landlock, or the
+/// AppContainer on Windows).
 fn landlock_part(text: &str) -> Option<String> {
   let line = text.lines().find(|l| l.starts_with("agent mode"))?;
   line
     .split(" · ")
-    .find(|p| p.starts_with("Landlock"))
+    .find(|p| p.starts_with(chook_core::lockdown::mechanism()))
     .map(str::to_string)
 }
 
@@ -2015,7 +2047,8 @@ fn one_shot_agent_line_only_when_noteworthy() {
   let out = run(&["--no-lockdown"]);
   assert_ok(&out);
   let err = stderr(&out);
-  assert!(err.contains("agent mode · Landlock off"), "{err}");
+  let off = format!("agent mode · {} off", chook_core::lockdown::mechanism());
+  assert!(err.contains(&off), "{err}");
   assert!(!err.contains("root "), "{err}");
   // -q: nothing at all.
   let out = run(&["--no-lockdown", "-q"]);

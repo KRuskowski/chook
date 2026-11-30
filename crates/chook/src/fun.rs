@@ -562,9 +562,11 @@ mod tests {
       "(o> Did you know: Chickens dream."
     );
     let t = theme::current();
+    // The Windows console gets the ASCII eye even with colours.
+    let eye = if cfg!(windows) { "o" } else { "•" };
     assert_eq!(
       banner_fact("Chickens dream.", true),
-      format!("{}(•> Did you know: Chickens dream.{Reset}", t.dim)
+      format!("{}({eye}> Did you know: Chickens dream.{Reset}", t.dim)
     );
   }
 

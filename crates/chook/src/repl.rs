@@ -795,7 +795,7 @@ fn complete_input(
     let typed = word.strip_prefix('@').unwrap_or(word);
     let start = pos - typed.len();
     let cwd = std::env::current_dir().unwrap_or_default();
-    let home = dirs::home_dir();
+    let home = chook_core::paths::home_dir();
     return (
       start,
       crate::attachments::complete_path(typed, &cwd, home.as_deref()),
@@ -1720,7 +1720,7 @@ impl Repl {
     let mut files = self.pending.take();
     for word in crate::attachments::at_words(&text) {
       let cwd = std::env::current_dir().unwrap_or_default();
-      let home = dirs::home_dir();
+      let home = chook_core::paths::home_dir();
       let path = crate::attachments::resolve(&word, &cwd, home.as_deref());
       // `@alice` is a name, not a file. A sandbox may not even look at a
       // file outside the project (Windows): such a file is tried too.
@@ -3816,7 +3816,7 @@ impl Repl {
     word: &str,
   ) -> Option<chook_core::attach::Attachment> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let home = dirs::home_dir();
+    let home = chook_core::paths::home_dir();
     let path = crate::attachments::resolve(word, &cwd, home.as_deref());
     if self.pending.len() >= chook_core::attach::MAX_FILES {
       warn(format!(

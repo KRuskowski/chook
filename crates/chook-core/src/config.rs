@@ -598,7 +598,10 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
-  match path.strip_prefix("~/").zip(dirs::home_dir()) {
+  match path.strip_prefix("~/").zip(crate::paths::home_dir()) {
+    // On Windows with its own separators, so that `~/.claude/CLAUDE.md`
+    // shows as `~\.claude\CLAUDE.md`, not half and half.
+    Some((rest, home)) if cfg!(windows) => home.join(rest.replace('/', "\\")),
     Some((rest, home)) => home.join(rest),
     None => PathBuf::from(path),
   }
@@ -607,7 +610,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 /// `path` for display, with the home folder as `~`: the reverse of
 /// [`expand_tilde`]. Keeps user names out of what is shown on screen.
 pub fn tilde(path: &Path) -> String {
-  tilde_in(path, dirs::home_dir().as_deref())
+  tilde_in(path, crate::paths::home_dir().as_deref())
 }
 
 fn tilde_in(path: &Path, home: Option<&Path>) -> String {
@@ -914,7 +917,7 @@ pub fn validate_permissions(
   let Some(permissions) = permissions else {
     return Ok(());
   };
-  let home = dirs::home_dir();
+  let home = crate::paths::home_dir();
   for (policy, list) in permissions.lists() {
     for entry in list {
       if let Err(e) =
@@ -1972,7 +1975,7 @@ mod tests {
 
   #[test]
   fn tilde_expands_to_home() {
-    let home = dirs::home_dir().unwrap();
+    let home = crate::paths::home_dir().unwrap();
     assert_eq!(expand_tilde("~/a/b"), home.join("a/b"));
     assert_eq!(expand_tilde("/abs"), PathBuf::from("/abs"));
   }

@@ -187,6 +187,8 @@ fn protocol_round_trip() {
   assert_eq!(ready["type"], "ready", "{ready}");
   let expected = if cfg!(target_os = "linux") {
     "landlock"
+  } else if cfg!(windows) {
+    "appcontainer"
   } else {
     "none"
   };
@@ -707,12 +709,19 @@ fn screenshots_need_exec_and_a_desktop() {
   let err = error_of(&sup.send(&json!({"op": "screenshot", "area": true})));
   assert!(err.contains("screenshots are switched off"), "{err}");
   sup.close();
-  // Allowed, but there is no desktop (no bus, no display): it says so.
+  // Allowed, but there is no desktop (Linux: no bus, no display; Windows:
+  // a remote shell or a service): it says so. On a Windows desktop the
+  // user sees (CI runners have one), the request would open the snipping
+  // overlay and wait for someone to use it: not checked there.
   let (mut sup, _) =
     Supervisor::start(&f, plain_setup(&f.root, &["screenshot"]));
-  let err = error_of(&sup.send(&json!({"op": "screenshot", "area": true})));
-  if cfg!(target_os = "linux") {
-    assert!(err.contains("no way to take a screenshot here"), "{err}");
+  if chook_core::capture::has_desktop() && cfg!(windows) {
+    println!("screenshot without a desktop: not checked, there is one");
+  } else {
+    let err = error_of(&sup.send(&json!({"op": "screenshot", "area": true})));
+    if cfg!(any(target_os = "linux", windows)) {
+      assert!(err.contains("no way to take a screenshot here"), "{err}");
+    }
   }
   // Unknown fields make the request invalid.
   let reply = sup.send(&json!({"op": "screenshot", "path": "/tmp/x"}));
