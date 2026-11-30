@@ -72,7 +72,7 @@ install_zig() {
   fi
   local tarball="target/tools/${name}.tar.xz"
   if [[ ! -f "${tarball}" ]]; then
-    curl --fail --location --retry 3 --output "${tarball}.part" \
+    curl --fail --location --retry 3 --retry-all-errors --output "${tarball}.part" \
       "https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz"
     mv "${tarball}.part" "${tarball}"
   fi
@@ -113,7 +113,7 @@ install_appimage_runtime() {
   fi
   mkdir -p target/tools/appimage
   local base="https://github.com/AppImage/type2-runtime/releases/download"
-  curl --fail --location --retry 3 --output "${file}.part" \
+  curl --fail --location --retry 3 --retry-all-errors --output "${file}.part" \
     "${base}/${APPIMAGE_RUNTIME_VERSION}/runtime-${arch}"
   if ! echo "${sha256}  ${file}.part" | sha256sum --check --quiet; then
     rm -f "${file}.part"

@@ -34,7 +34,10 @@ if "${app}" --version > /tmp/out 2>&1; then
   echo "started without FUSE: $(cat /tmp/out)" >&2
   exit 1
 fi
-grep -q "FUSE" /tmp/out
+# The runtime words its refusal differently between builds; any
+# mention of FUSE (in any case) is the expected refusal. Show it either way.
+cat /tmp/out >&2
+grep -qi "fuse" /tmp/out
 echo "without FUSE: the runtime says so"
 export APPIMAGE_EXTRACT_AND_RUN=1
 test "$("${app}" --version)" = "chook ${version}"
@@ -61,6 +64,8 @@ main() {
   local app image
   for app in "$@"; do
     local dir name platform=()
+    # An AppImage handed over as a CI artifact has lost its execute bit.
+    chmod +x "${app}"
     dir="$(cd "$(dirname "${app}")" && pwd)"
     name="$(basename "${app}")"
     if [[ "${name}" == *aarch64* ]]; then
