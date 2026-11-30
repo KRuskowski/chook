@@ -65,6 +65,8 @@ impl Session {
 #[derive(Debug, Clone, Default)]
 pub struct Turn {
   pub content: String,
+  /// The reasoning the model showed, as text (OpenAI protocol).
+  pub reasoning: String,
   pub interrupted: bool,
   pub prompt_tokens: Option<u64>,
   pub completion_tokens: Option<u64>,
@@ -77,6 +79,9 @@ pub struct Turn {
   pub elapsed: Duration,
   /// Tools the model called; the answer is not finished until they ran.
   pub tool_calls: Vec<ToolCall>,
+  /// Calls of `tool_calls` that cannot run (written as text and not
+  /// fitting the tools): their ids and what the model is told instead.
+  pub invalid: Vec<(String, String)>,
   /// The answer's content blocks as the Claude API sent them, to be kept
   /// with the conversation and sent back unchanged.
   pub blocks: Option<Value>,
@@ -262,7 +267,10 @@ pub async fn run_turn(
       }
     };
     match chunk {
-      Chunk::Reasoning(text) => sink.emit(Event::ReasoningDelta { text }),
+      Chunk::Reasoning(text) => {
+        turn.reasoning.push_str(&text);
+        sink.emit(Event::ReasoningDelta { text });
+      }
       Chunk::Content(text) => {
         turn.content.push_str(&text);
         sink.emit(Event::AssistantDelta { text });
@@ -284,6 +292,10 @@ pub async fn run_turn(
       Chunk::Notice(text) => notices.push(text),
       Chunk::ToolCallStarted(name) => sink.emit(Event::ToolPreparing { name }),
       Chunk::ToolCall(call) => turn.tool_calls.push(call),
+      Chunk::InvalidToolCall { call, error } => {
+        turn.invalid.push((call.id.clone(), error));
+        turn.tool_calls.push(call);
+      }
       // Shown once the answer's text is through (see below).
       Chunk::ServerSearch { id, query } => searching.push((id, query)),
       Chunk::ServerSearchResults { id, hits, error } => {

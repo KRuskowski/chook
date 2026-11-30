@@ -6,6 +6,8 @@
 //! runs with a throw-away HOME, config and data folder: no network access,
 //! no real key, nothing of the developer's own setup is touched.
 
+mod common;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1341,4 +1343,67 @@ fn no_provider_search_when_switched_off_or_asked_about() {
       "{extra}"
     );
   }
+}
+
+/// A conversation started with a model whose server makes ids the Claude
+/// API refuses (`functions.read_file:0`) and continued with Claude: the
+/// ids are made to fit, the same in the call and in its result.
+#[test]
+fn foreign_tool_call_ids_are_made_to_fit_when_claude_continues() {
+  let (openai, _seen) = common::provider(|req| {
+    if common::answered(req) {
+      return common::text("It says hello.");
+    }
+    common::tool_call(
+      "functions.read_file:0",
+      "read_file",
+      json!({"path": "notes.txt"}),
+    )
+  });
+  let mock = MockServer::scripted(vec![text_reply("Still hello.")]);
+  let sb = Sandbox::new("foreign-ids");
+  sb.write_config(&format!(
+    "{}\n[providers.gw]\nurl = \"{openai}\"\nkey = \"sk-test\"\n",
+    preset_config(&mock)
+  ));
+  let project = sb.project(&[("notes.txt", "hello\n")]);
+  assert_ok(&sb.run_detached(
+    &project,
+    &[
+      "-p",
+      "gw",
+      "-m",
+      "kimi",
+      "-q",
+      "--agent",
+      "what is in notes.txt?",
+    ],
+    &[KEY_ENV],
+  ));
+  let out = sb.run_detached(
+    &project,
+    &["-p", "anthropic", "-q", "--agent", "-c", "and now?"],
+    &[KEY_ENV],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Still hello.\n");
+  let reqs = mock.messages_requests();
+  assert_eq!(reqs.len(), 1, "{reqs:#?}");
+  let body = reqs[0].json();
+  let blocks: Vec<Value> = body["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+    .collect();
+  let call = blocks
+    .iter()
+    .find(|b| b["type"] == "tool_use")
+    .unwrap_or_else(|| panic!("no tool_use in {body:#}"));
+  let result = blocks
+    .iter()
+    .find(|b| b["type"] == "tool_result")
+    .unwrap_or_else(|| panic!("no tool_result in {body:#}"));
+  assert_eq!(call["id"], "functions_read_file_0");
+  assert_eq!(result["tool_use_id"], call["id"]);
 }
