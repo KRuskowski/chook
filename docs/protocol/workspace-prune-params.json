@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`workspaces/prune`; no params is the plain prune.",
+  "properties": {
+    "stale": {
+      "default": false,
+      "description": "Also delete the stale workspaces, unmerged changes included. The\nclient asks the user first.",
+      "type": "boolean"
+    }
+  },
+  "title": "WorkspacePruneParams",
+  "type": "object"
+}

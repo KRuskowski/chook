@@ -190,13 +190,18 @@
     },
     "disk_bytes": {
       "default": null,
-      "description": "What its folder takes on disk.",
+      "description": "What its folder takes on disk, as last measured.",
       "format": "uint64",
       "minimum": 0,
       "type": [
         "integer",
         "null"
       ]
+    },
+    "disk_pending": {
+      "default": false,
+      "description": "Its size is being measured (in the background); `disk_bytes` is\nolder or missing. Ask again in a moment.",
+      "type": "boolean"
     },
     "elapsed_secs": {
       "default": null,
@@ -297,6 +302,11 @@
         "string",
         "null"
       ]
+    },
+    "stale": {
+      "default": false,
+      "description": "Finished, never merged, and unchanged for the project's\n`stale_days`.",
+      "type": "boolean"
     },
     "started": {
       "default": null,

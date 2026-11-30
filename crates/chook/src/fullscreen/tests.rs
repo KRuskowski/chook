@@ -253,6 +253,92 @@ fn snapshot_agents_and_memory_tabs() {
   snapshot("memory-100x24", &frame(&mut ui, &term));
 }
 
+/// Workspaces of every kind, last changed relative to now so that their
+/// ages read the same on every run.
+fn workspaces_list() -> p::WorkspaceList {
+  let ago = |secs: i64| {
+    (chrono::Local::now() - chrono::Duration::seconds(secs))
+      .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+  };
+  serde_json::from_value(json!({
+    "workspaces": [
+      {"name": "proj-old", "short_name": "old", "state": "done",
+       "task": "try the parser rewrite", "branch": "proj-old",
+       "created": ago(30 * 86_400), "updated": ago(20 * 86_400),
+       "repos": [], "files_changed": 4, "added": 120, "removed": 30,
+       "disk_bytes": 412_000_000, "stale": true},
+      {"name": "proj-docs", "short_name": "docs", "state": "merged",
+       "task": "document the flags", "branch": "proj-docs",
+       "created": ago(3 * 3600), "updated": ago(2 * 3600), "repos": [],
+       "files_changed": 1, "added": 12, "removed": 2,
+       "disk_bytes": 300_000_000},
+      {"name": "proj-login", "short_name": "login", "state": "running",
+       "task": "review the session handling", "branch": "proj-login",
+       "live": true, "created": ago(300), "updated": ago(300),
+       "repos": [], "disk_pending": true}
+    ],
+    "workspaces_dir": "~/.local/share/chook/workspaces",
+    "disk_bytes": 712_000_000, "disk_pending": true, "stale_days": 14
+  }))
+  .unwrap()
+}
+
+#[test]
+fn snapshot_workspaces_tab_with_sizes_ages_and_stale_ones() {
+  let (mut ui, term) = setup(110, 16, Prefs::default());
+  with_data(&mut ui);
+  let _ = ui.show(Tab::Workspaces);
+  ui.panels.data.workspaces = Some(Ok(workspaces_list()));
+  let screen = frame(&mut ui, &term);
+  snapshot("workspaces-110x16", &screen);
+  // The total, how many are stale, and per workspace its size and age.
+  assert!(
+    screen.contains("Workspaces · 3 · 712 MB… · 1 stale"),
+    "{screen}"
+  );
+  assert!(screen.contains("done stale"), "{screen}");
+  assert!(screen.contains("412 MB"), "{screen}");
+  assert!(screen.contains("20d"), "{screen}");
+}
+
+#[test]
+fn stale_workspaces_are_pruned_after_a_yes() {
+  let (mut ui, term) = setup(110, 16, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('4'), ALT);
+  ui.panels.data.workspaces = Some(Ok(workspaces_list()));
+  press(&mut ui, &term, Code::Char('P'), 0);
+  let screen = frame(&mut ui, &term);
+  assert!(
+    screen.contains(
+      "delete 1 stale (unmerged work, unchanged for 14 days or more)?"
+    ),
+    "{screen}"
+  );
+  let effects = press(&mut ui, &term, Code::Char('y'), 0);
+  assert!(
+    matches!(
+      &effects[..],
+      [Effect::Rpc(_, m, params)]
+        if *m == p::method::WORKSPACES_PRUNE && params["stale"] == true
+    ),
+    "{effects:?}"
+  );
+  // The plain prune deletes the merged ones.
+  press(&mut ui, &term, Code::Char('p'), 0);
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("delete 1 merged?"), "{screen}");
+  let effects = press(&mut ui, &term, Code::Char('y'), 0);
+  assert!(
+    matches!(
+      &effects[..],
+      [Effect::Rpc(_, m, params)]
+        if *m == p::method::WORKSPACES_PRUNE && params["stale"] == false
+    ),
+    "{effects:?}"
+  );
+}
+
 #[test]
 fn clicking_the_memory_tab_opens_it_and_asks_for_the_layers() {
   let (mut ui, term) = setup(100, 30, Prefs::default());

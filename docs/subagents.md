@@ -29,7 +29,7 @@ merge? [y/s/p/n/d/q] y
 
 ## What the model can do
 
-When helpers are available, the model gets six more tools:
+When helpers are available, the model gets eight more tools:
 
 | Tool | What it does |
 |------|--------------|
@@ -39,6 +39,8 @@ When helpers are available, the model gets six more tools:
 | `agent_diff` | The changes of a finished helper: a summary per file and the patch (long patches are cut for the model; you always see all of it). |
 | `message_agent` | Send a helper more instructions: more work, corrections after a look at its changes, answers to its open questions. A helper waiting on its question (`ask_orchestrator`, below) gets the text as the answer at once; with `escalate: true` the question goes to you instead, with the text as the model's note. Otherwise a running helper reads them as soon as its current step is done (after the tool calls it is running, before it asks its model again, the same way your own messages during a turn go in; see [agent.md](agent.md#adding-to-a-running-turn)), or in a turn of its own if it finished first; a finished helper that is not merged yet continues its conversation in its workspace, on top of what it changed (as *resume* in `/workspaces` does). A merged helper cannot continue. It is decided like `spawn_agent` (the class `spawn`), so in `ask` and `auto-edit` mode it asks you first. |
 | `request_merge` | Ask you to merge a finished helper's changes into your project. |
+| `drop_agent` | Delete a finished helper's workspace. Without asking when nothing unmerged is lost (its work was merged, or it changed nothing); when it holds changes that were never merged, you are asked first. Never for a helper that is queued or running. See [Cleaning up](#cleaning-up). |
+| `cleanup_agents` | Delete every workspace that holds nothing unmerged, and say what it freed and which helpers' unmerged work stays. See [Cleaning up](#cleaning-up). |
 | `board_post`, `board_search`, `board_read` | The team board, which the model and every helper read (see [Questions, reports and the team board](#questions-reports-and-the-team-board)). |
 | `board_promote` | Keep decisions and interfaces of the board as notes in the project's memory (decided like the memory's own writes, `memory:write`). |
 
@@ -56,7 +58,7 @@ By default the model you talk to acts as an orchestrator: it plans the work and 
 - put the decisions and interfaces helpers share on the team board, and keep the lasting ones for the project with `board_promote` at the end;
 - review every result critically with `agent_diff`, send it back with concrete corrections when it is not right, and only then ask you to merge it with `request_merge`;
 - do only what is not worth delegating itself: answering questions, edits of a few lines in one place, coordination, merge conflicts and the final integration;
-- tell you at the end which helper did what.
+- tell you at the end which helper did what, and clean up (`cleanup_agents`).
 
 Helpers in turn are told to decide sensibly themselves and to ask the orchestrator only when a decision changes the result and they cannot make it well alone; to report early what affects others; to claim the files they will change and look on the board before they build on others' work; that the orchestrator may send them follow-up instructions; to build and run the relevant tests in their copy before they finish (they can run [commands](commands.md) there, sandboxed like yours); and to end with a summary for its review: what they changed and in which files, which commands they ran and what those reported, and what is still open. The orchestrator says in each task which tests to run and asks for the test results when a summary lacks them.
 
@@ -118,21 +120,42 @@ Workspaces follow the layout of the takt workspace tool: your project is the *ro
 - The clone starts at your current commit and gets a branch named like the workspace. **Uncommitted changes in your project are not in it**: commit first if the helper needs them.
 - The clone uses your git name and e-mail (copied from your project's git settings), and its `origin` is your project.
 - `workspaces_dir` defaults to the `workspaces` folder in chook's data folder (`~/.local/share/chook/workspaces` on Linux). It must not be inside your project.
-- Workspaces stay after chook ends, also after a merge, until you delete them with `/drop NAME` (or in `/workspaces`). A later session sees them with everything known about them and can merge, resume and drop them; [workspaces.md](workspaces.md) describes the workspace manager. `chook --workspaces` lists the workspaces of all projects without starting a chat.
+- Workspaces stay after chook ends until their work is merged (then they are deleted with the merge, see [Cleaning up](#cleaning-up)) or you delete them with `/drop NAME` (or in `/workspaces`). A later session sees them with everything known about them and can merge, resume and drop them; [workspaces.md](workspaces.md) describes the workspace manager. `chook --workspaces` lists the workspaces of all projects with what each takes on disk, without starting a chat (`--output json` prints them as JSON).
 
 ## Memory
 
-Helpers share your [memory](memory.md): a helper reads your global and project facts and your `CHOOK.md`, but saves its own notes only to its workspace and to its own agent layer. The agent layer is kept under the helper's short name and project: a helper started again under the same short name finds what it learned before (see [memory.md](memory.md)). After a merge, chook asks whether to keep the helper's notes for the project, for every project, or not at all (`yolo` mode keeps them for the project); `/drop NAME` deletes the notes that were not kept, together with the workspace.
+Helpers share your [memory](memory.md): a helper reads your global and project facts and your `CHOOK.md`, but saves its own notes only to its workspace and to its own agent layer. The agent layer is kept under the helper's short name and project: a helper started again under the same short name finds what it learned before (see [memory.md](memory.md)). After a merge, chook asks whether to keep the helper's notes for the project, for every project, or not at all (`yolo` mode keeps them for the project); the notes that were not kept go with the workspace (right after the merge, unless you keep merged workspaces; else with `/drop NAME`).
 
 ## Merging
 
 When a helper finishes, chook commits whatever it changed in its clone, with the message `<first line of the task> (chook subagent, <model>)`. These commits are never signed: the branch is internal, and several helpers asking for a GPG passphrase at once would be no fun.
 
-`request_merge` (or `/merge NAME` in the chat) shows you the full diff with the same question as any other change, `merge? [y/s/p/n/d/q]` (the class `merge`; `yolo` mode or an `allow = ["merge"]` rule merges without asking, `/merge` always asks). When you agree, chook merges the helper's branch into your project's current branch with `git merge --no-ff`, so the history shows a merge commit `Merge chook helper <name>` whose second parent is the helper's commit. No branch is left behind in your project.
+`request_merge` (or `/merge NAME` in the chat) shows you the full diff with the same question as any other change, `merge? [y/s/p/n/d/q]` (the class `merge`; `yolo` mode or an `allow = ["merge"]` rule merges without asking, `/merge` always asks). When you agree, chook merges the helper's branch into your project's current branch with `git merge --no-ff`, so the history shows a merge commit `Merge chook helper <name>` whose second parent is the helper's commit. No branch is left behind in your project, and none is needed: the helper's commits are part of your project's history from then on, so its workspace can go without losing anything (see [Cleaning up](#cleaning-up)).
 
 The merge runs with **your own git settings**: if you sign your commits, the merge commit is signed, with your key, exactly as if you had typed `git merge` yourself; your hooks run too. chook tries exactly once. If the merge fails, because of a conflict, because signing failed (for example a locked key), or for any other reason, chook runs `git merge --abort`, so your project is as it was, and tells you and the model what went wrong. It never retries on its own.
 
 chook refuses to merge when your project has uncommitted changes to files the merge would touch (including untracked files in the way), and when another merge is in progress. Uncommitted changes to other files are fine.
+
+## Cleaning up
+
+A helper's workspace is a full copy of your project: with build output in it, a few of them easily take hundreds of megabytes. chook keeps them tidy in three ways.
+
+**After a merge.** By default a helper's workspace is deleted right after its work was merged (the notes question comes first). Nothing is lost: the helper's commits are in your project's history as the merge commit's second parent, so `git log`, `git show` and a later `git revert -m 1` all still work without the workspace. chook says so in a note (`deleted workspace my-project-fix-readme (freed 48 MB); its commits stay in the project's history`). To keep merged workspaces until you drop them yourself, set `keep_merged = true` under `[helpers]` (a project's `.chook/config.toml` may set it too, but cannot switch it off). A merge that only got some repositories of a workspace in deletes nothing.
+
+**The model cleans up.** The model is told to call `cleanup_agents` when a task is done. It deletes the workspaces that hold nothing unmerged: those of merged helpers (unless you keep them) and those of this session's finished helpers that changed nothing (no changed files, nothing uncommitted in their copy, no memory notes kept there). It returns what went and the disk space freed, and names the helpers whose unmerged work stays, so the model can merge them or tell you. `drop_agent NAME` deletes one workspace: without asking when nothing unmerged is lost; otherwise it asks you, showing the unmerged changes (`drop it? [y/s/p/n/d/q]`, the class `helpers:discard`), also in `yolo` mode. It refuses a helper that is still queued or running: stop it first (`/cancel NAME`). A rule decides as for every class ([permissions.md](permissions.md#classes)): `deny = ["helpers"]` keeps the model from deleting any workspace, and also keeps merged workspaces after a merge; `allow = ["helpers:discard"]` lets it delete unmerged work without asking.
+
+**Stale workspaces.** A finished helper whose work was never merged and whose workspace did not change for `stale_days` days (14 by default) counts as stale: the start line says so (`… · 2 stale workspaces (/prune stale)`), `/workspaces` and the full screen's Workspaces tab mark it, and the desktop app shows a warning in its status line. `/prune stale` (the `prune stale` row in `/workspaces`, <kbd>P</kbd> in the Workspaces tab, "Prune stale" in the desktop app) lists them and deletes them after one yes. chook never deletes unmerged work on its own.
+
+**What they take.** `/workspaces`, the Workspaces tab and the desktop app show each workspace's size, state, age and changes, and the total in their title (`Workspaces · 3 · 712 MB`). Sizes are measured in the background and kept, so a list never waits for a large workspace on a slow disk; a size still being measured shows as `…`. `chook --workspaces` lists the workspaces of every project with their sizes and the total.
+
+```toml
+[helpers]
+# Keep a helper's workspace after its work was merged (default false: it is
+# deleted right after the merge; its commits stay in your project).
+keep_merged = false
+# Days after which a finished helper whose work was never merged is stale.
+stale_days = 14
+```
 
 ## In the chat
 
@@ -147,6 +170,7 @@ chook refuses to merge when your project has uncommitted changes to files the me
 | `/nick NAME NEW` | Give a helper a new short name; the model can keep using the old one. |
 | `/merge NAME` | Review a helper's changes and merge them, as described above. |
 | `/drop NAME` | Delete a helper's workspace (the clone, its branch, its log and the memory notes it kept there). Asks first. |
+| `/prune [stale]` | Delete the folders of all merged workspaces and forget the dropped ones; `/prune stale` deletes the stale ones instead (finished, never merged, unchanged for `stale_days`), after listing them and asking. |
 | `/answer NAME TEXT` | Answer a helper's open question yourself (see [Questions, reports and the team board](#questions-reports-and-the-team-board)). |
 | `/board [KIND\|WORDS\|keep ID…]` | The team board: all entries, one kind (`decision`, `interface`, `claim`, `question`, `note`), a search, or keep entries as project notes. |
 
@@ -168,7 +192,7 @@ Helpers have the same limits of one question as your chat ([agent.md](agent.md#l
 
 On Linux, chook locks itself in with Landlock: after startup it can only touch the project folder and its data folder, and it cannot start any program (see [permissions.md](permissions.md#landlock-linux)). Running git and starting helpers needs exactly that. So, before the lock goes on, chook starts a second copy of itself, the *supervisor*, connected through a pair of pipes. On Windows it is the same, with an AppContainer instead of Landlock: the chook you start launches the supervisor, then starts the sandboxed copy of itself and hands it the pipes. The supervisor is not locked, which is why it is kept small and strict:
 
-- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?, repos?, session?}`, `start_agent{workspace, task, model}`, `resume{workspace, text, model?, short_name?}`, `status{workspace?}`, `inspect{workspace?, files}`, `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `prune`, `shell{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}`, `helper_reply{workspace, id, text}` and `helper_notice{workspace, text}` (the orchestrator's answers to a helper's questions and board calls, and news such as an overlapping claim) and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
+- It accepts only a fixed set of requests, one JSON line each. For helpers: `create_workspace{task, name_hint, short_name?, repos?, session?}`, `start_agent{workspace, task, model}`, `resume{workspace, text, model?, short_name?}`, `status{workspace?}`, `inspect{workspace?, files}`, `usage{budget_ms}` (the records with the sizes measured so far; the rest are measured in a thread of the supervisor), `diff{workspace}`, `merge{workspace}`, `delete{workspace}`, `prune{stale_days?}`, `shell{workspace}`, `helper_message{workspace, text}`, `cancel_helper{workspace}`, `helper_approval{workspace, id, decision, reason?}`, `helper_reply{workspace, id, text}` and `helper_notice{workspace, text}` (the orchestrator's answers to a helper's questions and board calls, and news such as an overlapping claim) and `rename_helper{workspace, short_name}`. For the locked session itself: `run_editor{text}` (Ctrl+G), `save_login{provider, url?, model?, key, make_default}` (`/login`) and `add_rule{class, glob?, policy}` (`p` at a prompt), described in [permissions.md](permissions.md#the-supervisor-what-the-locked-chook-asks-for). And `shutdown`. Anything else, including a known request with an unknown field, gets an error.
 - It never runs a shell or a command made from the model's text (`shell` starts your own shell for you, on your terminal, only when `[sandbox] exec` lists it and only from the chat). Git is called with fixed argument lists; workspace names and model names are checked against a strict pattern (no `/`, no `..`, no leading `-`), and commit ids from records are checked to be hex; every path it touches is a checked name below the workspaces folder, or one of your project's repositories.
 - A helper gets its task as a message over its JSON-RPC connection, never on the command line.
 - It only works on workspaces that belong to the project it was started for.
@@ -224,6 +248,10 @@ question_timeout = 300
 # The model you talk to plans and hands the work to helpers (default true);
 # false: it does most of the work itself and delegates independent parts.
 orchestrate = true
+# Keep merged workspaces (default false: deleted with the merge).
+keep_merged = false
+# Finished, never merged and unchanged for this many days: stale.
+stale_days = 14
 ```
 
 A project's `.chook/config.toml` can switch the orchestrator off for everyone who works in it (`[helpers] orchestrate = false`), but not on: like the rest of that file, it can only make chook more careful ([permissions.md](permissions.md#the-projects-chookconfigtoml)).

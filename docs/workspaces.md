@@ -9,12 +9,14 @@ A project can also consist of several git repositories, for example an `api` and
 `/workspaces` opens a list in the chat's footer, like `/model`, `/permissions` and `/memory`:
 
 ```
-╭─ Workspaces · 3 · web, api ──────────────────────────────────────────────────────────────────╮
+╭─ Workspaces · 4 · 2.9 MB · web, api ─────────────────────────────────────────────────────────╮
 │ > type to filter workspaces                                                                  │
-│ ❯ ● price   done     web, api  shop-price   ↑2 ↓0  +12 -3 (4 files)  1.2 MB  20m             │
-│   ● login   running  web       shop-login   ↑0 ↓0  –                 640 KB  2m              │
-│   ● docs    merged   web, api  shop-docs    ↑1 ↓3  +40 -2 (2 files)  1.1 MB  2d              │
-│     prune   delete 1 merged                                                                  │
+│ ❯ ● price   done          web, api  shop-price   ↑2 ↓0  +12 -3 (4 files)  1.2 MB  20m        │
+│   ● login   running       web       shop-login   ↑0 ↓0  –                 640 KB  2m         │
+│   ● docs    merged        web, api  shop-docs    ↑1 ↓3  +40 -2 (2 files)  1.1 MB  2d         │
+│   ● cache   done · stale  api       shop-cache   ↑1 ↓9  +8 -1 (1 file)    –       19d        │
+│     prune        delete 1 merged                                                             │
+│     prune stale  delete 1 stale (unmerged work, unchanged for 14 days or more)               │
 ╰─ Enter: look at it, act on it · Esc closes ──────────────────────────────────────────────────╯
 ```
 
@@ -23,12 +25,12 @@ Each row shows, after a dot in the colour of its state:
 | Column | What it is |
 |---|---|
 | name | the helper's short name, else the workspace name |
-| state | `queued`, `running`, `done`, `failed`, `timeout`, `stopped` (interrupted), `merged` or `dropped` |
+| state | `queued`, `running`, `done`, `failed`, `timeout`, `stopped` (interrupted), `merged` or `dropped`; `· stale` after a finished one whose work was never merged and that did not change for `stale_days` (see [subagents.md](subagents.md#cleaning-up)) |
 | repositories | the repositories it has a clone of |
 | branch | the branch of its clones (the workspace name) |
 | ↑ ↓ | commits the workspace has made since it started, and commits your repositories got since then |
 | changes | lines added and removed, and how many files |
-| size | what its folder takes on disk (the clones share most of git's data with your repositories through hard links; those count fully here) |
+| size | what its folder takes on disk (the clones share most of git's data with your repositories through hard links; those count fully here). Sizes are measured in the background and kept, so the list never waits for a large workspace; `…` means it is still being measured |
 | age | when it last changed |
 
 Type to filter (the filter also looks at the task). Enter on a workspace prints it in full (its task, per repository the commit it started from, the branch a merge goes into, the commits ahead and behind, and every changed file with its lines) and offers what can be done with it:
@@ -43,7 +45,7 @@ Type to filter (the filter also looks at the task). Enter on a workspace prints 
 | path | print the folder |
 | drop | delete the folder and the memory notes the helper kept there, after asking, as `/drop` |
 
-The last row, `prune`, appears when there are merged or dropped workspaces: after one question it deletes the folders (and memory notes) of all merged workspaces and forgets the dropped ones.
+The title says what all workspaces take together. The row `prune` appears when there are merged or dropped workspaces: after one question it deletes the folders (and memory notes) of all merged workspaces and forgets the dropped ones. The row `prune stale` appears when there are stale workspaces: it lists them and, after one question, deletes them with their unmerged work. `/prune` and `/prune stale` in the chat do the same.
 
 Esc goes back, and closes the list at the top. Without the input box (`chook < script`), `/workspaces` prints the rows.
 
@@ -62,7 +64,7 @@ Each workspace has a record in `<workspaces_dir>/.registry/<name>.json`, which t
 
 So a later chook session in the same project lists the workspaces of earlier sessions in `/workspaces` (and `/agents`, `chook --workspaces`), and can merge, resume, rename and drop them. A helper that was still running when its session ended is marked *interrupted* (`stopped`); whatever it changed until then is committed in its workspace.
 
-Dropping a workspace deletes its folder but keeps its record, as `dropped`, until you prune; its name is not given to a new workspace before that.
+Dropping a workspace deletes its folder but keeps its record, as `dropped`, until you prune; its name is not given to a new workspace before that. A merged workspace is dropped right after the merge, unless `[helpers] keep_merged = true` ([subagents.md](subagents.md#cleaning-up)).
 
 Workspaces made by an older chook have only `workspace.json`. The first session after the update takes them in (they are marked "from an older chook"): every field is checked (names, commit ids, the project), and where its repositories are comes from your project, never from the file. A workspace folder without a usable `workspace.json` is taken in when it holds clones of your repositories; its changes are then counted from where its clones started.
 
@@ -146,4 +148,4 @@ A rule with `@` matches a helper's repositories; a rule without one matches its 
 
 ## For programs
 
-A desktop app or a script drives all of this through `chook serve`: `workspaces/list`, `workspaces/get`, `workspaces/merge`, `workspaces/drop`, `workspaces/rename`, `workspaces/resume` and `workspaces/prune` ([protocol.md](protocol.md#workspaces)). `helpers/*` keep working on the helpers of the session.
+A desktop app or a script drives all of this through `chook serve`: `workspaces/list` (with each workspace's size and whether it is stale, and the total), `workspaces/get`, `workspaces/merge`, `workspaces/drop`, `workspaces/rename`, `workspaces/resume` and `workspaces/prune` (`{"stale": true}` for the stale ones) ([protocol.md](protocol.md#workspaces)); the status carries the same numbers in `workspaces`. `helpers/*` keep working on the helpers of the session.

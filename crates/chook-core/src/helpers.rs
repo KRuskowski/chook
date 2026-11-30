@@ -1,6 +1,7 @@
 //! Helper agents, the parent's side: the tools the model gets
 //! (`spawn_agent`, `agent_status`, `wait_agents`, `agent_diff`,
-//! `message_agent`, `request_merge`), the events that report running helpers, and the
+//! `message_agent`, `request_merge`, `drop_agent`, `cleanup_agents`), the
+//! events that report running helpers, and the
 //! connection to the supervisor process that does the actual work (see
 //! [`crate::supervisor`] and [`crate::workspace`]).
 //!
@@ -10,8 +11,9 @@
 //! one). Messages for a running helper go the other way
 //! ([`Helpers::message`]).
 //!
-//! `request_merge` needs the user's approval, so it runs in
-//! [`crate::agent`]; everything else is here.
+//! `request_merge`, `drop_agent` and `cleanup_agents` may need the user's
+//! approval, so they run in [`crate::agent`] (with [`crate::hygiene`]);
+//! everything else is here.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,19 +29,21 @@ use crate::config::Subagents;
 use crate::events::{Interrupt, SharedSink};
 use crate::supervisor::{
   Client, Confinement, Details, DiffInfo, HELPER_ENV, HelperSetup, Info, Reply,
-  Request,
+  Request, Usage,
 };
 use crate::team::Hub;
 use crate::workspace::{self, State};
 
 /// Names of the helper tools.
-pub const TOOLS: [&str; 6] = [
+pub const TOOLS: [&str; 8] = [
   "spawn_agent",
   "agent_status",
   "wait_agents",
   "agent_diff",
   "message_agent",
   "request_merge",
+  "drop_agent",
+  "cleanup_agents",
 ];
 /// Most bytes of a patch `agent_diff` sends to the model.
 const PATCH_LIMIT: usize = 48 * 1024;
@@ -273,6 +277,26 @@ pub struct Helpers {
   /// Started with the first helper: threads may only start after the
   /// Landlock lock, which `start` comes before.
   poller: Mutex<Option<std::thread::JoinHandle<()>>>,
+  /// Keep a helper's workspace after its work was merged (`[helpers]
+  /// keep_merged`); by default it is deleted right after the merge.
+  pub keep_merged: bool,
+  /// A finished helper whose work was never merged is stale after this
+  /// many days (`[helpers] stale_days`).
+  pub stale_days: u32,
+  /// The workspaces as [`Helpers::usage`] last saw them, for the status
+  /// while the supervisor is busy.
+  usage: Mutex<Option<Vec<Usage>>>,
+}
+
+/// What a prune did.
+#[derive(Debug, Clone, Default)]
+pub struct Pruned {
+  /// Workspaces whose folders were deleted.
+  pub dropped: Vec<String>,
+  /// Records removed.
+  pub removed: Vec<String>,
+  /// What the folders took.
+  pub freed: u64,
 }
 
 /// What a merge did.
@@ -322,7 +346,50 @@ impl Helpers {
       repos: Vec::new(),
       session: Mutex::new(None),
       poller: Mutex::new(None),
+      keep_merged: false,
+      stale_days: crate::settings::DEFAULT_STALE_DAYS,
+      usage: Mutex::new(None),
     }
+  }
+
+  /// The `[helpers]` settings for workspaces: whether merged ones stay,
+  /// and after how many days unmerged ones are stale.
+  pub fn with_hygiene(mut self, keep_merged: bool, stale_days: u32) -> Self {
+    self.keep_merged = keep_merged;
+    self.stale_days = stale_days.max(1);
+    self
+  }
+
+  /// Every workspace of the project with what it takes on disk (sizes not
+  /// known yet are measured for at most `budget`, the rest in the
+  /// background: `disk_pending`). Cheap: no git.
+  pub fn usage(&self, budget: Duration) -> Result<Vec<Usage>> {
+    match self.call(&Request::Usage {
+      budget_ms: budget.as_millis() as u64,
+    })? {
+      Reply::Usage { workspaces } => {
+        *self.usage.lock().expect("usage") = Some(workspaces.clone());
+        Ok(workspaces)
+      }
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// [`Helpers::usage`] without waiting: when the supervisor is busy
+  /// with another request (a merge, a long list), what it said last.
+  pub fn usage_now(&self) -> Option<Vec<Usage>> {
+    let fresh = match self.shared.client.try_lock() {
+      Ok(mut client) => match client.call(&Request::Usage { budget_ms: 0 }) {
+        Ok(Reply::Usage { workspaces }) => Some(workspaces),
+        _ => None,
+      },
+      Err(_) => None,
+    };
+    let mut cached = self.usage.lock().expect("usage");
+    if fresh.is_some() {
+      *cached = fresh;
+    }
+    cached.clone()
   }
 
   /// The conversation new helpers come from (whose team board they
@@ -593,8 +660,8 @@ impl Helpers {
   }
 
   /// Deletes the workspace of a helper that is not running; the
-  /// workspace's name.
-  pub fn drop_workspace(&self, name: &str) -> Result<String> {
+  /// workspace's name and what its folder took.
+  pub fn drop_workspace(&self, name: &str) -> Result<(String, Option<u64>)> {
     let workspace = self.resolve(name);
     workspace::validate_name(&workspace)?;
     let info = self
@@ -608,19 +675,33 @@ impl Helpers {
         info.meta.state.name()
       );
     }
-    self.delete(&workspace)?;
-    Ok(workspace)
+    let freed = self.delete(&workspace)?;
+    Ok((workspace, freed))
   }
 
-  /// One line for the status (see [`status_line`]).
+  /// One line for the status (see [`status_line`]), with the stale
+  /// workspaces when there are any.
   pub fn status(&self, orchestrate: bool) -> String {
-    status_line(
+    let mut line = status_line(
       self.max_agents,
       &self.repos,
       &self.default_model,
       self.confinement,
       orchestrate,
-    )
+    );
+    if let Some(all) = self.usage_now() {
+      let summary = summarize(&all, self.stale_days, chrono::Local::now());
+      if let Some(note) = stale_note(&summary) {
+        line.push_str(" · ");
+        line.push_str(&note);
+      }
+    }
+    line
+  }
+
+  /// The model's prompt about cleaning up (see [`hygiene_text`]).
+  pub fn hygiene_prompt(&self) -> &'static str {
+    hygiene_text(self.keep_merged)
   }
 
   /// Tool definitions for the request.
@@ -1232,16 +1313,26 @@ impl Helpers {
     }
   }
 
-  /// Drops every merged workspace and forgets the dropped ones: the
-  /// workspaces whose folders went, and the records removed.
-  pub fn prune(&self) -> Result<(Vec<String>, Vec<String>)> {
-    match self.call(&Request::Prune)? {
-      Reply::Pruned { dropped, removed } => {
+  /// Drops every merged workspace and forgets the dropped ones; with
+  /// `stale`, also drops the stale ones (finished, never merged, older
+  /// than `stale_days`), unmerged changes included: the caller asked.
+  pub fn prune(&self, stale: bool) -> Result<Pruned> {
+    let stale_days = stale.then_some(self.stale_days);
+    match self.call(&Request::Prune { stale_days })? {
+      Reply::Pruned {
+        dropped,
+        removed,
+        freed,
+      } => {
         let mut watched = self.shared.watched.lock().expect("watched");
         for name in &dropped {
           watched.remove(name);
         }
-        Ok((dropped, removed))
+        Ok(Pruned {
+          dropped,
+          removed,
+          freed,
+        })
       }
       _ => bail!("unexpected answer from the supervisor"),
     }
@@ -1258,13 +1349,14 @@ impl Helpers {
     }
   }
 
-  pub fn delete(&self, name: &str) -> Result<()> {
+  /// Deletes a workspace's folder; what it took, as far as known.
+  pub fn delete(&self, name: &str) -> Result<Option<u64>> {
     match self.call(&Request::Delete {
       workspace: name.to_string(),
     })? {
-      Reply::Deleted { .. } => {
+      Reply::Deleted { freed, .. } => {
         self.shared.watched.lock().expect("watched").remove(name);
-        Ok(())
+        Ok(freed)
       }
       _ => bail!("unexpected answer from the supervisor"),
     }
@@ -1538,24 +1630,115 @@ pub fn table_line(meta: &workspace::Meta, elapsed: Option<i64>) -> String {
   parts.join("  ")
 }
 
+/// One workspace for `chook --workspaces`, measured.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Listed {
+  pub name: String,
+  pub short_name: Option<String>,
+  /// The project it was made from.
+  pub project: PathBuf,
+  pub state: &'static str,
+  pub model: Option<String>,
+  pub task: String,
+  /// RFC 3339: when its record last changed.
+  pub updated: String,
+  pub files_changed: Option<usize>,
+  /// What its folder takes; none without a folder.
+  pub disk_bytes: Option<u64>,
+  /// Finished, never merged, unchanged for `stale_days`.
+  pub stale: bool,
+  pub path: PathBuf,
+}
+
+/// Every workspace in the folder, of any project, from the records alone
+/// (no git, no supervisor), each measured on disk.
+pub fn list_workspaces(dir: &Path, stale_days: u32) -> Vec<Listed> {
+  let now = chrono::Local::now();
+  workspace::list_dir(dir)
+    .into_iter()
+    .map(|m| {
+      let path = dir.join(&m.name);
+      let disk_bytes = (m.state != State::Dropped && path.is_dir())
+        .then(|| workspace::disk_usage(&path));
+      Listed {
+        stale: workspace::is_stale(&m, stale_days, now),
+        updated: workspace::last_change(&m)
+          .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        name: m.name.clone(),
+        short_name: m.short_name.clone(),
+        project: m.root.clone(),
+        state: m.state.name(),
+        model: m.model.clone(),
+        task: workspace::task_summary(&m.task),
+        files_changed: m.files_changed,
+        disk_bytes,
+        path,
+      }
+    })
+    .collect()
+}
+
 /// `chook --workspaces`: every workspace in the folder, of any project,
-/// from the metadata alone (no git, no supervisor).
-pub fn print_workspaces(dir: &Path) {
-  let all = workspace::list_dir(dir);
+/// with its size, and what they take together; `json`: one JSON object
+/// (`{"workspaces_dir", "disk_bytes", "stale_days", "workspaces": [...]}`).
+pub fn print_workspaces(dir: &Path, stale_days: u32, json: bool) {
+  let all = list_workspaces(dir, stale_days);
+  let total: u64 = all.iter().filter_map(|w| w.disk_bytes).sum();
+  if json {
+    let out = json!({
+      "workspaces_dir": dir,
+      "disk_bytes": total,
+      "stale_days": stale_days,
+      "workspaces": all,
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    return;
+  }
   if all.is_empty() {
     println!("no helper workspaces in {}", dir.display());
     return;
   }
-  let mut roots: Vec<&PathBuf> = all.iter().map(|m| &m.root).collect();
+  let mut roots: Vec<&PathBuf> = all.iter().map(|w| &w.project).collect();
   roots.sort();
   roots.dedup();
   for root in roots {
     println!("{}", root.display());
-    for meta in all.iter().filter(|m| &m.root == root) {
-      println!("  {}", table_line(meta, meta.elapsed_secs()));
+    for w in all.iter().filter(|w| &w.project == root) {
+      println!("  {}", listed_line(w));
     }
   }
-  println!("({})", dir.display());
+  let stale = all.iter().filter(|w| w.stale).count();
+  let mut tail =
+    format!("{} in {}", workspace::human_size(total), dir.display());
+  if stale > 0 {
+    tail.push_str(&format!(
+      "; {stale} stale (finished, never merged, unchanged for {stale_days} \
+       days or more): /prune stale in the project deletes them"
+    ));
+  }
+  println!("({tail})");
+}
+
+/// One line of `chook --workspaces`.
+fn listed_line(w: &Listed) -> String {
+  let state = if w.stale {
+    format!("{} (stale)", w.state)
+  } else {
+    w.state.to_string()
+  };
+  let mut parts = vec![format!("{:<36}", w.name), format!("{state:<17}")];
+  parts.push(format!(
+    "{:>8}",
+    w.disk_bytes
+      .map(workspace::human_size)
+      .unwrap_or("–".into())
+  ));
+  parts.push(format!("{:<14}", w.model.as_deref().unwrap_or("-")));
+  if let Some(n) = w.files_changed {
+    parts.push(format!("{n} file{}", if n == 1 { "" } else { "s" }));
+  }
+  parts.push(w.task.clone());
+  parts.join("  ")
 }
 
 /// One line for the status: `helpers: orchestrator, up to 3 at once ·
@@ -1728,6 +1911,29 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
       }),
       &["name"],
     ),
+    function(
+      "drop_agent",
+      "Delete a finished helper's workspace (its copy of the project, its \
+       branch there, its log) once its work is merged or not wanted. \
+       Goes without asking when nothing unmerged would be lost; when it \
+       holds changes that were never merged, the user is asked first. \
+       Not for a queued or running helper."
+        .to_string(),
+      json!({
+        "name": {"type": "string", "description": "The helper's name."}
+      }),
+      &["name"],
+    ),
+    function(
+      "cleanup_agents",
+      "Delete the workspaces that hold nothing unmerged: merged helpers' \
+       and those of this session's finished helpers that changed nothing. \
+       Returns what was deleted, the disk space freed, and the helpers \
+       whose unmerged work stays."
+        .to_string(),
+      json!({}),
+      &[],
+    ),
   ];
   if repos.len() < 2
     && let Some(props) =
@@ -1842,6 +2048,80 @@ fn helper_text(
     ));
   }
   text
+}
+
+/// What the model is told about cleaning up helpers' workspaces (after
+/// the rest of the helper instructions). `keep_merged`: the user keeps
+/// merged workspaces.
+pub fn hygiene_text(keep_merged: bool) -> &'static str {
+  if keep_merged {
+    " The user keeps merged helpers' workspaces. When a task is done, call \
+     cleanup_agents (it deletes finished helpers' workspaces that changed \
+     nothing); drop_agent deletes one you no longer need (asking the user \
+     when unmerged changes would be lost)."
+  } else {
+    " A merged helper's workspace is deleted with the merge. When a task is \
+     done, call cleanup_agents (it deletes the rest that holds nothing \
+     unmerged); drop_agent deletes one you no longer need (asking the user \
+     when unmerged changes would be lost)."
+  }
+}
+
+/// How many workspaces a project has and what they take on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+  /// Workspaces with a folder.
+  pub count: usize,
+  /// What their folders take, as far as measured.
+  pub disk_bytes: u64,
+  /// Some sizes are still being measured (or were never measured).
+  pub pending: bool,
+  /// Merged, folder still there.
+  pub merged: Vec<String>,
+  /// Finished, never merged, older than `stale_days` (display names).
+  pub stale: Vec<String>,
+  pub stale_days: u32,
+}
+
+/// The [`Summary`] of `all` at `now`.
+pub fn summarize(
+  all: &[Usage],
+  stale_days: u32,
+  now: chrono::DateTime<chrono::Local>,
+) -> Summary {
+  let mut s = Summary {
+    stale_days,
+    ..Summary::default()
+  };
+  for u in all {
+    let m = &u.info.meta;
+    if m.state == State::Dropped {
+      continue;
+    }
+    s.count += 1;
+    match u.disk_bytes {
+      Some(b) => s.disk_bytes += b,
+      None => s.pending = true,
+    }
+    s.pending |= u.disk_pending;
+    if m.state == State::Merged {
+      s.merged.push(m.display_name().to_string());
+    }
+    if workspace::is_stale(m, stale_days, now) {
+      s.stale.push(m.display_name().to_string());
+    }
+  }
+  s
+}
+
+/// `2 stale workspaces (/prune stale)` for the status line; none
+/// without stale ones.
+pub fn stale_note(s: &Summary) -> Option<String> {
+  match s.stale.len() {
+    0 => None,
+    1 => Some("1 stale workspace (/prune stale)".to_string()),
+    n => Some(format!("{n} stale workspaces (/prune stale)")),
+  }
 }
 
 /// What a helper is told about its role.
@@ -2079,6 +2359,94 @@ mod tests {
       "helpers: up to 2 at once · repositories api, web · m · not \
        kernel-sandboxed on this system"
     );
+  }
+
+  #[test]
+  fn the_model_is_told_to_clean_up_briefly() {
+    let off = hygiene_text(false);
+    assert!(off.contains("deleted with the merge"), "{off}");
+    let on = hygiene_text(true);
+    assert!(on.contains("keeps merged"), "{on}");
+    for text in [off, on] {
+      for part in ["call cleanup_agents", "drop_agent", "asking the user"] {
+        assert!(text.contains(part), "{part}: {text}");
+      }
+      // It goes into every request: kept short.
+      assert!(text.len() < 300, "{} characters", text.len());
+    }
+    let defs = definitions(3, &[]);
+    let drop = defs
+      .iter()
+      .find(|d| d["function"]["name"] == "drop_agent")
+      .unwrap();
+    assert_eq!(drop["function"]["parameters"]["required"], json!(["name"]));
+    let about = drop["function"]["description"].as_str().unwrap();
+    assert!(about.contains("the user is asked first"), "{about}");
+    assert!(about.contains("Not for a queued or running"), "{about}");
+  }
+
+  #[test]
+  fn the_summary_counts_sizes_merged_and_stale_ones() {
+    let now = chrono::Local::now();
+    let usage = |name: &str, state: State, days: i64, bytes: Option<u64>| {
+      let mut info = Info {
+        meta: workspace::Meta {
+          name: format!("p-{name}"),
+          task: "x".into(),
+          model: None,
+          state,
+          root: std::path::PathBuf::from("/p"),
+          repo: "p".into(),
+          branch: name.into(),
+          base_commit: "abcd".into(),
+          base_branch: None,
+          created: now - chrono::Duration::days(days),
+          started: None,
+          finished: None,
+          summary: None,
+          error: None,
+          files_changed: None,
+          lock: None,
+          short_name: Some(name.into()),
+          repos: Vec::new(),
+          session: None,
+          updated: None,
+          last_task: None,
+          adopted: false,
+        },
+        elapsed_secs: None,
+        path: std::path::PathBuf::from("/w"),
+        log: std::path::PathBuf::from("/w/log"),
+      };
+      info.meta.updated = Some(now - chrono::Duration::days(days));
+      Usage {
+        info,
+        disk_bytes: bytes,
+        disk_pending: false,
+        live: false,
+      }
+    };
+    let all = [
+      usage("old", State::Done, 20, Some(300)),
+      usage("new", State::Failed, 1, Some(200)),
+      usage("in", State::Merged, 30, Some(100)),
+      usage("gone", State::Dropped, 40, None),
+      usage("busy", State::Running, 0, None),
+    ];
+    let s = summarize(&all, 14, now);
+    assert_eq!(s.count, 4);
+    assert_eq!(s.disk_bytes, 600);
+    // Busy has no size yet.
+    assert!(s.pending);
+    assert_eq!(s.merged, ["in"]);
+    assert_eq!(s.stale, ["old"]);
+    assert_eq!(
+      stale_note(&s).as_deref(),
+      Some("1 stale workspace (/prune stale)")
+    );
+    let s = summarize(&all[1..3], 14, now);
+    assert!(!s.pending);
+    assert_eq!(stale_note(&s), None);
   }
 
   #[test]

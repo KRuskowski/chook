@@ -51,7 +51,7 @@ A list (`a, b` or `[a, b]` or one `- a` per line) of what the answer may use; ev
 
 | Entry | Allows |
 |-------|--------|
-| `read`, `write`, `edit`, `delete`, `run`, `spawn`, `merge`, `memory`, `mcp`, `web` | that permission class's tools (`edit` includes `move_file`) |
+| `read`, `write`, `edit`, `delete`, `run`, `spawn`, `merge`, `helpers`, `memory`, `mcp`, `web` | that permission class's tools (`edit` includes `move_file`) |
 | `read_file`, `list_files`, `search`, `write_file`, `edit_file`, `multi_edit`, `delete_file`, `run_command`, `web_fetch`, `mcp__github__*` … | those tools (globs for MCP) |
 | `Read`, `Write`, `Edit`, `MultiEdit`, `Grep`, `Glob`, `LS`, `Task`, `WebFetch`, `WebSearch`, `TodoWrite` | Claude Code's names for chook's tools (`Edit` and `MultiEdit` are `edit_file` and `multi_edit`, `TodoWrite` is `update_tasks`) |
 | `Bash` | `run_command` (and `command_output`, `stop_command`) |

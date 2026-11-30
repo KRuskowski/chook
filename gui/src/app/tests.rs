@@ -2481,3 +2481,139 @@ fn a_resumed_conversation_says_it_is_loading_and_why_it_failed() {
     card_markdown(&app)
   );
 }
+
+/// The sidebar out, with `list` as the answer to `workspaces/list`.
+fn with_workspace_list(list: Value) -> App {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.input(
+    &InputEvent::key(Key::char('w'), Modifiers::CTRL_SHIFT),
+    &mut clip,
+  );
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/list"]);
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id,
+                        "result": list}))]);
+  app.outbox();
+  settled(&mut app);
+  app
+}
+
+/// A workspace for `workspaces/list`.
+fn ws_entry(name: &str, state: &str, bytes: Option<u64>) -> Value {
+  json!({"name": format!("p-{name}"), "short_name": name, "state": state,
+    "task": "t", "branch": format!("p-{name}"), "this_session": false,
+    "live": false, "created": "2026-11-28T10:00:00Z", "multi": false,
+    "disk_bytes": bytes, "files_changed": 2, "added": 12, "removed": 3,
+    "repos": []})
+}
+
+#[test]
+fn the_workspaces_section_shows_sizes_ages_and_stale_ones() {
+  let mut old = ws_entry("old", "done", Some(700_000_000));
+  old["stale"] = json!(true);
+  let mut new = ws_entry("new", "failed", None);
+  new["disk_pending"] = json!(true);
+  let app = with_workspace_list(json!({
+    "workspaces": [old, new], "repos": ["p"],
+    "disk_bytes": 700_000_000u64, "disk_pending": true, "stale_days": 14}));
+  let all = texts(&app).join("\n");
+  // The section's head: the total so far, and how many went stale.
+  assert!(all.contains("700.0 MB…"), "{all}");
+  assert!(all.contains("1 stale"), "{all}");
+  // Each entry: its size (… while measured), and stale ones say so.
+  assert!(all.contains("700.0 MB"), "{all}");
+  assert!(all.contains("stale"), "{all}");
+  assert!(all.contains('…'), "{all}");
+  assert!(spot(&app, "ws-prune-stale").is_some(), "{all}");
+}
+
+#[test]
+fn prune_stale_asks_names_them_and_prunes_with_stale() {
+  let mut old = ws_entry("old", "done", Some(1_000));
+  old["stale"] = json!(true);
+  let mut app = with_workspace_list(json!({
+    "workspaces": [old, ws_entry("fresh", "done", Some(10))],
+    "repos": ["p"], "disk_bytes": 1010, "stale_days": 14}));
+  let mut clip = MemoryClipboard::new();
+  assert!(app.click("ws-prune-stale"));
+  assert_eq!(
+    app.model.workspaces.stage,
+    WorkspaceStage::ConfirmPruneStale
+  );
+  settled(&mut app);
+  // The question is the card's Markdown.
+  let mut asked = String::new();
+  walk(&app.ui, &mut |w| {
+    if let Widget::Markdown { source, .. } = w {
+      asked.push_str(source);
+    }
+  });
+  assert!(asked.contains("**old**"), "{asked}");
+  assert!(!asked.contains("fresh"), "{asked}");
+  assert!(asked.contains("never merged"), "{asked}");
+  // Its view shows (workspaces/get), nothing is pruned before the yes.
+  let before = methods(&app.outbox());
+  assert!(!before.contains(&"workspaces/prune".into()), "{before:?}");
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/prune"]);
+  assert_eq!(out[0].params, json!({"stale": true}));
+}
+
+#[test]
+fn sizes_being_measured_are_asked_for_again() {
+  let mut app = with_workspace_list(json!({
+    "workspaces": [ws_entry("x", "done", None)], "repos": ["p"],
+    "disk_bytes": 0, "disk_pending": true}));
+  app.frame(size(), 1.0);
+  assert!(app.outbox().is_empty(), "not at once");
+  assert!(app.next_poll().is_some());
+  app.frame(size(), 0.6);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/list"]);
+  // Measured: no more asking.
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+    "workspaces": [ws_entry("x", "done", Some(5))], "repos": ["p"],
+    "disk_bytes": 5, "disk_pending": false}}))]);
+  for _ in 0..4 {
+    app.frame(size(), 1.0);
+  }
+  assert!(app.outbox().is_empty());
+  assert!(app.next_poll().is_none());
+}
+
+#[test]
+fn big_or_stale_workspaces_show_in_the_status_line() {
+  let mut app = ready();
+  let status = |usage: Value| {
+    event(
+      json!({"type": "status_changed", "model": "a", "provider": "p",
+      "mode": "ask", "tools": true, "busy": false, "helpers": [],
+      "workspaces": usage}),
+    )
+  };
+  let find = |app: &App| {
+    view::status_pieces(&app.model, &app.theme)
+      .into_iter()
+      .find(|p| p.action == Some("status:workspaces"))
+      .map(|p| p.rich.text().to_string())
+  };
+  app.pump([status(json!({"count": 3, "disk_bytes": 400_000_000u64,
+                          "stale": [], "stale_days": 14}))]);
+  assert_eq!(find(&app), None, "small and fresh: nothing");
+  app.pump([status(json!({"count": 3, "disk_bytes": 1_200_000_000u64,
+                          "stale": [], "stale_days": 14}))]);
+  let shown = find(&app).unwrap_or_default();
+  assert!(shown.ends_with("workspaces 1.2 GB"), "{shown}");
+  app.pump([status(json!({"count": 3, "disk_bytes": 1_000u64,
+                          "stale": ["a", "b"], "stale_days": 14}))]);
+  let shown = find(&app).unwrap_or_default();
+  assert!(shown.ends_with("workspaces 1 KB · 2 stale"), "{shown}");
+  // A click brings out the sidebar with the workspaces, fresh.
+  assert!(!app.sidebar_shown());
+  app.outbox();
+  assert!(app.click("status:workspaces"));
+  assert!(app.sidebar_shown());
+  assert_eq!(methods(&app.outbox()), ["workspaces/list"]);
+}

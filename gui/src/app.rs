@@ -108,6 +108,10 @@ struct ListCache {
 /// Revision that no entry has: the card is rebuilt at the next sync.
 const STALE: u64 = u64::MAX;
 
+/// Seconds between asking for the workspaces while their sizes are still
+/// being measured.
+const WS_POLL: f64 = 1.5;
+
 /// The app.
 pub struct App {
   pub screen: Screen,
@@ -160,6 +164,9 @@ pub struct App {
   pub mem_body: String,
   /// The workspace panel's text field (a new name, a message).
   pub ws_text: String,
+  /// When to ask for the workspaces again, in the animator's time
+  /// (sizes still being measured).
+  ws_poll_at: Option<f64>,
   /// The text of the instruction file in the Instructions panel.
   pub instr_text: String,
   /// Seconds since 1970 to show ages against; the clock when `None`
@@ -375,6 +382,7 @@ impl App {
       mem_desc: String::new(),
       mem_body: String::new(),
       ws_text: String::new(),
+      ws_poll_at: None,
       instr_text: String::new(),
       now_override: None,
       tooltips: static_tooltips(),
@@ -629,6 +637,7 @@ impl App {
       moving |= gloomy_core::tick(o, dt);
     }
     moving |= self.memory_frame();
+    self.poll_workspaces();
     self.rebuild();
     moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
   }
@@ -645,6 +654,34 @@ impl App {
   /// Seconds until the next toast goes away, if one is shown.
   pub fn next_expiry(&self) -> Option<f32> {
     self.toasts.next_expiry()
+  }
+
+  /// Seconds until the workspaces are asked for again (sizes still
+  /// being measured).
+  pub fn next_poll(&self) -> Option<f32> {
+    let now = self.anim.borrow().now();
+    self.ws_poll_at.map(|t| (t - now).max(0.0) as f32)
+  }
+
+  /// While the workspaces are on show and some of their sizes are still
+  /// being measured (in the background, by chook), asks for them again
+  /// every [`WS_POLL`] seconds, so that the sizes fill in.
+  fn poll_workspaces(&mut self) {
+    let open =
+      self.sidebar_shown() || matches!(self.model.tab, Tab::Workspace(_));
+    if !(open && self.model.workspaces_measuring()) {
+      self.ws_poll_at = None;
+      return;
+    }
+    let now = self.anim.get_mut().now();
+    match self.ws_poll_at {
+      None => self.ws_poll_at = Some(now + WS_POLL),
+      Some(t) if now >= t => {
+        self.ws_poll_at = None;
+        self.model.open_workspaces();
+      }
+      Some(_) => {}
+    }
   }
 
   /// Seconds until a stepped animation (the chick) shows its next pose.
@@ -1629,7 +1666,9 @@ impl App {
     if matches!(self.model.tab, Tab::Workspace(_))
       && matches!(
         self.model.workspaces.stage,
-        WorkspaceStage::ConfirmDrop(_) | WorkspaceStage::ConfirmPrune
+        WorkspaceStage::ConfirmDrop(_)
+          | WorkspaceStage::ConfirmPrune
+          | WorkspaceStage::ConfirmPruneStale
       )
     {
       match key {
@@ -2599,6 +2638,23 @@ impl App {
       ("ws-drop", _) | ("ws-rename", _) | ("ws-prune", _) => {
         self.workspace_ask(verb)
       }
+      ("ws-prune-stale", _) => {
+        // From the sidebar too: on a stale workspace's view, which asks.
+        let first = self
+          .model
+          .stale_workspaces()
+          .first()
+          .map(|w| w.name.clone());
+        if !matches!(self.model.tab, Tab::Workspace(_))
+          && let Some(name) = first
+        {
+          self.model.select_workspace(&name);
+        }
+        self.interaction.focused_id = None;
+        self
+          .model
+          .workspace_stage(WorkspaceStage::ConfirmPruneStale);
+      }
       ("ws-back", _) => self.model.workspace_stage(WorkspaceStage::List),
       ("ws-confirm", _) => {
         let text = self.ws_text.clone();
@@ -2631,6 +2687,7 @@ impl App {
         "mode" => self.open_popover(action, |m| m.open_mode()),
         "context" => self.open_popover(action, |m| m.open_context()),
         "notes" => self.shortcut("memory"),
+        "workspaces" => self.shortcut("workspaces"),
         // The others only explain themselves in a tooltip.
         _ => {}
       },
@@ -3227,6 +3284,11 @@ fn static_tooltips_base() -> Tooltips {
     ("ws-rename", "Give the workspace another short name"),
     ("ws-drop", "Delete the workspace's folder (asks first)"),
     ("ws-prune", "Delete every merged workspace (asks first)"),
+    (
+      "ws-prune-stale",
+      "Delete the stale workspaces: finished, never merged, unchanged for \
+       a while (asks first)",
+    ),
     ("ws-confirm", "Go ahead <kbd>Enter</kbd>"),
     ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),

@@ -82,13 +82,18 @@
         },
         "disk_bytes": {
           "default": null,
-          "description": "What its folder takes on disk.",
+          "description": "What its folder takes on disk, as last measured.",
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
+        },
+        "disk_pending": {
+          "default": false,
+          "description": "Its size is being measured (in the background); `disk_bytes` is\nolder or missing. Ask again in a moment.",
+          "type": "boolean"
         },
         "elapsed_secs": {
           "default": null,
@@ -189,6 +194,11 @@
             "string",
             "null"
           ]
+        },
+        "stale": {
+          "default": false,
+          "description": "Finished, never merged, and unchanged for the project's\n`stale_days`.",
+          "type": "boolean"
         },
         "started": {
           "default": null,
@@ -345,6 +355,26 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "disk_bytes": {
+      "default": null,
+      "description": "What all workspace folders take together, as far as measured.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "disk_pending": {
+      "default": false,
+      "description": "Some sizes are still being measured; ask again in a moment.",
+      "type": "boolean"
+    },
+    "keep_merged": {
+      "default": false,
+      "description": "Merged workspaces are kept (`[helpers] keep_merged`); otherwise\nthey are deleted right after the merge.",
+      "type": "boolean"
+    },
     "repos": {
       "default": [],
       "description": "The project's repositories, in merge order.",
@@ -352,6 +382,16 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "stale_days": {
+      "default": null,
+      "description": "After how many days a finished, unmerged workspace is stale.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "unavailable": {
       "default": null,
