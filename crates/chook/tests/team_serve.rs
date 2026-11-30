@@ -24,8 +24,11 @@ use std::time::{Duration, Instant};
 use chook_core::memory::{Memory, RegionKind, RegionSet};
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(60);
+/// How long a turn or a merge may take in all, and chook may stay silent
+/// meanwhile. Helpers start slowly on a busy machine (each creates its
+/// memory layers, which flushes some forty files), so this only stops a
+/// test that hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 // A scripted provider.
 
@@ -210,7 +213,8 @@ impl Marks {
 
   /// Blocks the request being answered until `mark` is set.
   fn wait(&self, mark: &str) {
-    let deadline = Instant::now() + STEP;
+    // Another helper's step, which may first have to start.
+    let deadline = Instant::now() + LIMIT;
     while !self.has(mark) {
       assert!(Instant::now() < deadline, "never got {mark}");
       thread::sleep(Duration::from_millis(20));
@@ -300,9 +304,9 @@ impl Server {
   }
 
   fn next(&self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
     }
   }
@@ -316,7 +320,7 @@ impl Server {
     events: &mut Vec<Value>,
   ) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -346,7 +350,7 @@ impl Server {
   ) -> Vec<Value> {
     let mut events = Vec::new();
     let sent = self.send("turn/send", json!({"text": text}));
-    let deadline = Instant::now() + STEP * 2;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "the turn never finished");
       let msg = self.next();
@@ -693,7 +697,13 @@ fn an_unanswered_question_times_out_and_the_helper_decides() {
   let resolved = of_type(&events, "helper_question_resolved");
   assert_eq!(resolved.len(), 1, "{events:#?}");
   assert_eq!(resolved[0]["by"], "timeout");
-  assert!(started.elapsed() < STEP, "{:?}", started.elapsed());
+  // Well before the default timeout the helper would otherwise wait.
+  let default = chook_core::config::DEFAULT_QUESTION_TIMEOUT_SECS;
+  assert!(
+    started.elapsed() < Duration::from_secs(default),
+    "{:?}",
+    started.elapsed()
+  );
 }
 
 #[test]
@@ -928,14 +938,19 @@ fn two_helpers_share_the_board_and_overlapping_claims_are_reported() {
   let parent = reqs.iter().find(|r| !is_helper(r)).unwrap();
   let names = tool_names(parent);
   for tool in ["board_post", "board_search", "board_read", "board_promote"] {
-    assert!(names.contains(&tool.to_string()), "{names:?}");
+    assert!(
+      names.contains(&tool.to_string()),
+      "{names:?}\n{}",
+      system(parent)
+    );
   }
   assert!(
     !names.contains(&"ask_orchestrator".to_string()),
     "{names:?}"
   );
   assert!(system(parent).contains("board"), "{}", system(parent));
-  assert!(tool_result(&reqs, "p_decide").contains("Posted"));
+  let decided = tool_result(&reqs, "p_decide");
+  assert!(decided.contains("Posted"), "{decided}");
 
   // web found api's interface ...
   let found = tool_result(&reqs, "w_search");

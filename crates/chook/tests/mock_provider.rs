@@ -318,6 +318,83 @@ fn assert_ok(out: &Output) {
   );
 }
 
+/// A chook started with piped output, read as it comes (so a full pipe
+/// never stalls it), that a test can wait on for a condition.
+#[cfg(unix)]
+struct Running {
+  child: std::process::Child,
+  out: thread::JoinHandle<Vec<u8>>,
+  err: thread::JoinHandle<Vec<u8>>,
+}
+
+#[cfg(unix)]
+impl Running {
+  fn spawn(mut cmd: Command) -> Running {
+    let mut child = cmd.spawn().expect("run chook");
+    let read = |mut pipe: Box<dyn Read + Send>| {
+      thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+      })
+    };
+    let out = read(Box::new(child.stdout.take().expect("piped stdout")));
+    let err = read(Box::new(child.stderr.take().expect("piped stderr")));
+    Running { child, out, err }
+  }
+
+  fn id(&self) -> i32 {
+    self.child.id() as i32
+  }
+
+  /// Waits until `ready` holds: an error when chook ended first or
+  /// `limit` passed.
+  fn wait_for(
+    &mut self,
+    ready: impl Fn() -> bool,
+    limit: Duration,
+  ) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+      if ready() {
+        return Ok(());
+      }
+      if let Some(status) = self.child.try_wait().unwrap() {
+        return Err(format!("chook ended: {status}"));
+      }
+      if std::time::Instant::now() >= deadline {
+        return Err(format!("not within {} s", limit.as_secs()));
+      }
+      thread::sleep(Duration::from_millis(50));
+    }
+  }
+
+  /// Whether chook ends within `limit`.
+  fn ends_within(&mut self, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while self.child.try_wait().unwrap().is_none() {
+      if std::time::Instant::now() >= deadline {
+        return false;
+      }
+      thread::sleep(Duration::from_millis(50));
+    }
+    true
+  }
+
+  /// Kills chook if it still runs, and gives its output.
+  fn stop(mut self) -> Output {
+    if self.child.try_wait().unwrap().is_none() {
+      self.child.kill().ok();
+    }
+    let status = self.child.wait().unwrap();
+    Output {
+      status,
+      stdout: self.out.join().unwrap(),
+      stderr: self.err.join().unwrap(),
+    }
+  }
+}
+
 /// TOML string literal for a path (backslashes on Windows).
 fn toml_path(p: &Path) -> String {
   format!("'{}'", p.display())
@@ -516,7 +593,11 @@ fn providers_marks_the_choice_and_why() {
   assert!(text.contains("* work is used (default in the config file)"));
   assert!(text.contains(&mock.url));
   assert!(text.contains(&sb.config().display().to_string()));
+  // The width chook chose, not that of the test's temporary folder: a
+  // path is printed whole, however long it is.
+  let sandbox = sb.dir.display().to_string();
   for line in text.lines() {
+    let line = line.replace(&sandbox, "/tmp/sb");
     assert!(line.chars().count() <= 80, "too wide: {line:?}");
   }
   assert!(mock.requests().is_empty(), "--providers sends nothing");
@@ -1812,8 +1893,9 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
       return None;
     }
     if is_helper_request(req) {
-      // A helper whose model takes far too long.
-      thread::sleep(Duration::from_secs(60));
+      // A helper whose model never answers while the test runs: only
+      // Ctrl+C can end the wait.
+      thread::sleep(Duration::from_secs(600));
       return Some(text_reply("too late"));
     }
     Some(match tool_results(req) {
@@ -1844,37 +1926,42 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
       });
     }
   }
-  let started = std::time::Instant::now();
-  let mut child = cmd.spawn().unwrap();
-  let pid = child.id() as i32;
-  // Ctrl+C once the parent waits for the helper.
-  let deadline = started + Duration::from_secs(20);
-  while mock
-    .requests()
-    .iter()
-    .filter(|r| !is_helper_request(r))
-    .count()
-    < 2
-    || !mock.requests().iter().any(is_helper_request)
-  {
-    if std::time::Instant::now() >= deadline {
-      child.kill().ok();
-      let out = child.wait_with_output().unwrap();
-      let log = sb.workspaces().join("project-slow/.chook/helper.log");
-      panic!(
-        "never got to the wait\n{}\nthe helper's log:\n{}",
-        stderr(&out),
-        std::fs::read_to_string(log).unwrap_or_default()
-      );
-    }
-    thread::sleep(Duration::from_millis(50));
+  let mut child = Running::spawn(cmd);
+  let pid = child.id();
+  let helper_log = sb.workspaces().join("project-slow/.chook/helper.log");
+  let helper_log = || std::fs::read_to_string(&helper_log).unwrap_or_default();
+  // Ctrl+C once the parent waits for the helper: it asked twice (the
+  // second time with the helper started, answered with wait_agents) and
+  // the helper asked its model. Starting a helper takes seconds, more on
+  // a busy machine: the bound is generous, it only stops a hung test.
+  let waits = || {
+    let reqs = mock.requests();
+    reqs.iter().filter(|r| !is_helper_request(r)).count() >= 2
+      && reqs.iter().any(is_helper_request)
+  };
+  if let Err(why) = child.wait_for(waits, Duration::from_secs(180)) {
+    let out = child.stop();
+    panic!(
+      "never got to the wait ({why})\n{}\nthe helper's log:\n{}",
+      stderr(&out),
+      helper_log()
+    );
   }
   thread::sleep(Duration::from_millis(800));
   // SAFETY: plain kill(2) on our own child.
   unsafe { libc::kill(pid, libc::SIGINT) };
-  let out = child.wait_with_output().unwrap();
+  // The helper never answers: only Ctrl+C ends the wait, so chook ending
+  // at all shows that it worked. If it does not, the test fails here.
+  if !child.ends_within(Duration::from_secs(120)) {
+    let out = child.stop();
+    panic!(
+      "Ctrl+C did not stop the wait\n{}\nthe helper's log:\n{}",
+      stderr(&out),
+      helper_log()
+    );
+  }
+  let out = child.stop();
   assert_ok(&out);
-  assert!(started.elapsed() < Duration::from_secs(40));
   assert_eq!(stdout(&out), "Stopped waiting.\n", "{}", stderr(&out));
   let parent: Vec<Request> = mock
     .requests()

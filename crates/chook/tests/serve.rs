@@ -1119,6 +1119,18 @@ fn a_client_that_asks_hears_of_a_newer_release() {
            "update_check": true}),
   );
   assert_eq!(result["capabilities"]["update_check"], true, "{result}");
+  // The check runs in the background and may answer after the status:
+  // read on until it does (`next` gives up after a while).
+  let mut events = events;
+  while update_events(&events).is_empty() {
+    let msg = server.next();
+    if msg["method"] == "event" {
+      events.push(msg["params"].clone());
+    }
+  }
+  // One more round trip: a second event would be there by now.
+  let status = server.send("status", json!({}));
+  server.response(status, &mut events);
   let updates = update_events(&events);
   assert_eq!(updates.len(), 1, "{events:#?}");
   assert_eq!(updates[0]["version"], "999.0.0");

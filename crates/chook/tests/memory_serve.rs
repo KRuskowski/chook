@@ -19,8 +19,11 @@ use std::time::{Duration, Instant};
 use chook_core::memory::{Memory, RegionKind, RegionSet};
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(60);
+/// How long a turn or a merge may take in all, and chook may stay silent
+/// meanwhile. Helpers start slowly on a busy machine (each creates its
+/// memory layers, which flushes some forty files), so this only stops a
+/// test that hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 // A scripted provider.
 
@@ -244,9 +247,9 @@ impl Server {
   }
 
   fn next(&self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
     }
   }
@@ -260,7 +263,7 @@ impl Server {
     events: &mut Vec<Value>,
   ) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -283,7 +286,7 @@ impl Server {
   /// Reads events until the turn is over; approvals are answered with
   /// `answer`, which returns the `approval/answer` params.
   fn finish_turn(&mut self, answer: &mut dyn FnMut(&Value) -> Value) {
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "the turn never finished");
       let msg = self.next();
@@ -938,7 +941,7 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
   // The merge asks first, then whether to keep the notes, and where.
   let mut asked = Vec::new();
   let merge = server.send("helpers/merge", json!({"name": "project-fix-add"}));
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   let merged = loop {
     assert!(Instant::now() < deadline, "the merge never finished");
     let msg = server.next();
