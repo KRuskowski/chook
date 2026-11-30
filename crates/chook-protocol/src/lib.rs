@@ -1,10 +1,12 @@
 //! The chook engine protocol: JSON-RPC 2.0 messages between a client (the
 //! terminal UI, a desktop app, a script) and `chook serve --stdio`.
 //!
-//! This crate holds only the types: the JSON-RPC envelope, the method
-//! names with their parameters and results, and the events the engine
-//! sends while it works. A client depends on this crate alone; it never
-//! needs chook's engine.
+//! This crate holds the types: the JSON-RPC envelope, the method names
+//! with their parameters and results, and the events the engine sends
+//! while it works. A client depends on this crate alone; it never needs
+//! chook's engine. Two pieces the clients share with the terminal chat
+//! are here too: the catalogue of slash commands ([`commands`]) and the
+//! input history file ([`history`]).
 //!
 //! Framing: one JSON-RPC message per line (UTF-8, compact JSON, `\n` at
 //! the end). See `docs/protocol.md` for the method and event tables, an
@@ -79,6 +81,9 @@ pub struct RpcError {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub data: Option<Value>,
 }
+
+pub mod commands;
+pub mod history;
 
 /// The error codes chook uses: the JSON-RPC ones and two of its own.
 pub mod error_code {
@@ -703,9 +708,18 @@ pub struct Status {
   /// What this session's answers cost so far, when the provider says.
   #[serde(default)]
   pub session_cost: Option<f64>,
+  /// What the session's helpers cost so far, on top of `session_cost`
+  /// (the session's total is the two together), when their provider
+  /// says; none without helpers.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub helpers_cost: Option<f64>,
   /// Tokens and time of the last complete answer.
   #[serde(default)]
   pub last: Option<Usage>,
+  /// The running turn so far: tokens, cost and time of its requests
+  /// together, after each of them; none between turns.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub turn: Option<Usage>,
   /// The current conversation, once it has been saved.
   #[serde(default)]
   pub conversation: Option<String>,
@@ -759,6 +773,46 @@ pub struct ContextStatus {
   /// How often this conversation was compacted.
   #[serde(default)]
   pub compactions: u32,
+}
+
+/// What a request reported by `usage_updated` was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+  /// The model's answer: a request of the turn (one per round of tool
+  /// calls).
+  Answer,
+  /// A summary of the older part of the conversation (compaction).
+  Compaction,
+}
+
+/// Tokens and cost after one request to the model ended, as the
+/// provider reported them (`usage_updated`). Nothing is estimated: a
+/// request counts once its answer is complete.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct UsageUpdate {
+  pub source: UsageSource,
+  /// That request alone.
+  pub request: Usage,
+  /// The running turn so far: its answer requests together, as
+  /// `turn_finished` reports them at its end; none outside a turn (a
+  /// `/compact`).
+  #[serde(default)]
+  pub turn: Option<Usage>,
+  /// As in [`Status::session_cost`], this request included.
+  #[serde(default)]
+  pub session_cost: Option<f64>,
+  /// As in [`Status::helpers_cost`].
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub helpers_cost: Option<f64>,
+  /// How full the context window is now.
+  pub context: ContextStatus,
+  /// Spend and limit of the key, this turn so far included, when the
+  /// provider reports them.
+  #[serde(default)]
+  pub budget: Budget,
 }
 
 /// Why a conversation was compacted.
@@ -822,6 +876,10 @@ pub struct ContextReport {
   /// Automatic recall also looks in the history.
   #[serde(default)]
   pub history_recall: bool,
+  /// Asked while a turn ran: the numbers are those of the conversation
+  /// as of the turn's last request, not of the finished turn.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub during_turn: bool,
 }
 
 fn history_off() -> String {
@@ -1659,8 +1717,12 @@ pub enum Event {
   ContinueResolved { id: u64, keep_going: bool },
   /// The turn is over.
   TurnFinished(TurnSummary),
+  /// A request to the model ended and its tokens are counted: after
+  /// each round of the turn and each summary of a compaction. The status
+  /// says the same from then on.
+  UsageUpdated(Box<UsageUpdate>),
   /// Model, effort, mode, budget, cost or helpers changed.
-  StatusChanged(Status),
+  StatusChanged(Box<Status>),
   /// The model's task list changed (`update_tasks`, a new or resumed
   /// conversation): the whole list, empty when there is none.
   TasksUpdated { tasks: Vec<TaskItem> },
@@ -1798,6 +1860,12 @@ pub enum Event {
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
+  /// The request `id` (`method`) changes the session and waits for the
+  /// running turn (or compaction, or merge); its answer comes once that
+  /// is over. Sent at once, before anything else of that request, so a
+  /// client can show "after this turn" instead of a spinner. Reads never
+  /// wait and never get this.
+  RequestWaiting { id: Id, method: String },
   /// A newer chook release is published (the daily look, see
   /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
   /// one, and the release page. Sent at most once per new version and
@@ -4477,6 +4545,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("history.json", one::<History>()),
     ("compact-params.json", one::<CompactParams>()),
     ("compacted.json", one::<Compacted>()),
+    ("usage-update.json", one::<UsageUpdate>()),
     ("context-report.json", one::<ContextReport>()),
     ("resume-params.json", one::<ResumeParams>()),
     ("rename-params.json", one::<RenameParams>()),

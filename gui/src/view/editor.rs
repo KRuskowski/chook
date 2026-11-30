@@ -103,7 +103,9 @@ pub fn editor(app: &App) -> Widget {
     theme,
   )
   .label(12.0);
-  let lines = ((app.size.y - 300.0) / 19.0).clamp(6.0, 34.0) as usize;
+  // A line of the editor: 19 pixels at the default code size.
+  let line_h = ui::text_sizes().code_px(19.0);
+  let lines = ((app.size.y - 300.0) / line_h).clamp(6.0, 34.0) as usize;
   let field = if state.preview {
     let shown = if state.text.trim().is_empty() {
       "*Nothing to show yet.*".to_string()
@@ -133,7 +135,7 @@ pub fn editor(app: &App) -> Widget {
       height, scrollable, ..
     } = &mut card
     {
-      *height = Some(lines as f32 * 19.0 + 22.0);
+      *height = Some(lines as f32 * line_h + 22.0);
       *scrollable = true;
     }
     card
@@ -161,7 +163,7 @@ pub fn editor(app: &App) -> Widget {
       *submit = SubmitMode::Never;
       *monospace = true;
       *clear_on_submit = false;
-      *font_size = 14.5;
+      *font_size = ui::text_sizes().code_px(14.5);
     }
     markdown_field(app, &mut area);
     area

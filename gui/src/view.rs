@@ -383,6 +383,14 @@ pub fn dollars(v: f64) -> String {
 }
 
 /// `prompt→completion tok` of a usage, if known.
+/// What the session cost so far: chook's requests and its helpers'.
+pub fn session_total(s: &chook_protocol::Status) -> Option<f64> {
+  match (s.session_cost, s.helpers_cost) {
+    (Some(a), Some(b)) => Some(a + b),
+    (a, b) => a.or(b),
+  }
+}
+
 pub fn usage_text(u: &Usage) -> Option<String> {
   let (p, c) = (u.prompt_tokens?, u.completion_tokens.unwrap_or(0));
   let mut s = format!("{}→{} tok", tokens(p), tokens(c));
@@ -1121,7 +1129,19 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       context_tip(s.context.as_ref().expect("a meter")),
     ));
   }
-  if let Some(u) = &s.last
+  // While the model works, its answer so far (after each request); then
+  // the last answer.
+  if let Some(u) = &s.turn
+    && let Some(t) = usage_text(u)
+  {
+    out.push(piece(
+      Rich::new().icon(Icon::Zap, dim).add(&t, c.text_secondary),
+      "status:tokens",
+      "This answer so far: tokens in → out of its requests together, \
+       counted as each one ends"
+        .into(),
+    ));
+  } else if let Some(u) = &s.last
     && let Some(t) = usage_text(u)
   {
     out.push(piece(
@@ -1133,13 +1153,22 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       ),
     ));
   }
-  if let Some(cost) = s.session_cost {
+  if let Some(cost) = session_total(s) {
+    let tip = match s.helpers_cost {
+      Some(h) => format!(
+        "What this conversation cost so far: {} for chook, {} for its \
+         helpers",
+        dollars(s.session_cost.unwrap_or(0.0)),
+        dollars(h)
+      ),
+      None => "What this conversation cost so far".into(),
+    };
     out.push(piece(
       Rich::new()
         .icon(Icon::Coins, dim)
         .add(&format!("{} session", dollars(cost)), c.text_secondary),
       "status:cost",
-      "What this conversation cost so far".into(),
+      tip,
     ));
   }
   if let Some(spend) = s.budget.spend {
@@ -1517,14 +1546,15 @@ fn indexing(m: &Model, theme: &Theme) -> Option<Widget> {
   )
 }
 
-/// Most custom commands the list above the composer shows.
+/// Most commands the list above the composer shows.
 const SLASH_ROWS: usize = 8;
 
-/// The custom commands that fit the `/name` being typed in the
-/// composer, with their argument hints and descriptions: a click (or
-/// Tab, ↑↓ to choose) puts one in the composer.
+/// The commands that fit the `/name` being typed in the composer (the
+/// built-in ones the app runs, and the custom ones), with their
+/// arguments and descriptions: a click (or Tab or Enter, ↑↓ to choose)
+/// runs a built-in one or puts a custom one in the composer.
 fn slash_list(app: &App) -> Option<Widget> {
-  if app.model.tab != Tab::Main {
+  if app.model.tab != Tab::Main || !app.slash_open() {
     return None;
   }
   let found = app.model.slash_matches(&app.composer);
@@ -1539,21 +1569,19 @@ fn slash_list(app: &App) -> Option<Widget> {
   let mut rows = vec![
     Rich::new()
       .icon(Icon::WandSparkles, pal().khaki)
-      .bold("Custom commands", c.text)
-      .add("   Tab puts it in · ↑↓ choose", c.text_disabled)
+      .bold("Commands", c.text)
+      .add(
+        "   Tab or Enter takes it · ↑↓ choose · Esc closes",
+        c.text_disabled,
+      )
       .label(12.0),
   ];
   let start = selected.saturating_sub(SLASH_ROWS - 1);
   for (i, cmd) in found.iter().enumerate().skip(start).take(SLASH_ROWS) {
     let name = format!("/{}", cmd.name);
-    let hint = cmd.argument_hint.clone().unwrap_or_default();
-    let what = cmd.description.clone().unwrap_or_default();
-    let origin = match cmd.origin.as_str() {
-      "user" => "yours",
-      "claude-user" => "yours (Claude Code)",
-      "claude-project" => "project (Claude Code)",
-      _ => "project",
-    };
+    let hint = cmd.hint.clone();
+    let what = cmd.about.clone();
+    let origin = cmd.origin;
     let name_w = width * 0.26;
     let hint_w = width * 0.16;
     let action = format!("slash:{}", cmd.name);
@@ -1986,7 +2014,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
-      let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
+      let mut body = ui::markdown(body_id, text, ui::conversation_style(theme));
       if let Widget::Markdown {
         fit_width,
         max_width_fraction,
@@ -2071,7 +2099,8 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
           theme,
         ));
         if *show_reasoning {
-          let mut s = small_md(theme, c.text_secondary, 13.0);
+          let size = ui::text_sizes().conversation_px(13.0);
+          let mut s = small_md(theme, c.text_secondary, size);
           s.emphasis = Some(c.text_secondary);
           children.push(ui::markdown(
             Some(format!("e{id}-reasoning")),
@@ -2081,7 +2110,11 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         }
       }
       if !text.is_empty() || reasoning.is_empty() {
-        children.push(ui::markdown(body_id, text, ui::markdown_style(theme)));
+        children.push(ui::markdown(
+          body_id,
+          text,
+          ui::conversation_style(theme),
+        ));
       }
       card(BoxStyle::default(), children)
     }
@@ -4081,12 +4114,16 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     theme,
   )];
   let Some(r) = &view.report else {
-    children.push(
-      Rich::new()
+    children.push(match &view.error {
+      Some(e) => Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(&format!("Could not count: {e}"), c.text_secondary)
+        .label(13.0),
+      None => Rich::new()
         .icon(Icon::LoaderCircle, c.info)
         .add("counting…", c.text_secondary)
         .label(13.0),
-    );
+    });
     return ui::column(8.0, children);
   };
   let head = match r.window {
@@ -4111,6 +4148,12 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     head
   } else {
     head.add("  ·  estimated", c.text_disabled)
+  };
+  // Asked during a turn: the numbers of its last request.
+  let head = if r.during_turn {
+    head.add("  ·  as of the turn's last step", c.text_disabled)
+  } else {
+    head
   };
   children.push(head.label(13.0));
   // One row per part: its name, its tokens, a bar of its share.
@@ -4184,7 +4227,18 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     &facts.join("  \n"),
     small_md(theme, c.text_disabled, 12.0),
   ));
-  let button = if view.compacting {
+  let button = if view.compacting
+    && app
+      .model
+      .waits_for_turn(chook_protocol::method::SESSION_COMPACT)
+  {
+    ui::button(
+      "Compacts after this turn",
+      "compact:busy",
+      Look::Normal,
+      theme,
+    )
+  } else if view.compacting {
     ui::button("Compacting…", "compact:busy", Look::Normal, theme)
   } else {
     ui::button("Compact now", "compact:now", Look::Primary, theme)
@@ -4761,6 +4815,7 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
     list,
     selected,
     query,
+    error,
     ..
   }) = &app.model.dialog
   else {
@@ -4799,6 +4854,18 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   children.push(search);
   let rows = app.model.sessions_rows();
   match list {
+    None if error.is_some() => children.push(
+      Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(
+          &format!(
+            "Could not list the conversations: {}",
+            error.as_deref().unwrap_or_default()
+          ),
+          c.text_secondary,
+        )
+        .label(13.0),
+    ),
     None => children.push(
       Rich::new()
         .icon(Icon::LoaderCircle, c.info)

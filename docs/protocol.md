@@ -31,7 +31,28 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. Two exceptions: a `turn/send` with text during a turn steers that turn (see [Sending during a turn](#sending-during-a-turn)), and `mode/set` during a turn applies at once, from the turn's next tool call on (as does a `sandbox/set` that needs no restart, from the next command on). `turn/cancel`, `turn/withdraw`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods and `history/search` are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
+Requests are answered in any order. Commands that change the session run one after the other on the engine, in the order they arrived; reads never wait for a turn. See [During a turn](#during-a-turn) for which is which.
+
+## During a turn
+
+The engine runs a turn (and a compaction, a merge it waits on the user for, a model switch) as one job, which can take minutes in a long agent turn. What a request does meanwhile depends on what it is:
+
+**Reads answer at once, also during a turn.** `status`, `session/list`, `session/history`, `session/context`, `session/checkpoints`, `session/rewind` with `dry_run: true`, `history/search`, `model/list`, `helpers/list`, `helpers/events`, `board/list`, `memory/list`, `memory/recall`, `memory/get`, `memory/layers`, `memory/graph`, `workspaces/list`, `workspaces/get`, `instructions/list`, `instructions/read`, `documents/list`, `mcp/list`, `commands/list`, `commands/output`, `hooks/list`, `custom_commands/list`, `custom_commands/expand`. During a turn the ones about the current conversation (`session/history`, `session/context`, `session/checkpoints`, a dry-run rewind) see it as of the turn's last step: the engine publishes a consistent copy before each request to the model and after each round of tool calls, so a read never sees half a change. `session/context` then has `during_turn: true` (the numbers are those of the turn's last request). `session/list` lists the saved conversations from their files, with the newest state of the current one even when it is not on disk yet; it waits neither for the turn nor for the disk. Out of a turn, reads see every command sent before them.
+
+**Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`, `sandbox/set` when it needs no restart (from the next command on).
+
+**Changes that wait for the turn.** `session/new`, `session/resume`, `session/compact`, `session/rewind` (not a dry run), `model/set`, `effort/set`, `mode/set` with `default: true`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`. They queue and run after the turn, in the order they arrived; their answer comes then. When one arrives while a turn (or another long job) runs, the server first sends the event `request_waiting` `{id, method}` with the request's id, so a client can show "after this turn" instead of a spinner:
+
+```
+> {"jsonrpc":"2.0","id":12,"method":"effort/set","params":{"effort":"low"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"request_waiting","id":12,"method":"effort/set"}}
+< ... the turn's events, then turn_finished ...
+< {"jsonrpc":"2.0","id":12,"result":{"notices":[...]}}
+```
+
+Starting a turn queues in its own way: `turn/retry`, `instructions/init` and `turn/send` with a custom command answer at once with `{queued: true}` when a turn runs and start after it. `folders/add` and `folders/remove` are refused during a turn (error `-32000`): the client restarts the engine for them; so is a `sandbox/set` that needs a restart.
+
+A command that waits applies after everything sent before it, but reads sent after it do not wait for it: a `session/history` sent after a `session/resume` that waits for the turn still shows the conversation of the turn.
 
 ## Methods
 
@@ -45,12 +66,12 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
 | `session/resume` | `{id?}` | `SessionInfo`; without an id, the most recent conversation |
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
-| `session/rename` | `{name}` | `SessionInfo` |
+| `session/rename` | `{name}` | `SessionInfo`; at once also during a turn |
 | `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction], tasks?: [TaskItem]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)), and the task list (see [The task list](#the-task-list)) |
 | `session/compact` | `{focus?}` | `Compacted`: compacts the conversation now (`/compact`); waits for a running turn; error `-32000` "nothing to compact yet" when there is nothing to summarize or cut down |
-| `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
+| `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`); during a turn with `during_turn: true`, as of the turn's last request |
 | `session/checkpoints` | none | `CheckpointList`: every question of the conversation with the files its turn changed (see [Checkpoints](#checkpoints)) |
-| `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn |
+| `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn (a dry run does not) |
 | `session/delete` | `{id}` | `{id, title, archive, documents, history, checkpoints}`: deletes a saved conversation with its archive, its documents, its passages in the conversation history and its checkpoints (ask the user first); the booleans say what there was besides the conversation. Error `-32000` for the current conversation, an unknown id, or one another chook process has open |
 | `history/search` | `{query, limit?}` | `HistorySearchResult`: passages of earlier conversations that match `query` (see [Long conversations](#long-conversations)); answered at once, also during a turn |
 | `turn/send` | `{text, attachments?, command?}` | `{queued, id?, position?}`; the turn runs in the background, its events end with `turn_finished`. Sent while a turn runs, the message waits (`queued: true` with its `id` and `position`) and goes into that turn at its next step (see [Sending during a turn](#sending-during-a-turn)). `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some. `command` `{name, arguments}` sends a custom command instead of `text` (see [Custom commands and skills](#custom-commands-and-skills)); an unknown one fails with `-32000` |
@@ -124,7 +145,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, context?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know), `context` is its context window in tokens (absent when chook does not know it).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers). `sandbox` is what holds the session in now (`SandboxStatus`, absent in a chat without file tools, see [The sandbox](#the-sandbox)).
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, helpers_cost?, last?: Usage, turn?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `session_cost` is what the session's own requests cost so far (answers, summaries), `helpers_cost` what its helpers cost on top of it (absent until a helper reported a cost; the session's total is the two together); `last` is the last complete answer, `turn` the running turn so far (absent between turns). All of them move on after every request of a turn, see [Usage during a turn](#usage-during-a-turn). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers). `sandbox` is what holds the session in now (`SandboxStatus`, absent in a chat without file tools, see [The sandbox](#the-sandbox)).
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
@@ -500,6 +521,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `message_queued` | `id, position, text, attachments?` | a message sent during a turn waits for its next step (see [Sending during a turn](#sending-during-a-turn)) |
 | `message_injected` | `ids, text, step, new_turn` | queued messages went in: into the running turn after `step` rounds of tool calls, or (`new_turn`) as the question of the next turn |
 | `queued_message_withdrawn` | `id, text, reason?` | a queued message was taken back: by `turn/withdraw`, or (`reason`) by a cancel or a hook; `text` is for the input box |
+| `request_waiting` | `id, method` | the request `id` changes the session and waits for the running turn; its answer comes after it (see [During a turn](#during-a-turn)) |
 | `request_started` | `model` | a request to the model began (show a spinner) |
 | `tool_preparing` | `name` | the model started writing a tool call |
 | `reasoning_delta` | `text` | a piece of the model's reasoning |
@@ -517,6 +539,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `continue_resolved` | `id, keep_going` | answered (by the client; `false` also after a cancel) |
 | `tool_attachments` | `id, attachments` | the files a tool call gave the model (an image `read_file` read), for showing under its line |
 | `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?, limit?, summarized?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
+| `usage_updated` | `source, request, turn?, session_cost?, helpers_cost?, context, budget` | a request to the model ended and its tokens and cost are counted: after each round of a turn and each summary of a compaction (see [Usage during a turn](#usage-during-a-turn)) |
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
 | `tasks_updated` | `tasks` | the model's task list changed: `update_tasks`, a new or resumed conversation, a retry that took a change back; the whole list, empty when there is none |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
@@ -546,6 +569,16 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `error` | `message` | something failed outside a turn |
 
 `turn_finished` has `limit` when a limit stopped the turn: `max_cost` (with outcome `stopped`), `max_rounds` (`--max-turns`; outcome `rounds`; see [scripting.md](scripting.md#limits)), `loop` (outcome `rounds`) or `max_turn_cost` (outcome `stopped`); outcome `rounds` without `limit` is `[agent] max_rounds`. `max_rounds` is the number of rounds after which the question stops or asks (0: no limit). `summarized` is true when the turn stopped at a limit and its answer is the model's summary of the work so far. `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
+
+## Usage during a turn
+
+A turn with many rounds of tool calls can run for a long time; its tokens and cost are reported as they come, not only in `turn_finished`. After every request to the model, once its answer is complete, the engine sends `usage_updated` (`UsageUpdate`, schema [protocol/usage-update.json](protocol/usage-update.json)), then a `status_changed` that says the same:
+
+- `source` is `answer` (a request of the turn) or `compaction` (a summary of the older part of the conversation).
+- `request` is that request's `Usage`; `turn` the running turn so far, all its answer requests together (what `turn_finished` reports as `usage` at the end; absent outside a turn, e.g. for `/compact`).
+- `session_cost` and `helpers_cost` are as in `Status`; `context` is the meter now (`ContextStatus`); `budget` the key's spend and limit with this turn so far.
+
+The numbers are the provider's: nothing is estimated while an answer streams, so a request counts once it has ended. The key's budget comes with each answer (LiteLLM's `x-litellm-key-spend` and `x-litellm-key-max-budget` headers): `budget.spend` is the spend the first answer of the turn reported plus what the turn cost since, and no request is made for it. A helper's own `usage_updated` events come inside its `helper` events; its orchestrator's `helpers_cost` follows each of them with a `status_changed`, also while the orchestrator waits for the helper. In `--output stream-json` the event is a line like any other ([scripting.md](scripting.md)).
 
 ## The task list
 

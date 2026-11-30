@@ -597,6 +597,14 @@
       },
       "type": "array"
     },
+    "helpers_cost": {
+      "description": "What the session's helpers cost so far, on top of `session_cost`\n(the session's total is the two together), when their provider\nsays; none without helpers.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "last": {
       "anyOf": [
         {
@@ -682,6 +690,17 @@
     "tools": {
       "description": "The session has file tools at all (false after `--chat`).",
       "type": "boolean"
+    },
+    "turn": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Usage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The running turn so far: tokens, cost and time of its requests\ntogether, after each of them; none between turns."
     }
   },
   "required": [

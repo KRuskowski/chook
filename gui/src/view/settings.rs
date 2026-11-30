@@ -158,6 +158,10 @@ fn control(app: &App, row: &Row) -> Widget {
       };
       segmented(app, key, &now, &crate::app::settings_choices(key))
     }
+    (
+      Control::Stepper,
+      "app.zoom" | "app.code_size" | "app.conversation_size",
+    ) => size_stepper(app, key),
     (Control::Stepper, _) => {
       let now = app.config_value(key);
       let shown = match key {
@@ -272,6 +276,82 @@ fn control(app: &App, row: &Row) -> Widget {
     ),
     _ => ui::spacer_fixed(1.0),
   }
+}
+
+/// − value + and Reset of a size row (the zoom, code, conversation),
+/// ringed while it has the keys (Tab).
+fn size_stepper(app: &App, key: &str) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let mut reset = small_button(
+    &ui::with_icon(Icon::RotateCcw, "Reset"),
+    &format!("cfg-reset:{key}"),
+    Look::Flat,
+    theme,
+  );
+  if let Widget::Button {
+    disabled, style, ..
+  } = &mut reset
+  {
+    // At its default: greyed, without the look of a button.
+    *disabled = app.size_is_default(key);
+    style.disabled = BoxStyle::fill(with_alpha(c.background, 0.0));
+    if *disabled {
+      style.text_color = c.text_disabled;
+    }
+  }
+  let focused = app.size_row_focus() == Some(key);
+  let ring = if focused {
+    BoxStyle::default()
+      .with_radius(8.0)
+      .with_border(c.primary, 2.0)
+  } else {
+    BoxStyle::default()
+      .with_radius(8.0)
+      .with_border(with_alpha(c.primary, 0.0), 2.0)
+  };
+  let mut row = ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 4.0,
+      align_items: Align::Center,
+      ..Layout::default()
+    },
+    3.0,
+    ring,
+    vec![
+      small_button(
+        &ui::with_icon(Icon::Minus, ""),
+        &format!("cfg-step:{key}:down"),
+        Look::Normal,
+        theme,
+      ),
+      value_chip(&app.size_text(key), theme),
+      small_button(
+        &ui::with_icon(Icon::Plus, ""),
+        &format!("cfg-step:{key}:up"),
+        Look::Normal,
+        theme,
+      ),
+      reset,
+    ],
+  );
+  if let Widget::Container {
+    width, children, ..
+  } = &mut row
+  {
+    // The parts, the gaps between them and the padding.
+    let parts: f32 = children
+      .iter()
+      .map(|b| match b {
+        Widget::Button { width: Some(w), .. } => *w,
+        _ => 0.0,
+      })
+      .sum();
+    *width = Some(parts + 4.0 * 3.0 + 3.0 * 2.0);
+  }
+  ui::set_flex(&mut row, 0.0);
+  row
 }
 
 /// What `row` explains, with the facts that go with it.

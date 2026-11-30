@@ -13,8 +13,10 @@ use super::{Dialog, Model, Pending, parse};
 /// The context popover.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContextView {
-  /// `None` while `session/context` is on its way.
+  /// `None` while `session/context` is on its way (or failed: `error`).
   pub report: Option<ContextReport>,
+  /// Why `session/context` failed.
+  pub error: Option<String>,
   /// `session/compact` is on its way.
   pub compacting: bool,
   /// What the last "Compact now" came to: a line, or why not.
@@ -116,10 +118,15 @@ impl Model {
 pub(super) fn answered(m: &mut Model, pending: Pending, result: Value) {
   match pending {
     Pending::Context => {
-      if let (Ok(r), Some(Dialog::Context(view))) =
-        (parse::<ContextReport>(result), &mut m.dialog)
-      {
-        view.report = Some(r);
+      let report = parse::<ContextReport>(result);
+      if let Some(Dialog::Context(view)) = &mut m.dialog {
+        match report {
+          Ok(r) => {
+            view.report = Some(r);
+            view.error = None;
+          }
+          Err(e) => view.error = Some(e.to_string()),
+        }
       }
     }
     Pending::Compact => {
@@ -144,7 +151,14 @@ pub(super) fn answered(m: &mut Model, pending: Pending, result: Value) {
 }
 
 pub(super) fn failed(m: &mut Model, pending: Pending, message: String) {
-  // No breakdown or no divider: nothing to say.
+  // No breakdown: the popover says why instead of counting on.
+  if matches!(pending, Pending::Context) {
+    if let Some(Dialog::Context(view)) = &mut m.dialog {
+      view.error = Some(message);
+    }
+    return;
+  }
+  // No divider: nothing to say.
   if !matches!(pending, Pending::Compact) {
     return;
   }
@@ -440,5 +454,76 @@ mod tests {
       "added": false, "nothing": false, "retry": false, "max_rounds": 30,
       "error": "too long"})));
     assert!(!kinds(&m).contains(&"compacting"));
+  }
+
+  fn error(id: i64, message: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": id,
+           "error": {"code": -32000, "message": message}})
+    .to_string()
+  }
+
+  fn view(m: &Model) -> &ContextView {
+    match &m.dialog {
+      Some(Dialog::Context(view)) => view,
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn the_popover_says_why_it_has_no_breakdown_and_asks_again_when_reopened() {
+    let mut m = ready();
+    m.open_context();
+    assert_eq!(ids(&m.take_outbox()), [(2, "session/context")]);
+    m.line(&error(2, "the session has ended"));
+    assert_eq!(view(&m).error.as_deref(), Some("the session has ended"));
+    assert!(view(&m).report.is_none());
+    // Closed and opened again: asked again, and the answer shows.
+    m.dialog = None;
+    m.open_context();
+    assert_eq!(ids(&m.take_outbox()), [(3, "session/context")]);
+    assert_eq!(view(&m).error, None);
+    m.line(&answer(
+      3,
+      json!({"model": "big", "used": 5000, "parts": [],
+        "auto_compact": true, "threshold": 0.8, "auto_recall": true,
+        "during_turn": true}),
+    ));
+    let report = view(&m).report.as_ref().expect("the breakdown");
+    assert!(report.during_turn);
+    // An answer that is no report is an error too, not a spinner.
+    m.dialog = None;
+    m.open_context();
+    m.take_outbox();
+    m.line(&answer(4, json!({"nonsense": 1})));
+    assert!(view(&m).error.is_some());
+  }
+
+  #[test]
+  fn a_compaction_that_waits_for_the_turn_says_so() {
+    let mut m = ready();
+    m.open_context();
+    m.take_outbox();
+    m.compact_now();
+    assert_eq!(ids(&m.take_outbox()), [(3, "session/compact")]);
+    assert!(!m.waits_for_turn("session/compact"));
+    m.line(&event(json!({"type": "request_waiting", "id": 3,
+                         "method": "session/compact"})));
+    assert!(m.waits_for_turn("session/compact"));
+    let notices = m.take_notices();
+    assert!(
+      notices.iter().any(|(_, t)| t.contains("after this turn")),
+      "{notices:?}"
+    );
+    m.line(&answer(
+      3,
+      json!({"reason": "manual", "tokens_before": 620000,
+        "tokens_after": 41000, "summarized": 34, "elided": 3, "at": 40,
+        "archived": 120, "summary": "## Goals"}),
+    ));
+    assert!(!m.waits_for_turn("session/compact"));
+    // A late notice for an answered request changes nothing.
+    m.line(&event(json!({"type": "request_waiting", "id": 3,
+                         "method": "session/compact"})));
+    assert!(!m.waits_for_turn("session/compact"));
   }
 }

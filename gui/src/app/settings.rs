@@ -168,6 +168,30 @@ pub const ROWS: &[Row] = &[
   ),
   row(
     Appearance,
+    "app.zoom",
+    "Text size",
+    "Makes everything in the window larger or smaller: text, buttons and \
+     pictures. Ctrl+= and Ctrl+- (or Ctrl and the mouse wheel) change it \
+     anywhere, Ctrl+0 resets it.",
+    Stepper,
+  ),
+  row(
+    Appearance,
+    "app.code_size",
+    "Code and editor font size",
+    "Code in answers, command output and changes, and the text of the \
+     editors (Ctrl+G, Instructions).",
+    Stepper,
+  ),
+  row(
+    Appearance,
+    "app.conversation_size",
+    "Conversation text size",
+    "Your messages and chook's answers.",
+    Stepper,
+  ),
+  row(
+    Appearance,
     "app.motion",
     "Reduced motion",
     "Nothing slides, fades or pecks.",
@@ -609,6 +633,9 @@ pub struct SettingsView {
   pub came_from: Section,
   /// The command being typed for `run.network_commands`.
   pub netcmd_text: String,
+  /// The size row (Appearance) that has the keys: Tab reaches it, the
+  /// arrows change it.
+  pub size_focus: Option<&'static str>,
 }
 
 impl SettingsView {
@@ -623,6 +650,7 @@ impl SettingsView {
       saved: None,
       came_from: section,
       netcmd_text: String::new(),
+      size_focus: None,
     }
   }
 }
@@ -905,10 +933,13 @@ impl App {
         }
       }
       "cfg-step" => {
-        if let Some((key, dir)) = arg.split_once(':') {
+        if let Some((key, dir)) = arg.split_once(':')
+          && !self.size_step(key, dir == "up")
+        {
           self.settings_step(key, dir == "up");
         }
       }
+      "cfg-reset" => self.size_reset(arg),
       "cfg-model" => self.save_default_model(),
       "cfg-list-del" => {
         if let Ok(i) = arg.parse::<usize>() {
@@ -1362,6 +1393,9 @@ impl App {
     ev: &InputEvent,
     clip: &mut dyn Clipboard,
   ) {
+    if self.size_row_key(ev) {
+      return;
+    }
     let key = plain_key(ev);
     if key == Some(Key::Escape) {
       let Some(v) = &mut self.settings_view else {

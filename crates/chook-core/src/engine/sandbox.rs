@@ -410,7 +410,10 @@ impl Engine {
       stored.busy = self.shared.busy.load(Ordering::SeqCst);
       stored.clone()
     };
-    self.shared.sink.emit(Event::StatusChanged(status.clone()));
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status.clone())));
     p::SandboxChanged {
       notices: planned.notices,
       sandbox: status.sandbox.map(|s| *s).unwrap_or_default(),
