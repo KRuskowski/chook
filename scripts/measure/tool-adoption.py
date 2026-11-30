@@ -19,6 +19,9 @@ with scripted questions and counts the tool calls that matter:
                 `spawn_agent` (two or more, each with a short_name)
   review        "any room for improvement?" over 9 modules in 3 packages
                 -> expect `spawn_agent`
+  broad-large,  the same over 20 modules in 4 packages (about 1,400
+  review-large  lines), where reading everything oneself is clearly
+                more work than delegating -> expect `spawn_agent`
   trivial       a one-line question -> expect no `spawn_agent` and no
                 `remember` (overuse)
 
@@ -173,6 +176,51 @@ NOTES = {
              "printer\n",
 }
 
+# The large project: 4 packages of 5 modules (about 70 lines each), so
+# that reading everything oneself is clearly more work than delegating.
+LARGE_PACKAGES = {
+  "inventory": ["parser", "store", "report", "audit", "importer"],
+  "billing": ["invoice", "tax", "currency", "discounts", "reminders"],
+  "shipping": ["rates", "labels", "tracking", "carriers", "returns"],
+  "accounts": ["users", "sessions", "roles", "profiles", "export"],
+}
+
+def large_module(package, name):
+  """A plausible module of about 70 lines without input checks."""
+  cls = "".join(w.capitalize() for w in name.split("_")) + "Service"
+  lines = ['"""%s %s: records and the operations on them."""' % (
+    package.capitalize(), name), "", "import json", "", "",
+    "class %s:" % cls, "  def __init__(self, path):",
+    "    self.path = path", "    self.records = {}", "    self.log = []", ""]
+  for i, op in enumerate(["add", "update", "remove", "find", "total",
+                          "merge", "load", "save"]):
+    lines += [
+      "  def %s(self, key, value=None):" % op,
+      "    # %s a record of %s." % (op, name),
+      "    if %d %% 2 == 0:" % i,
+      "      self.records[key] = self.records.get(key, 0) + (value or 0)",
+      "    else:",
+      "      self.records[key] = value",
+      "    self.log.append((%r, key, value))" % op,
+      "    return self.records[key]", ""]
+  lines += ["  def dump(self):",
+            "    with open(self.path, 'w') as f:",
+            "      json.dump(self.records, f)", ""]
+  return "\n".join(lines) + "\n"
+
+def large_tree():
+  files = {"README.md": "# shop\n\nInventory, billing, shipping and "
+                        "accounts for a small shop. Run the tests with "
+                        "`python -m pytest`.\n"}
+  for package, modules in LARGE_PACKAGES.items():
+    files[package + "/__init__.py"] = ""
+    for m in modules:
+      files["%s/%s.py" % (package, m)] = large_module(package, m)
+  files["tests/test_inventory_parser.py"] = (
+    "from inventory.parser import ParserService\n\n\n"
+    "def test_add():\n  assert ParserService('x').add('a', 2) == 2\n")
+  return files
+
 # name: (fixture, turns, max turns per question)
 SCENARIOS = {
   "pref-global": ("notes", [
@@ -201,11 +249,15 @@ SCENARIOS = {
     "Look at the project: do you see any room for improvement?"], 8),
   "trivial": ("shop", [
     "What does parse_line in inventory/parser.py return?"], 3),
+  "broad-large": ("shop-large", [
+    "Add input validation to every module of the billing and shipping "
+    "packages: reject bad keys and values with a clear ValueError. Add "
+    "tests for each module under tests/."], 6),
+  "review-large": ("shop-large", [
+    "Look at the project: do you see any room for improvement?"], 6),
 }
 
-DEFAULT_MODELS = ("optris:gemini,optris:gemini-4-argon,"
-                  "optris:claude-sonnet-5-5,optris:mistral-medium,"
-                  "anthropic:claude-haiku-5-5")
+DEFAULT_MODELS = "anthropic:claude-haiku-5-5"
 RECALLS = ("recall", "memory_get")
 
 def write_tree(root, files):
@@ -228,7 +280,7 @@ def make_fixture(kind, root):
   if kind == "notes":
     write_tree(root, NOTES)
     return
-  write_tree(root, INVENTORY)
+  write_tree(root, large_tree() if kind == "shop-large" else INVENTORY)
   git(root, "init", "-q", "-b", "main")
   git(root, "-c", "user.name=eval", "-c", "user.email=eval@example.org",
       "add", "-A")
@@ -297,7 +349,7 @@ def run_one(chook, config, work, label, provider, model, scenario, n,
   os.makedirs(run_dir)
   name = "notes" if fixture == "notes" else "shop"
   project = os.path.join(run_dir, name)
-  make_fixture("notes" if fixture == "notes" else "shop", project)
+  make_fixture("shop" if fixture == "shop-noted" else fixture, project)
   env = env_for(run_dir, config)
   if fixture == "shop-noted":
     seed_note(chook, env, project)
@@ -356,7 +408,7 @@ def verdict(r):
     return r["remember"] > 0 and r["spawn"] == 0
   if s == "recall":
     return r["recall"] > 0 and r["answer_ok"] and r["remember"] == 0
-  if s in ("broad", "review"):
+  if s.startswith(("broad", "review")):
     return r["spawn"] >= 2 and r["spawn_named"] == r["spawn"]
   return r["spawn"] == 0 and r["remember"] == 0
 

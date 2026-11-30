@@ -7,8 +7,9 @@
 //! - a broad request (a change or review across many places) gets a note
 //!   to plan it and hand its independent parts to named helpers, when the
 //!   model orchestrates;
-//! - a turn in which the model has made many calls itself without a
-//!   helper gets one such note next to a tool result.
+//! - a turn in which the model has made many calls itself (or calls in
+//!   many rounds) without a helper gets one such note next to a tool
+//!   result.
 //!
 //! The first two look at the words of the question (English and German)
 //! and go after it as context; nothing is sent when they do not match,
@@ -23,6 +24,9 @@ use crate::memory;
 /// Calls of its own in one turn after which an orchestrating model that
 /// started no helper is reminded of them, once per turn.
 pub const DELEGATE_AFTER: usize = 12;
+/// Rounds with calls of its own after which the same note comes, for
+/// models that make one call per round.
+pub const DELEGATE_ROUNDS: usize = 6;
 
 /// What a question that states a preference or a correction gets.
 pub const MEMORY_NOTE: &str = "[chook: memory] If the message above \
@@ -206,9 +210,20 @@ pub struct TurnCounts {
   pub delegated: bool,
   /// The note was given in this turn.
   pub noted: bool,
+  /// Rounds of tool calls in this turn, and those with calls of the
+  /// model's own work.
+  pub round: usize,
+  pub own_rounds: usize,
+  /// The last round counted in `own_rounds`.
+  counted: usize,
 }
 
 impl TurnCounts {
+  /// A new round of tool calls begins.
+  pub fn begin_round(&mut self) {
+    self.round += 1;
+  }
+
   /// Counts a call; the number of the model's own calls when the note
   /// about helpers is due (`can_delegate`: the model orchestrates
   /// helpers that are available), once per turn.
@@ -218,11 +233,12 @@ impl TurnCounts {
       return None;
     }
     self.own += 1;
-    if !can_delegate
-      || self.delegated
-      || self.noted
-      || self.own < DELEGATE_AFTER
-    {
+    if self.counted != self.round {
+      self.counted = self.round;
+      self.own_rounds += 1;
+    }
+    let due = self.own >= DELEGATE_AFTER || self.own_rounds >= DELEGATE_ROUNDS;
+    if !can_delegate || self.delegated || self.noted || !due {
       return None;
     }
     self.noted = true;
@@ -293,7 +309,8 @@ impl Agent {
   }
 
   /// Counts a call of the running turn: the note about helpers once the
-  /// model has made [`DELEGATE_AFTER`] calls itself without one.
+  /// model has made [`DELEGATE_AFTER`] calls, or calls in
+  /// [`DELEGATE_ROUNDS`] rounds, itself without one.
   pub(super) fn delegation_note(&mut self, call: &ToolCall) -> Option<String> {
     let can = self.can_delegate();
     self.turn.count(&call.name, can).map(delegate_note)
@@ -411,6 +428,13 @@ mod tests {
     let mut t = TurnCounts::default();
     for _ in 0..3 * DELEGATE_AFTER {
       assert_eq!(t.count("read_file", false), None);
+    }
+    // One call per round: the note after DELEGATE_ROUNDS rounds.
+    let mut t = TurnCounts::default();
+    for round in 1..=DELEGATE_ROUNDS {
+      t.begin_round();
+      let due = t.count("read_file", true);
+      assert_eq!(due.is_some(), round == DELEGATE_ROUNDS, "{round}");
     }
     let mut t = TurnCounts::default();
     assert_eq!(t.count("spawn_agent", true), None);

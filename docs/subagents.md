@@ -63,7 +63,7 @@ Helpers in turn are told to decide sensibly themselves and to ask the orchestrat
 Models do not always follow this on their own, so chook reminds them at two moments, with a short note the model reads (you do not see it):
 
 - When your message asks for broad work (it names many places or the whole project, such as "all three modules", "everywhere", "the whole codebase" or "any room for improvement", and asks for a change or a review), the note after it says to plan the work and start a named helper for each independent part, and to do small or coupled work itself. A plain question gets no note.
-- When the model has made 12 calls of its own in one answer (reading, searching, editing, commands) without starting or messaging a helper, the result of the twelfth call carries a note: if the rest splits into independent parts, hand them to helpers now; if it is one coupled change or nearly done, go on. This comes once per answer.
+- When the model has made 12 calls of its own in one answer (reading, searching, editing, commands), or has made calls of its own in 6 rounds (models that read one file at a time), without starting or messaging a helper, the result of the call that reached the mark carries a note: if the rest splits into independent parts, hand them to helpers now; if it is one coupled change or nearly done, go on. This comes once per answer.
 
 Both come only while the model orchestrates helpers it can start.
 

@@ -1141,6 +1141,7 @@ impl Agent {
     local: &mut dyn FnMut(&ToolCall) -> Option<Local>,
   ) -> Ran {
     let mut ran = Ran::default();
+    self.turn.begin_round();
     for call in calls {
       if ran.stopped {
         self.skipped(
