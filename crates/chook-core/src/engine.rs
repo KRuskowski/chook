@@ -63,6 +63,8 @@ use crate::store::{CompactReason, Conversation, Entry, Store};
 mod live;
 
 use live::Live;
+mod sandbox;
+pub use sandbox::{command_sandbox, sandbox_status};
 
 /// How long `set_model` waits for the model list to check the name.
 const CHECK_WAIT: Duration = Duration::from_secs(3);
@@ -2738,6 +2740,7 @@ fn placeholder_status(session: &Session) -> Status {
     folders: Vec::new(),
     tasks: Vec::new(),
     orchestrate: None,
+    sandbox: None,
   }
 }
 
@@ -3010,6 +3013,11 @@ impl State {
         .as_ref()
         .filter(|a| a.helpers.is_ok())
         .map(|a| a.orchestrate()),
+      sandbox: self
+        .session
+        .agent
+        .as_ref()
+        .map(|a| Box::new(sandbox_status(a))),
     }
   }
 
@@ -5331,6 +5339,13 @@ impl State {
       FolderChange::Remove(name) => agent.folders.without(name)?,
     };
     let mode = agent.mode().name().to_string();
+    // What the session changed of its commands' sandbox stays too.
+    let run = agent
+      .run
+      .as_ref()
+      .ok()
+      .map(|t| t.session_run())
+      .filter(|r| !r.is_empty());
     if !self.conv.messages.is_empty() {
       self.save();
     }
@@ -5343,6 +5358,7 @@ impl State {
       resume: resume.clone(),
       folders: Some(folders.clone()),
       mode: Some(mode),
+      run,
     };
     Ok(p::FoldersChanged {
       project: folders.project.clone(),

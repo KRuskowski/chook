@@ -841,6 +841,10 @@ pub struct Restart {
   /// `--mode` would. None: the settings decide.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub mode: Option<String>,
+  /// What the session changed of its commands' sandbox (`sandbox/set`):
+  /// a restart keeps it, as far as the project's file allows.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub run: Option<crate::run::SessionRun>,
 }
 
 impl Restart {

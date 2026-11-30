@@ -225,6 +225,15 @@ A project's `.chook/config.toml` may only make this stricter: `enabled = false`,
 
 The desktop app's **Settings › Commands** changes these too, each with a line on what it does: commands on or off, the network (off, only the listed commands, HTTPS, everything), the list of commands with HTTPS, protecting git's hooks and settings, the time limits and the number of background commands ([gui/README.md](../gui/README.md)).
 
+### For the running session
+
+The desktop app's sandbox popover (a click on `sandboxed` in the status line) changes the network, the list and the protection of `.git` for the running session only, and "Use for new sessions" writes them to your config file. Programs that drive chook do the same with `sandbox/set` ([protocol.md](protocol.md#the-sandbox)). What a change takes:
+
+- **The network** is decided for each command, so on Linux a change holds from the next command on, also in the middle of an answer; the model is told the new network with its next request. On Windows one AppContainer runs all commands and has the network or not, so there chook starts again for it (the conversation goes on).
+- **Protecting `.git`** is set up when the runner starts (a mount namespace of its own), so switching it starts chook again; on Windows it cannot be protected, and the switch is not offered.
+- **A project's `.chook/config.toml`** still only tightens: when it sets `network = "none"` the session can turn the network off or keep it for the listed commands, never give commands HTTPS or everything; when it sets `protect_git = true` the protection stays on. The popover shows such a control greyed out with the file that holds it.
+- What the session changed stays when chook starts again in the same session (another folder, say); new sessions and helpers start with the config file's settings.
+
 The startup line says what commands get: `commands: Landlock ABI 7, network: TCP only to ports 443, 53` by default, `commands: Landlock ABI 7, no network (HTTPS for the listed commands: git clone*, git fetch*, ...)` with `network = "none"`.
 
 Commands are not available when chook runs in your whole home folder or in `/` (they would reach all of it; the startup line says so), and in a plain chat (`--chat`).

@@ -131,7 +131,7 @@ A project can bring rules of its own in `.chook/config.toml` at the top of the f
 - `[memory] instruction_files` with fewer names than yours (the instruction files of other tools that are read, see [memory.md](memory.md#settings));
 - `[helpers] orchestrate = false`, which keeps the model from acting as the orchestrator of its helpers ([subagents.md](subagents.md#the-orchestrator));
 - `[mcp] enabled = false`, which starts no MCP servers in the project ([mcp.md](mcp.md));
-- `[run] enabled = false`, a stricter `[run] network`, a shorter `timeout` or `max_timeout`, fewer `background` commands, a smaller `output_limit` ([commands.md](commands.md#settings));
+- `[run] enabled = false`, a stricter `[run] network`, a shorter `timeout` or `max_timeout`, fewer `background` commands, a smaller `output_limit` ([commands.md](commands.md#settings)); its `network` and `protect_git = true` also hold against changes for the running session (the desktop app's sandbox popover, `sandbox/set`), see [commands.md](commands.md#for-the-running-session);
 - `[web] enabled = false`, `search = "off"` and `allow_private = false` ([web.md](web.md#permissions));
 - `[custom_commands] enabled = false`, `claude = false` or `skills = false`: no custom commands and skills at all, none of Claude Code's, or no skills ([custom-commands.md](custom-commands.md#settings)).
 
@@ -186,6 +186,8 @@ extra_write = ["~/scratch"] # more folders it may read and change
 exec = ["editor", "screenshot"]  # what chook may start for you: "editor" (Ctrl+G), "shell" (/workspaces), "screenshot" (/screenshot); [] none
 network = "provider"       # or "any"
 ```
+
+In the desktop app, a click on `sandboxed` in the status line shows all of this for the running session in plain words (the lock and how strong it is, the folders, chook's own network and the commands' sandbox, with what does not hold on this system) and changes the commands' network and the protection of `.git` ([commands.md](commands.md#for-the-running-session)).
 
 ### Path checks (every system)
 

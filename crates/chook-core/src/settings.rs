@@ -1024,6 +1024,11 @@ fn tighten_run(
     } else if n > run.network {
       ignored.push(format!("run.network = \"{}\"", n.name()));
     }
+    // The most a session may give commands later (`sandbox/set`).
+    let stricter = run.limits.network.as_ref().is_none_or(|(m, _)| n < *m);
+    if n < crate::run::Network::Any && stricter {
+      run.limits.network = Some((n, file.to_path_buf()));
+    }
   }
   if let Some(t) = p.max_timeout.filter(|t| *t > 0) {
     let t = std::time::Duration::from_secs(t);
@@ -1050,7 +1055,13 @@ fn tighten_run(
     }
   }
   match p.protect_git {
-    Some(true) => run.protect_git = true,
+    Some(true) => {
+      run.protect_git = true;
+      run
+        .limits
+        .protect_git
+        .get_or_insert_with(|| file.to_path_buf());
+    }
     Some(false) if run.protect_git => {
       ignored.push("run.protect_git = false".into())
     }

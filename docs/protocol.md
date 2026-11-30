@@ -39,7 +39,7 @@ The engine runs a turn (and a compaction, a merge it waits on the user for, a mo
 
 **Reads answer at once, also during a turn.** `status`, `session/list`, `session/history`, `session/context`, `session/checkpoints`, `session/rewind` with `dry_run: true`, `history/search`, `model/list`, `helpers/list`, `helpers/events`, `board/list`, `memory/list`, `memory/recall`, `memory/get`, `memory/layers`, `memory/graph`, `workspaces/list`, `workspaces/get`, `instructions/list`, `instructions/read`, `documents/list`, `mcp/list`, `commands/list`, `commands/output`, `hooks/list`, `custom_commands/list`, `custom_commands/expand`. During a turn the ones about the current conversation (`session/history`, `session/context`, `session/checkpoints`, a dry-run rewind) see it as of the turn's last step: the engine publishes a consistent copy before each request to the model and after each round of tool calls, so a read never sees half a change. `session/context` then has `during_turn: true` (the numbers are those of the turn's last request). `session/list` lists the saved conversations from their files, with the newest state of the current one even when it is not on disk yet; it waits neither for the turn nor for the disk. Out of a turn, reads see every command sent before them.
 
-**Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`.
+**Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`, `sandbox/set` when it needs no restart (from the next command on).
 
 **Changes that wait for the turn.** `session/new`, `session/resume`, `session/compact`, `session/rewind` (not a dry run), `model/set`, `effort/set`, `mode/set` with `default: true`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`. They queue and run after the turn, in the order they arrived; their answer comes then. When one arrives while a turn (or another long job) runs, the server first sends the event `request_waiting` `{id, method}` with the request's id, so a client can show "after this turn" instead of a spinner:
 
@@ -50,7 +50,7 @@ The engine runs a turn (and a compaction, a merge it waits on the user for, a mo
 < {"jsonrpc":"2.0","id":12,"result":{"notices":[...]}}
 ```
 
-Starting a turn queues in its own way: `turn/retry`, `instructions/init` and `turn/send` with a custom command answer at once with `{queued: true}` when a turn runs and start after it. `folders/add` and `folders/remove` are refused during a turn (error `-32000`): the client restarts the engine for them.
+Starting a turn queues in its own way: `turn/retry`, `instructions/init` and `turn/send` with a custom command answer at once with `{queued: true}` when a turn runs and start after it. `folders/add` and `folders/remove` are refused during a turn (error `-32000`): the client restarts the engine for them; so is a `sandbox/set` that needs a restart.
 
 A command that waits applies after everything sent before it, but reads sent after it do not wait for it: a `session/history` sent after a `session/resume` that waits for the turn still shows the conversation of the turn.
 
@@ -130,6 +130,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `mcp/prompt` | `{server, prompt, arguments?}` | `{text}`: a server's prompt with its arguments (`{name: value}`), as the text of a message to send; waits for the server |
 | `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
 | `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
+| `sandbox/set` | `{network?, network_commands?, protect_git?}` | `SandboxChanged`: changes the commands' network or the protection of `.git` for this session (see [The sandbox](#the-sandbox)); answered at once, also during a turn |
 | `commands/list` | none | `CommandList`: the model's commands of this session, running ones first (see [Commands](#commands)) |
 | `commands/output` | `{id, since?}` | `CommandOutput`: what command `id` printed from byte `since` (default 0) |
 | `commands/stop` | `{id}` | `{}`: stops a running command and everything it started |
@@ -144,7 +145,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, context?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know), `context` is its context window in tokens (absent when chook does not know it).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, helpers_cost?, last?: Usage, turn?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `session_cost` is what the session's own requests cost so far (answers, summaries), `helpers_cost` what its helpers cost on top of it (absent until a helper reported a cost; the session's total is the two together); `last` is the last complete answer, `turn` the running turn so far (absent between turns). All of them move on after every request of a turn, see [Usage during a turn](#usage-during-a-turn). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers).
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, helpers_cost?, last?: Usage, turn?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `session_cost` is what the session's own requests cost so far (answers, summaries), `helpers_cost` what its helpers cost on top of it (absent until a helper reported a cost; the session's total is the two together); `last` is the last complete answer, `turn` the running turn so far (absent between turns). All of them move on after every request of a turn, see [Usage during a turn](#usage-during-a-turn). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers). `sandbox` is what holds the session in now (`SandboxStatus`, absent in a chat without file tools, see [The sandbox](#the-sandbox)).
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
@@ -477,6 +478,36 @@ The JSON Schemas are `folder-add-params.json`, `folder-remove-params.json` and `
 ```text
 > {"jsonrpc":"2.0","id":8,"method":"folders/add","params":{"path":"/home/me/notes","read_only":true}}
 < {"jsonrpc":"2.0","id":8,"result":{"project":null,"folders":[{"name":"api","path":"/home/me/api","writable":true},{"name":"notes","path":"/home/me/notes","writable":false}],"conversation":"2026-11-29-1412-3f9a","restart":"{...}"}}
+```
+
+## The sandbox
+
+`status.sandbox` (`SandboxStatus`) says in words for the user what holds the session in now, and what `sandbox/set` can change:
+
+| Type | Fields |
+| --- | --- |
+| `SandboxStatus` | `locked` (the kernel confines chook itself), `lock` (`Landlock fully enforced (ABI 7)`, or why it is off), `network?` (chook's own network, absent when it is not restricted), `folders: [SandboxFolder]`, `commands?: CommandSandbox`, `commands_off?` (why the session has no commands) |
+| `SandboxFolder` | `path`, `writable`, `kind`: `project` (a folder of the session), `extra` (`[sandbox] extra_read`/`extra_write`) or `commands` (`[run] read`/`write`) |
+| `CommandSandbox` | `confined` (false: commands run as the user and each one asks), `mechanism`, `layers` (`["Landlock ABI 7", "seccomp filter", "user namespace"]`; on Windows `["AppContainer …", "job object"]`), `network`, `network_text` (`network: TCP only to ports 443, 53`), `network_commands`, `network_live` (a change of the network holds from the next command on; false: it needs a restart), `network_max?` and `network_max_why?` (the most a project's file allows, and the file), `protect_git`, `git_protected` (in force now), `protect_git_fixed?` (why it cannot be switched here), `timeout_secs`, `max_timeout_secs`, `gaps` (what does not hold on this system, for warnings: `.git is not protected: …`, `commands cannot open NUL`, `no user namespaces here: …`) |
+
+`network` (`CommandNetwork`) is one of `none` (no network for any command), `listed` (none, except HTTPS for the commands of `network_commands`), `provider` (HTTPS and DNS) and `any`: `[run] network` and `network_commands` of [commands.md](commands.md#settings) as one choice.
+
+`sandbox/set` changes them for the rest of the session (`SandboxSetParams`: any of `network`, `network_commands`, `protect_git`); the config file stays as it is (a client writes it with `chook config set run.network …`, see [Settings outside a session](#settings-outside-a-session)). What it takes:
+
+- **The network** is decided for each command. Where the runner gives each command its own (Linux with the seccomp filter: `network_live`), a change holds from the next command on, also while a turn runs, and the model's system prompt says so from its next request. Elsewhere (Windows: one AppContainer has the network or not) it needs a restart. `listed` with an empty list takes git's defaults.
+- **`protect_git`** is a mount namespace of the runner's, set up when it starts: a change always needs a restart. On Windows, where `.git` cannot be protected, it is refused.
+- **A project's `.chook/config.toml` can only tighten**: more network than its `[run] network` allows (`network_max`), or `protect_git = false` when it sets `true`, is refused with error `-32000` and the file in the message. Less is always fine. Commands that are not confined (no Landlock, `--no-lockdown`) have no network to change; that is refused too.
+
+The answer is `SandboxChanged`: `{notices, sandbox, restart?}`. Without `restart` the change holds now and `sandbox` shows it (a `status_changed` event follows). With `restart` nothing has changed yet: as after `folders/add` (see [Folders](#folders)) the client starts `chook serve` again with `CHOOK_RESTART` set to it, and the new engine has the change, its folders, its mode and the conversation. A restart is refused while a turn runs or helpers work. Changes made with `sandbox/set` also carry over a restart for other reasons (a folder added), within what the project's file allows; helpers keep the settings of the config file.
+
+The JSON Schemas are `sandbox-set-params.json` and `sandbox-changed.json` in [protocol/](protocol/), and `status.json` for `SandboxStatus`.
+
+```text
+> {"jsonrpc":"2.0","id":9,"method":"sandbox/set","params":{"network":"none"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"status_changed",...,"sandbox":{...,"commands":{...,"network":"none","network_text":"no network",...}}}}
+< {"jsonrpc":"2.0","id":9,"result":{"notices":[{"kind":"note","text":"commands have no network from the next command on"}],"sandbox":{...}}}
+> {"jsonrpc":"2.0","id":10,"method":"sandbox/set","params":{"protect_git":false}}
+< {"jsonrpc":"2.0","id":10,"result":{"notices":[...],"sandbox":{...},"restart":"{...}"}}
 ```
 
 ## Events

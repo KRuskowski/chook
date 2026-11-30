@@ -3056,3 +3056,73 @@ fn at_150_percent_a_click_lands_on_the_button_drawn_there() {
   let share = on_it as f64 / changed as f64;
   assert!(share > 0.97, "{on_it} of {changed} pixels hit {action}");
 }
+
+/// A session whose status carries the sandbox: `commands` for its
+/// commands' part.
+fn sandboxed(lock: &str, commands: Value) -> App {
+  let mut app = session(true);
+  let status = json!({
+    "type": "status_changed", "model": "claude-opus", "effort": "high", "provider": "work",
+    "mode": "ask", "tools": true, "busy": false, "helpers": [],
+    "budget": {"spend": 12.5, "max": 50.0}, "session_cost": 0.042,
+    "folders": [{"name": "calc", "path": "/home/me/projects/calc",
+                 "writable": true}],
+    "sandbox": {
+      "locked": true, "lock": lock,
+      "network": "network: TCP only to ports 443, 53",
+      "folders": [
+        {"path": "/home/me/projects/calc", "writable": true,
+         "kind": "project"},
+        {"path": "/home/me/notes", "writable": false, "kind": "extra"}
+      ],
+      "commands": commands}});
+  app.pump([event(status)]);
+  app.pump(transcript_lines().into_iter().take(10));
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app
+}
+
+/// The sandbox popover on Linux: the commands' network off but for the
+/// listed commands, the keys on HTTPS.
+#[test]
+fn the_sandbox_popover() {
+  let mut app = sandboxed(
+    "Landlock fully enforced (ABI 7)",
+    json!({
+    "confined": true, "mechanism": "Landlock ABI 7",
+    "layers": ["Landlock ABI 7", "seccomp filter", "user namespace"],
+    "network": "listed", "network_text": "no network",
+    "network_commands": ["git clone*", "git fetch*", "npm ci"],
+    "network_live": true, "protect_git": true, "git_protected": true,
+    "timeout_secs": 120, "max_timeout_secs": 600, "gaps": []}),
+  );
+  assert!(app.click("status:sandbox"));
+  app.model.sandbox_move(1);
+  check("sandbox", &mut app);
+}
+
+/// The popover where a project's file limits the network and Windows
+/// cannot protect `.git`, with what does not hold there.
+#[test]
+fn the_sandbox_popover_with_limits() {
+  let lock = "AppContainer fully enforced (profile chook.4120.9f3a)";
+  let mut app = sandboxed(
+    lock,
+    json!({
+    "confined": true, "mechanism": "AppContainer chook.run.4120.9f3a",
+    "layers": ["AppContainer chook.run.4120.9f3a", "job object"],
+    "network": "none", "network_text": "no network",
+    "network_commands": [], "network_live": false,
+    "network_max": "listed",
+    "network_max_why": "C:\\src\\calc\\.chook\\config.toml sets [run] \
+                        network = \"none\"",
+    "protect_git": true, "git_protected": false,
+    "protect_git_fixed": "Windows cannot make .git read only for commands",
+    "timeout_secs": 60, "max_timeout_secs": 300,
+    "gaps": [".git is not protected: Windows cannot make it read only for \
+              commands", "commands cannot open NUL: `>nul` fails with \
+              \"Access is denied\""]}),
+  );
+  assert!(app.click("status:sandbox"));
+  check("sandbox-limits", &mut app);
+}

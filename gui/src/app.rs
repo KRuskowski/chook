@@ -66,6 +66,7 @@ mod editor;
 mod instructions;
 mod memory;
 mod open;
+mod sandbox;
 mod sessions;
 mod settings;
 mod sizes;
@@ -597,6 +598,10 @@ impl App {
     if let Some((change, changed)) = self.model.restart.take() {
       self.popover_anchor = None;
       self.restart_with_folders(change, changed.restart);
+    }
+    if let Some(restart) = self.model.sandbox_restart.take() {
+      self.popover_anchor = None;
+      self.restart_for_sandbox(&restart);
     }
     self.refill_files();
     self.instructions_fill();
@@ -1253,6 +1258,7 @@ impl App {
         Some(Dialog::Effort) => "status:effort",
         Some(Dialog::Mode { .. }) => "status:mode",
         Some(Dialog::Context(_)) => "status:context",
+        Some(Dialog::Sandbox(_)) => "status:sandbox",
         _ => "status:model",
       };
       let anchor = self.popover_anchor.as_deref().unwrap_or(fallback);
@@ -1476,6 +1482,7 @@ impl App {
             | Dialog::Sessions { .. }
             | Dialog::Context(_)
             | Dialog::Folders
+            | Dialog::Sandbox(_)
         )
       )
   }
@@ -1979,6 +1986,7 @@ impl App {
           _ => {}
         }
       }
+      Some(Dialog::Sandbox(_)) => self.sandbox_key(ev, clip),
       Some(Dialog::Folders) => {
         if let Some(o) = self.overlay.as_mut() {
           self.interaction.focused_id = Some(FOLDER_ID.into());
@@ -2300,6 +2308,7 @@ impl App {
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           FOLDER_ID => self.folder_input = text,
+          view::sandbox::SANDBOX_CMD_ID => self.model.sandbox_typed(text),
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
           | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
             self.settings_text(&id, text, false)
@@ -2538,6 +2547,18 @@ impl App {
     self.open_request = Some(launch.restarted(&restart));
   }
 
+  /// Starts chook again for a change of the sandbox (`sandbox/set`
+  /// said `restart`), as for a change of the folders.
+  fn restart_for_sandbox(&mut self, restart: &str) {
+    let launch = self
+      .launch
+      .clone()
+      .or_else(|| self.dir.as_deref().map(Launch::folder));
+    if let Some(launch) = launch {
+      self.open_request = Some(launch.restarted(restart));
+    }
+  }
+
   /// A click on something that reported `action`. Returns whether it
   /// was used.
   pub fn click(&mut self, action: &str) -> bool {
@@ -2571,6 +2592,9 @@ impl App {
     if (verb == "settings" || verb.starts_with("cfg-"))
       && self.settings_click(verb, arg)
     {
+      return true;
+    }
+    if verb.starts_with("sandbox-") && self.sandbox_click(verb, arg) {
       return true;
     }
     match (verb, arg) {
@@ -2768,6 +2792,7 @@ impl App {
         "effort" => self.open_popover(action, |m| m.open_effort()),
         "mode" => self.open_popover(action, |m| m.open_mode()),
         "context" => self.open_popover(action, |m| m.open_context()),
+        "sandbox" => self.open_popover(action, |m| m.open_sandbox()),
         "notes" => self.shortcut("memory"),
         // The others only explain themselves in a tooltip.
         _ => {}
@@ -3609,6 +3634,8 @@ mod tests;
 mod tests_attach;
 #[cfg(test)]
 mod tests_open;
+#[cfg(test)]
+mod tests_sandbox;
 #[cfg(test)]
 mod tests_sizes;
 
