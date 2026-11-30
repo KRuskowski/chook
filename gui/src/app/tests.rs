@@ -2093,9 +2093,15 @@ fn the_app_menu_switches_orchestration_for_the_session() {
   assert!(app.menu.as_ref().unwrap().contains("orchestrate:off"));
   app.frame(size(), 0.0);
   click_at(&mut app, "orchestrate:off", &mut clip);
+  // The menu also asked for the custom commands (its entries).
   let out = app.outbox();
-  assert_eq!(methods(&out), ["helpers/orchestrate"]);
-  assert_eq!(out[0].params, json!({"on": false}));
+  let sent: Vec<_> = out
+    .iter()
+    .filter(|r| r.method != "custom_commands/list")
+    .collect();
+  assert_eq!(sent.len(), 1, "{:?}", methods(&out));
+  assert_eq!(sent[0].method, "helpers/orchestrate");
+  assert_eq!(sent[0].params, json!({"on": false}));
   app.pump([event(json!({"type": "status_changed", "model": "a",
     "provider": "p", "mode": "ask", "tools": true, "busy": false,
     "helpers": [], "orchestrate": false}))]);
