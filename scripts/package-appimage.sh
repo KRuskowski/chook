@@ -4,8 +4,7 @@
 # terminal and the desktop app from the menu:
 #
 #   dist/chook-<version>-x86_64.AppImage    chook and chook-gui
-#   dist/chook-<version>-aarch64.AppImage   chook only (the desktop app is
-#                                           not built for ARM64 yet)
+#   dist/chook-<version>-aarch64.AppImage   chook and chook-gui (ARM64)
 #
 # An AppImage is the AppImage project's static runtime (pinned, installed
 # by scripts/install-release-tools.sh into target/tools/appimage/)
@@ -23,7 +22,8 @@
 #   chook.desktop, chook.png  what the AppImage format asks for at the top
 #   .DirIcon                  the icon again, for file managers
 #   usr/bin/chook             the static musl binary
-#   usr/bin/chook-gui         the desktop app (glibc 2.31, x86_64)
+#   usr/bin/chook-gui         the desktop app (glibc 2.31), checked as
+#                             scripts/package-gui.sh checks it
 #   usr/share/...             man page, completions, licence
 #
 # chook-gui starts the chook next to it, so the desktop app inside the
@@ -39,10 +39,13 @@ source "$(dirname "$0")/lib.sh"
 # Builds the AppImage for architecture $1 (x86_64 or aarch64).
 package() {
   local arch="$1"
-  local target with_gui
+  local target gui_target
   case "${arch}" in
-    x86_64) target="${LINUX_TARGET}"; with_gui=1 ;;
-    aarch64) target="${LINUX_ARM_TARGET}"; with_gui=0 ;;
+    x86_64) target="${LINUX_TARGET}"; gui_target="${GUI_LINUX_TARGET}" ;;
+    aarch64)
+      target="${LINUX_ARM_TARGET}"
+      gui_target="${GUI_LINUX_ARM_TARGET}"
+      ;;
     *) die "unknown architecture '${arch}' (x86_64 or aarch64)" ;;
   esac
   local runtime="target/tools/appimage/runtime-${arch}"
@@ -55,11 +58,9 @@ package() {
   rm -rf "${appdir}"
   build_target "${target}"
   install -Dm755 "target/${target}/release/chook" "${appdir}/usr/bin/chook"
-  if (( with_gui )); then
-    build_gui_linux
-    install -Dm755 "gui/target/${GUI_LINUX_TARGET}/release/chook-gui" \
-      "${appdir}/usr/bin/chook-gui"
-  fi
+  gui_linux_binary "${gui_target}"
+  install -Dm755 "gui/target/${gui_target}/release/chook-gui" \
+    "${appdir}/usr/bin/chook-gui"
   install -Dm755 packaging/linux/AppRun "${appdir}/AppRun"
   install -Dm644 packaging/linux/chook-appimage.desktop \
     "${appdir}/chook.desktop"
@@ -91,17 +92,16 @@ package() {
   cat "${runtime}" "${image}" > "${out}"
   chmod 755 "${out}"
   rm -f "${image}"
-  check "${out}" "${arch}" "${with_gui}"
+  check "${out}" "${arch}"
   ls -l "${out}"
 }
 
 # Runs the AppImage $1 for architecture $2 (on this host only when it is
-# that architecture), unpacked, so no FUSE is needed: chook and, with $3,
-# chook-gui answer --version.
+# that architecture), unpacked, so no FUSE is needed: chook and chook-gui
+# answer --version.
 check() {
   local out="$1"
   local arch="$2"
-  local with_gui="$3"
   if [[ "$(uname -m)" != "${arch}" ]]; then
     echo "${out}: not run (built for ${arch})"
     return
@@ -112,17 +112,15 @@ check() {
   got="$(APPIMAGE_EXTRACT_AND_RUN=1 "${out}" --version)"
   [[ "${got}" == "chook ${version}" ]] \
     || die "${out} --version said '${got}'"
-  if (( with_gui )); then
-    got="$(APPIMAGE_EXTRACT_AND_RUN=1 "${out}" --gui --version)"
-    [[ "${got}" == "chook-gui ${version}" ]] \
-      || die "${out} --gui --version said '${got}'"
-  fi
+  got="$(APPIMAGE_EXTRACT_AND_RUN=1 "${out}" --gui --version)"
+  [[ "${got}" == "chook-gui ${version}" ]] \
+    || die "${out} --gui --version said '${got}'"
   echo "${out}: ${got}"
 }
 
 main() {
   enter_repo
-  require cargo cargo-zigbuild zig mksquashfs
+  require cargo cargo-zigbuild zig mksquashfs readelf objdump
   local archs=("$@")
   if (( ${#archs[@]} == 0 )); then
     archs=(x86_64 aarch64)

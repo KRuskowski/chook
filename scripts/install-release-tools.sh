@@ -11,7 +11,7 @@
 #   zig             checked against its published SHA-256; `zig dlltool`
 #                   makes the desktop app's d3dcompiler import library
 #   Rust targets    the two musl targets, Windows (MinGW, UCRT) and glibc
-#                   x86_64 Linux for the desktop app
+#                   x86_64 and ARM64 Linux for the desktop app
 #   AppImage        the AppImage project's static runtime (type2-runtime,
 #   runtimes        MIT) for x86_64 and aarch64, checked against pinned
 #                   SHA-256s, into target/tools/appimage/
@@ -25,6 +25,13 @@
 # sha256sum, curl, for the desktop app's packages dpkg-deb, readelf and
 # objdump (binutils), and for the AppImages mksquashfs (squashfs-tools).
 #
+# The Rust targets go into the toolchain RUST_TOOLCHAIN when that is set
+# (the GitHub workflows set it), else into the active one. To keep them
+# out of your own rustup, point RUSTUP_HOME at a folder of your own, for
+# example RUSTUP_HOME="${PWD}/target/rustup": a rustup folder without a
+# toolchain gets MSRV_TOOLCHAIN (minimal profile) as its default first.
+# Build the release with the same RUSTUP_HOME then.
+#
 # Usage: scripts/install-release-tools.sh
 
 set -euo pipefail
@@ -32,6 +39,8 @@ set -euo pipefail
 # shellcheck source=scripts/lib.sh
 source "$(dirname "$0")/lib.sh"
 
+# rust-version in Cargo.toml, the toolchain the releases are built with.
+readonly MSRV_TOOLCHAIN="1.91.0"
 readonly CARGO_ZIGBUILD_VERSION="0.24.1"
 readonly CARGO_DEB_VERSION="3.8.0"
 readonly ZIG_VERSION="0.14.1"
@@ -72,6 +81,23 @@ install_zig() {
     die "checksum mismatch for ${tarball}; removed it"
   fi
   tar -C target/tools -xJf "${tarball}"
+}
+
+# Adds the Rust targets $@ to RUST_TOOLCHAIN or the active toolchain.
+# Without either (a new RUSTUP_HOME), it installs MSRV_TOOLCHAIN and makes
+# it the default.
+install_rust_targets() {
+  local toolchain="${RUST_TOOLCHAIN:-}"
+  if [[ -z "${toolchain}" ]]; then
+    toolchain="$(rustup show active-toolchain 2> /dev/null \
+      | cut -d ' ' -f 1)" || toolchain=""
+  fi
+  if [[ -z "${toolchain}" ]]; then
+    toolchain="${MSRV_TOOLCHAIN}"
+    rustup toolchain install "${toolchain}" --profile minimal
+    rustup default "${toolchain}"
+  fi
+  rustup target add --toolchain "${toolchain}" "$@"
 }
 
 # Downloads the AppImage runtime for architecture $1 and checks it
@@ -119,8 +145,8 @@ main() {
     die "the release build runs on x86_64 Linux hosts only"
   fi
   mkdir -p target/tools
-  rustup target add "${LINUX_TARGET}" "${LINUX_ARM_TARGET}" \
-    "${WINDOWS_TARGET}" "${GUI_LINUX_TARGET}"
+  install_rust_targets "${LINUX_TARGET}" "${LINUX_ARM_TARGET}" \
+    "${WINDOWS_TARGET}" "${GUI_LINUX_TARGET}" "${GUI_LINUX_ARM_TARGET}"
   install_crate cargo-zigbuild "${CARGO_ZIGBUILD_VERSION}"
   install_crate cargo-deb "${CARGO_DEB_VERSION}"
   install_zig

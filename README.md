@@ -33,7 +33,7 @@ Download from the [releases page](https://github.com/KRuskowski/chook/releases):
   sudo apt install ./chook_0.1.0-1_amd64.deb ./chook-gui_0.1.0-1_amd64.deb
   ```
 
-- **Any Linux:** `chook-<version>-x86_64.AppImage`, one file with chook and the desktop app that keeps itself up to date (`aarch64` for ARM64, with chook only). For scripts and servers, `chook-<version>-x86_64-linux.tar.gz` is a single static binary.
+- **Any Linux:** `chook-<version>-x86_64.AppImage`, one file with chook and the desktop app that keeps itself up to date (`aarch64` for ARM64). For scripts and servers, `chook-<version>-x86_64-linux.tar.gz` is a single static binary.
 - **With Cargo** (also macOS): `cargo install --git https://github.com/KRuskowski/chook chook`
 
 `chook update` installs a new version; updates are checked against chook's release signature first ([docs/updates.md](docs/updates.md)). Checksums, silent installs, zips and building from source are covered in [docs/install.md](docs/install.md).

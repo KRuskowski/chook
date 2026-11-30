@@ -11,12 +11,13 @@
 #   chook-<version>-x86_64.msi             Windows installer, with the
 #                                          desktop app
 #   chook-gui_<version>-1_amd64.deb        desktop app, Debian/Ubuntu
+#   chook-gui_<version>-1_arm64.deb        desktop app, Debian/Ubuntu (arm64)
 #   chook-gui-<version>-x86_64-linux.tar.gz
 #                                          desktop app (glibc) and chook
 #   chook-gui-<version>-x86_64-windows.zip desktop app and chook.exe
 #   chook-<version>-x86_64.AppImage        chook and the desktop app, in
 #                                          one file that updates itself
-#   chook-<version>-aarch64.AppImage       chook (arm64)
+#   chook-<version>-aarch64.AppImage       the same for arm64
 #   SHA256SUMS
 #
 # The release workflow then signs SHA256SUMS (SHA256SUMS.minisig, see
@@ -97,7 +98,7 @@ main() {
   windows_archive "chook-${version}-x86_64-windows"
   scripts/package-deb.sh "${LINUX_TARGET}" "${LINUX_ARM_TARGET}"
   scripts/package-msi.sh
-  scripts/package-gui.sh deb tarball windows
+  scripts/package-gui.sh deb deb-arm64 tarball windows
   scripts/package-appimage.sh x86_64 aarch64
 
   (

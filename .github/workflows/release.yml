@@ -114,7 +114,10 @@ jobs:
         with:
           name: dist
           path: dist/
-      - run: scripts/test-deb.sh dist/chook_*_arm64.deb
+      # chook-gui's package is installed together with chook's.
+      - run: >-
+          scripts/test-deb.sh dist/chook_*_arm64.deb
+          dist/chook-gui_*_arm64.deb
       - run: scripts/test-appimage.sh dist/chook-*-aarch64.AppImage
 
   test-msi:

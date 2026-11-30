@@ -4,7 +4,7 @@
 # makes a throwaway signing key there, builds the repository from the
 # packages in DIST, serves it on the container's loopback, sets it up the
 # way docs/install.md tells users to (keyring in /etc/apt/keyrings,
-# signed-by), and installs chook (and chook-gui on amd64) with apt. Then
+# signed-by), and installs chook and chook-gui with apt. Then
 # it checks that apt refuses the repository once its package list was
 # changed without a new signature, and once it is signed by another key.
 # Nothing is left on the host; the key never leaves the container.
@@ -47,16 +47,11 @@ echo "deb [signed-by=/etc/apt/keyrings/chook.gpg]" \
   "http://127.0.0.1:8765/apt stable main" > /etc/apt/sources.list.d/chook.list
 apt-get update -qq
 arch="$(dpkg --print-architecture)"
-pkgs="chook"
-if [ "${arch}" = amd64 ]; then
-  pkgs="chook chook-gui"
-fi
+pkgs="chook chook-gui"
 # shellcheck disable=SC2086
 apt-get install -y -qq --no-install-recommends ${pkgs} > /dev/null
 chook --version
-if [ "${arch}" = amd64 ]; then
-  chook-gui --version
-fi
+chook-gui --version
 echo "installed from the repository: ${pkgs}"
 # A package list changed after signing.
 echo "Package: evil" >> /srv/apt/dists/stable/main/binary-${arch}/Packages

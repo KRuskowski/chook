@@ -17,8 +17,9 @@ readonly WINDOWS_TARGET="x86_64-pc-windows-gnu"
 # not musl, because winit and wgpu load the display and graphics libraries
 # at run time, which a static musl binary cannot do. Linked against the
 # old glibc GUI_GLIBC, so the binary runs on that and every newer one
-# (Debian 11 and Ubuntu 20.04 have 2.31).
+# (Debian 11 and Ubuntu 20.04 have 2.31). The same for ARM64 Linux.
 readonly GUI_LINUX_TARGET="x86_64-unknown-linux-gnu"
+readonly GUI_LINUX_ARM_TARGET="aarch64-unknown-linux-gnu"
 readonly GUI_GLIBC="2.31"
 
 # Man page and completions, written by generate_assets.
@@ -116,11 +117,61 @@ gui_version() {
   echo "${version}"
 }
 
-# Builds gui/target/GUI_LINUX_TARGET/release/chook-gui against GUI_GLIBC.
+# Builds gui/target/$1/release/chook-gui against GUI_GLIBC, for the Rust
+# target $1 (default GUI_LINUX_TARGET).
 build_gui_linux() {
   require cargo cargo-zigbuild zig
+  local target="${1:-${GUI_LINUX_TARGET}}"
   cargo zigbuild --release --locked --manifest-path gui/Cargo.toml \
-    --target "${GUI_LINUX_TARGET}.${GUI_GLIBC}"
+    --target "${target}.${GUI_GLIBC}"
+}
+
+# The libraries the Linux chook-gui links, besides the dynamic loader.
+# Everything else is opened at run time.
+readonly GUI_NEEDED="libc.so.6 libdl.so.2 libm.so.6 libpthread.so.0"
+
+# Checks that the Linux binary $1 is for the ELF machine $2 (as readelf
+# names it), runs with glibc GUI_GLIBC and links nothing but GUI_NEEDED
+# and the dynamic loader.
+check_linux_binary() {
+  local bin="$1"
+  local machine="$2"
+  local got
+  got="$(readelf -h "${bin}" | sed -n 's/^ *Machine: *//p')"
+  if [[ "${got}" != "${machine}" ]]; then
+    die "${bin} is for '${got}', expected '${machine}'"
+  fi
+  local needed
+  needed="$(readelf -d "${bin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' \
+    | grep -vxE 'ld-linux-(x86-64|aarch64)\.so\.[12]' | LC_ALL=C sort \
+    | tr '\n' ' ')"
+  if [[ "${needed% }" != "${GUI_NEEDED}" ]]; then
+    die "${bin} links '${needed% }', expected '${GUI_NEEDED}'"
+  fi
+  local newest
+  newest="$(objdump -T "${bin}" | grep -o 'GLIBC_[0-9.]*' \
+    | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
+  if [[ "$(printf '%s\n' "${newest}" "${GUI_GLIBC}" | sort -V \
+    | tail -n 1)" != "${GUI_GLIBC}" ]]; then
+    die "${bin} needs glibc ${newest}, newer than ${GUI_GLIBC}"
+  fi
+  echo "${bin}: ${machine}, newest glibc symbol ${newest}," \
+    "links ${needed% }"
+}
+
+# Builds gui/target/$1/release/chook-gui for the Rust target $1
+# (GUI_LINUX_TARGET or GUI_LINUX_ARM_TARGET) and checks it.
+gui_linux_binary() {
+  require readelf objdump
+  local target="$1"
+  local machine
+  case "${target}" in
+    "${GUI_LINUX_TARGET}") machine="Advanced Micro Devices X86-64" ;;
+    "${GUI_LINUX_ARM_TARGET}") machine="AArch64" ;;
+    *) die "no desktop app for the Rust target '${target}'" ;;
+  esac
+  build_gui_linux "${target}"
+  check_linux_binary "gui/target/${target}/release/chook-gui" "${machine}"
 }
 
 # Builds gui/target/WINDOWS_TARGET/release/chook-gui.exe, with the icon.

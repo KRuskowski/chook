@@ -11,7 +11,7 @@
 </head>
 <body>
 <h1>chook apt repository</h1>
-<p>Debian and Ubuntu packages of <a href="https://github.com/KRuskowski/chook">chook</a> (amd64 and arm64) and its desktop app (amd64). Set it up once:</p>
+<p>Debian and Ubuntu packages of <a href="https://github.com/KRuskowski/chook">chook</a> and its desktop app (amd64 and arm64). Set it up once:</p>
 <pre>sudo install -d -m 755 /etc/apt/keyrings
 curl -fsSL https://kruskowski.github.io/chook/apt/chook.gpg | sudo tee /etc/apt/keyrings/chook.gpg > /dev/null
 echo "deb [signed-by=/etc/apt/keyrings/chook.gpg] https://kruskowski.github.io/chook/apt stable main" | sudo tee /etc/apt/sources.list.d/chook.list

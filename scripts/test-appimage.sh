@@ -8,8 +8,8 @@
 # update self-test), finds itself to be an AppImage (`chook update
 # --check` names it, with no network: CHOOK_UPDATE_FEED points nowhere),
 # and the desktop app answers `--gui --version` and, through a link named
-# chook-gui, `--version`. The aarch64 AppImage has no desktop app; asking
-# for it must say so. Each AppImage needs a host of its architecture: an
+# chook-gui, `--version`, on both architectures. Each AppImage needs a
+# host of its architecture: an
 # AppImage's header does not match QEMU's binfmt entry, so emulation does
 # not start it.
 #
@@ -45,21 +45,9 @@ grep -q "This chook is the AppImage" /tmp/check
 echo "chook ${version}: runs"
 mkdir -p /tmp/bin
 ln -s "${app}" /tmp/bin/chook-gui
-case "$(uname -m)" in
-  x86_64)
-    test "$("${app}" --gui --version)" = "chook-gui ${version}"
-    test "$(/tmp/bin/chook-gui --version)" = "chook-gui ${version}"
-    echo "chook-gui ${version}: runs"
-    ;;
-  *)
-    if "${app}" --gui > /tmp/gui 2>&1; then
-      echo "--gui did not fail" >&2
-      exit 1
-    fi
-    grep -q "no desktop app" /tmp/gui
-    echo "no desktop app: said so"
-    ;;
-esac
+test "$("${app}" --gui --version)" = "chook-gui ${version}"
+test "$(/tmp/bin/chook-gui --version)" = "chook-gui ${version}"
+echo "chook-gui ${version}: runs"
 '
 
 main() {
