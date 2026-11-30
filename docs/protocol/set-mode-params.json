@@ -33,6 +33,10 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "default": {
+      "description": "Also the mode new sessions start in (`[permissions] mode` of the\nuser's config file).",
+      "type": "boolean"
+    },
     "mode": {
       "$ref": "#/$defs/Mode"
     }

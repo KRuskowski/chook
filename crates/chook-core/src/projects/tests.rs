@@ -296,6 +296,7 @@ fn a_restart_carries_folders_and_conversation() {
         .with_added(&d.base.join("home/notes"), FolderAccess::Read, None)
         .unwrap(),
     ),
+    mode: Some("yolo".into()),
   };
   let back = Restart::from_env(&r.to_env()).unwrap();
   assert_eq!(back, r);

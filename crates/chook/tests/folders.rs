@@ -339,6 +339,9 @@ fn a_project_restarts_with_one_more_folder_in_the_same_conversation() {
       .unwrap()
       .contains("absolute")
   );
+  // The user switched this session to ask: the restart keeps it.
+  let set = server.call("mode/set", json!({"mode": "ask"}));
+  assert!(set["error"].is_null(), "{set}");
   let docs = home.home().join("docs");
   let changed =
     server.call("folders/add", json!({"path": docs, "read_only": true}));
@@ -365,6 +368,7 @@ fn a_project_restarts_with_one_more_folder_in_the_same_conversation() {
   );
   let status = &init["result"]["status"];
   assert_eq!(status["conversation"], conversation, "{init}");
+  assert_eq!(status["mode"], "ask", "the mode was lost: {init}");
   assert_eq!(names(&status["folders"]), ["api rw", "notes ro", "docs ro"]);
   let history = server.call("session/history", json!({}));
   let messages = history["result"]["messages"].as_array().unwrap().len();
@@ -560,4 +564,46 @@ fn add_dir_in_the_terminal_starts_the_session_again() {
     .filter(|e| e.file_name().to_string_lossy().starts_with("restart-"))
     .collect();
   assert!(left.is_empty(), "{left:?}");
+}
+
+/// `mode/set` with `default`: the session's mode and the one new sessions
+/// start in, written to the config file (through the supervisor, as the
+/// session is locked); the next session starts in it.
+#[test]
+fn a_mode_can_become_the_default_of_new_sessions() {
+  let (url, _seen) = mock_provider();
+  let home = Home::new("mode-default");
+  let serve_cmd = || {
+    let mut cmd = home.command(&url);
+    cmd.args(["serve", "--stdio", "-m", "mock-a"]);
+    cmd
+  };
+  let mut server = Server::start(serve_cmd());
+  let init = server.call(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(init["result"]["status"]["mode"], "auto-edit", "{init}");
+  // Only this session.
+  let set = server.call("mode/set", json!({"mode": "ask"}));
+  assert!(set["error"].is_null(), "{set}");
+  let config = home.home().join("cfg/config.toml");
+  assert!(!std::fs::read_to_string(&config).unwrap().contains("mode"));
+  // And the default.
+  let set = server.call("mode/set", json!({"mode": "plan", "default": true}));
+  assert!(set["error"].is_null(), "{set}");
+  let text = set["result"].to_string();
+  assert!(text.contains("new ones"), "{text}");
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("mode = \"plan\""), "{file}");
+  let status = server.call("status", json!({}));
+  assert_eq!(status["result"]["mode"], "plan");
+  server.stop();
+  let mut server = Server::start(serve_cmd());
+  let init = server.call(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(init["result"]["status"]["mode"], "plan", "{init}");
+  server.stop();
 }

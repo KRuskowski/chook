@@ -837,6 +837,10 @@ pub struct Restart {
   /// The session's folders from now on; none: those of the command line.
   #[serde(default)]
   pub folders: Option<Folders>,
+  /// The mode the session was in (`yolo`, ...): a restart keeps it, as a
+  /// `--mode` would. None: the settings decide.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mode: Option<String>,
 }
 
 impl Restart {

@@ -80,6 +80,7 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
       network,
       tree: "job object".into(),
       gaps,
+      max_network: None,
     },
   ))
 }

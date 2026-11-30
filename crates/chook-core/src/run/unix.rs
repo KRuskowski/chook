@@ -53,6 +53,7 @@ pub fn confine(_setup: &Setup) -> Result<(Confined, Report)> {
       network: "network not restricted".into(),
       tree: "process group".into(),
       gaps: Vec::new(),
+      max_network: None,
     },
   ))
 }

@@ -647,7 +647,11 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       later!(engine.set_effort(p.effort.into()))
     }),
     method::MODE_SET => with_params!(p::SetModeParams, |p| {
-      later!(engine.set_mode(p.mode.into()))
+      if p.default {
+        later!(engine.set_default_mode(p.mode.into()))
+      } else {
+        later!(engine.set_mode(p.mode.into()))
+      }
     }),
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))

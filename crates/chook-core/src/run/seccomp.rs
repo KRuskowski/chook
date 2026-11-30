@@ -251,6 +251,68 @@ mod libc_errno {
   pub const ENOSYS: u32 = 38;
 }
 
+/// `struct sock_fprog`.
+#[repr(C)]
+pub struct Fprog {
+  len: u16,
+  filter: *const Insn,
+}
+
+/// A filter built ahead, for a process that installs it after a clone
+/// (where nothing may be allocated): a command without network in a
+/// runner with some.
+pub struct Filter {
+  _insns: Vec<Insn>,
+  prog: Box<Fprog>,
+}
+
+// SAFETY: the program's pointer points into `_insns`, which the filter
+// owns and never changes.
+unsafe impl Send for Filter {}
+unsafe impl Sync for Filter {}
+
+impl Filter {
+  /// The filter for `inet` (see [`program`]); `None` on architectures
+  /// without one.
+  pub fn new(inet: bool) -> Option<Filter> {
+    let insns = program(inet)?;
+    let prog = Box::new(Fprog {
+      len: u16::try_from(insns.len()).expect("a short filter"),
+      filter: insns.as_ptr(),
+    });
+    Some(Filter {
+      _insns: insns,
+      prog,
+    })
+  }
+
+  /// What [`apply`] takes; valid as long as the filter lives.
+  pub fn fprog(&self) -> *const Fprog {
+    &*self.prog
+  }
+}
+
+/// Installs the program `prog` points at on the calling thread (and what
+/// it starts later). Async-signal-safe: one system call. Returns its
+/// result (0, or -1 with errno set).
+///
+/// # Safety
+/// `prog` must point at a valid program (see [`Filter::fprog`]), and
+/// `no_new_privs` must be set.
+#[cfg(target_os = "linux")]
+pub unsafe fn apply(prog: *const Fprog) -> i32 {
+  // SAFETY: as the caller promises; the kernel copies the filter.
+  unsafe {
+    libc::prctl(
+      libc::PR_SET_SECCOMP,
+      libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+      prog as libc::c_ulong,
+      0,
+      0,
+    )
+  }
+}
+
 /// Installs the filter on the calling thread and the threads and
 /// processes it starts later; `no_new_privs` must be set already (Landlock
 /// sets it).
@@ -261,11 +323,6 @@ pub fn install(inet: bool) -> std::io::Result<()> {
       "no seccomp filter for this architecture",
     ));
   };
-  #[repr(C)]
-  struct Fprog {
-    len: u16,
-    filter: *const Insn,
-  }
   let prog = Fprog {
     len: u16::try_from(insns.len()).expect("a short filter"),
     filter: insns.as_ptr(),

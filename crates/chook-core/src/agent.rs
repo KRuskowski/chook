@@ -558,6 +558,32 @@ impl Agent {
     }
   }
 
+  /// Makes `mode` the mode new sessions start in (`[permissions] mode`
+  /// of the user config): through the supervisor while the lock keeps
+  /// the session from the config file. The file.
+  pub fn save_default_mode(&self, mode: Mode) -> Result<PathBuf> {
+    if self.lock.active() {
+      let sup = self.supervisor.as_ref().context(
+        "the sandbox lock keeps chook out of its config folder and the \
+         supervisor is not running",
+      )?;
+      return sup
+        .lock()
+        .map_err(|_| anyhow!("the supervisor is not available"))?
+        .set_default_mode(mode.name());
+    }
+    let path = crate::config::config_path()
+      .context("this system has no config folder")?;
+    crate::config_edit::apply(
+      &path,
+      &[(
+        "permissions.mode".to_string(),
+        Some(mode.name().to_string()),
+      )],
+    )?;
+    Ok(path)
+  }
+
   /// Whether the main agent is to be the orchestrator of its helpers (the
   /// setting; see [`Agent::orchestrating`]).
   pub fn orchestrate(&self) -> bool {
