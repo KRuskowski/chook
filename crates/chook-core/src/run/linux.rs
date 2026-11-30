@@ -45,7 +45,7 @@ use landlock::{
   Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
-use super::wire::{NetSetup, Report, Setup};
+use super::wire::{GIT_GAP, NetSetup, Report, Setup};
 
 /// The highest Landlock ABI whose file rights are handled (ABI 9's Unix
 /// socket right is left to seccomp, which covers older kernels too).
@@ -111,6 +111,27 @@ fn enter_user_namespace() -> bool {
   std::fs::write("/proc/self/setgroups", "deny").is_ok()
     && std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).is_ok()
     && std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).is_ok()
+}
+
+/// Why the runner has no user namespace, and where it is told how to get
+/// one.
+fn no_user_namespace_why(setup: &Setup) -> String {
+  if setup.no_user_namespaces {
+    return "user namespaces are switched off".into();
+  }
+  // Ubuntu 23.10 and later: unprivileged programs get a user namespace
+  // without any rights in it, unless an AppArmor profile allows them one.
+  let apparmor = std::fs::read_to_string(
+    "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+  )
+  .is_ok_and(|v| v.trim() == "1");
+  if apparmor {
+    "AppArmor blocks user namespaces for chook (see \"Ubuntu and AppArmor\" \
+     in chook's docs/commands.md)"
+      .into()
+  } else {
+    "this system allows no user namespaces".into()
+  }
 }
 
 /// Makes `dirs` read only in a mount namespace of the runner's own
@@ -220,17 +241,14 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
       },
     ));
   };
-  let userns = enter_user_namespace();
+  let userns = !setup.no_user_namespaces && enter_user_namespace();
   // The repositories' `.git` stay read only: a command must not leave a
   // hook or a config there that git runs later outside the sandbox.
   if !setup.read_only_inside.is_empty() {
-    match (userns, read_only_mounts(&setup.read_only_inside)) {
-      (true, Ok(())) => {}
-      (true, Err(e)) => gaps.push(format!(
-        "commands can change .git (it could not be made read only: {e})"
-      )),
-      (false, _) => gaps
-        .push("commands can change .git (that needs user namespaces)".into()),
+    if !userns {
+      gaps.push(format!("{GIT_GAP}: {}", no_user_namespace_why(setup)));
+    } else if let Err(e) = read_only_mounts(&setup.read_only_inside) {
+      gaps.push(format!("{GIT_GAP}: it could not be made read only ({e})"));
     }
   }
   let all = AccessFs::from_all(ABI_HANDLED);

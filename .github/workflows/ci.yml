@@ -35,9 +35,37 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Ubuntu 24.04 gives user namespaces only to programs that an AppArmor
+      # profile allows them, and chook's command runner needs them to keep
+      # .git read only. First the profile that the Debian package installs,
+      # for the chook the tests build: with it, the protection holds.
+      # CHOOK_TEST_REQUIRE_USERNS fails the .git check when it does not,
+      # instead of checking the fallback.
+      - name: The AppArmor profile gives chook user namespaces
+        env:
+          CHOOK_TEST_REQUIRE_USERNS: "1"
+        run: |
+          echo "apparmor_restrict_unprivileged_userns:" \
+            "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+          cargo test --locked -p chook --test commands --no-run
+          sed "s|/usr/bin/chook|${PWD}/target/debug/chook|" \
+            packaging/linux/apparmor/chook > "${RUNNER_TEMP}/chook.apparmor"
+          sudo apparmor_parser --replace "${RUNNER_TEMP}/chook.apparmor"
+          cargo test --locked -p chook --test commands
+          sudo apparmor_parser --remove "${RUNNER_TEMP}/chook.apparmor"
+      # Then user namespaces for every program, so that all tests check the
+      # real protection.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The Landlock test reports "SKIPPED" and passes when the kernel does
       # not enforce Landlock.
       - run: cargo test --workspace --locked
+        env:
+          CHOOK_TEST_REQUIRE_USERNS: "1"
+      # The sandbox of commands without user namespaces: everything but .git
+      # holds, and the startup line says that .git is not protected.
+      - run: cargo test --locked -p chook --test commands
+        env:
+          CHOOK_TEST_NO_USERNS: "1"
       # The JSON Schemas in docs/protocol/ match the protocol types.
       - run: cargo test -p chook-protocol --features schema --locked
 

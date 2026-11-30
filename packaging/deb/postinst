@@ -1,0 +1,21 @@
+#!/bin/sh
+#
+# Installs and loads the AppArmor profile that lets chook use user
+# namespaces (/usr/share/chook/apparmor/chook, see there). Only where
+# AppArmor 4 is installed: older parsers do not know the profile, and the
+# systems that need it (Ubuntu 23.10 and later) have AppArmor 4.
+
+set -e
+
+profile=/etc/apparmor.d/chook
+
+if [ "$1" = "configure" ] && [ -e /etc/apparmor.d/abi/4.0 ]; then
+  install -m 644 /usr/share/chook/apparmor/chook "${profile}"
+  if command -v apparmor_parser > /dev/null 2>&1 \
+    && aa-enabled --quiet 2> /dev/null; then
+    apparmor_parser --replace --write-cache "${profile}" \
+      || echo "chook: could not load the AppArmor profile ${profile}" >&2
+  fi
+fi
+
+exit 0

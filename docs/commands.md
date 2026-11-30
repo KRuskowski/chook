@@ -107,9 +107,30 @@ Because a package cache is shared with everything you build yourself, commands m
 
 - **Landlock** with execution allowed only in the folders above (ABI 1, Linux 5.13; moving files between folders needs ABI 2, Linux 5.19). TCP per the network setting (ABI 4, Linux 6.7). From ABI 6 (Linux 6.12), signals and abstract Unix sockets are scoped: a command cannot signal or talk to your other programs, not even to the runner.
 - **A seccomp filter** against what Landlock does not hold on today's kernels: Unix sockets (no session bus, so no way to have systemd start something outside; no SSH or GnuPG agent; no container daemon), Internet sockets when the network is off, new user namespaces, io_uring, kernel keyrings, BPF and perf events, and system calls of other architectures.
-- **`.git` read only**, through a mount namespace of the runner's own, where the system allows unprivileged user namespaces (see below).
+- **`.git` read only**, through a mount namespace of the runner's own, where the system allows unprivileged user namespaces (see below; on Ubuntu 23.10 and later, an AppArmor profile must allow them, see [Ubuntu and AppArmor](#ubuntu-and-apparmor)).
 - **A pid namespace per command** where the system allows unprivileged user namespaces (most do): the command's first process is its namespace's init, and when it ends the kernel kills everything left in it. Elsewhere, its own session and process group, and the runner as the *child subreaper* takes back whatever detaches itself and kills it.
 - Each command runs in a Landlock domain nested in the runner's, so it cannot signal or trace the runner, read its memory, or reach the session's environment (where the API key may be).
+
+### Ubuntu and AppArmor
+
+Ubuntu 23.10 and later (24.04 LTS included) give a program user namespaces only when an AppArmor profile allows it (`kernel.apparmor_restrict_unprivileged_userns = 1`); Chrome, Firefox and other programs with a sandbox of their own come with such a profile. Without one, chook's runner gets no user namespace: commands can change the repositories' `.git`, and what a command detaches from itself is caught through its process group instead of a pid namespace. Landlock, the seccomp filter and everything else above still hold. The startup line then says so:
+
+```
+commands: Landlock ABI 4, no network, .git is not protected: AppArmor blocks user namespaces for chook (see "Ubuntu and AppArmor" in chook's docs/commands.md)
+```
+
+How to allow them, depending on how chook is installed:
+
+- **The Debian package** does it for you: it installs the profile `/etc/apparmor.d/chook` for `/usr/bin/chook` and loads it, on systems with AppArmor 4 (Ubuntu 23.10 and later, Debian 13). `sudo apt remove chook` unloads and removes it again. If you install AppArmor after chook, `sudo apt install --reinstall chook` adds the profile.
+- **The tar.gz, Cargo, or a build of your own**: a profile for the path where chook is. This writes and loads one (run it again when you move chook):
+
+  ```sh
+  printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile chook %s flags=(unconfined) {\n  userns,\n}\n' "$(readlink -f "$(command -v chook)")" | sudo tee /etc/apparmor.d/chook && sudo apparmor_parser -r /etc/apparmor.d/chook
+  ```
+
+  It is the profile the Debian package installs ([packaging/linux/apparmor/chook](../packaging/linux/apparmor/chook)) with your path: it confines chook in no way and only allows it user namespaces. `sudo apparmor_parser -R /etc/apparmor.d/chook && sudo rm /etc/apparmor.d/chook` takes it away.
+- **The AppImage** runs chook from a different folder each time (where it mounts itself), which a profile cannot name safely. Use the Debian package or the tar.gz where `.git` must be protected.
+- **For every program at once**, `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (until the next restart; a file in `/etc/sysctl.d/` keeps it). That undoes a protection Ubuntu switched on deliberately, so a profile for chook is the better choice.
 
 ### Windows
 
@@ -122,7 +143,7 @@ macOS has no sandbox for chook yet, and `--no-lockdown` (or `landlock = false`, 
 ### What it does not cover
 
 - **The project itself.** A command can change any file in the project; code it wrote runs unconfined when you run it yourself (a build script, a test, a `Makefile`). Review what changed, as you would after any tool that edits files.
-- **`.git` on Windows, and on Linux without user namespaces.** On Linux, chook makes the repositories' `.git` folders read only for commands (a bind mount in a mount namespace of the runner's own), so that a command cannot leave a git hook or a git setting (`core.fsmonitor`, `core.hooksPath`) that git would run later outside the sandbox, when you, or chook's merge of a helper, run git. Commands can still read the history (`git status`, `git diff`, `git log`), but not commit, stash or check out; you and chook's merges do that. Where that cannot be done (Windows, a system without unprivileged user namespaces) the startup line says `commands can change .git`, and a command could plant such a hook: look at `.git/hooks` and `.git/config` after work you did not watch. `protect_git = false` lets commands change `.git` everywhere.
+- **`.git` on Windows, and on Linux without user namespaces.** On Linux, chook makes the repositories' `.git` folders read only for commands (a bind mount in a mount namespace of the runner's own), so that a command cannot leave a git hook or a git setting (`core.fsmonitor`, `core.hooksPath`) that git would run later outside the sandbox, when you, or chook's merge of a helper, run git. Commands can still read the history (`git status`, `git diff`, `git log`), but not commit, stash or check out; you and chook's merges do that. Where that cannot be done (Windows, a system without unprivileged user namespaces, Ubuntu without [chook's AppArmor profile](#ubuntu-and-apparmor)) a command could plant such a hook; on Linux the startup line then says `.git is not protected` and why: look at `.git/hooks` and `.git/config` after work you did not watch. `protect_git = false` lets commands change `.git` everywhere.
 - **What you run later.** Code a command wrote (a build script, a test) runs unconfined when you run it yourself.
 - **Other processes' command lines** in `/proc` (Linux): a command can see what other programs were started with, not their environment or memory.
 - **`/dev/shm` and `/tmp`** are not shared with commands; programs that insist on `/tmp` itself fail.

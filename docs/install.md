@@ -49,7 +49,7 @@ $line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -F
 sudo apt install ./chook_0.1.0-1_amd64.deb
 ```
 
-The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. To remove chook: `sudo apt remove chook`.
+The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. On Ubuntu 23.10 and later (and other systems with AppArmor 4) it also installs and loads a small AppArmor profile, `/etc/apparmor.d/chook`, that lets chook use user namespaces, which its sandbox for commands needs to keep the repositories' `.git` read only ([docs/commands.md](commands.md#ubuntu-and-apparmor)); it gives chook no other rights. To remove chook: `sudo apt remove chook` (the profile goes with it).
 
 **Updates through apt.** chook has an apt repository; set it up once, and `sudo apt upgrade` keeps chook (and the desktop app) up to date with the rest of the system:
 
@@ -126,6 +126,7 @@ The first time it runs in a terminal, chook offers to add itself to your app men
 - **FUSE.** An AppImage mounts itself with FUSE, which desktop installations have. On a minimal system or in a container without it, it stops with `Cannot mount AppImage, please check your FUSE setup`; install `fuse3`, or set `APPIMAGE_EXTRACT_AND_RUN=1`, which unpacks it to `/tmp` at every start instead (a little slower). For servers, the Debian package or the archive below fit better.
 - **Updates** need the AppImage's folder to be yours (it is replaced there). chook keeps the old file until the new one has started once.
 - The ARM64 AppImage has chook only; the desktop app is not built for ARM64 yet.
+- **Ubuntu 23.10 and later**: AppArmor gives the AppImage no user namespaces, so the model's commands can change the repositories' `.git` (the startup line says `.git is not protected`); everything else in their sandbox holds. The Debian package or the tar.gz with an AppArmor profile protect `.git` too ([docs/commands.md](commands.md#ubuntu-and-apparmor)).
 
 ## Linux without a package (tar.gz)
 
@@ -139,6 +140,8 @@ install -Dm644 chook.1 ~/.local/share/man/man1/chook.1
 ```
 
 Use the `aarch64-linux` archive on ARM64 machines. Make sure `~/.local/bin` is on your `PATH` (most distributions add it automatically once the directory exists).
+
+On Ubuntu 23.10 and later, chook needs an AppArmor profile for the path you installed it to, so that the model's commands cannot change the repositories' `.git`; without it the startup line says `.git is not protected`. [docs/commands.md](commands.md#ubuntu-and-apparmor) has the one command that writes and loads it.
 
 ## With Cargo
 

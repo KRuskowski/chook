@@ -72,6 +72,8 @@ priority = "optional"
 # (rustls-platform-verifier reads /etc/ssl/certs).
 depends = "ca-certificates"
 changelog = "../../target/generated/changelog.Debian"
+# postinst and prerm: the AppArmor profile (packaging/linux/apparmor).
+maintainer-scripts = "../../packaging/deb/"
 extended-description = """\
 chook talks to any service that speaks the OpenAI chat completions \
 interface: OpenAI, Anthropic, Google Gemini, Mistral, DeepSeek, Groq, xAI, \
@@ -105,6 +107,12 @@ assets = [
     "644",
   ],
   ["../../README.md", "usr/share/doc/chook/", "644"],
+  # Installed into /etc/apparmor.d by postinst where AppArmor 4 is.
+  [
+    "../../packaging/linux/apparmor/chook",
+    "usr/share/chook/apparmor/chook",
+    "644",
+  ],
   # App menu entry (opens chook in a terminal) and its icon.
   ["../../packaging/linux/chook.desktop", "usr/share/applications/", "644"],
   [
