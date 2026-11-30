@@ -7,11 +7,18 @@ the LiteLLM budget headers report a made-up budget. The conversation is
 scripted (see demo.tape): which answer comes next is decided only by the
 content of the request, so the same tape always gives the same recording.
 
-Helper agents (chook processes started by the supervisor) talk to the same
-server. They are told apart from the main session by their tools: helpers
-cannot start helpers, so their requests have no `spawn_agent` tool.
+Two kinds of requests arrive:
 
-Usage: mock_server.py [--port PORT] [--port-file FILE]
+- helper agents (chook processes started by the supervisor) are told
+  apart from the main session by their tools: helpers cannot start
+  helpers, so their requests have no `spawn_agent` tool, but they have
+  `ask_orchestrator`;
+- everything else is the main session.
+
+Within a question, the step is the number of tool rounds since the last
+user message, so every request of a question gets its scripted answer.
+
+Usage: mock_server.py [--port PORT] [--port-file FILE] [--log FILE]
 Standard library only.
 """
 
@@ -42,72 +49,77 @@ DEFAULT_PRICE = (0.20, 0.60)
 BUDGET = 20.00
 SPEND_START = 0.42
 
-# The first answer of the demo: short, with a highlighted code block.
-EVAL_ANSWER = """\
-Let **`ast`** parse it into a tree and walk only the parts you allow:
+# The answer to the warm-up run before the recording.
+WARMUP_ANSWER = "Bawk? Ask me about the coop."
 
-```python
-import ast, operator as op
-
-OPS = {ast.Add: op.add, ast.Sub: op.sub,
-       ast.Mult: op.mul, ast.Div: op.truediv}
-
-def calc(expr: str) -> float:
-    def ev(node):
-        if isinstance(node, ast.Constant):
-            return node.value
-        if isinstance(node, ast.BinOp):
-            return OPS[type(node.op)](ev(node.left), ev(node.right))
-        raise ValueError("that is not maths, that is poultry")
-    return ev(ast.parse(expr, mode="eval").body)
-```
-
-- `ast.parse` only builds the tree, it never runs anything
-- precedence comes for free: `calc("2 + 3 * 4")` is `14`
-"""
+# The fix: eggs_today skipped the first hen.
+EGGS_OLD = "  return sum(hen[\"eggs\"] for hen in hens[1:])\n"
+EGGS_NEW = "  return sum(hen[\"eggs\"] for hen in hens)\n"
 
 FIX_ANSWER = """\
-Fixed: `//` is *floor* division, so `divide(7, 2)` came out as **3**. \
-Plain `/` gives `3.5`, and the test passes.
+Fixed: `eggs_today` started at `hens[1:]`, so **Henrietta**'s 2 eggs were \
+never counted. All 4 tests pass now. *Egg-cellent.*
 """
+
+# The same, after "keep it short" was typed while chook worked.
+FIX_ANSWER_SHORT = """\
+Fixed `hens[1:]` → `hens` in `eggs_today`. **4/4 pass.** *Egg-cellent.*
+"""
+
+# How chook marks a message typed while it worked (store.rs).
+STEERED_MARK = "[The user added this while you were working"
+
+# The task list of the fix, step by step: (title, state) per step.
+TASKS = ["run the tests", "find the lost eggs", "fix eggs_today",
+         "run the tests again"]
+
+def task_list(current):
+  """The list with the tasks before `current` done and `current` in
+  progress (len(TASKS): all done)."""
+  tasks = []
+  for i, title in enumerate(TASKS):
+    if i < current:
+      state = "done"
+    elif i == current:
+      state = "in_progress"
+    else:
+      state = "open"
+    tasks.append({"id": str(i + 1), "title": title, "state": state})
+  return {"tasks": tasks}
 
 HATCHED_ANSWER = """\
-**docs** is on it, in its own copy of the project. Press Alt+1 to watch \
-it, or just keep chatting.
+**docs** is done: README.md has a Usage section with one example. On the \
+team board:
+
+- `#1 claim` README.md, a Usage section (docs)
+- `#2 decision` we say *eggs*, never *ova* (docs, after asking me)
 """
 
-REMEMBERED_ANSWER = """\
-Noted, for this and every later chat. I will keep the puns \
-*eggs*-tremely short.
-"""
-
-# The helper's first change, and the one it is asked for while it works.
-README_OLD = "A tiny calculator for the terminal.\n"
+# The helper's change to the README.
+README_OLD = "Counts the eggs of the coop.\n"
 README_NEW = """\
-A tiny calculator for the terminal.
+Counts the eggs of the coop.
 
 ## Usage
 
 ```sh
-python -m calc "2 + 3 * 4"    # 14
+python3 check.py    # 4 tests, 0 foxes
 ```
-"""
-JOKE_OLD = "python -m calc \"2 + 3 * 4\"    # 14\n```\n"
-JOKE_NEW = """\
-python -m calc "2 + 3 * 4"    # 14
-```
-
-Why did the chicken learn maths? To count its eggs *before* they hatch.
 """
 
 # Seconds before the first chunk of an answer: long enough for the
 # spinner to show on the first answer, short on tool rounds.
-THINK_FIRST = 1.6
-THINK_TOOLS = 0.6
-THINK_ANSWER = 0.8
-# The helper takes its time, so it is still busy when the tape opens its
-# view and sends it a message, and its silly verb is on screen meanwhile.
-THINK_HELPER = 1.8
+THINK_FIRST = 0.7
+THINK_TOOLS = 0.35
+THINK_ANSWER = 0.4
+# The helper takes its time, so the tape can watch it at work.
+THINK_HELPER = 2.0
+# The orchestrator "thinks" over the helper's question for a moment, so
+# the question is on show in the Agents tab.
+THINK_QUESTION = 1.6
+
+# Set by --log: each request's kind, step and tokens go there.
+LOG = [None]
 
 _spend_lock = threading.Lock()
 _spend = [SPEND_START]
@@ -118,97 +130,149 @@ def call(name, args, n):
 def text_of(message):
   content = message.get("content") or ""
   if isinstance(content, list):
-    return " ".join(p.get("text", "") for p in content)
+    return " ".join(p.get("text", "") for p in content
+                    if isinstance(p, dict))
   return content
 
-def first_user(messages):
-  """The first user message: a helper's task."""
-  for m in messages:
-    if m.get("role") == "user":
-      return text_of(m)
-  return ""
+def is_steered(message):
+  """Whether `message` was typed while chook worked (crates/chook-core/
+  src/store.rs, STEERED_MARK): news for the running question, not a new
+  one."""
+  return (message.get("role") == "user"
+          and text_of(message).startswith(STEERED_MARK))
 
 def tail_after_last_user(messages):
-  """The messages after the last user message, and that message."""
+  """The messages after the last question (a user message that was not
+  typed while chook worked), and that question."""
   for i in range(len(messages) - 1, -1, -1):
-    if messages[i].get("role") == "user":
+    if messages[i].get("role") == "user" and not is_steered(messages[i]):
       return text_of(messages[i]), messages[i + 1:]
   return "", messages
 
-def last_calls(tail):
-  """Names of the tool calls in the last assistant message of `tail`."""
+def steered(tail):
+  """What the user typed while chook worked on the question, lower
+  case."""
+  return " ".join(text_of(m).lower() for m in tail if is_steered(m))
+
+def rounds(tail):
+  """Tool rounds so far in `tail`: assistant messages with tool calls."""
+  return sum(1 for m in tail
+             if m.get("role") == "assistant" and m.get("tool_calls"))
+
+def calls_made(tail, name):
+  """How often `tail` called the tool `name`."""
+  return sum(1 for m in tail if m.get("role") == "assistant"
+             for c in m.get("tool_calls") or []
+             if c["function"]["name"] == name)
+
+def last_result(tail):
+  """The content of the last tool result in `tail`."""
+  for m in reversed(tail):
+    if m.get("role") == "tool":
+      return text_of(m)
+  return ""
+
+def fix_session(step, news):
+  """The fix of the failing test, with its task list; `news` is what the
+  user typed meanwhile."""
+  if step == 0:
+    return THINK_FIRST, "", [
+      call("update_tasks", task_list(0), 1),
+      call("run_command", {"command": "python3 check.py"}, 2),
+      call("read_file", {"path": "coop/eggs.py"}, 3),
+    ]
+  if step == 1:
+    return THINK_TOOLS, "", [
+      call("update_tasks", task_list(2), 4),
+      call("edit_file", {"path": "coop/eggs.py", "old_text": EGGS_OLD,
+                         "new_text": EGGS_NEW}, 5),
+    ]
+  if step == 2:
+    return THINK_TOOLS, "", [
+      call("update_tasks", task_list(3), 6),
+      call("run_command", {"command": "python3 check.py"}, 7),
+    ]
+  if step == 3:
+    return THINK_TOOLS, "", [call("update_tasks", task_list(4), 8)]
+  if "short" in news:
+    return THINK_ANSWER, FIX_ANSWER_SHORT, []
+  return THINK_ANSWER, FIX_ANSWER, []
+
+def last_call(tail):
+  """The name of the last tool call in `tail`, or None."""
   for m in reversed(tail):
     if m.get("role") == "assistant" and m.get("tool_calls"):
-      return [c["function"]["name"] for c in m["tool_calls"]]
-  return []
+      return m["tool_calls"][-1]["function"]["name"]
+  return None
+
+def helper_lead(tail):
+  """The main session while the docs helper works: start it and wait,
+  answer its question and wait again, then report."""
+  last = last_call(tail)
+  n = rounds(tail) * 2
+  wait = call("wait_agents", {"names": ["docs"]}, n + 2)
+  if last is None:
+    return THINK_TOOLS, "", [call("spawn_agent", {
+      "name": "docs",
+      "short_name": "docs",
+      "task": "Add a Usage section with one example to README.md. Change "
+              "no other file.",
+    }, n + 1), wait]
+  result = last_result(tail)
+  asked = "asks (question" in result or "open question" in result
+  if asked and not calls_made(tail, "message_agent"):
+    return THINK_QUESTION, "", [call("message_agent", {
+      "name": "docs",
+      "text": "Eggs. Always eggs: ova is for biologists.",
+    }, n + 1), wait]
+  if "running" in result and calls_made(tail, "wait_agents") < 5:
+    return THINK_TOOLS, "", [wait]
+  return THINK_ANSWER, HATCHED_ANSWER, []
 
 def main_session(user, tail):
   """The next step of the main chat: (think seconds, text, tool calls)."""
-  calls = last_calls(tail)
   low = user.lower()
-  if not calls:
-    if "remember" in low:
-      return THINK_TOOLS, "", [call("remember", {
-        "name": "likes-chicken-puns",
-        "description": "Wants a chicken pun in every answer",
-        "body": "The user asked for a chicken pun in every answer. Keep "
-                "them short.",
-        "kind": "user",
-        "importance": 2,
-        "region": "global",
-      }, 1)]
-    if "fail" in low:
-      return THINK_TOOLS, "", [
-        call("read_file", {"path": "tests/test_ops.py"}, 1),
-        call("read_file", {"path": "calc/ops.py"}, 2),
-      ]
-    if "helper" in low or "hatch" in low:
-      return THINK_TOOLS, "", [call("spawn_agent", {
-        "name": "docs",
-        "short_name": "docs",
-        "task": "Add a Usage section with one example to README.md. "
-                "Change no other file.",
-      }, 1)]
-    return THINK_FIRST, EVAL_ANSWER, []
-  if calls == ["read_file", "read_file"]:
-    return THINK_TOOLS, "", [call("edit_file", {
-      "path": "calc/ops.py",
-      "old_text": "  return a // b\n",
-      "new_text": "  return a / b\n",
-    }, 3)]
-  if calls == ["edit_file"]:
-    return THINK_ANSWER, FIX_ANSWER, []
-  if calls == ["spawn_agent"]:
-    return THINK_ANSWER, HATCHED_ANSWER, []
-  if calls == ["remember"]:
-    return THINK_ANSWER, REMEMBERED_ANSWER, []
-  return THINK_ANSWER, "Done.", []
+  if "helper" in low or "hatch" in low:
+    return helper_lead(tail)
+  if "fail" in low or "fix" in low:
+    return fix_session(rounds(tail), steered(tail))
+  return THINK_ANSWER, WARMUP_ANSWER, []
 
-def helper_session(messages, user, tail):
-  """The next step of a helper agent: its task first, then the message the
-  tape sends it while it works."""
-  calls = last_calls(tail)
-  if user == first_user(messages):
-    if not calls:
-      return THINK_HELPER, "", [call("read_file", {"path": "README.md"}, 1)]
-    if calls == ["read_file"]:
-      return THINK_HELPER, "", [call("edit_file", {
-        "path": "README.md", "old_text": README_OLD, "new_text": README_NEW,
-      }, 2)]
-    return THINK_HELPER, "Added a Usage section to README.md.", []
-  if not calls:
-    return THINK_TOOLS, "", [call("edit_file", {
-      "path": "README.md", "old_text": JOKE_OLD, "new_text": JOKE_NEW,
-    }, 3)]
-  return THINK_ANSWER, "Done: the README now ends with a joke. *Bawk.*", []
+def helper_session(tail):
+  """The next step of the docs helper: claim the README on the board and
+  ask the lead a question, read the README, post the decision and write
+  the section, report."""
+  step = rounds(tail)
+  if step == 0:
+    return THINK_HELPER, "", [
+      call("board_post", {"kind": "claim",
+                          "text": "README.md: a Usage section",
+                          "paths": ["README.md"]}, 1),
+      call("ask_orchestrator", {"question": "Does the README say eggs or "
+                                            "ova?",
+                                "options": ["eggs", "ova"]}, 2),
+    ]
+  if step == 1:
+    return THINK_HELPER, "", [call("read_file", {"path": "README.md"}, 3)]
+  if step == 2:
+    return THINK_HELPER, "", [
+      call("board_post", {"kind": "decision",
+                          "text": "We say eggs, never ova."}, 4),
+      call("edit_file", {"path": "README.md", "old_text": README_OLD,
+                         "new_text": README_NEW}, 5),
+    ]
+  return THINK_HELPER, (
+    "Added a Usage section to README.md (the only file changed). "
+    "Ran nothing: it is docs only. Nothing open."), []
 
-def chunks(text, seed):
-  """`text` in pieces of 2 to 7 characters, the same pieces every time."""
+def chunks(text, seed, size=(2, 7)):
+  """`text` in pieces of 2 to 7 characters (or `size`), the same pieces
+  every time."""
   rng = random.Random(seed)
   i = 0
   while i < len(text):
-    n = rng.randint(2, 7)
-    yield text[i:i + n], rng.uniform(0.012, 0.026)
+    n = rng.randint(*size)
+    yield text[i:i + n], rng.uniform(0.008, 0.016)
     i += n
 
 class Handler(BaseHTTPRequestHandler):
@@ -246,11 +310,14 @@ class Handler(BaseHTTPRequestHandler):
     messages = req.get("messages", [])
     tools = [t["function"]["name"] for t in req.get("tools") or []]
     user, tail = tail_after_last_user(messages)
-    if tools and "spawn_agent" not in tools and "read_file" in tools:
-      think, text, calls = helper_session(messages, user, tail)
+    if "ask_orchestrator" in tools and "spawn_agent" not in tools:
+      think, text, calls = helper_session(tail)
     else:
       think, text, calls = main_session(user, tail)
-    prompt_tokens = sum(len(text_of(m)) for m in messages) // 4 + 180
+    # About four characters a token, as a real tokenizer would count the
+    # messages and the tool definitions.
+    sent = len(json.dumps(messages)) + len(json.dumps(req.get("tools")))
+    prompt_tokens = sent // 4
     completion_tokens = max(8, len(text) // 4 + 24 * len(calls))
     price_in, price_out = PRICES.get(model, DEFAULT_PRICE)
     cost = (prompt_tokens * price_in + completion_tokens * price_out) / 1e6
@@ -267,11 +334,27 @@ class Handler(BaseHTTPRequestHandler):
       "total_tokens": prompt_tokens + completion_tokens,
       "cost": round(cost, 6),
     }
+    if LOG[0]:
+      with open(LOG[0], "a") as f:
+        kind = ("helper" if "ask_orchestrator" in tools
+                and "spawn_agent" not in tools else "main")
+        f.write(json.dumps({
+          "t": round(time.time(), 2), "kind": kind, "user": user[:60],
+          "step": rounds(tail), "calls": [c["name"] for c in calls],
+          "prompt_tokens": prompt_tokens,
+          "result": last_result(tail)[:300],
+          "tools": {t["function"]["name"]: len(json.dumps(t)) // 4
+                    for t in req.get("tools") or []},
+          "system": sum(len(text_of(m)) for m in messages
+                        if m.get("role") == "system") // 4,
+          "roles": [(m.get("role"), text_of(m)[:70]) for m in messages
+                    if m.get("role") != "system"][-6:],
+        }) + "\n")
     time.sleep(think)
     if not req.get("stream"):
       self.reply_whole(model, text, calls, usage, headers)
     else:
-      self.reply_stream(model, text, calls, usage, headers)
+      self.reply_stream(model, text, calls, usage, headers, (2, 7))
 
   def reply_whole(self, model, text, calls, usage, headers):
     message = {"role": "assistant", "content": text or None}
@@ -294,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
     self.end_headers()
     self.wfile.write(body)
 
-  def reply_stream(self, model, text, calls, usage, headers):
+  def reply_stream(self, model, text, calls, usage, headers, size):
     self.send_response(200)
     self.send_header("Content-Type", "text/event-stream")
     self.send_header("Cache-Control", "no-cache")
@@ -314,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
       self.wfile.flush()
 
     send({"role": "assistant", "content": ""})
-    for piece, pause in chunks(text, zlib.crc32(text.encode())):
+    for piece, pause in chunks(text, zlib.crc32(text.encode()), size):
       send({"content": piece})
       time.sleep(pause)
     for i, c in enumerate(calls):
@@ -336,7 +419,10 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   parser.add_argument("--port", type=int, default=0)
   parser.add_argument("--port-file", help="write the port to this file")
+  parser.add_argument("--log", help="append each request's kind and step "
+                                    "to this file")
   args = parser.parse_args()
+  LOG[0] = args.log
   server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
   server.daemon_threads = True
   if args.port_file:
