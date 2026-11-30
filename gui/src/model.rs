@@ -201,6 +201,23 @@ pub fn model_family(id: &str) -> String {
   }
 }
 
+/// What the user is told when a request waits for the running turn.
+fn waiting_text(method: &str) -> String {
+  let what = match method {
+    method::SESSION_NEW => "The new conversation starts",
+    method::SESSION_RESUME => "The conversation opens",
+    method::SESSION_COMPACT => "The conversation is compacted",
+    method::SESSION_REWIND => "The rewind happens",
+    method::MODEL_SET => "The model changes",
+    method::EFFORT_SET => "The effort changes",
+    method::MODE_SET => "The mode changes",
+    method::HELPERS_ORCHESTRATE => "Orchestration changes",
+    method::HELPERS_MERGE | method::WORKSPACES_MERGE => "The merge is shown",
+    other => return format!("{other} runs after this turn"),
+  };
+  format!("{what} after this turn.")
+}
+
 /// Models that make embeddings, not answers: not offered for chat.
 pub fn embedding_model(id: &str) -> bool {
   id.to_ascii_lowercase().contains("embed")
@@ -221,14 +238,16 @@ pub enum Dialog {
   Mode {
     selected: usize,
   },
-  /// Saved conversations; `None` while `session/list` is on its way.
-  /// `query` filters them by title and, with the conversation history
-  /// on, searches what was said in them (`found`).
+  /// Saved conversations; `None` while `session/list` is on its way
+  /// (`error`: why it failed). `query` filters them by title and, with
+  /// the conversation history on, searches what was said in them
+  /// (`found`).
   Sessions {
     list: Option<Vec<SessionSummary>>,
     selected: usize,
     query: String,
     found: Option<p::HistorySearchResult>,
+    error: Option<String>,
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
@@ -531,6 +550,9 @@ pub struct Model {
   /// `session/new` or `session/resume` was sent: the next
   /// `session_started` replaces the transcript.
   switching: bool,
+  /// Requests the engine said wait for the running turn
+  /// (`request_waiting`), by id, with their method; until answered.
+  waiting: HashMap<i64, String>,
   /// The conversation whose history was asked for (see
   /// [`Model::check_history`]).
   history_for: Option<String>,
@@ -584,6 +606,7 @@ impl Model {
       custom_asked: false,
       switching: false,
       history_for: None,
+      waiting: HashMap::new(),
     };
     m.request(
       method::INITIALIZE,
@@ -632,6 +655,12 @@ impl Model {
 
   pub fn ready(&self) -> bool {
     self.phase == Phase::Ready
+  }
+
+  /// Whether a `method` request waits for the running turn (the engine
+  /// said so with `request_waiting`).
+  pub fn waits_for_turn(&self, method: &str) -> bool {
+    self.waiting.values().any(|m| m == method)
   }
 
   /// A turn of the main session is running.
@@ -737,6 +766,7 @@ impl Model {
     let Some(pending) = self.pending.remove(&id) else {
       return;
     };
+    self.waiting.remove(&id);
     if let Some(e) = r.error {
       self.failed(pending, e.message);
       return;
@@ -795,10 +825,13 @@ impl Model {
         }
       }
       Pending::Sessions => {
-        if let (Ok(list), Some(Dialog::Sessions { list: l, .. })) =
-          (parse::<p::SessionList>(result), &mut self.dialog)
+        let list = parse::<p::SessionList>(result);
+        if let Some(Dialog::Sessions { list: l, error, .. }) = &mut self.dialog
         {
-          *l = Some(list.sessions);
+          match list {
+            Ok(list) => *l = Some(list.sessions),
+            Err(e) => *error = Some(e.to_string()),
+          }
         }
       }
       Pending::CustomCommands => {
@@ -1044,6 +1077,10 @@ impl Model {
         self.switching = false;
         self.notice(NoticeKind::Error, message);
       }
+      Pending::Sessions => match &mut self.dialog {
+        Some(Dialog::Sessions { error, .. }) => *error = Some(message),
+        _ => self.notice(NoticeKind::Error, message),
+      },
       Pending::History => {
         self.main.loading_failed(&message);
         self.notice(NoticeKind::Error, message);
@@ -1224,6 +1261,16 @@ impl Model {
         self.check_history();
       }
       Event::Notice { kind, text } => self.notice(kind, text),
+      Event::RequestWaiting {
+        id: Id::Number(id),
+        method,
+      } => {
+        // Only for a request still on its way (its answer may be in).
+        if self.pending.contains_key(&id) {
+          self.notice(NoticeKind::Note, waiting_text(&method));
+          self.waiting.insert(id, method);
+        }
+      }
       Event::UpdateAvailable {
         version,
         current,
@@ -1420,6 +1467,8 @@ impl Model {
       Event::BoardPosted { entry } => self.board.add(entry),
       // Only helper engines send it, to their orchestrator.
       Event::TeamCall { .. } => {}
+      // This window's ids are numbers.
+      Event::RequestWaiting { .. } => {}
       Event::Rewound(r) => self.rewound(&r),
       Event::McpServer(info) => self.mcp_server(info),
       other => {
@@ -2378,6 +2427,7 @@ impl Model {
         selected: 0,
         query: String::new(),
         found: None,
+        error: None,
       });
       self.request(method::SESSION_LIST, Value::Null, Pending::Sessions);
       // Whether the history is on, so the field can say what it searches.
@@ -3271,6 +3321,33 @@ mod tests {
     assert_eq!(m.take_outbox()[0].params["name"], "release notes");
     m.new_session();
     assert_eq!(methods(&m.take_outbox()), ["session/new"]);
+  }
+
+  #[test]
+  fn a_failed_session_list_says_why_and_reopening_asks_again() {
+    let mut m = ready(false);
+    m.open_sessions();
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2,
+              "error": {"code": -32000, "message": "the session has ended"}})
+      .to_string(),
+    );
+    let Some(Dialog::Sessions { list, error, .. }) = &m.dialog else {
+      panic!("{:?}", m.dialog);
+    };
+    assert!(list.is_none());
+    assert_eq!(error.as_deref(), Some("the session has ended"));
+    m.dialog = None;
+    m.open_sessions();
+    assert_eq!(
+      methods(&m.take_outbox()),
+      ["session/list", "history/search"]
+    );
+    let Some(Dialog::Sessions { error, .. }) = &m.dialog else {
+      panic!();
+    };
+    assert_eq!(*error, None);
   }
 
   /// A conversation with a question and part of an answer, chook still

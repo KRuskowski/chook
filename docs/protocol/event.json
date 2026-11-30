@@ -895,6 +895,18 @@
         }
       ]
     },
+    "Id": {
+      "anyOf": [
+        {
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "description": "A request or response id."
+    },
     "McpPromptArg": {
       "properties": {
         "description": {
@@ -3016,6 +3028,27 @@
         "type",
         "kind",
         "text"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The request `id` (`method`) changes the session and waits for the\nrunning turn (or compaction, or merge); its answer comes once that\nis over. Sent at once, before anything else of that request, so a\nclient can show \"after this turn\" instead of a spinner. Reads never\nwait and never get this.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "method": {
+          "type": "string"
+        },
+        "type": {
+          "const": "request_waiting",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "method"
       ],
       "type": "object"
     },

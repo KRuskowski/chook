@@ -4092,12 +4092,16 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     theme,
   )];
   let Some(r) = &view.report else {
-    children.push(
-      Rich::new()
+    children.push(match &view.error {
+      Some(e) => Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(&format!("Could not count: {e}"), c.text_secondary)
+        .label(13.0),
+      None => Rich::new()
         .icon(Icon::LoaderCircle, c.info)
         .add("counting…", c.text_secondary)
         .label(13.0),
-    );
+    });
     return ui::column(8.0, children);
   };
   let head = match r.window {
@@ -4122,6 +4126,12 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     head
   } else {
     head.add("  ·  estimated", c.text_disabled)
+  };
+  // Asked during a turn: the numbers of its last request.
+  let head = if r.during_turn {
+    head.add("  ·  as of the turn's last step", c.text_disabled)
+  } else {
+    head
   };
   children.push(head.label(13.0));
   // One row per part: its name, its tokens, a bar of its share.
@@ -4195,7 +4205,18 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     &facts.join("  \n"),
     small_md(theme, c.text_disabled, 12.0),
   ));
-  let button = if view.compacting {
+  let button = if view.compacting
+    && app
+      .model
+      .waits_for_turn(chook_protocol::method::SESSION_COMPACT)
+  {
+    ui::button(
+      "Compacts after this turn",
+      "compact:busy",
+      Look::Normal,
+      theme,
+    )
+  } else if view.compacting {
     ui::button("Compacting…", "compact:busy", Look::Normal, theme)
   } else {
     ui::button("Compact now", "compact:now", Look::Primary, theme)
@@ -4772,6 +4793,7 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
     list,
     selected,
     query,
+    error,
     ..
   }) = &app.model.dialog
   else {
@@ -4810,6 +4832,18 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   children.push(search);
   let rows = app.model.sessions_rows();
   match list {
+    None if error.is_some() => children.push(
+      Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(
+          &format!(
+            "Could not list the conversations: {}",
+            error.as_deref().unwrap_or_default()
+          ),
+          c.text_secondary,
+        )
+        .label(13.0),
+    ),
     None => children.push(
       Rich::new()
         .icon(Icon::LoaderCircle, c.info)

@@ -1485,13 +1485,17 @@ const LIVE_POLL: Duration = Duration::from_millis(25);
 
 /// Whether `command` runs at once while the model works. These only
 /// show something, or change what is safe to change mid-turn (the mode
-/// for the next tool call, files for the next message, helpers); the
-/// rest needs the session idle (a new or resumed conversation, the
-/// model, compacting, undo, dialogs) and waits for the end of the turn.
+/// for the next tool call, files for the next message, helpers, the
+/// conversation's name); the rest needs the session idle (a new or
+/// resumed conversation, the model, compacting, undo, dialogs) and waits
+/// for the end of the turn. `/context` shows the numbers as of the
+/// turn's last step.
 fn runs_while_busy(command: &Command) -> bool {
   matches!(
     command,
     Command::Help
+      | Command::Context
+      | Command::Rename(_)
       | Command::Commands
       | Command::Output(_)
       | Command::Stop(_)
@@ -2073,6 +2077,8 @@ impl Repl {
         }
       }
       Event::ContinueResolved { .. } => Ok(()),
+      // Only `chook serve` says so; the terminal's commands come here.
+      Event::RequestWaiting { .. } => Ok(()),
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
         Ok(())
@@ -5605,6 +5611,9 @@ fn context_report(r: &chook_protocol::ContextReport) -> String {
       r.model
     ),
   };
+  if r.during_turn {
+    out.push_str("as of the running turn's last step\n");
+  }
   out.push('\n');
   let total: u64 = r.parts.iter().map(|p| p.tokens).sum::<u64>().max(1);
   for p in r.parts.iter().filter(|p| p.tokens > 0) {
@@ -5708,6 +5717,14 @@ mod tests {
 
   fn cmd(c: Command) -> Input {
     Input::Command(c)
+  }
+
+  #[test]
+  fn context_and_rename_run_during_a_turn_and_switching_waits() {
+    assert!(runs_while_busy(&Command::Context));
+    assert!(runs_while_busy(&Command::Rename("x".into())));
+    assert!(!runs_while_busy(&Command::Model(None, None)));
+    assert!(!runs_while_busy(&Command::Compact(None)));
   }
 
   #[test]

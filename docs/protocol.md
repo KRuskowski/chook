@@ -31,7 +31,28 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. Two exceptions: a `turn/send` with text during a turn steers that turn (see [Sending during a turn](#sending-during-a-turn)), and `mode/set` during a turn applies at once, from the turn's next tool call on. `turn/cancel`, `turn/withdraw`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods and `history/search` are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
+Requests are answered in any order. Commands that change the session run one after the other on the engine, in the order they arrived; reads never wait for a turn. See [During a turn](#during-a-turn) for which is which.
+
+## During a turn
+
+The engine runs a turn (and a compaction, a merge it waits on the user for, a model switch) as one job, which can take minutes in a long agent turn. What a request does meanwhile depends on what it is:
+
+**Reads answer at once, also during a turn.** `status`, `session/list`, `session/history`, `session/context`, `session/checkpoints`, `session/rewind` with `dry_run: true`, `history/search`, `model/list`, `helpers/list`, `helpers/events`, `board/list`, `memory/list`, `memory/recall`, `memory/get`, `memory/layers`, `memory/graph`, `workspaces/list`, `workspaces/get`, `instructions/list`, `instructions/read`, `documents/list`, `mcp/list`, `commands/list`, `commands/output`, `hooks/list`, `custom_commands/list`, `custom_commands/expand`. During a turn the ones about the current conversation (`session/history`, `session/context`, `session/checkpoints`, a dry-run rewind) see it as of the turn's last step: the engine publishes a consistent copy before each request to the model and after each round of tool calls, so a read never sees half a change. `session/context` then has `during_turn: true` (the numbers are those of the turn's last request). `session/list` lists the saved conversations from their files, with the newest state of the current one even when it is not on disk yet; it waits neither for the turn nor for the disk. Out of a turn, reads see every command sent before them.
+
+**Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`.
+
+**Changes that wait for the turn.** `session/new`, `session/resume`, `session/compact`, `session/rewind` (not a dry run), `model/set`, `effort/set`, `mode/set` with `default: true`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`. They queue and run after the turn, in the order they arrived; their answer comes then. When one arrives while a turn (or another long job) runs, the server first sends the event `request_waiting` `{id, method}` with the request's id, so a client can show "after this turn" instead of a spinner:
+
+```
+> {"jsonrpc":"2.0","id":12,"method":"effort/set","params":{"effort":"low"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"request_waiting","id":12,"method":"effort/set"}}
+< ... the turn's events, then turn_finished ...
+< {"jsonrpc":"2.0","id":12,"result":{"notices":[...]}}
+```
+
+Starting a turn queues in its own way: `turn/retry`, `instructions/init` and `turn/send` with a custom command answer at once with `{queued: true}` when a turn runs and start after it. `folders/add` and `folders/remove` are refused during a turn (error `-32000`): the client restarts the engine for them.
+
+A command that waits applies after everything sent before it, but reads sent after it do not wait for it: a `session/history` sent after a `session/resume` that waits for the turn still shows the conversation of the turn.
 
 ## Methods
 
@@ -45,12 +66,12 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
 | `session/resume` | `{id?}` | `SessionInfo`; without an id, the most recent conversation |
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
-| `session/rename` | `{name}` | `SessionInfo` |
+| `session/rename` | `{name}` | `SessionInfo`; at once also during a turn |
 | `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction], tasks?: [TaskItem]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)), and the task list (see [The task list](#the-task-list)) |
 | `session/compact` | `{focus?}` | `Compacted`: compacts the conversation now (`/compact`); waits for a running turn; error `-32000` "nothing to compact yet" when there is nothing to summarize or cut down |
-| `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
+| `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`); during a turn with `during_turn: true`, as of the turn's last request |
 | `session/checkpoints` | none | `CheckpointList`: every question of the conversation with the files its turn changed (see [Checkpoints](#checkpoints)) |
-| `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn |
+| `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn (a dry run does not) |
 | `session/delete` | `{id}` | `{id, title, archive, documents, history, checkpoints}`: deletes a saved conversation with its archive, its documents, its passages in the conversation history and its checkpoints (ask the user first); the booleans say what there was besides the conversation. Error `-32000` for the current conversation, an unknown id, or one another chook process has open |
 | `history/search` | `{query, limit?}` | `HistorySearchResult`: passages of earlier conversations that match `query` (see [Long conversations](#long-conversations)); answered at once, also during a turn |
 | `turn/send` | `{text, attachments?, command?}` | `{queued, id?, position?}`; the turn runs in the background, its events end with `turn_finished`. Sent while a turn runs, the message waits (`queued: true` with its `id` and `position`) and goes into that turn at its next step (see [Sending during a turn](#sending-during-a-turn)). `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some. `command` `{name, arguments}` sends a custom command instead of `text` (see [Custom commands and skills](#custom-commands-and-skills)); an unknown one fails with `-32000` |
@@ -469,6 +490,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `message_queued` | `id, position, text, attachments?` | a message sent during a turn waits for its next step (see [Sending during a turn](#sending-during-a-turn)) |
 | `message_injected` | `ids, text, step, new_turn` | queued messages went in: into the running turn after `step` rounds of tool calls, or (`new_turn`) as the question of the next turn |
 | `queued_message_withdrawn` | `id, text, reason?` | a queued message was taken back: by `turn/withdraw`, or (`reason`) by a cancel or a hook; `text` is for the input box |
+| `request_waiting` | `id, method` | the request `id` changes the session and waits for the running turn; its answer comes after it (see [During a turn](#during-a-turn)) |
 | `request_started` | `model` | a request to the model began (show a spinner) |
 | `tool_preparing` | `name` | the model started writing a tool call |
 | `reasoning_delta` | `text` | a piece of the model's reasoning |

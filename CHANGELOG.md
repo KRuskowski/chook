@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Desktop app: the list of saved conversations, the context breakdown and the other lists now open at once while chook is working. Before, they waited until chook had finished its current answer, which in a long piece of work could take minutes, or never seemed to load at all. While chook works, the context breakdown shows the numbers as of chook's last step and says so.
+- Renaming the current conversation and deleting another one now also happen at once while chook is working. In the terminal, `/context` and `/rename` typed during an answer now run right away instead of waiting for the answer to finish.
+- Actions that can only happen once chook has finished its answer, such as switching the model, compacting the conversation or going back to an earlier question, now say "after this turn" instead of showing a spinner that seems stuck. They then happen as soon as the answer is done.
+- Desktop app: if the conversation list or the context breakdown cannot be loaded, the window now says why instead of showing "loading…" forever. Opening it again asks again.
+
 - New: you can now type while chook works. The input box stays usable during an answer: write, edit, look through your history, attach files. When you press Enter, your message is queued (shown dimmed above the box) and goes to the assistant as soon as it finishes its current step, for example right after the files it is reading, so you can add something or correct course without stopping it. If the assistant finishes its answer first, your message simply becomes the next question. Several messages are sent together, in order.
 - Changed your mind about a queued message? Up or Esc in the empty box takes it back so you can edit or delete it. Stopping an answer (Ctrl+C, or Esc when nothing is queued) puts anything still queued back into the box, so nothing you typed is lost. When chook asks for your permission while you are typing, the question waits until you pause, so a key meant for your message never answers it by accident.
 - Commands typed during an answer either run right away (such as `/help`, `/attach` or `/mode`, and Shift+Tab to switch the mode) or wait until the answer is done (such as `/model`, `/compact` or `/clear`, which need chook to be idle); the ones that wait are listed with "(after this turn)".

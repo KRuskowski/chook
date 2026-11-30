@@ -9,8 +9,12 @@
 //!
 //! A session saves through a [`Saver`]: the files are written and flushed
 //! to disk on a thread of its own, so that a busy disk, where one flush
-//! can take seconds, never holds up the conversation.
+//! can take seconds, never holds up the conversation. Its [`Saves`] view
+//! lets other threads list the conversations with the newest states
+//! handed over (not written yet) and wait for one conversation's write,
+//! so listing never waits for the disk or for a running turn.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -906,6 +910,17 @@ impl Store {
   /// All saved conversations, the most recently saved first. Files that
   /// cannot be read are left out.
   pub fn list(&self) -> Result<Vec<Summary>> {
+    self.list_with(&HashMap::new())
+  }
+
+  /// [`Store::list`], with `newer` in place of what the files say: the
+  /// newest states a [`Saver`] was handed (see [`Saves::summaries`]),
+  /// which need not be on disk yet. Only conversations with a file are
+  /// listed, so a deleted one does not come back.
+  pub fn list_with(
+    &self,
+    newer: &HashMap<String, Summary>,
+  ) -> Result<Vec<Summary>> {
     let entries = match fs::read_dir(self.conversations()) {
       Ok(entries) => entries,
       Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -916,6 +931,9 @@ impl Store {
       .filter(|p| p.extension().is_some_and(|x| x == "json"))
       .filter_map(|path| {
         let id = path.file_stem()?.to_str()?.to_string();
+        if let Some(s) = newer.get(&id) {
+          return Some(s.clone());
+        }
         let text = fs::read_to_string(&path).ok()?;
         let conv: Conversation = serde_json::from_str(&text).ok()?;
         Some(Summary::of(id, &conv))
@@ -1095,8 +1113,10 @@ struct SaveQueue {
 struct SaveState {
   /// Conversations waiting to be written, by id, oldest first.
   waiting: Vec<(String, Box<Conversation>)>,
-  /// One is being written.
-  writing: bool,
+  /// The one being written.
+  writing: Option<String>,
+  /// The newest state handed over of each conversation, as listed.
+  handed: HashMap<String, Summary>,
   /// The saver is dropped: the thread ends once nothing waits.
   closing: bool,
   /// The last failure, not reported yet.
@@ -1120,8 +1140,10 @@ impl Saver {
     let store = Store::new(&self.root);
     let id = store.prepare(conv)?;
     let copy = Box::new(conv.clone());
+    let summary = Summary::of(id.clone(), conv);
     let failed = {
       let mut st = self.lock();
+      st.handed.insert(id.clone(), summary);
       match st.waiting.iter_mut().find(|(w, _)| *w == id) {
         Some((_, waiting)) => *waiting = copy,
         None => st.waiting.push((id, copy)),
@@ -1154,7 +1176,7 @@ impl Saver {
       return;
     }
     let mut st = self.lock();
-    while !st.waiting.is_empty() || st.writing {
+    while !st.waiting.is_empty() || st.writing.is_some() {
       st = self
         .queue
         .changed
@@ -1167,6 +1189,14 @@ impl Saver {
     self.queue.state.lock().unwrap_or_else(|e| e.into_inner())
   }
 
+  /// A view for other threads: what was handed over, and a wait for one
+  /// conversation's write.
+  pub fn view(&self) -> Saves {
+    Saves {
+      queue: std::sync::Arc::clone(&self.queue),
+    }
+  }
+
   fn write_waiting(&self, store: &Store) {
     let waiting = std::mem::take(&mut self.lock().waiting);
     for (id, conv) in waiting {
@@ -1174,6 +1204,46 @@ impl Saver {
         self.lock().failed = Some(format!("{e:#}"));
       }
     }
+  }
+}
+
+/// What a [`Saver`] was handed, seen from another thread (see
+/// [`Saver::view`]). Cheap to clone.
+#[derive(Clone)]
+pub struct Saves {
+  queue: std::sync::Arc<SaveQueue>,
+}
+
+impl Saves {
+  fn lock(&self) -> std::sync::MutexGuard<'_, SaveState> {
+    self.queue.state.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
+  /// The newest state handed over of each conversation this session
+  /// saved, as [`Store::list_with`] takes it; never waits for the disk.
+  pub fn summaries(&self) -> HashMap<String, Summary> {
+    self.lock().handed.clone()
+  }
+
+  /// Waits until no state of conversation `id` waits to be written or is
+  /// being written (before its files are deleted). Other conversations'
+  /// writes are not waited for.
+  pub fn flush_id(&self, id: &str) {
+    let mut st = self.lock();
+    while st.writing.as_deref() == Some(id)
+      || st.waiting.iter().any(|(w, _)| w == id)
+    {
+      st = self
+        .queue
+        .changed
+        .wait(st)
+        .unwrap_or_else(|e| e.into_inner());
+    }
+  }
+
+  /// Forgets what was handed over of `id` (it was deleted).
+  pub fn forget(&self, id: &str) {
+    self.lock().handed.remove(id);
   }
 }
 
@@ -1200,8 +1270,9 @@ fn write_forever(
       let mut st = lock();
       loop {
         if !st.waiting.is_empty() {
-          st.writing = true;
-          break Some(st.waiting.remove(0));
+          let next = st.waiting.remove(0);
+          st.writing = Some(next.0.clone());
+          break Some(next);
         }
         if st.closing {
           break None;
@@ -1217,7 +1288,7 @@ fn write_forever(
     }
     let result = store.write(&id, &conv);
     let mut st = lock();
-    st.writing = false;
+    st.writing = None;
     if let Err(e) = result {
       st.failed = Some(format!("{e:#}"));
     }
@@ -1338,6 +1409,51 @@ mod tests {
     saver.save(&mut conv).unwrap();
     drop(saver);
     assert_eq!(store.load(&id).unwrap().messages.len(), 5);
+  }
+
+  #[test]
+  fn a_list_shows_what_waits_for_a_slow_disk() {
+    use std::sync::mpsc;
+    let tmp = TempDir::new();
+    let store = Store::new(&tmp.0);
+    let mut other = sample("m0");
+    store.save(&mut other).unwrap();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let mut saver = Saver::new(&store);
+    saver.before_write = Some(std::sync::Arc::new(move || {
+      wait.lock().unwrap().recv().unwrap();
+    }));
+    let saves = saver.view();
+    let mut conv = sample("m1");
+    conv.title = Some("first".into());
+    saver.save(&mut conv).unwrap();
+    let id = conv.id.clone().unwrap();
+    conv.title = Some("renamed".into());
+    conv.messages.push(Entry::user("more"));
+    saver.save(&mut conv).unwrap();
+    // Nothing is written yet: the list has the newest state anyway,
+    // without waiting.
+    let list = store.list_with(&saves.summaries()).unwrap();
+    let found = list.iter().find(|s| s.id == id).expect("listed");
+    assert_eq!(found.title, "renamed");
+    assert_eq!(found.messages, 3);
+    assert!(list.iter().any(|s| Some(&s.id) == other.id.as_ref()));
+    // A conversation whose file is gone is not listed again.
+    let mut gone = saves.summaries();
+    gone.insert("2000-01-01_00-00-00".into(), found.clone());
+    let again = store.list_with(&gone).unwrap();
+    assert!(!again.iter().any(|s| s.id == "2000-01-01_00-00-00"));
+    // Waiting for one conversation's write waits for that one only.
+    let other_id = other.id.clone().unwrap();
+    saves.flush_id(&other_id);
+    let waited = std::thread::spawn(move || saves.flush_id(&id));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!waited.is_finished(), "flush_id did not wait for the write");
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    waited.join().unwrap();
+    drop(saver);
   }
 
   #[test]

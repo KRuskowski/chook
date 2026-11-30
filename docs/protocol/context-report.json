@@ -55,6 +55,10 @@
       "minimum": 0,
       "type": "integer"
     },
+    "during_turn": {
+      "description": "Asked while a turn ran: the numbers are those of the conversation\nas of the turn's last request, not of the finished turn.",
+      "type": "boolean"
+    },
     "history": {
       "default": "off",
       "description": "The conversation history: `off`, `project` or `all`.",

@@ -811,6 +811,10 @@ pub struct ContextReport {
   /// Automatic recall also looks in the history.
   #[serde(default)]
   pub history_recall: bool,
+  /// Asked while a turn ran: the numbers are those of the conversation
+  /// as of the turn's last request, not of the finished turn.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub during_turn: bool,
 }
 
 fn history_off() -> String {
@@ -1630,6 +1634,12 @@ pub enum Event {
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
+  /// The request `id` (`method`) changes the session and waits for the
+  /// running turn (or compaction, or merge); its answer comes once that
+  /// is over. Sent at once, before anything else of that request, so a
+  /// client can show "after this turn" instead of a spinner. Reads never
+  /// wait and never get this.
+  RequestWaiting { id: Id, method: String },
   /// A newer chook release is published (the daily look, see
   /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
   /// one, and the release page. Sent at most once per new version and

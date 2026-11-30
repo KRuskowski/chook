@@ -193,7 +193,7 @@ It goes to the model after the current round of tool calls, or starts the next t
 
 When chook asks for your yes while you type, the question waits until you pause typing, and your text stays in the box; the question then has the keys (`y`, `n`, ...) until you answer it, and the box has them again after.
 
-Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
+Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/context`, `/rename`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
 
 On a window too short for the fixed box (under 10 rows) the box cannot stay up: keys typed while chook works wait for the next box, as before.
 
