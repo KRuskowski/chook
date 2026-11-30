@@ -134,6 +134,9 @@ pub enum Entry {
   Recalled {
     passages: u32,
     messages: Vec<u64>,
+    /// The titles of earlier conversations some came from (`[context]
+    /// history_recall`).
+    conversations: Vec<String>,
   },
   /// A helper's question to its orchestrator (`ask_orchestrator`) and,
   /// once settled, who settled it and the answer.
@@ -555,6 +558,7 @@ impl Transcript {
             entries.push(Entry::Recalled {
               passages: m.recalled.len() as u32,
               messages: m.recalled.clone(),
+              conversations: Vec::new(),
             });
           }
         }
@@ -908,10 +912,18 @@ impl Transcript {
       // The divider comes with the history (see the model); here the
       // line of work goes.
       Event::ContextCompacted(_) => self.drop_compacting(),
-      Event::ContextRecalled { passages, messages } => {
+      Event::ContextRecalled {
+        passages,
+        messages,
+        conversations,
+      } => {
         self.push(Entry::Recalled {
           passages: *passages,
           messages: messages.clone(),
+          conversations: conversations
+            .iter()
+            .map(|c| c.title.clone())
+            .collect(),
         });
       }
       Event::Error { message } => {

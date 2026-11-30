@@ -185,6 +185,8 @@ When the conversation fills the model's context window, chook compacts it: a lin
 
 - `/compact [focus]` compacts now; the words after it tell the summary what to keep in mind. Ctrl+C stops it.
 - `/context` shows what fills the window: the system prompt, instructions, memory index, tools, summary, messages, tool results, attachments and recalled passages, each with its tokens and a bar, then how often the conversation was compacted and what its archive holds.
+- `/history search WORDS` searches the text of earlier conversations, when the conversation history is on (`[context] history = "project"`): each passage with its conversation's title, date, message number and id, and why it was found; `/resume ID` switches to one. `/history` alone says whether the history is on. With `history_recall = true` the dim line also names the earlier conversations: `recalled 1 passage from earlier conversations ("Set up the staging database" #5)`.
+- `/sessions` lists the saved conversations; `/sessions rm ID` deletes one with its archive, documents and history passages (it asks first; not the current one). From the shell: `chook sessions list` and `chook sessions rm ID` (`--yes` does not ask).
 
 See [context.md](context.md) for how it works and the settings.
 

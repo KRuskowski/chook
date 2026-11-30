@@ -1,0 +1,115 @@
+{
+  "$defs": {
+    "HistoryHit": {
+      "description": "A passage of an earlier conversation.",
+      "properties": {
+        "call": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "conversation": {
+          "description": "The conversation's id (for `session/resume`), title and when it\nstarted (RFC 3339).",
+          "type": "string"
+        },
+        "created": {
+          "type": "string"
+        },
+        "first_line": {
+          "description": "The lines of the message the passage covers, from 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_line": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "meaning": {
+          "description": "Close in meaning to the query.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "The message (numbered from 1), who wrote it, and for a tool output\nthe call it answers.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "The project it belongs to.",
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "score": {
+          "description": "Higher is better (for ordering only).",
+          "format": "double",
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "words": {
+          "description": "The query's words it has.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "conversation",
+        "title",
+        "created",
+        "project",
+        "message",
+        "role",
+        "first_line",
+        "last_line",
+        "text",
+        "score",
+        "words",
+        "meaning"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `history/search` found.",
+  "properties": {
+    "enabled": {
+      "description": "The conversation history is on (`[context] history`).",
+      "type": "boolean"
+    },
+    "hits": {
+      "description": "Best first.",
+      "items": {
+        "$ref": "#/$defs/HistoryHit"
+      },
+      "type": "array"
+    },
+    "meaning": {
+      "description": "Search also went by meaning (the local model is there).",
+      "type": "boolean"
+    },
+    "mode": {
+      "description": "`off`, `project` or `all`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "enabled",
+    "mode",
+    "meaning",
+    "hits"
+  ],
+  "title": "HistorySearchResult",
+  "type": "object"
+}

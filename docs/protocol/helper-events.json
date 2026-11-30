@@ -1191,6 +1191,13 @@
         {
           "description": "Automatic recall sent passages of the summarized part with the\nquestion: how many, and the messages (numbered from 1) they come\nfrom.",
           "properties": {
+            "conversations": {
+              "description": "Passages of earlier conversations among them (`[context]\nhistory_recall`): the conversations they come from.",
+              "items": {
+                "$ref": "#/$defs/RecalledConversation"
+              },
+              "type": "array"
+            },
             "messages": {
               "items": {
                 "format": "uint64",
@@ -2049,6 +2056,32 @@
           "type": "string"
         }
       ]
+    },
+    "RecalledConversation": {
+      "description": "An earlier conversation automatic recall took passages from.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "description": "Its messages (numbered from 1) the passages come from.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "messages"
+      ],
+      "type": "object"
     },
     "ReportKind": {
       "description": "What a helper's report is about.",

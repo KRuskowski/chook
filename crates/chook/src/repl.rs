@@ -86,6 +86,17 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "NAME",
     "give this conversation a name for /resume",
   ),
+  (
+    "/sessions",
+    "[rm ID]",
+    "the saved conversations; rm deletes one with its archive, documents \
+     and history (asks first)",
+  ),
+  (
+    "/history",
+    "[search WORDS]",
+    "search the text of earlier conversations (with [context] history on)",
+  ),
   ("/retry", "", "drop the last answer and ask again"),
   (
     "/compact",
@@ -459,6 +470,10 @@ enum Command {
   Memory(Option<String>),
   /// `/documents [keep NAME [project|global]|forget NAME]`.
   Documents(crate::documents_cmd::Arg),
+  /// `/history [search WORDS]`.
+  History(Option<String>),
+  /// `/sessions [rm ID]`.
+  Sessions(Option<String>),
   /// `/instructions [global|project]`: the instruction files, or one in
   /// the editor.
   Instructions(Option<String>),
@@ -679,6 +694,29 @@ fn parse_command(text: &str) -> Input {
     "/documents" => match crate::documents_cmd::parse(arg.as_deref()) {
       Ok(a) => Input::Command(Command::Documents(a)),
       Err(e) => Input::Invalid(e),
+    },
+    "/history" => match arg.as_deref().map(|a| a.split_once(' ')) {
+      None => Input::Command(Command::History(None)),
+      Some(Some(("search", words))) if !words.trim().is_empty() => {
+        Input::Command(Command::History(Some(words.trim().to_string())))
+      }
+      _ => Input::Invalid(
+        "use /history, or /history search WORDS (e.g. /history search \
+         staging port)"
+          .into(),
+      ),
+    },
+    "/sessions" => match arg.as_deref().map(str::split_whitespace) {
+      None => Input::Command(Command::Sessions(None)),
+      Some(mut words) => match (words.next(), words.next(), words.next()) {
+        (Some("list"), None, None) => Input::Command(Command::Sessions(None)),
+        (Some("rm"), Some(id), None) => {
+          Input::Command(Command::Sessions(Some(id.to_string())))
+        }
+        _ => Input::Invalid(
+          "use /sessions, or /sessions rm ID with an ID from /sessions".into(),
+        ),
+      },
     },
     "/instructions" => match arg {
       Some(a) if a.contains(char::is_whitespace) => Input::Invalid(
@@ -1547,8 +1585,12 @@ impl Repl {
         task.finish(crate::anim::Outcome::Done, Some(&title), Some(&detail));
         Ok(())
       }
-      Event::ContextRecalled { passages, messages } => {
-        note(recalled_line(passages, &messages));
+      Event::ContextRecalled {
+        passages,
+        messages,
+        conversations,
+      } => {
+        note(recalled_line(passages, &messages, &conversations));
         Ok(())
       }
       Event::TurnFinished(_) => {
@@ -2182,6 +2224,72 @@ impl Repl {
     }
   }
 
+  /// `/history [search WORDS]`.
+  fn history_command(&mut self, words: Option<String>) {
+    let query = words.clone().unwrap_or_default();
+    let r =
+      match self
+        .engine
+        .history_search(chook_protocol::HistorySearchParams {
+          query,
+          limit: Some(8),
+        }) {
+        Ok(r) => r,
+        Err(e) => return warn(format!("{e:#}")),
+      };
+    if !r.enabled {
+      return note(
+        "the conversation history is off; history = \"project\" under \
+         [context] in the config file searches this project's earlier \
+         conversations (docs/context.md)",
+      );
+    }
+    match words {
+      None => note(format!(
+        "the conversation history is on ({}); /history search WORDS \
+         searches it",
+        if r.mode == "all" {
+          "every project"
+        } else {
+          "this project"
+        }
+      )),
+      Some(w) if r.hits.is_empty() => {
+        note(format!("nothing in earlier conversations matches \"{w}\""))
+      }
+      Some(_) => {
+        ui::print_text(&history_hits(&r), "  ");
+        note("/resume ID switches to one of them");
+      }
+    }
+  }
+
+  /// `/sessions rm ID`: deletes a saved conversation, after asking.
+  async fn delete_session(&mut self, id: String) {
+    let list = match self.engine.list_sessions().await {
+      Ok(list) => list.sessions,
+      Err(e) => return print_error(&e),
+    };
+    let Some(found) = list.iter().find(|s| s.id == id) else {
+      return warn(format!(
+        "there is no saved conversation `{id}`; /sessions lists them"
+      ));
+    };
+    let prompt = format!(
+      "delete \"{}\" ({id}) with its archive, documents and history? \
+       [y/N]: ",
+      found.title
+    );
+    match tokio::task::block_in_place(|| crate::approval::confirm(&prompt)) {
+      None => warn("there is no terminal to confirm on"),
+      Some(false) => note(format!("kept {id}")),
+      Some(true) => match self.engine.delete_session(id).await {
+        Ok(d) => note(crate::sessions_cmd::deleted_line(&d)),
+        Err(e) => print_error(&e),
+      },
+    }
+  }
+
   /// The saved conversations as text (`/resume` without the input box).
   async fn print_conversations(&self) {
     let list = match self.engine.list_sessions().await {
@@ -2359,6 +2467,9 @@ impl Repl {
       Command::Board(arg) => self.board(arg.as_deref()),
       Command::Memory(words) => self.memory(words),
       Command::Documents(arg) => self.documents(arg),
+      Command::History(words) => self.history_command(words),
+      Command::Sessions(None) => self.print_conversations().await,
+      Command::Sessions(Some(id)) => self.delete_session(id).await,
       Command::Instructions(arg) => self.instructions(arg).await,
       Command::Mcp(name) => self.mcp(name),
       Command::McpPrompt(..) => {}
@@ -4228,13 +4339,67 @@ fn compacted_lines(c: &chook_protocol::Compacted) -> (String, String) {
 }
 
 /// `recalled 3 passages from earlier (#12, #40)`.
-fn recalled_line(passages: u32, messages: &[u64]) -> String {
-  let list: Vec<String> = messages.iter().map(|n| format!("#{n}")).collect();
-  format!(
-    "recalled {passages} passage{} from earlier in this conversation ({})",
-    if passages == 1 { "" } else { "s" },
-    list.join(", ")
-  )
+fn recalled_line(
+  passages: u32,
+  messages: &[u64],
+  conversations: &[chook_protocol::RecalledConversation],
+) -> String {
+  let s = if passages == 1 { "" } else { "s" };
+  let numbers = |m: &[u64]| -> String {
+    m.iter()
+      .map(|n| format!("#{n}"))
+      .collect::<Vec<_>>()
+      .join(", ")
+  };
+  let earlier: Vec<String> = conversations
+    .iter()
+    .map(|c| format!("\"{}\" {}", c.title, numbers(&c.messages)))
+    .collect();
+  match (messages.is_empty(), earlier.is_empty()) {
+    (_, true) => format!(
+      "recalled {passages} passage{s} from earlier in this conversation ({})",
+      numbers(messages)
+    ),
+    (true, false) => format!(
+      "recalled {passages} passage{s} from earlier conversations ({})",
+      earlier.join("; ")
+    ),
+    (false, false) => format!(
+      "recalled {passages} passage{s} from earlier in this conversation ({}) \
+       and from earlier conversations ({})",
+      numbers(messages),
+      earlier.join("; ")
+    ),
+  }
+}
+
+/// `/history search` as text: each passage under its conversation.
+fn history_hits(r: &chook_protocol::HistorySearchResult) -> String {
+  let mut out = String::new();
+  for h in &r.hits {
+    let date = h.created.get(..10).unwrap_or(&h.created);
+    let what = match (h.role.as_str(), &h.call) {
+      ("tool", Some(call)) => format!("output of {call}"),
+      ("tool", None) => "tool output".to_string(),
+      (role, _) => role.to_string(),
+    };
+    let mut why = chook_core::retrieval::search::explain(&h.words, h.meaning);
+    if why.is_empty() {
+      why.push("ranked".into());
+    }
+    out.push_str(&format!(
+      "\"{}\" · {date} · #{} · {what} · {}\n  {}\n",
+      h.title,
+      h.message,
+      h.conversation,
+      why.join(", ")
+    ));
+    let text: String = h.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = text.chars().take(240).collect();
+    let more = if cut.len() < text.len() { "…" } else { "" };
+    out.push_str(&format!("  {cut}{more}\n\n"));
+  }
+  out
 }
 
 /// `/context` as text: the meter, the parts, the compactions.
@@ -4300,6 +4465,22 @@ fn context_report(r: &chook_protocol::ContextReport) -> String {
   if let Some(m) = &r.compact_model {
     out.push_str(&format!(" · summaries by {m}"));
   }
+  match r.history.as_str() {
+    "off" => {}
+    mode => out.push_str(&format!(
+      "\nearlier conversations searchable ({}){} · /history search WORDS",
+      if mode == "all" {
+        "every project"
+      } else {
+        "this project"
+      },
+      if r.history_recall {
+        ", recalled by themselves too"
+      } else {
+        ""
+      }
+    )),
+  }
   out
 }
 
@@ -4359,6 +4540,47 @@ mod tests {
     assert_eq!(
       parse_input("//etc/hosts?"),
       Input::Text("/etc/hosts?".into())
+    );
+  }
+
+  #[test]
+  fn history_and_sessions_parse() {
+    assert_eq!(parse_input("/history"), cmd(Command::History(None)));
+    assert_eq!(
+      parse_input("/history search staging  port"),
+      cmd(Command::History(Some("staging  port".into())))
+    );
+    assert!(matches!(parse_input("/history staging"), Input::Invalid(_)));
+    assert!(matches!(parse_input("/history search "), Input::Invalid(_)));
+    assert_eq!(parse_input("/sessions"), cmd(Command::Sessions(None)));
+    assert_eq!(parse_input("/sessions list"), cmd(Command::Sessions(None)));
+    assert_eq!(
+      parse_input("/sessions rm 2026-11-27_10-00-00"),
+      cmd(Command::Sessions(Some("2026-11-27_10-00-00".into())))
+    );
+    assert!(matches!(parse_input("/sessions rm"), Input::Invalid(_)));
+    assert!(matches!(parse_input("/sessions rm a b"), Input::Invalid(_)));
+  }
+
+  #[test]
+  fn recall_lines_name_earlier_conversations() {
+    assert_eq!(
+      recalled_line(2, &[12, 40], &[]),
+      "recalled 2 passages from earlier in this conversation (#12, #40)"
+    );
+    let earlier = [chook_protocol::RecalledConversation {
+      id: "c".into(),
+      title: "Set up staging".into(),
+      messages: vec![5],
+    }];
+    assert_eq!(
+      recalled_line(1, &[], &earlier),
+      "recalled 1 passage from earlier conversations (\"Set up staging\" #5)"
+    );
+    assert_eq!(
+      recalled_line(2, &[3], &earlier),
+      "recalled 2 passages from earlier in this conversation (#3) and from \
+       earlier conversations (\"Set up staging\" #5)"
     );
   }
 

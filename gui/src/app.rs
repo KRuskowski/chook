@@ -57,7 +57,7 @@ use crate::view::memory::MEM_SEARCH_ID;
 use crate::view::{
   self, APPROVAL_ID, COMPOSER_ID, FOLDER_ID, HELPER_NAME_ID, LIST_ID,
   MEM_BODY_ID, MEM_DESC_ID, MEM_NAME_ID, PATH_ID, PROJECT_NAME_ID, REASON_ID,
-  RENAME_ID, STATUS_ID, WS_FIELD_ID,
+  RENAME_ID, SESSIONS_SEARCH_ID, STATUS_ID, WS_FIELD_ID,
 };
 
 mod attach;
@@ -119,6 +119,8 @@ pub struct App {
   pub composer: String,
   pub reason: String,
   pub rename: String,
+  /// The sessions popover's search field.
+  pub sessions_query: String,
   pub helper_name: String,
   pub path_input: String,
   /// The memory view's search box.
@@ -314,6 +316,7 @@ impl App {
       composer: String::new(),
       reason: String::new(),
       rename: String::new(),
+      sessions_query: String::new(),
       helper_name: String::new(),
       path_input: String::new(),
       open_request: None,
@@ -1445,14 +1448,28 @@ impl App {
         }
       }
       Some(Dialog::Sessions { .. }) => {
+        // Typing searches; Tab goes to the name field and back.
         let renaming = self.focus_is(RENAME_ID);
         match key {
           Some(Key::Up) if !renaming => self.model.sessions_move(-1),
           Some(Key::Down) if !renaming => self.model.sessions_move(1),
           Some(Key::Enter) if !renaming => self.model.resume(None),
+          Some(Key::Tab) => {
+            let to = if renaming {
+              SESSIONS_SEARCH_ID
+            } else {
+              RENAME_ID
+            };
+            self.interaction.focused_id = Some(to.into());
+          }
           _ => {
             if let Some(o) = self.overlay.as_mut() {
-              self.interaction.focused_id = Some(RENAME_ID.into());
+              let to = if renaming {
+                RENAME_ID
+              } else {
+                SESSIONS_SEARCH_ID
+              };
+              self.interaction.focused_id = Some(to.into());
               handle_input_event(o, &mut self.interaction, ev, clip);
               self.text_events();
             }
@@ -1508,6 +1525,7 @@ impl App {
       "models" => self.open_popover("status:model", |m| m.open_models()),
       "sessions" => {
         self.rename.clear();
+        self.sessions_query.clear();
         self.interaction.focused_id = None;
         self.open_popover("sessions", |m| m.open_sessions());
       }
@@ -1672,6 +1690,10 @@ impl App {
           COMPOSER_ID => self.composer = text,
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
+          SESSIONS_SEARCH_ID => {
+            self.model.sessions_search(&text);
+            self.sessions_query = text;
+          }
           WS_FIELD_ID => self.ws_text = text,
           MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
             self.memory_text(&id, text, false)
@@ -2506,7 +2528,7 @@ fn static_tooltips_base() -> Tooltips {
     ("models", "Model, effort and mode <kbd>Ctrl+M</kbd>"),
     (
       "sessions",
-      "Saved conversations: resume, rename <kbd>Ctrl+O</kbd>",
+      "Saved conversations: search, resume, rename <kbd>Ctrl+O</kbd>",
     ),
     (
       "new",

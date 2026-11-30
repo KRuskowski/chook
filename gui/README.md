@@ -89,6 +89,8 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 
 **Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
 
+**Searching conversations**: the conversations popover (the history button in the header, <kbd>Ctrl+O</kbd>) has a search field. Typing filters the list by title and folder; with the conversation history on (`[context] history`, see [docs/context.md](../docs/context.md#searching-earlier-conversations)) it also searches what was said in earlier conversations (`history/search`) and lists the passages under "Said in earlier conversations", each with its conversation's title and message number. ↑↓ and Enter (or a click) resume the conversation. <kbd>Tab</kbd> goes to the field that renames the current conversation and back.
+
 ## Packaging
 
 `scripts/release.sh` builds the app's release files next to chook's, through `scripts/package-gui.sh` and `scripts/package-msi.sh`; the release workflow runs the same scripts and tests the packages.
@@ -118,7 +120,7 @@ How the binaries are built (`scripts/lib.sh`):
 | Click on effort, mode | The effort meter (click, drag or ←→; each change applies at once) or the modes (↑↓ Enter, or a click) open above the status line |
 | <kbd>Shift+Tab</kbd> | Next mode (chat, plan, ask, auto-edit, yolo) |
 | <kbd>Tab</kbd> on the start page | Completes the folder typed in the path field |
-| <kbd>Ctrl+O</kbd> / <kbd>Ctrl+N</kbd> | Saved conversations in a popover below the header (resume, rename) / new conversation |
+| <kbd>Ctrl+O</kbd> / <kbd>Ctrl+N</kbd> | Saved conversations in a popover below the header (search, resume, rename) / new conversation |
 | <kbd>Ctrl+Shift+M</kbd> | Memory, in place of the conversation: the layers side by side (drag a card to another one), a live search, the open reminders, the link graph; again closes it |
 | <kbd>Ctrl+Shift+I</kbd> | Instructions, in a panel beside the conversation: your `CHOOK.md`, the project's and the folders'; <kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+P</kbd> switches to the preview and back, <kbd>Esc</kbd> closes (unsaved text stays for next time) |
 | <kbd>Ctrl+B</kbd> | Show or hide the sidebar (remembered); its left edge is dragged to change its width |

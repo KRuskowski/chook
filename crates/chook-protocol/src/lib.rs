@@ -187,6 +187,15 @@ pub mod method {
   /// What fills the model's context window; result:
   /// [`crate::ContextReport`].
   pub const SESSION_CONTEXT: &str = "session/context";
+  /// [`crate::SessionDeleteParams`] → [`crate::SessionDeleted`]: deletes
+  /// a saved conversation (not the current one) with its archive, its
+  /// documents and its passages in the conversation history. The client
+  /// asks the user first.
+  pub const SESSION_DELETE: &str = "session/delete";
+  /// [`crate::HistorySearchParams`] → [`crate::HistorySearchResult`]:
+  /// searches the text of earlier conversations (with `[context]
+  /// history` on; else `enabled` is false and there are no hits).
+  pub const HISTORY_SEARCH: &str = "history/search";
   /// [`crate::SendParams`] → [`crate::Accepted`]. The turn runs in the
   /// background; its events follow, ending with `turn_finished`.
   pub const TURN_SEND: &str = "turn/send";
@@ -354,7 +363,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 61] = [
+  pub const ALL: [&str; 63] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -365,6 +374,8 @@ pub mod method {
     SESSION_HISTORY,
     SESSION_COMPACT,
     SESSION_CONTEXT,
+    SESSION_DELETE,
+    HISTORY_SEARCH,
     TURN_SEND,
     TURN_RETRY,
     TURN_CANCEL,
@@ -741,6 +752,16 @@ pub struct ContextReport {
   pub auto_recall: bool,
   #[serde(default)]
   pub compact_model: Option<String>,
+  /// The conversation history: `off`, `project` or `all`.
+  #[serde(default = "history_off")]
+  pub history: String,
+  /// Automatic recall also looks in the history.
+  #[serde(default)]
+  pub history_recall: bool,
+}
+
+fn history_off() -> String {
+  "off".to_string()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1311,7 +1332,14 @@ pub enum Event {
   /// Automatic recall sent passages of the summarized part with the
   /// question: how many, and the messages (numbered from 1) they come
   /// from.
-  ContextRecalled { passages: u32, messages: Vec<u64> },
+  ContextRecalled {
+    passages: u32,
+    messages: Vec<u64>,
+    /// Passages of earlier conversations among them (`[context]
+    /// history_recall`): the conversations they come from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    conversations: Vec<RecalledConversation>,
+  },
   /// A helper engine's model called a team tool (`ask_orchestrator`,
   /// `report`, `board_*`) that its orchestrator runs: the client (the
   /// supervisor, for the orchestrator) answers with `team/reply` where an
@@ -1602,6 +1630,92 @@ pub struct ResumeParams {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct RenameParams {
   pub name: String,
+}
+
+/// What `session/delete` takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SessionDeleteParams {
+  /// The conversation's id (from `session/list`).
+  pub id: String,
+}
+
+/// What `session/delete` deleted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SessionDeleted {
+  pub id: String,
+  pub title: String,
+  /// Its archive (what compactions left out) was deleted too.
+  pub archive: bool,
+  /// Its documents were deleted too.
+  pub documents: bool,
+  /// Its passages in the conversation history were deleted too.
+  pub history: bool,
+}
+
+/// An earlier conversation automatic recall took passages from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RecalledConversation {
+  pub id: String,
+  pub title: String,
+  /// Its messages (numbered from 1) the passages come from.
+  pub messages: Vec<u64>,
+}
+
+/// What `history/search` takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HistorySearchParams {
+  /// Words or a question.
+  pub query: String,
+  /// Most passages (default 10, at most 50).
+  #[serde(default)]
+  pub limit: Option<u32>,
+}
+
+/// What `history/search` found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HistorySearchResult {
+  /// The conversation history is on (`[context] history`).
+  pub enabled: bool,
+  /// `off`, `project` or `all`.
+  pub mode: String,
+  /// Search also went by meaning (the local model is there).
+  pub meaning: bool,
+  /// Best first.
+  pub hits: Vec<HistoryHit>,
+}
+
+/// A passage of an earlier conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HistoryHit {
+  /// The conversation's id (for `session/resume`), title and when it
+  /// started (RFC 3339).
+  pub conversation: String,
+  pub title: String,
+  pub created: String,
+  /// The project it belongs to.
+  pub project: String,
+  /// The message (numbered from 1), who wrote it, and for a tool output
+  /// the call it answers.
+  pub message: u64,
+  pub role: String,
+  #[serde(default)]
+  pub call: Option<String>,
+  /// The lines of the message the passage covers, from 1.
+  pub first_line: u64,
+  pub last_line: u64,
+  pub text: String,
+  /// Higher is better (for ordering only).
+  pub score: f64,
+  /// The query's words it has.
+  pub words: Vec<String>,
+  /// Close in meaning to the query.
+  pub meaning: bool,
 }
 
 /// Who wrote a message of a conversation.
@@ -3316,6 +3430,10 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("context-report.json", one::<ContextReport>()),
     ("resume-params.json", one::<ResumeParams>()),
     ("rename-params.json", one::<RenameParams>()),
+    ("session-delete-params.json", one::<SessionDeleteParams>()),
+    ("session-deleted.json", one::<SessionDeleted>()),
+    ("history-search-params.json", one::<HistorySearchParams>()),
+    ("history-search-result.json", one::<HistorySearchResult>()),
     ("send-params.json", one::<SendParams>()),
     ("attachment.json", one::<Attachment>()),
     ("accepted.json", one::<Accepted>()),

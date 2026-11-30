@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `session/delete` deleted.",
+  "properties": {
+    "archive": {
+      "description": "Its archive (what compactions left out) was deleted too.",
+      "type": "boolean"
+    },
+    "documents": {
+      "description": "Its documents were deleted too.",
+      "type": "boolean"
+    },
+    "history": {
+      "description": "Its passages in the conversation history were deleted too.",
+      "type": "boolean"
+    },
+    "id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "title",
+    "archive",
+    "documents",
+    "history"
+  ],
+  "title": "SessionDeleted",
+  "type": "object"
+}

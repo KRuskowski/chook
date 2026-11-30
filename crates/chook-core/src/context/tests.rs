@@ -486,6 +486,7 @@ fn compactions_and_recalls_round_trip_through_the_store() {
     text: "[From earlier ...]".into(),
     messages: vec![3, 9],
     passages: 2,
+    history: Vec::new(),
   });
   store.save(&mut conv).unwrap();
   let back = store.load(conv.id.as_ref().unwrap()).unwrap();
@@ -632,7 +633,7 @@ async fn compact_summarizes_with_the_model_and_archives_what_it_left_out() {
   let found = archive.search(&conv, "staging port", 3).unwrap();
   assert_eq!(found[0].message, 1, "{found:?}");
   assert!(found[0].text.contains("5433"));
-  let done = tools::run(READ, r#"{"n": 3}"#, &conv, Some(&archive));
+  let done = tools::run(READ, r#"{"n": 3}"#, &conv, Some(&archive), None);
   assert!(!done.failed);
   assert!(
     done
@@ -652,6 +653,7 @@ async fn compact_summarizes_with_the_model_and_archives_what_it_left_out() {
     &format!(r#"{{"n": 3, "from_line": {next}}}"#),
     &conv,
     Some(&archive),
+    None,
   );
   assert!(
     rest.result.contains("fn q1_600()"),
@@ -664,6 +666,7 @@ async fn compact_summarizes_with_the_model_and_archives_what_it_left_out() {
     r#"{"query": "staging port"}"#,
     &conv,
     Some(&archive),
+    None,
   );
   assert!(search.result.contains("#1 · user"), "{}", search.result);
   assert!(search.result.contains("5433"));

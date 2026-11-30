@@ -704,3 +704,172 @@ fn a_helper_compacts_its_own_conversation() {
   drop(server);
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The conversation history on, with automatic recall from it.
+const HISTORY_ON: &str = r#"
+[context]
+history = "project"
+history_recall = true
+"#;
+
+#[test]
+fn earlier_conversations_are_searched_recalled_and_deleted() {
+  let (url, seen) = mock(|req| {
+    let text = text_of(req);
+    if last_role(req) == "tool" {
+      Reply::Text("It listens on 6543.".into())
+    } else if text.contains("Which port") && has_tool(req, "search_history") {
+      Reply::Call(
+        "search_history".into(),
+        json!({"query": "staging database port"}),
+      )
+    } else {
+      Reply::Text("noted".into())
+    }
+  });
+  let dir = scratch("history", HISTORY_ON);
+  let mut server = Server::start(&dir, &url, &[]);
+  server.turn("The staging database listens on port 6543, remember it.");
+  let first =
+    server.call("session/list", json!({}))["result"]["sessions"][0]["id"]
+      .as_str()
+      .unwrap()
+      .to_string();
+  // A new conversation ends the first: it goes into the history.
+  server.call("session/new", json!({}));
+  let found = server.call(
+    "history/search",
+    json!({"query": "staging database port", "limit": 3}),
+  );
+  let r = &found["result"];
+  assert_eq!(r["enabled"], true, "{found}");
+  assert_eq!(r["mode"], "project");
+  let hit = &r["hits"][0];
+  assert_eq!(hit["conversation"], first.as_str(), "{found}");
+  assert_eq!(hit["message"], 1);
+  assert!(hit["title"].as_str().unwrap().starts_with("The staging"));
+  assert!(hit["text"].as_str().unwrap().contains("6543"));
+  // The model searches it, and recall brought it along already.
+  let events = server.turn("Which port does the staging database use?");
+  let recalled = of_type(&events, "context_recalled");
+  assert_eq!(recalled.len(), 1, "{events:?}");
+  assert_eq!(recalled[0]["conversations"][0]["id"], first.as_str());
+  let asked = seen.lock().unwrap().clone();
+  let with_tool = asked
+    .iter()
+    .find(|r| last_role(r) == "tool")
+    .expect("the tool's result went back");
+  assert!(has_tool(with_tool, "search_history"));
+  let result =
+    with_tool["messages"].as_array().unwrap().last().unwrap()["content"]
+      .as_str()
+      .unwrap()
+      .to_string();
+  assert!(
+    result.contains("6543") && result.contains(&first),
+    "{result}"
+  );
+  assert!(
+    text_of(with_tool).contains("[From earlier conversations"),
+    "recall"
+  );
+  // The current conversation cannot be deleted, the first one can, and
+  // its passages go with it.
+  let current = server.call("session/list", json!({}))["result"]["sessions"][0]
+    ["id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let refused = server.call("session/delete", json!({"id": current}));
+  assert!(refused["error"].is_object(), "{refused}");
+  let deleted = server.call("session/delete", json!({"id": first}));
+  assert_eq!(deleted["result"]["history"], true, "{deleted}");
+  let found = server.call(
+    "history/search",
+    json!({"query": "staging database port", "limit": 3}),
+  );
+  assert!(
+    found["result"]["hits"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .all(|h| h["conversation"] != first.as_str()),
+    "{found}"
+  );
+  let list = server.call("session/list", json!({}));
+  assert!(!list.to_string().contains(&first), "{list}");
+}
+
+#[test]
+fn the_history_stays_off_without_the_memory() {
+  let (url, seen) = mock(|_| Reply::Text("noted".into()));
+  let config = format!("{HISTORY_ON}\n[memory]\nenabled = false\n");
+  let dir = scratch("history-off", &config);
+  let mut server = Server::start(&dir, &url, &[]);
+  server.turn("The staging database listens on port 6543.");
+  server.call("session/new", json!({}));
+  let found = server.call("history/search", json!({"query": "staging"}));
+  assert_eq!(found["result"]["enabled"], false, "{found}");
+  server.turn("Which port?");
+  let asked = seen.lock().unwrap().clone();
+  assert!(asked.iter().all(|r| !has_tool(r, "search_history")));
+  assert!(!dir.join("data/conversation-history").exists());
+}
+
+#[test]
+fn chook_sessions_lists_and_deletes_saved_conversations() {
+  let (url, _) = mock(|_| Reply::Text("noted".into()));
+  let dir = scratch("sessions-rm", HISTORY_ON);
+  let id = {
+    let mut server = Server::start(&dir, &url, &[]);
+    server.turn("Plan the release of version 3.");
+    let list = server.call("session/list", json!({}));
+    // Ending the session puts the conversation into the history.
+    server.call("shutdown", json!({}));
+    assert!(server.child.wait().unwrap().success());
+    list["result"]["sessions"][0]["id"]
+      .as_str()
+      .unwrap()
+      .to_string()
+  };
+  assert!(dir.join("data/conversation-history/projects").is_dir());
+  // A document set of its own, to see it go along.
+  let docs = dir.join("data/documents/conversations").join(&id);
+  std::fs::create_dir_all(&docs).unwrap();
+  std::fs::write(docs.join("set.json"), "{}").unwrap();
+  let chook = |args: &[&str]| {
+    Command::new(env!("CARGO_BIN_EXE_chook"))
+      .args(args)
+      .env_clear()
+      .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+      .env("HOME", &dir)
+      .env("CHOOK_DATA_DIR", dir.join("data"))
+      .env("CHOOK_CONFIG", dir.join("config.toml"))
+      .stdin(Stdio::null())
+      .output()
+      .unwrap()
+  };
+  let out = chook(&["sessions", "list"]);
+  let text = String::from_utf8_lossy(&out.stdout).to_string();
+  assert!(out.status.success(), "{out:?}");
+  assert!(
+    text.starts_with(&format!("{id}  Plan the release")),
+    "{text}"
+  );
+  // Without a terminal it does not delete without --yes.
+  let out = chook(&["sessions", "rm", &id]);
+  assert!(!out.status.success());
+  assert!(dir.join(format!("data/conversations/{id}.json")).exists());
+  let out = chook(&["sessions", "rm", &id, "--yes"]);
+  let text = String::from_utf8_lossy(&out.stdout).to_string();
+  assert!(out.status.success(), "{out:?}");
+  let want = format!(
+    "deleted \"Plan the release of version 3.\" ({id}) with its documents \
+     and its passages in the conversation history"
+  );
+  assert!(text.starts_with(&want), "{text}");
+  assert!(!dir.join(format!("data/conversations/{id}.json")).exists());
+  assert!(!docs.exists());
+  let out = chook(&["sessions", "rm", &id, "--yes"]);
+  assert!(!out.status.success());
+}

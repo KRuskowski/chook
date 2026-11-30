@@ -55,6 +55,16 @@
       "minimum": 0,
       "type": "integer"
     },
+    "history": {
+      "default": "off",
+      "description": "The conversation history: `off`, `project` or `all`.",
+      "type": "string"
+    },
+    "history_recall": {
+      "default": false,
+      "description": "Automatic recall also looks in the history.",
+      "type": "boolean"
+    },
     "meaning": {
       "default": false,
       "description": "The archive also searches by meaning (the local model is loaded).",

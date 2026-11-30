@@ -2864,6 +2864,7 @@ fn working_label(call: &ToolCall) -> String {
     "search" => format!("searching {path}"),
     "write_file" | "edit_file" => format!("preparing a change to {path}"),
     "search_conversation" => "searching the earlier conversation".into(),
+    "search_history" => "searching earlier conversations".into(),
     "read_turn" => {
       format!("reading message #{}", args["n"].as_u64().unwrap_or(0))
     }

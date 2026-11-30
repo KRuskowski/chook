@@ -11,6 +11,9 @@
 //! - The archive (see [`archive`]): what a compaction leaves out is
 //!   indexed in a muninn database next to the saved conversation, found
 //!   again by `search_conversation`, `read_turn` and automatic recall.
+//! - The history (see [`history`], opt-in): earlier conversations of the
+//!   project, found by `search_history`, `read_turn` with a conversation
+//!   and, when asked for, automatic recall.
 //!
 //! The saved conversation always keeps every message; a
 //! [`crate::store::Compaction`] only changes what later requests send.
@@ -18,6 +21,7 @@
 
 pub mod archive;
 pub mod compact;
+pub mod history;
 pub mod tools;
 
 use std::sync::RwLock;
@@ -47,6 +51,11 @@ pub struct Settings {
   pub recall_budget: u64,
   /// Most passages automatic recall adds to a question.
   pub recall_passages: usize,
+  /// Earlier conversations searched (see [`history`]).
+  pub history: history::Mode,
+  pub history_turns: history::Turns,
+  /// Automatic recall also looks in the history.
+  pub history_recall: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +70,9 @@ impl Default for Settings {
       auto_recall: true,
       recall_budget: 1_200,
       recall_passages: 3,
+      history: history::Mode::Off,
+      history_turns: history::Turns::All,
+      history_recall: false,
     }
   }
 }
@@ -79,6 +91,9 @@ impl Settings {
       keep_turns: c.keep_turns.unwrap_or(d.keep_turns).min(50),
       elide_after: c.elide_after.unwrap_or(d.elide_after).min(1_000),
       auto_recall: c.auto_recall.unwrap_or(d.auto_recall),
+      history: c.history.unwrap_or(d.history),
+      history_turns: c.history_turns.unwrap_or(d.history_turns),
+      history_recall: c.history_recall.unwrap_or(d.history_recall),
       ..d
     }
   }
