@@ -501,10 +501,18 @@ pub fn prompt(settings: &RunSettings, report: &wire::Report) -> String {
     Network::Any => "the network is not restricted",
   };
   let sandbox = if report.confined {
+    let nul = if report.nul_closed() {
+      " The null device NUL cannot be opened in this sandbox: `>nul` and \
+       `2>nul` fail with \"Access is denied\" and the command does not run, \
+       so leave the output alone or send it to a file in %TEMP%."
+    } else {
+      ""
+    };
     format!(
       "Commands run in a sandbox: they can read and change the project \
        folder, read and run the system's programs and the usual toolchains \
-       ({}); the rest of the home folder is out of reach, and {network}.",
+       ({}); the rest of the home folder is out of reach, and {network}.\
+       {nul}",
       settings.shell.describe()
     )
   } else {
@@ -707,5 +715,24 @@ mod tests {
       "{text}"
     );
     assert!(text.contains("```\nok\n```"), "{text}");
+  }
+
+  #[test]
+  fn the_model_hears_when_commands_cannot_open_nul() {
+    let settings = RunSettings::default();
+    let mut report = wire::Report {
+      confined: true,
+      ..wire::Report::default()
+    };
+    assert!(!prompt(&settings, &report).contains("NUL"));
+    report.gaps.push(wire::NUL_GAP.into());
+    let text = prompt(&settings, &report);
+    assert!(
+      text.contains("`>nul` and `2>nul` fail with \"Access is denied\""),
+      "{text}"
+    );
+    // Not confined: commands run as the user, who can open NUL.
+    report.confined = false;
+    assert!(!prompt(&settings, &report).contains("NUL"));
   }
 }

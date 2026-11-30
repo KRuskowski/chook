@@ -83,6 +83,11 @@ pub struct Report {
 /// How the gap starts that the repositories' `.git` are not read only.
 pub const GIT_GAP: &str = ".git is not protected";
 
+/// The gap that commands cannot open the null device: Windows lets no
+/// AppContainer open `NUL` unless an administrator opened it to them, so
+/// `>nul` fails there with "Access is denied".
+pub const NUL_GAP: &str = "commands cannot open NUL";
+
 impl Report {
   /// The gap that commands can change `.git`, which the startup line
   /// shows.
@@ -92,6 +97,11 @@ impl Report {
       .iter()
       .find(|g| g.starts_with(GIT_GAP))
       .map(String::as_str)
+  }
+
+  /// Whether commands cannot open the null device (see [`NUL_GAP`]).
+  pub fn nul_closed(&self) -> bool {
+    self.gaps.iter().any(|g| g.starts_with(NUL_GAP))
   }
 }
 
