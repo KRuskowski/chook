@@ -8,12 +8,14 @@
 //!   agents/<name>-<id>/       one per agent of a project (main, helpers)
 //!   models/                   the local embedding model (see embed.rs)
 //!   layers.lock               taken while a layer is created
+//!   layers.wait               held (shared) by those waiting for it
 //! ```
 //!
 //! Every layer folder holds a muninn database (`LOCK`, `LOCK.turn`,
-//! `collections/`) plus one file of chook's: `layer.json`, the layer's
+//! `collections/`) plus two files of chook's: `layer.json`, the layer's
 //! identity (id, kind, key, name, folder, remote, its projects), written
-//! atomically by whoever may write the layer.
+//! atomically by whoever may write the layer, and `readers.wait` (see
+//! below).
 //!
 //! # Several processes
 //!
@@ -25,12 +27,25 @@
 //! wrote before. A process that may not write a layer opens it
 //! read-only, which also works where Landlock gives it only read access.
 //!
-//! Turns are fair: muninn's lock wait ([`muninn::Options::lock_timeout`])
-//! lets a writer that waits for readers to finish go ahead of readers
-//! that arrive after it, so a steady stream of readers cannot keep it
-//! out. Several layers are always locked in the same order (by folder),
-//! so two processes never wait for each other in a circle. Every wait
-//! gives up after [`BUSY_TIMEOUT`].
+//! Turns are fair both ways. muninn's lock wait
+//! ([`muninn::Options::lock_timeout`]) lets a writer that waits for
+//! readers to finish go ahead of readers that arrive after it, so a
+//! steady stream of readers cannot keep it out. The other way round is
+//! chook's: a writer that writes again and again (one transaction per
+//! fact) would get the lock back the moment it let go, before a waiting
+//! reader looks again, and keep that reader out for as long as it writes.
+//! So a reader that has to wait holds [`READERS_FILE`] locked (shared)
+//! while it does, and a writer about to open the layer first lets such
+//! readers in (for at most [`YIELD_LIMIT`]), then waits its turn. Several
+//! layers are always locked in the same order (by folder), so two
+//! processes never wait for each other in a circle. Every wait gives up
+//! after [`BUSY_TIMEOUT`].
+//!
+//! Creating a layer takes [`CREATE_LOCK`], for longer: the new database
+//! flushes some twenty files and folders, which on a busy disk takes
+//! seconds. Waiting for it is fair the same way ([`CREATE_WAIT`]: a
+//! helper that creates its two layers one after the other lets a session
+//! that waits go in between), and gives up after [`CREATE_TIMEOUT`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -45,8 +60,17 @@ use super::types::RegionKind;
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The identity of a layer, in its folder.
 pub const LAYER_FILE: &str = "layer.json";
+/// Held locked (shared) by readers of a layer that wait for a writer, in
+/// its folder (see the module docs).
+pub const READERS_FILE: &str = "readers.wait";
+/// Longest a writer lets waiting readers go first.
+pub const YIELD_LIMIT: Duration = Duration::from_secs(2);
 /// Serializes the creation of layers.
 pub const CREATE_LOCK: &str = "layers.lock";
+/// Held locked (shared) by those waiting for [`CREATE_LOCK`].
+pub const CREATE_WAIT: &str = "layers.wait";
+/// How long a process waits for others to finish creating layers.
+pub const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The collection of a layer's facts and links.
 pub const RECORDS: &str = "records";
 /// The id of the global layer.
@@ -237,12 +261,16 @@ pub fn with_create_lock<T>(
     .truncate(false)
     .open(&path)
     .with_context(|| format!("cannot open {}", path.display()))?;
-  let deadline = Instant::now() + BUSY_TIMEOUT;
+  let turns = memory.join(CREATE_WAIT);
+  let deadline = Instant::now() + CREATE_TIMEOUT;
+  let_waiting_go_first(&turns, deadline);
+  let mut waiting = None;
   let mut wait = Backoff::new();
   loop {
     match file.try_lock() {
       Ok(()) => break,
       Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+        waiting.get_or_insert_with(|| Waiting::mark(&turns));
         wait.sleep();
       }
       Err(std::fs::TryLockError::WouldBlock) => {
@@ -251,6 +279,7 @@ pub fn with_create_lock<T>(
       Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
     }
   }
+  drop(waiting);
   let out = f();
   let _ = file.unlock();
   out
@@ -387,16 +416,18 @@ pub struct Opened {
 /// Opens the database in `dir`, for writing or read-only, waiting for its
 /// turn (see the module docs) until `deadline`.
 pub fn open(dir: &Path, write: bool, deadline: Instant) -> Result<Opened> {
-  // At least a moment: a child process just started may still hold a
-  // copy of the lock (see muninn::Options::lock_timeout).
-  let wait = deadline
-    .saturating_duration_since(Instant::now())
-    .max(Duration::from_millis(50));
-  let options = options().lock_timeout(wait);
   let opened = if write {
-    muninn::Database::open(dir, options)
+    let_waiting_go_first(&dir.join(READERS_FILE), deadline);
+    open_db(dir, true, deadline)
   } else {
-    muninn::Database::open_read_only(dir, options)
+    // At once if no writer has it; otherwise as a reader that waits.
+    match open_db(dir, false, Instant::now()) {
+      Err(e) if would_block(&e) => {
+        let _waiting = Waiting::mark(&dir.join(READERS_FILE));
+        open_db(dir, false, deadline)
+      }
+      other => other,
+    }
   };
   let db = match opened {
     Ok(db) => db,
@@ -415,4 +446,95 @@ pub fn open(dir: &Path, write: bool, deadline: Instant) -> Result<Opened> {
     .collection(RECORDS)
     .with_context(|| format!("{} has no records", dir.display()))?;
   Ok(Opened { db, records, write })
+}
+
+fn open_db(
+  dir: &Path,
+  write: bool,
+  deadline: Instant,
+) -> std::result::Result<muninn::Database, muninn::Error> {
+  // At least a moment: a child process just started may still hold a
+  // copy of the lock (see muninn::Options::lock_timeout).
+  let wait = deadline
+    .saturating_duration_since(Instant::now())
+    .max(Duration::from_millis(50));
+  let options = options().lock_timeout(wait);
+  if write {
+    muninn::Database::open(dir, options)
+  } else {
+    muninn::Database::open_read_only(dir, options)
+  }
+}
+
+/// A mark that this process waits for a lock: the file at `path` (see
+/// [`READERS_FILE`], [`CREATE_WAIT`]) locked shared, until dropped.
+struct Waiting(Option<std::fs::File>);
+
+impl Waiting {
+  /// Marks a waiter. Without the file, and where it cannot be created (a
+  /// layer this process may only read, under the sandbox), it waits
+  /// unmarked, as with plain locks.
+  fn mark(path: &Path) -> Waiting {
+    let file = std::fs::File::open(path).ok().or_else(|| {
+      std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()
+    });
+    let Some(file) = file else {
+      return Waiting(None);
+    };
+    // Someone about to take the lock holds it only for the moment it
+    // looks.
+    let until = Instant::now() + Duration::from_millis(200);
+    let mut wait = Backoff::new();
+    loop {
+      match file.try_lock_shared() {
+        Ok(()) => return Waiting(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+          wait.sleep();
+        }
+        Err(_) => return Waiting(None),
+      }
+    }
+  }
+}
+
+impl Drop for Waiting {
+  fn drop(&mut self) {
+    if let Some(f) = &self.0 {
+      let _ = f.unlock();
+    }
+  }
+}
+
+/// Before taking a lock again: while others wait for it (see
+/// [`Waiting`], marked at `path`), pauses (at most [`YIELD_LIMIT`],
+/// never past `deadline`), so they get it first.
+fn let_waiting_go_first(path: &Path, deadline: Instant) {
+  let Ok(file) = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .create(true)
+    .truncate(false)
+    .open(path)
+  else {
+    return;
+  };
+  let until = deadline.min(Instant::now() + YIELD_LIMIT);
+  let mut wait = Backoff::new();
+  loop {
+    match file.try_lock() {
+      Ok(()) => {
+        let _ = file.unlock();
+        return;
+      }
+      Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+        wait.sleep();
+      }
+      Err(_) => return,
+    }
+  }
 }

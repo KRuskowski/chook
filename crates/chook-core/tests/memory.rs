@@ -149,7 +149,8 @@ fn landlock_parent() -> Result<(), String> {
   let status = run_child("helper", &base)?.wait().map_err(err)?;
   ensure!(status.success(), "the helper child failed: {status}");
 
-  // Only the memory folder got files: the layers and the creation lock.
+  // Only the memory folder got files: the layers, the creation lock and
+  // the mark of those waiting for it.
   let mut files: Vec<String> = std::fs::read_dir(&l.memory)
     .map_err(err)?
     .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -157,7 +158,15 @@ fn landlock_parent() -> Result<(), String> {
   files.sort();
   println!("files in the memory folder: {files:?}");
   ensure!(
-    files == ["agents", "global", "layers.lock", "projects", "workspaces"],
+    files
+      == [
+        "agents",
+        "global",
+        "layers.lock",
+        "layers.wait",
+        "projects",
+        "workspaces"
+      ],
     "unexpected files: {files:?}"
   );
   ensure!(
@@ -378,12 +387,18 @@ fn reader_child(base: &Path) -> Result<(), String> {
     "reader",
   )
   .map_err(err)?;
-  let deadline = Instant::now() + Duration::from_secs(60);
+  // How long the writer takes depends on the disk (each fact is flushed
+  // to it); what must not happen is that it stops getting anywhere.
+  let stall = Duration::from_secs(60);
+  let mut grew = Instant::now();
   let (mut last, mut rounds) = (0, 0);
   loop {
     let n = m.list(RegionSet::ALL, false).map_err(err)?.len();
     ensure!(n >= last, "count went back from {last} to {n}");
     m.recall("writer process", RegionSet::ALL, 8).map_err(err)?;
+    if n > last {
+      grew = Instant::now();
+    }
     last = n;
     rounds += 1;
     if n == WRITES {
@@ -393,7 +408,11 @@ fn reader_child(base: &Path) -> Result<(), String> {
       );
       return Ok(());
     }
-    ensure!(Instant::now() < deadline, "the writer did not finish");
+    ensure!(
+      grew.elapsed() < stall,
+      "the writer got nowhere for {} s ({n} of {WRITES} facts)",
+      stall.as_secs()
+    );
   }
 }
 

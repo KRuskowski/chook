@@ -1011,7 +1011,9 @@ impl Hub {
 
   // The board.
 
-  /// The project's boards, opened on first use.
+  /// The project's boards, opened on first use. A board that could not
+  /// be opened (the memory busy, say) is tried again the next time; a
+  /// session without memory never has one.
   fn board(&self) -> Result<Arc<Board>> {
     let memory = self.memory.lock().expect("memory").clone();
     let mut slot = self.board.lock().expect("board");
@@ -1021,7 +1023,11 @@ impl Hub {
         Some(m) => match (m.is_on(), &m.dir, &m.project) {
           (true, Some(dir), Some(project)) => match Board::open(dir, project) {
             Ok(b) => Slot::Open(Arc::new(b)),
-            Err(e) => Slot::Failed(format!("{e:#}")),
+            Err(e) => {
+              return Err(anyhow!(
+                "the team board cannot be opened right now: {e:#}"
+              ));
+            }
           },
           _ => Slot::Failed(format!(
             "the memory is off{}",
@@ -1616,6 +1622,36 @@ mod tests {
     let read = hub.run_main("board_read", "{}");
     assert!(read.contains("no team board in this session"), "{read}");
     assert!(hub.list(None, None, None).unavailable.is_some());
+  }
+
+  #[test]
+  fn a_board_that_cannot_be_opened_yet_is_tried_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = crate::paths::canonical(tmp.path()).unwrap();
+    let root = base.join("shop");
+    std::fs::create_dir_all(&root).unwrap();
+    let data = base.join("data");
+    let settings = crate::settings::MemorySettings {
+      enabled: true,
+      instructions: false,
+      budget: 4_000,
+      off: None,
+      embeddings: crate::settings::Embeddings::Off,
+      sources: Default::default(),
+    };
+    let memory = SessionMemory::open_in(&settings, None, &root, &root, &data);
+    assert!(memory.is_on(), "{:?}", memory.off);
+    let (hub, _sent, _seen) = hub(Duration::from_secs(60));
+    hub.set_memory(Arc::new(memory));
+    // Something in the way of the boards' folder, for a moment (as a
+    // memory busy creating layers would be).
+    let boards = data.join("memory").join(crate::board::DIR_NAME);
+    std::fs::write(&boards, "").unwrap();
+    let first = hub.run_main("board_read", "{}");
+    assert!(first.contains("cannot be opened right now"), "{first}");
+    std::fs::remove_file(&boards).unwrap();
+    let second = hub.run_main("board_read", "{}");
+    assert!(second.contains("no entries"), "{second}");
   }
 
   #[test]

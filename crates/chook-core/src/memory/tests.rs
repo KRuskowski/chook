@@ -858,6 +858,96 @@ fn graph_walk_goes_several_hops() {
   assert!(three.iter().all(|n| n.outgoing));
 }
 
+/// A reader that waits gets in between the transactions of a writer
+/// that writes one after the other, not only once it is done.
+#[test]
+fn a_waiting_reader_gets_in_between_writes() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, mpsc};
+  use std::time::{Duration, Instant};
+  let tmp = tempfile::tempdir().unwrap();
+  let memory = tmp.path().join("memory");
+  let meta = layers::LayerMeta {
+    id: layers::GLOBAL_ID,
+    kind: "global".into(),
+    key: String::new(),
+    name: "global".into(),
+    path: None,
+    remote: None,
+    created_at: 0,
+    projects: Vec::new(),
+  };
+  let info = layers::with_create_lock(&memory, || {
+    layers::create(&memory, RegionKind::Global, &meta, None)
+  })
+  .unwrap();
+  let rounds = Arc::new(AtomicUsize::new(0));
+  let (started, writing) = mpsc::channel();
+  let writer = {
+    let dir = info.dir.clone();
+    let rounds = Arc::clone(&rounds);
+    std::thread::spawn(move || {
+      for i in 0..10 {
+        let deadline = Instant::now() + layers::BUSY_TIMEOUT;
+        let opened = layers::open(&dir, true, deadline).unwrap();
+        if i == 0 {
+          started.send(()).unwrap();
+        }
+        // A transaction that takes a while (a busy disk).
+        std::thread::sleep(Duration::from_millis(300));
+        rounds.fetch_add(1, Ordering::SeqCst);
+        drop(opened);
+      }
+    })
+  };
+  writing.recv().unwrap();
+  let deadline = Instant::now() + layers::BUSY_TIMEOUT;
+  let opened = layers::open(&info.dir, false, deadline).unwrap();
+  let seen = rounds.load(Ordering::SeqCst);
+  drop(opened);
+  writer.join().unwrap();
+  assert!(seen < 3, "it got in only after {seen} of 10 writes");
+}
+
+/// One that waits to create a layer gets its turn while another creates
+/// layer after layer (a helper making its two), instead of giving up.
+#[test]
+fn creating_layers_takes_turns() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, mpsc};
+  let tmp = tempfile::tempdir().unwrap();
+  let memory = tmp.path().join("memory");
+  let rounds = Arc::new(AtomicUsize::new(0));
+  let (started, has_lock) = mpsc::channel();
+  let busy = {
+    let memory = memory.clone();
+    let rounds = Arc::clone(&rounds);
+    std::thread::spawn(move || {
+      for i in 0..10 {
+        layers::with_create_lock(&memory, || {
+          if i == 0 {
+            started.send(()).unwrap();
+          }
+          // A creation that takes a while (a busy disk).
+          std::thread::sleep(std::time::Duration::from_millis(300));
+          rounds.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+        .unwrap();
+      }
+    })
+  };
+  has_lock.recv().unwrap();
+  let seen =
+    layers::with_create_lock(&memory, || Ok(rounds.load(Ordering::SeqCst)))
+      .unwrap();
+  busy.join().unwrap();
+  assert!(seen < 3, "it got in only after {seen} of 10 creations");
+}
+
+/// A reader keeps getting turns while a writer writes fact after fact
+/// (each its own transaction): it sees the count grow step by step
+/// instead of waiting until the writer is done, or giving up.
 #[test]
 fn concurrent_reader_while_writer_writes() {
   let fx = Fixture::new();
@@ -877,22 +967,25 @@ fn concurrent_reader_while_writer_writes() {
     std::thread::spawn(move || {
       let m = Memory::open(&db, &ctx, MemoryAccess::read_only(), "r").unwrap();
       let mut last = 0;
-      let mut rounds = 0;
+      // Counts seen while the writer was still at it.
+      let mut steps = 0;
       loop {
         let n = m.list(RegionSet::ALL, false).unwrap().len();
         assert!(n >= last, "went back from {last} to {n}");
+        if n > last && n < 300 {
+          steps += 1;
+        }
         last = n;
         m.recall("concurrent", RegionSet::ALL, 5).unwrap();
-        rounds += 1;
         if n == 300 {
-          return rounds;
+          return steps;
         }
       }
     })
   };
   writer.join().unwrap();
-  let rounds = reader.join().unwrap();
-  assert!(rounds > 1);
+  let steps = reader.join().unwrap();
+  assert!(steps >= 10, "the reader got in only {steps} times");
 }
 
 /// The SQLite memory the previous version made (`testdata/sqlite-v2`,
