@@ -734,7 +734,8 @@ impl Ui {
         g.text(x, y, &format!("context {:.0}%", share * 100.0), style, w);
         y += 1;
       }
-      if let Some(cost) = s.session_cost
+      if let Some(cost) =
+        crate::chat::total_cost(s.session_cost, s.helpers_cost)
         && y < end
       {
         g.text(x, y, &format!("session ${cost:.4}"), pal.dim, w);

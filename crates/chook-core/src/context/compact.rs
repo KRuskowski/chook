@@ -32,6 +32,9 @@ pub struct Job<'a> {
   /// Called before the summary is asked for (which takes a moment; the
   /// stubs alone take none).
   pub started: &'a (dyn Fn() + Send + Sync),
+  /// Called after each summary request with its tokens and cost (a long
+  /// conversation is summarized in several).
+  pub counted: Option<&'a (dyn Fn(&Turn) + Send + Sync)>,
 }
 
 /// What a compaction did.
@@ -398,6 +401,9 @@ async fn summarize_text(
     );
     let (text, turn) =
       ask_summary(client, job.summarizer, &request, interrupt).await?;
+    if let Some(counted) = job.counted {
+      counted(&turn);
+    }
     summary = Some(text);
     match &mut total {
       Some(t) => t.add(&turn),
