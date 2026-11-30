@@ -680,6 +680,15 @@ impl App {
     self.toasts.next_expiry()
   }
 
+  /// Gives `renderer` the animation clock and the reduced motion switch,
+  /// so the spinners it draws turn with the app's other animations (and
+  /// stand still in snapshots, where the clock stands still).
+  pub fn sync_renderer(&self, renderer: &mut gloomy_core::GloomyRenderer) {
+    let anim = self.anim.borrow();
+    renderer.set_animation_time(anim.now());
+    renderer.set_reduced_motion(anim.reduced_motion());
+  }
+
   /// Seconds until the workspaces are asked for again (sizes still
   /// being measured).
   pub fn next_poll(&self) -> Option<f32> {

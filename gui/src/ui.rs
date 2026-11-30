@@ -23,6 +23,30 @@ pub fn plain(text: &str) -> String {
   text.replace('<', "‹").replace('>', "›")
 }
 
+/// What stands in front of a text: an icon, or the spinner that turns
+/// while something loads (gloomy's `spinner`; a still loader icon would
+/// look stuck).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sign {
+  Icon(Icon),
+  Spinner,
+}
+
+impl From<Icon> for Sign {
+  fn from(icon: Icon) -> Sign {
+    Sign::Icon(icon)
+  }
+}
+
+impl std::fmt::Display for Sign {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Sign::Icon(icon) => write!(f, "{icon}"),
+      Sign::Spinner => write!(f, "{}", gloomy_core::spinner::GLYPH),
+    }
+  }
+}
+
 /// A line of coloured pieces, kept with its plain text for measuring.
 #[derive(Debug, Clone, Default)]
 pub struct Rich {
@@ -45,9 +69,14 @@ impl Rich {
     self
   }
 
-  /// Appends `icon` in `color` and a space after it.
-  pub fn icon(self, icon: Icon, color: Color) -> Rich {
-    self.add(&format!("{icon} "), color)
+  /// Appends `icon` (or a spinner) in `color` and a space after it.
+  pub fn icon(self, icon: impl Into<Sign>, color: Color) -> Rich {
+    self.add(&format!("{} ", icon.into()), color)
+  }
+
+  /// Appends a spinner in `color` and a space after it.
+  pub fn spinner(self, color: Color) -> Rich {
+    self.icon(Sign::Spinner, color)
   }
 
   /// Appends `keys` as a keycap (a small bordered box, gloomy's
@@ -153,23 +182,27 @@ pub fn label_in(
   w
 }
 
-/// `icon` alone, in a square of `size` pixels.
-pub fn icon(icon: Icon, size: f32, color: Color) -> Widget {
-  gloomy_core::icons::icon_label(icon, size, color)
+/// `icon` (or a spinner) alone, in a square of `size` pixels.
+pub fn icon(icon: impl Into<Sign>, size: f32, color: Color) -> Widget {
+  match icon.into() {
+    Sign::Icon(icon) => gloomy_core::icons::icon_label(icon, size, color),
+    Sign::Spinner => Widget::spinner(size, color),
+  }
 }
 
-/// `text` with `icon` in front, for buttons.
-pub fn with_icon(icon: Icon, text: &str) -> String {
+/// `text` with `icon` (or a spinner) in front, for buttons.
+pub fn with_icon(icon: impl Into<Sign>, text: &str) -> String {
+  let icon = icon.into();
   if text.is_empty() {
-    icon.text()
+    icon.to_string()
   } else {
     format!("{icon}  {text}")
   }
 }
 
-/// A button with `icon` in front of `text` (or the icon alone).
+/// A button with `icon` (or a spinner) in front of `text`, or alone.
 pub fn icon_button(
-  icon: Icon,
+  icon: impl Into<Sign>,
   text: &str,
   action: &str,
   look: Look,

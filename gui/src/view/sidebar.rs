@@ -316,7 +316,7 @@ fn meta(tokens: u64, cost: Option<f64>, secs: f64, theme: &Theme) -> Rich {
 /// What an entry shows: icon and colour, name, the line under it, the
 /// meta on the right, and whether it works (pulses) or waits.
 struct EntryLook {
-  icon: Icon,
+  icon: Sign,
   color: Color,
   name: String,
   line: Rich,
@@ -382,7 +382,7 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
         .and_then(|s| s.title.clone())
         .unwrap_or_else(|| "chook".into());
       Some(EntryLook {
-        icon: Icon::Bird,
+        icon: Icon::Bird.into(),
         color: pal().khaki,
         name: title,
         line,

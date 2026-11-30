@@ -270,6 +270,14 @@ pub fn message_passages(
   (pieces, call, entry_hash(e))
 }
 
+/// How long opening an archive waits for its lock. A process started
+/// while this one had the archive open holds a copy of the lock until it
+/// starts its program (on Unix; moments, longer on a busy machine), so a
+/// reopen right after a close waits for that instead of failing. Another
+/// chook session that has the conversation open holds it for longer:
+/// opening still fails then, after this wait.
+const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Archive {
   /// Opens (or creates) the archive in `dir`. `embedder` adds meaning
   /// search when its model is loaded.
@@ -279,7 +287,8 @@ impl Archive {
   ) -> Result<Archive> {
     std::fs::create_dir_all(dir)
       .with_context(|| format!("cannot create {}", dir.display()))?;
-    let db = muninn::Database::open(dir, muninn::Options::default())
+    let options = muninn::Options::default().lock_timeout(OPEN_WAIT);
+    let db = muninn::Database::open(dir, options)
       .with_context(|| format!("cannot open {}", dir.display()))?;
     let store = Store::new(db, &LAYOUT, true)?;
     let have = match embedder.as_deref().and_then(|e| e.model()) {

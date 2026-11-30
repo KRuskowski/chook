@@ -206,6 +206,16 @@ fn render_zoomed(
   app: &mut App,
   zoom: f32,
 ) -> Option<image::RgbaImage> {
+  render_counted(name, app, zoom).map(|(image, _)| image)
+}
+
+/// [`render_zoomed`] on the app's animation clock, with the number of
+/// spinners drawn, or None without an adapter.
+fn render_counted(
+  name: &str,
+  app: &mut App,
+  zoom: f32,
+) -> Option<(image::RgbaImage, usize)> {
   let _gpu = gpu();
   // The embedded fonts only, whatever the machine has installed.
   gloomy_core::fonts::set_system_fallback(false);
@@ -231,6 +241,8 @@ fn render_zoomed(
   app.frame(app.size, 0.0);
   // Everything that slides or fades in has arrived.
   app.settle();
+  // Spinners where the app's clock says, as in the window.
+  app.sync_renderer(r.renderer_mut());
   let image = r
     .render_with_overlay(
       &mut app.ui,
@@ -239,7 +251,7 @@ fn render_zoomed(
       None,
     )
     .expect("render");
-  Some(image)
+  Some((image, r.renderer_mut().spinners_drawn()))
 }
 
 /// Compares with the golden `name`, writing it when missing.
@@ -624,6 +636,75 @@ fn helper_tab() {
   }
   app.model.select_tab(1);
   check("helper", &mut app);
+}
+
+// A helper that runs shows a spinner in the sidebar and in the line
+// under its name: it turns from frame to frame, and nothing else moves.
+
+/// The pixels where `a` and `b` differ clearly.
+fn changes(a: &image::RgbaImage, b: &image::RgbaImage) -> Vec<(u32, u32)> {
+  a.enumerate_pixels()
+    .filter(|(x, y, p)| {
+      let q = b.get_pixel(*x, *y);
+      (0..3).any(|i| p[i].abs_diff(q[i]) > 40)
+    })
+    .map(|(x, y, _)| (x, y))
+    .collect()
+}
+
+#[test]
+fn a_running_helpers_spinner_turns_between_two_frames() {
+  let mut app = session(true);
+  app.pump([event(json!({"type": "helper_update", "name": "docs",
+    "workspace": "calc-docs", "state": "running", "model": "gpt-oss-120b"}))]);
+  let size = Vec2::new(W as f32, H as f32);
+  app.frame(size, 0.0);
+  app.settle();
+  let Some((first, spinners)) = render_counted("spinner-1", &mut app, 1.0)
+  else {
+    return;
+  };
+  assert!(spinners >= 1, "the running helper shows a spinner");
+  // A quarter of a second later, as the window draws it.
+  app.frame(size, 0.25);
+  let (second, _) = render_counted("spinner-2", &mut app, 1.0).unwrap();
+  let changed = changes(&first, &second);
+  assert!(changed.len() >= 8, "the spinner did not turn: {changed:?}");
+  // Only the spinner moved: the changes lie in a spinner's square
+  // around their middle. The software renderer can shade a stray glyph
+  // edge pixel differently between two renders; a few of those may lie
+  // elsewhere.
+  let median = |mut v: Vec<u32>| {
+    v.sort();
+    v[v.len() / 2]
+  };
+  let cx = median(changed.iter().map(|p| p.0).collect());
+  let cy = median(changed.iter().map(|p| p.1).collect());
+  let inside =
+    |p: &&(u32, u32)| p.0.abs_diff(cx) <= 12 && p.1.abs_diff(cy) <= 12;
+  let ring = changed.iter().filter(inside).count();
+  let stray = changed.len() - ring;
+  assert!(ring >= 8, "the spinner did not turn: {changed:?}");
+  assert!(stray <= 4, "more than the spinner changed: {changed:?}");
+  if let Some(dir) = std::env::var_os("CHOOK_GUI_DUMP") {
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cx, cy) = (cx.saturating_sub(250), cy.saturating_sub(24));
+    for (name, img) in [("spinner-1", &first), ("spinner-2", &second)] {
+      let crop = image::imageops::crop_imm(img, cx, cy, 300, 48).to_image();
+      crop.save(dir.join(format!("{name}.png"))).unwrap();
+    }
+  }
+}
+
+#[test]
+fn a_screen_without_spinners_asks_for_no_frames() {
+  let mut app = session(true);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let Some((_, spinners)) = render_counted("no-spinner", &mut app, 1.0) else {
+    return;
+  };
+  assert_eq!(spinners, 0);
 }
 
 #[test]

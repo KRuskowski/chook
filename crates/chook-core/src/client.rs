@@ -690,6 +690,8 @@ impl Client {
     tools: Option<&Value>,
     opts: &Options,
   ) -> Result<ChatStream> {
+    let described = tools.and_then(described);
+    let tools = described.as_ref().or(tools);
     loop {
       let rule = self.id_rule(model);
       // The ids of other models' calls, made to fit this model.
@@ -1307,9 +1309,91 @@ pub fn parse_chunk(
   Ok(events)
 }
 
+/// The tools (OpenAI function definitions) with a description each, for
+/// every provider: one without, or with an empty one, gets "Tool `name`."
+/// with its parameters' names. gpt-oss on Vertex refuses a request with
+/// such a tool (400 "'dict object' has no attribute 'function'"). None
+/// when every tool has one already.
+pub fn described(tools: &Value) -> Option<Value> {
+  let list = tools.as_array()?;
+  let lacks = |t: &Value| {
+    !crate::web::native::is_server_tool(t)
+      && t["function"]["name"].is_string()
+      && t["function"]["description"]
+        .as_str()
+        .is_none_or(|d| d.trim().is_empty())
+  };
+  if !list.iter().any(lacks) {
+    return None;
+  }
+  let fixed = list
+    .iter()
+    .map(|t| {
+      if !lacks(t) {
+        return t.clone();
+      }
+      let f = &t["function"];
+      let name = f["name"].as_str().unwrap_or_default();
+      let mut t = t.clone();
+      t["function"]["description"] = json!(format!(
+        "Tool `{name}`.{}",
+        parameters_note(&f["parameters"])
+      ));
+      t
+    })
+    .collect();
+  Some(Value::Array(fixed))
+}
+
+/// " Parameters: `a`, `b`." for a schema with properties `a` and `b`;
+/// empty without any.
+pub fn parameters_note(schema: &Value) -> String {
+  let Some(props) = schema["properties"].as_object() else {
+    return String::new();
+  };
+  if props.is_empty() {
+    return String::new();
+  }
+  let names: Vec<String> = props.keys().map(|k| format!("`{k}`")).collect();
+  format!(" Parameters: {}.", names.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn every_tool_offered_has_a_description() {
+    let tools = json!([
+      {"type": "function", "function": {"name": "read_file",
+        "description": "Read a file.", "parameters": {"type": "object"}}},
+      {"type": "function", "function": {"name": "bare",
+        "parameters": {"type": "object", "properties": {
+          "depth": {"type": "integer"}, "path": {"type": "string"}}}}},
+      {"type": "function", "function": {"name": "blank",
+        "description": "  ", "parameters": {"type": "object"}}},
+      {"type": "function", "function": {"name": "nothing"}},
+      {"type": "web_search_20250305", "name": "web_search"}
+    ]);
+    let fixed = described(&tools).unwrap();
+    let about = |i: usize| fixed[i]["function"]["description"].clone();
+    assert_eq!(about(0), "Read a file.");
+    assert_eq!(about(1), "Tool `bare`. Parameters: `depth`, `path`.");
+    assert_eq!(about(2), "Tool `blank`.");
+    assert_eq!(about(3), "Tool `nothing`.");
+    assert_eq!(
+      fixed[1]["function"]["parameters"],
+      tools[1]["function"]["parameters"]
+    );
+    // The provider's own tools go as they are.
+    assert_eq!(fixed[4], tools[4]);
+    // Nothing to do: no copy.
+    let fine = json!([fixed[0].clone(), fixed[1].clone()]);
+    assert!(described(&fine).is_none());
+    // The Messages API gets the description too.
+    let claude = anthropic::convert_tools(&fixed);
+    assert_eq!(claude[3]["description"], "Tool `nothing`.");
+  }
 
   /// Error answers as the providers send them when a request does not fit
   /// the window (and some that look alike but are not about it).

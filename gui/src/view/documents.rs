@@ -20,7 +20,7 @@ pub fn documents_dialog(app: &App, inner: f32) -> Widget {
   let Some(list) = &view.list else {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("loading…", c.text_secondary)
         .label(13.0),
     );

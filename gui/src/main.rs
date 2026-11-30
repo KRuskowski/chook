@@ -361,6 +361,10 @@ fn run(args: Args) -> anyhow::Result<()> {
       win
         .renderer
         .set_clear_color(bg.0 as f64, bg.1 as f64, bg.2 as f64, 1.0);
+      // Spinners turn on the app's clock; while one is on screen gloomy
+      // draws the next frame a sixtieth of a second later, and stops
+      // when none is.
+      app.sync_renderer(&mut win.renderer);
       gloomy_core::render_ui(
         &app.ui,
         &mut win.renderer,
