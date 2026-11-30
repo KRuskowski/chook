@@ -305,6 +305,11 @@ impl Agent {
     if custom || helpers::is_helper() {
       return None;
     }
+    // A new project's memory may still be opening (see memory::session):
+    // whether it can be written is known once it is open.
+    if let Some(m) = self.memory_on() {
+      m.wait_ready();
+    }
     question_notes(question, self.memory_writable(), self.can_delegate())
   }
 

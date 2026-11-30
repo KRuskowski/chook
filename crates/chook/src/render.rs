@@ -722,6 +722,64 @@ mod tests {
     - item one\n  * nested **b**\n> quoted *x*\n\n```rust\nfn main() {\n    \
     println!(\"hi\");\n}\n```\nAfter ünïcödé ✓ end";
 
+  /// A long answer as models write them: headings, paragraphs with
+  /// markup, lists and code blocks, about `kb` KB.
+  fn long_answer(kb: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    while out.len() < kb * 1000 {
+      n += 1;
+      out.push_str(&format!("## Part {n}\n\nThe parser reads **each line** "));
+      out.push_str("of the input and keeps a `buffer` so that *tokens* split ");
+      out.push_str("across reads are joined again before the next stage.\n\n");
+      out.push_str("- first point about `buffer_size`\n- second point\n\n");
+      out.push_str("```rust\n");
+      for i in 0..12 {
+        out.push_str(&format!(
+          "fn step_{n}_{i}(input: &[u8]) -> usize {{\n    \
+           input.len().min(64) // copy\n}}\n"
+        ));
+      }
+      out.push_str("```\n\n");
+    }
+    out
+  }
+
+  /// The fastest of three runs of streaming `text` in deltas of four
+  /// characters into a laid-out, coloured renderer.
+  fn stream_time(text: &str) -> std::time::Duration {
+    let chars: Vec<char> = text.chars().collect();
+    let pieces: Vec<String> =
+      chars.chunks(4).map(|c| c.iter().collect()).collect();
+    (0..3)
+      .map(|_| {
+        let start = std::time::Instant::now();
+        let mut r = Renderer::with_layout(Vec::new(), Box::new(|| 100), true);
+        for p in &pieces {
+          r.feed(p).unwrap();
+        }
+        r.finish().unwrap();
+        start.elapsed()
+      })
+      .min()
+      .unwrap()
+  }
+
+  #[test]
+  fn streaming_a_long_answer_is_fast_and_linear() {
+    let small = stream_time(&long_answer(20));
+    let large = stream_time(&long_answer(100));
+    // Generous for a debug build on a busy machine: some 5,000 deltas
+    // take a few milliseconds in a release build.
+    assert!(
+      small < std::time::Duration::from_secs(2),
+      "20 KB took {small:?}"
+    );
+    // Five times the text, about five times the time; work that grows
+    // with what was written already would make it twenty-five.
+    assert!(large < small * 12, "20 KB {small:?}, 100 KB {large:?}");
+  }
+
   #[test]
   fn output_is_independent_of_chunking() {
     let whole = render(SAMPLE);

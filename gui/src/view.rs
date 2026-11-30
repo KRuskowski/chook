@@ -1951,6 +1951,11 @@ pub(crate) fn small_md(
 }
 
 /// The card of one transcript entry.
+/// A change's diff longer than this many lines is folded ...
+const CHANGE_FOLD_AFTER: usize = 40;
+/// ... to its first this many lines.
+const CHANGE_FOLDED: usize = 24;
+
 pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
   let c = &theme.colors;
   let p = pal();
@@ -2250,20 +2255,52 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       title,
       summary,
       diff,
+      expanded,
     } => {
-      let f = fence(diff);
-      let text = format!("{f}diff\n{}\n{f}", diff.trim_end_matches('\n'));
+      // A long diff (a whole new file, say) shows its first lines; the
+      // rest is a click away.
+      let all: Vec<&str> = diff.trim_end_matches('\n').lines().collect();
+      let folded = !*expanded && all.len() > CHANGE_FOLD_AFTER;
+      let mut shown = if folded {
+        all[..CHANGE_FOLDED].join("\n")
+      } else {
+        all.join("\n")
+      };
+      if folded {
+        let more = all.len() - CHANGE_FOLDED;
+        shown.push_str(&format!("\n… {more} more lines …"));
+      }
+      let f = fence(&shown);
+      let text = format!("{f}diff\n{shown}\n{f}");
+      let mut children = vec![
+        Rich::new()
+          .icon(Icon::FileDiff, c.success)
+          .bold(title, c.text)
+          .add("  ", c.text)
+          .add(summary, c.text_secondary)
+          .label(13.0),
+        ui::markdown(body_id, &text, ui::markdown_style(theme)),
+      ];
+      if all.len() > CHANGE_FOLD_AFTER {
+        let label = if *expanded {
+          "Show less".to_string()
+        } else {
+          format!("Show all {} lines", all.len())
+        };
+        children.push(ui::row(
+          6.0,
+          28.0,
+          vec![ui::button(
+            &label,
+            &format!("change:toggle:{id}"),
+            Look::Flat,
+            theme,
+          )],
+        ));
+      }
       card(
         BoxStyle::fill(mix(c.surface, c.background, 0.5)).with_radius(10.0),
-        vec![
-          Rich::new()
-            .icon(Icon::FileDiff, c.success)
-            .bold(title, c.text)
-            .add("  ", c.text)
-            .add(summary, c.text_secondary)
-            .label(13.0),
-          ui::markdown(body_id, &text, ui::markdown_style(theme)),
-        ],
+        children,
       )
     }
     Entry::Approval {
@@ -2406,6 +2443,15 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       margin(ui::column(6.0, children))
     }
+    Entry::Loading { messages } => indented(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.info)
+        .add(
+          &format!("Loading the conversation… ({messages} messages)"),
+          c.text_secondary,
+        )
+        .label(13.0),
+    ),
     Entry::Compacting => indented(
       Rich::new()
         .icon(Icon::LoaderCircle, c.info)
