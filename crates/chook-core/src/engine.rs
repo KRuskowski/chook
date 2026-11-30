@@ -3464,7 +3464,8 @@ impl State {
     let infos = self.attachment_infos(&files);
     let mut entry = Entry::user_with(text.clone(), files);
     // chook's own notes for the model (see agent/nudges.rs) go after
-    // what hooks added.
+    // what hooks added; they ask the memory, which may still be opening.
+    self.wait_for_memory();
     let notes = self
       .session
       .agent
