@@ -665,18 +665,28 @@ pub struct Selection {
 
 /// The config file: `$CHOOK_CONFIG`, else `<config dir>/chook/config.toml`.
 pub fn config_path() -> Option<PathBuf> {
-  if let Some(path) = std::env::var_os(CONFIG_ENV).filter(|p| !p.is_empty()) {
-    return Some(expand_tilde(&path.to_string_lossy()));
-  }
-  dirs::config_dir().map(|d| d.join("chook").join("config.toml"))
+  let path = if let Some(path) =
+    std::env::var_os(CONFIG_ENV).filter(|p| !p.is_empty())
+  {
+    expand_tilde(&path.to_string_lossy())
+  } else {
+    dirs::config_dir()?.join("chook").join("config.toml")
+  };
+  // Spelled out, so that chook's sandbox can use it (see paths::long).
+  Some(crate::paths::long(&path))
 }
 
 /// chook's data folder: `$CHOOK_DATA_DIR`, else `<data dir>/chook`.
 pub fn data_dir() -> Option<PathBuf> {
-  if let Some(dir) = std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty()) {
-    return Some(expand_tilde(&dir.to_string_lossy()));
-  }
-  dirs::data_dir().map(|d| d.join("chook"))
+  let dir = if let Some(dir) =
+    std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty())
+  {
+    expand_tilde(&dir.to_string_lossy())
+  } else {
+    dirs::data_dir()?.join("chook")
+  };
+  // Spelled out, so that chook's sandbox can use it (see paths::long).
+  Some(crate::paths::long(&dir))
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
