@@ -1942,3 +1942,124 @@ fn the_start_screen_puts_a_project_together() {
     app.path_input
   );
 }
+
+fn tasks_event(states: [&str; 3]) -> Incoming {
+  event(json!({"type": "tasks_updated", "tasks": [
+    {"id": "1", "title": "Read the parser", "state": states[0]},
+    {"id": "2", "title": "Fix the off-by-one", "state": states[1]},
+    {"id": "3", "title": "Run the tests", "state": states[2],
+     "helper": "tests"}
+  ]}))
+}
+
+#[test]
+fn the_task_card_folds_and_a_finished_step_gets_its_tick() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  assert!(spot(&app, "tasks:toggle").is_none(), "no list, no card");
+  app.pump([tasks_event(["done", "in_progress", "open"])]);
+  settled(&mut app);
+  let shown = texts(&app).join("\n");
+  assert!(shown.contains("Fix the off-by-one"), "{shown}");
+  assert!(shown.contains("Run the tests"), "{shown}");
+  assert!(shown.contains("1/3 done"), "{shown}");
+  // Folded: the heading with the current step only.
+  click_at(&mut app, "tasks:toggle", &mut clip);
+  assert!(app.tasks_collapsed);
+  settled(&mut app);
+  let shown = texts(&app).join("\n");
+  assert!(!shown.contains("Run the tests"), "{shown}");
+  assert!(shown.contains("Fix the off-by-one"), "{shown}");
+  click_at(&mut app, "tasks:toggle", &mut clip);
+  assert!(!app.tasks_collapsed);
+  // Step 2 done: its tick pops in, and settles.
+  app.pump([tasks_event(["done", "done", "in_progress"])]);
+  app.frame(size(), 0.0);
+  assert!(app.anim.borrow().is_moving("task-done:2"));
+  assert!(
+    !app.anim.borrow().is_moving("task-done:1"),
+    "was done before"
+  );
+  app.frame(size(), 0.2);
+  assert!(app.anim.borrow().value("task-done:2").unwrap() > 0.3);
+  app.frame(size(), motion::TICK);
+  assert!(!app.anim.borrow().is_moving("task-done:2"));
+}
+
+#[test]
+fn the_app_menu_switches_orchestration_for_the_session() {
+  let mut app = ready_with_helpers();
+  let mut clip = MemoryClipboard::new();
+  // The status says whether chook orchestrates.
+  app.pump([event(json!({"type": "status_changed", "model": "a",
+    "provider": "p", "mode": "ask", "tools": true, "busy": false,
+    "helpers": [], "orchestrate": true}))]);
+  settled(&mut app);
+  app.click("app-menu");
+  assert!(app.menu.as_ref().unwrap().contains("orchestrate:off"));
+  app.frame(size(), 0.0);
+  click_at(&mut app, "orchestrate:off", &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["helpers/orchestrate"]);
+  assert_eq!(out[0].params, json!({"on": false}));
+  app.pump([event(json!({"type": "status_changed", "model": "a",
+    "provider": "p", "mode": "ask", "tools": true, "busy": false,
+    "helpers": [], "orchestrate": false}))]);
+  app.click("app-menu");
+  assert!(app.menu.as_ref().unwrap().contains("orchestrate:on"));
+  // Without helpers there is nothing to switch.
+  let mut plain = ready();
+  plain.click("app-menu");
+  let menu = plain.menu.as_ref().unwrap();
+  assert!(
+    !menu
+      .items
+      .iter()
+      .any(|i| i.action.starts_with("orchestrate"))
+  );
+}
+
+#[test]
+fn the_helper_tools_have_icons_of_their_own() {
+  use crate::view::tool_icon;
+  use gloomy_core::Icon;
+  for (tool, icon) in [
+    ("message_agent", Icon::MessageSquare),
+    ("ask_orchestrator", Icon::CircleHelp),
+    ("report", Icon::Bell),
+    ("board_post", Icon::StickyNote),
+    ("board_read", Icon::Inbox),
+    ("board_search", Icon::Search),
+    ("board_promote", Icon::Star),
+    ("wait_agents", Icon::Hourglass),
+    ("agent_status", Icon::Activity),
+    ("agent_diff", Icon::FileDiff),
+    ("request_merge", Icon::GitMerge),
+    ("update_tasks", Icon::ListChecks),
+    // The words still decide for the rest.
+    ("read_file", Icon::FileText),
+    ("mcp__github__list_issues", Icon::Cpu),
+  ] {
+    assert_eq!(tool_icon(tool), icon, "{tool}");
+  }
+}
+
+#[test]
+fn the_sidebar_names_the_step_each_helper_works_on() {
+  let mut app = ready_with_helpers();
+  app.pump([
+    helper_update("tests", "running"),
+    tasks_event(["done", "in_progress", "in_progress"]),
+  ]);
+  settled(&mut app);
+  let shown = texts(&app).join("\n");
+  // The helper's entry has its step, chook's its own.
+  assert!(
+    shown
+      .lines()
+      .filter(|l| l.contains("Run the tests"))
+      .count()
+      >= 2,
+    "the card and the entry: {shown}"
+  );
+}
