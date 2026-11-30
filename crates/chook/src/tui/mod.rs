@@ -871,7 +871,10 @@ impl Tui {
       book
         .asking()
         .map(|(i, h)| {
-          if i < 9 {
+          if crate::fullscreen::guest::hosted() {
+            // The full screen has Alt+1 to Alt+7 for its tabs.
+            format!("{} asks · Agents tab, Alt+2", h.name)
+          } else if i < 9 {
             format!("{} asks · Alt+{}", h.name, i + 1)
           } else {
             format!("{} asks", h.name)

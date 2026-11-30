@@ -76,12 +76,23 @@ pub fn request(restart: &Restart) -> Result<()> {
 /// Runs the session as a child of this process, again for every restart
 /// it asks for, and returns its exit code. `data_dir` is chook's data
 /// folder, where the restart file lies.
+///
+/// The terminal's settings are taken when the launcher starts and put
+/// back each time the session ends, so that a session that could not do
+/// it itself (killed, or stopped by a signal it does not handle) leaves
+/// line editing and echo on; after one that a signal ended, the modes it
+/// may have switched on (bracketed paste, the mouse, the keyboard
+/// protocol, its scroll region, a hidden cursor) are switched off too.
 pub fn run(data_dir: &Path) -> Result<i32> {
+  let tty = imp::Tty::save();
   run_with(data_dir, &mut |cmd| {
     let mut child = cmd.spawn().context("cannot start the session")?;
     watch(child.id());
     let status = child.wait().context("cannot wait for the session");
     watch(0);
+    if let Ok(s) = &status {
+      tty.restore(s);
+    }
     status
   })
 }
@@ -206,6 +217,52 @@ mod imp {
       .or_else(|| status.signal().map(|s| 128 + s))
       .unwrap_or(1)
   }
+
+  /// Off again: bracketed paste, the mouse reports, one level of the
+  /// kitty keyboard protocol; the scroll region (the cursor kept where
+  /// it is) and the cursor shown.
+  const MODES_OFF: &str = "\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\
+    \x1b[?1006l\x1b[<u\x1b7\x1b[r\x1b8\x1b[?25h";
+
+  /// The terminal's settings as the launcher found them.
+  pub struct Tty(Option<libc::termios>);
+
+  impl Tty {
+    pub fn save() -> Tty {
+      // SAFETY: termios is plain data, filled in by tcgetattr.
+      unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
+          return Tty(None);
+        }
+        Tty(Some(t))
+      }
+    }
+
+    /// Puts them back after the session ended with `status`.
+    pub fn restore(&self, status: &std::process::ExitStatus) {
+      use std::io::Write;
+      use std::os::unix::process::ExitStatusExt;
+      let Some(t) = self.0 else {
+        return;
+      };
+      // SAFETY: plain calls on the standard descriptors.
+      unsafe {
+        // Only in the foreground: in the background, changing the
+        // terminal would stop the launcher (SIGTTOU), and the terminal
+        // is someone else's then.
+        if libc::tcgetpgrp(0) != libc::getpgrp() {
+          return;
+        }
+        if status.signal().is_some() && libc::isatty(1) == 1 {
+          let mut out = std::io::stdout().lock();
+          let _ = out.write_all(MODES_OFF.as_bytes());
+          let _ = out.flush();
+        }
+        libc::tcsetattr(0, libc::TCSANOW, &t);
+      }
+    }
+  }
 }
 
 #[cfg(windows)]
@@ -228,6 +285,17 @@ mod imp {
 
   pub fn code(status: &std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
+  }
+
+  /// The console puts itself back; nothing to keep.
+  pub struct Tty;
+
+  impl Tty {
+    pub fn save() -> Tty {
+      Tty
+    }
+
+    pub fn restore(&self, _status: &std::process::ExitStatus) {}
   }
 }
 

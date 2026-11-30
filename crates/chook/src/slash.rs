@@ -55,7 +55,8 @@ pub const KEYS: &[(&str, &str)] = &[
   (
     "Alt+1 … Alt+9",
     "watch helper 1 to 9; Alt+0, Esc on an empty box or /main go back to \
-     the main agent",
+     the main agent (in the full screen, Alt+1 … Alt+7 pick its tabs: \
+     watch helpers from the Agents tab, Alt+2)",
   ),
   ("Ctrl+C", "clear the box, or stop an answer"),
   (

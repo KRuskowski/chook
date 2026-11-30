@@ -188,6 +188,8 @@ struct Shared {
   approvals: Mutex<HashMap<u64, std::sync::mpsc::Sender<Answer>>>,
   next_approval: AtomicU64,
   status: Mutex<Status>,
+  /// What the session and its helpers cost so far.
+  costs: Mutex<Costs>,
   models: Arc<Models>,
   helpers: Option<Arc<Helpers>>,
   helpers_error: Option<String>,
@@ -236,6 +238,103 @@ struct Shared {
   /// The agent's mode and the user's editor while a turn runs.
   outside: Option<agent::Outside>,
   sandbox: p::SandboxReport,
+}
+
+impl Shared {
+  /// What the session's helpers cost so far, when one reported a cost.
+  fn helpers_cost(&self) -> Option<f64> {
+    self.costs.lock().expect("costs").totals().1
+  }
+
+  /// The stored status with what changes without the session's task:
+  /// whether a turn runs, the helpers at work and their cost.
+  fn status_now(&self) -> Status {
+    let mut status = self.status.lock().expect("status").clone();
+    status.busy = self.busy.load(Ordering::SeqCst);
+    if let Some(h) = &self.helpers {
+      status.helpers = h.busy();
+    }
+    status.helpers_cost = self.helpers_cost();
+    status
+  }
+
+  /// Puts the costs as they are now into the stored status and reports
+  /// it when that changed it (a helper's request or a summary ended
+  /// while the session's task is busy elsewhere).
+  fn publish_costs(&self) {
+    let changed = {
+      let mut stored = self.status.lock().expect("status");
+      let (own, helpers) = self.costs.lock().expect("costs").totals();
+      let changed =
+        stored.session_cost != own || stored.helpers_cost != helpers;
+      stored.session_cost = own;
+      stored.helpers_cost = helpers;
+      changed
+    };
+    if changed {
+      self
+        .sink
+        .emit(Event::StatusChanged(Box::new(self.status_now())));
+    }
+  }
+}
+
+/// What a session and its helpers cost, kept where both the session's
+/// task and the helpers' relay (another thread) reach it.
+#[derive(Debug, Default)]
+struct Costs {
+  /// The session's own requests: answers, summaries, embeddings.
+  own: Option<f64>,
+  /// Each helper's, by workspace.
+  helpers: HashMap<String, HelperCost>,
+}
+
+/// What one helper cost: its engines that ended (a resumed helper runs
+/// a new one), and the one that runs now.
+#[derive(Debug, Default, Clone, Copy)]
+struct HelperCost {
+  ended: f64,
+  running: f64,
+}
+
+impl Costs {
+  fn add(&mut self, dollars: f64) {
+    *self.own.get_or_insert(0.0) += dollars;
+  }
+
+  /// The session's own cost and its helpers' (none until a helper
+  /// reported one).
+  fn totals(&self) -> (Option<f64>, Option<f64>) {
+    let helpers = (!self.helpers.is_empty())
+      .then(|| self.helpers.values().map(|h| h.ended + h.running).sum());
+    (self.own, helpers)
+  }
+
+  /// Takes one of a helper's own events; true when its cost changed.
+  /// Its engine reports what it cost so far with each request; a new
+  /// engine (`session_started`) starts from nothing again.
+  fn helper_event(&mut self, workspace: &str, event: &Event) -> bool {
+    match event {
+      Event::SessionStarted { .. } => {
+        if let Some(h) = self.helpers.get_mut(workspace) {
+          h.ended += h.running;
+          h.running = 0.0;
+        }
+        false
+      }
+      Event::UsageUpdated(u) => {
+        let Some(own) = u.session_cost else {
+          return false;
+        };
+        let now = own + u.helpers_cost.unwrap_or(0.0);
+        let h = self.helpers.entry(workspace.to_string()).or_default();
+        let changed = h.running != now;
+        h.running = now;
+        changed
+      }
+      _ => false,
+    }
+  }
 }
 
 /// A handle to a running session. Cheap to clone; all clones talk to the
@@ -289,6 +388,7 @@ impl Engine {
       approvals: Mutex::new(HashMap::new()),
       next_approval: AtomicU64::new(1),
       status: Mutex::new(placeholder_status(&session)),
+      costs: Mutex::new(Costs::default()),
       models,
       helpers,
       helpers_error,
@@ -334,9 +434,9 @@ impl Engine {
       store,
       saver,
       save_warned: false,
-      session_cost: None,
       budget: Budget::default(),
       last: None,
+      turn: None,
       reported: None,
       archive: None,
       archive_warned: false,
@@ -421,12 +521,7 @@ impl Engine {
 
   /// The session as it is now; never waits for a turn.
   pub fn status(&self) -> Status {
-    let mut status = self.shared.status.lock().expect("status").clone();
-    status.busy = self.shared.busy.load(Ordering::SeqCst);
-    if let Some(h) = &self.shared.helpers {
-      status.helpers = h.busy();
-    }
-    status
+    self.shared.status_now()
   }
 
   /// How the engine is confined, for `initialize`.
@@ -1047,7 +1142,10 @@ impl Engine {
       stored.busy = true;
       stored.clone()
     };
-    self.shared.sink.emit(Event::StatusChanged(status));
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
     Some(mode)
   }
 
@@ -2210,7 +2308,7 @@ fn publish_tasks(shared: &Shared, tasks: &[p::TaskItem]) {
   shared.sink.emit(Event::TasksUpdated {
     tasks: tasks.to_vec(),
   });
-  shared.sink.emit(Event::StatusChanged(status));
+  shared.sink.emit(Event::StatusChanged(Box::new(status)));
 }
 
 fn plural(n: usize) -> &'static str {
@@ -2221,6 +2319,9 @@ fn plural(n: usize) -> &'static str {
 /// everything on to the client's sink.
 fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
   Arc::new(move |event: Event| {
+    // A helper's request ended: the session's total moves on with it,
+    // right after the helper's own event.
+    let mut costs_moved = None;
     if let Event::Helper {
       workspace, event, ..
     } = &event
@@ -2235,6 +2336,14 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
         list.push_back((**event).clone());
       }
       helper_approval(&shared, workspace, event);
+      let moved = shared
+        .costs
+        .lock()
+        .expect("costs")
+        .helper_event(workspace, event);
+      if moved {
+        costs_moved = Some(shared);
+      }
     }
     if let Event::HelperUpdate {
       name,
@@ -2248,6 +2357,9 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
       helper_hooks(&shared, name, workspace, *state, model.as_deref());
     }
     sink(event);
+    if let Some(shared) = costs_moved {
+      shared.publish_costs();
+    }
   })
 }
 
@@ -2397,7 +2509,9 @@ fn placeholder_status(session: &Session) -> Status {
     helpers: Vec::new(),
     budget: p::Budget::default(),
     session_cost: None,
+    helpers_cost: None,
     last: None,
+    turn: None,
     conversation: None,
     title: None,
     memory: None,
@@ -2502,12 +2616,13 @@ struct State {
   /// Writes the conversation in the background (see `store::Saver`).
   saver: Option<crate::store::Saver>,
   save_warned: bool,
-  /// What this session's answers cost, when the provider says.
-  session_cost: Option<f64>,
-  /// Spend and budget of the key from the last answer's headers.
+  /// Spend and budget of the key: the spend the provider reported at the
+  /// start of the last turn, with what the turn cost since.
   budget: Budget,
   /// Tokens and time of the last complete answer.
   last: Option<p::Usage>,
+  /// The running turn's requests so far (see [`Status::turn`]).
+  turn: Option<p::Usage>,
   /// The provider's count of the last request's prompt, with chook's
   /// estimate of it, to scale later estimates.
   reported: Option<ctx::Reported>,
@@ -2640,8 +2755,10 @@ impl State {
         spend: self.budget.spend,
         max: self.budget.max,
       },
-      session_cost: self.session_cost,
+      session_cost: self.own_cost(),
+      helpers_cost: self.shared.helpers_cost(),
       last: self.last.clone(),
+      turn: self.turn.clone(),
       conversation: self.conv.id.clone(),
       title: self.conv.title.clone(),
       memory: self.shared.memory.as_ref().map(|m| p::MemoryStatus {
@@ -2825,6 +2942,32 @@ impl State {
         reason: reason.into(),
       })
     };
+    // Each summary request is counted as it ends; the window is as full
+    // as before until the compaction is done.
+    let shared = Arc::clone(&self.shared);
+    let (context, turn) = (self.context_status(), self.turn.clone());
+    let budget = p::Budget {
+      spend: self.budget.spend,
+      max: self.budget.max,
+    };
+    let counted = move |request: &Turn| {
+      if let Some(c) = request.cost {
+        shared.costs.lock().expect("costs").add(c);
+      }
+      let (own, helpers) = shared.costs.lock().expect("costs").totals();
+      shared
+        .sink
+        .emit(Event::UsageUpdated(Box::new(p::UsageUpdate {
+          source: p::UsageSource::Compaction,
+          request: request.usage(),
+          turn: turn.clone(),
+          session_cost: own,
+          helpers_cost: helpers,
+          context: context.clone(),
+          budget: budget.clone(),
+        })));
+      shared.publish_costs();
+    };
     let job = compact::Job {
       reason,
       focus,
@@ -2841,6 +2984,7 @@ impl State {
         .map(|r| r.ratio())
         .unwrap_or(1.0),
       started: &started,
+      counted: Some(&counted),
     };
     let interrupt = Arc::clone(&self.shared.interrupt);
     let outcome =
@@ -2849,9 +2993,6 @@ impl State {
     let Some(o) = outcome else {
       return Ok(None);
     };
-    if let Some(cost) = o.usage.as_ref().and_then(|t| t.cost) {
-      *self.session_cost.get_or_insert(0.0) += cost;
-    }
     self.reported = None;
     self.save();
     self.history_index(false);
@@ -3065,44 +3206,102 @@ impl State {
       .as_ref()
       .is_some_and(|a| a.documents_on().is_some());
     self.shared.indexing.store(indexing, Ordering::SeqCst);
-    let status = self.status();
+    let mut status = self.status();
     let changed = {
       let mut stored = self.shared.status.lock().expect("status");
+      // The helpers' relay may have moved their cost on meanwhile; read
+      // under the lock, the newest one is stored last.
+      status.helpers_cost = self.shared.helpers_cost();
       let changed = *stored != status;
       *stored = status.clone();
       changed
     };
     if changed {
-      self.shared.sink.emit(Event::StatusChanged(status));
+      self
+        .shared
+        .sink
+        .emit(Event::StatusChanged(Box::new(status)));
     }
   }
 
-  /// Notes the cost and budget of an answer for the status.
-  fn account(&mut self, total: &Turn) {
-    if let Some(cost) = total.cost {
-      *self.session_cost.get_or_insert(0.0) += cost;
+  /// What the session's own requests cost so far.
+  fn own_cost(&self) -> Option<f64> {
+    self.shared.costs.lock().expect("costs").own
+  }
+
+  /// Adds dollars to what the session's own requests cost.
+  fn add_cost(&self, cost: Option<f64>) {
+    if let Some(c) = cost {
+      self.shared.costs.lock().expect("costs").add(c);
     }
-    // Embeddings a provider computed for meaning search (opt-in) count
-    // towards the session's cost when it says what they cost.
-    if let Some(cost) = self
+  }
+
+  /// Counts a request that ended: its cost goes to the session's, the
+  /// running turn (`turn`, its requests so far) and the key's budget
+  /// move on, and the clients hear of it at once (`usage_updated`, then
+  /// the status), not only when the turn is over.
+  fn count_request(
+    &mut self,
+    source: p::UsageSource,
+    request: &Turn,
+    turn: Option<&Turn>,
+  ) {
+    self.add_cost(request.cost);
+    self.add_cost(self.take_embedding_cost());
+    if let Some(t) = turn {
+      self.turn = Some(t.usage());
+      if let (Some(spend), Some(max)) = (t.budget.spend, t.budget.max) {
+        self.budget = Budget {
+          spend: Some(spend + t.cost.unwrap_or(0.0)),
+          max: Some(max),
+        };
+      }
+    }
+    self.emit_usage(source, request.usage());
+    self.publish_status();
+  }
+
+  /// Reports what the session used so far, after `request`.
+  fn emit_usage(&self, source: p::UsageSource, request: p::Usage) {
+    let update = p::UsageUpdate {
+      source,
+      request,
+      turn: self.turn.clone(),
+      session_cost: self.own_cost(),
+      helpers_cost: self.shared.helpers_cost(),
+      context: self.context_status(),
+      budget: p::Budget {
+        spend: self.budget.spend,
+        max: self.budget.max,
+      },
+    };
+    self.shared.sink.emit(Event::UsageUpdated(Box::new(update)));
+  }
+
+  /// What embeddings a provider computed for meaning search (opt-in)
+  /// cost since the last look, when it says.
+  fn take_embedding_cost(&self) -> Option<f64> {
+    self
       .shared
       .memory
       .as_ref()
       .and_then(|m| m.take_embedding_usage().cost)
-    {
-      *self.session_cost.get_or_insert(0.0) += cost;
+  }
+
+  /// Notes the last complete answer for the status, at the end of a
+  /// turn; its requests were counted as they ended
+  /// ([`State::count_request`]).
+  fn account(&mut self, total: &Turn) {
+    // Embeddings a provider computed for meaning search (opt-in) count
+    // towards the session's cost when it says what they cost.
+    if let Some(cost) = self.take_embedding_cost() {
+      self.add_cost(Some(cost));
       if let Some(spend) = &mut self.budget.spend {
         *spend += cost;
       }
     }
     if !total.interrupted {
       self.last = Some(total.usage());
-    }
-    if let (Some(spend), Some(max)) = (total.budget.spend, total.budget.max) {
-      self.budget = Budget {
-        spend: Some(spend + total.cost.unwrap_or(0.0)),
-        max: Some(max),
-      };
     }
   }
 
@@ -3187,6 +3386,7 @@ impl State {
       editor.live.begin_turn();
     }
     let saved = custom.as_ref().map(|c| self.enter_command(c));
+    self.turn = None;
     self.publish_status();
     let summary = match question {
       Some((text, files)) => {
@@ -3211,6 +3411,7 @@ impl State {
     }
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
+    self.turn = None;
     self.shared.sink.emit(Event::TurnFinished(summary));
     self.publish_status();
   }
@@ -3581,8 +3782,9 @@ impl State {
             first.elapsed = Duration::ZERO;
             match &mut total {
               Some(t) => t.add(&first),
-              None => total = Some(first),
+              None => total = Some(first.clone()),
             }
+            self.count_request(p::UsageSource::Answer, &first, total.as_ref());
           }
           Err(e) => break Err(e),
         }
@@ -3591,6 +3793,7 @@ impl State {
         Some(t) => t.add(&turn),
         None => total = Some(turn.clone()),
       }
+      self.count_request(p::UsageSource::Answer, &turn, total.as_ref());
       if !turn.searches.is_empty()
         && let Some(agent) = &self.session.agent
       {
@@ -5334,5 +5537,49 @@ mod tests {
     assert_eq!(preview("short", 10), "short");
     assert_eq!(preview("\nfirst\nsecond", 10), "first …");
     assert_eq!(preview("abcdefghijkl", 5), "abcde…");
+  }
+
+  fn spent(session_cost: f64) -> Event {
+    Event::UsageUpdated(Box::new(p::UsageUpdate {
+      source: p::UsageSource::Answer,
+      request: p::Usage::default(),
+      turn: None,
+      session_cost: Some(session_cost),
+      helpers_cost: None,
+      context: p::ContextStatus::default(),
+      budget: p::Budget::default(),
+    }))
+  }
+
+  fn started() -> Event {
+    Event::SessionStarted {
+      id: None,
+      title: None,
+      resumed: true,
+      messages: 4,
+      notes: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn helpers_cost_follows_each_request_and_survives_a_new_engine() {
+    let mut c = Costs::default();
+    assert_eq!(c.totals(), (None, None));
+    c.add(0.5);
+    // A helper's engine reports its running total with each request.
+    assert!(!c.helper_event("p-login", &started()));
+    assert!(c.helper_event("p-login", &spent(0.25)));
+    assert!(c.helper_event("p-login", &spent(0.75)));
+    assert!(!c.helper_event("p-login", &spent(0.75)));
+    assert!(c.helper_event("p-api", &spent(0.5)));
+    assert_eq!(c.totals(), (Some(0.5), Some(1.25)));
+    // Resumed, the helper runs a new engine, which counts from nothing:
+    // what the old one cost stays.
+    assert!(!c.helper_event("p-login", &started()));
+    assert!(c.helper_event("p-login", &spent(0.25)));
+    assert_eq!(c.totals(), (Some(0.5), Some(1.5)));
+    // Other events do not move it.
+    assert!(!c.helper_event("p-api", &Event::ToolsFinished));
+    assert_eq!(c.totals(), (Some(0.5), Some(1.5)));
   }
 }
