@@ -2617,3 +2617,188 @@ fn big_or_stale_workspaces_show_in_the_status_line() {
   assert!(app.sidebar_shown());
   assert_eq!(methods(&app.outbox()), ["workspaces/list"]);
 }
+
+fn working(app: &mut App) {
+  app.pump([event(
+    json!({"type": "status_changed", "model": "a", "provider": "p",
+           "mode": "ask", "tools": true, "busy": true, "helpers": []}),
+  )]);
+  assert!(app.model.busy());
+}
+
+fn sent_texts(out: &[Request]) -> Vec<String> {
+  out
+    .iter()
+    .filter(|r| r.method == "turn/send")
+    .map(|r| r.params["text"].as_str().unwrap_or_default().to_string())
+    .collect()
+}
+
+#[test]
+fn ctrl_n_in_the_list_of_commands_moves_and_starts_no_conversation() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  working(&mut app);
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  typed(&mut app, "/", &mut clip);
+  app.outbox();
+  assert!(app.model.slash_matches("/").len() > 3);
+  chord(&mut app, "ctrl+n", &mut clip);
+  chord(&mut app, "ctrl+n", &mut clip);
+  assert_eq!(app.slash_selected, 2);
+  chord(&mut app, "ctrl+p", &mut clip);
+  assert_eq!(app.slash_selected, 1);
+  app.input(&key(Key::Down), &mut clip);
+  assert_eq!(app.slash_selected, 2);
+  let out = app.outbox();
+  assert!(
+    !methods(&out).contains(&"session/new".to_string()),
+    "{out:?}"
+  );
+  assert!(
+    app.model.dialog.is_none(),
+    "no Keep working / Stop question"
+  );
+  assert_eq!(app.composer, "/");
+  // Esc closes the list and does not stop the turn.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(!app.slash_open());
+  assert!(!methods(&app.outbox()).contains(&"turn/cancel".to_string()));
+  // Without the list, Ctrl+N is a new conversation, which asks first
+  // while a turn runs.
+  app.composer.clear();
+  chord(&mut app, "ctrl+n", &mut clip);
+  assert!(matches!(
+    app.model.dialog,
+    Some(Dialog::ConfirmSwitch(None))
+  ));
+  assert!(!methods(&app.outbox()).contains(&"session/new".to_string()));
+}
+
+#[test]
+fn a_built_in_command_runs_in_the_app_and_never_goes_to_the_model() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  // `/usage` (and `/cost`): a note, nothing sent.
+  typed(&mut app, "/usage", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert!(sent_texts(&out).is_empty(), "{out:?}");
+  assert_eq!(app.composer, "");
+  // `/mo` and Enter: the chosen command, the model list.
+  typed(&mut app, "/mo", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  assert!(matches!(app.model.dialog, Some(Dialog::Models(_))));
+  app.input(&key(Key::Escape), &mut clip);
+  app.outbox();
+  // A command the app has no view for stays in the composer.
+  app.composer = "/compact".into();
+  app.slash_closed = Some("/compact".into());
+  app.send("/compact".into());
+  assert!(sent_texts(&app.outbox()).is_empty());
+  assert_eq!(app.composer, "/compact", "kept, to be put right");
+}
+
+#[test]
+fn up_and_down_go_through_what_was_sent_and_back_to_the_draft() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  for text in ["first", "second"] {
+    typed(&mut app, text, &mut clip);
+    app.input(&key(Key::Enter), &mut clip);
+  }
+  assert_eq!(sent_texts(&app.outbox()), ["first", "second"]);
+  typed(&mut app, "draft", &mut clip);
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "second");
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "first");
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "first", "the oldest stays");
+  app.input(&key(Key::Down), &mut clip);
+  assert_eq!(app.composer, "second");
+  app.input(&key(Key::Down), &mut clip);
+  assert_eq!(app.composer, "draft", "the text being typed comes back");
+  // A repeat is kept once.
+  app.composer.clear();
+  app.send("second".into());
+  assert_eq!(app.history.entries(), ["first", "second"]);
+}
+
+#[test]
+fn queued_messages_come_back_before_the_history() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  typed(&mut app, "older", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  working(&mut app);
+  typed(&mut app, "queued", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  let send = out.iter().find(|r| r.method == "turn/send").unwrap();
+  let chook_protocol::Id::Number(n) = send.id else {
+    unreachable!()
+  };
+  app.pump([
+    event(json!({"type": "message_queued", "id": 7, "position": 0,
+                 "text": "queued"})),
+    line(json!({"jsonrpc": "2.0", "id": n,
+                "result": {"queued": true, "id": 7, "position": 0}})),
+  ]);
+  app.outbox();
+  // Up on the empty composer: the queued message first.
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(methods(&app.outbox()), ["turn/withdraw"]);
+  assert!(!app.history.browsing());
+}
+
+#[test]
+fn the_list_of_commands_takes_up_and_down_before_the_history() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  app.history = History::from(&["/model", "hello"]);
+  typed(&mut app, "/", &mut clip);
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "/", "the list moved, not the history");
+  assert!(app.slash_selected > 0);
+  // A command from the history shows no list: Up goes on.
+  app.composer.clear();
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "hello");
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "/model");
+  assert!(!app.slash_open());
+}
+
+#[test]
+fn the_history_file_is_the_terminal_chats() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("history.txt");
+  // Written by the terminal chat: its header, line breaks as `\n`.
+  std::fs::write(&path, "#V2\nfrom the terminal\ntwo\\nlines\n").unwrap();
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  app.history = History::load(Some(path.clone()));
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "two\nlines");
+  app.composer.clear();
+  app.history.reset();
+  app.send("from the app\nwith a break".into());
+  // Not kept: a leading space (as in the terminal), a repeat.
+  app.send(" secret".into());
+  app.send("from the app\nwith a break".into());
+  assert_eq!(
+    std::fs::read_to_string(&path).unwrap(),
+    "#V2\nfrom the terminal\ntwo\\nlines\nfrom the app\\nwith a break\n"
+  );
+  let again = History::load(Some(path));
+  assert_eq!(
+    again.entries().last().unwrap(),
+    "from the app\nwith a break"
+  );
+}

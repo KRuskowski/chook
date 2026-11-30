@@ -174,7 +174,7 @@ stale_days = 14
 | `/answer NAME TEXT` | Answer a helper's open question yourself (see [Questions, reports and the team board](#questions-reports-and-the-team-board)). |
 | `/board [KIND\|WORDS\|keep ID…]` | The team board: all entries, one kind (`decision`, `interface`, `claim`, `question`, `note`), a search, or keep entries as project notes. |
 
-The helper panel under the status line has a row for each helper of the session: its state, what it does right now, its tokens, cost and time. Alt+1 to Alt+9 (or Alt+↓ and Enter in the panel) open a helper's view, where you watch it work and talk to it; Alt+0 or Esc go back to your conversation. [tui.md](tui.md) has all the keys. That a helper finished is still printed in the conversation, before your next prompt. On a terminal too small for the panel (under 10 rows), a helper's line moves in the conversation while chook is busy, as before.
+The helper panel under the status line has a row for each helper of the session: its state, what it does right now, its tokens, cost and time (the tokens and cost move on after each of its requests). What the helpers cost is added to the session's cost on the status line. Alt+1 to Alt+9 (or Alt+↓ and Enter in the panel) open a helper's view, where you watch it work and talk to it; Alt+0 or Esc go back to your conversation. [tui.md](tui.md) has all the keys. That a helper finished is still printed in the conversation, before your next prompt. On a terminal too small for the panel (under 10 rows), a helper's line moves in the conversation while chook is busy, as before.
 
 ### When a helper asks
 

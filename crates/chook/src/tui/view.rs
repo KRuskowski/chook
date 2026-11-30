@@ -5,6 +5,7 @@ use anstyle::Style;
 
 use super::history::History;
 use super::input::Input;
+use super::menu::Menu;
 use super::picker::Picker;
 use crate::models::Tier;
 use crate::theme;
@@ -18,6 +19,8 @@ const PROMPT_W: usize = 2;
 const MAX_TEXT_ROWS: usize = 10;
 /// Most completion candidates listed under the box.
 const MAX_CANDIDATES: usize = 6;
+/// Most rows of the list of commands (or values) under the box.
+const MAX_MENU: usize = 8;
 /// Most picker rows.
 const MAX_ITEMS: usize = 10;
 
@@ -218,8 +221,19 @@ pub fn input(
     c.candidates.len().min(MAX_CANDIDATES)
       + usize::from(c.candidates.len() > MAX_CANDIDATES)
   });
+  // The list under the box, as tall as the room allows (with a row
+  // for its hint): at least the box's own row and a row to spare stay.
+  let menu_room = look.rows.saturating_sub(5 + chip_count).min(MAX_MENU + 1);
+  let menu = input
+    .menu
+    .as_ref()
+    .map(|m| menu_rows(look, m, menu_room))
+    .unwrap_or_default();
   // Borders, status line, chips, and a row to spare.
-  let room = look.rows.saturating_sub(4 + candidates + chip_count).max(1);
+  let room = look
+    .rows
+    .saturating_sub(4 + candidates + menu.len() + chip_count)
+    .max(1);
   let visible = rows.len().min(MAX_TEXT_ROWS).min(room);
   let top = cur_row
     .saturating_sub(visible - 1)
@@ -284,11 +298,117 @@ pub fn input(
       ));
     }
   }
+  lines.extend(menu);
   lines.extend(status_line);
   View {
     lines,
     cursor: Some(cursor),
   }
+}
+
+/// The list under the box: a row per command (`› /model  [name]
+/// [effort]  switch the model …`) or value, the chosen one highlighted,
+/// at most `room` rows with the hint line under them (how to choose,
+/// and `/help NAME for details`).
+pub fn menu_rows(look: &Look, menu: &Menu, room: usize) -> Vec<String> {
+  let t = theme::current();
+  let width = look.columns.saturating_sub(4);
+  if room < 2 {
+    return Vec::new();
+  }
+  let mut lines = Vec::new();
+  if menu.entries.is_empty() {
+    let note = menu.note.as_deref().unwrap_or("nothing fits");
+    let note = truncate(&format!("  {note}"), width);
+    lines.push(format!("  {}", look.paint(t.dim, &note)));
+    return lines;
+  }
+  let shown = (room - 1).min(menu.entries.len());
+  let top = menu
+    .selected
+    .saturating_sub(shown - 1)
+    .min(menu.entries.len() - shown);
+  let window = &menu.entries[top..top + shown];
+  let label_w = window
+    .iter()
+    .map(|e| wrap::width(&e.label))
+    .max()
+    .unwrap_or(0)
+    .min(width / 3);
+  let args_w = window
+    .iter()
+    .map(|e| wrap::width(&e.args))
+    .max()
+    .unwrap_or(0)
+    .min(width / 4);
+  let dots = window.iter().any(|e| e.current);
+  let pad =
+    |text: &str, w: usize| " ".repeat(w.saturating_sub(wrap::width(text)));
+  for (i, e) in window.iter().enumerate() {
+    let selected = top + i == menu.selected;
+    let mut row = Row {
+      background: if selected { t.ui.selection } else { None },
+      ..Row::default()
+    };
+    if selected {
+      row.push(t.heading, "› ");
+    } else {
+      row.push(Style::new(), "  ");
+    }
+    if e.current {
+      row.push(t.ui.current, "● ");
+    } else if dots {
+      row.push(Style::new(), "  ");
+    }
+    let label = truncate(&e.label, label_w.max(1));
+    let style = if selected {
+      Style::new().bold()
+    } else {
+      Style::new()
+    };
+    row.push(style, label.clone());
+    row.push(Style::new(), format!("{}  ", pad(&label, label_w)));
+    if args_w > 0 {
+      let args = truncate(&e.args, args_w);
+      row.push(t.inline_code, args.clone());
+      row.push(Style::new(), format!("{}  ", pad(&args, args_w)));
+    }
+    // The about is cut so that `(after this turn)` always shows.
+    let marker = if e.after_turn {
+      "  (after this turn)"
+    } else {
+      ""
+    };
+    let used: usize = row.segments.iter().map(|(_, t)| wrap::width(t)).sum();
+    let room = width.saturating_sub(used + wrap::width(marker));
+    if room > 0 {
+      row.push(t.dim, truncate(&e.about, room));
+    }
+    row.push(t.dim, marker);
+    lines.push(format!("  {}", look.segments(&row, width)));
+  }
+  let mut hint = String::new();
+  if menu.entries.len() > shown {
+    hint.push_str(&format!("{}/{} · ", menu.selected + 1, menu.entries.len()));
+  }
+  let enter = match menu.entries.get(menu.selected) {
+    Some(e) if e.runs => "run",
+    _ => "choose",
+  };
+  let details = menu
+    .help_name()
+    .map(|name| format!(" · /help {name} for details"))
+    .unwrap_or_default();
+  let keys = format!("↑↓ choose · Tab complete · Enter {enter} · Esc close");
+  let full = format!("  {hint}{keys}{details}");
+  // Narrow: the keys short, so that the help hint still fits.
+  let hint = if wrap::width(&full) <= width {
+    full
+  } else {
+    truncate(&format!("  {hint}↑↓ Tab Enter Esc{details}"), width)
+  };
+  lines.push(format!("  {}", look.paint(t.dim, &hint)));
+  lines
 }
 
 /// What waits for the model above the box, dim: a row per queued message
@@ -922,5 +1042,87 @@ mod tests {
     let mut p = Picker::new("Select a model", "models", None);
     let v = super::picker(&look(40), &mut p, 0, None);
     assert!(v.lines[2].contains("◜ loading models…"), "{:?}", v.lines);
+  }
+
+  #[test]
+  fn the_list_sits_under_the_box_with_its_hint() {
+    use crate::tui::menu::{Entry, Menu};
+    let entry = |label: &str, args: &str, about: &str| Entry {
+      insert: label.into(),
+      label: label.into(),
+      args: args.into(),
+      about: about.into(),
+      runs: true,
+      ..Entry::default()
+    };
+    let mut input = Input::new("/mo");
+    input.menu = Some(Menu {
+      names: true,
+      entries: vec![
+        entry("/model", "[name] [effort]", "switch the model"),
+        Entry {
+          after_turn: true,
+          ..entry("/models", "", "list the models")
+        },
+      ],
+      ..Menu::default()
+    });
+    let v = super::input(
+      &look(70),
+      &mut input,
+      &History::default(),
+      Some("  status".into()),
+      None,
+      &[],
+    );
+    let plain: Vec<String> =
+      v.lines.iter().map(|l| crate::wrap::strip_ansi(l)).collect();
+    assert!(plain[1].contains("> /mo"), "{plain:#?}");
+    assert_eq!(
+      plain[3].trim_end(),
+      "  › /model   [name] [effort]  switch the model"
+    );
+    assert_eq!(
+      plain[4].trim_end(),
+      "    /models                   list the models  (after this turn)"
+    );
+    assert_eq!(
+      plain[5].trim_end(),
+      "    ↑↓ Tab Enter Esc · /help model for details"
+    );
+    let wide = super::input(
+      &look(100),
+      &mut input,
+      &History::default(),
+      None,
+      None,
+      &[],
+    );
+    let hint = crate::wrap::strip_ansi(&wide.lines[5]);
+    assert_eq!(
+      hint.trim_end(),
+      "    ↑↓ choose · Tab complete · Enter run · Esc close · /help model \
+       for details"
+    );
+    assert_eq!(plain[6], "  status");
+    assert_eq!(v.cursor.unwrap().0, 1, "the cursor stays in the box");
+    assert_layout(&v, 70);
+    // Many rows: a window around the chosen one, counted in the hint.
+    let mut m = input.menu.clone().unwrap();
+    m.entries = (0..20).map(|i| entry(&format!("/c{i}"), "", "")).collect();
+    m.selected = 15;
+    let rows = menu_rows(&look(70), &m, 9);
+    assert_eq!(rows.len(), 9);
+    let rows: Vec<String> =
+      rows.iter().map(|l| crate::wrap::strip_ansi(l)).collect();
+    assert!(rows[7].contains("› /c15"), "{rows:#?}");
+    assert!(rows[8].contains("16/20 ·"), "{rows:#?}");
+    // A list still loading says so.
+    let loading = Menu {
+      note: Some("loading models…".into()),
+      ..Menu::default()
+    };
+    let rows = menu_rows(&look(70), &loading, 9);
+    assert!(crate::wrap::strip_ansi(&rows[0]).contains("loading models…"));
   }
 }

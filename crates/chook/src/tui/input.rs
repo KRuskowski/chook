@@ -3,6 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::history::History;
+use super::menu::{Menu, Suggest};
 use super::textbox::TextBox;
 
 /// What the caller has to do after a key.
@@ -72,6 +73,14 @@ pub struct Input {
   pub busy: bool,
   /// Messages queued while the model works.
   pub queued: usize,
+  /// The list of commands or values under the box while a slash
+  /// command is typed (see [`super::menu`]).
+  pub menu: Option<Menu>,
+  /// The text and busy state the list was made for.
+  menu_for: Option<(String, bool)>,
+  /// Esc closed the list for this text; it opens again once the text
+  /// changes.
+  menu_closed: Option<String>,
 }
 
 /// True unless the text opens a `"""` block that is not closed yet.
@@ -105,9 +114,142 @@ impl Input {
     self.text.insert(text);
   }
 
-  /// Handles a key. `complete` lists completions; `sendable` tells
-  /// whether Enter sends (false inside an open `"""` block).
+  /// Makes the list under the box fit the text (asking `suggest` when
+  /// the text changed, or the list was still loading). There is a list
+  /// only with the cursor at the end of the text, and not while Tab
+  /// cycles through completions or the history is searched.
+  pub fn sync_menu(&mut self, suggest: Suggest) {
+    let text = self.text.text();
+    if self.search.is_some()
+      || self.completion.is_some()
+      || self.text.cursor() != text.len()
+      || self.menu_closed.as_deref() == Some(text)
+    {
+      self.menu = None;
+      self.menu_for = None;
+      return;
+    }
+    self.menu_closed = None;
+    let now = (text.to_string(), self.busy);
+    let loading = self.menu.as_ref().is_some_and(|m| m.loading);
+    if self.menu_for.as_ref() == Some(&now) && !loading {
+      return;
+    }
+    let old = self.menu.take();
+    let same_text = self.menu_for.as_ref().is_some_and(|f| f.0 == now.0);
+    let mut menu = suggest(text, self.busy)
+      .filter(|m| !m.entries.is_empty() || m.note.is_some());
+    // The same text again (the list arrived, the turn ended): the row
+    // chosen stays chosen.
+    if let (Some(m), Some(old)) = (&mut menu, old)
+      && same_text
+      && let Some(label) = old.entries.get(old.selected).map(|e| &e.label)
+      && let Some(i) = m.entries.iter().position(|e| &e.label == label)
+    {
+      m.selected = i;
+      m.moved = old.moved;
+    }
+    self.menu = menu;
+    self.menu_for = Some(now);
+  }
+
+  /// Handles a key. `complete` lists completions, `suggest` the list
+  /// under the box; `sendable` tells whether Enter sends (false inside
+  /// an open `"""` block).
   pub fn key(
+    &mut self,
+    key: KeyEvent,
+    history: &mut History,
+    complete: Complete,
+    suggest: Suggest,
+    sendable: Sendable,
+  ) -> Action {
+    self.sync_menu(suggest);
+    let action = match self.menu_key(key) {
+      Some(action) => action,
+      None => self.edit_key(key, history, complete, sendable),
+    };
+    self.sync_menu(suggest);
+    action
+  }
+
+  /// The keys of the list under the box; None for keys it leaves to
+  /// the box. ↑↓ (and Ctrl+P, Ctrl+N, Shift+Tab) choose, Tab puts the
+  /// choice in, Enter runs it (or puts it in when more has to follow),
+  /// Esc closes the list.
+  fn menu_key(&mut self, key: KeyEvent) -> Option<Action> {
+    let menu = self.menu.as_mut()?;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = key.modifiers.is_empty();
+    let shift = key.modifiers == KeyModifiers::SHIFT;
+    match key.code {
+      KeyCode::Esc if plain => {
+        self.menu_closed = Some(self.text.text().to_string());
+        self.menu = None;
+        Some(Action::None)
+      }
+      _ if menu.entries.is_empty() => None,
+      KeyCode::Down if plain => {
+        menu.step(1);
+        Some(Action::None)
+      }
+      KeyCode::Char('n') if ctrl => {
+        menu.step(1);
+        Some(Action::None)
+      }
+      KeyCode::Up if plain => {
+        menu.step(-1);
+        Some(Action::None)
+      }
+      KeyCode::Char('p') if ctrl => {
+        menu.step(-1);
+        Some(Action::None)
+      }
+      KeyCode::BackTab => {
+        menu.step(-1);
+        Some(Action::None)
+      }
+      KeyCode::Tab if shift => {
+        menu.step(-1);
+        Some(Action::None)
+      }
+      KeyCode::Tab if plain => {
+        self.take_menu_entry();
+        Some(Action::None)
+      }
+      KeyCode::Enter if plain => {
+        let typed = &self.text.text()[menu.start..];
+        if !menu.enter_takes(typed) {
+          return None;
+        }
+        let runs = menu.entries[menu.selected].runs;
+        self.take_menu_entry();
+        if !runs {
+          return Some(Action::None);
+        }
+        let line = self.text.text().trim_end().to_string();
+        self.text.set("");
+        Some(Action::Submit(line))
+      }
+      _ => None,
+    }
+  }
+
+  /// Puts the selected row of the list into the text.
+  fn take_menu_entry(&mut self) {
+    let Some(menu) = self.menu.take() else {
+      return;
+    };
+    let Some(entry) = menu.entries.get(menu.selected) else {
+      return;
+    };
+    let end = self.text.text().len();
+    self.text.replace(menu.start..end, &entry.insert);
+    self.menu_for = None;
+  }
+
+  /// The keys of the box itself.
+  fn edit_key(
     &mut self,
     key: KeyEvent,
     history: &mut History,
@@ -253,12 +395,14 @@ impl Input {
   }
 
   /// Up: the row above, or the previous history entry on the first row.
+  /// A command from the history shows no list: Up goes on through it.
   fn up(&mut self, history: &mut History) {
     if !self.text.up(self.width)
       && let Some(entry) = history.prev(self.text.text())
     {
       let entry = entry.to_string();
       self.text.set(&entry);
+      self.menu_closed = Some(entry);
     }
   }
 
@@ -267,6 +411,7 @@ impl Input {
       && let Some(entry) = history.next()
     {
       self.text.set(&entry);
+      self.menu_closed = Some(entry);
     }
   }
 
@@ -383,6 +528,7 @@ fn common_prefix(words: &[String]) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::tui::menu::{Entry, no_menu};
 
   fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -410,6 +556,51 @@ mod tests {
     true
   }
 
+  fn entry(label: &str, insert: &str, runs: bool) -> Entry {
+    Entry {
+      label: label.into(),
+      insert: insert.into(),
+      runs,
+      ..Entry::default()
+    }
+  }
+
+  /// A small stand-in for the chat's list: three commands, and models
+  /// after `/model `.
+  fn slash(text: &str, busy: bool) -> Option<Menu> {
+    if let Some(typed) = text.strip_prefix("/model ") {
+      let entries: Vec<Entry> = ["gemini-pro", "gpt-oss"]
+        .iter()
+        .filter(|m| m.starts_with(typed))
+        .map(|m| entry(m, m, true))
+        .collect();
+      return Some(Menu {
+        start: "/model ".len(),
+        entries,
+        command: Some("model".into()),
+        ..Menu::default()
+      });
+    }
+    if !text.starts_with('/') || text.contains(' ') {
+      return None;
+    }
+    let names = [("/model", true), ("/help", true), ("/rename", false)];
+    let entries = names
+      .iter()
+      .filter(|(n, _)| n.starts_with(text))
+      .map(|(n, runs)| Entry {
+        after_turn: busy && *n != "/help",
+        ..entry(n, &format!("{n} "), *runs)
+      })
+      .collect();
+    Some(Menu {
+      entries,
+      names: true,
+      exact: names.iter().any(|(n, _)| *n == text),
+      ..Menu::default()
+    })
+  }
+
   fn blocks(text: &str) -> bool {
     !text.starts_with("\"\"\"") || text.len() > 3 && text.ends_with("\"\"\"")
   }
@@ -428,7 +619,32 @@ mod tests {
     }
 
     fn press(&mut self, k: KeyEvent) -> Action {
-      self.input.key(k, &mut self.history, &commands, blocks)
+      self
+        .input
+        .key(k, &mut self.history, &commands, &no_menu, blocks)
+    }
+
+    /// With the list under the box.
+    fn with_menu(&mut self, k: KeyEvent) -> Action {
+      self
+        .input
+        .key(k, &mut self.history, &commands, &slash, blocks)
+    }
+
+    fn typed_menu(&mut self, text: &str) {
+      for c in text.chars() {
+        assert_eq!(self.with_menu(key(KeyCode::Char(c))), Action::None);
+      }
+    }
+
+    fn rows(&self) -> Vec<String> {
+      let m = self.input.menu.as_ref().expect("a list");
+      m.entries.iter().map(|e| e.label.clone()).collect()
+    }
+
+    fn chosen(&self) -> String {
+      let m = self.input.menu.as_ref().expect("a list");
+      m.entries[m.selected].label.clone()
     }
 
     fn typed(&mut self, text: &str) {
@@ -578,7 +794,7 @@ mod tests {
     let mut input = Input::new("hello");
     let mut h = History::default();
     let tab = key(KeyCode::Tab);
-    input.key(tab, &mut h, &no_completion, always);
+    input.key(tab, &mut h, &no_completion, &no_menu, always);
     assert_eq!(input.hint.as_deref(), Some("nothing to complete"));
   }
 
@@ -628,5 +844,113 @@ mod tests {
     idle.input.queued = 1;
     assert_eq!(idle.press(key(KeyCode::Esc)), Action::None);
     assert_eq!(idle.press(key(KeyCode::Up)), Action::None);
+  }
+
+  #[test]
+  fn slash_opens_the_list_and_typing_filters_it() {
+    let mut b = Box::new(&[]);
+    b.typed_menu("/");
+    assert_eq!(b.rows(), ["/model", "/help", "/rename"]);
+    b.typed_menu("he");
+    assert_eq!(b.rows(), ["/help"]);
+    // No list for a message, nor with the cursor before the end.
+    b.with_menu(ctrl('u'));
+    b.typed_menu("hello");
+    assert!(b.input.menu.is_none());
+    b.with_menu(ctrl('u'));
+    b.typed_menu("/mo");
+    b.with_menu(key(KeyCode::Left));
+    assert!(b.input.menu.is_none());
+  }
+
+  #[test]
+  fn arrows_and_ctrl_n_p_move_in_the_list() {
+    let mut b = Box::new(&["older"]);
+    b.typed_menu("/");
+    b.with_menu(key(KeyCode::Down));
+    assert_eq!(b.chosen(), "/help");
+    b.with_menu(ctrl('n'));
+    assert_eq!(b.chosen(), "/rename");
+    b.with_menu(ctrl('n'));
+    assert_eq!(b.chosen(), "/model", "round again");
+    b.with_menu(ctrl('p'));
+    assert_eq!(b.chosen(), "/rename");
+    b.with_menu(key(KeyCode::Up));
+    assert_eq!(b.chosen(), "/help");
+    let back = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(b.with_menu(back), Action::None, "not the next mode");
+    assert_eq!(b.chosen(), "/model");
+    assert_eq!(b.text(), "/", "the history stays out of it");
+  }
+
+  #[test]
+  fn tab_puts_the_command_in_and_the_list_turns_to_its_values() {
+    let mut b = Box::new(&[]);
+    b.typed_menu("/mo");
+    assert_eq!(b.with_menu(key(KeyCode::Tab)), Action::None);
+    assert_eq!(b.text(), "/model ");
+    assert_eq!(b.rows(), ["gemini-pro", "gpt-oss"]);
+    b.typed_menu("gp");
+    b.with_menu(key(KeyCode::Tab));
+    assert_eq!(b.text(), "/model gpt-oss");
+  }
+
+  #[test]
+  fn enter_runs_or_completes() {
+    let mut b = Box::new(&[]);
+    // A command without required arguments runs.
+    b.typed_menu("/he");
+    assert_eq!(
+      b.with_menu(key(KeyCode::Enter)),
+      Action::Submit("/help".into())
+    );
+    assert_eq!(b.text(), "");
+    // One that needs an argument is put in for it.
+    b.typed_menu("/re");
+    assert_eq!(b.with_menu(key(KeyCode::Enter)), Action::None);
+    assert_eq!(b.text(), "/rename ");
+    b.with_menu(ctrl('u'));
+    // `/model ` with Enter is `/model`: its own list.
+    b.typed_menu("/model ");
+    assert_eq!(
+      b.with_menu(key(KeyCode::Enter)),
+      Action::Submit("/model ".into())
+    );
+    // A value chosen with the keys runs with the command.
+    b.typed_menu("/model ");
+    b.with_menu(key(KeyCode::Down));
+    assert_eq!(
+      b.with_menu(key(KeyCode::Enter)),
+      Action::Submit("/model gpt-oss".into())
+    );
+    // A whole name typed: sent as typed.
+    b.typed_menu("/model");
+    assert_eq!(
+      b.with_menu(key(KeyCode::Enter)),
+      Action::Submit("/model".into())
+    );
+  }
+
+  #[test]
+  fn esc_closes_the_list_until_the_text_changes() {
+    let mut b = Box::new(&[]);
+    b.input.busy = true;
+    b.typed_menu("/mo");
+    assert_eq!(b.with_menu(key(KeyCode::Esc)), Action::None, "not Stop");
+    assert!(b.input.menu.is_none());
+    assert_eq!(b.text(), "/mo");
+    b.typed_menu("d");
+    assert_eq!(b.rows(), ["/model"]);
+    assert!(b.input.menu.as_ref().unwrap().entries[0].after_turn);
+  }
+
+  #[test]
+  fn a_command_from_the_history_shows_no_list() {
+    let mut b = Box::new(&["/model", "/help"]);
+    b.with_menu(key(KeyCode::Up));
+    assert_eq!(b.text(), "/help");
+    assert!(b.input.menu.is_none());
+    b.with_menu(key(KeyCode::Up));
+    assert_eq!(b.text(), "/model", "Up goes on through the history");
   }
 }

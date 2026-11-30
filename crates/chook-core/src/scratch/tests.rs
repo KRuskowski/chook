@@ -306,6 +306,35 @@ fn atomic_write_replaces_and_leaves_nothing_behind() {
   assert!(atomic_write(&b.path().join("missing/x"), b"x").is_err());
 }
 
+/// Windows: another program that has the file open without sharing its
+/// deletion (a virus scanner or the search indexer looking at the new
+/// file, a backup) only delays the replacement; it never fails it.
+#[cfg(windows)]
+#[test]
+fn a_program_holding_the_file_only_delays_its_replacement() {
+  use std::os::windows::fs::OpenOptionsExt;
+  let b = base();
+  let path = b.path().join("conv.json");
+  atomic_write(&path, b"one").unwrap();
+  // FILE_SHARE_READ only: a rename over the file fails while it is open.
+  let held = OpenOptions::new()
+    .read(true)
+    .share_mode(0x1)
+    .open(&path)
+    .unwrap();
+  assert!(fs::rename(&path, b.path().join("other.json")).is_err());
+  let started = std::time::Instant::now();
+  let release = std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held);
+  });
+  atomic_write(&path, b"two").unwrap();
+  release.join().unwrap();
+  assert!(started.elapsed() >= Duration::from_millis(250));
+  assert_eq!(fs::read(&path).unwrap(), b"two");
+  assert_eq!(fs::read_dir(b.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn only_durable_writes_are_flushed() {
   let b = base();

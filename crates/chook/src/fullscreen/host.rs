@@ -737,7 +737,7 @@ impl Host {
     if let Some(t) = st.title.as_deref().filter(|t| !t.is_empty()) {
       first.push_str(&format!(" · \"{t}\""));
     }
-    if let Some(c) = st.session_cost {
+    if let Some(c) = crate::chat::total_cost(st.session_cost, st.helpers_cost) {
       first.push_str(&format!(" · ${c:.4}"));
     }
     let helpers = self.ui.panels.data.helpers.len();
