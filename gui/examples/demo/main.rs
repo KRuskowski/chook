@@ -84,102 +84,62 @@ fn main() -> anyhow::Result<()> {
 
 /// What happens, and how long each moment stays on screen.
 fn story(d: &mut Director) {
-  use chook_gui::model::Tab;
-  use chook_protocol::HelperState;
+  use chook_gui::model::Dialog;
 
   // The start screen; the project is one of the recent folders.
-  d.wait(0.8);
+  d.wait(1.0);
   d.click("recent:0");
   d.until("chook to start", |a| a.model.ready());
   // The splash: the chick hops in, a chicken fact, the sandbox.
   d.wait(1.0);
 
-  // A question: Send turns into Stop, the chick pecks, a change asks
-  // first in a card right in the conversation, its keys as keycaps.
-  d.type_text("Why does `eggs_today` say 0 for Henrietta?");
-  d.wait(0.2);
+  // A job of several steps: the task list, a change that asks first in
+  // a card right in the conversation, the tests running live.
+  d.type_text("Henrietta shows 0 eggs. Fix and test it");
   d.key("enter", None);
   d.until("the approval", |a| a.model.approval().is_some());
   d.wait(1.2);
   d.click("approve:y");
   d.until("the answer", |a| !a.model.busy());
-  d.wait(0.6);
+  d.wait(1.4);
 
-  // A helper: the sidebar comes out with it, its state pulsing.
-  d.type_text("hatch a helper for docs");
-  d.key("enter", None);
-  d.until("the helper", |a| !a.model.helpers.is_empty());
+  // The model picker on the status line: a search narrows it down to a
+  // family.
+  d.close_toasts();
+  d.click("status:model");
+  d.until(
+    "the models",
+    |a| matches!(&a.model.dialog, Some(Dialog::Models(p)) if !p.loading),
+  );
   d.wait(1.0);
-  // A click on its entry: its own view, live.
-  d.click("side:1");
-  d.until("the helper's work", |a| {
-    a.model.helpers[0].state == HelperState::Done
-  });
-  d.wait(0.4);
-  d.click("helper:merge");
-  d.until("the merge question", |a| a.model.approval().is_some());
-  d.wait(0.5);
-  d.click("diff:toggle");
-  d.wait(0.6);
-  d.key("y", Some("Y"));
-  d.until("the merge", |a| {
-    a.model.helpers[0].state == HelperState::Merged
-  });
-  d.wait(0.5);
-  // A workspace of an earlier session, from the sidebar.
-  d.until("the workspaces", |a| a.model.targets().len() > 3);
-  let feeder = d
-    .app
-    .model
-    .targets()
-    .iter()
-    .position(|t| matches!(t, Tab::Workspace(n) if n == "coop-feeder"));
-  d.click(&format!("side:{}", feeder.expect("the feeder workspace")));
-  d.until("its files", |a| {
-    a.model
-      .shown_workspace()
-      .is_some_and(|w| !w.repos[0].files.is_empty())
-  });
-  d.wait(1.1);
-  d.key("ctrl+1", Some("Ctrl+1"));
-  d.wait(0.4);
-
-  // A second session in a tab: another folder, its own engine.
-  d.key("ctrl+t", Some("Ctrl+T"));
-  d.wait(0.8);
-  d.click("recent:1");
-  d.until("the second session", |a| a.model.ready());
-  d.wait(0.6);
-  d.type_text("fix eggs_today here too");
-  d.key("enter", None);
-  // Back to the first tab: the question arrives in the other one.
-  d.key("ctrl+tab", Some("Ctrl+Tab"));
-  d.until("the question in the other tab", |a| {
-    a.tabs().iter().any(|t| t.waiting)
-  });
-  d.wait(1.2);
-  let show = d
-    .app
-    .toasts
-    .toasts()
-    .iter()
-    .find_map(|t| t.action.as_ref().map(|a| a.1.clone()))
-    .expect("the toast's button");
-  d.click(&show);
-  d.wait(0.6);
-  d.key("y", Some("Y"));
-  d.wait(0.8);
-  // Closing a tab at work asks first; its engine then stops.
-  d.key("ctrl+w", Some("Ctrl+W"));
-  d.wait(0.9);
-  d.key("enter", Some("Enter"));
-  d.wait(0.5);
-
-  // A parting chicken fact.
-  d.type_text("one more chicken fact?");
-  d.key("enter", None);
-  d.until("the fact", |a| !a.model.busy());
+  d.type_text("llama");
   d.wait(1.6);
+  d.key("escape", Some("Esc"));
+  d.wait(0.4);
+
+  // The sandbox popover: what holds the assistant's commands in.
+  d.click("status:sandbox");
+  d.until("the sandbox", |a| {
+    matches!(&a.model.dialog, Some(Dialog::Sandbox(_)))
+  });
+  d.wait(3.2);
+  d.key("escape", Some("Esc"));
+  d.wait(0.4);
+
+  // The larger editor: Markdown in colour, in Fira Code.
+  d.key("ctrl+g", Some("Ctrl+G"));
+  d.wait(0.6);
+  d.type_text("# Next for the coop");
+  d.key("enter", None);
+  d.key("enter", None);
+  d.type_text("- count **duck** eggs too");
+  d.key("enter", None);
+  d.type_text("- `eggs_today` per *week*");
+  d.wait(1.6);
+  d.key("ctrl+p", Some("Ctrl+P"));
+  d.wait(2.0);
+  d.key("escape", Some("Esc"));
+  d.wait(1.0);
 }
 
 /// Plays the story: the app, the scripted engine, the clock and the
@@ -264,9 +224,7 @@ impl Director {
         .session_started(id, &chook_gui::projects::Launch::folder(&shown));
       quiet(&mut self.app);
       let root = shown.to_string_lossy().into_owned();
-      // The second session's answers come quicker: the film is short.
-      let pace = if self.engines.is_empty() { 1.0 } else { 0.35 };
-      self.engines.insert(id, Engine::at(&root, pace));
+      self.engines.insert(id, Engine::at(&root, 1.0));
     }
     for (id, _) in self.app.take_closed() {
       self.engines.remove(&id);
@@ -317,6 +275,8 @@ impl Director {
   fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
     let end = self.t + PATIENCE;
     let from = self.t;
+    // The pointer has done its part.
+    self.hide_pointer();
     while !done(&self.app) {
       assert!(self.t < end, "waited in vain for {what}");
       self.step();
@@ -336,9 +296,9 @@ impl Director {
     self.hide_pointer();
     for c in text.chars() {
       self.input(InputEvent::typed(c));
-      let mut frames = 1 + (self.random() * 1.5) as usize;
-      if c == ' ' && self.random() < 0.2 {
-        frames += 2;
+      let mut frames = 1 + (self.random() * 1.25) as usize;
+      if c == ' ' && self.random() < 0.15 {
+        frames += 1;
       }
       for _ in 0..frames {
         self.step();
@@ -415,6 +375,14 @@ impl Director {
     self.app.pointer_up(to);
     self.exchange();
     self.step();
+  }
+
+  /// Sends the notifications on show away, as a click on their × would.
+  fn close_toasts(&mut self) {
+    let ids: Vec<u64> = self.app.toasts.toasts().iter().map(|t| t.id).collect();
+    for id in ids {
+      self.app.toasts.dismiss(id);
+    }
   }
 
   fn hide_pointer(&mut self) {

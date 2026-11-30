@@ -37,7 +37,7 @@ In the chat, type `/` for the list of commands, Shift+Tab to switch the mode, an
 
 **The desktop app** (`chook-gui`) shows the same sessions in a window: several projects in tabs, helpers in a sidebar, changes approved on cards in the conversation, a Settings screen, editors in Fira Code, zoom, and a memory view. It talks to chook in the background, so chook keeps all of its protection. See [gui/README.md](gui/README.md).
 
-<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui: the start screen, a project opened, a question answered with tool steps and a change approved on a card, the model picker searched by family, the sandbox panel, and the larger editor with Markdown in colour" width="840"></p>
+<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui: the start screen, a project opened, a fix with its task list, a change approved on a card and the tests running in a command card, the model picker searched for Llama, the sandbox popover, and the larger editor with Markdown in colour" width="840"></p>
 
 ## What it does
 
