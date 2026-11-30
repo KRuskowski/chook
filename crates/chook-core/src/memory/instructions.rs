@@ -57,11 +57,12 @@ pub struct InstructionFile {
 /// chook's config folder: the folder of `$CHOOK_CONFIG`, else
 /// `<config dir>/chook`.
 pub fn user_dir() -> Option<PathBuf> {
-  if let Some(path) = std::env::var_os("CHOOK_CONFIG").filter(|p| !p.is_empty())
-  {
-    return PathBuf::from(path).parent().map(Path::to_path_buf);
-  }
-  dirs::config_dir().map(|d| d.join("chook"))
+  // The folder of the very file chook reads (`~` expanded, abbreviated
+  // parts spelled out), so that it is the same folder in every check and
+  // shows as `~...` below the home folder.
+  crate::config::config_path()?
+    .parent()
+    .map(Path::to_path_buf)
 }
 
 /// The instruction files for a session in `root`, started in `cwd`:
