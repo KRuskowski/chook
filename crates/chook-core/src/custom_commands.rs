@@ -205,6 +205,7 @@ pub const RESERVED: &[&str] = &[
   "compact",
   "context",
   "usage",
+  "cost",
   "login",
   "api",
   "logout",

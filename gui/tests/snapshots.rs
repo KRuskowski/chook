@@ -2112,13 +2112,14 @@ fn custom_commands_above_the_composer() {
   let mut app = with_custom_commands();
   app.composer = "/re".into();
   app.interaction.focused_id = Some("composer".into());
-  let found: Vec<&str> = app
+  let found: Vec<String> = app
     .model
     .slash_matches("/re")
-    .iter()
-    .map(|c| c.name.as_str())
+    .into_iter()
+    .map(|c| c.name)
     .collect();
-  assert_eq!(found, ["release-notes", "review"]);
+  // The built-in commands the app runs, then the custom ones.
+  assert_eq!(found, ["resume", "release-notes", "review"]);
   check("slash", &mut app);
   // A click puts the command in the composer for its arguments.
   assert!(app.click("slash:review"));

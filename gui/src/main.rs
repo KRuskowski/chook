@@ -270,6 +270,11 @@ fn run(args: Args) -> anyhow::Result<()> {
   let waker = window.waker()?;
   let wake: Wake = Arc::new(move || waker.wake());
   let mut app = App::choose(size, recent);
+  // Up and Down in the composer: what was sent, here and in the
+  // terminal chat (they share the file).
+  app.history = chook_protocol::history::History::load(
+    chook_gui::update::chook_data_dir().map(|d| d.join("history.txt")),
+  );
   if args.reduced_motion {
     app.set_reduced_motion(true);
   }

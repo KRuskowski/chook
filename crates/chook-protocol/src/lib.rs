@@ -1,10 +1,12 @@
 //! The chook engine protocol: JSON-RPC 2.0 messages between a client (the
 //! terminal UI, a desktop app, a script) and `chook serve --stdio`.
 //!
-//! This crate holds only the types: the JSON-RPC envelope, the method
-//! names with their parameters and results, and the events the engine
-//! sends while it works. A client depends on this crate alone; it never
-//! needs chook's engine.
+//! This crate holds the types: the JSON-RPC envelope, the method names
+//! with their parameters and results, and the events the engine sends
+//! while it works. A client depends on this crate alone; it never needs
+//! chook's engine. Two pieces the clients share with the terminal chat
+//! are here too: the catalogue of slash commands ([`commands`]) and the
+//! input history file ([`history`]).
 //!
 //! Framing: one JSON-RPC message per line (UTF-8, compact JSON, `\n` at
 //! the end). See `docs/protocol.md` for the method and event tables, an
@@ -79,6 +81,9 @@ pub struct RpcError {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub data: Option<Value>,
 }
+
+pub mod commands;
+pub mod history;
 
 /// The error codes chook uses: the JSON-RPC ones and two of its own.
 pub mod error_code {

@@ -98,7 +98,10 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/permissions` | what the model may do: classes, rules and their sources; change a class for this session |
 | `/helpers` | this session's helper agents: state, what they do, tokens, cost, time |
 | `/watch <name>` | watch a helper live and talk to it; `/main` goes back |
-| `/help` | list all commands |
+| `/help [name]` | the commands by group; `/help model` explains one command, `/help keys` (or `modes`, `helpers`, `memory`, `commands`, `limits`, `steering`) a topic, `/help all` lists every command |
+| `/usage` (also `/cost`) | what the key has spent and its limit |
+
+Type `/` and a list of the commands opens under the box: typing filters it, Up and Down (or Ctrl+P and Ctrl+N) choose, Tab completes, Enter runs, Esc closes; after a command's name it lists the values of its argument (models, modes, themes, conversations, helpers). See [tui.md](tui.md#the-list-of-commands). A mistyped command is never sent to the model; to send a message that starts with `/`, write `//` or a space first.
 
 Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the box for you to send. Up and Down bring back earlier messages, Ctrl+R searches them, Tab completes commands and model names, Ctrl+C empties the box, Ctrl+L clears the screen, and Ctrl+D leaves.
 
