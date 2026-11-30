@@ -161,6 +161,8 @@ struct Pending<'a> {
   /// The glob of `s` and `p` rules for a class of names (`write` for
   /// `memory`); `None` covers the whole class.
   glob: Option<&'a str>,
+  /// More paths the `s` and `p` rules cover (the new path of a move).
+  more: Vec<(Class, &'a Located)>,
   /// The glob of a `p` rule when it differs from `glob` (a command's
   /// prefix rule).
   permanent_glob: Option<&'a str>,
@@ -230,6 +232,9 @@ pub struct Agent {
   /// The session's folders: the root, or the folders of a multi-root
   /// project (see [`crate::projects`]).
   pub folders: crate::projects::Folders,
+  /// While `/init` runs: the instruction file it writes. Only that file
+  /// may change then, and every change to it asks.
+  pub init: Option<PathBuf>,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -291,6 +296,7 @@ impl Agent {
       interrupt: Arc::new(Interrupt::default()),
       run: Err("commands are not set up in this session".into()),
       folders: crate::projects::Folders::single(&root),
+      init: None,
       events: SharedSink::default(),
       approver: nobody(),
     }
@@ -550,6 +556,7 @@ impl Agent {
           offered(Class::Read),
           offered(Class::Write),
           offered(Class::Edit),
+          offered(Class::Delete),
           offered(Class::Spawn),
           offered(Class::Merge),
         ],
@@ -558,14 +565,31 @@ impl Agent {
     if mode == Mode::Chat {
       return None;
     }
-    let [read, write, edit, spawn, merge] = offered;
+    if self.init.is_some() {
+      // `/init`: look around and write the one file, in any mode.
+      let all = tools::definitions(crate::sandbox::Access::ReadWrite);
+      let list = all
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+          let name = d["function"]["name"].as_str().unwrap_or("");
+          tools::READ_TOOLS.contains(&name) || INIT_TOOLS.contains(&name)
+        })
+        .cloned()
+        .collect();
+      return Some(Value::Array(list));
+    }
+    let [read, write, edit, delete, spawn, merge] = offered;
     let mut list: Vec<Value> = Vec::new();
     let all = tools::definitions(crate::sandbox::Access::ReadWrite);
     for def in all.as_array().into_iter().flatten() {
       let name = def["function"]["name"].as_str().unwrap_or("");
       let keep = match name {
-        "write_file" => write,
-        "edit_file" => edit,
+        "write_file" | "create_dir" => write,
+        "edit_file" | "multi_edit" => edit,
+        "delete_file" => delete,
+        "move_file" => edit && write,
         _ => read,
       };
       if keep {
@@ -811,7 +835,9 @@ impl Agent {
       mode => {
         text.push_str(
           " Read a file before you change it. Prefer edit_file for small \
-           changes and use write_file for new files or complete rewrites. \
+           changes (multi_edit for several in one file) and use write_file \
+           for new files or complete rewrites; move_file renames or moves \
+           files and folders, delete_file deletes a file. \
            When the user asks for a change, make it with the tools instead \
            of only showing it; do not ask for permission in your answer \
            first: chook checks every call against the user's permission \
@@ -993,6 +1019,9 @@ impl Agent {
       if let Some(e) = self.sandbox.take_audit_error() {
         self.events.notice(NoticeKind::Warning, e);
       }
+      if let Some(e) = self.sandbox.take_checkpoint_notice() {
+        self.events.notice(NoticeKind::Warning, e);
+      }
       ran.results.push((call.id.clone(), result));
     }
     ran
@@ -1050,7 +1079,12 @@ impl Agent {
         Some(p) => (p, false),
         None => return Ok(None),
       },
-      "write_file" | "edit_file" => match path {
+      "write_file" | "edit_file" | "multi_edit" | "create_dir"
+      | "delete_file" => match path {
+        Some(p) => (p, true),
+        None => return Ok(None),
+      },
+      "move_file" => match args.get("from").and_then(Value::as_str) {
         Some(p) => (p, true),
         None => return Ok(None),
       },
@@ -1167,6 +1201,26 @@ impl Agent {
     };
     let mut verdict =
       class.map(|c| self.decide(c, &Self::subject(located.as_ref())));
+    if let Some(file) = &self.init
+      && class.is_some_and(|c| c != Class::Read)
+    {
+      let ok = INIT_TOOLS.contains(&call.name.as_str())
+        && located.as_ref().is_some_and(|l| l.abs == *file);
+      if !ok {
+        let text = format!(
+          "Not allowed: while /init runs, only `{}` may be changed, with \
+           write_file, edit_file or multi_edit.",
+          self.sandbox.display_of(file)
+        );
+        task.finish(
+          Outcome::Failed,
+          Some(&describe(call, None)),
+          Some(&first_line(&text)),
+        );
+        return text;
+      }
+      verdict = verdict.map(for_init);
+    }
     if let Some(v) = &verdict {
       self.sandbox.set_decision(Some(audit_decision(v, None)));
     }
@@ -1199,6 +1253,7 @@ impl Agent {
         class: Class::Read,
         located: located.as_ref(),
         glob: None,
+        more: Vec::new(),
         permanent_glob: None,
       };
       let answer = match self.approve(&pending) {
@@ -1239,20 +1294,26 @@ impl Agent {
       task.finish(Outcome::Done, Some(&title), summary.as_deref());
       return result;
     }
-    // The change resolved to another path than located (a race): decide
-    // again on the path it will write, and keep the stricter verdict.
-    if let (Some(class), Some(l), Some(first)) =
-      (class, located.as_ref(), plan.paths().first())
-      && *first != l.shown
-      && let Ok(now) = self.sandbox.locate(first, true)
-    {
-      let again = self.decide(class, &Self::subject(Some(&now)));
-      if verdict.as_ref().is_none_or(|v| again.policy > v.policy) {
-        self
-          .sandbox
-          .set_decision(Some(audit_decision(&again, None)));
-        verdict = Some(again);
+    // Decided on every path the change touches as the plan resolved them
+    // (also when that differs from what was located, a race): the
+    // strictest verdict counts. A move is decided for both of its ends.
+    let mut deciding = class.unwrap_or(Class::Write);
+    let mut asking: Vec<(Class, Located)> = Vec::new();
+    let mut strictest: Option<Verdict> = None;
+    for t in plan.targets() {
+      let v = self.decide(t.class, &Self::subject(Some(&t.located)));
+      if t.rule && v.policy == Policy::Ask {
+        asking.push((t.class, t.located.clone()));
       }
+      if strictest.as_ref().is_none_or(|s| v.policy > s.policy) {
+        deciding = t.class;
+        strictest = Some(v);
+      }
+    }
+    if let Some(v) = strictest {
+      let v = if self.init.is_some() { for_init(v) } else { v };
+      self.sandbox.set_decision(Some(audit_decision(&v, None)));
+      verdict = Some(v);
     }
     // Clears the line before the diff appears.
     drop(task);
@@ -1271,7 +1332,7 @@ impl Agent {
     };
     match v.policy {
       Policy::Deny => {
-        let text = self.refusal(&call.name, class.unwrap_or(Class::Write), &v);
+        let text = self.refusal(&call.name, deciding, &v);
         self.declined(&format!("{path}: not applied, {}", first_line(&text)));
         return self.sandbox.deny(plan, Some(&text));
       }
@@ -1281,14 +1342,25 @@ impl Agent {
       }
       Policy::Ask => {}
     }
+    // The first path asked about carries the question; the `s` and `p`
+    // rules cover the others too.
+    let (first_class, first_located) = match asking.first() {
+      Some((c, l)) => (*c, Some(l)),
+      None => (class.unwrap_or(Class::Write), located.as_ref()),
+    };
     let pending = Pending {
       title: &title,
       summary: &summary,
       body: &diff,
-      verb: "apply?",
-      class: class.unwrap_or(Class::Write),
-      located: located.as_ref(),
+      verb: if call.name == "delete_file" {
+        "delete?"
+      } else {
+        "apply?"
+      },
+      class: first_class,
+      located: first_located,
       glob: None,
+      more: asking.iter().skip(1).map(|(c, l)| (*c, l)).collect(),
       permanent_glob: None,
     };
     match self.approve(&pending) {
@@ -1461,15 +1533,15 @@ impl Agent {
       .clone()
       .unwrap_or_else(|| PathBuf::from("the config file"));
     loop {
-      let session = self.rule_for(p, Source::Session, false);
-      let permanent = self.rule_for(
-        p,
-        Source::User {
-          file: file.clone(),
-          line: None,
-        },
-        true,
-      );
+      let user = Source::User {
+        file: file.clone(),
+        line: None,
+      };
+      let session = self.rules_for(p, Source::Session, false);
+      let permanent = self.rules_for(p, user, true);
+      let described = |rules: &[Rule], f: fn(&Rule) -> String| {
+        rules.iter().map(f).collect::<Vec<_>>()
+      };
       let request = ApprovalRequest {
         id: 0,
         title: p.title.to_string(),
@@ -1486,8 +1558,8 @@ impl Agent {
           Decision::Decline,
           Decision::Quit,
         ],
-        session_rule: Some(session.describe()),
-        permanent_rule: Some(permanent.as_toml()),
+        session_rule: Some(described(&session, Rule::describe).join(", ")),
+        permanent_rule: Some(described(&permanent, Rule::as_toml).join("\n")),
         permanent_file: Some(file.display().to_string()),
         choices: Vec::new(),
       };
@@ -1500,29 +1572,45 @@ impl Agent {
         Decision::Session => {
           self.events.notice(
             NoticeKind::Approval,
-            format!("allowed for this session: {}", session.describe()),
+            format!(
+              "allowed for this session: {}",
+              described(&session, Rule::describe).join(", ")
+            ),
           );
-          self.state().perms.add(session);
+          for rule in session {
+            self.state().perms.add(rule);
+          }
           return Approval::Yes("s");
         }
-        Decision::Permanent => match self.save_rule(&permanent) {
-          Ok((text, path, already)) => {
-            self.events.notice(
-              NoticeKind::Approval,
-              format!(
-                "{} {text} in {}",
-                if already { "already had" } else { "added" },
-                path.display()
-              ),
-            );
-            self.state().perms.add(permanent);
+        Decision::Permanent => {
+          let mut saved = true;
+          for rule in &permanent {
+            match self.save_rule(rule) {
+              Ok((text, path, already)) => {
+                self.events.notice(
+                  NoticeKind::Approval,
+                  format!(
+                    "{} {text} in {}",
+                    if already { "already had" } else { "added" },
+                    path.display()
+                  ),
+                );
+                self.state().perms.add(rule.clone());
+              }
+              Err(e) => {
+                saved = false;
+                self.events.notice(
+                  NoticeKind::Approval,
+                  format!("could not save the rule: {e:#}"),
+                );
+                break;
+              }
+            }
+          }
+          if saved {
             return Approval::Yes("p");
           }
-          Err(e) => self.events.notice(
-            NoticeKind::Approval,
-            format!("could not save the rule: {e:#}"),
-          ),
-        },
+        }
         Decision::No => return Approval::Declined(reason, "n"),
         Decision::Decline => return Approval::Declined(reason, "d"),
         Decision::Quit => return Approval::Quit,
@@ -1531,22 +1619,59 @@ impl Agent {
     }
   }
 
+  /// The `allow` rules an `s` or `p` answer adds: one for the call's
+  /// path, and one for each other path it touches that asked.
+  fn rules_for(
+    &self,
+    p: &Pending,
+    source: Source,
+    permanent: bool,
+  ) -> Vec<Rule> {
+    let mut rules = vec![self.rule_for(
+      p.class,
+      p.located,
+      p.glob,
+      p.permanent_glob,
+      source.clone(),
+      permanent,
+    )];
+    for (class, located) in &p.more {
+      rules.push(self.rule_for(
+        *class,
+        Some(located),
+        None,
+        None,
+        source.clone(),
+        permanent,
+      ));
+    }
+    rules
+  }
+
   /// The `allow` rule an `s` or `p` answer adds: this class on exactly
   /// this path (relative for the session, absolute for the user config,
   /// which applies to every project), or the whole class for helpers.
-  fn rule_for(&self, p: &Pending, source: Source, permanent: bool) -> Rule {
-    let glob = match p.located {
-      Some(l) if p.class.has_paths() => Some(if permanent {
+  fn rule_for(
+    &self,
+    class: Class,
+    located: Option<&Located>,
+    name_glob: Option<&str>,
+    permanent_glob: Option<&str>,
+    source: Source,
+    permanent: bool,
+  ) -> Rule {
+    let glob = match located {
+      Some(l) if class.has_paths() => Some(if permanent {
         permissions::absolute_glob(&l.abs, self.home.as_deref())
       } else {
         permissions::exact_glob(l.rel.as_deref(), &l.abs, self.home.as_deref())
       }),
-      _ if permanent => p.permanent_glob.or(p.glob).map(str::to_string),
-      _ => p.glob.map(str::to_string),
+      _ if permanent => permanent_glob.or(name_glob).map(str::to_string),
+      _ => name_glob.map(str::to_string),
     };
     let text = match &glob {
-      Some(g) => format!("{}:{g}", p.class),
-      None => p.class.to_string(),
+      Some(g) => format!("{class}:{g}"),
+      None => class.to_string(),
     };
     permissions::parse_rule(
       &text,
@@ -1558,7 +1683,7 @@ impl Agent {
       // A path no glob can express exactly: the session rule covers
       // nothing more than this class on this one call's file name.
       permissions::parse_rule(
-        p.class.name(),
+        class.name(),
         Policy::Allow,
         source,
         self.home.as_deref(),
@@ -1748,6 +1873,7 @@ impl Agent {
             class: Class::Spawn,
             located: None,
             glob: None,
+            more: Vec::new(),
             permanent_glob: None,
           };
           match self.approve(&pending) {
@@ -1868,6 +1994,7 @@ impl Agent {
             class: Class::Memory,
             located: None,
             glob: Some(MEMORY_WRITE),
+            more: Vec::new(),
             permanent_glob: None,
           };
           match self.approve(&pending) {
@@ -1960,6 +2087,7 @@ impl Agent {
           class: Class::Memory,
           located: None,
           glob: Some(what),
+          more: Vec::new(),
           permanent_glob: None,
         };
         match self.approve(&pending) {
@@ -2191,6 +2319,7 @@ impl Agent {
           located: None,
           glob: Some(&glob),
           permanent_glob: None,
+          more: Vec::new(),
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -2488,6 +2617,7 @@ impl Agent {
         class: Class::Merge,
         located: None,
         glob: None,
+        more: Vec::new(),
         permanent_glob: None,
       };
       self.approve(&pending)
@@ -2508,6 +2638,9 @@ impl Agent {
         match h.merge(name) {
           Ok(m) if d.multi => {
             record(&self.sandbox, audit::Outcome::Approved, None);
+            for r in &m.repos {
+              self.note_merge(name, Some(&r.repo), &r.commit);
+            }
             let parts: Vec<String> = m
               .repos
               .iter()
@@ -2556,6 +2689,7 @@ impl Agent {
           Ok(m) => {
             let (commit, branch, files) = (m.commit, m.branch, m.files);
             record(&self.sandbox, audit::Outcome::Approved, None);
+            self.note_merge(name, None, &commit);
             let into = branch.unwrap_or_else(|| "the current commit".into());
             let short = commit.get(..10).unwrap_or(&commit);
             let line = format!(
@@ -2629,6 +2763,24 @@ impl Agent {
     }
   }
 
+  /// Notes a helper's merge commit with the checkpoints, so `/rewind`
+  /// can say how to revert it.
+  fn note_merge(&self, helper: &str, repo: Option<&str>, commit: &str) {
+    let Some(rec) = self.sandbox.recorder() else {
+      return;
+    };
+    let dir = repo
+      .and_then(|r| self.folders.list.iter().find(|f| f.name == r))
+      .map(|f| f.path.clone())
+      .unwrap_or_else(|| self.sandbox.root().to_path_buf());
+    rec.note_merge(crate::checkpoints::MergeRecord {
+      helper: helper.to_string(),
+      repo: repo.map(str::to_string),
+      dir,
+      commit: commit.to_string(),
+    });
+  }
+
   /// Applies an approved change behind a task line.
   fn write(
     &self,
@@ -2641,7 +2793,7 @@ impl Agent {
     // Success messages are fixed (see `Sandbox::apply`); anything else is
     // an error that came up while writing.
     let line = format!("{}{suffix}", first_line(&result));
-    let outcome = if ["Created ", "Edited ", "Replaced "]
+    let outcome = if ["Created ", "Edited ", "Replaced ", "Deleted ", "Moved "]
       .iter()
       .any(|p| result.starts_with(p))
     {
@@ -2678,6 +2830,23 @@ impl Agent {
       None,
       Some(text),
     );
+  }
+}
+
+/// The tools that write the instruction file during `/init`.
+const INIT_TOOLS: [&str; 3] = ["write_file", "edit_file", "multi_edit"];
+
+/// `/init` shows its file for approval, whatever the mode says; only a
+/// deny rule refuses it.
+fn for_init(v: Verdict) -> Verdict {
+  match v.policy {
+    Policy::Deny if v.rule.is_some() => v,
+    Policy::Ask => v,
+    _ => Verdict {
+      policy: Policy::Ask,
+      rule: None,
+      source: "/init (always shown for approval)".into(),
+    },
   }
 }
 
@@ -2842,11 +3011,12 @@ fn audit_decision(v: &Verdict, answer: Option<&str>) -> AuditDecision {
   }
 }
 
-/// The `path` argument of a call, as sent.
+/// The `path` argument of a call (`from` of a move), as sent.
 fn requested_path(call: &ToolCall) -> Option<String> {
-  serde_json::from_str::<Value>(&call.arguments)
-    .ok()?
-    .get("path")?
+  let args = serde_json::from_str::<Value>(&call.arguments).ok()?;
+  args
+    .get("path")
+    .or_else(|| args.get("from"))?
     .as_str()
     .map(str::to_string)
 }
@@ -2862,7 +3032,14 @@ fn working_label(call: &ToolCall) -> String {
     "read_file" => format!("reading {path}"),
     "list_files" => format!("listing {path}"),
     "search" => format!("searching {path}"),
-    "write_file" | "edit_file" => format!("preparing a change to {path}"),
+    "write_file" | "edit_file" | "multi_edit" => {
+      format!("preparing a change to {path}")
+    }
+    "create_dir" => format!("preparing the folder {path}"),
+    "delete_file" => format!("preparing to delete {path}"),
+    "move_file" => {
+      format!("preparing to move {}", args["from"].as_str().unwrap_or("?"))
+    }
     "search_conversation" => "searching the earlier conversation".into(),
     "read_turn" => {
       format!("reading message #{}", args["n"].as_u64().unwrap_or(0))
@@ -2988,9 +3165,15 @@ pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
       }
       out
     }
-    "write_file" | "edit_file" => {
+    "write_file" | "edit_file" | "multi_edit" | "create_dir"
+    | "delete_file" => {
       format!("{} {}", call.name, path.unwrap_or_default())
     }
+    "move_file" => format!(
+      "move_file {} → {}",
+      text("from").unwrap_or_default(),
+      text("to").unwrap_or_default()
+    ),
     "run_command" => {
       format!(
         "run `{}`",
@@ -3226,5 +3409,221 @@ mod tests {
     let text = agent.system_prompt();
     assert!(text.contains("are not available here"), "{text}");
     assert!(!text.contains("orchestrator"), "{text}");
+  }
+}
+
+#[cfg(test)]
+mod file_op_tests {
+  use super::*;
+  use serde_json::json;
+  use std::sync::Mutex as StdMutex;
+
+  fn call(name: &str, args: Value) -> ToolCall {
+    ToolCall {
+      id: format!("c_{name}"),
+      name: name.into(),
+      arguments: args.to_string(),
+    }
+  }
+
+  /// An agent in a fresh folder with the user config `user`, whose
+  /// approvals are answered with `answer` and recorded.
+  fn setup(
+    user: &str,
+    answer: Decision,
+  ) -> (
+    tempfile::TempDir,
+    Agent,
+    Arc<StdMutex<Vec<ApprovalRequest>>>,
+  ) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "a\n").unwrap();
+    std::fs::write(root.join("src/b.rs"), "b\n").unwrap();
+    std::fs::write(root.join("keep.txt"), "keep\n").unwrap();
+    let user = crate::config::parse_file_config(user).unwrap();
+    let flags = crate::settings::Flags::default();
+    let settings =
+      crate::settings::resolve(&user, None, &root, &flags).unwrap();
+    let sandbox =
+      Sandbox::new(&root, crate::sandbox::Access::ReadWrite).unwrap();
+    let mut agent = Agent::new(
+      sandbox,
+      &settings,
+      Lock::Skipped("a test".into()),
+      Err(Unavailable("not in this test".into())),
+      None,
+    );
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let approver: Approver = Arc::new(move |r: ApprovalRequest| {
+      log.lock().unwrap().push(r);
+      Answer::new(answer)
+    });
+    agent.connect(
+      SharedSink::default(),
+      approver,
+      Arc::new(Interrupt::default()),
+    );
+    (tmp, agent, asked)
+  }
+
+  #[test]
+  fn deletes_ask_in_auto_edit_and_deny_rules_refuse_them() {
+    let (tmp, mut agent, asked) = setup("", Decision::No);
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ran = agent.run_calls(&[
+      call("delete_file", json!({"path": "keep.txt"})),
+      call("write_file", json!({"path": "new.txt", "content": "x"})),
+    ]);
+    assert!(ran.results[0].1.contains("declined"), "{ran:?}");
+    assert!(root.join("keep.txt").exists());
+    assert!(ran.results[1].1.starts_with("Created"), "{ran:?}");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].class, "delete");
+    assert_eq!(asked[0].verb, "delete?");
+    assert_eq!(asked[0].target, "delete of keep.txt");
+    drop(asked);
+    // A deny rule refuses without asking; tools are still offered.
+    let (tmp, mut agent, asked) = setup(
+      "[permissions]\nmode = \"yolo\"\ndeny = [\"delete:src/**\"]\n",
+      Decision::Yes,
+    );
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ran =
+      agent.run_calls(&[call("delete_file", json!({"path": "src/a.rs"}))]);
+    assert!(ran.results[0].1.contains("deny delete:src/**"), "{ran:?}");
+    assert!(root.join("src/a.rs").exists());
+    assert!(asked.lock().unwrap().is_empty());
+    let names: Vec<String> = agent
+      .tools()
+      .unwrap()
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|d| d["function"]["name"].as_str().unwrap().to_string())
+      .collect();
+    assert!(names.contains(&"delete_file".to_string()), "{names:?}");
+  }
+
+  #[test]
+  fn a_move_is_decided_for_both_ends_and_session_rules_cover_both() {
+    // Ask mode: one question for the move, with a rule for each end.
+    let (tmp, mut agent, asked) =
+      setup("[permissions]\nmode = \"ask\"\n", Decision::Session);
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ran = agent.run_calls(&[call(
+      "move_file",
+      json!({"from": "src/a.rs", "to": "lib/a.rs"}),
+    )]);
+    assert_eq!(ran.results[0].1, "Moved `src/a.rs` to `lib/a.rs`.");
+    {
+      let asked = asked.lock().unwrap();
+      assert_eq!(asked.len(), 1);
+      assert_eq!(asked[0].summary, "Move src/a.rs to lib/a.rs");
+      assert_eq!(
+        asked[0].session_rule.as_deref(),
+        Some("allow edit:src/a.rs, allow write:lib/a.rs")
+      );
+    }
+    assert!(root.join("lib/a.rs").exists());
+    // Moving it back now needs a yes again (other rules), but moving
+    // another file to the same place does not need one for that end.
+    let rules: Vec<String> =
+      agent.rules().iter().map(|r| r.describe()).collect();
+    assert!(
+      rules.contains(&"allow write:lib/a.rs".to_string()),
+      "{rules:?}"
+    );
+
+    // A deny on the destination refuses the move, though the source may
+    // be changed.
+    let (tmp, mut agent, asked) = setup(
+      "[permissions]\nmode = \"yolo\"\ndeny = [\"write:vendor/**\"]\n",
+      Decision::Yes,
+    );
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ran = agent.run_calls(&[call(
+      "move_file",
+      json!({"from": "src/b.rs", "to": "vendor/b.rs"}),
+    )]);
+    assert!(ran.results[0].1.contains("deny write:vendor/**"), "{ran:?}");
+    assert!(root.join("src/b.rs").exists());
+    assert!(asked.lock().unwrap().is_empty());
+    // Replacing a file asks as a delete in auto-edit.
+    let (tmp, mut agent, asked) = setup("", Decision::No);
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ran = agent.run_calls(&[call(
+      "move_file",
+      json!({"from": "src/a.rs", "to": "src/b.rs", "overwrite": true}),
+    )]);
+    assert!(ran.results[0].1.contains("declined"), "{ran:?}");
+    assert_eq!(
+      std::fs::read_to_string(root.join("src/b.rs")).unwrap(),
+      "b\n"
+    );
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked[0].class, "delete");
+    // A folder's move is decided for what is in it.
+    drop(asked);
+    let (tmp, mut agent, _) = setup(
+      "[permissions]\nmode = \"yolo\"\ndeny = [\"edit:src/b.rs\"]\n",
+      Decision::Yes,
+    );
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ran = agent
+      .run_calls(&[call("move_file", json!({"from": "src", "to": "lib"}))]);
+    assert!(ran.results[0].1.contains("deny edit:src/b.rs"), "{ran:?}");
+    assert!(root.join("src/b.rs").exists());
+  }
+
+  #[test]
+  fn init_changes_only_its_file_and_always_asks() {
+    let (tmp, mut agent, asked) =
+      setup("[permissions]\nmode = \"plan\"\n", Decision::Yes);
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    agent.init = Some(root.join("CHOOK.md"));
+    let names: Vec<String> = agent
+      .tools()
+      .unwrap()
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|d| d["function"]["name"].as_str().unwrap().to_string())
+      .collect();
+    assert_eq!(
+      names,
+      [
+        "list_files",
+        "read_file",
+        "search",
+        "write_file",
+        "edit_file",
+        "multi_edit"
+      ]
+    );
+    let ran = agent.run_calls(&[
+      call("write_file", json!({"path": "keep.txt", "content": "x"})),
+      call("delete_file", json!({"path": "keep.txt"})),
+      call(
+        "write_file",
+        json!({"path": "CHOOK.md", "content": "# hi\n"}),
+      ),
+    ]);
+    assert!(ran.results[0].1.contains("only `CHOOK.md`"), "{ran:?}");
+    assert!(ran.results[1].1.contains("only `CHOOK.md`"), "{ran:?}");
+    assert!(
+      ran.results[2].1.starts_with("Created `CHOOK.md`"),
+      "{ran:?}"
+    );
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert_eq!(
+      std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+      "keep\n"
+    );
+    agent.init = None;
+    assert!(agent.tools().unwrap().as_array().unwrap().len() == 3);
   }
 }

@@ -92,6 +92,7 @@ impl App {
         self.model.instructions_toggle_preview();
         self.instructions_focus();
       }
+      "instr-init" => self.model.init_instructions(),
       _ => {}
     }
   }

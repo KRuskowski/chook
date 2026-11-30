@@ -18,7 +18,7 @@
           "type": "array"
         },
         "class": {
-          "description": "The permission class: read, write, edit, spawn, merge, ...",
+          "description": "The permission class: read, write, edit, delete, spawn, merge, ...",
           "type": "string"
         },
         "diff": {
@@ -315,6 +315,33 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "CheckpointMerge": {
+      "description": "A helper's merge, which `session/rewind` does not undo: `revert` is\nthe command that does.",
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "helper": {
+          "type": "string"
+        },
+        "repo": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revert": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "helper",
+        "commit",
+        "revert"
+      ],
       "type": "object"
     },
     "Choice": {
@@ -1088,6 +1115,21 @@
         }
       ]
     },
+    "NoticeLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
     "Outcome": {
       "description": "How a piece of work ended.",
       "oneOf": [
@@ -1151,6 +1193,167 @@
           "type": "string"
         }
       ]
+    },
+    "RewindAction": {
+      "description": "What became of one path.",
+      "oneOf": [
+        {
+          "const": "restore",
+          "description": "Its earlier content back.",
+          "type": "string"
+        },
+        {
+          "const": "recreate",
+          "description": "A deleted file back.",
+          "type": "string"
+        },
+        {
+          "const": "remove",
+          "description": "A file the turns created, removed.",
+          "type": "string"
+        },
+        {
+          "const": "remove_folder",
+          "description": "A folder the turns created, removed (when empty).",
+          "type": "string"
+        },
+        {
+          "const": "recreate_folder",
+          "description": "A deleted folder back.",
+          "type": "string"
+        },
+        {
+          "const": "nothing",
+          "description": "It already is as it was.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewindOutcome": {
+      "oneOf": [
+        {
+          "enum": [
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Done (or, with `dry_run`, would be done).",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Changed by something else since: left alone (see `detail`).",
+          "type": "string"
+        }
+      ]
+    },
+    "Rewound": {
+      "description": "The result of `session/rewind`, also sent as the `rewound` event.",
+      "properties": {
+        "applied": {
+          "description": "Something was done; false when conflicts stopped it (or a dry run).",
+          "type": "boolean"
+        },
+        "conflicts": {
+          "default": 0,
+          "description": "How many files something else changed since.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conversation": {
+          "default": false,
+          "description": "The conversation was taken back to before the question.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "files": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RewoundFile"
+          },
+          "type": "array"
+        },
+        "merges": {
+          "default": [],
+          "description": "Helpers' merges in those turns, which only git reverts.",
+          "items": {
+            "$ref": "#/$defs/CheckpointMerge"
+          },
+          "type": "array"
+        },
+        "messages": {
+          "default": 0,
+          "description": "Messages in the conversation now.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notices": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NoticeLine"
+          },
+          "type": "array"
+        },
+        "question": {
+          "default": null,
+          "description": "That question's text, to edit and send again.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unrecorded": {
+          "default": [],
+          "description": "Files whose earlier state was not kept.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "turn",
+        "dry_run",
+        "applied"
+      ],
+      "type": "object"
+    },
+    "RewoundFile": {
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RewindAction"
+        },
+        "detail": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/RewindOutcome"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "action",
+        "outcome"
+      ],
+      "type": "object"
     },
     "Status": {
       "description": "What the session looks like now.",
@@ -2355,6 +2558,46 @@
       "required": [
         "type",
         "document"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A turn changed files and chook kept what they were before: `turn`\nis the index of its question (for `session/rewind`), `files` the\npaths as the model saw them.",
+      "properties": {
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "turn": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "checkpoint_recorded",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "turn",
+        "files"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Rewound",
+      "description": "Files were put back or the conversation taken back\n(`session/rewind`); a client showing the conversation reloads it\nwhen `conversation` is set.",
+      "properties": {
+        "type": {
+          "const": "rewound",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
       ],
       "type": "object"
     },

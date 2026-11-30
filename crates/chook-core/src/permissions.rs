@@ -2,10 +2,12 @@
 //! and what is never allowed.
 //!
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
-//! `edit`, `spawn`, `merge`, `run` (the model's commands), `exec`
-//! (programs started on the user's behalf, such as the editor), `memory`
-//! (the persistent memory's tools), `mcp` (the tools of MCP servers)
-//! and `net` (reserved for a future web tool).
+//! `edit`, `delete`, `spawn`, `merge`, `run` (the model's commands),
+//! `exec` (programs started on the user's behalf, such as the editor),
+//! `memory` (the persistent memory's tools), `mcp` (the tools of MCP
+//! servers) and `net` (reserved for a future web tool). A call that
+//! touches several paths (`move_file`) is decided for each of them, and
+//! the strictest answer counts.
 //! The session's *mode* ([`Mode`]) gives every class a default policy
 //! (allow, ask or deny); *rules* override it for a whole class or for
 //! paths matching a glob.
@@ -54,10 +56,12 @@ const RULE_MAX: usize = 1024;
 pub enum Class {
   /// `read_file`, `list_files`, `search`.
   Read,
-  /// `write_file`.
+  /// `write_file`, `create_dir`, and the new path of `move_file`.
   Write,
-  /// `edit_file`.
+  /// `edit_file`, `multi_edit`, and the old path of `move_file`.
   Edit,
+  /// `delete_file`, and a file that `move_file` replaces.
+  Delete,
   /// `spawn_agent`.
   Spawn,
   /// `request_merge`.
@@ -80,10 +84,11 @@ pub const MEMORY_READ: &str = "read";
 pub const MEMORY_WRITE: &str = "write";
 
 impl Class {
-  pub const ALL: [Class; 10] = [
+  pub const ALL: [Class; 11] = [
     Class::Read,
     Class::Write,
     Class::Edit,
+    Class::Delete,
     Class::Spawn,
     Class::Merge,
     Class::Run,
@@ -98,6 +103,7 @@ impl Class {
       Class::Read => "read",
       Class::Write => "write",
       Class::Edit => "edit",
+      Class::Delete => "delete",
       Class::Spawn => "spawn",
       Class::Merge => "merge",
       Class::Run => "run",
@@ -117,8 +123,11 @@ impl Class {
   pub fn of_tool(tool: &str) -> Option<Class> {
     match tool {
       "read_file" | "list_files" | "search" => Some(Class::Read),
-      "write_file" => Some(Class::Write),
-      "edit_file" => Some(Class::Edit),
+      "write_file" | "create_dir" => Some(Class::Write),
+      "edit_file" | "multi_edit" => Some(Class::Edit),
+      "delete_file" => Some(Class::Delete),
+      // Also decided for its new path (see the sandbox's plan).
+      "move_file" => Some(Class::Edit),
       "spawn_agent" | "message_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
       "run_command" => Some(Class::Run),
@@ -130,15 +139,19 @@ impl Class {
 
   /// True when the class's globs are paths (otherwise names).
   pub fn has_paths(self) -> bool {
-    matches!(self, Class::Read | Class::Write | Class::Edit)
+    matches!(
+      self,
+      Class::Read | Class::Write | Class::Edit | Class::Delete
+    )
   }
 
   /// What the class covers, for help texts.
   pub fn about(self) -> &'static str {
     match self {
       Class::Read => "read_file, list_files, search",
-      Class::Write => "write_file",
-      Class::Edit => "edit_file",
+      Class::Write => "write_file, create_dir, the new path of move_file",
+      Class::Edit => "edit_file, multi_edit, the old path of move_file",
+      Class::Delete => "delete_file, a file move_file replaces",
       Class::Spawn => "spawn_agent, message_agent (helper agents)",
       Class::Merge => "request_merge (merging a helper's work)",
       Class::Run => "run_command (the model's commands, in a sandbox)",
@@ -297,6 +310,8 @@ impl Mode {
       (Mode::Ask, Class::Read) => Allow,
       (Mode::Ask, _) => Ask,
       (Mode::AutoEdit, Class::Read) => Allow,
+      // Deleting is the one change that asks inside the project too.
+      (Mode::AutoEdit, Class::Delete) => Ask,
       (Mode::AutoEdit, Class::Write | Class::Edit) if outside => Ask,
       (Mode::AutoEdit, Class::Write | Class::Edit) => Allow,
       (Mode::AutoEdit, _) => Ask,
@@ -1367,14 +1382,14 @@ mod tests {
   #[test]
   fn mode_defaults_per_class() {
     use Policy::{Allow as A, Ask as K, Deny as D};
-    // read, write, edit, spawn, merge, run, exec, memory (reading), net
-    // (inside the project).
-    let table: [(Mode, [Policy; 9]); 5] = [
-      (Mode::Chat, [D, D, D, D, D, D, A, D, D]),
-      (Mode::Plan, [A, D, D, D, D, D, A, A, D]),
-      (Mode::Ask, [A, K, K, K, K, K, A, A, K]),
-      (Mode::AutoEdit, [A, A, A, K, K, K, A, A, K]),
-      (Mode::Yolo, [A, A, A, A, A, A, A, A, A]),
+    // read, write, edit, delete, spawn, merge, run, exec, memory
+    // (reading), mcp (inside the project).
+    let table: [(Mode, [Policy; 10]); 5] = [
+      (Mode::Chat, [D, D, D, D, D, D, D, A, D, D]),
+      (Mode::Plan, [A, D, D, D, D, D, D, A, A, D]),
+      (Mode::Ask, [A, K, K, K, K, K, K, A, A, K]),
+      (Mode::AutoEdit, [A, A, A, K, K, K, K, A, A, K]),
+      (Mode::Yolo, [A, A, A, A, A, A, A, A, A, A]),
     ];
     for (mode, expected) in table {
       for (class, want) in Class::ALL.into_iter().zip(expected) {
@@ -1386,6 +1401,7 @@ mod tests {
     assert_eq!(Mode::AutoEdit.default_policy(Class::Read, true), A);
     assert_eq!(Mode::AutoEdit.default_policy(Class::Edit, true), K);
     assert_eq!(Mode::AutoEdit.default_policy(Class::Write, true), K);
+    assert_eq!(Mode::AutoEdit.default_policy(Class::Delete, true), K);
     assert_eq!(Mode::Yolo.default_policy(Class::Write, true), A);
     assert_eq!(Mode::Plan.default_policy(Class::Read, true), A);
   }

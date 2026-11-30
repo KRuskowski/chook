@@ -190,6 +190,20 @@ impl Engine {
     let models = Arc::new(Models::new(session.client.clone()));
     let (conv, store, intro) = State::load(&mut session, &opening)?;
     session.fit_effort();
+    // What the files were before each change, next to the conversations.
+    let checkpoints = match (&store, &session.agent) {
+      (Some(store), Some(agent)) => {
+        let settings = crate::checkpoints::settings();
+        let rec = Arc::new(crate::checkpoints::Recorder::new(
+          store.root().join("conversations"),
+          settings,
+        ));
+        rec.set_conversation(conv.id.as_deref());
+        agent.sandbox.set_recorder(Some(Arc::clone(&rec)));
+        Some(rec)
+      }
+      _ => None,
+    };
     let shared = Arc::new(Shared {
       sink: shared_sink.clone(),
       interrupt: Arc::clone(&interrupt),
@@ -237,6 +251,7 @@ impl Engine {
       archive: None,
       archive_warned: false,
       compacted_at: None,
+      checkpoints,
       shared: Arc::clone(&shared),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
@@ -538,6 +553,38 @@ impl Engine {
     &self,
   ) -> impl Future<Output = Result<p::ContextReport>> + Send + 'static {
     self.call_sync(|st| st.context_report())
+  }
+
+  /// The conversation's questions with what each turn changed
+  /// (`/rewind`).
+  pub fn checkpoints(
+    &self,
+  ) -> impl Future<Output = Result<p::CheckpointList>> + Send + 'static {
+    self
+      .call_sync(|st| st.checkpoint_list())
+      .map(|r| r.and_then(|x| x))
+  }
+
+  /// Puts the files back as they were before a turn and/or takes the
+  /// conversation back to before it (`/rewind`, `/undo`). Waits for a
+  /// running turn.
+  pub fn rewind(
+    &self,
+    params: p::RewindParams,
+  ) -> impl Future<Output = Result<p::Rewound>> + Send + 'static {
+    self
+      .call_sync(move |st| st.rewind(params))
+      .map(|r| r.and_then(|x| x))
+  }
+
+  /// `/init`: a turn in which the model looks through the project and
+  /// proposes a `CHOOK.md`, or improvements to the instruction file
+  /// there; the file is always shown for approval.
+  pub fn init_instructions(&self) -> Accepted {
+    let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
+    let job: Job = Box::new(move |st| Box::pin(st.init_turn()));
+    let _ = self.tx.send(job);
+    Accepted { queued }
   }
 
   /// Names the current conversation.
@@ -1890,6 +1937,9 @@ struct State {
   /// Messages at the last automatic compaction: none again until the
   /// conversation grew.
   compacted_at: Option<usize>,
+  /// Keeps what the files were before each change (see
+  /// [`crate::checkpoints`]); none without a data folder or file tools.
+  checkpoints: Option<Arc<crate::checkpoints::Recorder>>,
   shared: Arc<Shared>,
 }
 
@@ -2385,7 +2435,11 @@ impl State {
   fn save(&mut self) {
     let Some(store) = &self.store else { return };
     self.conv.model = self.session.model.clone();
-    if let Err(e) = store.save(&mut self.conv)
+    let saved = store.save(&mut self.conv);
+    if let Some(rec) = &self.checkpoints {
+      rec.set_conversation(self.conv.id.as_deref());
+    }
+    if let Err(e) = saved
       && !self.save_warned
     {
       self.shared.sink.notice(
@@ -2448,6 +2502,7 @@ impl State {
       Some((text, files)) => self.ask_question(text, files).await,
       None => self.retry().await,
     };
+    self.end_checkpoint_turn();
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
     self.shared.sink.emit(Event::TurnFinished(summary));
@@ -2576,9 +2631,13 @@ impl State {
           .with_blocks(turn.blocks),
       );
       // A helper's workspace records the conversation it came from, which
-      // gets its id when it is first saved.
-      if self.conv.id.is_none() && calls.iter().any(|c| c.name == "spawn_agent")
-      {
+      // gets its id when it is first saved; the checkpoints of changes
+      // are kept under that id too.
+      let changes = |c: &crate::client::ToolCall| {
+        c.name == "spawn_agent"
+          || crate::tools::WRITE_TOOLS.contains(&c.name.as_str())
+      };
+      if self.conv.id.is_none() && calls.iter().any(changes) {
         self.save();
       }
       self.note_session();
@@ -2772,6 +2831,10 @@ impl State {
       }
     }
     let asked_at = self.conv.messages.len();
+    if let Some(rec) = &self.checkpoints {
+      rec.set_conversation(self.conv.id.as_deref());
+      rec.begin_turn(asked_at - 1, &text);
+    }
     let asked = self.ask().await;
     let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
     let mut returned = None;
@@ -2875,6 +2938,10 @@ impl State {
         error: None,
       };
     };
+    if let Some(rec) = &self.checkpoints {
+      rec.set_conversation(self.conv.id.as_deref());
+      rec.begin_turn(question, &self.conv.messages[question].content);
+    }
     let old = self.conv.messages.split_off(question + 1);
     let compactions = self.conv.compactions.clone();
     self.conv.fit_compactions();
@@ -2889,6 +2956,239 @@ impl State {
     self.summary(&asked, stopped_early, true)
   }
 
+  /// The turn is over: says what it changed, if anything.
+  fn end_checkpoint_turn(&mut self) {
+    let Some(rec) = &self.checkpoints else { return };
+    let Some((turn, _)) = rec.current_turn() else {
+      rec.end_turn();
+      return;
+    };
+    let files = rec.end_turn();
+    if !files.is_empty() {
+      self.shared.sink.emit(Event::CheckpointRecorded {
+        turn: turn as u64,
+        files,
+      });
+    }
+  }
+
+  /// Why file changes cannot be undone here, if they cannot.
+  fn checkpoints_unavailable(&self) -> Option<String> {
+    if self.session.agent.is_none() {
+      return Some("this chat has no file tools".into());
+    }
+    match &self.checkpoints {
+      None => Some(
+        "this system has no data folder, where chook keeps what the files \
+         were"
+          .into(),
+      ),
+      Some(rec) if !rec.enabled() => Some(
+        "switched off in the config ([checkpoints] enabled = false)".into(),
+      ),
+      Some(_) => None,
+    }
+  }
+
+  /// Every question of the conversation, with what its turn changed.
+  fn checkpoint_list(&self) -> Result<p::CheckpointList> {
+    let records = self
+      .checkpoints
+      .as_ref()
+      .map(|r| r.turns())
+      .unwrap_or_default();
+    let mut turns = Vec::new();
+    for (i, e) in self.conv.messages.iter().enumerate() {
+      if e.role != "user" {
+        continue;
+      }
+      let number = turns.len() as u32 + 1;
+      let record = records.iter().find(|r| r.turn == i);
+      turns.push(crate::proto::checkpoint_turn(i, number, &e.content, record));
+    }
+    Ok(p::CheckpointList {
+      turns,
+      unavailable: self.checkpoints_unavailable(),
+      bytes: self.checkpoints.as_ref().map(|r| r.used()).unwrap_or(0),
+      limit: self.checkpoints.as_ref().map(|r| r.limit()).unwrap_or(0),
+    })
+  }
+
+  /// `session/rewind`.
+  fn rewind(&mut self, params: p::RewindParams) -> Result<p::Rewound> {
+    use crate::checkpoints::OnConflict;
+    let turn = usize::try_from(params.turn).unwrap_or(usize::MAX);
+    if self
+      .conv
+      .messages
+      .get(turn)
+      .is_none_or(|e| e.role != "user")
+    {
+      bail!(
+        "there is no question {} in this conversation; session/checkpoints \
+         lists them",
+        params.turn
+      );
+    }
+    let files = params.scope != p::RewindScope::Conversation;
+    let conversation = params.scope != p::RewindScope::Files;
+    if files && let Some(why) = self.checkpoints_unavailable() {
+      bail!("file changes cannot be undone: {why}");
+    }
+    let mut out = p::Rewound {
+      turn: params.turn,
+      dry_run: params.dry_run,
+      ..p::Rewound::default()
+    };
+    if files && let Some(rec) = &self.checkpoints {
+      let report = if params.dry_run {
+        let plan = rec.plan(turn);
+        crate::checkpoints::Report {
+          applied: false,
+          steps: plan
+            .steps
+            .into_iter()
+            .map(|s| {
+              let o = match &s.conflict {
+                Some(why) => crate::checkpoints::Outcome::Conflict(why.clone()),
+                None => crate::checkpoints::Outcome::Done,
+              };
+              (s, o)
+            })
+            .collect(),
+          merges: plan.merges,
+          unrecorded: plan.unrecorded,
+        }
+      } else {
+        let on_conflict = match params.conflicts {
+          p::RewindConflicts::Stop => OnConflict::Stop,
+          p::RewindConflicts::Skip => OnConflict::Skip,
+          p::RewindConflicts::Overwrite => OnConflict::Overwrite,
+        };
+        let agent = self.session.agent.as_ref().expect("checked above");
+        let allowed = |path: &std::path::Path| {
+          let shown = path.display().to_string();
+          match agent.sandbox.locate(&shown, true) {
+            Ok(l) if l.abs == path => Ok(()),
+            Ok(_) => Err("it leads somewhere else now".to_string()),
+            Err(e) => Err(e.to_string()),
+          }
+        };
+        rec.rewind(turn, on_conflict, &allowed)
+      };
+      crate::proto::rewound_files(&mut out, &report);
+      out.applied = report.applied;
+    }
+    let stopped = files && !params.dry_run && !out.applied && out.conflicts > 0;
+    if conversation && !params.dry_run && !stopped {
+      out.question = Some(self.conv.messages[turn].content.clone());
+      self.conv.messages.truncate(turn);
+      self.conv.fit_compactions();
+      if let Some(rec) = &self.checkpoints {
+        rec.forget_from(turn);
+      }
+      self.forget_context();
+      self.save();
+      out.conversation = true;
+      out.applied = true;
+      self.publish_status();
+    }
+    out.messages = self.conv.messages.len() as u64;
+    let note = |kind, text: String| p::NoticeLine { kind, text };
+    if stopped {
+      out.notices.push(note(
+        NoticeKind::Warning,
+        format!(
+          "nothing was changed: {} changed by something else since chook \
+           changed {}",
+          if out.conflicts == 1 {
+            "1 file was".to_string()
+          } else {
+            format!("{} files were", out.conflicts)
+          },
+          if out.conflicts == 1 { "it" } else { "them" }
+        ),
+      ));
+    }
+    for m in &out.merges {
+      out.notices.push(note(
+        NoticeKind::Note,
+        format!(
+          "the work of helper {} was merged as commit {}; chook does not \
+           undo merges, run `{}` to revert it",
+          m.helper,
+          m.commit.get(..10).unwrap_or(&m.commit),
+          m.revert
+        ),
+      ));
+    }
+    if !out.unrecorded.is_empty() {
+      out.notices.push(note(
+        NoticeKind::Warning,
+        format!(
+          "chook did not keep the earlier state of {}, so {} as {}",
+          out.unrecorded.join(", "),
+          if out.unrecorded.len() == 1 {
+            "it stays"
+          } else {
+            "they stay"
+          },
+          if out.unrecorded.len() == 1 {
+            "it is"
+          } else {
+            "they are"
+          }
+        ),
+      ));
+    }
+    if !params.dry_run && out.applied {
+      self.shared.sink.emit(Event::Rewound(out.clone()));
+    }
+    Ok(out)
+  }
+
+  /// `/init`: the model looks through the project and writes (or
+  /// improves) the project's instruction file, shown for approval.
+  async fn init_turn(&mut self) {
+    let target = match &self.session.agent {
+      None => Err("/init needs the file tools; this chat has none".to_string()),
+      Some(a) if a.mode() == Mode::Chat => Err(
+        "/init needs the file tools; switch from chat mode first (Shift+Tab \
+         or /mode)"
+          .to_string(),
+      ),
+      Some(a) => Ok(crate::instruction_files::init_target(a.sandbox.root())),
+    };
+    let (path, prompt) = match target {
+      Ok(t) => t,
+      Err(why) => {
+        self.notice(NoticeKind::Error, why.clone());
+        self.shared.turns.fetch_sub(1, Ordering::SeqCst);
+        self.shared.sink.emit(Event::TurnFinished(TurnSummary {
+          outcome: TurnOutcome::Error,
+          model: self.session.model.clone(),
+          usage: p::Usage::default(),
+          budget: p::Budget::default(),
+          interrupted: false,
+          added: false,
+          nothing: true,
+          returned: None,
+          retry: false,
+          max_rounds: MAX_ROUNDS as u32,
+          error: Some(why),
+        }));
+        return;
+      }
+    };
+    if let Some(a) = &mut self.session.agent {
+      a.init = Some(path);
+    }
+    self.turn(Some((prompt, Vec::new()))).await;
+    if let Some(a) = &mut self.session.agent {
+      a.init = None;
+    }
+  }
+
   fn new_conversation(&mut self) -> SessionInfo {
     if let Some(m) = &self.shared.memory {
       m.refresh();
@@ -2897,6 +3197,9 @@ impl State {
     self.conv = fresh_conversation(&self.session);
     self.conv.system = system;
     self.forget_context();
+    if let Some(rec) = &self.checkpoints {
+      rec.set_conversation(None);
+    }
     self.started(false, Vec::new());
     SessionInfo {
       id: None,
@@ -2963,6 +3266,9 @@ impl State {
     }
     self.conv = conv;
     self.forget_context();
+    if let Some(rec) = &self.checkpoints {
+      rec.set_conversation(self.conv.id.as_deref());
+    }
     self.started(true, lines.clone());
     Ok(self.info(lines))
   }

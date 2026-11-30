@@ -17,6 +17,7 @@ pub mod audit;
 pub mod board;
 pub mod capture;
 pub mod chat;
+pub mod checkpoints;
 pub mod client;
 pub mod config;
 pub mod context;

@@ -313,6 +313,17 @@ pub struct HelpersConfig {
   pub orchestrate: Option<bool>,
 }
 
+/// `[checkpoints]`: what chook keeps of the files before it changes them,
+/// so that `/undo` and `/rewind` can put them back (see docs/agent.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointsConfig {
+  /// Keep the files' earlier states (default true).
+  pub enabled: Option<bool>,
+  /// Most megabytes (MiB) kept per conversation (default 256).
+  pub max_mb: Option<u64>,
+}
+
 /// `[context]`: how chook keeps a long conversation inside the model's
 /// context window (see docs/context.md).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -439,6 +450,7 @@ pub struct FileConfig {
   pub helpers: Option<HelpersConfig>,
   pub updates: Option<UpdatesConfig>,
   pub context: Option<ContextConfig>,
+  pub checkpoints: Option<CheckpointsConfig>,
   /// `[mcp]`: MCP servers (see docs/mcp.md).
   pub mcp: Option<crate::mcp::config::McpConfig>,
   /// The text the file was parsed from, for line numbers.
@@ -1375,8 +1387,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # asks), "auto-edit" (the default: changes inside the folder apply without
 # asking, helper agents ask) or "yolo" (nothing asks). Shift+Tab in the
 # chat switches it. Rules win over the mode: "<class>" or "<class>:<glob>"
-# with the classes read, write, edit, spawn, merge, exec, memory and net
-# ("memory:write" is saving, changing and forgetting memories). Globs
+# with the classes read, write, edit, delete, spawn, merge, run, exec,
+# memory, mcp and net ("memory:write" is saving, changing and forgetting
+# memories; "delete" asks in auto-edit too). Globs
 # are relative to the folder, or absolute ("~/notes/**"). A deny always
 # wins, then ask, then allow. A project can add rules of its own in
 # .chook/config.toml, but only deny and ask: it can never loosen these.
@@ -1478,6 +1491,13 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # elide_after = 4
 # auto_recall = true
 # compact_model = "claude-haiku-5-5"
+
+# What chook keeps of the files before it changes them, for /undo and
+# /rewind (docs/agent.md): on, and at most 256 MB per conversation.
+#
+# [checkpoints]
+# enabled = true
+# max_mb = 256
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -2442,7 +2462,7 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, spawn, merge, run, exec, memory, mcp, net"
+       edit, delete, spawn, merge, run, exec, memory, mcp, net"
     );
     let e = err("[memory]\nbudget = 0\n");
     assert!(

@@ -211,6 +211,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   let file_config = crate::config::load_file_config()?;
   crate::models::install(&file_config.models);
   chook_core::context::install(file_config.context.as_ref());
+  chook_core::checkpoints::install(file_config.checkpoints.as_ref());
   // The chicken fact of the initialize answer follows `fun = false`.
   crate::fun::set_enabled(file_config.fun != Some(false));
   // The folders: a restart's (CHOOK_RESTART), the project's, the root
@@ -576,6 +577,10 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       with_params!(p::CompactParams, |p| later!(engine.compact(p.focus)))
     }
     method::SESSION_CONTEXT => later!(engine.context()),
+    method::SESSION_CHECKPOINTS => later!(engine.checkpoints()),
+    method::SESSION_REWIND => {
+      with_params!(p::RewindParams, |p| later!(engine.rewind(p)))
+    }
     method::TURN_SEND => with_params!(p::SendParams, |p| {
       if p.text.trim().is_empty() && p.attachments.is_empty() {
         return ready(Err(rpc_error(
@@ -828,6 +833,7 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         e.instructions_read(&p.file).map_err(failed)
       })
     }),
+    method::INSTRUCTIONS_INIT => ready(value(engine.init_instructions())),
     method::INSTRUCTIONS_WRITE => {
       with_params!(p::InstructionsWriteParams, |p| {
         off_thread(engine, move |e| {

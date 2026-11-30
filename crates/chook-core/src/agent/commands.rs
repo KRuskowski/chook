@@ -177,6 +177,7 @@ impl Agent {
           located: None,
           glob: Some(&exact),
           permanent_glob: Some(&prefix),
+          more: Vec::new(),
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {

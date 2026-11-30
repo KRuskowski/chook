@@ -426,6 +426,24 @@ fn footer(app: &App, view: &InstructionsView, inner: f32) -> Widget {
   } else {
     (Icon::Eye, "Preview")
   };
+  // `/init`: the model proposes the project's file (or improvements).
+  let has_project_file = view.list.as_ref().is_some_and(|l| {
+    l.files
+      .iter()
+      .any(|f| matches!(f.id.as_str(), "CHOOK.md" | "AGENTS.md") && f.exists)
+  });
+  let init = if has_project_file {
+    "Improve with chook"
+  } else {
+    "Write CHOOK.md with chook"
+  };
+  buttons.push(ui::icon_button(
+    Icon::WandSparkles,
+    init,
+    "instr-init",
+    Look::Flat,
+    theme,
+  ));
   buttons.push(ui::icon_button(
     icon,
     text,

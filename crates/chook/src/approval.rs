@@ -782,6 +782,26 @@ mod tests {
     );
   }
 
+  #[test]
+  fn moves_and_deletes_are_laid_out_like_changes() {
+    let change = Change {
+      title: "move_file a.rs → b.rs",
+      summary: "Move a.rs to b.rs",
+      diff: "rename from a.rs\nrename to b.rs\n",
+    };
+    assert_eq!(
+      render_change_layout(&change, 40, false),
+      " ● move_file a.rs → b.rs\n   ⎿ Move a.rs to b.rs\n     rename from \
+       a.rs\n     rename to b.rs\n"
+    );
+    let diff = "--- a/x\n+++ /dev/null\n@@ -1,50 +0,0 @@\n-gone\n… 49 more \
+                lines not shown\n";
+    let coloured = render_change("Delete x (50 lines)", diff, true);
+    let t = theme::current();
+    assert!(coloured.contains(&format!("{}-gone{Reset}", t.diff_removed)));
+    assert!(coloured.contains(&format!("{}… 49 more", t.dim)));
+  }
+
   fn type_keys(
     keys: &mut LineKeys,
     events: &[crossterm::event::KeyEvent],

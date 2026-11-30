@@ -42,10 +42,15 @@ pub enum Entry {
     messages: u64,
     notes: Vec<String>,
   },
-  /// A question, with the files attached to it.
+  /// A question, with the files attached to it. `turn` is its index in
+  /// the conversation's messages, once known (from the history or a
+  /// `checkpoint_recorded`); `changed` how many files its turn changed
+  /// that can still be put back ("Undo changes").
   User {
     text: String,
     attachments: Vec<Attachment>,
+    turn: Option<u64>,
+    changed: u32,
   },
   /// One request's answer. `reasoning` is shown folded unless
   /// `show_reasoning`.
@@ -550,6 +555,8 @@ impl Transcript {
           entries.push(Entry::User {
             text: m.text.clone(),
             attachments: m.attachments.clone(),
+            turn: Some(i as u64),
+            changed: 0,
           });
           if !m.recalled.is_empty() {
             entries.push(Entry::Recalled {
@@ -628,6 +635,41 @@ impl Transcript {
     self.items.splice(at..at, new);
   }
 
+  /// Sets how many files each question's turn changed, by its turn
+  /// (from `session/checkpoints`); questions not listed changed none.
+  pub fn set_changes(&mut self, by_turn: &[(u64, u32)]) {
+    let ids: Vec<(u64, Option<u64>)> = self
+      .items
+      .iter()
+      .filter_map(|i| match &i.entry {
+        Entry::User { turn, .. } => Some((i.id, *turn)),
+        _ => None,
+      })
+      .collect();
+    for (id, turn) in ids {
+      let n = turn
+        .and_then(|t| by_turn.iter().find(|(x, _)| *x == t))
+        .map_or(0, |(_, n)| *n);
+      self.update(id, |e| {
+        if let Entry::User { changed, .. } = e {
+          *changed = n;
+        }
+      });
+    }
+  }
+
+  /// Drops everything after the start of the conversation, before the
+  /// history is loaded again (after a rewind of the conversation).
+  pub fn clear_messages(&mut self) {
+    let keep = self
+      .items
+      .iter()
+      .position(|i| matches!(i.entry, Entry::Session { .. }))
+      .map_or(0, |i| i + 1);
+    self.items.truncate(keep);
+    self.current = None;
+  }
+
   /// Adds an approval request to the transcript.
   pub fn approval(&mut self, req: &ApprovalRequest) {
     self.push(Entry::Approval {
@@ -668,6 +710,8 @@ impl Transcript {
         self.push(Entry::User {
           text: text.clone(),
           attachments: attachments.clone(),
+          turn: None,
+          changed: 0,
         });
       }
       Event::ToolAttachments {
@@ -919,6 +963,27 @@ impl Transcript {
           text: message.clone(),
         });
       }
+      // The question of the turn that just ended: it can be undone.
+      Event::CheckpointRecorded { turn, files } => {
+        let last = self
+          .items
+          .iter()
+          .rev()
+          .find(|i| matches!(i.entry, Entry::User { .. }))
+          .map(|i| i.id);
+        let n = files.len() as u32;
+        if let Some(id) = last {
+          self.update(id, |e| {
+            if let Entry::User {
+              turn: t, changed, ..
+            } = e
+            {
+              *t = Some(*turn);
+              *changed = n;
+            }
+          });
+        }
+      }
       Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
@@ -931,7 +996,8 @@ impl Transcript {
       | Event::UpdateAvailable { .. }
       | Event::DocumentIndexing { .. }
       | Event::DocumentIndexed { .. }
-      | Event::McpServer(_) => return false,
+      | Event::Rewound(_) => return false,
+      Event::McpServer(_) => return false,
     }
     true
   }

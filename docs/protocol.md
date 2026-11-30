@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*` methods and the `instructions/*` methods are answered at once, also during a turn.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*` methods and the `instructions/*` methods are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
 
 ## Methods
 
@@ -49,6 +49,8 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)) |
 | `session/compact` | `{focus?}` | `Compacted`: compacts the conversation now (`/compact`); waits for a running turn; error `-32000` "nothing to compact yet" when there is nothing to summarize or cut down |
 | `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
+| `session/checkpoints` | none | `CheckpointList`: every question of the conversation with the files its turn changed (see [Checkpoints](#checkpoints)) |
+| `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn |
 | `turn/send` | `{text, attachments?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
@@ -91,6 +93,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `instructions/init` | none | `{queued}`: a turn in which the model proposes the project's `CHOOK.md` (or improvements to it), always shown for approval (`/init`) |
 | `documents/list` | none | `DocumentList`: the indexed documents the session can search: the conversation's, the project's, global ones (see [Documents](#documents)) |
 | `documents/keep` | `{document, to?}` | `{document: DocumentInfo}`: keeps a document for `project` (the default) or `global`, or gives it back to the `conversation` |
 | `documents/forget` | `{document}` | `{document: DocumentInfo}`: deletes a document with its index (ask the user first); `document` is how it was |
@@ -298,6 +301,37 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 < {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
 ```
 
+`instructions/init` (no params, result `{queued}` like `turn/send`) starts the turn of `/init` ([memory.md](memory.md#a-chookmd-written-by-the-model-init)): the model looks through the project and writes the project's `CHOOK.md`, or improves the `CHOOK.md` or `AGENTS.md` there. Its events are those of any turn; the change comes as an `approval_requested` in every mode, and nothing but that file can change in this turn. It fails like `turn/send` would (an `error` notice and a `turn_finished` with outcome `error`) in a session without file tools or in `chat` mode.
+
+## Checkpoints
+
+Before the file tools change anything, the engine keeps what each path was, per turn (see [agent.md](agent.md#undoing-changes-checkpoints)). A turn is named by the index of its question in the conversation's messages (`turn`; the same index as in `session/history`).
+
+| Type | Fields |
+| --- | --- |
+| `CheckpointList` | `turns: [CheckpointTurn], unavailable?, bytes, limit` |
+| `CheckpointTurn` | `turn, number, question, time?, files: [CheckpointFile], merges: [CheckpointMerge], unrecorded: [path]` |
+| `CheckpointFile` | `path, change, note?` |
+| `CheckpointMerge` | `helper, repo?, commit, revert` |
+| `RewindParams` | `turn, scope?, conflicts?, dry_run?` |
+| `Rewound` | `turn, dry_run, applied, files: [RewoundFile], conflicts, merges, unrecorded, conversation, question?, messages, notices` |
+| `RewoundFile` | `path, action, outcome, detail?` |
+
+- `session/checkpoints` lists every question, oldest first, also those whose turn changed nothing (they can still be rewound in the conversation). `number` counts the questions from 1; `question` is the start of its text. `change` is `created`, `modified`, `deleted`, `folder_created`, `folder_deleted` or `other`; a move shows as the old path `deleted` (`note` `moved to ...`) and the new one `created`. `unavailable` says why files cannot be put back in this session (no data folder, `[checkpoints] enabled = false`); `bytes` and `limit` are what the conversation keeps and may keep.
+- `session/rewind` goes back to before the question `turn`, over every turn from there on. `scope` is `both` (default), `files` or `conversation`. With the files, every path those turns changed gets back what it was before the first of them changed it; `action` says how (`restore`, `recreate`, `remove`, `remove_folder`, `recreate_folder`, `nothing`). A path whose state is not what chook left there (changed by something else since, or between two of chook's changes) is a conflict: with `conflicts` `stop` (default) nothing at all is done, the result has `applied: false`, the count in `conflicts` and those files with `outcome` `conflict` and why in `detail`; ask the user, then send again with `skip` (leave them, do the rest) or `overwrite`. `dry_run: true` only says what would happen. With the conversation (and not stopped), the question and everything after it are removed from the conversation and saved; `question` is its text, for the input box, and `messages` how many messages are left. What was put back is no longer listed.
+- `merges` are helpers' merges in those turns: git merge commits, which are not undone; `revert` is the command that undoes one (`git -C <folder> revert -m 1 <commit>`). `unrecorded` are files whose earlier state was not kept (larger than 64 MiB, or the conversation's limit was reached); they stay as they are. `notices` say all of this in words for the user.
+- Changes made by `run_command` and by other programs are not kept; one that touched a file chook changed shows as a conflict.
+- Events: `checkpoint_recorded` `{turn, files}` at the end of a turn that changed files (`files` as the model saw them), for a client to offer an undo on that question; `rewound` (`Rewound`) after a rewind that did something, also when another client asked for it. A client that shows the conversation reloads it (`session/history`) when `conversation` is set.
+
+The JSON Schemas are `checkpoint-list.json`, `rewind-params.json` and `rewound.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":8,"method":"session/checkpoints"}
+< {"jsonrpc":"2.0","id":8,"result":{"turns":[{"turn":0,"number":1,"question":"refactor","time":"2026-11-29T21:40:02+01:00","files":[{"path":"src/util.rs","change":"deleted","note":"moved to src/helpers.rs"},{"path":"src/helpers.rs","change":"created","note":"moved from src/util.rs"},{"path":"NOTES.md","change":"deleted","note":null}],"merges":[],"unrecorded":[]}],"unavailable":null,"bytes":102,"limit":268435456}}
+> {"jsonrpc":"2.0","id":9,"method":"session/rewind","params":{"turn":0,"scope":"files"}}
+< {"jsonrpc":"2.0","id":9,"result":{"turn":0,"dry_run":false,"applied":true,"files":[{"path":"src/util.rs","action":"recreate","outcome":"done","detail":null},{"path":"src/helpers.rs","action":"remove","outcome":"done","detail":null},{"path":"NOTES.md","action":"recreate","outcome":"done","detail":null}],"conflicts":0,"merges":[],"unrecorded":[],"conversation":false,"question":null,"messages":7,"notices":[]}}
+```
+
 ## Long conversations
 
 How chook keeps a conversation inside the model's window is in [context.md](context.md). For a client:
@@ -401,6 +435,8 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `update_available` | `version, current, url, note?` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page, `note` a sentence on what happens next, e.g. that it is downloaded and installed at the next start); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |
 | `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message` |
+| `checkpoint_recorded` | `turn, files` | the turn that just ended changed these files, and chook kept what they were (see [Checkpoints](#checkpoints)) |
+| `rewound` | `Rewound` | files were put back or the conversation taken back (`session/rewind`) |
 | `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 

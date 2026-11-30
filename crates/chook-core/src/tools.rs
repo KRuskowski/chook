@@ -46,10 +46,15 @@
 //!    messages.push(tool_message(call.id, result));
 //!    ```
 //!
-//!    Plans may be applied in any order: an `edit_file` whose file was
-//!    changed by an earlier approved edit is re-applied to the new content
-//!    when its `old_text` still matches exactly once; a `write_file` whose
-//!    file changed in between is refused instead of overwriting.
+//!    Plans may be applied in any order: an `edit_file` or `multi_edit`
+//!    whose file was changed by an earlier approved edit is re-applied to
+//!    the new content when its texts still match; a `write_file`,
+//!    `delete_file` or `move_file` whose file changed in between is
+//!    refused instead of overwriting.
+//!
+//!    Before a change reaches the disk, the sandbox's checkpoint recorder
+//!    (if any, see [`crate::checkpoints`]) keeps what every path it
+//!    touches was, so the change can be undone.
 //!
 //! 4. Optionally show [`Sandbox::take_audit_error`] after each call; tool
 //!    calls never fail because the audit log cannot be written.
@@ -73,8 +78,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 
+use crate::permissions::Class;
 use crate::sandbox::{
-  Access, Intent, Resolved, SKIP_DIRS, Sandbox, Visibility, is_secret, rel_of,
+  Access, Intent, Located, Resolved, SKIP_DIRS, Sandbox, Visibility, is_secret,
+  rel_of,
 };
 
 /// Most bytes `read_file` returns in one call.
@@ -95,7 +102,21 @@ const BINARY_PROBE: usize = 8192;
 /// Names of the tools that never change anything.
 pub const READ_TOOLS: [&str; 3] = ["list_files", "read_file", "search"];
 /// Names of the tools that change files (only with [`Access::ReadWrite`]).
-pub const WRITE_TOOLS: [&str; 2] = ["write_file", "edit_file"];
+pub const WRITE_TOOLS: [&str; 6] = [
+  "write_file",
+  "edit_file",
+  "multi_edit",
+  "create_dir",
+  "delete_file",
+  "move_file",
+];
+/// Most entries (files and folders) a folder `move_file` moves.
+pub const MOVE_DIR_LIMIT: usize = 1000;
+/// Largest file `delete_file` and `move_file` take on (its content is kept
+/// for undoing; see [`crate::checkpoints::FILE_LIMIT`]).
+pub const ENTRY_LIMIT: u64 = crate::checkpoints::FILE_LIMIT;
+/// Lines of a deleted file shown before its approval.
+const REMOVED_PREVIEW: usize = 40;
 
 /// One function call from the model, as sent in the OpenAI format.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,6 +156,18 @@ pub struct Plan {
   pub(crate) tool: String,
   pub(crate) paths: Vec<String>,
   pub(crate) kind: PlanKind,
+  /// What a change touches, for the permission decision.
+  pub(crate) targets: Vec<Target>,
+}
+
+/// A path a change touches and the permission class it counts as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+  pub class: Class,
+  pub located: Located,
+  /// The `s` and `p` answers add a rule for it (the top of a moved
+  /// folder, not every file in it).
+  pub rule: bool,
 }
 
 #[derive(Debug)]
@@ -143,6 +176,57 @@ pub(crate) enum PlanKind {
   Output(String),
   /// A file change that has not been written yet.
   Change(Box<Change>),
+  /// A file (or empty folder) to delete.
+  Delete(Box<Removal>),
+  /// A file or folder to move.
+  Move(Box<Relocation>),
+  /// A folder to create.
+  CreateDir(Box<NewDir>),
+}
+
+/// One replacement of `edit_file` or `multi_edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Edit {
+  pub old_text: String,
+  pub new_text: String,
+  #[serde(default)]
+  pub replace_all: bool,
+}
+
+/// A planned `delete_file`.
+#[derive(Debug)]
+pub(crate) struct Removal {
+  pub abs: PathBuf,
+  pub rel: String,
+  /// The file's content; `None` for an empty folder.
+  pub old: Option<Vec<u8>>,
+  pub diff: String,
+  pub lines: usize,
+  pub binary: bool,
+}
+
+/// A planned `move_file`.
+#[derive(Debug)]
+pub(crate) struct Relocation {
+  pub from: PathBuf,
+  pub from_rel: String,
+  pub to: PathBuf,
+  pub to_rel: String,
+  /// The paths below a moved folder, relative to it; empty for a file.
+  pub entries: Vec<PathBuf>,
+  pub dir: bool,
+  /// The content of a file at `to` that the move replaces.
+  pub replaced: Option<Vec<u8>>,
+  /// The source's content (a file) when planned, to see it is unchanged.
+  pub content: Option<Vec<u8>>,
+  pub diff: String,
+}
+
+/// A planned `create_dir`.
+#[derive(Debug)]
+pub(crate) struct NewDir {
+  pub abs: PathBuf,
+  pub rel: String,
 }
 
 /// A computed but unwritten file change.
@@ -156,8 +240,9 @@ pub(crate) struct Change {
   pub old: Option<Vec<u8>>,
   /// Content to write.
   pub new: Vec<u8>,
-  /// For `edit_file`: the replacement, to redo it on newer content.
-  pub edit: Option<(String, String)>,
+  /// For `edit_file` and `multi_edit`: the replacements, to redo them on
+  /// newer content.
+  pub edits: Option<Vec<Edit>>,
   pub diff: String,
   pub added: usize,
   pub removed: usize,
@@ -181,14 +266,24 @@ impl Plan {
 
   /// True when the plan changes a file and the user should approve it.
   pub fn needs_approval(&self) -> bool {
-    matches!(self.kind, PlanKind::Change(_))
+    !matches!(self.kind, PlanKind::Output(_))
+  }
+
+  /// What the change touches and as which permission class, the first
+  /// being the path the call is about; empty for read-only tools.
+  pub fn targets(&self) -> &[Target] {
+    &self.targets
   }
 
   /// Unified diff of the change (lines ending in CRLF are shown without the
-  /// CR). `None` for read-only tools.
+  /// CR); for a delete the removed lines (the first of them), for a move
+  /// `rename from` and `rename to`. `None` for read-only tools.
   pub fn diff(&self) -> Option<&str> {
     match &self.kind {
       PlanKind::Change(change) => Some(&change.diff),
+      PlanKind::Delete(d) => Some(&d.diff),
+      PlanKind::Move(m) => Some(&m.diff),
+      PlanKind::CreateDir(_) => Some(""),
       PlanKind::Output(_) => None,
     }
   }
@@ -197,15 +292,22 @@ impl Plan {
   pub fn output(&self) -> Option<&str> {
     match &self.kind {
       PlanKind::Output(text) => Some(text),
-      PlanKind::Change(_) => None,
+      _ => None,
     }
   }
 
   /// One line for the approval prompt, e.g. `Edit src/main.rs (+2 -1)`.
   pub fn summary(&self) -> String {
     match &self.kind {
-      PlanKind::Change(c) => match (&c.old, &c.edit) {
+      PlanKind::Change(c) => match (&c.old, &c.edits) {
         (None, _) => format!("Create {} (+{} lines)", c.rel, c.added),
+        (Some(_), Some(edits)) if edits.len() > 1 => format!(
+          "Edit {} in {} places (+{} -{})",
+          c.rel,
+          edits.len(),
+          c.added,
+          c.removed
+        ),
         (Some(_), Some(_)) => {
           format!("Edit {} (+{} -{})", c.rel, c.added, c.removed)
         }
@@ -213,10 +315,54 @@ impl Plan {
           format!("Overwrite {} (+{} -{})", c.rel, c.added, c.removed)
         }
       },
+      PlanKind::Delete(d) => match (&d.old, d.binary) {
+        (None, _) => format!("Delete the empty folder {}/", d.rel),
+        (Some(old), true) => format!(
+          "Delete {} (binary, {})",
+          d.rel,
+          crate::attach::size_label(old.len() as u64)
+        ),
+        (Some(_), false) => {
+          format!("Delete {} ({})", d.rel, lines_label(d.lines))
+        }
+      },
+      PlanKind::Move(m) => {
+        let what = if m.dir {
+          format!(
+            "Move the folder {}/ to {}/ ({})",
+            m.from_rel,
+            m.to_rel,
+            entries_label(m.entries.len())
+          )
+        } else {
+          format!("Move {} to {}", m.from_rel, m.to_rel)
+        };
+        match &m.replaced {
+          Some(_) => format!("{what}, replacing the file there"),
+          None => what,
+        }
+      }
+      PlanKind::CreateDir(d) => format!("Create the folder {}/", d.rel),
       PlanKind::Output(_) => {
         format!("{} {}", self.tool, self.paths.join(" "))
       }
     }
+  }
+}
+
+fn lines_label(n: usize) -> String {
+  if n == 1 {
+    "1 line".to_string()
+  } else {
+    format!("{n} lines")
+  }
+}
+
+fn entries_label(n: usize) -> String {
+  if n == 1 {
+    "1 entry".to_string()
+  } else {
+    format!("{n} entries")
   }
 }
 
@@ -322,8 +468,9 @@ pub fn definitions(access: Access) -> Value {
       "edit_file",
       "Replace one exact piece of text in an existing file. old_text must \
        match the file exactly, including whitespace and indentation, and \
-       must occur exactly once; include enough surrounding lines to make it \
-       unique. The user approves every change.",
+       must occur exactly once (include enough surrounding lines to make it \
+       unique), unless replace_all is true, which replaces every \
+       occurrence. The user approves every change.",
       json!({
         "path": {
           "type": "string",
@@ -336,9 +483,105 @@ pub fn definitions(access: Access) -> Value {
         "new_text": {
           "type": "string",
           "description": "The text to put in its place."
+        },
+        "replace_all": {
+          "type": "boolean",
+          "description": "Replace every occurrence of old_text, for \
+                          example to rename something throughout the \
+                          file. Default: false."
         }
       }),
       &["path", "old_text", "new_text"],
+    ));
+    tools.push(function(
+      "multi_edit",
+      "Make several exact replacements in one file at once. The edits are \
+       applied in order, each to the result of the one before, with the \
+       rules of edit_file; if any of them does not match, none is applied \
+       and the file stays as it was. Prefer it to several edit_file calls \
+       on the same file.",
+      json!({
+        "path": {
+          "type": "string",
+          "description": "File to change, relative to the project folder."
+        },
+        "edits": {
+          "type": "array",
+          "minItems": 1,
+          "description": "The replacements, in order.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "old_text": {
+                "type": "string",
+                "description": "The exact text to replace."
+              },
+              "new_text": {
+                "type": "string",
+                "description": "The text to put in its place."
+              },
+              "replace_all": {
+                "type": "boolean",
+                "description": "Replace every occurrence. Default: false."
+              }
+            },
+            "required": ["old_text", "new_text"],
+            "additionalProperties": false
+          }
+        }
+      }),
+      &["path", "edits"],
+    ));
+    tools.push(function(
+      "create_dir",
+      "Create a folder (and any missing folders above it) in the project \
+       folder. Not needed before write_file, which creates missing folders \
+       itself.",
+      json!({
+        "path": {
+          "type": "string",
+          "description": "Folder to create, relative to the project folder."
+        }
+      }),
+      &["path"],
+    ));
+    tools.push(function(
+      "delete_file",
+      "Delete a file, or an empty folder, in the project folder. The user \
+       is asked first unless their settings allow deleting; chook keeps \
+       what was deleted so the user can undo it.",
+      json!({
+        "path": {
+          "type": "string",
+          "description": "File or empty folder to delete, relative to the \
+                          project folder."
+        }
+      }),
+      &["path"],
+    ));
+    tools.push(function(
+      "move_file",
+      "Move or rename a file or a folder within the project's folders. \
+       Missing folders above the new path are created. Refuses to replace \
+       an existing file unless overwrite is true; never replaces a folder.",
+      json!({
+        "from": {
+          "type": "string",
+          "description": "File or folder to move, relative to the project \
+                          folder."
+        },
+        "to": {
+          "type": "string",
+          "description": "Its new path, relative to the project folder \
+                          (the full path, not the folder to move it into)."
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Replace a file that already exists at `to`. \
+                          Default: false."
+        }
+      }),
+      &["from", "to"],
     ));
   }
   Value::Array(tools)
@@ -398,6 +641,27 @@ struct EditArgs {
   path: String,
   old_text: String,
   new_text: String,
+  #[serde(default)]
+  replace_all: bool,
+}
+
+#[derive(Deserialize)]
+struct MultiEditArgs {
+  path: String,
+  edits: Vec<Edit>,
+}
+
+#[derive(Deserialize)]
+struct PathArgs {
+  path: String,
+}
+
+#[derive(Deserialize)]
+struct MoveArgs {
+  from: String,
+  to: String,
+  #[serde(default)]
+  overwrite: bool,
 }
 
 fn parse_args<T: DeserializeOwned>(
@@ -422,12 +686,19 @@ pub(crate) fn plan(sb: &Sandbox, call: &ToolCall) -> Result<Plan, ToolError> {
     tool: name.to_string(),
     paths,
     kind: PlanKind::Output(text),
+    targets: Vec::new(),
   };
-  let change = |c: Change| Plan {
-    id: call.id.clone(),
-    tool: name.to_string(),
-    paths: vec![c.rel.clone()],
-    kind: PlanKind::Change(Box::new(c)),
+  let planned =
+    |paths: Vec<String>, kind: PlanKind, targets: Vec<Target>| Plan {
+      id: call.id.clone(),
+      tool: name.to_string(),
+      paths,
+      kind,
+      targets,
+    };
+  let change = |c: Change, class: Class| {
+    let targets = vec![target(sb, class, &c.abs, true)];
+    planned(vec![c.rel.clone()], PlanKind::Change(Box::new(c)), targets)
   };
   match name {
     "list_files" => {
@@ -442,17 +713,56 @@ pub(crate) fn plan(sb: &Sandbox, call: &ToolCall) -> Result<Plan, ToolError> {
       let (rel, text) = search(sb, parse_args(name, &call.arguments)?)?;
       Ok(output(vec![rel], text))
     }
-    "write_file" | "edit_file" if sb.access() == Access::ReadOnly => {
+    name if WRITE_TOOLS.contains(&name) && sb.access() == Access::ReadOnly => {
       Err(ToolError::new(format!(
         "{name} is not available: this session has read-only access to the \
          files. Only list_files, read_file and search can be used."
       )))
     }
-    "write_file" => {
-      Ok(change(plan_write(sb, parse_args(name, &call.arguments)?)?))
+    "write_file" => Ok(change(
+      plan_write(sb, parse_args(name, &call.arguments)?)?,
+      Class::Write,
+    )),
+    "edit_file" => Ok(change(
+      plan_edit(sb, parse_args(name, &call.arguments)?)?,
+      Class::Edit,
+    )),
+    "multi_edit" => Ok(change(
+      plan_multi_edit(sb, parse_args(name, &call.arguments)?)?,
+      Class::Edit,
+    )),
+    "create_dir" => {
+      let args: PathArgs = parse_args(name, &call.arguments)?;
+      match plan_create_dir(sb, &args.path)? {
+        Err(text) => Ok(output(vec![args.path], text)),
+        Ok(d) => {
+          let targets = vec![target(sb, Class::Write, &d.abs, true)];
+          Ok(planned(
+            vec![d.rel.clone()],
+            PlanKind::CreateDir(Box::new(d)),
+            targets,
+          ))
+        }
+      }
     }
-    "edit_file" => {
-      Ok(change(plan_edit(sb, parse_args(name, &call.arguments)?)?))
+    "delete_file" => {
+      let args: PathArgs = parse_args(name, &call.arguments)?;
+      let d = plan_delete(sb, &args.path)?;
+      let targets = vec![target(sb, Class::Delete, &d.abs, true)];
+      Ok(planned(
+        vec![d.rel.clone()],
+        PlanKind::Delete(Box::new(d)),
+        targets,
+      ))
+    }
+    "move_file" => {
+      let m = plan_move(sb, parse_args(name, &call.arguments)?)?;
+      let targets = move_targets(sb, &m);
+      Ok(planned(
+        vec![m.from_rel.clone(), m.to_rel.clone()],
+        PlanKind::Move(Box::new(m)),
+        targets,
+      ))
     }
     _ => {
       let available: Vec<&str> = match sb.access() {
@@ -1116,7 +1426,32 @@ fn plan_write(sb: &Sandbox, args: WriteArgs) -> Result<Change, ToolError> {
 }
 
 fn plan_edit(sb: &Sandbox, args: EditArgs) -> Result<Change, ToolError> {
-  let target = sb.resolve(&args.path, Intent::Write)?;
+  let edit = Edit {
+    old_text: args.old_text,
+    new_text: args.new_text,
+    replace_all: args.replace_all,
+  };
+  plan_edits(sb, &args.path, vec![edit])
+}
+
+fn plan_multi_edit(
+  sb: &Sandbox,
+  args: MultiEditArgs,
+) -> Result<Change, ToolError> {
+  if args.edits.is_empty() {
+    return Err(ToolError::new(
+      "edits is empty; give at least one replacement.",
+    ));
+  }
+  plan_edits(sb, &args.path, args.edits)
+}
+
+fn plan_edits(
+  sb: &Sandbox,
+  path: &str,
+  edits: Vec<Edit>,
+) -> Result<Change, ToolError> {
+  let target = sb.resolve(path, Intent::Write)?;
   if target.meta.is_none() {
     return Err(ToolError::new(format!(
       "`{}` does not exist. Use write_file to create a new file.",
@@ -1124,18 +1459,44 @@ fn plan_edit(sb: &Sandbox, args: EditArgs) -> Result<Change, ToolError> {
     )));
   }
   let old = read_for_change(&target)?;
-  let new = apply_edit(&old, &args.old_text, &args.new_text, &target.rel)?;
-  let edit = Some((args.old_text, args.new_text));
-  Ok(Change::new(target, Some(old), new, edit))
+  let new = apply_edits(&old, &edits, &target.rel)?;
+  Ok(Change::new(target, Some(old), new, Some(edits)))
 }
 
-/// Replaces the single occurrence of `old_text` in `content`. When the file
-/// uses CRLF and `old_text` has bare LFs, both texts are matched and
-/// inserted with CRLF.
+/// Applies `edits` in order, each to the result of the one before; any
+/// that does not apply fails them all (the error says which one).
+pub(crate) fn apply_edits(
+  content: &[u8],
+  edits: &[Edit],
+  rel: &str,
+) -> Result<Vec<u8>, ToolError> {
+  let mut now = content.to_vec();
+  for (i, e) in edits.iter().enumerate() {
+    now = apply_edit(&now, &e.old_text, &e.new_text, e.replace_all, rel)
+      .map_err(|err| {
+        if edits.len() == 1 {
+          err
+        } else {
+          ToolError::new(format!(
+            "Edit {} of {}: {err} None of the edits was applied; `{rel}` is \
+             unchanged.",
+            i + 1,
+            edits.len()
+          ))
+        }
+      })?;
+  }
+  Ok(now)
+}
+
+/// Replaces the single occurrence of `old_text` in `content` (every one
+/// with `all`). When the file uses CRLF and `old_text` has bare LFs, both
+/// texts are matched and inserted with CRLF.
 pub(crate) fn apply_edit(
   content: &[u8],
   old_text: &str,
   new_text: &str,
+  all: bool,
   rel: &str,
 ) -> Result<Vec<u8>, ToolError> {
   if old_text.is_empty() {
@@ -1167,8 +1528,9 @@ pub(crate) fn apply_edit(
     }
   }
   match count {
-    1 => Ok(text.replacen(find.as_ref(), &replace, 1).into_bytes()),
     0 => Err(not_found(text, old_text, rel)),
+    _ if all => Ok(text.replace(find.as_ref(), &replace).into_bytes()),
+    1 => Ok(text.replacen(find.as_ref(), &replace, 1).into_bytes()),
     n => {
       let lines: Vec<String> = text
         .match_indices(find.as_ref())
@@ -1177,7 +1539,8 @@ pub(crate) fn apply_edit(
         .collect();
       Err(ToolError::new(format!(
         "old_text occurs {n} times in `{rel}` (starting at lines {}). It \
-         must match exactly once: include more of the surrounding lines.",
+         must match exactly once: include more of the surrounding lines, \
+         or set replace_all to change every occurrence.",
         lines.join(", ")
       )))
     }
@@ -1219,7 +1582,7 @@ impl Change {
     target: Resolved,
     old: Option<Vec<u8>>,
     new: Vec<u8>,
-    edit: Option<(String, String)>,
+    edits: Option<Vec<Edit>>,
   ) -> Change {
     // Diff without CRs so CRLF files do not show `^M` everywhere.
     let old_text = old
@@ -1254,12 +1617,307 @@ impl Change {
       rel: target.rel,
       old,
       new,
-      edit,
+      edits,
       diff,
       added,
       removed,
     }
   }
+}
+
+/// The permission target of a canonical path.
+fn target(sb: &Sandbox, class: Class, abs: &Path, rule: bool) -> Target {
+  Target {
+    class,
+    located: sb.located(abs),
+    rule,
+  }
+}
+
+/// A move counts as changing its source and writing its destination,
+/// and, when it replaces a file, as deleting that one; a folder's move
+/// counts for everything in it too.
+fn move_targets(sb: &Sandbox, m: &Relocation) -> Vec<Target> {
+  let mut out = vec![
+    target(sb, Class::Edit, &m.from, true),
+    target(sb, Class::Write, &m.to, true),
+  ];
+  if m.replaced.is_some() {
+    out.push(target(sb, Class::Delete, &m.to, true));
+  }
+  for e in &m.entries {
+    out.push(target(sb, Class::Edit, &m.from.join(e), false));
+    out.push(target(sb, Class::Write, &m.to.join(e), false));
+  }
+  out
+}
+
+/// What `create_dir` does: `Err` with the result when the folder is
+/// there already (nothing to approve).
+fn plan_create_dir(
+  sb: &Sandbox,
+  path: &str,
+) -> Result<Result<NewDir, String>, ToolError> {
+  let target = sb.resolve(path, Intent::Entry)?;
+  match &target.meta {
+    Some(m) if m.is_dir() => {
+      Ok(Err(format!("The folder `{}` already exists.", target.rel)))
+    }
+    Some(_) => Err(ToolError::new(format!(
+      "`{}` exists and is not a folder.",
+      target.rel
+    ))),
+    None => Ok(Ok(NewDir {
+      abs: target.abs,
+      rel: target.rel,
+    })),
+  }
+}
+
+fn plan_delete(sb: &Sandbox, path: &str) -> Result<Removal, ToolError> {
+  let target = sb.resolve(path, Intent::Entry)?;
+  let Some(meta) = &target.meta else {
+    return Err(ToolError::new(format!(
+      "`{}` does not exist (relative to the project folder).",
+      target.rel
+    )));
+  };
+  if meta.is_dir() {
+    let empty = fs::read_dir(&target.abs)
+      .map(|mut d| d.next().is_none())
+      .map_err(|e| {
+        ToolError::new(format!("Cannot read `{}`: {e}", target.rel))
+      })?;
+    if !empty {
+      return Err(ToolError::new(format!(
+        "`{}` is a folder with files in it. delete_file deletes files and \
+         empty folders only; delete the files in it first.",
+        target.rel
+      )));
+    }
+    return Ok(Removal {
+      abs: target.abs,
+      rel: target.rel,
+      old: None,
+      diff: String::new(),
+      lines: 0,
+      binary: false,
+    });
+  }
+  let old = read_entry(&target.abs, &target.rel)?;
+  let binary = looks_binary(&old);
+  let (diff, lines) = if binary {
+    (
+      format!(
+        "Binary file ({}), not shown\n",
+        crate::attach::size_label(old.len() as u64)
+      ),
+      0,
+    )
+  } else {
+    removal_diff(&target.rel, &old)
+  };
+  Ok(Removal {
+    abs: target.abs,
+    rel: target.rel,
+    old: Some(old),
+    diff,
+    lines,
+    binary,
+  })
+}
+
+/// Reads a file that is about to be deleted or moved: any content, at
+/// most [`ENTRY_LIMIT`] bytes, a regular file and no link.
+pub(crate) fn read_entry(abs: &Path, rel: &str) -> Result<Vec<u8>, ToolError> {
+  let io_error =
+    |e: io::Error| ToolError::new(format!("Cannot read `{rel}`: {e}"));
+  let mut file = open_for_read(abs).map_err(io_error)?;
+  let len = file.metadata().map_err(io_error)?.len();
+  if len > ENTRY_LIMIT {
+    return Err(ToolError::new(format!(
+      "`{rel}` is too large ({}; the limit is {}): chook could not keep it \
+       to undo the change. Ask the user to do this themselves.",
+      crate::attach::size_label(len),
+      crate::attach::size_label(ENTRY_LIMIT)
+    )));
+  }
+  let mut bytes = Vec::new();
+  file.read_to_end(&mut bytes).map_err(io_error)?;
+  Ok(bytes)
+}
+
+/// The removed lines of a deleted file, the first [`REMOVED_PREVIEW`] of
+/// them, as a diff; and how many lines it had.
+fn removal_diff(rel: &str, bytes: &[u8]) -> (String, usize) {
+  let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+  let lines: Vec<&str> = text.lines().collect();
+  let n = lines.len();
+  let mut out = format!("--- a/{rel}\n+++ /dev/null\n@@ -1,{n} +0,0 @@\n");
+  for line in lines.iter().take(REMOVED_PREVIEW) {
+    out.push('-');
+    out.push_str(line);
+    out.push('\n');
+  }
+  if n > REMOVED_PREVIEW {
+    out.push_str(&format!("… {} more lines not shown\n", n - REMOVED_PREVIEW));
+  }
+  (out, n)
+}
+
+fn plan_move(sb: &Sandbox, args: MoveArgs) -> Result<Relocation, ToolError> {
+  let from = sb.resolve(&args.from, Intent::Entry)?;
+  let Some(from_meta) = &from.meta else {
+    return Err(ToolError::new(format!(
+      "`{}` does not exist (relative to the project folder).",
+      from.rel
+    )));
+  };
+  let to = sb.resolve(&args.to, Intent::Entry)?;
+  if to.abs == from.abs {
+    return Err(ToolError::new(format!(
+      "`{}` and `{}` are the same file; nothing to move.",
+      from.rel, to.rel
+    )));
+  }
+  let dir = from_meta.is_dir();
+  if dir && to.abs.starts_with(&from.abs) {
+    return Err(ToolError::new(format!(
+      "`{}` is inside `{}`; a folder cannot be moved into itself.",
+      to.rel, from.rel
+    )));
+  }
+  let replaced = match &to.meta {
+    None => None,
+    Some(m) if m.is_dir() => {
+      return Err(ToolError::new(format!(
+        "`{}` is a folder. Give the full new path, e.g. `{}/{}`; \
+         move_file never replaces a folder.",
+        to.rel,
+        to.rel,
+        from.abs.file_name().unwrap_or_default().to_string_lossy()
+      )));
+    }
+    Some(_) if !args.overwrite => {
+      return Err(ToolError::new(format!(
+        "`{}` already exists. Set overwrite to true to replace it, or pick \
+         another name.",
+        to.rel
+      )));
+    }
+    Some(_) if dir => {
+      return Err(ToolError::new(format!(
+        "`{}` is a file; a folder cannot replace it.",
+        to.rel
+      )));
+    }
+    Some(_) => Some(read_entry(&to.abs, &to.rel)?),
+  };
+  let (entries, content) = if dir {
+    (folder_entries(sb, &from.abs, &from.rel)?, None)
+  } else {
+    (Vec::new(), Some(read_entry(&from.abs, &from.rel)?))
+  };
+  let mut diff = if dir {
+    format!(
+      "rename from {}/ ({})\nrename to {}/\n",
+      from.rel,
+      entries_label(entries.len()),
+      to.rel
+    )
+  } else {
+    format!("rename from {}\nrename to {}\n", from.rel, to.rel)
+  };
+  if let Some(old) = &replaced {
+    if looks_binary(old) {
+      diff.push_str(&format!(
+        "replaces {}: binary file ({}), not shown\n",
+        to.rel,
+        crate::attach::size_label(old.len() as u64)
+      ));
+    } else {
+      let (removed, _) = removal_diff(&to.rel, old);
+      diff.push_str(&removed);
+    }
+  }
+  Ok(Relocation {
+    from: from.abs,
+    from_rel: from.rel,
+    to: to.abs,
+    to_rel: to.rel,
+    entries,
+    dir,
+    replaced,
+    content,
+    diff,
+  })
+}
+
+/// Everything below a folder about to be moved, relative to it: files
+/// and folders only (no links), nothing secret, no `.git`, nothing of
+/// chook's own, at most [`MOVE_DIR_LIMIT`] of them.
+pub(crate) fn folder_entries(
+  sb: &Sandbox,
+  abs: &Path,
+  rel: &str,
+) -> Result<Vec<PathBuf>, ToolError> {
+  let mut out = Vec::new();
+  let mut stack = vec![abs.to_path_buf()];
+  while let Some(dir) = stack.pop() {
+    let read = fs::read_dir(&dir)
+      .map_err(|e| ToolError::new(format!("Cannot read `{rel}`: {e}")))?;
+    let mut names: Vec<_> = read.flatten().collect();
+    names.sort_by_key(|e| e.file_name());
+    for e in names {
+      let path = e.path();
+      let below = path.strip_prefix(abs).unwrap_or(&path).to_path_buf();
+      let shown = format!("{rel}/{}", slashed_rel(&below));
+      let kind = e.file_type().map_err(|err| {
+        ToolError::new(format!("Cannot read `{shown}`: {err}"))
+      })?;
+      if e.file_name().eq_ignore_ascii_case(".git") {
+        return Err(ToolError::new(format!(
+          "`{rel}` holds a git repository (`{shown}`); chook does not move \
+           git's files."
+        )));
+      }
+      if !sb.secrets_allowed() && is_secret(&shown) {
+        return Err(ToolError::new(format!(
+          "`{rel}` holds `{shown}`, which looks like a file with secrets; \
+           chook does not move it. Ask the user to move the folder."
+        )));
+      }
+      if sb.is_protected(&path) {
+        return Err(ToolError::new(format!(
+          "`{rel}` holds chook's own settings or data; it cannot be moved."
+        )));
+      }
+      if kind.is_dir() {
+        stack.push(path);
+      } else if !kind.is_file() {
+        return Err(ToolError::new(format!(
+          "`{shown}` is a symbolic link or another special file; move_file \
+           moves folders of files and folders only."
+        )));
+      }
+      out.push(below);
+      if out.len() > MOVE_DIR_LIMIT {
+        return Err(ToolError::new(format!(
+          "`{rel}` has more than {MOVE_DIR_LIMIT} files and folders; \
+           move_file moves smaller folders only. Ask the user to move it."
+        )));
+      }
+    }
+  }
+  out.sort();
+  Ok(out)
+}
+
+fn slashed_rel(p: &Path) -> String {
+  p.components()
+    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+    .collect::<Vec<_>>()
+    .join("/")
 }
 
 // The explicit path keeps this working when tests/landlock.rs includes

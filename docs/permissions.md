@@ -36,6 +36,7 @@ Choose the mode:
 | `read` | deny | allow | allow | allow | allow |
 | `write` | deny | deny | ask | allow | allow |
 | `edit` | deny | deny | ask | allow | allow |
+| `delete` | deny | deny | ask | ask | allow |
 | `spawn` | deny | deny | ask | ask | allow |
 | `merge` | deny | deny | ask | ask | allow |
 | `run` | deny | deny | ask | ask | allow |
@@ -46,15 +47,18 @@ Choose the mode:
 | `mcp` (a tool marked read-only) | deny | ask | ask | allow | allow |
 | `mcp` (any other tool) | deny | deny | ask | ask | allow |
 
-For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does.
+For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does. Deleting asks in `auto-edit` mode inside the project too, since it is the one change that removes something; `allow = ["delete"]` (or `delete:build/**`) lets it go ahead without asking, and `/undo` brings a deleted file back either way ([agent.md](agent.md#undoing-changes-checkpoints)).
+
+A call that touches several paths is decided for each of them, and the strictest answer counts: `move_file` from `src/a.rs` to `lib/a.rs` needs `edit` on `src/a.rs` and `write` on `lib/a.rs`, plus `delete` on `lib/a.rs` when it replaces a file there; moving a folder is decided for every file in it too, so `deny = ["edit:src/secret/**"]` also keeps `src` from being moved. One question covers the whole call, and `s` or `p` at it adds a rule for each path that asked (`allow edit:src/a.rs, allow write:lib/a.rs`). A rule written for `write` or `edit` before this version does not cover `delete`: a deny for changes to a folder (`deny = ["edit:vendor/**", "write:vendor/**"]`) wants `"delete:vendor/**"` next to it.
 
 ## Classes
 
 | Class | Covers | A glob matches |
 |-------|--------|----------------|
 | `read` | `read_file`, `list_files`, `search` | the path |
-| `write` | `write_file` | the path |
-| `edit` | `edit_file` | the path |
+| `write` | `write_file`, `create_dir`, and the new path of `move_file` | the path |
+| `edit` | `edit_file`, `multi_edit`, and the old path of `move_file` | the path |
+| `delete` | `delete_file`, and a file that `move_file` replaces (`overwrite: true`) | the path |
 | `spawn` | `spawn_agent`, starting a [helper agent](subagents.md), and `message_agent`, giving one more work | the helper's name, or `<helper>@<repository>` |
 | `merge` | `request_merge`, merging a helper's work | the helper's name, or `<helper>@<repository>` |
 | `run` | `run_command`, the model's [commands](commands.md) (`command_output` and `stop_command` need no permission) | the command line, normalized; `*` matches anything, spaces and `/` included. A line of several commands runs without asking only when each of them is allowed ([details](commands.md#permissions)) |
@@ -92,7 +96,7 @@ A `deny` rule for reading also keeps the files out of `list_files` and `search`.
 Mistakes in a rule are reported with the file and line, with a suggestion for typos:
 
 ```
-error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, spawn, merge, run, exec, memory, mcp, net
+error: config file /home/me/.config/chook/config.toml, line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a permission class; did you mean `write`? use one of read, write, edit, delete, spawn, merge, run, exec, memory, mcp, net
 ```
 
 ## Where rules come from, and which one wins

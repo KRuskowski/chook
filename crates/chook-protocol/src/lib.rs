@@ -187,6 +187,12 @@ pub mod method {
   /// What fills the model's context window; result:
   /// [`crate::ContextReport`].
   pub const SESSION_CONTEXT: &str = "session/context";
+  /// No params → [`crate::CheckpointList`]: the questions of the
+  /// conversation with the files each turn changed, for `/rewind`.
+  pub const SESSION_CHECKPOINTS: &str = "session/checkpoints";
+  /// [`crate::RewindParams`] → [`crate::Rewound`]: puts the files back as
+  /// they were before a turn, and/or takes the conversation back to it.
+  pub const SESSION_REWIND: &str = "session/rewind";
   /// [`crate::SendParams`] → [`crate::Accepted`]. The turn runs in the
   /// background; its events follow, ending with `turn_finished`.
   pub const TURN_SEND: &str = "turn/send";
@@ -306,6 +312,10 @@ pub mod method {
   /// [`crate::InstructionsWriteParams`] → [`crate::InstructionsWritten`]:
   /// saves an instruction file, unless it changed since its revision.
   pub const INSTRUCTIONS_WRITE: &str = "instructions/write";
+  /// No params → [`crate::Accepted`]: a turn in which the model looks
+  /// through the project and proposes a `CHOOK.md` (or improvements to
+  /// the one there), shown for approval (`/init`).
+  pub const INSTRUCTIONS_INIT: &str = "instructions/init";
   /// No params → [`crate::DocumentList`]: the indexed documents the
   /// session can search (this conversation's, the project's, global).
   pub const DOCUMENTS_LIST: &str = "documents/list";
@@ -354,7 +364,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 61] = [
+  pub const ALL: [&str; 64] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -365,6 +375,8 @@ pub mod method {
     SESSION_HISTORY,
     SESSION_COMPACT,
     SESSION_CONTEXT,
+    SESSION_CHECKPOINTS,
+    SESSION_REWIND,
     TURN_SEND,
     TURN_RETRY,
     TURN_CANCEL,
@@ -403,6 +415,7 @@ pub mod method {
     INSTRUCTIONS_LIST,
     INSTRUCTIONS_READ,
     INSTRUCTIONS_WRITE,
+    INSTRUCTIONS_INIT,
     DOCUMENTS_LIST,
     DOCUMENTS_KEEP,
     DOCUMENTS_FORGET,
@@ -1117,7 +1130,7 @@ pub struct ApprovalRequest {
   pub diff: String,
   /// The question, e.g. `apply?`, `read?`, `merge?`.
   pub verb: String,
-  /// The permission class: read, write, edit, spawn, merge, ...
+  /// The permission class: read, write, edit, delete, spawn, merge, ...
   pub class: String,
   /// What an `s` answer allows, e.g. `edit of calc.py` or `merge call`.
   pub target: String,
@@ -1411,6 +1424,14 @@ pub enum Event {
   /// A document is indexed and searchable (or its vectors for meaning
   /// search were filled in later).
   DocumentIndexed { document: DocumentInfo },
+  /// A turn changed files and chook kept what they were before: `turn`
+  /// is the index of its question (for `session/rewind`), `files` the
+  /// paths as the model saw them.
+  CheckpointRecorded { turn: u64, files: Vec<String> },
+  /// Files were put back or the conversation taken back
+  /// (`session/rewind`); a client showing the conversation reloads it
+  /// when `conversation` is set.
+  Rewound(Rewound),
   /// An MCP server's state, tools or prompts changed (it started, is
   /// ready, failed, was approved or switched off).
   McpServer(McpServerInfo),
@@ -3119,6 +3140,206 @@ pub struct DocumentResult {
   pub document: DocumentInfo,
 }
 
+// Checkpoints.
+
+/// The questions of the conversation and what each turn changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointList {
+  /// Oldest first; every question, also those that changed nothing.
+  pub turns: Vec<CheckpointTurn>,
+  /// Why file changes cannot be undone in this session (no data
+  /// folder, `[checkpoints] enabled = false`, no file tools).
+  #[serde(default)]
+  pub unavailable: Option<String>,
+  /// Bytes kept for this conversation, and the most it keeps.
+  #[serde(default)]
+  pub bytes: u64,
+  #[serde(default)]
+  pub limit: u64,
+}
+
+/// One question and what its turn changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointTurn {
+  /// The index of the question among the conversation's messages: what
+  /// `session/rewind` takes.
+  pub turn: u64,
+  /// The question's number, counting from 1.
+  pub number: u32,
+  /// Its start, on one line.
+  pub question: String,
+  /// When its first change was kept (RFC 3339).
+  #[serde(default)]
+  pub time: Option<String>,
+  #[serde(default)]
+  pub files: Vec<CheckpointFile>,
+  /// Helpers' work merged in this turn (git merge commits).
+  #[serde(default)]
+  pub merges: Vec<CheckpointMerge>,
+  /// Files changed without their earlier state being kept (too large,
+  /// or the limit was reached): rewinding leaves them as they are.
+  #[serde(default)]
+  pub unrecorded: Vec<String>,
+}
+
+/// How a turn changed a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+  Created,
+  Modified,
+  Deleted,
+  FolderCreated,
+  FolderDeleted,
+  /// Something else (it was and is again what it was).
+  Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointFile {
+  /// As the model saw it.
+  pub path: String,
+  pub change: FileChange,
+  /// A word about it, e.g. `moved to src/b.rs`.
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
+/// A helper's merge, which `session/rewind` does not undo: `revert` is
+/// the command that does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointMerge {
+  pub helper: String,
+  #[serde(default)]
+  pub repo: Option<String>,
+  pub commit: String,
+  pub revert: String,
+}
+
+/// What `session/rewind` takes back.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindScope {
+  /// The files only; the conversation stays.
+  Files,
+  /// The conversation only; the files stay as they are.
+  Conversation,
+  /// Both.
+  #[default]
+  Both,
+}
+
+/// What `session/rewind` does with files something else changed since
+/// chook changed them.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindConflicts {
+  /// Change nothing; the result lists them (`applied: false`).
+  #[default]
+  Stop,
+  /// Leave them as they are, rewind the rest.
+  Skip,
+  /// Put them back too.
+  Overwrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RewindParams {
+  /// The question to go back to before (`CheckpointTurn::turn`).
+  pub turn: u64,
+  #[serde(default)]
+  pub scope: RewindScope,
+  #[serde(default)]
+  pub conflicts: RewindConflicts,
+  /// Only say what would happen.
+  #[serde(default)]
+  pub dry_run: bool,
+}
+
+/// What became of one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindAction {
+  /// Its earlier content back.
+  Restore,
+  /// A deleted file back.
+  Recreate,
+  /// A file the turns created, removed.
+  Remove,
+  /// A folder the turns created, removed (when empty).
+  RemoveFolder,
+  /// A deleted folder back.
+  RecreateFolder,
+  /// It already is as it was.
+  Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindOutcome {
+  /// Done (or, with `dry_run`, would be done).
+  Done,
+  /// Changed by something else since: left alone (see `detail`).
+  Conflict,
+  Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RewoundFile {
+  pub path: String,
+  pub action: RewindAction,
+  pub outcome: RewindOutcome,
+  #[serde(default)]
+  pub detail: Option<String>,
+}
+
+/// The result of `session/rewind`, also sent as the `rewound` event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Rewound {
+  pub turn: u64,
+  pub dry_run: bool,
+  /// Something was done; false when conflicts stopped it (or a dry run).
+  pub applied: bool,
+  #[serde(default)]
+  pub files: Vec<RewoundFile>,
+  /// How many files something else changed since.
+  #[serde(default)]
+  pub conflicts: u32,
+  /// Helpers' merges in those turns, which only git reverts.
+  #[serde(default)]
+  pub merges: Vec<CheckpointMerge>,
+  /// Files whose earlier state was not kept.
+  #[serde(default)]
+  pub unrecorded: Vec<String>,
+  /// The conversation was taken back to before the question.
+  #[serde(default)]
+  pub conversation: bool,
+  /// That question's text, to edit and send again.
+  #[serde(default)]
+  pub question: Option<String>,
+  /// Messages in the conversation now.
+  #[serde(default)]
+  pub messages: u64,
+  #[serde(default)]
+  pub notices: Vec<NoticeLine>,
+}
+
 // Instruction files.
 
 /// Where an instruction file applies.
@@ -3391,6 +3612,9 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("folder-add-params.json", one::<FolderAddParams>()),
     ("folder-remove-params.json", one::<FolderRemoveParams>()),
     ("folders-changed.json", one::<FoldersChanged>()),
+    ("checkpoint-list.json", one::<CheckpointList>()),
+    ("rewind-params.json", one::<RewindParams>()),
+    ("rewound.json", one::<Rewound>()),
     ("command-list.json", one::<CommandList>()),
     ("command-params.json", one::<CommandParams>()),
     ("command-output-params.json", one::<CommandOutputParams>()),
