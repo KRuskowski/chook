@@ -60,9 +60,6 @@ use crate::memory::types::ProjectRef;
 use chunk::{Bookmark, Format};
 use store::{DocMeta, Scope};
 
-/// Passages given vectors per batch.
-const VECTOR_BATCH: usize = 64;
-
 /// What becomes of an attachment when it is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plan {
@@ -439,16 +436,12 @@ impl Documents {
     if let Some(e) = &embedder
       && let Some(model) = e.model()
     {
-      let mut all = Vec::with_capacity(cut.chunks.len());
-      for batch in cut.chunks.chunks(VECTOR_BATCH) {
-        let texts: Vec<String> = batch.iter().map(vector_text).collect();
-        match e.passages(&texts) {
-          Ok(v) => all.extend(v),
-          Err(_) => break,
-        }
-        progress("vectors", all.len() as u64, n);
-      }
-      if all.len() == cut.chunks.len() {
+      let texts: Vec<String> = cut.chunks.iter().map(vector_text).collect();
+      let (all, failed) =
+        crate::retrieval::embed(e.as_ref(), &texts, &|done| {
+          progress("vectors", done as u64, n)
+        });
+      if failed.is_none() && all.len() == cut.chunks.len() {
         vectors = Some((model, all));
       }
     }
@@ -560,6 +553,19 @@ impl Documents {
     })
   }
 
+  /// Deletes what belongs to conversations that are gone: their document
+  /// sets ([`Documents::sweep`]) and their archives
+  /// ([`crate::retrieval::sweep::archives`]). Their passages in the
+  /// conversation history go with [`crate::context::history`].
+  pub fn sweep_orphans(&self) -> usize {
+    let current = self.conversation();
+    let data = self.conversations.parent().unwrap_or(&self.conversations);
+    self.sweep()
+      + crate::retrieval::sweep::archives(data, &|id| {
+        Some(id) == current.as_deref()
+      })
+  }
+
   /// Starts the thread that sweeps the sets of deleted conversations and
   /// gives passages without a vector one once the model is ready. Call it
   /// after the sandbox lock.
@@ -570,7 +576,7 @@ impl Documents {
       .name("chook-documents".into())
       .spawn(move || {
         if let Some(d) = me.upgrade() {
-          d.sweep();
+          d.sweep_orphans();
         }
         loop {
           {
@@ -611,24 +617,20 @@ impl Documents {
         Some(open) => open.passages(&l.doc)?,
         None => continue,
       };
-      let mut ids = Vec::new();
-      let mut vectors = Vec::new();
-      for batch in passages.chunks(VECTOR_BATCH) {
-        let texts: Vec<String> = batch
-          .iter()
-          .map(|s| {
-            vector_text(&chunk::Chunk {
-              n: s.n(),
-              text: s.text.clone(),
-              heading: s.heading.clone(),
-              pages: s.pages,
-              lines: s.lines,
-            })
+      let texts: Vec<String> = passages
+        .iter()
+        .map(|s| {
+          vector_text(&chunk::Chunk {
+            n: s.n(),
+            text: s.text.clone(),
+            heading: s.heading.clone(),
+            pages: s.pages,
+            lines: s.lines,
           })
-          .collect();
-        vectors.extend(e.passages(&texts)?);
-        ids.extend(batch.iter().map(|s| s.id));
-      }
+        })
+        .collect();
+      let vectors = crate::retrieval::embed_all(e.as_ref(), &texts)?;
+      let ids: Vec<u64> = passages.iter().map(|s| s.id).collect();
       let Some(mut open) = store::open(&l.dir, true)? else {
         continue;
       };

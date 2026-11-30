@@ -1,26 +1,28 @@
 //! Finding and reading passages.
 //!
-//! [`Documents::search`] ranks passages like recall ranks facts: the BM25
-//! hits over the passages' words (headings weighted 2) and, with the
-//! local model, the passages closest in meaning are fused by the
-//! memory's hybrid fusion ([`crate::memory::muninn_store::fuse`]:
-//! normalised scores, meaning 0.7, words 0.3). A passage counts as close
-//! in meaning only when its similarity reaches the model's floor (0.25
-//! for the local model) and stands out from the other passages (1.5
-//! standard deviations above their mean), so a question about something
-//! the documents do not contain finds little by meaning. Without the
-//! model, search matches words only.
+//! [`Documents::search`] ranks passages like recall ranks facts, with the
+//! shared hybrid search ([`crate::retrieval::search`], tuned as
+//! [`crate::retrieval::search::DOCUMENTS`]): the BM25 hits over the
+//! passages' words (headings weighted 2) and, with the local model, the
+//! passages closest in meaning are fused (normalised scores, meaning
+//! 0.7, words 0.3). A passage counts as close in meaning only when its
+//! similarity reaches the model's floor (0.25 for the local model) and
+//! stands out from the other passages (1.5 standard deviations above
+//! their mean), so a question about something the documents do not
+//! contain finds little by meaning. Without the model, search matches
+//! words only.
 //!
 //! [`Documents::read`] returns a passage, a page or a section with its
 //! neighbours, up to [`READ_BYTES`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{Context as _, Result, bail};
 
 use super::store::{self, DocMeta, Scope, Stored};
 use super::{Documents, Listed};
-use crate::memory::store::SearchHit;
+use crate::retrieval::search as hybrid;
+use crate::retrieval::words::plain;
 
 /// Candidates taken from each list before fusion.
 const CANDIDATES: usize = 100;
@@ -75,20 +77,9 @@ pub struct Read {
 }
 
 /// The words of a query that are worth matching, lower case (the words
-/// themselves: [`has_word`] matches longer forms).
+/// themselves: a passage has one when it has a longer form of it too).
 pub fn words(query: &str) -> Vec<String> {
-  crate::memory::recall::query_words(query)
-    .into_iter()
-    .map(|w| w.text)
-    .collect()
-}
-
-/// Whether `text` (lower case) has a word that is `word` or starts with
-/// it (`account` finds `accounts`).
-fn has_word(text: &str, word: &str) -> bool {
-  text
-    .split(|c: char| !c.is_alphanumeric())
-    .any(|w| w == word || (word.chars().count() >= 4 && w.starts_with(word)))
+  plain::words(query)
 }
 
 impl Documents {
@@ -131,18 +122,13 @@ impl Documents {
     let mut metas: Vec<Option<(Scope, store::SetMeta)>> =
       vec![None; sets.len()];
     let mut meaning = false;
-    // Every passage's similarity, to tell which stand out.
-    let mut similarities: Vec<f64> = Vec::new();
     for (i, (scope, dir)) in sets.iter().enumerate() {
       let Some(open) = store::open(dir, false)? else {
         continue;
       };
       for (id, score) in open.search_text(query, &ids, CANDIDATES)? {
         origin.insert(id, i);
-        text_hits.push(SearchHit {
-          id: id as i64,
-          score,
-        });
+        text_hits.push((id, score));
       }
       if let (Some(model), Some(v)) = (&model, &vector) {
         let has = open
@@ -153,50 +139,36 @@ impl Documents {
         if has {
           meaning = true;
         }
+        // Every passage's similarity, to tell which stand out.
         let all: usize =
           open.meta.documents.iter().map(|d| d.chunks as usize).sum();
         for (id, score) in open.search_vectors(model, v, &ids, all.max(1))? {
-          similarities.push(score);
-          if score < floor {
-            continue;
+          if score >= floor {
+            origin.insert(id, i);
           }
-          origin.insert(id, i);
-          vector_hits.push(SearchHit {
-            id: id as i64,
-            score,
-          });
+          vector_hits.push((id, score));
         }
       }
       metas[i] = Some((scope.clone(), open.meta.clone()));
     }
-    let by_score = |a: &SearchHit, b: &SearchHit| {
-      b.score.total_cmp(&a.score).then(a.id.cmp(&b.id))
-    };
-    text_hits.sort_by(by_score);
-    vector_hits.sort_by(by_score);
-    let stand = stand_out(&similarities).max(floor);
-    let close: HashSet<i64> = vector_hits
-      .iter()
-      .filter(|h| h.score >= stand)
-      .map(|h| h.id)
-      .collect();
+    hybrid::sort(&mut text_hits);
     // Only passages that stand out take part (as in recall): on the test
     // set this put the right page first more often than every passage
     // above the floor (59% against 56%, recall@5 the same).
-    vector_hits.retain(|h| h.score >= stand);
-    vector_hits.truncate(CANDIDATES);
-    let fused = if vector_hits.is_empty() {
-      text_hits.clone()
-    } else {
-      crate::memory::muninn_store::fuse(&vector_hits, &text_hits, CANDIDATES)
-    };
+    let fused = hybrid::fuse(
+      text_hits,
+      vector_hits,
+      &hybrid::DOCUMENTS,
+      floor,
+      CANDIDATES,
+    );
     let best = fused.first().map_or(1.0, |h| h.score).max(f64::EPSILON);
     let terms = words(query);
     let mut hits = Vec::new();
     // Opened again for the passages' text, one set at a time.
     let mut open_sets: HashMap<usize, store::Open> = HashMap::new();
     for h in fused.into_iter().take(limit) {
-      let id = h.id as u64;
+      let id = h.id;
       let Some(&set) = origin.get(&id) else {
         continue;
       };
@@ -218,20 +190,17 @@ impl Documents {
       let Some(passage) = open_sets[&set].passage(doc, n)? else {
         continue;
       };
-      let lower = format!("{} {}", passage.heading.join(" "), passage.text)
-        .to_lowercase();
-      let matched: Vec<String> = terms
-        .iter()
-        .filter(|w| has_word(&lower, w))
-        .cloned()
-        .collect();
+      let matched = plain::matched(
+        &terms,
+        &format!("{} {}", passage.heading.join(" "), passage.text),
+      );
       hits.push(Hit {
         doc: doc.clone(),
         scope: scope.clone(),
         passage,
         score: (h.score / best).clamp(0.0, 1.0),
         words: matched,
-        meaning: close.contains(&h.id),
+        meaning: h.close,
       });
     }
     Ok(Found { hits, meaning })
@@ -347,19 +316,6 @@ impl Documents {
       more,
     })
   }
-}
-
-/// The similarity from which a passage counts as close in meaning: this
-/// many standard deviations above the mean of all passages (as recall
-/// does for facts, [`crate::memory::recall::MEANING_Z`]).
-fn stand_out(all: &[f64]) -> f64 {
-  if all.len() < 4 {
-    return f64::MIN;
-  }
-  let n = all.len() as f64;
-  let mean = all.iter().sum::<f64>() / n;
-  let var = all.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n;
-  mean + crate::memory::recall::MEANING_Z * var.sqrt()
 }
 
 /// The heading `name` stands for (exactly, at its start, or anywhere in

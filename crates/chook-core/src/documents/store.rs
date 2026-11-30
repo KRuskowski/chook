@@ -25,18 +25,22 @@
 //! needed, for writing (one process at a time) or read-only (any number),
 //! and `set.json` is only written by whoever holds the database open for
 //! writing, so several chook processes take turns.
+//!
+//! The passages and their vectors are kept by the shared retrieval layer
+//! ([`crate::retrieval::store`]) in the [`LAYOUT`] documents always had.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use muninn::{Document, FieldSpec, Filter, Id, Query};
+use muninn::{Document, FieldSpec, Filter, Id};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::chunk::{Chunk, Format, Heading};
 use crate::memory::layers;
 use crate::memory::store::VectorModel;
+use crate::retrieval::store::{Layout, Store, open_database, would_block};
 
 /// The folder of the document store in the data folder.
 pub const DIR_NAME: &str = "documents";
@@ -87,7 +91,7 @@ impl Scope {
 }
 
 /// `chook-3fa2c1b0d4e5f607`: the name made safe and a hash of the key.
-fn project_folder(name: &str, key: &str) -> String {
+pub fn project_folder(name: &str, key: &str) -> String {
   let mut slug: String = name
     .chars()
     .map(|c| {
@@ -190,6 +194,17 @@ pub fn vector_collection(model: &VectorModel) -> String {
   layers::vector_collection(model)
 }
 
+/// How a set keeps its passages: `chunks` with the text and the heading
+/// path (which weighs 2), `vec-<hash of the model>` with the vectors.
+pub static LAYOUT: Layout = Layout {
+  text: CHUNKS,
+  schema: chunks_schema,
+  fields: &[("text", None), ("heading", Some(2.0))],
+  vectors: vector_collection,
+  vector_schema,
+  vector_prefix: "vec-",
+};
+
 fn chunks_schema() -> muninn::Schema {
   muninn::Schema::text(["text", "heading"])
     .analyzer(muninn::AnalyzerConfig::english())
@@ -208,15 +223,9 @@ fn vector_schema(model: &VectorModel) -> muninn::Schema {
 /// A set's database, open for one operation.
 pub struct Open {
   pub dir: PathBuf,
-  pub db: muninn::Database,
-  pub chunks: muninn::Collection,
+  pub store: Store,
   pub meta: SetMeta,
   pub write: bool,
-}
-
-fn would_block(e: &muninn::Error) -> bool {
-  matches!(e, muninn::Error::Io(io)
-    if io.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// Opens the set in `dir` (`None` when there is none), waiting up to
@@ -226,13 +235,7 @@ pub fn open(dir: &Path, write: bool) -> Result<Option<Open>> {
   if !meta_path.is_file() {
     return Ok(None);
   }
-  let options = layers::options().lock_timeout(BUSY);
-  let opened = if write {
-    muninn::Database::open(dir, options)
-  } else {
-    muninn::Database::open_read_only(dir, options)
-  };
-  let db = match opened {
+  let db = match open_database(dir, write, BUSY) {
     Ok(db) => db,
     Err(e) if would_block(&e) => bail!(
       "the documents are busy: another chook process has {} open for \
@@ -247,13 +250,11 @@ pub fn open(dir: &Path, write: bool) -> Result<Option<Open>> {
   };
   // Read after the lock: whoever wrote it held the database.
   let meta = read_meta(dir)?;
-  let chunks = db
-    .collection(CHUNKS)
+  let store = Store::new(db, &LAYOUT, false)
     .with_context(|| format!("{} has no passages", dir.display()))?;
   Ok(Some(Open {
     dir: dir.to_path_buf(),
-    db,
-    chunks,
+    store,
     meta,
     write,
   }))
@@ -282,7 +283,7 @@ pub fn open_or_create(root: &Path, scope: &Scope) -> Result<Open> {
   {
     let db = muninn::Database::open(&tmp, layers::options())
       .with_context(|| format!("cannot create {}", tmp.display()))?;
-    db.create_collection(CHUNKS, chunks_schema())?;
+    Store::new(db, &LAYOUT, true)?;
   }
   write_meta(
     &tmp,
@@ -373,11 +374,9 @@ impl Open {
     vectors: Option<(&VectorModel, &[Vec<f32>])>,
   ) -> Result<()> {
     self.check_write()?;
-    for batch in chunks.chunks(256) {
-      let docs: Vec<Document> =
-        batch.iter().map(|c| chunk_doc(&doc, c)).collect();
-      self.chunks.upsert(&docs)?;
-    }
+    let docs: Vec<Document> =
+      chunks.iter().map(|c| chunk_doc(&doc, c)).collect();
+    self.store.upsert(&docs)?;
     let mut doc = doc;
     if let Some((model, vs)) = vectors
       && vs.len() == chunks.len()
@@ -388,7 +387,7 @@ impl Open {
     }
     self.meta.documents.retain(|d| d.id != doc.id);
     self.meta.documents.push(doc);
-    let _ = self.chunks.flush();
+    let _ = self.store.flush();
     self.save_meta()
   }
 
@@ -401,44 +400,30 @@ impl Open {
     vectors: &[Vec<f32>],
   ) -> Result<()> {
     self.check_write()?;
-    let name = vector_collection(model);
-    let c = match self.db.collection(&name) {
-      Ok(c) => c,
-      Err(_) => self.db.create_collection(&name, vector_schema(model))?,
-    };
-    let docs: Vec<Document> = ids
+    let items = ids
       .iter()
       .zip(vectors)
-      .filter(|(_, v)| v.len() == model.dims)
-      .map(|(id, v)| {
-        Document::new(*id)
-          .vector(v.clone())
-          .payload(json!({"doc": doc}))
-      })
+      .map(|(id, v)| (*id, v.clone(), Some(json!({"doc": doc}))))
       .collect();
-    for batch in docs.chunks(256) {
-      c.upsert(batch)?;
-    }
-    let _ = c.flush();
-    Ok(())
+    self.store.put_vectors(model, items)
   }
 
   /// Every passage of document `doc`, in order.
   pub fn passages(&self, doc: &DocMeta) -> Result<Vec<Stored>> {
     let filter = Filter::eq("doc", doc.id.as_str());
-    let mut out: Vec<Stored> = Vec::new();
-    for d in self.chunks.scan(Some(&filter))? {
-      if let Some(s) = stored(d?) {
-        out.push(s);
-      }
-    }
+    let mut out: Vec<Stored> = self
+      .store
+      .scan(Some(&filter))?
+      .into_iter()
+      .filter_map(stored)
+      .collect();
     out.sort_by_key(|s| s.id);
     Ok(out)
   }
 
   /// Passage `n` of document `doc`.
   pub fn passage(&self, doc: &DocMeta, n: u32) -> Result<Option<Stored>> {
-    Ok(self.chunks.get(&Id::U64(doc.chunk_id(n)))?.and_then(stored))
+    Ok(self.store.get(doc.chunk_id(n))?.and_then(stored))
   }
 
   /// Full-text hits (BM25) for `query`, best first, of the documents
@@ -449,27 +434,7 @@ impl Open {
     docs: &[&str],
     limit: usize,
   ) -> Result<Vec<(u64, f64)>> {
-    if query.trim().is_empty() {
-      return Ok(Vec::new());
-    }
-    let mut q = Query::text(query)
-      .fields(["text", "heading"])
-      .boost("heading", 2.0)
-      .k(limit);
-    if let Some(f) = doc_filter(docs) {
-      q = q.filter(f);
-    }
-    Ok(
-      self
-        .chunks
-        .search(&q)?
-        .into_iter()
-        .filter_map(|h| match h.id {
-          Id::U64(id) => Some((id, f64::from(h.score))),
-          Id::Str(_) => None,
-        })
-        .collect(),
-    )
+    self.store.search_text(query, doc_filter(docs), limit)
   }
 
   /// The passages closest in meaning to `vector` (cosine similarity),
@@ -482,25 +447,9 @@ impl Open {
     docs: &[&str],
     limit: usize,
   ) -> Result<Vec<(u64, f64)>> {
-    if vector.len() != model.dims {
-      return Ok(Vec::new());
-    }
-    let Ok(c) = self.db.collection(&vector_collection(model)) else {
-      return Ok(Vec::new());
-    };
-    let mut q = Query::vector(vector.to_vec()).k(limit);
-    if let Some(f) = doc_filter(docs) {
-      q = q.filter(f);
-    }
-    Ok(
-      c.search(&q)?
-        .into_iter()
-        .filter_map(|h| match h.id {
-          Id::U64(id) => Some((id, f64::from(h.score))),
-          Id::Str(_) => None,
-        })
-        .collect(),
-    )
+    self
+      .store
+      .search_vectors(model, vector, doc_filter(docs), limit)
   }
 
   /// Deletes a document's passages and vectors and its entry.
@@ -512,18 +461,7 @@ impl Open {
     let doc = self.meta.documents.remove(pos);
     let ids: Vec<Id> =
       (0..doc.chunks).map(|n| Id::U64(doc.chunk_id(n))).collect();
-    for batch in ids.chunks(512) {
-      self.chunks.delete(batch)?;
-    }
-    for name in self.db.list_collections()? {
-      if name.starts_with("vec-")
-        && let Ok(c) = self.db.collection(&name)
-      {
-        for batch in ids.chunks(512) {
-          c.delete(batch)?;
-        }
-      }
-    }
+    self.store.delete(&ids)?;
     self.save_meta()?;
     Ok(Some(doc))
   }
@@ -578,15 +516,10 @@ pub fn move_doc(
     .cloned()
     .with_context(|| format!("there is no document {id}"))?;
   let passages = source.passages(&doc)?;
-  let models: Vec<String> = source
-    .db
-    .list_collections()?
-    .into_iter()
-    .filter(|n| n.starts_with("vec-"))
-    .collect();
+  let models = source.store.vector_collections()?;
   let mut vectors: Vec<(String, muninn::Schema, Vec<Document>)> = Vec::new();
   for name in &models {
-    let c = source.db.collection(name)?;
+    let c = source.store.db().collection(name)?;
     let mut docs = Vec::new();
     for d in c.scan(Some(&Filter::eq("doc", id)))? {
       docs.push(d?);
@@ -610,20 +543,19 @@ pub fn move_doc(
         chunk_doc(&doc, &c)
       })
       .collect();
-    for batch in chunks.chunks(256) {
-      target.chunks.upsert(batch)?;
-    }
+    target.store.upsert(&chunks)?;
     for (name, schema, docs) in &vectors {
-      let c = match target.db.collection(name) {
+      let db = target.store.db();
+      let c = match db.collection(name) {
         Ok(c) => c,
-        Err(_) => target.db.create_collection(name, schema.clone())?,
+        Err(_) => db.create_collection(name, schema.clone())?,
       };
       for batch in docs.chunks(256) {
         c.upsert(batch)?;
       }
       let _ = c.flush();
     }
-    let _ = target.chunks.flush();
+    let _ = target.store.flush();
     target
       .meta
       .documents
@@ -649,51 +581,18 @@ pub fn move_doc(
 /// by hand, or never saved at all after a day). `saved(id)` says whether
 /// a conversation exists.
 pub fn sweep(root: &Path, saved: &dyn Fn(&str) -> bool) -> usize {
-  let dir = root.join("conversations");
-  let Ok(entries) = std::fs::read_dir(&dir) else {
-    return 0;
-  };
-  let mut removed = 0;
-  for e in entries.flatten() {
-    let path = e.path();
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-      continue;
-    };
-    let stale = |p: &Path| {
-      std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > Duration::from_secs(86_400))
-    };
-    if name.starts_with(".creating-") || name.starts_with(".removing-") {
-      if stale(&path) {
-        let _ = std::fs::remove_dir_all(&path);
+  use crate::retrieval::sweep::{self, Entry};
+  sweep::sweep(
+    &root.join("conversations"),
+    &|name, path| {
+      if path.join(SET_FILE).is_file() {
+        Entry::Store(name)
+      } else {
+        Entry::Other
       }
-      continue;
-    }
-    if !saved(name) && path.join(SET_FILE).is_file() {
-      // Not while another process works with it.
-      let Ok(Some(open)) = open_quick(&path) else {
-        continue;
-      };
-      drop(open);
-      if layers::remove(&path).is_ok() {
-        removed += 1;
-      }
-    }
-  }
-  removed
-}
-
-/// [`open`] for writing without waiting.
-fn open_quick(dir: &Path) -> Result<Option<muninn::Database>> {
-  let options = layers::options().lock_timeout(Duration::from_millis(50));
-  match muninn::Database::open(dir, options) {
-    Ok(db) => Ok(Some(db)),
-    Err(e) if would_block(&e) => Ok(None),
-    Err(e) => Err(anyhow!(e)),
-  }
+    },
+    saved,
+  )
 }
 
 /// A new document key: random, never 0, not used in `meta`.
