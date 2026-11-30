@@ -2272,9 +2272,11 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         TurnOutcome::Quit => {
           ("stopped at the approval", c.warning, Icon::CircleStop)
         }
-        TurnOutcome::Rounds => {
-          ("too many rounds of tools", c.warning, Icon::RefreshCw)
-        }
+        TurnOutcome::Rounds => (
+          "stopped at a limit of tool rounds",
+          c.warning,
+          Icon::RefreshCw,
+        ),
         TurnOutcome::Error => ("failed", c.error, Icon::CircleX),
       };
       let mut text = format!("**{icon} {what}**");
@@ -2429,7 +2431,67 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       note,
       end,
     } => question_card(*qid, question, options, *escalated, note, end, theme),
+    Entry::Continue {
+      id: cid,
+      text,
+      more,
+      answer,
+    } => continue_card(*cid, text, more, *answer, theme),
   }
+}
+
+/// A question at a limit (rounds, a loop, its cost): go on, or stop and
+/// have the model sum up; once answered, the answer.
+fn continue_card(
+  cid: u64,
+  text: &str,
+  more: &str,
+  answer: Option<bool>,
+  theme: &Theme,
+) -> Widget {
+  let c = &theme.colors;
+  let open = answer.is_none();
+  let color = if open { c.warning } else { c.text_secondary };
+  let mut children = vec![
+    Rich::new()
+      .icon(Icon::RefreshCw, color)
+      .add(text, c.text)
+      .label(13.5),
+  ];
+  match answer {
+    None => children.push(ui::row(
+      6.0,
+      30.0,
+      vec![
+        ui::button(
+          &ui::plain(&format!("Keep going · {more}")),
+          &format!("continue:{cid}:go"),
+          Look::Normal,
+          theme,
+        ),
+        ui::button(
+          &ui::plain("Stop and sum up"),
+          &format!("continue:{cid}:stop"),
+          Look::Normal,
+          theme,
+        ),
+      ],
+    )),
+    Some(go) => {
+      let said = if go {
+        "you let it go on"
+      } else {
+        "stopped here; the model sums up what it found"
+      };
+      children.push(Rich::new().add(said, c.text_secondary).label(12.5));
+    }
+  }
+  let fill = if open {
+    mix(c.warning, c.background, 0.975)
+  } else {
+    mix(c.surface, c.background, 0.5)
+  };
+  card(BoxStyle::fill(fill).with_radius(10.0), children)
 }
 
 /// A label that keeps its own width in a row.

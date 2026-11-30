@@ -339,6 +339,7 @@ mod tests {
           max_rounds: 30,
           error: None,
           limit: None,
+          summarized: false,
         }),
       ],
     );

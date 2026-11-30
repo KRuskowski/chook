@@ -162,6 +162,8 @@ fn control(app: &App, row: &Row) -> Widget {
       let shown = if key == "context.threshold" {
         let v: f64 = now.parse().unwrap_or(0.8);
         format!("{} %", (v * 100.0).round())
+      } else if key == "agent.max_rounds" && now == "0" {
+        "no limit".to_string()
       } else {
         now
       };

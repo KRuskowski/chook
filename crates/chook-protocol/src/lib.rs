@@ -211,6 +211,9 @@ pub mod method {
   pub const TURN_CANCEL: &str = "turn/cancel";
   /// [`crate::AnswerParams`] → `{}`.
   pub const APPROVAL_ANSWER: &str = "approval/answer";
+  /// [`crate::ContinueParams`] → `{}`: answers a `continue_requested`
+  /// (go on with the question, or stop it with a summary).
+  pub const TURN_CONTINUE: &str = "turn/continue";
   /// [`crate::ListModelsParams`] → [`crate::ModelList`].
   pub const MODEL_LIST: &str = "model/list";
   /// [`crate::SetModelParams`] → [`crate::Changed`].
@@ -1251,6 +1254,39 @@ pub struct ApprovalRequest {
   pub choices: Vec<Choice>,
 }
 
+/// Why a turn pauses to ask whether to go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueReason {
+  /// `[agent] max_rounds` rounds of tool calls for this question.
+  Rounds,
+  /// The model made the same call again and again, after being told.
+  Loop,
+  /// The question cost `[agent] max_turn_cost` dollars.
+  Cost,
+}
+
+/// The engine asks whether a question should go on (see
+/// `continue_requested`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ContinueRequest {
+  /// What `turn/continue` refers to.
+  pub id: u64,
+  pub reason: ContinueReason,
+  /// Rounds of tool calls of the question so far.
+  pub rounds: u32,
+  /// What the question cost so far, in dollars, when known.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cost: Option<f64>,
+  /// The question for the user, e.g. `chook has used 200 rounds of tools
+  /// on this question. Keep going?`.
+  pub text: String,
+  /// What going on gives, e.g. `another 200 rounds`.
+  pub more: String,
+}
+
 /// One way to say yes to an approval request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1309,11 +1345,22 @@ pub struct TurnSummary {
   pub max_rounds: u32,
   #[serde(default)]
   pub error: Option<String>,
-  /// A limit of the session stopped the turn: `max_cost` (the cost limit
-  /// was reached; outcome `stopped`) or `max_rounds` (outcome `rounds`,
-  /// with a limit set for the session rather than the built-in one).
+  /// A limit stopped the turn: `max_cost` (the session's cost limit was
+  /// reached; outcome `stopped`), `max_rounds` (outcome `rounds`, with a
+  /// limit set for the session, `--max-turns`), `loop` (outcome
+  /// `rounds`: the model kept making the same calls) or `max_turn_cost`
+  /// (outcome `stopped`: the question's cost limit). Without it, outcome
+  /// `rounds` is the limit of `[agent] max_rounds`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub limit: Option<String>,
+  /// The turn stopped at a limit and the model was asked once more, for
+  /// a summary of what it found so far: the answer is that summary.
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub summarized: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+  !*b
 }
 
 // Events.
@@ -1397,6 +1444,13 @@ pub enum Event {
   ApprovalRequested(ApprovalRequest),
   /// An approval request was answered (by the client or by a cancel).
   ApprovalResolved { id: u64, decision: Decision },
+  /// The question reached a limit (rounds, a loop, its cost) and the
+  /// engine waits for `turn/continue`. Sent only to clients that asked
+  /// for it (`continue_prompts` in `initialize`).
+  ContinueRequested(ContinueRequest),
+  /// It was answered: go on (`keep_going`) or stop with a summary. A
+  /// cancel ends the turn without either.
+  ContinueResolved { id: u64, keep_going: bool },
   /// The turn is over.
   TurnFinished(TurnSummary),
   /// Model, effort, mode, budget, cost or helpers changed.
@@ -1742,6 +1796,11 @@ pub struct InitializeParams {
   /// (`[updates] check = false`, `CHOOK_NO_UPDATE_CHECK`).
   #[serde(default)]
   pub update_check: bool,
+  /// The client asks the user when a question reaches a limit
+  /// (`continue_requested`, answered with `turn/continue`). Without it
+  /// the turn stops there and the model sums up what it found.
+  #[serde(default)]
+  pub continue_prompts: bool,
 }
 
 fn yes() -> bool {
@@ -1795,6 +1854,10 @@ pub struct Capabilities {
   /// `turn/send` takes `attachments` (images, PDFs, text files).
   #[serde(default)]
   pub attachments: bool,
+  /// Limits of a question ask through `continue_requested` (the client
+  /// asked for it with `continue_prompts`).
+  #[serde(default)]
+  pub continue_prompts: bool,
   /// The engine looks for a newer release (the client asked with
   /// `update_check` and the user did not switch it off).
   #[serde(default)]
@@ -2346,6 +2409,16 @@ pub struct AnswerParams {
   pub choice: Option<String>,
 }
 
+/// `turn/continue`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ContinueParams {
+  /// The `id` of the `continue_requested`.
+  pub id: u64,
+  /// Go on; false stops the question and asks the model for a summary.
+  pub keep_going: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ListModelsParams {
@@ -2789,8 +2862,10 @@ pub struct RunResult {
   /// Always `result`.
   #[serde(rename = "type")]
   pub kind: String,
-  /// `answer`, `stopped`, `quit`, `rounds`, `error`, `refused` (a hook
-  /// refused the question), `max_turns` or `max_cost`.
+  /// `answer`, `stopped`, `quit`, `rounds` (`[agent] max_rounds`),
+  /// `error`, `refused` (a hook refused the question), `max_turns`,
+  /// `max_cost`, `loop` (the model kept making the same calls) or
+  /// `max_turn_cost`.
   pub outcome: String,
   /// The exit code chook ends with (see docs/scripting.md).
   pub exit_code: i32,
@@ -4162,6 +4237,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("attachment.json", one::<Attachment>()),
     ("accepted.json", one::<Accepted>()),
     ("answer-params.json", one::<AnswerParams>()),
+    ("continue-params.json", one::<ContinueParams>()),
     ("list-models-params.json", one::<ListModelsParams>()),
     ("model-list.json", one::<ModelList>()),
     ("set-model-params.json", one::<SetModelParams>()),

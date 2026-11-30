@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`turn/continue`.",
+  "properties": {
+    "id": {
+      "description": "The `id` of the `continue_requested`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "keep_going": {
+      "description": "Go on; false stops the question and asks the model for a summary.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "id",
+    "keep_going"
+  ],
+  "title": "ContinueParams",
+  "type": "object"
+}

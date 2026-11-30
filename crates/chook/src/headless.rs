@@ -55,7 +55,8 @@ pub mod code {
   /// A call needed a yes nobody could give, or a hook refused the
   /// question.
   pub const REFUSED: i32 = 3;
-  /// `--max-turns`, `--max-cost` or the built-in limit of rounds.
+  /// `--max-turns`, `--max-cost`, or a limit of `[agent]`: its rounds
+  /// (`max_rounds`), a loop, its cost per question (`max_turn_cost`).
   pub const LIMIT: i32 = 4;
   /// Stopped (Ctrl+C, `q`).
   pub const STOPPED: i32 = 130;
@@ -158,6 +159,7 @@ pub async fn run(session: Session, run: Run) -> Result<ExitCode> {
     quiet: true,
     max_rounds: run.max_rounds,
     max_cost: run.max_cost,
+    hard_limits: true,
   };
   let (engine, task) = Engine::start(session, opening, sink)?;
   let stream = run.output == OutputFormat::StreamJson;
@@ -271,6 +273,17 @@ pub async fn run(session: Session, run: Run) -> Result<ExitCode> {
         last.as_ref().map(|s| s.max_rounds).unwrap_or(0)
       )),
       "max_cost" => Some("the cost limit was reached".into()),
+      "rounds" => Some(format!(
+        "stopped after {} rounds of tool calls ([agent] max_rounds)",
+        last.as_ref().map(|s| s.max_rounds).unwrap_or(0)
+      )),
+      "loop" => {
+        Some("stopped: the model kept making the same tool calls".into())
+      }
+      "max_turn_cost" => Some(
+        "the cost limit per question ([agent] max_turn_cost) was reached"
+          .into(),
+      ),
       _ => None,
     });
   // The provider's word on the cost, else the model's price.
@@ -353,6 +366,7 @@ async fn follow(
         max_rounds: 0,
         error: Some("the session ended".into()),
         limit: None,
+        summarized: false,
       };
     };
     if stream {
@@ -404,6 +418,8 @@ fn verdict(
   };
   match (s.outcome, s.limit.as_deref()) {
     (_, Some("max_cost")) => ("max_cost".into(), code::LIMIT),
+    (_, Some("max_turn_cost")) => ("max_turn_cost".into(), code::LIMIT),
+    (_, Some("loop")) => ("loop".into(), code::LIMIT),
     (TurnOutcome::Rounds, Some(_)) => ("max_turns".into(), code::LIMIT),
     (TurnOutcome::Rounds, None) => ("rounds".into(), code::LIMIT),
     (TurnOutcome::Answer, _) if !tally.refused.is_empty() => {
@@ -464,6 +480,7 @@ mod tests {
       max_rounds: 3,
       error: None,
       limit: limit.map(String::from),
+      summarized: false,
     }
   }
 
@@ -482,6 +499,18 @@ mod tests {
       ("max_cost".to_string(), code::LIMIT)
     );
     assert_eq!(v(summary(TurnOutcome::Stopped, None), &t).1, code::STOPPED);
+    assert_eq!(
+      v(summary(TurnOutcome::Rounds, None), &t),
+      ("rounds".to_string(), code::LIMIT)
+    );
+    assert_eq!(
+      v(summary(TurnOutcome::Rounds, Some("loop")), &t),
+      ("loop".to_string(), code::LIMIT)
+    );
+    assert_eq!(
+      v(summary(TurnOutcome::Stopped, Some("max_turn_cost")), &t),
+      ("max_turn_cost".to_string(), code::LIMIT)
+    );
     let refused = Tally {
       refused: vec!["edit_file a".into()],
       ..Tally::default()

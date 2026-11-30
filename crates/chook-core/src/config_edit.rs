@@ -69,6 +69,22 @@ pub const SETTINGS: &[Setting] = &[
   setting("permissions.mode", Kind::Choice(MODES), "auto-edit"),
   setting("helpers.orchestrate", Kind::Bool, "true"),
   setting("max_agents", Kind::Int { min: 1, max: 16 }, "3"),
+  setting(
+    "agent.max_rounds",
+    Kind::Int {
+      min: 0,
+      max: crate::limits::MAX_ROUNDS_SETTING as i64,
+    },
+    "200",
+  ),
+  setting(
+    "agent.max_turn_cost",
+    Kind::Float {
+      min: 0.0,
+      max: 10_000.0,
+    },
+    "0",
+  ),
   setting("memory.enabled", Kind::Bool, "true"),
   setting(
     "memory.embeddings",
@@ -199,6 +215,14 @@ pub fn set(
       config::keep_file_comment_on_top(doc, last);
     }
     return Ok(());
+  }
+  // `agent = true|false` becomes `[agent] enabled = ...` to take more.
+  if sections.first().is_some_and(|s| s == "agent")
+    && let Some(on) = doc.get("agent").and_then(|i| i.as_bool())
+  {
+    let mut t = toml_edit::Table::new();
+    t.insert("enabled", toml_edit::value(on));
+    doc.insert("agent", toml_edit::Item::Table(t));
   }
   let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
   for (i, name) in sections.iter().enumerate() {
@@ -538,6 +562,40 @@ tier = \"frontier\"   # mine
     assert!(out.contains("[providers.local]"), "{out}");
     assert!(out.contains("url = \"http://localhost:8080/v1\""), "{out}");
     assert!(!out.contains("\n[providers]\n"), "{out}");
+  }
+
+  #[test]
+  fn the_limits_of_a_question_go_under_agent() {
+    let out = edited(
+      FILE,
+      &[
+        ("agent.max_rounds", Some("500")),
+        ("agent.max_turn_cost", Some("2.5")),
+      ],
+    )
+    .unwrap();
+    assert!(out.contains("[agent]\nmax_rounds = 500"), "{out}");
+    let file = config::parse_file_config(&out).unwrap();
+    let agent = file.agent.unwrap();
+    assert_eq!(
+      (agent.max_rounds, agent.max_turn_cost),
+      (Some(500), Some(2.5))
+    );
+    // `agent = false` becomes a table that keeps it.
+    let out = edited(
+      "agent = false\ntheme = \"ocean\"\n",
+      &[("agent.max_rounds", Some("0"))],
+    )
+    .unwrap();
+    let file = config::parse_file_config(&out).unwrap();
+    assert!(file.agent_off(), "{out}");
+    assert_eq!(file.agent.unwrap().max_rounds, Some(0));
+    assert_eq!(file.theme.as_deref(), Some("ocean"));
+    for (key, value) in
+      [("agent.max_rounds", "-1"), ("agent.max_turn_cost", "x")]
+    {
+      assert!(edited(FILE, &[(key, Some(value))]).is_err(), "{key}");
+    }
   }
 
   #[test]

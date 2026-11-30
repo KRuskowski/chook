@@ -198,6 +198,15 @@ pub const ROWS: &[Row] = &[
   ),
   row(
     Behaviour,
+    "agent.max_rounds",
+    "Tool rounds per question",
+    "After this many rounds of tool calls on one question chook asks \
+     whether to go on. Without a limit it still stops a model that goes \
+     in circles.",
+    Stepper,
+  ),
+  row(
+    Behaviour,
     "memory.enabled",
     "Memory",
     "chook remembers facts, preferences and decisions across \
@@ -904,6 +913,21 @@ impl App {
           return;
         }
         n.to_string()
+      }
+      "agent.max_rounds" => {
+        // 0 is no limit, the step after the largest.
+        const STEPS: [i64; 8] = [25, 50, 100, 200, 300, 500, 1000, 0];
+        let rank = |v: i64| if v == 0 { i64::MAX } else { v };
+        let n = rank(now.parse().unwrap_or(200));
+        let next = if up {
+          STEPS.iter().find(|s| rank(**s) > n)
+        } else {
+          STEPS.iter().rev().find(|s| rank(**s) < n)
+        };
+        match next {
+          Some(s) => s.to_string(),
+          None => return,
+        }
       }
       "context.threshold" => {
         let v: f64 = now.parse().unwrap_or(0.8);

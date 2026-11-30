@@ -43,10 +43,6 @@ use crate::workspace;
 
 mod commands;
 
-/// Most rounds of tool calls for one question before chook stops asking
-/// the model again.
-pub const MAX_ROUNDS: usize = 30;
-
 /// What the model is told when a change cannot be approved.
 pub const NO_APPROVAL: &str = "user approval unavailable; rerun with --yes \
                                (or --mode auto-edit for changes)";
@@ -244,6 +240,9 @@ pub struct Agent {
   /// While `/init` runs: the instruction file it writes. Only that file
   /// may change then, and every change to it asks.
   pub init: Option<PathBuf>,
+  /// When one question pauses to ask whether to go on (see
+  /// [`crate::limits`]).
+  pub limits: crate::limits::Limits,
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
@@ -310,6 +309,7 @@ impl Agent {
       limit: None,
       folders: crate::projects::Folders::single(&root),
       init: None,
+      limits: settings.limits,
       events: SharedSink::default(),
       approver: nobody(),
     }

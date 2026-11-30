@@ -464,6 +464,14 @@ fn a_change_is_written_by_chook_and_a_refusal_is_shown() {
     ["config", "set", "context.threshold", "0.85"]
   );
   assert_eq!(rig.cli.changes().len(), before + 1);
+  // The rounds per question go in steps (from the default, 200).
+  assert!(all_text(&app).contains("Tool rounds per question"));
+  app.click("cfg-step:agent.max_rounds:up");
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "agent.max_rounds", "300"]
+  );
   // chook refuses: the reason stays under the row.
   rig
     .cli

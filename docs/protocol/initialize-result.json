@@ -33,6 +33,11 @@
           "description": "`turn/send` takes `attachments` (images, PDFs, text files).",
           "type": "boolean"
         },
+        "continue_prompts": {
+          "default": false,
+          "description": "Limits of a question ask through `continue_requested` (the client\nasked for it with `continue_prompts`).",
+          "type": "boolean"
+        },
         "documents": {
           "default": false,
           "description": "Large text files and PDFs are indexed instead of sent whole, and the\n`documents/*` methods work (a session with the file tools).",

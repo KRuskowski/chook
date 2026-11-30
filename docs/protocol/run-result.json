@@ -158,7 +158,7 @@
       "type": "string"
     },
     "outcome": {
-      "description": "`answer`, `stopped`, `quit`, `rounds`, `error`, `refused` (a hook\nrefused the question), `max_turns` or `max_cost`.",
+      "description": "`answer`, `stopped`, `quit`, `rounds` (`[agent] max_rounds`),\n`error`, `refused` (a hook refused the question), `max_turns`,\n`max_cost`, `loop` (the model kept making the same calls) or\n`max_turn_cost`.",
       "type": "string"
     },
     "provider": {

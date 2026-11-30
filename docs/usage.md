@@ -218,7 +218,7 @@ How to get it:
 - **Providers & keys**: every provider with where its key comes from (an environment variable, your keyring, a file, a command; never the key itself) and which one is the default. **Log in** takes an API key (pasted, shown only as dots), tries it and keeps it in your system's keyring or a file only you can read, as `chook --login` does. **Add a provider…** sets up any OpenAI-compatible server by name and address (a local one needs no key). Claude can use your sign-in with Anthropic's `ant` tool instead of a key. When no provider can answer yet, the start screen says so and leads here.
 - **Model defaults**: the default model, the effort and the mode.
 - **Appearance**: the app's theme, reduced motion, when the tab bar shows, the sidebar.
-- **Behaviour**: helpers (orchestration, how many at once), memory and finding notes by meaning, web lookup and where searches go, compacting long conversations, updates, searching earlier conversations.
+- **Behaviour**: helpers (orchestration, how many at once), how many rounds of tool calls a question may take before chook asks (see [agent.md](agent.md#limits-and-loops)), memory and finding notes by meaning, web lookup and where searches go, compacting long conversations, updates, searching earlier conversations.
 - **Instructions & tools**: the way to the Instructions panel and the app's menu with the MCP servers and hooks.
 
 Changes are saved at once and apply to new sessions; effort, mode and orchestration also to the session on show. The app's own settings (theme, motion, tabs, sidebar) are kept in the app's settings file; chook's settings go into chook's config file through `chook config` (below), which keeps your comments and checks every value first.

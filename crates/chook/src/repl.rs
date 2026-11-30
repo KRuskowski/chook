@@ -371,6 +371,7 @@ pub async fn run(
     quiet: opts.quiet,
     max_rounds: limits.0,
     max_cost: limits.1,
+    hard_limits: false,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
   set_custom(&repl.engine.custom_commands());
@@ -1247,10 +1248,10 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
     }
     other => {
       match &other {
-        Event::ApprovalRequested(_) => {
+        Event::ApprovalRequested(_) | Event::ContinueRequested(_) => {
           book.lock().expect("book").main_asking = true
         }
-        Event::ApprovalResolved { .. } => {
+        Event::ApprovalResolved { .. } | Event::ContinueResolved { .. } => {
           book.lock().expect("book").main_asking = false
         }
         _ => {}
@@ -1258,6 +1259,31 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
       let _ = tx.send(other);
     }
   })
+}
+
+/// What the chat says when a limit ended a turn.
+fn limit_note(s: &chook_protocol::TurnSummary) -> String {
+  let why = match s.limit.as_deref() {
+    Some("loop") => "the model kept making the same tool calls".to_string(),
+    Some("max_turn_cost") => {
+      "this question reached your cost limit ([agent] max_turn_cost)".into()
+    }
+    Some("max_rounds") => {
+      format!("{} rounds of tool calls (--max-turns)", s.max_rounds)
+    }
+    _ => format!("{} rounds of tool calls", s.max_rounds),
+  };
+  if s.summarized {
+    format!(
+      "stopped: {why}; the answer above sums up what was found so far (say \
+       \"continue\" to let the model go on)"
+    )
+  } else {
+    format!(
+      "stopped: {why}, without a final answer; say \"continue\" to let the \
+       model go on"
+    )
+  }
 }
 
 /// The line of a helper agent beside the conversation. While the helper
@@ -1462,6 +1488,8 @@ impl Repl {
       graphics: crate::attachments::this_terminal(),
     };
     repl.drain();
+    // A question at a limit asks on the terminal (see `on_event`).
+    repl.engine.set_continue_prompts(true);
     // `@api/...` names a folder of a session with several.
     let folders = repl.engine.status().folders;
     if folders.len() > 1 {
@@ -1531,6 +1559,7 @@ impl Repl {
           max_rounds: 0,
           error: Some("the session ended".into()),
           limit: None,
+          summarized: false,
         };
       };
       if let Event::TurnFinished(summary) = event {
@@ -1692,6 +1721,16 @@ impl Repl {
           .engine
           .answer_approval(request.id, decision, reason, choice)
       }
+      Event::ContinueRequested(request) => {
+        crate::anim::background_hide();
+        let go = tokio::task::block_in_place(|| {
+          crate::approval::ask_continue(&request.text, &request.more)
+        });
+        crate::anim::background_show();
+        // Nobody to ask (no terminal): stop, with a summary.
+        self.engine.answer_continue(request.id, go.unwrap_or(false))
+      }
+      Event::ContinueResolved { .. } => Ok(()),
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
         Ok(())
@@ -2059,6 +2098,10 @@ impl Repl {
     let asked = match s.outcome {
       TurnOutcome::Answer => Asked::Answer,
       TurnOutcome::Stopped if s.nothing => Asked::Nothing,
+      TurnOutcome::Stopped if s.limit.as_deref() == Some("max_turn_cost") => {
+        warn(limit_note(&s));
+        Asked::Answer
+      }
       TurnOutcome::Stopped => {
         note(if self.one_shot {
           "answer stopped; what happened so far was saved (chook -c \
@@ -2077,11 +2120,7 @@ impl Repl {
         Asked::Partial
       }
       TurnOutcome::Rounds => {
-        warn(format!(
-          "stopped after {} rounds of tool calls without a final answer; \
-           say \"continue\" to let the model go on",
-          s.max_rounds
-        ));
+        warn(limit_note(&s));
         Asked::Answer
       }
       TurnOutcome::Error => Asked::Error(anyhow::anyhow!(
@@ -2402,11 +2441,7 @@ impl Repl {
         "stopped at your request; the conversation so far is kept (/retry \
          asks again)",
       ),
-      TurnOutcome::Rounds => warn(format!(
-        "stopped after {} rounds of tool calls without a final answer; say \
-         \"continue\" to let the model go on",
-        s.max_rounds
-      )),
+      TurnOutcome::Rounds => warn(limit_note(&s)),
       TurnOutcome::Error => {
         print_error_text(s.error.as_deref().unwrap_or("the request failed"))
       }

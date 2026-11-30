@@ -517,6 +517,7 @@ mod tests {
         max_rounds: 30,
         error: None,
         limit: None,
+        summarized: false,
       }),
     );
     let h = b.get("app-login").unwrap();

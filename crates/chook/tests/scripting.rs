@@ -290,6 +290,59 @@ fn limits_stop_the_run_with_their_own_exit_code() {
 }
 
 #[test]
+fn limits_of_the_config_are_hard_in_scripts() {
+  // The limit of rounds: no question, no summary, exit code 4.
+  let (home, project) = world("[agent]\nmax_rounds = 2\n");
+  for i in 0..4 {
+    std::fs::write(project.join(format!("f{i}.txt")), "x\n").unwrap();
+  }
+  let (url, seen) = provider(|req| {
+    let n = common::tool_results(req).len();
+    tool_call(
+      &format!("c{n}"),
+      "read_file",
+      json!({"path": format!("f{n}.txt")}),
+    )
+  });
+  let out = chook(
+    home.path(),
+    &project,
+    &url,
+    &["--output", "json", "look around"],
+    None,
+  );
+  assert_eq!(out.code, 4, "{}", out.stderr);
+  let r = result(&out);
+  assert_eq!(r["outcome"], "rounds");
+  assert_eq!(r["requests"], 2);
+  assert_eq!(seen.lock().unwrap().len(), 2);
+  // The same call again and again: a nudge, then the end.
+  let (home, project) = world("");
+  std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+  let (url, seen) = provider(|req| {
+    let n = common::tool_results(req).len();
+    tool_call(&format!("c{n}"), "read_file", json!({"path": "a.txt"}))
+  });
+  let out = chook(
+    home.path(),
+    &project,
+    &url,
+    &["--output", "json", "look around"],
+    None,
+  );
+  assert_eq!(out.code, 4, "{}", out.stderr);
+  let r = result(&out);
+  assert_eq!(r["outcome"], "loop");
+  let seen = seen.lock().unwrap();
+  assert_eq!(seen.len(), 4);
+  let last = common::tool_results(&seen[3]);
+  assert!(
+    last[2].contains("You already made this exact call"),
+    "{last:?}"
+  );
+}
+
+#[test]
 fn a_hook_that_refuses_the_question_and_a_custom_command() {
   // The hook runs in the commands' shell: cmd.exe on Windows.
   let run = if cfg!(windows) {

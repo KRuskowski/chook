@@ -463,11 +463,59 @@ pub struct CustomCommandsConfig {
   pub skills: Option<bool>,
 }
 
+/// `[agent]`: the file tools and how long one question may keep them
+/// busy (see docs/agent.md). `agent = false` alone is short for
+/// `[agent] enabled = false`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+  /// File tools in every session (default), or a plain chat (`false`).
+  pub enabled: Option<bool>,
+  /// Rounds of tool calls for one question before chook asks whether to
+  /// go on (default [`crate::limits::DEFAULT_MAX_ROUNDS`]; 0: no limit).
+  pub max_rounds: Option<usize>,
+  /// Dollars one question may cost before chook asks whether to go on
+  /// (default: no limit).
+  pub max_turn_cost: Option<f64>,
+}
+
+/// `agent = true|false` or an `[agent]` table.
+fn agent_config<'de, D>(d: D) -> Result<Option<AgentConfig>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  struct Visit;
+  impl<'de> serde::de::Visitor<'de> for Visit {
+    type Value = Option<AgentConfig>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+      f.write_str("true, false or an [agent] table")
+    }
+    fn visit_bool<E: serde::de::Error>(
+      self,
+      v: bool,
+    ) -> Result<Self::Value, E> {
+      Ok(Some(AgentConfig {
+        enabled: Some(v),
+        ..AgentConfig::default()
+      }))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+      self,
+      map: A,
+    ) -> Result<Self::Value, A::Error> {
+      let d = serde::de::value::MapAccessDeserializer::new(map);
+      AgentConfig::deserialize(d).map(Some)
+    }
+  }
+  d.deserialize_any(Visit)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
-  /// File tools in every session (default), or a plain chat (`false`).
-  pub agent: Option<bool>,
+  /// `agent = false` (a plain chat) or the `[agent]` table.
+  #[serde(default, deserialize_with = "agent_config")]
+  pub agent: Option<AgentConfig>,
   /// Provider used when none is chosen explicitly.
   pub default: Option<String>,
   /// System prompt for every provider unless the provider sets its own.
@@ -541,6 +589,11 @@ pub struct Subagents {
 }
 
 impl FileConfig {
+  /// `agent = false` or `[agent] enabled = false`: no file tools.
+  pub fn agent_off(&self) -> bool {
+    self.agent.as_ref().and_then(|a| a.enabled) == Some(false)
+  }
+
   /// The 1-based line of byte offset `pos` in the parsed text.
   pub fn line_at(&self, pos: usize) -> Option<usize> {
     self.text.as_deref().map(|t| line_of(t, pos))
@@ -925,6 +978,31 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
       && !(1..=max).contains(&value)
     {
       bail!("{key} must be between 1 and {max} (got {value})");
+    }
+  }
+  if let Some(agent) = &file.agent {
+    let at = |key: &str| {
+      key_line(text, key, Some("[agent]"))
+        .map(|l| format!("line {l}, "))
+        .unwrap_or_default()
+    };
+    if let Some(n) = agent.max_rounds
+      && n > crate::limits::MAX_ROUNDS_SETTING
+    {
+      bail!(
+        "{}in [agent]: max_rounds must be between 0 (no limit) and {} \
+         (got {n})",
+        at("max_rounds"),
+        crate::limits::MAX_ROUNDS_SETTING
+      );
+    }
+    if let Some(c) = agent.max_turn_cost
+      && !(c.is_finite() && c >= 0.0)
+    {
+      bail!(
+        "{}in [agent]: max_turn_cost is in dollars, 0 or more (got {c})",
+        at("max_turn_cost")
+      );
     }
   }
   validate_permissions(text, file.permissions.as_ref())?;
@@ -1449,9 +1527,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # default = "openai"
 
 # The model can read and change the files of the folder chook starts in
-# (see [permissions] below). Set this to false for a plain chat without
-# file tools, like `chook --chat`.
-# agent = true
+# (see [permissions] below). agent = false here, or enabled = false in
+# the section [agent] below, makes it a plain chat without file tools,
+# like `chook --chat`.
 
 # System prompt for every provider (a provider's own `system` wins).
 # system = "Answer briefly. Use metric units."
@@ -1576,6 +1654,18 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # [helpers]
 # orchestrate = true
+
+# How long one question may keep the tools busy (docs/agent.md). After
+# max_rounds rounds of tool calls chook asks whether to go on (scripts
+# stop there, helpers stop with a summary); 0 means no limit.
+# max_turn_cost asks the same once a question has cost that many dollars
+# (it needs a price for the model, see [models], or a provider that
+# reports costs). A project can only lower them.
+#
+# [agent]
+# enabled = true
+# max_rounds = 200
+# max_turn_cost = 2.0
 
 # New versions (docs/updates.md): once a day chook asks GitHub whether a
 # newer release is out and says so under the banner. It sends nothing
@@ -1954,6 +2044,9 @@ mod tests {
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
     assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
+    let agent = cfg.agent.as_ref().unwrap();
+    assert_eq!(agent.max_rounds, Some(200));
+    assert_eq!(agent.enabled, Some(true));
     assert_eq!(cfg.hooks.len(), 1);
     assert_eq!(
       cfg.custom_commands.as_ref().unwrap().claude_user,
@@ -2654,7 +2747,7 @@ auth = \"none\"
        [sandbox]\nlandlock = false\nexec = []\nnetwork = \"any\"\n",
     )
     .unwrap();
-    assert_eq!(ok.agent, Some(false));
+    assert!(ok.agent_off());
     let p = ok.permissions.unwrap();
     assert_eq!(p.mode, Some(crate::permissions::Mode::Plan));
     assert_eq!(p.ask[0].get_ref(), "write");

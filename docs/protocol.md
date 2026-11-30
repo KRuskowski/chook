@@ -39,7 +39,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check, documents}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?, continue_prompts?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check, documents, continue_prompts}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
@@ -57,6 +57,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
 | `approval/answer` | `{id, decision, reason?}` | `{}`; error `-32000` for an id nobody waits for |
+| `turn/continue` | `{id, keep_going}` | `{}`: answers `continue_requested`: go on, or stop with a summary (see [Limits of a question](#limits-of-a-question)); error `-32000` for an id nobody waits for |
 | `model/list` | `{refresh?, wait_secs?}` | `{models: [ModelInfo]}` |
 | `model/set` | `{model, effort?}` | Changed |
 | `effort/set` | `{effort}` | Changed; the level is moved to one the model takes |
@@ -149,13 +150,27 @@ The estimates follow each provider's rules (the Claude API counts 28 × 28 pixel
 
 ### Cancelling
 
-`turn/cancel` stops what the turn waits for at that moment: the model's answer (the turn ends with outcome `stopped`, keeping what arrived), an approval (answered `quit`, the turn ends with `quit`), or `wait_agents` (the wait ends and the model carries on with the helpers still running, as Ctrl+C does in the terminal). A cancel that comes while a tool runs stops the next of those waits in the same turn.
+`turn/cancel` stops what the turn waits for at that moment: the model's answer (the turn ends with outcome `stopped`, keeping what arrived), an approval (answered `quit`, the turn ends with `quit`), a `continue_requested` (the turn ends with `stopped`, without a summary), or `wait_agents` (the wait ends and the model carries on with the helpers still running, as Ctrl+C does in the terminal). A cancel that comes while a tool runs stops the next of those waits in the same turn.
 
 ### Approvals
 
 When a call needs the user's yes, the engine sends `approval_requested` and waits. The request carries what the terminal shows: `title` (`edit_file calc.py`), `summary` (`Edit calc.py (+1 -1)`), `diff`, the question `verb` (`apply?`, `read?`, `start it?`, `merge?`), the permission `class`, the `target` an `s` answer covers (`edit of calc.py`), the `answers` that make sense, the `session_rule` an `s` adds and the `permanent_rule` a `p` writes to `permanent_file`. Ask for confirmation before sending `permanent`. The engine reports the rule it added as a notice of kind `approval`. A client that cannot ask anybody answers `unavailable`; the model is then told that the user has to allow such changes beforehand.
 
 Some requests offer several ways to say yes: they carry `choices`, a list of `{id, label}`, and `answers` is then `["yes", "no"]`. Show the labels; answer `{"id": ..., "decision": "yes", "choice": "<id>"}`, or `no`. A `yes` without a `choice` takes the first. Today the only such request comes after a successful `helpers/merge` (or `request_merge`) when the helper saved notes in its workspace's memory: `verb` is `keep them?`, `class` is `memory`, `diff` lists the notes one per line (`- [name] (kind) — description`), and the choices are `project` (keep them for the project) and `global` (for every project). `no` leaves them in the workspace, where `helpers/drop` deletes them. In `yolo` mode no question comes; they are kept for the project. What happened is reported as a notice and in the merge's result.
+
+### Limits of a question
+
+A question may take many rounds of tool calls; at the limits of `[agent]` (`max_rounds`, 200 rounds by default; `max_turn_cost`; a model that goes on making the same calls after chook told it so) the engine pauses ([agent.md](agent.md#limits-and-loops)). A client that sends `continue_prompts: true` in `initialize` (and gets `capabilities.continue_prompts: true` back; never for a helper's engine) gets the question as an event and answers it:
+
+```json
+< {"jsonrpc":"2.0","method":"event","params":{"type":"continue_requested","id":12,"reason":"rounds","rounds":200,"text":"chook has used 200 rounds of tools on this question. Keep going?","more":"another 200 rounds"}}
+> {"jsonrpc":"2.0","id":9,"method":"turn/continue","params":{"id":12,"keep_going":true}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"continue_resolved","id":12,"keep_going":true}}
+```
+
+`reason` is `rounds`, `loop` or `cost` (then with `cost`, the dollars so far). Show `text`, with a button for going on (`more` says what that gives) and one for stopping. `keep_going: true` lets the turn go on for as many rounds (or dollars) again; `false` stops the tool calls, and the model is asked once more, with the tools still offered, to sum up what it found; the turn then ends with outcome `rounds` (`stopped` for a cost limit), `summarized: true` and that summary as its answer. A model that calls tools instead does not get them run, and is asked once more without tools. `turn/cancel` while the question waits ends the turn as `stopped`, without the summary.
+
+A client without `continue_prompts` never gets the question: the turn stops at the limit, the model sums up, and a `notice` says so, as for a helper. Scripts (`--output json`) stop at once ([scripting.md](scripting.md#limits)).
 
 ### Helpers' approvals
 
@@ -440,8 +455,10 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `change_shown` | `title, summary, diff` | a change applied without asking |
 | `approval_requested` | see above | the engine waits for `approval/answer` |
 | `approval_resolved` | `id, decision` | answered (by the client, or by a cancel) |
+| `continue_requested` | `id, reason, rounds, cost?, text, more` | the question reached a limit and waits for `turn/continue` (only with `continue_prompts`, see [Limits of a question](#limits-of-a-question)) |
+| `continue_resolved` | `id, keep_going` | answered (by the client; `false` also after a cancel) |
 | `tool_attachments` | `id, attachments` | the files a tool call gave the model (an image `read_file` read), for showing under its line |
-| `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
+| `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?, limit?, summarized?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
 | `tasks_updated` | `tasks` | the model's task list changed: `update_tasks`, a new or resumed conversation, a retry that took a change back; the whole list, empty when there is none |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
@@ -470,7 +487,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 
-`turn_finished` has `limit` when a limit of the session stopped the turn: `max_cost` (with outcome `stopped`) or `max_rounds` (outcome `rounds`; see [scripting.md](scripting.md#limits)). `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
+`turn_finished` has `limit` when a limit stopped the turn: `max_cost` (with outcome `stopped`), `max_rounds` (`--max-turns`; outcome `rounds`; see [scripting.md](scripting.md#limits)), `loop` (outcome `rounds`) or `max_turn_cost` (outcome `stopped`); outcome `rounds` without `limit` is `[agent] max_rounds`. `max_rounds` is the number of rounds after which the question stops or asks (0: no limit). `summarized` is true when the turn stopped at a limit and its answer is the model's summary of the work so far. `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
 
 ## The task list
 
@@ -552,7 +569,7 @@ A client's settings screen needs no session: `chook config show --json` prints t
 < {"jsonrpc":"2.0","method":"event","params":{"type":"assistant_delta","text":"Done: add "}}
 < {"jsonrpc":"2.0","method":"event","params":{"type":"assistant_delta","text":"now adds."}}
 < {"jsonrpc":"2.0","method":"event","params":{"type":"request_finished","interrupted":false}}
-< {"jsonrpc":"2.0","method":"event","params":{"type":"turn_finished","outcome":"answer","model":"gemini","usage":{"prompt_tokens":1630,"completion_tokens":52,"cache_read":0,"cost":0.0004,"elapsed_ms":2310},"budget":{"spend":1.2504,"max":50.0},"interrupted":false,"added":true,"nothing":false,"retry":false,"max_rounds":30}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"turn_finished","outcome":"answer","model":"gemini","usage":{"prompt_tokens":1630,"completion_tokens":52,"cache_read":0,"cost":0.0004,"elapsed_ms":2310},"budget":{"spend":1.2504,"max":50.0},"interrupted":false,"added":true,"nothing":false,"retry":false,"max_rounds":200}}
 > {"jsonrpc":"2.0","id":4,"method":"shutdown"}
 < {"jsonrpc":"2.0","id":4,"result":{}}
 ```

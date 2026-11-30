@@ -2286,6 +2286,14 @@ impl App {
       ("tasks", "toggle") => self.tasks_collapsed = !self.tasks_collapsed,
       ("orchestrate", on) => self.model.set_orchestrate(on == "on"),
       ("sidebar", "resize") => {}
+      // The question at a limit: go on, or stop and sum up.
+      ("continue", rest) => {
+        if let Some((id, go)) = rest.split_once(':')
+          && let Ok(id) = id.parse::<u64>()
+        {
+          self.model.answer_continue(id, go == "go");
+        }
+      }
       // An option of a helper's question, in its view: the answer.
       ("question", rest) => {
         let picked = rest

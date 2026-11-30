@@ -30,7 +30,7 @@ use futures_util::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::agent::{self, Agent, ClassRow, Lock, MAX_ROUNDS};
+use crate::agent::{self, Agent, ClassRow, Lock};
 use crate::chat::{self, Session, Turn};
 use crate::client::{Budget, Client, KeyInfo, Message};
 use crate::config::{self, Provider};
@@ -39,6 +39,7 @@ use crate::context::{self as ctx, compact};
 use crate::effort::Effort;
 use crate::events::{Interrupt, SharedSink, Sink};
 use crate::helpers::{self, Helpers};
+use crate::limits::{Limits, LoopGuard, Repeat};
 use crate::memory::session::SessionMemory;
 use crate::memory::{FactEdit, RegionKind, RegionSet, RememberInput};
 use crate::permissions::{Class, Mode, Policy, Rule, Subject};
@@ -71,10 +72,15 @@ pub struct Opening {
   pub one_shot: bool,
   /// No notes at all for a one-shot question (`-q`).
   pub quiet: bool,
-  /// Most rounds of tool calls per question (default [`MAX_ROUNDS`]).
+  /// Most rounds of tool calls per question (`--max-turns`): the turn
+  /// ends there, whatever else applies.
   pub max_rounds: Option<usize>,
   /// Stop once the session's answers cost this many dollars.
   pub max_cost: Option<f64>,
+  /// A question that reaches a limit of `[agent]` (rounds, a loop, its
+  /// cost) ends there at once (scripts), instead of asking the user or
+  /// having the model sum up (see [`Engine::set_continue_prompts`]).
+  pub hard_limits: bool,
 }
 
 /// What a client needs to start the editor (Ctrl+G).
@@ -141,6 +147,10 @@ struct Shared {
   helper_approvals: AtomicBool,
   /// Helpers' approval requests waiting for the client: workspace, id.
   helper_asks: Mutex<std::collections::HashSet<(String, u64)>>,
+  /// The client asks the user when a question reaches a limit.
+  continue_prompts: AtomicBool,
+  /// Questions at a limit waiting for the client's answer, by id.
+  continues: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
   /// The persistent memory and instruction files, with the file tools.
   memory: Option<Arc<SessionMemory>>,
   /// The instruction files' editor, with the file tools.
@@ -229,6 +239,8 @@ impl Engine {
       helper_log: Mutex::new(HashMap::new()),
       helper_approvals: AtomicBool::new(false),
       helper_asks: Mutex::new(std::collections::HashSet::new()),
+      continue_prompts: AtomicBool::new(false),
+      continues: Mutex::new(HashMap::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       instructions: session.agent.as_ref().and_then(|a| a.instructions.clone()),
       documents: session.agent.as_ref().and_then(|a| a.documents.clone()),
@@ -273,6 +285,7 @@ impl Engine {
       pending_context: None,
       max_rounds: opening.max_rounds,
       max_cost: opening.max_cost,
+      hard_limits: opening.hard_limits,
       spent: 0.0,
       shared: Arc::clone(&shared),
     };
@@ -564,6 +577,32 @@ impl Engine {
     for (_, tx) in pending {
       let _ = tx.send(Answer::new(Decision::Quit));
     }
+    // A question waiting at a limit ends (the senders are dropped).
+    self.shared.continues.lock().expect("continues").clear();
+  }
+
+  /// Whether the client asks the user when a question reaches a limit
+  /// (`continue_requested`, answered with [`Engine::answer_continue`]).
+  /// Off (the default), and always for a helper, the question stops
+  /// there and the model sums up what it found. Returns what applies.
+  pub fn set_continue_prompts(&self, on: bool) -> bool {
+    let on = on && !helpers::is_helper();
+    self.shared.continue_prompts.store(on, Ordering::SeqCst);
+    on
+  }
+
+  /// Answers the `continue_requested` `id`: go on, or stop the question
+  /// with a summary.
+  pub fn answer_continue(&self, id: u64, keep_going: bool) -> Result<()> {
+    let tx = self
+      .shared
+      .continues
+      .lock()
+      .expect("continues")
+      .remove(&id)
+      .ok_or_else(|| anyhow!("no question {id} waits to go on"))?;
+    tx.send(keep_going)
+      .map_err(|_| anyhow!("the question {id} is not waiting any more"))
   }
 
   /// Answers the approval request `id`; `choice` picks one of its
@@ -2161,14 +2200,21 @@ fn placeholder_status(session: &Session) -> Status {
 }
 
 /// Why the answer loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
   Answer,
   /// Cancelled.
   Stopped,
   /// `quit` at an approval prompt.
   Quit,
-  /// [`MAX_ROUNDS`] (or the session's limit) reached.
+  /// The session's limit of rounds (`--max-turns`) reached.
+  MaxTurns,
+  /// `[agent] max_rounds` reached.
   Rounds,
+  /// The model kept making the same calls.
+  Loop,
+  /// `[agent] max_turn_cost` reached.
+  TurnCost,
   /// The session's cost limit reached.
   Cost,
 }
@@ -2178,7 +2224,65 @@ struct Asked {
   end: Result<End>,
   total: Option<Turn>,
   added: bool,
+  /// It stopped at a limit and the answer is the model's summary.
+  summarized: bool,
 }
+
+/// Why a question reached a limit of `[agent]`.
+enum Pause {
+  Rounds,
+  Loop(Repeat),
+  Cost,
+}
+
+impl Pause {
+  fn end(&self) -> End {
+    match self {
+      Pause::Rounds => End::Rounds,
+      Pause::Loop(_) => End::Loop,
+      Pause::Cost => End::TurnCost,
+    }
+  }
+
+  fn reason(&self) -> p::ContinueReason {
+    match self {
+      Pause::Rounds => p::ContinueReason::Rounds,
+      Pause::Loop(_) => p::ContinueReason::Loop,
+      Pause::Cost => p::ContinueReason::Cost,
+    }
+  }
+}
+
+/// What happens at a limit.
+enum Go {
+  /// The user said to go on.
+  On,
+  /// The model sums up, then the turn ends this way.
+  Wrap(End),
+  /// The turn ends this way at once.
+  Stop(End),
+}
+
+/// A question that stopped at a limit, while the model sums up.
+struct Wrap {
+  end: End,
+  /// The model called tools instead of answering: asked again without.
+  no_tools: bool,
+}
+
+/// `1 round`, `200 rounds`.
+fn rounds_text(n: usize) -> String {
+  if n == 1 {
+    "1 round".to_string()
+  } else {
+    format!("{n} rounds")
+  }
+}
+
+/// What a call gets when the model was asked to sum up instead.
+const NOT_RUN_WRAP: &str = "Not run: chook stopped the tool calls of this \
+  question. Do not call tools; answer with a summary of what you found so \
+  far.";
 
 /// The session, owned by the engine's task.
 struct State {
@@ -2209,8 +2313,10 @@ struct State {
   checkpoints: Option<Arc<crate::checkpoints::Recorder>>,
   /// What `SessionStart` hooks added, for the next question.
   pending_context: Option<String>,
-  /// Most rounds per question, when set for the session.
+  /// Most rounds per question, when set for the session (`--max-turns`).
   max_rounds: Option<usize>,
+  /// A limit of `[agent]` ends a question at once (see [`Opening`]).
+  hard_limits: bool,
   /// The session's cost limit in dollars.
   max_cost: Option<f64>,
   /// What the session's requests cost, as the provider says or as the
@@ -3052,6 +3158,14 @@ impl State {
     let interrupt = Arc::clone(&self.shared.interrupt);
     let mut told_blind = false;
     let mut overflowed = false;
+    let limits = self.limits();
+    // Where the question pauses next: rounds, dollars of this question.
+    let mut next_rounds = limits.max_rounds;
+    let mut next_cost = limits.max_turn_cost;
+    let spent_before = self.spent;
+    let mut guard = LoopGuard::default();
+    let mut wrap: Option<Wrap> = None;
+    let mut summarized = false;
     // The tools of MCP servers that are still starting.
     if let Some(agent) = &self.session.agent {
       tokio::task::block_in_place(|| agent.wait_for_mcp());
@@ -3077,7 +3191,10 @@ impl State {
       if let Err(e) = self.auto_compact().await {
         break Err(e);
       }
-      let tools = self.tools_now();
+      let tools = match &wrap {
+        Some(w) if w.no_tools => None,
+        _ => self.tools_now(),
+      };
       let request = self.request(tools.is_some());
       let opts = self.session.request_options();
       let estimated = self.estimate().1;
@@ -3181,8 +3298,21 @@ impl State {
           .with_blocks(turn.blocks);
         self.conv.messages.push(entry);
         rounds += 1;
-        if rounds >= MAX_ROUNDS {
-          break Ok(End::Rounds);
+        if let Some(w) = &wrap {
+          break Ok(w.end);
+        }
+        if self.max_rounds.is_some_and(|n| rounds >= n) {
+          break Ok(End::MaxTurns);
+        }
+        if next_rounds.is_some_and(|n| rounds >= n) {
+          // No tool result to add the request for a summary to.
+          match self.at_limit(&Pause::Rounds, rounds, 0.0, &limits).await {
+            Go::On => {
+              next_rounds = limits.max_rounds.map(|step| rounds + step);
+              continue;
+            }
+            Go::Wrap(end) | Go::Stop(end) => break Ok(end),
+          }
         }
         continue;
       }
@@ -3192,10 +3322,13 @@ impl State {
             .with_blocks(turn.blocks);
           self.conv.messages.push(entry);
         }
-        break Ok(if turn.interrupted {
-          End::Stopped
-        } else {
-          End::Answer
+        break Ok(match &wrap {
+          _ if turn.interrupted => End::Stopped,
+          Some(w) => {
+            summarized = true;
+            w.end
+          }
+          None => End::Answer,
         });
       }
       let calls = turn.tool_calls;
@@ -3203,6 +3336,22 @@ impl State {
         Entry::tool_calls(turn.content, &model, calls.clone())
           .with_blocks(turn.blocks),
       );
+      // Asked to sum up, the model called tools: they do not run, and it
+      // is asked once more without them.
+      if let Some(w) = &mut wrap {
+        for c in &calls {
+          self
+            .conv
+            .messages
+            .push(Entry::tool_result(&c.id, NOT_RUN_WRAP).failed(true));
+        }
+        self.save();
+        if w.no_tools {
+          break Ok(w.end);
+        }
+        w.no_tools = true;
+        continue;
+      }
       // A helper's workspace records the conversation it came from, which
       // gets its id when it is first saved; the checkpoints of changes
       // are kept under that id too, and so are the pages web_fetch
@@ -3266,7 +3415,10 @@ impl State {
       };
       let mut files: HashMap<String, Vec<crate::attach::Attachment>> =
         ran.attachments.into_iter().collect();
-      for (id, result) in ran.results {
+      let mut results = ran.results;
+      let repeat =
+        self.watch_loops(&mut guard, &calls, &mut results, &ran.failed);
+      for (id, result) in results {
         let failed = ran.failed.contains(&id);
         let given = files.remove(&id).unwrap_or_default();
         if !given.is_empty() {
@@ -3286,8 +3438,39 @@ impl State {
         break Ok(End::Quit);
       }
       rounds += 1;
-      if rounds >= self.max_rounds.unwrap_or(MAX_ROUNDS) {
-        break Ok(End::Rounds);
+      if self.max_rounds.is_some_and(|n| rounds >= n) {
+        break Ok(End::MaxTurns);
+      }
+      let cost = self.spent - spent_before;
+      let pause = match repeat {
+        Some(r) => Some(Pause::Loop(r)),
+        None if next_rounds.is_some_and(|n| rounds >= n) => Some(Pause::Rounds),
+        None if next_cost.is_some_and(|c| cost >= c) => Some(Pause::Cost),
+        None => None,
+      };
+      if let Some(pause) = pause {
+        match self.at_limit(&pause, rounds, cost, &limits).await {
+          Go::On => match pause {
+            Pause::Rounds => {
+              next_rounds = limits.max_rounds.map(|step| rounds + step);
+            }
+            Pause::Cost => {
+              next_cost = limits.max_turn_cost.map(|step| cost + step);
+            }
+            Pause::Loop(_) => guard.clear(),
+          },
+          Go::Stop(end) => break Ok(end),
+          Go::Wrap(end) => {
+            if !self.ask_for_summary(&pause, rounds, cost) {
+              break Ok(end);
+            }
+            wrap = Some(Wrap {
+              end,
+              no_tools: false,
+            });
+            continue;
+          }
+        }
       }
       if let Some(max) = self.max_cost {
         let spent = self.spent;
@@ -3312,7 +3495,230 @@ impl State {
     if added {
       self.save();
     }
-    Asked { end, total, added }
+    Asked {
+      end,
+      total,
+      added,
+      summarized,
+    }
+  }
+
+  /// The rounds a question may take before it ends or asks (0: no
+  /// limit), for [`TurnSummary::max_rounds`].
+  fn rounds_limit(&self) -> u32 {
+    let own = self.limits().max_rounds;
+    let n = match (self.max_rounds, own) {
+      (Some(a), Some(b)) => a.min(b),
+      (a, b) => a.or(b).unwrap_or(0),
+    };
+    n.min(u32::MAX as usize) as u32
+  }
+
+  /// The limits of a question: `[agent]` of the settings.
+  fn limits(&self) -> Limits {
+    self
+      .session
+      .agent
+      .as_ref()
+      .map(|a| a.limits)
+      .unwrap_or_default()
+  }
+
+  /// Watches a round's calls for loops (see [`LoopGuard`]). The first
+  /// loop gets the model a nudge after the call's result; a loop after
+  /// that is returned, for the user to decide.
+  fn watch_loops(
+    &self,
+    guard: &mut LoopGuard,
+    calls: &[crate::client::ToolCall],
+    results: &mut [(String, String)],
+    failed: &[String],
+  ) -> Option<Repeat> {
+    let mut nudged_now = false;
+    let mut found = None;
+    for (id, result) in results.iter_mut() {
+      let Some(call) = calls.iter().find(|c| &c.id == id) else {
+        continue;
+      };
+      let changed = !failed.contains(id)
+        && crate::tools::WRITE_TOOLS.contains(&call.name.as_str());
+      let Some(r) = guard.record(&call.name, &call.arguments, result, changed)
+      else {
+        continue;
+      };
+      if !guard.nudged() {
+        guard.set_nudged();
+        nudged_now = true;
+        result.push_str("\n\n");
+        result.push_str(&r.nudge());
+        self.notice(
+          NoticeKind::Note,
+          format!(
+            "the model made the same call again ({}); chook told it to \
+             change its approach",
+            r.describe()
+          ),
+        );
+      } else if !nudged_now && found.is_none() {
+        found = Some(r);
+      }
+    }
+    found
+  }
+
+  /// A question reached a limit of `[agent]`: asks the user whether to go
+  /// on, when the client can; else it ends (scripts) or the model sums up
+  /// (helpers, clients that cannot ask). `cost`: what the question cost
+  /// so far.
+  async fn at_limit(
+    &mut self,
+    pause: &Pause,
+    rounds: usize,
+    cost: f64,
+    limits: &Limits,
+  ) -> Go {
+    let end = pause.end();
+    if self.hard_limits {
+      return Go::Stop(end);
+    }
+    let why = match pause {
+      Pause::Rounds => format!("{} of tool calls", rounds_text(rounds)),
+      Pause::Loop(r) => {
+        format!("the same calls again and again ({})", r.describe())
+      }
+      Pause::Cost => format!("${cost:.2} for this question"),
+    };
+    if !self.shared.continue_prompts.load(Ordering::SeqCst) {
+      if let Some(team) = &self.shared.team {
+        let text = format!(
+          "I stopped after {why}, the limit for one question; my answer \
+           sums up what I found so far. Send me a message (message_agent) \
+           to go on."
+        );
+        team.run(
+          "report",
+          &serde_json::json!({"kind": "warning", "text": text}).to_string(),
+        );
+      }
+      self.notice(
+        NoticeKind::Warning,
+        format!("stopped after {why}; the model sums up what it found"),
+      );
+      return Go::Wrap(end);
+    }
+    let (text, more) = match pause {
+      Pause::Rounds => (
+        format!(
+          "chook has used {} of tools on this question. Keep going?",
+          rounds_text(rounds)
+        ),
+        format!(
+          "another {}",
+          rounds_text(
+            limits
+              .max_rounds
+              .unwrap_or(crate::limits::DEFAULT_MAX_ROUNDS)
+          )
+        ),
+      ),
+      Pause::Loop(r) => (
+        format!(
+          "The model seems to be going in circles: {}, although chook told \
+           it so. Keep going?",
+          r.describe()
+        ),
+        "let it go on".to_string(),
+      ),
+      Pause::Cost => {
+        let step = limits.max_turn_cost.unwrap_or(0.0);
+        (
+          format!(
+            "This question has cost ${cost:.2} so far (your limit per \
+             question is ${step:.2}). Keep going?"
+          ),
+          format!("up to ${:.2}", cost + step),
+        )
+      }
+    };
+    let id = self.shared.next_approval.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = oneshot::channel();
+    self
+      .shared
+      .continues
+      .lock()
+      .expect("continues")
+      .insert(id, tx);
+    self
+      .shared
+      .sink
+      .emit(Event::ContinueRequested(p::ContinueRequest {
+        id,
+        reason: pause.reason(),
+        rounds: rounds as u32,
+        cost: (cost > 0.0).then_some(cost),
+        text,
+        more,
+      }));
+    let interrupt = Arc::clone(&self.shared.interrupt);
+    let answer = tokio::select! {
+      a = rx => a.ok(),
+      _ = interrupt.wait() => None,
+    };
+    self.shared.continues.lock().expect("continues").remove(&id);
+    self.shared.sink.emit(Event::ContinueResolved {
+      id,
+      keep_going: answer == Some(true),
+    });
+    match answer {
+      Some(true) => Go::On,
+      Some(false) => Go::Wrap(end),
+      None => Go::Stop(End::Stopped),
+    }
+  }
+
+  /// Adds the request for a summary to the last tool result. False when
+  /// the conversation does not end with one.
+  fn ask_for_summary(
+    &mut self,
+    pause: &Pause,
+    rounds: usize,
+    cost: f64,
+  ) -> bool {
+    let helper = self.shared.team.is_some();
+    let who = if helper || !self.shared.continue_prompts.load(Ordering::SeqCst)
+    {
+      "chook stopped the work on this question"
+    } else {
+      "The user stopped the work on this question"
+    };
+    let why = match pause {
+      Pause::Rounds => {
+        format!("after {} of tool calls", rounds_text(rounds))
+      }
+      Pause::Loop(_) => "because you kept making the same calls".to_string(),
+      Pause::Cost => format!("because it has cost ${cost:.2}"),
+    };
+    let after = if helper {
+      " Begin by saying that you stopped at chook's limit for one question; \
+       the orchestrator can send you a message to go on."
+    } else {
+      ""
+    };
+    let Some(last) = self
+      .conv
+      .messages
+      .last_mut()
+      .filter(|e| e.tool_call_id.is_some())
+    else {
+      return false;
+    };
+    last.content.push_str(&format!(
+      "\n\n[chook: {who} here, {why}. Do not call any more tools. Answer \
+       now: sum up what you found so far, what is done, what is still open, \
+       and how to go on from here.{after}]"
+    ));
+    self.save();
+    true
   }
 
   /// The protocol's form of files, with estimates for the model in use.
@@ -3366,15 +3772,15 @@ impl State {
       Ok(End::Answer) => TurnOutcome::Answer,
       Ok(End::Stopped) => TurnOutcome::Stopped,
       Ok(End::Quit) => TurnOutcome::Quit,
-      Ok(End::Rounds) => TurnOutcome::Rounds,
-      Ok(End::Cost) => TurnOutcome::Stopped,
+      Ok(End::MaxTurns | End::Rounds | End::Loop) => TurnOutcome::Rounds,
+      Ok(End::Cost | End::TurnCost) => TurnOutcome::Stopped,
       Err(_) => TurnOutcome::Error,
     };
     let limit = match &asked.end {
-      Ok(End::Cost) => Some("max_cost".to_string()),
-      Ok(End::Rounds) if self.max_rounds.is_some() => {
-        Some("max_rounds".to_string())
-      }
+      Ok(End::Cost) => Some("max_cost"),
+      Ok(End::MaxTurns) => Some("max_rounds"),
+      Ok(End::Loop) => Some("loop"),
+      Ok(End::TurnCost) => Some("max_turn_cost"),
       _ => None,
     };
     let total = asked.total.clone().unwrap_or_default();
@@ -3395,9 +3801,10 @@ impl State {
       nothing,
       returned: None,
       retry,
-      max_rounds: self.max_rounds.unwrap_or(MAX_ROUNDS) as u32,
+      max_rounds: self.rounds_limit(),
       error: asked.end.as_ref().err().map(|e| format!("{e:#}")),
-      limit,
+      limit: limit.map(str::to_string),
+      summarized: asked.summarized,
     }
   }
 
@@ -3430,6 +3837,7 @@ impl State {
           end: Err(anyhow!(message)),
           total: None,
           added: false,
+          summarized: false,
         };
         let mut summary = self.summary(&asked, true, false);
         summary.returned = Some(text);
@@ -3559,9 +3967,10 @@ impl State {
         nothing: false,
         returned: None,
         retry: true,
-        max_rounds: MAX_ROUNDS as u32,
+        max_rounds: self.rounds_limit(),
         error: None,
         limit: None,
+        summarized: false,
       };
     };
     if let Some(rec) = &self.checkpoints {
@@ -3817,9 +4226,10 @@ impl State {
           nothing: true,
           returned: None,
           retry: false,
-          max_rounds: MAX_ROUNDS as u32,
+          max_rounds: self.rounds_limit(),
           error: Some(why),
           limit: None,
+          summarized: false,
         }));
         return;
       }

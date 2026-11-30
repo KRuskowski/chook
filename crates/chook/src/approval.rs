@@ -252,6 +252,46 @@ fn ask_keys(
   }
 }
 
+/// Reads the answer to "keep going?": Enter, `y` or `c` goes on; `n`,
+/// `q` or `s` stops. `None` for anything else.
+pub fn parse_continue(line: &str) -> Option<bool> {
+  match line.trim().to_lowercase().as_str() {
+    "" | "y" | "yes" | "c" | "continue" | "go" => Some(true),
+    "n" | "no" | "q" | "quit" | "s" | "stop" => Some(false),
+    _ => None,
+  }
+}
+
+/// Asks on the terminal device whether a question that reached a limit
+/// goes on (`more`: what that gives, e.g. `another 200 rounds`). `None`
+/// without a terminal; Ctrl+C stops.
+pub fn ask_continue(text: &str, more: &str) -> Option<bool> {
+  let mut tty = Terminal::open()?;
+  let colors = colors_enabled();
+  let shown = if colors {
+    format!("{BOLD}{text}{Reset}")
+  } else {
+    text.to_string()
+  };
+  let block = wrap::block(&shown, INDENT, INDENT, ui::columns(), colors);
+  anim::suspend(|| {
+    let _ = write!(tty, "{block}");
+    let _ = tty.flush();
+  });
+  let prompt = format!("{INDENT}[Enter] {more} / [n] stop here ");
+  loop {
+    match tty.read_line(&prompt) {
+      Line::Text(t) => match parse_continue(&t) {
+        Some(go) => return Some(go),
+        None => tty.say(&format!(
+          "{INDENT}press Enter to go on, or n to stop and get a summary"
+        )),
+      },
+      Line::Interrupted | Line::Eof => return Some(false),
+    }
+  }
+}
+
 /// A short line from an approval (rule added, ...): on the terminal device
 /// under the prompt, else on stderr.
 pub fn say(text: &str) {

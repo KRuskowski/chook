@@ -352,7 +352,7 @@ impl Cli {
 
   /// No file tools at all: `--chat`, or `agent = false` without `-a`.
   fn chat_only(&self, file: &FileConfig) -> bool {
-    self.chat || (file.agent == Some(false) && !self.agent)
+    self.chat || (file.agent_off() && !self.agent)
   }
 
   fn settings_flags(&self) -> settings::Flags {

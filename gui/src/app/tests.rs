@@ -135,6 +135,35 @@ fn approval_buttons_answer_too() {
 }
 
 #[test]
+fn a_question_at_a_limit_is_a_card_with_its_answers() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  let asked = |id: u64| {
+    event(json!({"type": "continue_requested", "id": id,
+      "reason": "rounds", "rounds": 200,
+      "text": "chook has used 200 rounds of tools on this question. Keep \
+               going?", "more": "another 200 rounds"}))
+  };
+  app.pump([asked(5)]);
+  settled(&mut app);
+  click_at(&mut app, "continue:5:go", &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["turn/continue"]);
+  assert_eq!(out[0].params, json!({"id": 5, "keep_going": true}));
+  app.pump([
+    event(json!({"type": "continue_resolved", "id": 5,
+                         "keep_going": true})),
+    asked(6),
+  ]);
+  settled(&mut app);
+  // Answered, the first card has no buttons any more.
+  assert!(spot(&app, "continue:5:go").is_none());
+  click_at(&mut app, "continue:6:stop", &mut clip);
+  let out = app.outbox();
+  assert_eq!(out[0].params, json!({"id": 6, "keep_going": false}));
+}
+
+#[test]
 fn the_send_button_is_found_by_hit_testing() {
   let mut app = ready();
   app.composer = "via the button".into();

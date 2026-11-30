@@ -151,6 +151,10 @@ A helper applies its changes without asking, except where an `ask` rule of yours
 
 When chook ends while helpers still work (for example after a one-shot question whose answer did not wait for them), the helpers are stopped, whatever they changed so far is committed in their workspace, and the workspace is marked *interrupted*.
 
+### Limits
+
+Helpers have the same limits of one question as your chat ([agent.md](agent.md#limits-and-loops)): your `[agent] max_rounds` and `max_turn_cost` apply to them too (a helper reads your config like any chook does; the project's `.chook/config.toml` can lower them), and so does the loop check. But a helper has nobody to ask: when it reaches a limit, or goes on circling after chook told it so, it stops the tool calls and is asked for a summary of what it found, what is done and what is still open. That summary is its answer, so it becomes the helper's summary as usual, and the helper sends its orchestrator a warning report ("I stopped after 200 rounds of tool calls …; send me a message to go on"), which stops the orchestrator's `wait_agents`. The orchestrator can then let it go on with `message_agent` (the helper continues its conversation, with fresh limits), or work with what it has. The helper never waits on a question nobody answers.
+
 ## How it works
 
 ### Why a supervisor

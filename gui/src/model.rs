@@ -525,6 +525,8 @@ impl Model {
         // A newer release shows as a notice (unless switched off in
         // chook's config).
         "update_check": true,
+        // A question at a limit asks here (a card in the transcript).
+        "continue_prompts": true,
       }),
       Pending::Initialize,
     );
@@ -1368,6 +1370,18 @@ impl Model {
         h.reports.remove(0);
       }
     });
+  }
+
+  /// Answers the question at a limit `id`: go on, or stop with a
+  /// summary.
+  pub fn answer_continue(&mut self, id: u64, keep_going: bool) {
+    if self.ready() {
+      self.request(
+        method::TURN_CONTINUE,
+        json!({"id": id, "keep_going": keep_going}),
+        Pending::Plain,
+      );
+    }
   }
 
   /// The user answers helper `name`'s open question with `text`.
