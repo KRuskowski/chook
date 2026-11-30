@@ -257,7 +257,12 @@ pub fn input(
   };
   if let Some(c) = &input.completion {
     for (i, cand) in c.candidates.iter().enumerate().take(MAX_CANDIDATES) {
-      let cand = truncate(cand, look.columns.saturating_sub(8));
+      // A custom command shows what it does.
+      let cand = match crate::repl::custom_description(cand) {
+        Some(d) => format!("{cand}  {d}"),
+        None => cand.clone(),
+      };
+      let cand = truncate(&cand, look.columns.saturating_sub(8));
       let line = if c.index == Some(i) {
         format!("    {} {}", look.paint(t.heading, "›"), cand)
       } else {

@@ -63,23 +63,44 @@ impl Confined {
     setup: &Setup,
     command: &str,
     cwd: &Path,
-  ) -> Result<(Proc, File)> {
+    input: Option<&[u8]>,
+    split: bool,
+  ) -> Result<(Proc, File, Option<File>)> {
     let Some((program, args)) = setup.shell.split_first() else {
       bail!("no shell is set");
     };
     let (reader, writer) = std::io::pipe().context("cannot make a pipe")?;
-    let child = Command::new(program)
+    let mut cmd = Command::new(program);
+    cmd
       .args(args)
       .arg(command)
       .current_dir(cwd)
       .env_clear()
       .envs(setup.env.iter().map(|(k, v)| (k, v)))
-      .stdin(Stdio::null())
-      .stdout(writer.try_clone()?)
-      .stderr(writer)
-      .process_group(0)
-      .spawn()
-      .context("cannot start the shell")?;
+      .stdin(if input.is_some() {
+        Stdio::piped()
+      } else {
+        Stdio::null()
+      })
+      .process_group(0);
+    if split {
+      cmd.stdout(Stdio::piped()).stderr(writer);
+    } else {
+      cmd.stdout(writer.try_clone()?).stderr(writer);
+    }
+    let mut child = cmd.spawn().context("cannot start the shell")?;
+    // Dropped (closed) as soon as the input is written.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+      let bytes = bytes.to_vec();
+      std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&bytes);
+      });
+    }
+    let stdout = child
+      .stdout
+      .take()
+      .map(|s| File::from(std::os::fd::OwnedFd::from(s)));
     let pid = child.id() as i32;
     Ok((
       Proc {
@@ -87,6 +108,7 @@ impl Confined {
         child: Arc::new(Mutex::new(Some(child))),
       },
       File::from(std::os::fd::OwnedFd::from(reader)),
+      stdout,
     ))
   }
 

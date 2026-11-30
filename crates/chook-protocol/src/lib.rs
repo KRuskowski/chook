@@ -350,11 +350,25 @@ pub mod method {
   /// [`crate::CommandParams`] → `{}`: stops a running command and
   /// everything it started.
   pub const COMMANDS_STOP: &str = "commands/stop";
+  /// No params → [`crate::HookList`]: the session's hooks, the user's and
+  /// the project's, with their state.
+  pub const HOOKS_LIST: &str = "hooks/list";
+  /// [`crate::HookParams`] → [`crate::Changed`]: the user approves a
+  /// project's hook (its exact definition) for this project. Only for the
+  /// user's own word: the client shows [`crate::HookInfo::approval`]
+  /// first.
+  pub const HOOKS_APPROVE: &str = "hooks/approve";
+  /// No params → [`crate::CustomCommandList`]: the custom commands
+  /// (Markdown files) and skills of the session.
+  pub const CUSTOM_COMMANDS_LIST: &str = "custom_commands/list";
+  /// [`crate::CustomCommandCall`] → [`crate::CustomCommandText`]: a custom
+  /// command with its arguments filled in, as it would be sent.
+  pub const CUSTOM_COMMANDS_EXPAND: &str = "custom_commands/expand";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 61] = [
+  pub const ALL: [&str; 65] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -416,6 +430,10 @@ pub mod method {
     COMMANDS_LIST,
     COMMANDS_OUTPUT,
     COMMANDS_STOP,
+    HOOKS_LIST,
+    HOOKS_APPROVE,
+    CUSTOM_COMMANDS_LIST,
+    CUSTOM_COMMANDS_EXPAND,
   ];
 }
 
@@ -1196,6 +1214,11 @@ pub struct TurnSummary {
   pub max_rounds: u32,
   #[serde(default)]
   pub error: Option<String>,
+  /// A limit of the session stopped the turn: `max_cost` (the cost limit
+  /// was reached; outcome `stopped`) or `max_rounds` (outcome `rounds`,
+  /// with a limit set for the session rather than the built-in one).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub limit: Option<String>,
 }
 
 // Events.
@@ -1382,6 +1405,31 @@ pub enum Event {
     duration_ms: u64,
     output_bytes: u64,
     output_lines: u64,
+  },
+  /// A hook ran (see docs/hooks.md); its line came as `tool_started` and
+  /// `tool_finished` with tool `hook` before this. `outcome` is `ok`,
+  /// `denied` (it refused the call or the prompt: `reason`) or `failed`
+  /// (`reason` says why); `context` says it added text to the model's
+  /// context.
+  HookFinished {
+    name: String,
+    event: String,
+    /// `user` or `project`.
+    origin: String,
+    outcome: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    context: bool,
+    /// What the hook wants the user to see.
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    /// The tool of a `PreToolUse` or `PostToolUse` hook.
+    #[serde(default)]
+    tool: Option<String>,
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
@@ -1704,11 +1752,17 @@ pub struct SessionList {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SendParams {
-  /// The question; may be empty when there are attachments.
+  /// The question; may be empty when there are attachments. With
+  /// `command`, ignored.
   pub text: String,
   /// Files for the model, at most [`attach::MAX_FILES`].
   #[serde(default)]
   pub attachments: Vec<AttachmentInput>,
+  /// A custom command to send instead of `text` (`/review src`): the
+  /// engine expands it and applies its tools, model and effort for this
+  /// turn (see [`CustomCommandText`]).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub command: Option<CustomCommandCall>,
 }
 
 // Attachments.
@@ -2294,6 +2348,200 @@ pub struct McpList {
   /// Why there are no MCP servers at all, if there are none.
   #[serde(default)]
   pub unavailable: Option<String>,
+}
+
+// Hooks.
+
+/// The hooks of a session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HookList {
+  pub hooks: Vec<HookInfo>,
+  /// Definitions that could not be used (a bad project file), one line
+  /// each.
+  #[serde(default)]
+  pub problems: Vec<String>,
+  /// Why no hook runs in this session, if none does.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+}
+
+/// Whether a hook runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HookState {
+  /// It runs when its event comes.
+  Ready,
+  /// A project's hook not approved for this definition: it does not run.
+  NeedsApproval,
+  /// It cannot run in this session (no command runner, `--no-hooks`, a
+  /// project's hook on a system without a command sandbox).
+  Off,
+}
+
+/// One hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HookInfo {
+  pub name: String,
+  /// `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `SessionStart`,
+  /// `Stop`, `HelperStart` or `HelperStop`.
+  pub event: String,
+  /// Its `match`, as written.
+  #[serde(default)]
+  pub matcher: Option<String>,
+  /// The command line, as written.
+  pub run: String,
+  pub timeout_secs: u64,
+  /// A failure refuses (for events that can refuse).
+  pub fail_closed: bool,
+  /// `user` or `project`.
+  pub origin: String,
+  /// `<file>:<line>`.
+  pub source: String,
+  /// The user's own, or a project's approved for this definition.
+  pub approved: bool,
+  pub state: HookState,
+  /// For a project's hook: what approving it lets it do, for a dialog.
+  #[serde(default)]
+  pub approval: Option<String>,
+}
+
+/// A hook, by name (`all`: every project hook that waits).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HookParams {
+  pub name: String,
+}
+
+// Custom commands and skills.
+
+/// The custom commands and skills of a session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandList {
+  pub commands: Vec<CustomCommandInfo>,
+  #[serde(default)]
+  pub skills: Vec<SkillInfo>,
+  /// Files that could not be used, one line each.
+  #[serde(default)]
+  pub problems: Vec<String>,
+}
+
+/// A custom command: a Markdown file whose text becomes the message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandInfo {
+  /// Typed as `/name` (`frontend:component` for a file in a subfolder).
+  pub name: String,
+  #[serde(default)]
+  pub description: Option<String>,
+  /// What the arguments are, e.g. `[file] [focus]`.
+  #[serde(default)]
+  pub argument_hint: Option<String>,
+  /// `user` (the config folder's `commands/`), `project`
+  /// (`.chook/commands/`), `claude-project` (`.claude/commands/`) or
+  /// `claude-user` (`~/.claude/commands/`).
+  pub origin: String,
+  pub path: String,
+  /// The tools the turn is limited to (empty: no limit).
+  #[serde(default)]
+  pub allowed_tools: Vec<String>,
+  #[serde(default)]
+  pub model: Option<String>,
+  #[serde(default)]
+  pub effort: Option<Effort>,
+}
+
+/// A skill: instructions the model loads when it needs them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SkillInfo {
+  pub name: String,
+  pub description: String,
+  /// As for [`CustomCommandInfo::origin`].
+  pub origin: String,
+  pub path: String,
+}
+
+/// A custom command with its arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandCall {
+  pub name: String,
+  /// Everything after the name, as typed.
+  #[serde(default)]
+  pub arguments: String,
+}
+
+/// A custom command, expanded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandText {
+  /// The message as it is sent.
+  pub text: String,
+  #[serde(default)]
+  pub allowed_tools: Vec<String>,
+  #[serde(default)]
+  pub model: Option<String>,
+  #[serde(default)]
+  pub effort: Option<Effort>,
+}
+
+// Scripting: `chook --output json` and `--output stream-json`.
+
+/// How a run of `chook --output json` (or the last line of
+/// `--output stream-json`) ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RunResult {
+  /// Always `result`.
+  #[serde(rename = "type")]
+  pub kind: String,
+  /// `answer`, `stopped`, `quit`, `rounds`, `error`, `refused` (a hook
+  /// refused the question), `max_turns` or `max_cost`.
+  pub outcome: String,
+  /// The exit code chook ends with (see docs/scripting.md).
+  pub exit_code: i32,
+  /// The model's last answer, in Markdown.
+  pub answer: String,
+  /// The saved conversation (`chook --resume ID` continues it).
+  #[serde(default)]
+  pub session_id: Option<String>,
+  pub model: String,
+  pub provider: String,
+  /// Questions sent (one, or each line of `--input stream-json`).
+  pub turns: u64,
+  /// Requests to the model, over all turns.
+  pub requests: u64,
+  pub tool_calls: Vec<ToolCallSummary>,
+  /// All requests together.
+  pub usage: Usage,
+  /// Dollars, when known.
+  #[serde(default)]
+  pub cost: Option<f64>,
+  /// Calls that needed a yes nobody could give (refused).
+  #[serde(default)]
+  pub refused: Vec<String>,
+  /// What went wrong, for `error` and the limits.
+  #[serde(default)]
+  pub error: Option<String>,
+  pub duration_ms: u64,
+}
+
+/// One tool call of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ToolCallSummary {
+  pub tool: String,
+  /// The call, as the terminal shows it (`read src/main.rs`).
+  #[serde(default)]
+  pub title: Option<String>,
+  pub outcome: Outcome,
+  /// What came of it (`120 lines`, why it was refused).
+  #[serde(default)]
+  pub detail: Option<String>,
 }
 
 /// Board entries to keep as notes in the project's memory.
@@ -3395,6 +3643,12 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("command-params.json", one::<CommandParams>()),
     ("command-output-params.json", one::<CommandOutputParams>()),
     ("command-output.json", one::<CommandOutput>()),
+    ("hook-list.json", one::<HookList>()),
+    ("hook-params.json", one::<HookParams>()),
+    ("custom-command-list.json", one::<CustomCommandList>()),
+    ("custom-command-call.json", one::<CustomCommandCall>()),
+    ("custom-command-text.json", one::<CustomCommandText>()),
+    ("run-result.json", one::<RunResult>()),
   ]
 }
 

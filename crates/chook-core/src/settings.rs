@@ -258,6 +258,8 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("helpers", &["orchestrate"]),
   ("workspace", &["repos", "order"]),
   ("mcp", &["enabled"]),
+  // Read by `custom_commands::Sources::tighten`: they only switch off.
+  ("custom_commands", &["enabled", "claude", "skills"]),
   (
     "run",
     &[
@@ -336,6 +338,10 @@ fn parse_project(
   })?;
   let mut ignored = Vec::new();
   for (key, value) in &table {
+    // A project's hooks are read by `hooks`, and run only once approved.
+    if key == "hooks" && value.is_array() {
+      continue;
+    }
     match PROJECT_KEYS.iter().find(|(t, _)| t == key) {
       Some((_, allowed)) => match value.as_table() {
         Some(inner) => {

@@ -71,6 +71,10 @@ pub struct Opening {
   pub one_shot: bool,
   /// No notes at all for a one-shot question (`-q`).
   pub quiet: bool,
+  /// Most rounds of tool calls per question (default [`MAX_ROUNDS`]).
+  pub max_rounds: Option<usize>,
+  /// Stop once the session's answers cost this many dollars.
+  pub max_cost: Option<f64>,
 }
 
 /// What a client needs to start the editor (Ctrl+G).
@@ -154,6 +158,12 @@ struct Shared {
   mcp: Option<Arc<crate::mcp::Mcp>>,
   /// The model's commands, with the file tools; else why there are none.
   commands: Result<Arc<crate::run::RunTools>, String>,
+  /// The hooks, with the file tools (see [`crate::hooks`]).
+  hooks: Option<Arc<crate::hooks::Hooks>>,
+  /// Custom commands and skills.
+  catalog: Option<Arc<crate::custom_commands::Catalog>>,
+  /// Helpers whose `HelperStart` hooks ran.
+  hooked_helpers: Mutex<std::collections::HashSet<String>>,
   busy: AtomicBool,
   /// Turns sent and not finished yet.
   turns: AtomicUsize,
@@ -213,6 +223,9 @@ impl Engine {
         Some(a) => a.run.clone(),
         None => Err("this chat has no file tools".to_string()),
       },
+      hooks: session.agent.as_ref().and_then(|a| a.hooks.clone()),
+      catalog: session.custom.clone(),
+      hooked_helpers: Mutex::new(std::collections::HashSet::new()),
       busy: AtomicBool::new(false),
       turns: AtomicUsize::new(0),
       sandbox,
@@ -237,6 +250,10 @@ impl Engine {
       archive: None,
       archive_warned: false,
       compacted_at: None,
+      pending_context: None,
+      max_rounds: opening.max_rounds,
+      max_cost: opening.max_cost,
+      spent: 0.0,
       shared: Arc::clone(&shared),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
@@ -250,6 +267,7 @@ impl Engine {
     st.publish_status();
     st.note_session();
     let task = tokio::spawn(async move {
+      st.session_start_hooks("start");
       while let Some(job) = rx.recv().await {
         job(&mut st).await;
       }
@@ -287,6 +305,12 @@ impl Engine {
     f: impl FnOnce(&mut State) -> R + Send + 'static,
   ) -> impl Future<Output = Result<R>> + Send + 'static {
     self.call(move |st| Box::pin(async move { f(st) }))
+  }
+
+  /// Waits until what the session does at its start (the `SessionStart`
+  /// hooks) and every command queued before is done.
+  pub fn settled(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+    self.call_sync(|_| ())
   }
 
   /// Where the session's events go (also for clients that want to report
@@ -329,9 +353,60 @@ impl Engine {
   ) -> Accepted {
     let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
     let job: Job =
-      Box::new(move |st| Box::pin(st.turn(Some((text, attachments)))));
+      Box::new(move |st| Box::pin(st.turn(Some((text, attachments)), None)));
     let _ = self.tx.send(job);
     Accepted { queued }
+  }
+
+  /// Sends a custom command (`/name arguments`): its text as the message,
+  /// its tools, model and effort for this turn. Fails at once when there
+  /// is no such command.
+  pub fn send_command(
+    &self,
+    call: p::CustomCommandCall,
+    attachments: Vec<crate::attach::Attachment>,
+  ) -> Result<Accepted> {
+    let expanded = self.catalog()?.expand(&call.name, &call.arguments)?;
+    if expanded.text.trim().is_empty() && attachments.is_empty() {
+      bail!("the custom command /{} has no text", expanded.name);
+    }
+    let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
+    let text = expanded.text.clone();
+    let job: Job = Box::new(move |st| {
+      Box::pin(st.turn(Some((text, attachments)), Some(expanded)))
+    });
+    let _ = self.tx.send(job);
+    Ok(Accepted { queued })
+  }
+
+  fn catalog(&self) -> Result<&Arc<crate::custom_commands::Catalog>> {
+    self
+      .shared
+      .catalog
+      .as_ref()
+      .ok_or_else(|| anyhow!("this session has no custom commands"))
+  }
+
+  /// The custom commands and skills; never waits for a turn.
+  pub fn custom_commands(&self) -> p::CustomCommandList {
+    match &self.shared.catalog {
+      Some(c) => c.list(),
+      None => p::CustomCommandList::default(),
+    }
+  }
+
+  /// A custom command with its arguments filled in.
+  pub fn expand_command(
+    &self,
+    call: &p::CustomCommandCall,
+  ) -> Result<p::CustomCommandText> {
+    let e = self.catalog()?.expand(&call.name, &call.arguments)?;
+    Ok(p::CustomCommandText {
+      text: e.text,
+      allowed_tools: e.limit.map(|l| l.shown).unwrap_or_default(),
+      model: e.model,
+      effort: e.effort.map(Into::into),
+    })
   }
 
   /// What sending `a` now would do: index it as a document, or send it
@@ -440,7 +515,7 @@ impl Engine {
   /// Drops the last answer and asks the last question again.
   pub fn retry(&self) -> Accepted {
     let queued = self.shared.turns.fetch_add(1, Ordering::SeqCst) > 0;
-    let job: Job = Box::new(move |st| Box::pin(st.turn(None)));
+    let job: Job = Box::new(move |st| Box::pin(st.turn(None, None)));
     let _ = self.tx.send(job);
     Accepted { queued }
   }
@@ -1674,6 +1749,32 @@ impl Engine {
     Ok(Changed::note(text))
   }
 
+  /// The session's hooks; never waits for a turn.
+  pub fn hooks_list(&self) -> p::HookList {
+    match &self.shared.hooks {
+      Some(h) => h.list(),
+      None => p::HookList {
+        unavailable: Some(if self.shared.commands.is_ok() {
+          "no hooks are configured (see docs/hooks.md)".into()
+        } else {
+          "this session has no file tools".into()
+        }),
+        ..p::HookList::default()
+      },
+    }
+  }
+
+  /// Approves a project's hook (or `all`) for this project, on the user's
+  /// word.
+  pub fn hooks_approve(&self, name: &str) -> Result<Changed> {
+    let hooks = self
+      .shared
+      .hooks
+      .as_ref()
+      .ok_or_else(|| anyhow!("this session has no hooks"))?;
+    Ok(Changed::note(hooks.approve(name)?))
+  }
+
   /// Starts a server again.
   pub fn mcp_restart(&self, server: &str) -> Result<Changed> {
     let text = self.mcp()?.restart(server).map_err(|e| anyhow!(e))?;
@@ -1742,8 +1843,71 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
       }
       helper_approval(&shared, workspace, event);
     }
+    if let Event::HelperUpdate {
+      name,
+      workspace,
+      state,
+      model,
+      ..
+    } = &event
+      && let Some(shared) = shared.upgrade()
+    {
+      helper_hooks(&shared, name, workspace, *state, model.as_deref());
+    }
     sink(event);
   })
+}
+
+/// Runs the `HelperStart` and `HelperStop` hooks of a helper whose state
+/// changed, on a thread of their own (they only report).
+fn helper_hooks(
+  shared: &Shared,
+  name: &str,
+  workspace: &str,
+  state: p::HelperState,
+  model: Option<&str>,
+) {
+  use crate::hooks::Event as H;
+  use p::HelperState as S;
+  let Some(hooks) = shared.hooks.clone() else {
+    return;
+  };
+  let event = {
+    let mut started = shared.hooked_helpers.lock().expect("helpers");
+    match state {
+      S::Running if started.insert(workspace.to_string()) => H::HelperStart,
+      S::Done | S::Failed | S::Timeout | S::Interrupted
+        if started.remove(workspace) =>
+      {
+        H::HelperStop
+      }
+      _ => return,
+    }
+  };
+  if !hooks.wants(event) {
+    return;
+  }
+  let state_name = serde_json::to_value(state)
+    .ok()
+    .and_then(|v| v.as_str().map(String::from))
+    .unwrap_or_default();
+  let mut fields = serde_json::Map::new();
+  fields.insert("helper".into(), name.into());
+  fields.insert("workspace".into(), workspace.into());
+  fields.insert("state".into(), state_name.into());
+  if let Some(m) = model {
+    fields.insert("model".into(), m.into());
+  }
+  let input = crate::hooks::Input {
+    subject: crate::hooks::Subject {
+      target: Some(name.to_string()),
+      ..Default::default()
+    },
+    fields,
+  };
+  std::thread::spawn(move || {
+    hooks.fire(event, &input);
+  });
 }
 
 /// Keeps track of a helper's approval request, or answers it
@@ -1857,8 +2021,10 @@ enum End {
   Stopped,
   /// `quit` at an approval prompt.
   Quit,
-  /// [`MAX_ROUNDS`] reached.
+  /// [`MAX_ROUNDS`] (or the session's limit) reached.
   Rounds,
+  /// The session's cost limit reached.
+  Cost,
 }
 
 /// What one ask came to.
@@ -1890,6 +2056,15 @@ struct State {
   /// Messages at the last automatic compaction: none again until the
   /// conversation grew.
   compacted_at: Option<usize>,
+  /// What `SessionStart` hooks added, for the next question.
+  pending_context: Option<String>,
+  /// Most rounds per question, when set for the session.
+  max_rounds: Option<usize>,
+  /// The session's cost limit in dollars.
+  max_cost: Option<f64>,
+  /// What the session's requests cost, as the provider says or as the
+  /// model's price makes it, for the cost limit.
+  spent: f64,
   shared: Arc<Shared>,
 }
 
@@ -1915,9 +2090,11 @@ impl State {
         intro.extend(agent.broad_root_note());
         intro.extend(memory.and_then(|m| m.note()));
         intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
+        intro.extend(agent.hooks.iter().flat_map(|h| h.startup_note()));
       } else if !opening.quiet {
         intro.extend(agent.notable_status());
         intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
+        intro.extend(agent.hooks.iter().flat_map(|h| h.startup_note()));
         intro.extend(
           memory
             .and_then(|m| m.off.as_ref())
@@ -2432,10 +2609,13 @@ impl State {
     request
   }
 
-  /// One turn: a new question (`Some`) or a retry of the last one.
+  /// One turn: a new question (`Some`) or a retry of the last one;
+  /// `custom`: the custom command it comes from, whose tools, model and
+  /// effort hold for this turn.
   async fn turn(
     &mut self,
     question: Option<(String, Vec<crate::attach::Attachment>)>,
+    custom: Option<crate::custom_commands::Expanded>,
   ) {
     self.shared.busy.store(true, Ordering::SeqCst);
     self.shared.interrupt.reset();
@@ -2443,15 +2623,177 @@ impl State {
     if let Some(editor) = &self.shared.instructions {
       editor.live.begin_turn();
     }
+    let saved = custom.as_ref().map(|c| self.enter_command(c));
     self.publish_status();
     let summary = match question {
       Some((text, files)) => self.ask_question(text, files).await,
       None => self.retry().await,
     };
+    if let Some(saved) = saved {
+      self.leave_command(saved);
+    }
+    self.stop_hooks(&summary);
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
     self.shared.sink.emit(Event::TurnFinished(summary));
     self.publish_status();
+  }
+
+  /// Applies a custom command's model, effort and tools for its turn;
+  /// returns what to go back to.
+  fn enter_command(
+    &mut self,
+    c: &crate::custom_commands::Expanded,
+  ) -> (String, Option<Effort>, Option<Effort>) {
+    let saved = (
+      self.session.model.clone(),
+      self.session.effort,
+      self.session.effort_wanted,
+    );
+    let mut notes = Vec::new();
+    if let Some(m) = &c.model
+      && *m != self.session.model
+    {
+      self.session.model = m.clone();
+      notes.push(format!("model {m}"));
+    }
+    if let Some(e) = c.effort {
+      self.session.effort = Some(e);
+      self.session.effort_wanted = Some(e);
+    }
+    if c.model.is_some() || c.effort.is_some() {
+      self.session.fit_effort();
+      if let Some(e) = self.session.effort.filter(|_| c.effort.is_some()) {
+        notes.push(format!("effort {e}"));
+      }
+    }
+    if let Some(limit) = &c.limit {
+      if let Some(agent) = &mut self.session.agent {
+        agent.set_limit(Some((c.name.clone(), limit.clone())));
+      }
+      notes.push(format!("tools {}", limit.shown.join(", ")));
+      if !limit.unknown.is_empty() {
+        self.notice(
+          NoticeKind::Warning,
+          format!(
+            "/{}: chook has no tool for {} (left out)",
+            c.name,
+            limit.unknown.join(", ")
+          ),
+        );
+      }
+    }
+    if !notes.is_empty() {
+      self.notice(
+        NoticeKind::Note,
+        format!("/{} for this answer: {}", c.name, notes.join(" · ")),
+      );
+    }
+    saved
+  }
+
+  /// Goes back to the model, effort and tools before a custom command.
+  fn leave_command(&mut self, saved: (String, Option<Effort>, Option<Effort>)) {
+    let (model, effort, wanted) = saved;
+    self.session.model = model;
+    self.session.effort = effort;
+    self.session.effort_wanted = wanted;
+    if let Some(agent) = &mut self.session.agent {
+      agent.set_limit(None);
+    }
+  }
+
+  fn hooks(&self) -> Option<Arc<crate::hooks::Hooks>> {
+    self.shared.hooks.clone()
+  }
+
+  /// Runs the `SessionStart` hooks (`source`: `start`, `new` or `resume`);
+  /// what they add goes with the next question.
+  fn session_start_hooks(&mut self, source: &str) {
+    use crate::hooks::{Event as H, Input};
+    let Some(hooks) = self.hooks() else { return };
+    hooks.set_session(self.conv.id.clone());
+    if !hooks.wants(H::SessionStart) {
+      return;
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert("source".into(), source.into());
+    fields.insert("model".into(), self.session.model.clone().into());
+    fields.insert("messages".into(), (self.conv.messages.len() as u64).into());
+    let fired = hooks.fire(
+      H::SessionStart,
+      &Input {
+        fields,
+        ..Input::default()
+      },
+    );
+    self.pending_context = fired.context_block();
+  }
+
+  /// Runs the `UserPromptSubmit` hooks: what they add for the model, or
+  /// the hook that refused the question and why. The context of
+  /// `SessionStart` hooks comes along.
+  fn prompt_hooks(
+    &mut self,
+    text: &str,
+    files: usize,
+  ) -> Result<Option<String>, (String, String)> {
+    use crate::hooks::{Event as H, Input};
+    let pending = self.pending_context.take();
+    let Some(hooks) = self.hooks().filter(|h| h.wants(H::UserPromptSubmit))
+    else {
+      return Ok(pending);
+    };
+    hooks.set_session(self.conv.id.clone());
+    let mut fields = serde_json::Map::new();
+    fields.insert("prompt".into(), text.into());
+    fields.insert("attachments".into(), (files as u64).into());
+    fields.insert("model".into(), self.session.model.clone().into());
+    let fired = hooks.fire(
+      H::UserPromptSubmit,
+      &Input {
+        fields,
+        ..Input::default()
+      },
+    );
+    if let Some(deny) = fired.deny {
+      self.pending_context = pending;
+      return Err(deny);
+    }
+    let parts: Vec<String> =
+      pending.into_iter().chain(fired.context_block()).collect();
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+  }
+
+  /// Runs the `Stop` hooks after a turn.
+  fn stop_hooks(&self, summary: &TurnSummary) {
+    use crate::hooks::{Event as H, Input};
+    let Some(hooks) = self.hooks().filter(|h| h.wants(H::Stop)) else {
+      return;
+    };
+    hooks.set_session(self.conv.id.clone());
+    let answer = self
+      .conv
+      .messages
+      .last()
+      .filter(|e| e.role == "assistant")
+      .map(|e| crate::hooks::result_for_input(&e.content))
+      .unwrap_or_default();
+    let mut fields = serde_json::Map::new();
+    let outcome = serde_json::to_value(summary.outcome).unwrap_or_default();
+    fields.insert("outcome".into(), outcome);
+    fields.insert("answer".into(), answer.into());
+    fields.insert("model".into(), summary.model.clone().into());
+    if let Some(e) = &summary.error {
+      fields.insert("error".into(), e.clone().into());
+    }
+    hooks.fire(
+      H::Stop,
+      &Input {
+        fields,
+        ..Input::default()
+      },
+    );
   }
 
   /// Sends the conversation, which ends with a question, and records the
@@ -2471,6 +2813,20 @@ impl State {
       tokio::task::block_in_place(|| agent.wait_for_mcp());
     }
     let end = loop {
+      if let Some(max) = self.max_cost
+        && rounds == 0
+        && self.spent >= max
+      {
+        self.notice(
+          NoticeKind::Warning,
+          format!(
+            "not asked: this session has cost ${:.4} already, the limit is \
+             ${max:.4}",
+            self.spent
+          ),
+        );
+        break Ok(End::Cost);
+      }
       if !told_blind {
         told_blind = self.tell_if_blind();
       }
@@ -2513,6 +2869,17 @@ impl State {
         Err(e) => break Err(e),
       };
       overflowed = false;
+      self.spent += turn.cost.unwrap_or_else(|| {
+        crate::models::info(&self.session.model)
+          .price
+          .map(|p| {
+            p.cost(
+              turn.prompt_tokens.unwrap_or(0),
+              turn.completion_tokens.unwrap_or(0),
+            )
+          })
+          .unwrap_or(0.0)
+      });
       if let Some(prompt) = turn.prompt_tokens.filter(|&n| n > 0) {
         self.reported = Some(ctx::Reported {
           prompt,
@@ -2642,8 +3009,21 @@ impl State {
         break Ok(End::Quit);
       }
       rounds += 1;
-      if rounds >= MAX_ROUNDS {
+      if rounds >= self.max_rounds.unwrap_or(MAX_ROUNDS) {
         break Ok(End::Rounds);
+      }
+      if let Some(max) = self.max_cost {
+        let spent = self.spent;
+        if spent >= max {
+          self.notice(
+            NoticeKind::Warning,
+            format!(
+              "stopped: this session cost ${spent:.4}, which reaches the \
+               limit of ${max:.4}"
+            ),
+          );
+          break Ok(End::Cost);
+        }
       }
     };
     let added = self.conv.messages.len() > start;
@@ -2710,7 +3090,15 @@ impl State {
       Ok(End::Stopped) => TurnOutcome::Stopped,
       Ok(End::Quit) => TurnOutcome::Quit,
       Ok(End::Rounds) => TurnOutcome::Rounds,
+      Ok(End::Cost) => TurnOutcome::Stopped,
       Err(_) => TurnOutcome::Error,
+    };
+    let limit = match &asked.end {
+      Ok(End::Cost) => Some("max_cost".to_string()),
+      Ok(End::Rounds) if self.max_rounds.is_some() => {
+        Some("max_rounds".to_string())
+      }
+      _ => None,
     };
     let total = asked.total.clone().unwrap_or_default();
     let budget = match (total.budget.spend, total.budget.max) {
@@ -2730,8 +3118,9 @@ impl State {
       nothing,
       returned: None,
       retry,
-      max_rounds: MAX_ROUNDS as u32,
+      max_rounds: self.max_rounds.unwrap_or(MAX_ROUNDS) as u32,
       error: asked.end.as_ref().err().map(|e| format!("{e:#}")),
+      limit,
     }
   }
 
@@ -2752,12 +3141,29 @@ impl State {
       };
       self.conv.title = Some(crate::store::title_from(&name));
     }
+    let context = match self.prompt_hooks(&text, files.len()) {
+      Ok(context) => context,
+      Err((name, why)) => {
+        if titled {
+          self.conv.title = None;
+        }
+        let message = format!("the hook `{name}` refused this question: {why}");
+        self.notice(NoticeKind::Warning, message.clone());
+        let asked = Asked {
+          end: Err(anyhow!(message)),
+          total: None,
+          added: false,
+        };
+        let mut summary = self.summary(&asked, true, false);
+        summary.returned = Some(text);
+        return summary;
+      }
+    };
     let files = self.prepare_files(files);
     let infos = self.attachment_infos(&files);
-    self
-      .conv
-      .messages
-      .push(Entry::user_with(text.clone(), files));
+    let mut entry = Entry::user_with(text.clone(), files);
+    entry.context = context;
+    self.conv.messages.push(entry);
     self.shared.sink.emit(Event::UserMessage {
       text: text.clone(),
       attachments: infos,
@@ -2873,6 +3279,7 @@ impl State {
         retry: true,
         max_rounds: MAX_ROUNDS as u32,
         error: None,
+        limit: None,
       };
     };
     let old = self.conv.messages.split_off(question + 1);
@@ -2898,6 +3305,7 @@ impl State {
     self.conv.system = system;
     self.forget_context();
     self.started(false, Vec::new());
+    self.session_start_hooks("new");
     SessionInfo {
       id: None,
       title: None,
@@ -2909,6 +3317,7 @@ impl State {
   /// Forgets what belonged to the conversation before (another one
   /// starts).
   fn forget_context(&mut self) {
+    self.pending_context = None;
     self.reported = None;
     self.archive = None;
     self.archive_warned = false;
@@ -2964,6 +3373,7 @@ impl State {
     self.conv = conv;
     self.forget_context();
     self.started(true, lines.clone());
+    self.session_start_hooks("resume");
     Ok(self.info(lines))
   }
 

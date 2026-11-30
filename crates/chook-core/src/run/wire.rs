@@ -87,6 +87,15 @@ pub enum Request {
     cwd: PathBuf,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// What the command reads on stdin (else nothing); at most
+    /// [`MAX_INPUT`] bytes. For hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<String>,
+    /// Keep stdout apart: [`Message::Output`] carries only stderr, and
+    /// the first [`MAX_STDOUT`] bytes of stdout come with
+    /// [`Message::Exited`]. For hooks, which answer on stdout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    split: bool,
   },
   /// Ends the command and everything it started.
   Stop { id: u64 },
@@ -136,9 +145,18 @@ pub enum Message {
     #[serde(default)]
     stopped: bool,
     duration_ms: u64,
+    /// Its stdout, for a command started with `split` (at most
+    /// [`MAX_STDOUT`] bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stdout: Option<String>,
   },
   Bye,
 }
+
+/// The most input a command may get on stdin.
+pub const MAX_INPUT: usize = 256 * 1024;
+/// The most of a split command's stdout that is kept.
+pub const MAX_STDOUT: usize = 64 * 1024;
 
 fn is_zero(n: &u64) -> bool {
   *n == 0
@@ -155,6 +173,8 @@ mod tests {
       command: "cargo test".into(),
       cwd: PathBuf::from("/p"),
       timeout_ms: Some(120_000),
+      input: None,
+      split: false,
     };
     let text = serde_json::to_string(&r).unwrap();
     assert!(text.starts_with(r#"{"op":"start","id":3"#), "{text}");

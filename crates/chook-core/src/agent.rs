@@ -227,6 +227,13 @@ pub struct Agent {
   interrupt: Arc<Interrupt>,
   /// The model's commands, or why there are none.
   pub run: Result<Arc<crate::run::RunTools>, String>,
+  /// The session's hooks (see [`crate::hooks`]), when it has any.
+  pub hooks: Option<Arc<crate::hooks::Hooks>>,
+  /// Custom commands and skills (see [`crate::custom_commands`]).
+  pub catalog: Option<Arc<crate::custom_commands::Catalog>>,
+  /// What the running turn may use, when a custom command limits it: the
+  /// command's name and the limit.
+  limit: Option<(String, crate::custom_commands::ToolLimit)>,
   /// The session's folders: the root, or the folders of a multi-root
   /// project (see [`crate::projects`]).
   pub folders: crate::projects::Folders,
@@ -290,6 +297,9 @@ impl Agent {
       mcp_plan: None,
       interrupt: Arc::new(Interrupt::default()),
       run: Err("commands are not set up in this session".into()),
+      hooks: None,
+      catalog: None,
+      limit: None,
       folders: crate::projects::Folders::single(&root),
       events: SharedSink::default(),
       approver: nobody(),
@@ -315,6 +325,39 @@ impl Agent {
   ) -> Agent {
     self.run = run.map(Arc::new);
     self
+  }
+
+  /// The session's hooks.
+  pub fn with_hooks(mut self, hooks: crate::hooks::Hooks) -> Agent {
+    self.hooks = (!hooks.is_empty() || !hooks.problems.is_empty())
+      .then(|| Arc::new(hooks));
+    self
+  }
+
+  /// The session's custom commands and skills.
+  pub fn with_catalog(
+    mut self,
+    catalog: Arc<crate::custom_commands::Catalog>,
+  ) -> Agent {
+    self.catalog = Some(catalog);
+    self
+  }
+
+  /// Limits the tools of the next turn (a custom command's
+  /// `allowed-tools`), or lifts the limit.
+  pub fn set_limit(
+    &mut self,
+    limit: Option<(String, crate::custom_commands::ToolLimit)>,
+  ) {
+    self.limit = limit;
+  }
+
+  /// The skills the model may load now.
+  fn skills_on(&self) -> Vec<crate::custom_commands::Skill> {
+    match &self.catalog {
+      Some(c) if self.mode() != Mode::Chat => c.skills(),
+      _ => Vec::new(),
+    }
   }
 
   /// The session's folders, as the sandbox got them.
@@ -422,6 +465,17 @@ impl Agent {
     }
     if let Ok(r) = &self.run {
       r.commands.connect(events.clone());
+    }
+    if let Some(h) = &self.hooks {
+      let runner = match &self.run {
+        Ok(r) => Ok((
+          r.commands.clone(),
+          r.settings.shell,
+          r.commands.report.confined,
+        )),
+        Err(why) => Err(format!("commands cannot run here ({why})")),
+      };
+      h.connect(runner, events.clone(), Arc::clone(&interrupt));
     }
     self.interrupt = interrupt;
     self.events = events;
@@ -644,6 +698,15 @@ impl Agent {
             != Policy::Deny
         })
       }));
+    }
+    let skills = self.skills_on();
+    if !skills.is_empty() {
+      list.push(crate::custom_commands::skill_tool(&skills));
+    }
+    if let Some((_, limit)) = &self.limit {
+      list.retain(|d| {
+        limit.allows_tool(d["function"]["name"].as_str().unwrap_or(""))
+      });
     }
     Some(Value::Array(list))
   }
@@ -890,6 +953,13 @@ impl Agent {
         text.push_str(docs.trim_end());
       }
     }
+    if !self.skills_on().is_empty()
+      && let Some(skills) =
+        self.catalog.as_ref().and_then(|c| c.skills_prompt())
+    {
+      text.push_str("\n\n");
+      text.push_str(&skills);
+    }
     text
   }
 
@@ -979,11 +1049,49 @@ impl Agent {
         ran.results.push((call.id.clone(), done.result));
         continue;
       }
+      if let Some(text) = self.outside_limit(call) {
+        self.skipped(
+          &call.name,
+          &format!(
+            "{}: not run, outside the command's tools",
+            describe(call, None)
+          ),
+        );
+        ran.failed.push(call.id.clone());
+        ran.results.push((call.id.clone(), text));
+        continue;
+      }
+      let hooked = self.hook_subject(call);
+      if let Some((subject, fields)) = &hooked
+        && let Some((name, why)) =
+          self.pre_tool_hooks(call, subject.clone(), fields.clone())
+      {
+        self.skipped(
+          &call.name,
+          &format!("{}: refused by the hook `{name}`", describe(call, None)),
+        );
+        ran.failed.push(call.id.clone());
+        ran.results.push((
+          call.id.clone(),
+          format!("Not run: the user's hook `{name}` refused this call: {why}"),
+        ));
+        continue;
+      }
       self.sandbox.take_last_outcome();
       self.sandbox.take_attachments();
-      let result = self.run_call(call, &mut ran.stopped);
-      if self.sandbox.take_last_outcome() == Some(audit::Outcome::Error) {
+      let mut result = self.run_call(call, &mut ran.stopped);
+      let outcome = self.sandbox.take_last_outcome();
+      if outcome == Some(audit::Outcome::Error) {
         ran.failed.push(call.id.clone());
+      }
+      if let Some((subject, fields)) = hooked
+        && outcome != Some(audit::Outcome::Denied)
+        && !ran.stopped
+        && let Some(note) =
+          self.post_tool_hooks(subject, fields, &result, outcome)
+      {
+        result.push_str("\n\n");
+        result.push_str(&note);
       }
       let files = self.sandbox.take_attachments();
       if !files.is_empty() {
@@ -996,6 +1104,140 @@ impl Agent {
       ran.results.push((call.id.clone(), result));
     }
     ran
+  }
+
+  /// Why a call may not run in a turn a custom command limits, if so.
+  fn outside_limit(&self, call: &ToolCall) -> Option<String> {
+    let (name, limit) = self.limit.as_ref()?;
+    if call.name == "run_command" {
+      let args: Value =
+        serde_json::from_str(&call.arguments).unwrap_or_default();
+      let line = args["command"].as_str().unwrap_or("");
+      if limit.allows_command(line) {
+        return None;
+      }
+      return Some(format!(
+        "Not run: the custom command /{name} limits this turn to {}; this \
+         command line is not among them.",
+        limit.shown.join(", ")
+      ));
+    }
+    (!limit.allows_tool(&call.name)).then(|| limit.refusal(name, &call.name))
+  }
+
+  /// What hooks see of a call (none when no tool hook exists).
+  fn hook_subject(
+    &self,
+    call: &ToolCall,
+  ) -> Option<(crate::hooks::Subject, serde_json::Map<String, Value>)> {
+    use crate::hooks::Event as H;
+    let hooks = self.hooks.as_ref()?;
+    if !hooks.wants(H::PreToolUse) && !hooks.wants(H::PostToolUse) {
+      return None;
+    }
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let class = Class::of_tool(&call.name);
+    let mut subject = crate::hooks::Subject {
+      tool: Some(call.name.clone()),
+      class,
+      ..crate::hooks::Subject::default()
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("tool".into(), Value::from(call.name.clone()));
+    if let Some(c) = class {
+      fields.insert("class".into(), Value::from(c.name()));
+    }
+    fields.insert("arguments".into(), args.clone());
+    match class {
+      Some(c) if c.has_paths() => {
+        if let Ok(Some(l)) = self.locate(call) {
+          fields.insert("path".into(), Value::from(l.shown.clone()));
+          fields.insert(
+            "abs_path".into(),
+            Value::from(l.abs.to_string_lossy().into_owned()),
+          );
+          subject.target = Some(l.shown.clone());
+          subject.path = Some(l.abs.clone());
+        } else if let Some(p) = requested_path(call) {
+          subject.target = Some(p);
+        }
+      }
+      Some(Class::Run) => {
+        let line = args["command"].as_str().unwrap_or("").trim().to_string();
+        fields.insert("command".into(), Value::from(line.clone()));
+        subject.target = Some(line);
+      }
+      Some(Class::Mcp) => {
+        if let Some((server, tool)) =
+          self.mcp.as_ref().and_then(|m| m.lookup(&call.name))
+        {
+          let target = format!("{}:{}", server.def.name, tool.name);
+          fields.insert("mcp".into(), Value::from(target.clone()));
+          subject.target = Some(target);
+        }
+      }
+      _ => {}
+    }
+    Some((subject, fields))
+  }
+
+  /// The `PreToolUse` hooks of a call: the hook and why, when one refuses.
+  fn pre_tool_hooks(
+    &self,
+    call: &ToolCall,
+    subject: crate::hooks::Subject,
+    fields: serde_json::Map<String, Value>,
+  ) -> Option<(String, String)> {
+    let hooks = self.hooks.as_ref()?;
+    let fired = hooks.fire(
+      crate::hooks::Event::PreToolUse,
+      &crate::hooks::Input { subject, fields },
+    );
+    let (name, why) = fired.deny?;
+    let paths = requested_path(call).into_iter().collect();
+    self.sandbox.record(
+      &call.name,
+      paths,
+      audit::Outcome::Denied,
+      Some(&format!("refused by the hook `{name}`: {why}")),
+    );
+    Some((name, why))
+  }
+
+  /// The `PostToolUse` hooks of a call that ran: what they have to say to
+  /// the model, if anything.
+  fn post_tool_hooks(
+    &self,
+    mut subject: crate::hooks::Subject,
+    mut fields: serde_json::Map<String, Value>,
+    result: &str,
+    outcome: Option<audit::Outcome>,
+  ) -> Option<String> {
+    let hooks = self.hooks.as_ref()?;
+    if !hooks.wants(crate::hooks::Event::PostToolUse) {
+      return None;
+    }
+    // A file the call created exists now: its real path.
+    if subject.path.is_none()
+      && let Some(t) = &subject.target
+      && let Ok(l) = self.sandbox.locate(t, false)
+    {
+      subject.path = Some(l.abs);
+    }
+    fields.insert(
+      "result".into(),
+      Value::from(crate::hooks::result_for_input(result)),
+    );
+    let failed = outcome == Some(audit::Outcome::Error);
+    fields.insert(
+      "outcome".into(),
+      Value::from(if failed { "failed" } else { "done" }),
+    );
+    let fired = hooks.fire(
+      crate::hooks::Event::PostToolUse,
+      &crate::hooks::Input { subject, fields },
+    );
+    fired.context_block()
   }
 
   /// Runs `call` with `local` when it is one of the engine's tools,
@@ -1138,6 +1380,9 @@ impl Agent {
     }
     if crate::run::is_tool(&call.name) {
       return self.run_command_call(call, stopped);
+    }
+    if call.name == "use_skill" {
+      return self.run_skill_call(call);
     }
     let tc = tools::ToolCall {
       id: call.id.clone(),
@@ -2001,6 +2246,34 @@ impl Agent {
 
   /// A document tool: it only reads documents the user gave, so it needs
   /// no permission, but it is recorded like any call.
+  fn run_skill_call(&mut self, call: &ToolCall) -> String {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let name = args["name"].as_str().unwrap_or("").to_string();
+    let task =
+      Task::start(&self.events, &call.name, &format!("loading skill {name}"));
+    let title = format!("skill {name}");
+    let result = match &self.catalog {
+      Some(c) if self.mode() != Mode::Chat => c.use_skill(&name),
+      _ => Err(anyhow!("There are no skills in this session.")),
+    };
+    match result {
+      Ok(text) => {
+        let lines = text.lines().count();
+        task.finish(
+          Outcome::Done,
+          Some(&title),
+          Some(&format!("{lines} lines")),
+        );
+        text
+      }
+      Err(e) => {
+        let text = format!("{e:#}");
+        task.finish(Outcome::Failed, Some(&title), Some(&first_line(&text)));
+        text
+      }
+    }
+  }
+
   fn run_document_call(&mut self, call: &ToolCall) -> String {
     let title = crate::documents::tools::title(&call.name, &call.arguments);
     let Some(docs) = self.documents_on().cloned() else {

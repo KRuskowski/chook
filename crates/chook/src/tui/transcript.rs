@@ -338,6 +338,7 @@ mod tests {
           retry: false,
           max_rounds: 30,
           error: None,
+          limit: None,
         }),
       ],
     );

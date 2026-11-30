@@ -37,6 +37,8 @@ pub struct Session {
   pub effort: Option<crate::effort::Effort>,
   /// File tools, unless chook was started with `--chat`.
   pub agent: Option<crate::agent::Agent>,
+  /// Custom commands and skills (see [`crate::custom_commands`]).
+  pub custom: Option<std::sync::Arc<crate::custom_commands::Catalog>>,
 }
 
 impl Session {

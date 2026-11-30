@@ -52,6 +52,12 @@ pub struct Price {
 }
 
 impl Price {
+  /// What `prompt` and `completion` tokens cost at this price, in
+  /// dollars (cached tokens counted at the full price).
+  pub fn cost(self, prompt: u64, completion: u64) -> f64 {
+    (prompt as f64 * self.input + completion as f64 * self.output) / 1_000_000.0
+  }
+
   /// `$4/$20`, or with cents where needed: `$0.10/$0.50`.
   pub fn short(self) -> String {
     let one = |p: f64| {

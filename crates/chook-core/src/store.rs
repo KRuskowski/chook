@@ -58,6 +58,10 @@ pub struct Entry {
   /// part that chook found for it and sent in front of it.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub recalled: Option<Recall>,
+  /// For a question: what hooks added for the model (`UserPromptSubmit`,
+  /// `SessionStart`; see docs/hooks.md), sent after the question.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub context: Option<String>,
 }
 
 /// Passages of the summarized part of a conversation, sent with a
@@ -194,6 +198,7 @@ impl Entry {
       blocks: None,
       attachments: Vec::new(),
       recalled: None,
+      context: None,
     }
   }
 
@@ -246,6 +251,7 @@ impl Entry {
       blocks: None,
       attachments: Vec::new(),
       recalled: None,
+      context: None,
     }
   }
 
@@ -289,6 +295,10 @@ impl Entry {
       format!("{}\n\n{}", r.text.trim_end(), self.content)
     } else {
       self.content.clone()
+    };
+    let content = match &self.context {
+      Some(c) if !self.interrupted => format!("{content}\n\n{c}"),
+      _ => content,
     };
     Message {
       tool_calls: self.tool_calls.clone(),

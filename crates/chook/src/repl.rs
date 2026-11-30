@@ -233,6 +233,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
      switch one off or on, restart it (/mcp:SERVER:PROMPT runs a prompt)",
   ),
   (
+    "/hooks",
+    "[approve NAME|all]",
+    "hooks: what runs on which event, and approving a project's hooks",
+  ),
+  (
+    "/skills",
+    "",
+    "the skills the model can load, and the custom commands",
+  ),
+  (
     "/instructions",
     "[global|project]",
     "your standing instructions (CHOOK.md): which apply here; with an \
@@ -322,6 +332,7 @@ pub async fn run(
   interactive: bool,
   start: Start,
   update: Option<chook_core::updates::Check>,
+  limits: (Option<usize>, Option<f64>),
 ) -> Result<ExitCode> {
   let has_files = !first.files.is_empty() || !first.paths.is_empty();
   let one_shot = !interactive && (!first.text.trim().is_empty() || has_files);
@@ -329,8 +340,13 @@ pub async fn run(
     start: start.clone(),
     one_shot,
     quiet: opts.quiet,
+    max_rounds: limits.0,
+    max_cost: limits.1,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
+  set_custom(&repl.engine.custom_commands());
+  // The start's hooks draw their lines with the notes, done.
+  let _ = repl.engine.settled().await;
   for f in first.files {
     repl.pending.push(f);
   }
@@ -367,7 +383,14 @@ pub async fn run(
   }
   let code = if one_shot {
     repl.flush_intro();
-    match repl.ask_question(first.trim().to_string()).await {
+    // `chook "/review src"` runs the custom command.
+    let call = match parse_input(first.trim()) {
+      Input::Command(Command::Custom(name, arguments)) => {
+        Some(chook_protocol::CustomCommandCall { name, arguments })
+      }
+      _ => None,
+    };
+    match repl.ask_with(first.trim().to_string(), call).await {
       Asked::Answer => Ok(ExitCode::SUCCESS),
       Asked::Partial | Asked::Nothing => Ok(ExitCode::from(130)),
       Asked::Error(e) => Err(e),
@@ -466,6 +489,12 @@ enum Command {
   Mcp(Option<String>),
   /// `/mcp:SERVER:PROMPT ARGS`: a server's prompt as the next message.
   McpPrompt(String, String, String),
+  /// `/hooks [approve NAME]`.
+  Hooks(Option<String>),
+  /// `/skills`.
+  Skills,
+  /// `/NAME ARGS` of a custom command.
+  Custom(String, String),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -675,6 +704,19 @@ fn parse_command(text: &str) -> Input {
       }
     }
     "/permissions" => plain(Command::Permissions),
+    "/hooks" => match arg.as_deref() {
+      None => Input::Command(Command::Hooks(None)),
+      Some(a) => match a.strip_prefix("approve").map(str::trim) {
+        Some(name) if !name.is_empty() => {
+          Input::Command(Command::Hooks(Some(name.to_string())))
+        }
+        _ => Input::Invalid(
+          "use /hooks, or /hooks approve NAME (or all) for a project's hook"
+            .into(),
+        ),
+      },
+    },
+    "/skills" => plain(Command::Skills),
     "/memory" => Input::Command(Command::Memory(arg)),
     "/documents" => match crate::documents_cmd::parse(arg.as_deref()) {
       Ok(a) => Input::Command(Command::Documents(a)),
@@ -757,8 +799,56 @@ fn parse_command(text: &str) -> Input {
         "usage: /remove-dir NAME (see /folders for the names)".into(),
       ),
     },
+    custom if is_custom(&custom[1..]) => Input::Command(Command::Custom(
+      custom[1..].to_string(),
+      arg.unwrap_or_default(),
+    )),
     _ => Input::Invalid(unknown_command(name)),
   }
+}
+
+/// The custom commands of the session: name, argument hint, description
+/// (see chook_core::custom_commands), for parsing, completion and /help.
+static CUSTOM: std::sync::Mutex<Vec<(String, String, String)>> =
+  std::sync::Mutex::new(Vec::new());
+
+/// Makes the custom commands of `list` known to the input.
+pub(crate) fn set_custom(list: &chook_protocol::CustomCommandList) {
+  *CUSTOM.lock().expect("custom") = list
+    .commands
+    .iter()
+    .map(|c| {
+      (
+        c.name.clone(),
+        c.argument_hint.clone().unwrap_or_default(),
+        c.description.clone().unwrap_or_default(),
+      )
+    })
+    .collect();
+}
+
+fn is_custom(name: &str) -> bool {
+  CUSTOM.lock().expect("custom").iter().any(|c| c.0 == name)
+}
+
+/// The description of a custom command candidate (`/review`), for the
+/// list under the input box.
+pub(crate) fn custom_description(candidate: &str) -> Option<String> {
+  let name = candidate.strip_prefix('/')?;
+  CUSTOM
+    .lock()
+    .expect("custom")
+    .iter()
+    .find(|c| c.0 == name)
+    .map(|c| {
+      let hint = if c.1.is_empty() {
+        String::new()
+      } else {
+        format!("{} · ", c.1)
+      };
+      format!("{hint}{}", c.2)
+    })
+    .filter(|d| !d.is_empty())
 }
 
 fn unknown_command(name: &str) -> String {
@@ -805,12 +895,20 @@ fn complete_input(
     return (pos, Vec::new());
   }
   let Some((name, rest)) = before.split_once(char::is_whitespace) else {
-    let names = COMMANDS
+    let mut names: Vec<String> = COMMANDS
       .iter()
       .map(|c| c.0)
       .filter(|c| c.starts_with(before))
       .map(str::to_string)
       .collect();
+    let custom: Vec<String> = CUSTOM
+      .lock()
+      .expect("custom")
+      .iter()
+      .map(|c| format!("/{}", c.0))
+      .filter(|c| c.starts_with(before) && !names.contains(c))
+      .collect();
+    names.extend(custom);
     return (0, names);
   };
   let word = rest.trim_start();
@@ -1299,6 +1397,7 @@ impl Repl {
           retry: false,
           max_rounds: 0,
           error: Some("the session ended".into()),
+          limit: None,
         };
       };
       if let Event::TurnFinished(summary) = event {
@@ -1628,7 +1727,8 @@ impl Repl {
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
-      | Event::McpServer(_) => Ok(()),
+      | Event::McpServer(_)
+      | Event::HookFinished { .. } => Ok(()),
       Event::HelperQuestion { name, question, .. } => {
         let options = if question.options.is_empty() {
           String::new()
@@ -1717,6 +1817,15 @@ impl Repl {
   /// Asks a new question and draws the answer. Without an answer, the
   /// question comes back to the next input line.
   async fn ask_question(&mut self, text: String) -> Asked {
+    self.ask_with(text, None).await
+  }
+
+  /// Asks `text`, or the custom command `call` (then `text` is not used).
+  async fn ask_with(
+    &mut self,
+    text: String,
+    call: Option<chook_protocol::CustomCommandCall>,
+  ) -> Asked {
     let mut files = self.pending.take();
     for word in crate::attachments::at_words(&text) {
       let cwd = std::env::current_dir().unwrap_or_default();
@@ -1764,11 +1873,21 @@ impl Repl {
       }
       files.retain(|a| !a.is_image());
     }
-    if text.trim().is_empty() && files.is_empty() {
+    if text.trim().is_empty() && files.is_empty() && call.is_none() {
       return Asked::Nothing;
     }
     let sent = files.clone();
-    self.engine.send_with(text, files);
+    match call {
+      Some(call) => {
+        if let Err(e) = self.engine.send_command(call, files) {
+          self.pending.restore(sent);
+          return Asked::Error(e);
+        }
+      }
+      None => {
+        self.engine.send_with(text, files);
+      }
+    }
     let s = self.follow_turn().await;
     self.footer(&s);
     if let Some(back) = s.returned.clone() {
@@ -2006,6 +2125,17 @@ impl Repl {
       Input::Command(Command::McpPrompt(server, prompt, args)) => {
         if let Some(text) = self.mcp_prompt(&server, &prompt, &args) {
           return Box::pin(self.handle(Input::Text(text))).await;
+        }
+      }
+      Input::Command(Command::Custom(name, arguments)) => {
+        let call = chook_protocol::CustomCommandCall { name, arguments };
+        match self.ask_with(String::new(), Some(call)).await {
+          Asked::Answer => self.mascot(true),
+          Asked::Error(e) => {
+            print_error(&e);
+            self.mascot(false);
+          }
+          Asked::Partial | Asked::Nothing => {}
         }
       }
       Input::Command(command) => self.command(command).await,
@@ -2361,7 +2491,9 @@ impl Repl {
       Command::Documents(arg) => self.documents(arg),
       Command::Instructions(arg) => self.instructions(arg).await,
       Command::Mcp(name) => self.mcp(name),
-      Command::McpPrompt(..) => {}
+      Command::McpPrompt(..) | Command::Custom(..) => {}
+      Command::Hooks(approve) => self.hooks(approve),
+      Command::Skills => self.skills(),
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -2393,6 +2525,130 @@ impl Repl {
         self.change_folders(FolderChange::Remove(name)).await
       }
       Command::Exit => {}
+    }
+  }
+
+  /// `/hooks`: the hooks and their state; `/hooks approve NAME` approves
+  /// a project's hook.
+  fn hooks(&mut self, approve: Option<String>) {
+    if let Some(name) = approve {
+      let list = self.engine.hooks_list();
+      let wanted: Vec<&chook_protocol::HookInfo> = list
+        .hooks
+        .iter()
+        .filter(|h| h.origin == "project" && !h.approved)
+        .filter(|h| name == "all" || h.name == name)
+        .collect();
+      for h in &wanted {
+        note(format!("{} ({}):", h.name, h.source));
+        for line in h.approval.as_deref().unwrap_or("").lines() {
+          note(format!("  {line}"));
+        }
+      }
+      if !wanted.is_empty() {
+        let question = format!(
+          "{}approve {} for this project?",
+          margin(),
+          if wanted.len() == 1 { "it" } else { "them" }
+        );
+        let yes = tokio::task::block_in_place(|| {
+          crate::approval::chat_confirm(&question, false)
+        })
+        .unwrap_or(false);
+        if !yes {
+          note("nothing approved");
+          return;
+        }
+      }
+      match self.engine.hooks_approve(&name) {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      }
+      return;
+    }
+    let list = self.engine.hooks_list();
+    for p in &list.problems {
+      warn(p);
+    }
+    if list.hooks.is_empty() {
+      note(
+        list
+          .unavailable
+          .unwrap_or_else(|| "no hooks are configured".into()),
+      );
+      return;
+    }
+    if let Some(why) = &list.unavailable {
+      warn(format!("hooks do not run in this session: {why}"));
+    }
+    for h in &list.hooks {
+      let state = match h.state {
+        chook_protocol::HookState::Ready => "ready",
+        chook_protocol::HookState::NeedsApproval => {
+          "waits for approval (/hooks approve NAME)"
+        }
+        chook_protocol::HookState::Off => "off",
+      };
+      let matcher = h
+        .matcher
+        .as_deref()
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+      ui::print_text(
+        &format!(
+          "  {} · {}{matcher} · {} · {state}\n    {}",
+          h.name, h.event, h.origin, h.run
+        ),
+        "    ",
+      );
+    }
+  }
+
+  /// `/skills`: the skills and the custom commands of the session.
+  fn skills(&mut self) {
+    let list = self.engine.custom_commands();
+    set_custom(&list);
+    for p in &list.problems {
+      warn(p);
+    }
+    if list.skills.is_empty() && list.commands.is_empty() {
+      note(
+        "no skills and no custom commands; see docs/custom-commands.md for \
+         where to put them",
+      );
+      return;
+    }
+    for s in &list.skills {
+      ui::print_text(
+        &format!("  skill {} ({}): {}", s.name, s.origin, s.description),
+        "    ",
+      );
+    }
+    for c in &list.commands {
+      let mut extra = Vec::new();
+      if !c.allowed_tools.is_empty() {
+        extra.push(format!("tools {}", c.allowed_tools.join(", ")));
+      }
+      if let Some(m) = &c.model {
+        extra.push(format!("model {m}"));
+      }
+      if let Some(e) = c.effort {
+        extra.push(format!("effort {}", effort_name(e)));
+      }
+      let extra = if extra.is_empty() {
+        String::new()
+      } else {
+        format!(" [{}]", extra.join(" · "))
+      };
+      ui::print_text(
+        &format!(
+          "  /{} ({}): {}{extra}",
+          c.name,
+          c.origin,
+          c.description.as_deref().unwrap_or("")
+        ),
+        "    ",
+      );
     }
   }
 
@@ -4303,6 +4559,13 @@ fn context_report(r: &chook_protocol::ContextReport) -> String {
   out
 }
 
+fn effort_name(e: chook_protocol::Effort) -> String {
+  serde_json::to_value(e)
+    .ok()
+    .and_then(|v| v.as_str().map(String::from))
+    .unwrap_or_default()
+}
+
 fn print_help() {
   let colors = stdout_colors();
   let (on, off) = if colors {
@@ -4315,6 +4578,15 @@ fn print_help() {
     // A long usage keeps a space before its text.
     let usage = format!("{name} {args} ");
     ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
+  }
+  let custom = CUSTOM.lock().expect("custom").clone();
+  if !custom.is_empty() {
+    println!();
+    println!("  Custom commands (Markdown files; see /skills):");
+    for (name, hint, what) in custom {
+      let usage = format!("/{name} {hint} ");
+      ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
+    }
   }
   println!();
   for (key, what) in KEYS {
@@ -4579,6 +4851,45 @@ mod tests {
     ["gemini", "mistral-medium", "mistral-small"]
       .map(String::from)
       .to_vec()
+  }
+
+  #[test]
+  fn custom_commands_parse_complete_and_describe() {
+    let list = chook_protocol::CustomCommandList {
+      commands: vec![chook_protocol::CustomCommandInfo {
+        name: "zz-review".into(),
+        description: Some("Review a file".into()),
+        argument_hint: Some("FILE".into()),
+        origin: "project".into(),
+        path: "/p/.chook/commands/zz-review.md".into(),
+        allowed_tools: Vec::new(),
+        model: None,
+        effort: None,
+      }],
+      ..Default::default()
+    };
+    set_custom(&list);
+    assert_eq!(
+      parse_input("/zz-review src/a.rs  tests"),
+      cmd(Command::Custom(
+        "zz-review".into(),
+        "src/a.rs  tests".into()
+      ))
+    );
+    assert_eq!(
+      parse_input("/zz-review"),
+      cmd(Command::Custom("zz-review".into(), String::new()))
+    );
+    // Built-in commands win; unknown ones stay errors.
+    assert_eq!(parse_input("/help"), cmd(Command::Help));
+    assert!(matches!(parse_input("/zz-other"), Input::Invalid(_)));
+    let (start, found) = complete_input("/zz", 3, Vec::new);
+    assert_eq!((start, found), (0, vec!["/zz-review".to_string()]));
+    assert_eq!(
+      custom_description("/zz-review").as_deref(),
+      Some("FILE · Review a file")
+    );
+    assert_eq!(custom_description("/help"), None);
   }
 
   #[test]

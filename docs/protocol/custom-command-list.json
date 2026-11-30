@@ -1,0 +1,133 @@
+{
+  "$defs": {
+    "CustomCommandInfo": {
+      "description": "A custom command: a Markdown file whose text becomes the message.",
+      "properties": {
+        "allowed_tools": {
+          "default": [],
+          "description": "The tools the turn is limited to (empty: no limit).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "argument_hint": {
+          "default": null,
+          "description": "What the arguments are, e.g. `[file] [focus]`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Typed as `/name` (`frontend:component` for a file in a subfolder).",
+          "type": "string"
+        },
+        "origin": {
+          "description": "`user` (the config folder's `commands/`), `project`\n(`.chook/commands/`), `claude-project` (`.claude/commands/`) or\n`claude-user` (`~/.claude/commands/`).",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "origin",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "SkillInfo": {
+      "description": "A skill: instructions the model loads when it needs them.",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "description": "As for [`CustomCommandInfo::origin`].",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "origin",
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The custom commands and skills of a session.",
+  "properties": {
+    "commands": {
+      "items": {
+        "$ref": "#/$defs/CustomCommandInfo"
+      },
+      "type": "array"
+    },
+    "problems": {
+      "default": [],
+      "description": "Files that could not be used, one line each.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "skills": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/SkillInfo"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "commands"
+  ],
+  "title": "CustomCommandList",
+  "type": "object"
+}
