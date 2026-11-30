@@ -261,6 +261,21 @@ pub enum Event {
   /// Something the user should know about the answer, e.g. that it was
   /// cut off by the token limit.
   Notice(String),
+  /// The provider started a web search of its own inside the answer
+  /// (Claude's `web_search` server tool), see [`crate::web::native`].
+  ServerSearch {
+    id: String,
+    query: String,
+  },
+  /// That search's results, or why it failed.
+  ServerSearchResults {
+    id: String,
+    hits: Vec<crate::web::search::Hit>,
+    error: Option<String>,
+  },
+  /// The provider paused the answer (`pause_turn`, its own tools ran
+  /// out of rounds): sending the conversation again lets it go on.
+  Paused,
 }
 
 /// Spend and limit of the key, as reported when the request started.

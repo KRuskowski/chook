@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "CheckpointFile": {
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/FileChange"
+        },
+        "note": {
+          "default": null,
+          "description": "A word about it, e.g. `moved to src/b.rs`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "As the model saw it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "change"
+      ],
+      "type": "object"
+    },
+    "CheckpointMerge": {
+      "description": "A helper's merge, which `session/rewind` does not undo: `revert` is\nthe command that does.",
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "helper": {
+          "type": "string"
+        },
+        "repo": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revert": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "helper",
+        "commit",
+        "revert"
+      ],
+      "type": "object"
+    },
+    "CheckpointTurn": {
+      "description": "One question and what its turn changed.",
+      "properties": {
+        "files": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckpointFile"
+          },
+          "type": "array"
+        },
+        "merges": {
+          "default": [],
+          "description": "Helpers' work merged in this turn (git merge commits).",
+          "items": {
+            "$ref": "#/$defs/CheckpointMerge"
+          },
+          "type": "array"
+        },
+        "number": {
+          "description": "The question's number, counting from 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "description": "Its start, on one line.",
+          "type": "string"
+        },
+        "time": {
+          "default": null,
+          "description": "When its first change was kept (RFC 3339).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "description": "The index of the question among the conversation's messages: what\n`session/rewind` takes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unrecorded": {
+          "default": [],
+          "description": "Files changed without their earlier state being kept (too large,\nor the limit was reached): rewinding leaves them as they are.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "turn",
+        "number",
+        "question"
+      ],
+      "type": "object"
+    },
+    "FileChange": {
+      "description": "How a turn changed a path.",
+      "oneOf": [
+        {
+          "enum": [
+            "created",
+            "modified",
+            "deleted",
+            "folder_created",
+            "folder_deleted"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "Something else (it was and is again what it was).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The questions of the conversation and what each turn changed.",
+  "properties": {
+    "bytes": {
+      "default": 0,
+      "description": "Bytes kept for this conversation, and the most it keeps.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "limit": {
+      "default": 0,
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "turns": {
+      "description": "Oldest first; every question, also those that changed nothing.",
+      "items": {
+        "$ref": "#/$defs/CheckpointTurn"
+      },
+      "type": "array"
+    },
+    "unavailable": {
+      "default": null,
+      "description": "Why file changes cannot be undone in this session (no data\nfolder, `[checkpoints] enabled = false`, no file tools).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "turns"
+  ],
+  "title": "CheckpointList",
+  "type": "object"
+}

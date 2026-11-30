@@ -117,6 +117,8 @@ pub struct App {
   list_tab: Option<Tab>,
   /// The text fields' values.
   pub composer: String,
+  /// The custom command chosen in the list above the composer.
+  pub slash_selected: usize,
   pub reason: String,
   pub rename: String,
   pub helper_name: String,
@@ -312,6 +314,7 @@ impl App {
       lists: HashMap::new(),
       list_tab: None,
       composer: String::new(),
+      slash_selected: 0,
       reason: String::new(),
       rename: String::new(),
       helper_name: String::new(),
@@ -900,6 +903,14 @@ impl App {
         size,
         &view::modal_style(&theme, 440.0),
       ));
+    } else if matches!(self.model.dialog, Some(Dialog::Rewind(_))) {
+      let width = (size.x - 80.0).clamp(380.0, 600.0);
+      let body = view::rewind::rewind_dialog(self, width);
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, width),
+      ));
     } else if let Some(Dialog::ConfirmMcp(name)) = &self.model.dialog {
       let text = self
         .model
@@ -917,6 +928,30 @@ impl App {
            project from now on (until .mcp.json changes it):\n\n{text}"
         ),
         &[("Not now", "mcpok:keep"), ("Approve", "mcpok:confirm")],
+        &theme,
+      );
+      layers.push(overlay::modal_layer(
+        body,
+        size,
+        &view::modal_style(&theme, 520.0),
+      ));
+    } else if let Some(Dialog::ConfirmHook(name)) = &self.model.dialog {
+      let text = self
+        .model
+        .hooks
+        .iter()
+        .find(|h| &h.name == name)
+        .and_then(|h| h.approval.clone())
+        .unwrap_or_default()
+        .replace('\n', "\n\n");
+      let body = view::confirm(
+        &format!("{}  Run the project's hook “{name}”?", ui_icon::Zap),
+        &format!(
+          "The project's .chook/config.toml defines it. Approved, it runs \
+           in this project from now on (until its definition changes):\n\n\
+           {text}"
+        ),
+        &[("Not now", "hookok:keep"), ("Approve", "hookok:confirm")],
         &theme,
       );
       layers.push(overlay::modal_layer(
@@ -991,6 +1026,8 @@ impl App {
   /// sidebar, and when the tab bar shows.
   pub fn open_app_menu(&mut self) {
     use gloomy_core::overlay::MenuItem;
+    // The custom commands go in the menu; the next opening has them.
+    self.model.want_custom();
     let pos = self
       .anchor_rect("app-menu")
       .map(|(p, s)| Vec2::new(p.x + s.x - 230.0, p.y + s.y + 4.0))
@@ -1020,9 +1057,15 @@ impl App {
         )
         .with_keys("Ctrl+Shift+I"),
       );
+      items.push(MenuItem::new(
+        format!("{}  Rewind…", ui_icon::History),
+        "rewind:open",
+      ));
     }
     if self.screen == Screen::Session && self.model.ready() {
       items.extend(mcp_menu_items(&self.model.mcp));
+      items.extend(hook_menu_items(&self.model.hooks));
+      items.extend(custom_menu_items(&self.model.custom));
     }
     let side = if self.settings.sidebar {
       "Hide the sidebar"
@@ -1111,7 +1154,12 @@ impl App {
       || (self.screen == Screen::Session
         && (matches!(
           self.model.dialog,
-          Some(Dialog::ConfirmDrop(_) | Dialog::ConfirmMcp(_))
+          Some(
+            Dialog::ConfirmDrop(_)
+              | Dialog::ConfirmMcp(_)
+              | Dialog::ConfirmHook(_)
+              | Dialog::Rewind(_)
+          )
         ) || self.editor.is_some()
           || self.lightbox.is_some()
           || self.confirm_blind))
@@ -1223,11 +1271,19 @@ impl App {
     }
     self.tooltips.dismiss();
     if self.modal() {
+      let rewinding = matches!(
+        &self.model.dialog,
+        Some(Dialog::Rewind(v)) if v.conflicts.is_none()
+      );
       if key == Some(Key::Escape) {
         self.model.close_dialog();
+      } else if key == Some(Key::Enter) && rewinding {
+        self.model.rewind_go(chook_protocol::RewindConflicts::Stop);
       } else if key == Some(Key::Enter) {
         if matches!(self.model.dialog, Some(Dialog::ConfirmMcp(_))) {
           self.model.mcp_approve_confirmed();
+        } else if matches!(self.model.dialog, Some(Dialog::ConfirmHook(_))) {
+          self.model.hook_approve_confirmed();
         } else {
           self.model.helper_drop_confirmed();
         }
@@ -1308,6 +1364,9 @@ impl App {
     if self.approval_focused() && self.approval_key(ev, clip) {
       return;
     }
+    if self.slash_key(ev) {
+      return;
+    }
     if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string) {
       self.shortcut(&action);
       return;
@@ -1330,6 +1389,46 @@ impl App {
       handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
     }
     self.text_events();
+  }
+
+  /// Keys of the list of custom commands above the composer, while a
+  /// `/name` is typed: ↑↓ choose, Tab puts the chosen one in. Returns
+  /// whether the key was used.
+  fn slash_key(&mut self, ev: &InputEvent) -> bool {
+    if !self.focus_is(COMPOSER_ID) || self.model.tab != Tab::Main {
+      return false;
+    }
+    let n = self.model.slash_matches(&self.composer).len();
+    if n == 0 {
+      self.slash_selected = 0;
+      return false;
+    }
+    match plain_key(ev) {
+      Some(Key::Down) => {
+        self.slash_selected = (self.slash_selected.min(n - 1) + 1) % n;
+        true
+      }
+      Some(Key::Up) => {
+        self.slash_selected = (self.slash_selected.min(n - 1) + n - 1) % n;
+        true
+      }
+      Some(Key::Tab) => {
+        let pick = self.model.slash_matches(&self.composer)
+          [self.slash_selected.min(n - 1)]
+        .name
+        .clone();
+        self.slash_pick(&pick);
+        true
+      }
+      _ => false,
+    }
+  }
+
+  /// Puts `/name ` in the composer, for its arguments.
+  fn slash_pick(&mut self, name: &str) {
+    self.composer = format!("/{name} ");
+    self.slash_selected = 0;
+    self.interaction.focused_id = Some(COMPOSER_ID.into());
   }
 
   /// Keys of the approval card. Returns whether the key was used.
@@ -1669,7 +1768,12 @@ impl App {
           // The field empties itself on Enter; while images wait for a
           // yes, the message stays.
           COMPOSER_ID if self.confirm_blind => {}
-          COMPOSER_ID => self.composer = text,
+          COMPOSER_ID => {
+            if text.starts_with('/') {
+              self.model.want_custom();
+            }
+            self.composer = text;
+          }
           REASON_ID => self.reason = text,
           RENAME_ID => self.rename = text,
           WS_FIELD_ID => self.ws_text = text,
@@ -1924,6 +2028,16 @@ impl App {
       Tab::Helper(n) => Some(n.clone()),
       Tab::Main | Tab::Workspace(_) => None,
     };
+    // A link on a web card: only on the user's click, only the web.
+    if let Some((widget, url)) =
+      gloomy_core::markdown::parse_link_action(action)
+      && widget.starts_with("web")
+    {
+      if url.starts_with("https://") || url.starts_with("http://") {
+        self.glue.push(GlueRequest::OpenUrl(url.to_string()));
+      }
+      return true;
+    }
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
     if verb.starts_with("mem") && self.memory_click(verb, arg) {
       return true;
@@ -2038,6 +2152,14 @@ impl App {
       }
       ("mcpok", "confirm") => self.model.mcp_approve_confirmed(),
       ("mcpok", "keep") => self.model.close_dialog(),
+      ("hook", rest) => {
+        if let Some((verb, name)) = rest.split_once(':') {
+          self.model.hook_action(verb, name);
+        }
+      }
+      ("hookok", "confirm") => self.model.hook_approve_confirmed(),
+      ("hookok", "keep") => self.model.close_dialog(),
+      ("slash", name) => self.slash_pick(name),
       ("set-tabs", mode) => {
         if let Some(m) = TabsMode::parse(mode) {
           self.settings.tabs = m;
@@ -2218,6 +2340,39 @@ impl App {
         }
       }
       ("drop", "keep") => self.model.close_dialog(),
+      ("rewind", what) => {
+        use chook_protocol::RewindConflicts as C;
+        match what {
+          "open" => self
+            .model
+            .open_rewind(None, chook_protocol::RewindScope::Both),
+          "go" => self.model.rewind_go(C::Stop),
+          "skip" => self.model.rewind_go(C::Skip),
+          "overwrite" => self.model.rewind_go(C::Overwrite),
+          _ => self.model.close_dialog(),
+        }
+      }
+      ("undo", turn) => {
+        if let Ok(turn) = turn.parse::<u64>() {
+          self
+            .model
+            .open_rewind(Some(turn), chook_protocol::RewindScope::Files);
+        }
+      }
+      ("rewind-turn", turn) => {
+        if let Ok(turn) = turn.parse::<u64>() {
+          self.model.rewind_select(turn);
+        }
+      }
+      ("rewind-scope", scope) => {
+        use chook_protocol::RewindScope as S;
+        let scope = match scope {
+          "files" => S::Files,
+          "conversation" => S::Conversation,
+          _ => S::Both,
+        };
+        self.model.rewind_scope(scope);
+      }
       ("reasoning", id) => {
         if let Ok(id) = id.parse() {
           self.model.shown_mut().toggle_reasoning(id);
@@ -2803,6 +2958,54 @@ fn expand_home(p: &Path) -> PathBuf {
 mod tests;
 #[cfg(test)]
 mod tests_attach;
+
+/// The app menu's lines for the project's hooks that wait for approval.
+fn hook_menu_items(
+  hooks: &[chook_protocol::HookInfo],
+) -> Vec<gloomy_core::overlay::MenuItem> {
+  use gloomy_core::overlay::MenuItem;
+  hooks
+    .iter()
+    .filter(|h| h.state == chook_protocol::HookState::NeedsApproval)
+    .map(|h| {
+      MenuItem::new(
+        format!(
+          "{}  Approve hook {}…  ({}, project)",
+          ui_icon::Zap,
+          h.name,
+          h.event
+        ),
+        format!("hook:approve:{}", h.name),
+      )
+    })
+    .collect()
+}
+
+/// The app menu's lines for the custom commands: a click puts one in
+/// the composer.
+fn custom_menu_items(
+  commands: &[chook_protocol::CustomCommandInfo],
+) -> Vec<gloomy_core::overlay::MenuItem> {
+  use gloomy_core::overlay::MenuItem;
+  commands
+    .iter()
+    .take(12)
+    .map(|c| {
+      let what = c
+        .description
+        .as_deref()
+        .map(|d| {
+          let short: String = d.chars().take(48).collect();
+          format!("  {short}")
+        })
+        .unwrap_or_default();
+      MenuItem::new(
+        format!("{}  /{}{what}", ui_icon::WandSparkles, c.name),
+        format!("slash:{}", c.name),
+      )
+    })
+    .collect()
+}
 
 /// The app menu's lines for the session's MCP servers: what can be done
 /// with each, by its state.

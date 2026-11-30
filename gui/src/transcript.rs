@@ -7,8 +7,22 @@
 use chook_protocol::{
   ApprovalRequest, Attachment, Compacted, Decision, Event, HelperQuestion,
   HistoryCompaction, HistoryMessage, HistoryRole, NoticeKind, Outcome,
-  QuestionEnd, TurnOutcome, TurnSummary, Usage,
+  QuestionEnd, TurnOutcome, TurnSummary, Usage, WebPage, WebResult,
 };
+
+/// What a web call got, for its card (see docs/web.md).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Web {
+  /// A page `web_fetch` read.
+  Page(WebPage),
+  /// A search, by `web_search` or by the provider.
+  Search {
+    query: String,
+    via: String,
+    results: Vec<WebResult>,
+    error: Option<String>,
+  },
+}
 
 /// Where a line of work stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +56,15 @@ pub enum Entry {
     messages: u64,
     notes: Vec<String>,
   },
-  /// A question, with the files attached to it.
+  /// A question, with the files attached to it. `turn` is its index in
+  /// the conversation's messages, once known (from the history or a
+  /// `checkpoint_recorded`); `changed` how many files its turn changed
+  /// that can still be put back ("Undo changes").
   User {
     text: String,
     attachments: Vec<Attachment>,
+    turn: Option<u64>,
+    changed: u32,
   },
   /// One request's answer. `reasoning` is shown folded unless
   /// `show_reasoning`.
@@ -66,6 +85,8 @@ pub enum Entry {
     detail: Option<String>,
     /// Files the call gave the model (an image `read_file` read).
     attachments: Vec<Attachment>,
+    /// A web call's page or search results.
+    web: Option<Web>,
   },
   /// A command the model runs (`run_command`): its output as it comes,
   /// and how it ended.
@@ -550,6 +571,8 @@ impl Transcript {
           entries.push(Entry::User {
             text: m.text.clone(),
             attachments: m.attachments.clone(),
+            turn: Some(i as u64),
+            changed: 0,
           });
           if !m.recalled.is_empty() {
             entries.push(Entry::Recalled {
@@ -578,6 +601,7 @@ impl Transcript {
               title: Some(call.title.clone()),
               detail: None,
               attachments: Vec::new(),
+              web: None,
             });
           }
         }
@@ -628,6 +652,41 @@ impl Transcript {
     self.items.splice(at..at, new);
   }
 
+  /// Sets how many files each question's turn changed, by its turn
+  /// (from `session/checkpoints`); questions not listed changed none.
+  pub fn set_changes(&mut self, by_turn: &[(u64, u32)]) {
+    let ids: Vec<(u64, Option<u64>)> = self
+      .items
+      .iter()
+      .filter_map(|i| match &i.entry {
+        Entry::User { turn, .. } => Some((i.id, *turn)),
+        _ => None,
+      })
+      .collect();
+    for (id, turn) in ids {
+      let n = turn
+        .and_then(|t| by_turn.iter().find(|(x, _)| *x == t))
+        .map_or(0, |(_, n)| *n);
+      self.update(id, |e| {
+        if let Entry::User { changed, .. } = e {
+          *changed = n;
+        }
+      });
+    }
+  }
+
+  /// Drops everything after the start of the conversation, before the
+  /// history is loaded again (after a rewind of the conversation).
+  pub fn clear_messages(&mut self) {
+    let keep = self
+      .items
+      .iter()
+      .position(|i| matches!(i.entry, Entry::Session { .. }))
+      .map_or(0, |i| i + 1);
+    self.items.truncate(keep);
+    self.current = None;
+  }
+
   /// Adds an approval request to the transcript.
   pub fn approval(&mut self, req: &ApprovalRequest) {
     self.push(Entry::Approval {
@@ -668,6 +727,8 @@ impl Transcript {
         self.push(Entry::User {
           text: text.clone(),
           attachments: attachments.clone(),
+          turn: None,
+          changed: 0,
         });
       }
       Event::ToolAttachments {
@@ -681,6 +742,38 @@ impl Transcript {
         }),
         None => return false,
       },
+      Event::WebFetched {
+        tool_id: Some(id),
+        page,
+      } => match self.tool_by_id(id) {
+        Some(item) => self.update(item, |e| {
+          if let Entry::Tool { web, .. } = e {
+            *web = Some(Web::Page(page.clone()));
+          }
+        }),
+        None => return false,
+      },
+      Event::WebSearched {
+        tool_id: Some(id),
+        query,
+        via,
+        results,
+        error,
+      } => match self.tool_by_id(id) {
+        Some(item) => self.update(item, |e| {
+          if let Entry::Tool { web, .. } = e {
+            *web = Some(Web::Search {
+              query: query.clone(),
+              via: via.clone(),
+              results: results.clone(),
+              error: error.clone(),
+            });
+          }
+        }),
+        None => return false,
+      },
+      Event::WebFetched { tool_id: None, .. }
+      | Event::WebSearched { tool_id: None, .. } => return false,
       Event::RequestStarted { .. } => {
         self.finish_request();
         self.busy = true;
@@ -712,6 +805,7 @@ impl Transcript {
           title: None,
           detail: None,
           attachments: Vec::new(),
+          web: None,
         });
       }
       Event::ToolsStarted { .. } => {}
@@ -741,6 +835,7 @@ impl Transcript {
           title: None,
           detail: None,
           attachments: Vec::new(),
+          web: None,
         };
         match self.first_preparing().filter(|_| !*step) {
           Some(prep) => self.update(prep, |e| *e = entry),
@@ -781,6 +876,7 @@ impl Transcript {
             title: t.clone(),
             detail: d.clone(),
             attachments: Vec::new(),
+            web: None,
           });
         }
       },
@@ -919,6 +1015,27 @@ impl Transcript {
           text: message.clone(),
         });
       }
+      // The question of the turn that just ended: it can be undone.
+      Event::CheckpointRecorded { turn, files } => {
+        let last = self
+          .items
+          .iter()
+          .rev()
+          .find(|i| matches!(i.entry, Entry::User { .. }))
+          .map(|i| i.id);
+        let n = files.len() as u32;
+        if let Some(id) = last {
+          self.update(id, |e| {
+            if let Entry::User {
+              turn: t, changed, ..
+            } = e
+            {
+              *t = Some(*turn);
+              *changed = n;
+            }
+          });
+        }
+      }
       Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
@@ -931,7 +1048,9 @@ impl Transcript {
       | Event::UpdateAvailable { .. }
       | Event::DocumentIndexing { .. }
       | Event::DocumentIndexed { .. }
-      | Event::McpServer(_) => return false,
+      | Event::Rewound(_)
+      | Event::McpServer(_)
+      | Event::HookFinished { .. } => return false,
     }
     true
   }
@@ -1004,6 +1123,47 @@ mod tests {
         Entry::Question { .. } => "question",
       })
       .collect()
+  }
+
+  #[test]
+  fn web_events_go_to_their_tool_line() {
+    let mut t = Transcript::default();
+    t.apply(&ev(json!({"type": "tool_started", "id": "t1",
+                       "tool": "web_fetch", "label": "web_fetch docs.rs"})));
+    assert!(t.apply(&ev(json!({"type": "web_fetched", "tool_id": "t1",
+      "page": {"requested": "https://docs.rs/", "url": "https://docs.rs/",
+               "domain": "docs.rs", "title": "Docs.rs", "status": 200,
+               "kind": "html", "bytes": 52000, "kept": 4100,
+               "tokens": 1025}}))));
+    t.apply(&ev(json!({"type": "tool_started", "id": "t2",
+                       "tool": "web_search", "label": "web_search \"x\""})));
+    assert!(t.apply(&ev(json!({"type": "web_searched", "tool_id": "t2",
+      "query": "x", "via": "brave",
+      "results": [{"title": "X", "url": "https://x.example/",
+                   "domain": "x.example"}]}))));
+    // Without a line of its own: not about the transcript.
+    assert!(!t.apply(&ev(json!({"type": "web_searched", "query": "y",
+                                "via": "provider"}))));
+    match &t.items()[0].entry {
+      Entry::Tool {
+        web: Some(Web::Page(p)),
+        ..
+      } => {
+        assert_eq!(p.domain, "docs.rs");
+        assert_eq!(p.kept, 4100);
+      }
+      e => panic!("{e:?}"),
+    }
+    match &t.items()[1].entry {
+      Entry::Tool {
+        web: Some(Web::Search { via, results, .. }),
+        ..
+      } => {
+        assert_eq!(via, "brave");
+        assert_eq!(results[0].domain, "x.example");
+      }
+      e => panic!("{e:?}"),
+    }
   }
 
   #[test]

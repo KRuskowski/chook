@@ -35,6 +35,9 @@
 //! {"op":"read_instructions"}
 //! {"op":"write_instructions","text":"...","revision":"..."}
 //! {"op":"check_update","stage":true}
+//! {"op":"web_fetch","url":"https://docs.rs/","etag":null,
+//!  "last_modified":null}
+//! {"op":"web_search","query":"...","limit":5}
 //! {"op":"shutdown"}
 //! ```
 //!
@@ -66,6 +69,16 @@
 //! path to a regular file of at most 32 MB that is an image, a PDF or
 //! text, never one that looks like it holds secrets (keys, `.env`, the
 //! folders of SSH, GnuPG and cloud tools, chook's own config and data).
+//! `web_fetch` gets one web address for a session whose network reaches
+//! only its provider, only when the setup has `web`: an `http` or `https`
+//! address without a user name, refused when its host resolves to an
+//! address on this computer or in a private network (unless the user's
+//! `[web] allow_private`, which came with the setup, allows it), fetched
+//! from exactly the address checked, without following redirects, cut at
+//! a size and a time limit (see [`crate::web::net`]). The session decided
+//! about the site, and about each redirect, before it asked. `web_search`
+//! sends a query to the search service the setup names (its address and
+//! key came from the user's config before the lock), never anywhere else.
 //! It exits when the parent's end
 //! of the pipe closes, stopping the helpers that still run.
 //!
@@ -141,6 +154,20 @@ pub struct Setup {
   /// Relay the helpers' events as `helper_event` lines.
   #[serde(default)]
   pub events: bool,
+  /// Web lookup for the session, when it has it.
+  #[serde(default)]
+  pub web: Option<WebSetup>,
+}
+
+/// The web part of [`Setup`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebSetup {
+  /// `[web] allow_private`.
+  #[serde(default)]
+  pub allow_private: bool,
+  /// The search service, if one is set up.
+  #[serde(default)]
+  pub search: Option<crate::web::search::Searcher>,
 }
 
 /// The helper part of [`Setup`].
@@ -333,6 +360,20 @@ pub enum Request {
   /// nothing: the address, the files, their checksums and the folder
   /// are fixed.
   FetchModel {},
+  /// One web address (see the module docs).
+  WebFetch {
+    url: String,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+  },
+  /// A query for the search service of the setup.
+  WebSearch {
+    query: String,
+    #[serde(default)]
+    limit: Option<usize>,
+  },
   Shutdown,
 }
 
@@ -586,6 +627,12 @@ pub enum Reply {
   },
   /// `fetch_model`: the download runs (or the model is there).
   ModelFetching {},
+  /// `web_fetch`: the server's answer.
+  WebFetched(crate::web::net::Response),
+  /// `web_search`: the results.
+  WebSearched {
+    hits: Vec<crate::web::search::Hit>,
+  },
   Bye,
   Error {
     message: String,
@@ -1152,9 +1199,47 @@ impl Supervisor {
       }
       Request::CheckUpdate { stage } => check_update(stage),
       Request::FetchModel {} => fetch_model(),
+      Request::WebFetch {
+        url,
+        etag,
+        last_modified,
+      } => self.web_fetch(crate::web::net::Request {
+        url,
+        etag,
+        last_modified,
+      }),
+      Request::WebSearch { query, limit } => self.web_search(&query, limit),
       Request::Shutdown => Ok(Reply::Bye),
     };
     result.unwrap_or_else(error)
+  }
+
+  /// `web_fetch`: one address, checked (see the module docs).
+  fn web_fetch(&self, req: crate::web::net::Request) -> Result<Reply> {
+    let web = self
+      .setup
+      .web
+      .as_ref()
+      .context("the web is switched off in this session")?;
+    let fetcher = crate::web::net::Fetcher {
+      allow_private: web.allow_private,
+      ..crate::web::net::Fetcher::default()
+    };
+    Ok(Reply::WebFetched(fetcher.fetch_blocking(&req)?))
+  }
+
+  /// `web_search`: the setup's search service.
+  fn web_search(&self, query: &str, limit: Option<usize>) -> Result<Reply> {
+    let searcher = self
+      .setup
+      .web
+      .as_ref()
+      .and_then(|w| w.search.as_ref())
+      .context("no search service is set up ([web] search)")?;
+    let limit = limit.unwrap_or(crate::web::search::LIMIT_DEFAULT);
+    Ok(Reply::WebSearched {
+      hits: searcher.search_blocking(query, limit)?,
+    })
   }
 
   /// Ctrl+G under the lock: the user's editor on the user's terminal.
@@ -2746,6 +2831,36 @@ impl Client {
 
   /// Has the local model downloaded, in the background (see
   /// [`Request::FetchModel`]).
+  /// `web_fetch`: one address (see [`crate::web::net`]).
+  pub fn web_fetch(
+    &mut self,
+    req: &crate::web::net::Request,
+  ) -> Result<crate::web::net::Response> {
+    match self.call(&Request::WebFetch {
+      url: req.url.clone(),
+      etag: req.etag.clone(),
+      last_modified: req.last_modified.clone(),
+    })? {
+      Reply::WebFetched(r) => Ok(r),
+      other => bail!("unexpected answer from the supervisor: {other:?}"),
+    }
+  }
+
+  /// `web_search`: the search service of the setup.
+  pub fn web_search(
+    &mut self,
+    query: &str,
+    limit: usize,
+  ) -> Result<Vec<crate::web::search::Hit>> {
+    match self.call(&Request::WebSearch {
+      query: query.to_string(),
+      limit: Some(limit),
+    })? {
+      Reply::WebSearched { hits } => Ok(hits),
+      other => bail!("unexpected answer from the supervisor: {other:?}"),
+    }
+  }
+
   pub fn fetch_model(&mut self) -> Result<()> {
     match self.call(&Request::FetchModel {})? {
       Reply::ModelFetching {} => Ok(()),
@@ -2893,6 +3008,15 @@ mod tests {
       },
       Request::CheckUpdate { stage: true },
       Request::FetchModel {},
+      Request::WebFetch {
+        url: "https://docs.rs/".into(),
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+      },
+      Request::WebSearch {
+        query: "hen roost".into(),
+        limit: Some(5),
+      },
       Request::Shutdown,
     ];
     for r in requests {
@@ -2917,6 +3041,82 @@ mod tests {
     ] {
       assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
     }
+  }
+
+  #[test]
+  fn web_requests_carry_an_address_or_a_query_and_nothing_else() {
+    for line in [
+      // No other fields: a proxy, a resolver, a header, a file.
+      r#"{"op":"web_fetch","url":"https://a.example/","proxy":"x"}"#,
+      r#"{"op":"web_fetch","url":"https://a.example/","allow_private":true}"#,
+      r#"{"op":"web_search","query":"x","endpoint":"http://10.0.0.1/"}"#,
+      r#"{"op":"web_search","query":"x","key":"k"}"#,
+      r#"{"op":"web_fetch"}"#,
+    ] {
+      assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+    }
+  }
+
+  /// A supervisor without helpers, for the requests that need none.
+  fn bare(web: Option<WebSetup>) -> (tempfile::TempDir, Arc<Supervisor>) {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup {
+      root: dir.path().to_path_buf(),
+      helpers: None,
+      exec: Vec::new(),
+      events: false,
+      web,
+    };
+    let out: Out = Arc::new(Mutex::new(std::io::stdout()));
+    (dir, Arc::new(Supervisor::new(setup, out).unwrap()))
+  }
+
+  #[test]
+  fn web_fetches_are_checked_by_the_supervisor() {
+    let fetch = |url: &str| Request::WebFetch {
+      url: url.into(),
+      etag: None,
+      last_modified: None,
+    };
+    let error = |r: Reply| match r {
+      Reply::Error { message } => message,
+      other => panic!("expected an error, got {other:?}"),
+    };
+    // Without web in the setup: nothing.
+    let (_d, sup) = bare(None);
+    assert!(
+      error(sup.handle(fetch("https://example.com/"))).contains("switched off")
+    );
+    assert!(
+      error(sup.handle(Request::WebSearch {
+        query: "x".into(),
+        limit: None
+      }))
+      .contains("no search service")
+    );
+    // With it: only the web, and never this computer.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_d, sup) = bare(Some(WebSetup {
+      allow_private: false,
+      search: None,
+    }));
+    for (url, why) in [
+      ("file:///etc/passwd", "only http"),
+      ("http://user:pw@example.com/", "user name"),
+      (
+        &format!("http://127.0.0.1:{port}/") as &str,
+        "this computer",
+      ),
+      ("http://[::1]/", "this computer"),
+      ("http://169.254.169.254/latest/", "link-local"),
+      ("http://192.168.1.1/", "private network"),
+    ] {
+      let e = error(sup.handle(fetch(url)));
+      assert!(e.contains(why), "{url}: {e}");
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "something connected");
   }
 
   #[test]

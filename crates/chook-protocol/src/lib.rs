@@ -187,6 +187,12 @@ pub mod method {
   /// What fills the model's context window; result:
   /// [`crate::ContextReport`].
   pub const SESSION_CONTEXT: &str = "session/context";
+  /// No params → [`crate::CheckpointList`]: the questions of the
+  /// conversation with the files each turn changed, for `/rewind`.
+  pub const SESSION_CHECKPOINTS: &str = "session/checkpoints";
+  /// [`crate::RewindParams`] → [`crate::Rewound`]: puts the files back as
+  /// they were before a turn, and/or takes the conversation back to it.
+  pub const SESSION_REWIND: &str = "session/rewind";
   /// [`crate::SendParams`] → [`crate::Accepted`]. The turn runs in the
   /// background; its events follow, ending with `turn_finished`.
   pub const TURN_SEND: &str = "turn/send";
@@ -306,6 +312,10 @@ pub mod method {
   /// [`crate::InstructionsWriteParams`] → [`crate::InstructionsWritten`]:
   /// saves an instruction file, unless it changed since its revision.
   pub const INSTRUCTIONS_WRITE: &str = "instructions/write";
+  /// No params → [`crate::Accepted`]: a turn in which the model looks
+  /// through the project and proposes a `CHOOK.md` (or improvements to
+  /// the one there), shown for approval (`/init`).
+  pub const INSTRUCTIONS_INIT: &str = "instructions/init";
   /// No params → [`crate::DocumentList`]: the indexed documents the
   /// session can search (this conversation's, the project's, global).
   pub const DOCUMENTS_LIST: &str = "documents/list";
@@ -350,11 +360,25 @@ pub mod method {
   /// [`crate::CommandParams`] → `{}`: stops a running command and
   /// everything it started.
   pub const COMMANDS_STOP: &str = "commands/stop";
+  /// No params → [`crate::HookList`]: the session's hooks, the user's and
+  /// the project's, with their state.
+  pub const HOOKS_LIST: &str = "hooks/list";
+  /// [`crate::HookParams`] → [`crate::Changed`]: the user approves a
+  /// project's hook (its exact definition) for this project. Only for the
+  /// user's own word: the client shows [`crate::HookInfo::approval`]
+  /// first.
+  pub const HOOKS_APPROVE: &str = "hooks/approve";
+  /// No params → [`crate::CustomCommandList`]: the custom commands
+  /// (Markdown files) and skills of the session.
+  pub const CUSTOM_COMMANDS_LIST: &str = "custom_commands/list";
+  /// [`crate::CustomCommandCall`] → [`crate::CustomCommandText`]: a custom
+  /// command with its arguments filled in, as it would be sent.
+  pub const CUSTOM_COMMANDS_EXPAND: &str = "custom_commands/expand";
   /// Server to client notification; params: an [`crate::Event`].
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 61] = [
+  pub const ALL: [&str; 68] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -365,6 +389,8 @@ pub mod method {
     SESSION_HISTORY,
     SESSION_COMPACT,
     SESSION_CONTEXT,
+    SESSION_CHECKPOINTS,
+    SESSION_REWIND,
     TURN_SEND,
     TURN_RETRY,
     TURN_CANCEL,
@@ -403,6 +429,7 @@ pub mod method {
     INSTRUCTIONS_LIST,
     INSTRUCTIONS_READ,
     INSTRUCTIONS_WRITE,
+    INSTRUCTIONS_INIT,
     DOCUMENTS_LIST,
     DOCUMENTS_KEEP,
     DOCUMENTS_FORGET,
@@ -416,6 +443,10 @@ pub mod method {
     COMMANDS_LIST,
     COMMANDS_OUTPUT,
     COMMANDS_STOP,
+    HOOKS_LIST,
+    HOOKS_APPROVE,
+    CUSTOM_COMMANDS_LIST,
+    CUSTOM_COMMANDS_EXPAND,
   ];
 }
 
@@ -1117,7 +1148,7 @@ pub struct ApprovalRequest {
   pub diff: String,
   /// The question, e.g. `apply?`, `read?`, `merge?`.
   pub verb: String,
-  /// The permission class: read, write, edit, spawn, merge, ...
+  /// The permission class: read, write, edit, delete, spawn, merge, ...
   pub class: String,
   /// What an `s` answer allows, e.g. `edit of calc.py` or `merge call`.
   pub target: String,
@@ -1196,6 +1227,11 @@ pub struct TurnSummary {
   pub max_rounds: u32,
   #[serde(default)]
   pub error: Option<String>,
+  /// A limit of the session stopped the turn: `max_cost` (the cost limit
+  /// was reached; outcome `stopped`) or `max_rounds` (outcome `rounds`,
+  /// with a limit set for the session rather than the built-in one).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub limit: Option<String>,
 }
 
 // Events.
@@ -1383,6 +1419,31 @@ pub enum Event {
     output_bytes: u64,
     output_lines: u64,
   },
+  /// A hook ran (see docs/hooks.md); its line came as `tool_started` and
+  /// `tool_finished` with tool `hook` before this. `outcome` is `ok`,
+  /// `denied` (it refused the call or the prompt: `reason`) or `failed`
+  /// (`reason` says why); `context` says it added text to the model's
+  /// context.
+  HookFinished {
+    name: String,
+    event: String,
+    /// `user` or `project`.
+    origin: String,
+    outcome: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    context: bool,
+    /// What the hook wants the user to see.
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    /// The tool of a `PreToolUse` or `PostToolUse` hook.
+    #[serde(default)]
+    tool: Option<String>,
+  },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
   /// A newer chook release is published (the daily look, see
@@ -1411,6 +1472,36 @@ pub enum Event {
   /// A document is indexed and searchable (or its vectors for meaning
   /// search were filled in later).
   DocumentIndexed { document: DocumentInfo },
+  /// A turn changed files and chook kept what they were before: `turn`
+  /// is the index of its question (for `session/rewind`), `files` the
+  /// paths as the model saw them.
+  CheckpointRecorded { turn: u64, files: Vec<String> },
+  /// Files were put back or the conversation taken back
+  /// (`session/rewind`); a client showing the conversation reloads it
+  /// when `conversation` is set.
+  Rewound(Rewound),
+  /// `web_fetch` got a page (see docs/web.md): `tool_id` is the
+  /// `tool_started` line of the call, sent before its `tool_finished`.
+  WebFetched {
+    #[serde(default)]
+    tool_id: Option<String>,
+    page: WebPage,
+  },
+  /// A web search ran: through `web_search` (`tool_id` is its line) or
+  /// inside the model's answer, by the provider (`via` is `provider`;
+  /// the line is the one the engine opened for it).
+  WebSearched {
+    #[serde(default)]
+    tool_id: Option<String>,
+    query: String,
+    /// `provider`, `searxng`, `brave` or `tavily`.
+    via: String,
+    #[serde(default)]
+    results: Vec<WebResult>,
+    /// Why it failed, if it did.
+    #[serde(default)]
+    error: Option<String>,
+  },
   /// An MCP server's state, tools or prompts changed (it started, is
   /// ready, failed, was approved or switched off).
   McpServer(McpServerInfo),
@@ -1419,6 +1510,60 @@ pub enum Event {
 }
 
 // Parameters and results.
+
+/// A page `web_fetch` got, for the tool line and the tool card.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WebPage {
+  /// The address asked for.
+  pub requested: String,
+  /// Where it led (after redirects).
+  pub url: String,
+  /// The host of `url`, as the permission rules see it.
+  pub domain: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  /// The HTTP status of the last answer (`304` for a page unchanged in
+  /// the cache).
+  pub status: u16,
+  /// `html`, `markdown`, `text`, `json` or `pdf`.
+  pub kind: String,
+  /// Bytes the server sent.
+  pub bytes: u64,
+  /// Bytes of text kept after cutting the page down to its content.
+  pub kept: u64,
+  /// About how many tokens the kept text is.
+  pub tokens: u64,
+  /// Too long to give whole: indexed as a document (see docs/documents.md).
+  #[serde(default)]
+  pub indexed: bool,
+  /// The document's id, when indexed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub document: Option<String>,
+  /// Its passages, when indexed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub chunks: Option<u32>,
+  /// Taken from the cache: nothing was fetched (or the server said it is
+  /// unchanged).
+  #[serde(default)]
+  pub cached: bool,
+  /// The page was longer than chook reads and is cut.
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default)]
+  pub redirects: u32,
+}
+
+/// One web search result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WebResult {
+  pub title: String,
+  pub url: String,
+  pub domain: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub snippet: String,
+}
 
 /// One of the model's commands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1704,11 +1849,17 @@ pub struct SessionList {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SendParams {
-  /// The question; may be empty when there are attachments.
+  /// The question; may be empty when there are attachments. With
+  /// `command`, ignored.
   pub text: String,
   /// Files for the model, at most [`attach::MAX_FILES`].
   #[serde(default)]
   pub attachments: Vec<AttachmentInput>,
+  /// A custom command to send instead of `text` (`/review src`): the
+  /// engine expands it and applies its tools, model and effort for this
+  /// turn (see [`CustomCommandText`]).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub command: Option<CustomCommandCall>,
 }
 
 // Attachments.
@@ -2294,6 +2445,200 @@ pub struct McpList {
   /// Why there are no MCP servers at all, if there are none.
   #[serde(default)]
   pub unavailable: Option<String>,
+}
+
+// Hooks.
+
+/// The hooks of a session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HookList {
+  pub hooks: Vec<HookInfo>,
+  /// Definitions that could not be used (a bad project file), one line
+  /// each.
+  #[serde(default)]
+  pub problems: Vec<String>,
+  /// Why no hook runs in this session, if none does.
+  #[serde(default)]
+  pub unavailable: Option<String>,
+}
+
+/// Whether a hook runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HookState {
+  /// It runs when its event comes.
+  Ready,
+  /// A project's hook not approved for this definition: it does not run.
+  NeedsApproval,
+  /// It cannot run in this session (no command runner, `--no-hooks`, a
+  /// project's hook on a system without a command sandbox).
+  Off,
+}
+
+/// One hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HookInfo {
+  pub name: String,
+  /// `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `SessionStart`,
+  /// `Stop`, `HelperStart` or `HelperStop`.
+  pub event: String,
+  /// Its `match`, as written.
+  #[serde(default)]
+  pub matcher: Option<String>,
+  /// The command line, as written.
+  pub run: String,
+  pub timeout_secs: u64,
+  /// A failure refuses (for events that can refuse).
+  pub fail_closed: bool,
+  /// `user` or `project`.
+  pub origin: String,
+  /// `<file>:<line>`.
+  pub source: String,
+  /// The user's own, or a project's approved for this definition.
+  pub approved: bool,
+  pub state: HookState,
+  /// For a project's hook: what approving it lets it do, for a dialog.
+  #[serde(default)]
+  pub approval: Option<String>,
+}
+
+/// A hook, by name (`all`: every project hook that waits).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct HookParams {
+  pub name: String,
+}
+
+// Custom commands and skills.
+
+/// The custom commands and skills of a session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandList {
+  pub commands: Vec<CustomCommandInfo>,
+  #[serde(default)]
+  pub skills: Vec<SkillInfo>,
+  /// Files that could not be used, one line each.
+  #[serde(default)]
+  pub problems: Vec<String>,
+}
+
+/// A custom command: a Markdown file whose text becomes the message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandInfo {
+  /// Typed as `/name` (`frontend:component` for a file in a subfolder).
+  pub name: String,
+  #[serde(default)]
+  pub description: Option<String>,
+  /// What the arguments are, e.g. `[file] [focus]`.
+  #[serde(default)]
+  pub argument_hint: Option<String>,
+  /// `user` (the config folder's `commands/`), `project`
+  /// (`.chook/commands/`), `claude-project` (`.claude/commands/`) or
+  /// `claude-user` (`~/.claude/commands/`).
+  pub origin: String,
+  pub path: String,
+  /// The tools the turn is limited to (empty: no limit).
+  #[serde(default)]
+  pub allowed_tools: Vec<String>,
+  #[serde(default)]
+  pub model: Option<String>,
+  #[serde(default)]
+  pub effort: Option<Effort>,
+}
+
+/// A skill: instructions the model loads when it needs them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SkillInfo {
+  pub name: String,
+  pub description: String,
+  /// As for [`CustomCommandInfo::origin`].
+  pub origin: String,
+  pub path: String,
+}
+
+/// A custom command with its arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandCall {
+  pub name: String,
+  /// Everything after the name, as typed.
+  #[serde(default)]
+  pub arguments: String,
+}
+
+/// A custom command, expanded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CustomCommandText {
+  /// The message as it is sent.
+  pub text: String,
+  #[serde(default)]
+  pub allowed_tools: Vec<String>,
+  #[serde(default)]
+  pub model: Option<String>,
+  #[serde(default)]
+  pub effort: Option<Effort>,
+}
+
+// Scripting: `chook --output json` and `--output stream-json`.
+
+/// How a run of `chook --output json` (or the last line of
+/// `--output stream-json`) ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RunResult {
+  /// Always `result`.
+  #[serde(rename = "type")]
+  pub kind: String,
+  /// `answer`, `stopped`, `quit`, `rounds`, `error`, `refused` (a hook
+  /// refused the question), `max_turns` or `max_cost`.
+  pub outcome: String,
+  /// The exit code chook ends with (see docs/scripting.md).
+  pub exit_code: i32,
+  /// The model's last answer, in Markdown.
+  pub answer: String,
+  /// The saved conversation (`chook --resume ID` continues it).
+  #[serde(default)]
+  pub session_id: Option<String>,
+  pub model: String,
+  pub provider: String,
+  /// Questions sent (one, or each line of `--input stream-json`).
+  pub turns: u64,
+  /// Requests to the model, over all turns.
+  pub requests: u64,
+  pub tool_calls: Vec<ToolCallSummary>,
+  /// All requests together.
+  pub usage: Usage,
+  /// Dollars, when known.
+  #[serde(default)]
+  pub cost: Option<f64>,
+  /// Calls that needed a yes nobody could give (refused).
+  #[serde(default)]
+  pub refused: Vec<String>,
+  /// What went wrong, for `error` and the limits.
+  #[serde(default)]
+  pub error: Option<String>,
+  pub duration_ms: u64,
+}
+
+/// One tool call of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ToolCallSummary {
+  pub tool: String,
+  /// The call, as the terminal shows it (`read src/main.rs`).
+  #[serde(default)]
+  pub title: Option<String>,
+  pub outcome: Outcome,
+  /// What came of it (`120 lines`, why it was refused).
+  #[serde(default)]
+  pub detail: Option<String>,
 }
 
 /// Board entries to keep as notes in the project's memory.
@@ -3074,6 +3419,9 @@ pub struct DocumentInfo {
   /// It was attached in the current conversation.
   #[serde(default)]
   pub in_conversation: bool,
+  /// A web page's address (fetched with `web_fetch`, see docs/web.md).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -3117,6 +3465,206 @@ pub struct DocumentKeepParams {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct DocumentResult {
   pub document: DocumentInfo,
+}
+
+// Checkpoints.
+
+/// The questions of the conversation and what each turn changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointList {
+  /// Oldest first; every question, also those that changed nothing.
+  pub turns: Vec<CheckpointTurn>,
+  /// Why file changes cannot be undone in this session (no data
+  /// folder, `[checkpoints] enabled = false`, no file tools).
+  #[serde(default)]
+  pub unavailable: Option<String>,
+  /// Bytes kept for this conversation, and the most it keeps.
+  #[serde(default)]
+  pub bytes: u64,
+  #[serde(default)]
+  pub limit: u64,
+}
+
+/// One question and what its turn changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointTurn {
+  /// The index of the question among the conversation's messages: what
+  /// `session/rewind` takes.
+  pub turn: u64,
+  /// The question's number, counting from 1.
+  pub number: u32,
+  /// Its start, on one line.
+  pub question: String,
+  /// When its first change was kept (RFC 3339).
+  #[serde(default)]
+  pub time: Option<String>,
+  #[serde(default)]
+  pub files: Vec<CheckpointFile>,
+  /// Helpers' work merged in this turn (git merge commits).
+  #[serde(default)]
+  pub merges: Vec<CheckpointMerge>,
+  /// Files changed without their earlier state being kept (too large,
+  /// or the limit was reached): rewinding leaves them as they are.
+  #[serde(default)]
+  pub unrecorded: Vec<String>,
+}
+
+/// How a turn changed a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+  Created,
+  Modified,
+  Deleted,
+  FolderCreated,
+  FolderDeleted,
+  /// Something else (it was and is again what it was).
+  Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointFile {
+  /// As the model saw it.
+  pub path: String,
+  pub change: FileChange,
+  /// A word about it, e.g. `moved to src/b.rs`.
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
+/// A helper's merge, which `session/rewind` does not undo: `revert` is
+/// the command that does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CheckpointMerge {
+  pub helper: String,
+  #[serde(default)]
+  pub repo: Option<String>,
+  pub commit: String,
+  pub revert: String,
+}
+
+/// What `session/rewind` takes back.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindScope {
+  /// The files only; the conversation stays.
+  Files,
+  /// The conversation only; the files stay as they are.
+  Conversation,
+  /// Both.
+  #[default]
+  Both,
+}
+
+/// What `session/rewind` does with files something else changed since
+/// chook changed them.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindConflicts {
+  /// Change nothing; the result lists them (`applied: false`).
+  #[default]
+  Stop,
+  /// Leave them as they are, rewind the rest.
+  Skip,
+  /// Put them back too.
+  Overwrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RewindParams {
+  /// The question to go back to before (`CheckpointTurn::turn`).
+  pub turn: u64,
+  #[serde(default)]
+  pub scope: RewindScope,
+  #[serde(default)]
+  pub conflicts: RewindConflicts,
+  /// Only say what would happen.
+  #[serde(default)]
+  pub dry_run: bool,
+}
+
+/// What became of one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindAction {
+  /// Its earlier content back.
+  Restore,
+  /// A deleted file back.
+  Recreate,
+  /// A file the turns created, removed.
+  Remove,
+  /// A folder the turns created, removed (when empty).
+  RemoveFolder,
+  /// A deleted folder back.
+  RecreateFolder,
+  /// It already is as it was.
+  Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RewindOutcome {
+  /// Done (or, with `dry_run`, would be done).
+  Done,
+  /// Changed by something else since: left alone (see `detail`).
+  Conflict,
+  Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RewoundFile {
+  pub path: String,
+  pub action: RewindAction,
+  pub outcome: RewindOutcome,
+  #[serde(default)]
+  pub detail: Option<String>,
+}
+
+/// The result of `session/rewind`, also sent as the `rewound` event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Rewound {
+  pub turn: u64,
+  pub dry_run: bool,
+  /// Something was done; false when conflicts stopped it (or a dry run).
+  pub applied: bool,
+  #[serde(default)]
+  pub files: Vec<RewoundFile>,
+  /// How many files something else changed since.
+  #[serde(default)]
+  pub conflicts: u32,
+  /// Helpers' merges in those turns, which only git reverts.
+  #[serde(default)]
+  pub merges: Vec<CheckpointMerge>,
+  /// Files whose earlier state was not kept.
+  #[serde(default)]
+  pub unrecorded: Vec<String>,
+  /// The conversation was taken back to before the question.
+  #[serde(default)]
+  pub conversation: bool,
+  /// That question's text, to edit and send again.
+  #[serde(default)]
+  pub question: Option<String>,
+  /// Messages in the conversation now.
+  #[serde(default)]
+  pub messages: u64,
+  #[serde(default)]
+  pub notices: Vec<NoticeLine>,
 }
 
 // Instruction files.
@@ -3391,10 +3939,19 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("folder-add-params.json", one::<FolderAddParams>()),
     ("folder-remove-params.json", one::<FolderRemoveParams>()),
     ("folders-changed.json", one::<FoldersChanged>()),
+    ("checkpoint-list.json", one::<CheckpointList>()),
+    ("rewind-params.json", one::<RewindParams>()),
+    ("rewound.json", one::<Rewound>()),
     ("command-list.json", one::<CommandList>()),
     ("command-params.json", one::<CommandParams>()),
     ("command-output-params.json", one::<CommandOutputParams>()),
     ("command-output.json", one::<CommandOutput>()),
+    ("hook-list.json", one::<HookList>()),
+    ("hook-params.json", one::<HookParams>()),
+    ("custom-command-list.json", one::<CustomCommandList>()),
+    ("custom-command-call.json", one::<CustomCommandCall>()),
+    ("custom-command-text.json", one::<CustomCommandText>()),
+    ("run-result.json", one::<RunResult>()),
   ]
 }
 

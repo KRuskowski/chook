@@ -18,7 +18,7 @@
           "type": "array"
         },
         "class": {
-          "description": "The permission class: read, write, edit, spawn, merge, ...",
+          "description": "The permission class: read, write, edit, delete, spawn, merge, ...",
           "type": "string"
         },
         "diff": {
@@ -315,6 +315,33 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "CheckpointMerge": {
+      "description": "A helper's merge, which `session/rewind` does not undo: `revert` is\nthe command that does.",
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "helper": {
+          "type": "string"
+        },
+        "repo": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revert": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "helper",
+        "commit",
+        "revert"
+      ],
       "type": "object"
     },
     "Choice": {
@@ -615,6 +642,13 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "url": {
+          "description": "A web page's address (fetched with `web_fetch`, see docs/web.md).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "vectors": {
           "description": "Every passage has its vector for meaning search; until then search\nmatches words only.",
@@ -1479,6 +1513,77 @@
           "type": "object"
         },
         {
+          "description": "A hook ran (see docs/hooks.md); its line came as `tool_started` and\n`tool_finished` with tool `hook` before this. `outcome` is `ok`,\n`denied` (it refused the call or the prompt: `reason`) or `failed`\n(`reason` says why); `context` says it added text to the model's\ncontext.",
+          "properties": {
+            "context": {
+              "default": false,
+              "type": "boolean"
+            },
+            "duration_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "event": {
+              "type": "string"
+            },
+            "exit_code": {
+              "default": null,
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "message": {
+              "default": null,
+              "description": "What the hook wants the user to see.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "origin": {
+              "description": "`user` or `project`.",
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "reason": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tool": {
+              "default": null,
+              "description": "The tool of a `PreToolUse` or `PostToolUse` hook.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "hook_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "event",
+            "origin",
+            "outcome",
+            "duration_ms"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Something to tell the user.",
           "properties": {
             "kind": {
@@ -1579,6 +1684,114 @@
           "required": [
             "type",
             "document"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A turn changed files and chook kept what they were before: `turn`\nis the index of its question (for `session/rewind`), `files` the\npaths as the model saw them.",
+          "properties": {
+            "files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "checkpoint_recorded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Rewound",
+          "description": "Files were put back or the conversation taken back\n(`session/rewind`); a client showing the conversation reloads it\nwhen `conversation` is set.",
+          "properties": {
+            "type": {
+              "const": "rewound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`web_fetch` got a page (see docs/web.md): `tool_id` is the\n`tool_started` line of the call, sent before its `tool_finished`.",
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/WebPage"
+            },
+            "tool_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "web_fetched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A web search ran: through `web_search` (`tool_id` is its line) or\ninside the model's answer, by the provider (`via` is `provider`;\nthe line is the one the engine opened for it).",
+          "properties": {
+            "error": {
+              "default": null,
+              "description": "Why it failed, if it did.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "query": {
+              "type": "string"
+            },
+            "results": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/WebResult"
+              },
+              "type": "array"
+            },
+            "tool_id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "web_searched",
+              "type": "string"
+            },
+            "via": {
+              "description": "`provider`, `searxng`, `brave` or `tavily`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "query",
+            "via"
           ],
           "type": "object"
         },
@@ -2011,6 +2224,21 @@
         }
       ]
     },
+    "NoticeLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
     "Outcome": {
       "description": "How a piece of work ended.",
       "oneOf": [
@@ -2074,6 +2302,167 @@
           "type": "string"
         }
       ]
+    },
+    "RewindAction": {
+      "description": "What became of one path.",
+      "oneOf": [
+        {
+          "const": "restore",
+          "description": "Its earlier content back.",
+          "type": "string"
+        },
+        {
+          "const": "recreate",
+          "description": "A deleted file back.",
+          "type": "string"
+        },
+        {
+          "const": "remove",
+          "description": "A file the turns created, removed.",
+          "type": "string"
+        },
+        {
+          "const": "remove_folder",
+          "description": "A folder the turns created, removed (when empty).",
+          "type": "string"
+        },
+        {
+          "const": "recreate_folder",
+          "description": "A deleted folder back.",
+          "type": "string"
+        },
+        {
+          "const": "nothing",
+          "description": "It already is as it was.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewindOutcome": {
+      "oneOf": [
+        {
+          "enum": [
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Done (or, with `dry_run`, would be done).",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Changed by something else since: left alone (see `detail`).",
+          "type": "string"
+        }
+      ]
+    },
+    "Rewound": {
+      "description": "The result of `session/rewind`, also sent as the `rewound` event.",
+      "properties": {
+        "applied": {
+          "description": "Something was done; false when conflicts stopped it (or a dry run).",
+          "type": "boolean"
+        },
+        "conflicts": {
+          "default": 0,
+          "description": "How many files something else changed since.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conversation": {
+          "default": false,
+          "description": "The conversation was taken back to before the question.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "files": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RewoundFile"
+          },
+          "type": "array"
+        },
+        "merges": {
+          "default": [],
+          "description": "Helpers' merges in those turns, which only git reverts.",
+          "items": {
+            "$ref": "#/$defs/CheckpointMerge"
+          },
+          "type": "array"
+        },
+        "messages": {
+          "default": 0,
+          "description": "Messages in the conversation now.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notices": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NoticeLine"
+          },
+          "type": "array"
+        },
+        "question": {
+          "default": null,
+          "description": "That question's text, to edit and send again.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unrecorded": {
+          "default": [],
+          "description": "Files whose earlier state was not kept.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "turn",
+        "dry_run",
+        "applied"
+      ],
+      "type": "object"
+    },
+    "RewoundFile": {
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RewindAction"
+        },
+        "detail": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/RewindOutcome"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "action",
+        "outcome"
+      ],
+      "type": "object"
     },
     "Status": {
       "description": "What the session looks like now.",
@@ -2278,6 +2667,13 @@
           "description": "The answer was cut off.",
           "type": "boolean"
         },
+        "limit": {
+          "description": "A limit of the session stopped the turn: `max_cost` (the cost limit\nwas reached; outcome `stopped`) or `max_rounds` (outcome `rounds`,\nwith a limit set for the session rather than the built-in one).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "max_rounds": {
           "default": 0,
           "description": "Rounds of tool calls the turn may take at most.",
@@ -2387,6 +2783,129 @@
       },
       "required": [
         "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "WebPage": {
+      "description": "A page `web_fetch` got, for the tool line and the tool card.",
+      "properties": {
+        "bytes": {
+          "description": "Bytes the server sent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cached": {
+          "default": false,
+          "description": "Taken from the cache: nothing was fetched (or the server said it is\nunchanged).",
+          "type": "boolean"
+        },
+        "chunks": {
+          "description": "Its passages, when indexed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "document": {
+          "description": "The document's id, when indexed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain": {
+          "description": "The host of `url`, as the permission rules see it.",
+          "type": "string"
+        },
+        "indexed": {
+          "default": false,
+          "description": "Too long to give whole: indexed as a document (see docs/documents.md).",
+          "type": "boolean"
+        },
+        "kept": {
+          "description": "Bytes of text kept after cutting the page down to its content.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "description": "`html`, `markdown`, `text`, `json` or `pdf`.",
+          "type": "string"
+        },
+        "redirects": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requested": {
+          "description": "The address asked for.",
+          "type": "string"
+        },
+        "status": {
+          "description": "The HTTP status of the last answer (`304` for a page unchanged in\nthe cache).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "description": "About how many tokens the kept text is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "The page was longer than chook reads and is cut.",
+          "type": "boolean"
+        },
+        "url": {
+          "description": "Where it led (after redirects).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "requested",
+        "url",
+        "domain",
+        "status",
+        "kind",
+        "bytes",
+        "kept",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "WebResult": {
+      "description": "One web search result.",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "url",
+        "domain"
       ],
       "type": "object"
     }

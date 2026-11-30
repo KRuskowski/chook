@@ -13,7 +13,7 @@ A small file you attach goes to the model whole: a text file of up to about 20,0
 
 The model answers from the passages it read and says where each point comes from (p. 66, § AC-7, lines 400-460).
 
-This works in every session with the file tools, also in plan mode (the tools only read). In a plain chat (`--chat`, or `/mode chat`) there are no tools, so a large file is cut to its first 200 KB as before.
+This works in every session with the file tools, also in plan mode (the tools only read). Long web pages that the model reads with `web_fetch` are indexed the same way and carry their address ([web.md](web.md)). In a plain chat (`--chat`, or `/mode chat`) there are no tools, so a large file is cut to its first 200 KB as before.
 
 ## What the model gets
 

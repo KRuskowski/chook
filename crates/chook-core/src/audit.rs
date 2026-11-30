@@ -66,6 +66,41 @@ pub struct Entry<'a> {
   /// For `run_command`: the command and how it ended.
   #[serde(flatten)]
   pub command: Option<CommandRecord>,
+  /// For `web_fetch` and `web_search`: what went where.
+  #[serde(flatten)]
+  pub web: Option<WebRecord>,
+}
+
+/// What the audit log keeps of a web fetch or search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WebRecord {
+  /// The address asked for.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+  /// Where it led, when that is another address.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub final_url: Option<String>,
+  /// The HTTP status of the last answer.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub status: Option<u16>,
+  /// Bytes received from the server.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub received: Option<u64>,
+  /// Taken from the cache.
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  pub cached: bool,
+  /// The document it was indexed as.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub document: Option<String>,
+  /// A search's query.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub query: Option<String>,
+  /// Where the search went: `provider`, `searxng`, `brave`, `tavily`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub via: Option<String>,
+  /// How many results it had.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub results: Option<usize>,
 }
 
 /// What the audit log keeps of a command (`run_command`).
@@ -100,6 +135,7 @@ impl<'a> Entry<'a> {
       detail: None,
       decision: None,
       command: None,
+      web: None,
     }
   }
 }

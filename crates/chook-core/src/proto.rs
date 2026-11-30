@@ -213,6 +213,94 @@ impl From<crate::store::CompactReason> for p::CompactReason {
   }
 }
 
+/// A question of the conversation (message `turn`, the `number`th) with
+/// what its turn changed.
+pub fn checkpoint_turn(
+  turn: usize,
+  number: u32,
+  question: &str,
+  record: Option<&crate::checkpoints::TurnRecord>,
+) -> p::CheckpointTurn {
+  use crate::checkpoints::State;
+  let preview = question.split_whitespace().collect::<Vec<_>>().join(" ");
+  let preview = match preview.char_indices().nth(120) {
+    Some((i, _)) => format!("{}…", &preview[..i]),
+    None => preview,
+  };
+  let files = record
+    .map(|r| {
+      r.paths
+        .iter()
+        .map(|f| p::CheckpointFile {
+          path: f.shown.clone(),
+          change: match (&f.before, &f.after) {
+            (State::Missing, State::File { .. }) => p::FileChange::Created,
+            (State::File { .. }, State::Missing) => p::FileChange::Deleted,
+            (State::File { .. }, State::File { .. }) => p::FileChange::Modified,
+            (State::Missing, State::Dir) => p::FileChange::FolderCreated,
+            (State::Dir, State::Missing) => p::FileChange::FolderDeleted,
+            _ => p::FileChange::Other,
+          },
+          note: f.note.clone(),
+        })
+        .collect()
+    })
+    .unwrap_or_default();
+  p::CheckpointTurn {
+    turn: turn as u64,
+    number,
+    question: preview,
+    time: record.map(|r| r.time.to_rfc3339()),
+    files,
+    merges: record
+      .map(|r| r.merges.iter().map(merge).collect())
+      .unwrap_or_default(),
+    unrecorded: record.map(|r| r.unrecorded.clone()).unwrap_or_default(),
+  }
+}
+
+fn merge(m: &crate::checkpoints::MergeRecord) -> p::CheckpointMerge {
+  p::CheckpointMerge {
+    helper: m.helper.clone(),
+    repo: m.repo.clone(),
+    commit: m.commit.clone(),
+    revert: m.revert_command(),
+  }
+}
+
+/// Fills in the files, merges and conflicts of a rewind.
+pub fn rewound_files(
+  out: &mut p::Rewound,
+  report: &crate::checkpoints::Report,
+) {
+  use crate::checkpoints::{Action, Outcome};
+  for (step, outcome) in &report.steps {
+    let (outcome, detail) = match outcome {
+      Outcome::Done => (p::RewindOutcome::Done, step.conflict.clone()),
+      Outcome::Conflict(why) => (p::RewindOutcome::Conflict, Some(why.clone())),
+      Outcome::Failed(why) => (p::RewindOutcome::Failed, Some(why.clone())),
+    };
+    if step.conflict.is_some() {
+      out.conflicts += 1;
+    }
+    out.files.push(p::RewoundFile {
+      path: step.shown.clone(),
+      action: match step.action() {
+        Action::Restore => p::RewindAction::Restore,
+        Action::Recreate => p::RewindAction::Recreate,
+        Action::Remove => p::RewindAction::Remove,
+        Action::RemoveFolder => p::RewindAction::RemoveFolder,
+        Action::RecreateFolder => p::RewindAction::RecreateFolder,
+        Action::Nothing => p::RewindAction::Nothing,
+      },
+      outcome,
+      detail,
+    });
+  }
+  out.merges = report.merges.iter().map(merge).collect();
+  out.unrecorded = report.unrecorded.clone();
+}
+
 /// The protocol's form of what a compaction did.
 pub fn compacted(o: &crate::context::compact::Outcome) -> p::Compacted {
   let c = &o.compaction;

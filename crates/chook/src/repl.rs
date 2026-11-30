@@ -17,8 +17,8 @@ use chook_core::chat::Session;
 use chook_core::engine::{Engine, FolderChange, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
-  Changed, CompactReason, Decision, Event, HelperState, NoticeKind, Outcome,
-  TurnOutcome, TurnSummary,
+  self as p, Changed, CompactReason, Decision, Event, HelperState, NoticeKind,
+  Outcome, TurnOutcome, TurnSummary,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -87,6 +87,18 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     "give this conversation a name for /resume",
   ),
   ("/retry", "", "drop the last answer and ask again"),
+  (
+    "/undo",
+    "",
+    "put back the files the last turn that changed files changed (asks \
+     first)",
+  ),
+  (
+    "/rewind",
+    "",
+    "go back to before a question: its files, the conversation, or both \
+     (asks first)",
+  ),
   (
     "/compact",
     "[focus]",
@@ -233,10 +245,26 @@ const COMMANDS: &[(&str, &str, &str)] = &[
      switch one off or on, restart it (/mcp:SERVER:PROMPT runs a prompt)",
   ),
   (
+    "/hooks",
+    "[approve NAME|all]",
+    "hooks: what runs on which event, and approving a project's hooks",
+  ),
+  (
+    "/skills",
+    "",
+    "the skills the model can load, and the custom commands",
+  ),
+  (
     "/instructions",
     "[global|project]",
     "your standing instructions (CHOOK.md): which apply here; with an \
      argument, edit yours or the project's in your editor",
+  ),
+  (
+    "/init",
+    "",
+    "let the model look through the project and propose a CHOOK.md (or \
+     improvements to the one there), shown for your approval",
   ),
   (
     "/folders",
@@ -322,6 +350,7 @@ pub async fn run(
   interactive: bool,
   start: Start,
   update: Option<chook_core::updates::Check>,
+  limits: (Option<usize>, Option<f64>),
 ) -> Result<ExitCode> {
   let has_files = !first.files.is_empty() || !first.paths.is_empty();
   let one_shot = !interactive && (!first.text.trim().is_empty() || has_files);
@@ -329,8 +358,13 @@ pub async fn run(
     start: start.clone(),
     one_shot,
     quiet: opts.quiet,
+    max_rounds: limits.0,
+    max_cost: limits.1,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
+  set_custom(&repl.engine.custom_commands());
+  // The start's hooks draw their lines with the notes, done.
+  let _ = repl.engine.settled().await;
   for f in first.files {
     repl.pending.push(f);
   }
@@ -367,7 +401,14 @@ pub async fn run(
   }
   let code = if one_shot {
     repl.flush_intro();
-    match repl.ask_question(first.trim().to_string()).await {
+    // `chook "/review src"` runs the custom command.
+    let call = match parse_input(first.trim()) {
+      Input::Command(Command::Custom(name, arguments)) => {
+        Some(chook_protocol::CustomCommandCall { name, arguments })
+      }
+      _ => None,
+    };
+    match repl.ask_with(first.trim().to_string(), call).await {
       Asked::Answer => Ok(ExitCode::SUCCESS),
       Asked::Partial | Asked::Nothing => Ok(ExitCode::from(130)),
       Asked::Error(e) => Err(e),
@@ -417,6 +458,12 @@ enum Command {
   Resume(Option<String>),
   Rename(String),
   Retry,
+  /// `/undo`: the files of the last turn that changed some.
+  Undo,
+  /// `/rewind`: a question to go back to before, and what to take back.
+  Rewind,
+  /// `/init`: a `CHOOK.md` proposed by the model.
+  Init,
   /// `/compact [FOCUS]`.
   Compact(Option<String>),
   /// `/context`.
@@ -466,6 +513,12 @@ enum Command {
   Mcp(Option<String>),
   /// `/mcp:SERVER:PROMPT ARGS`: a server's prompt as the next message.
   McpPrompt(String, String, String),
+  /// `/hooks [approve NAME]`.
+  Hooks(Option<String>),
+  /// `/skills`.
+  Skills,
+  /// `/NAME ARGS` of a custom command.
+  Custom(String, String),
   Login(Option<String>),
   Logout(Option<String>),
   Theme(Option<String>),
@@ -590,6 +643,9 @@ fn parse_command(text: &str) -> Input {
       ),
     },
     "/retry" => plain(Command::Retry),
+    "/undo" => plain(Command::Undo),
+    "/rewind" => plain(Command::Rewind),
+    "/init" => plain(Command::Init),
     "/compact" => Input::Command(Command::Compact(arg)),
     "/context" => plain(Command::Context),
     "/usage" => plain(Command::Usage),
@@ -675,6 +731,19 @@ fn parse_command(text: &str) -> Input {
       }
     }
     "/permissions" => plain(Command::Permissions),
+    "/hooks" => match arg.as_deref() {
+      None => Input::Command(Command::Hooks(None)),
+      Some(a) => match a.strip_prefix("approve").map(str::trim) {
+        Some(name) if !name.is_empty() => {
+          Input::Command(Command::Hooks(Some(name.to_string())))
+        }
+        _ => Input::Invalid(
+          "use /hooks, or /hooks approve NAME (or all) for a project's hook"
+            .into(),
+        ),
+      },
+    },
+    "/skills" => plain(Command::Skills),
     "/memory" => Input::Command(Command::Memory(arg)),
     "/documents" => match crate::documents_cmd::parse(arg.as_deref()) {
       Ok(a) => Input::Command(Command::Documents(a)),
@@ -757,8 +826,56 @@ fn parse_command(text: &str) -> Input {
         "usage: /remove-dir NAME (see /folders for the names)".into(),
       ),
     },
+    custom if is_custom(&custom[1..]) => Input::Command(Command::Custom(
+      custom[1..].to_string(),
+      arg.unwrap_or_default(),
+    )),
     _ => Input::Invalid(unknown_command(name)),
   }
+}
+
+/// The custom commands of the session: name, argument hint, description
+/// (see chook_core::custom_commands), for parsing, completion and /help.
+static CUSTOM: std::sync::Mutex<Vec<(String, String, String)>> =
+  std::sync::Mutex::new(Vec::new());
+
+/// Makes the custom commands of `list` known to the input.
+pub(crate) fn set_custom(list: &chook_protocol::CustomCommandList) {
+  *CUSTOM.lock().expect("custom") = list
+    .commands
+    .iter()
+    .map(|c| {
+      (
+        c.name.clone(),
+        c.argument_hint.clone().unwrap_or_default(),
+        c.description.clone().unwrap_or_default(),
+      )
+    })
+    .collect();
+}
+
+fn is_custom(name: &str) -> bool {
+  CUSTOM.lock().expect("custom").iter().any(|c| c.0 == name)
+}
+
+/// The description of a custom command candidate (`/review`), for the
+/// list under the input box.
+pub(crate) fn custom_description(candidate: &str) -> Option<String> {
+  let name = candidate.strip_prefix('/')?;
+  CUSTOM
+    .lock()
+    .expect("custom")
+    .iter()
+    .find(|c| c.0 == name)
+    .map(|c| {
+      let hint = if c.1.is_empty() {
+        String::new()
+      } else {
+        format!("{} · ", c.1)
+      };
+      format!("{hint}{}", c.2)
+    })
+    .filter(|d| !d.is_empty())
 }
 
 fn unknown_command(name: &str) -> String {
@@ -805,12 +922,20 @@ fn complete_input(
     return (pos, Vec::new());
   }
   let Some((name, rest)) = before.split_once(char::is_whitespace) else {
-    let names = COMMANDS
+    let mut names: Vec<String> = COMMANDS
       .iter()
       .map(|c| c.0)
       .filter(|c| c.starts_with(before))
       .map(str::to_string)
       .collect();
+    let custom: Vec<String> = CUSTOM
+      .lock()
+      .expect("custom")
+      .iter()
+      .map(|c| format!("/{}", c.0))
+      .filter(|c| c.starts_with(before) && !names.contains(c))
+      .collect();
+    names.extend(custom);
     return (0, names);
   };
   let word = rest.trim_start();
@@ -900,6 +1025,74 @@ fn print_error(e: &anyhow::Error) {
 fn print_error_text(text: &str) {
   let label = ui::paint(RED, "error:", stderr_colors());
   ui::eprint_text(&format!("{label} {text}"));
+}
+
+/// `2 files: src/a.rs, src/b.rs` or `no file changes`, for the list of
+/// `/rewind`.
+fn checkpoint_files_label(t: &p::CheckpointTurn) -> String {
+  let mut parts = Vec::new();
+  if !t.files.is_empty() {
+    let names: Vec<&str> =
+      t.files.iter().take(3).map(|f| f.path.as_str()).collect();
+    let more = t.files.len().saturating_sub(3);
+    parts.push(format!(
+      "{} {}: {}{}",
+      t.files.len(),
+      if t.files.len() == 1 { "file" } else { "files" },
+      names.join(", "),
+      if more > 0 {
+        format!(" and {more} more")
+      } else {
+        String::new()
+      }
+    ));
+  }
+  if !t.merges.is_empty() {
+    parts.push(format!(
+      "merged {}",
+      t.merges
+        .iter()
+        .map(|m| m.helper.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+    ));
+  }
+  if parts.is_empty() {
+    "no file changes".to_string()
+  } else {
+    parts.join(" · ")
+  }
+}
+
+/// What a rewind does to each file, one line each.
+fn rewind_lines(r: &p::Rewound) -> Vec<String> {
+  let mut out = Vec::new();
+  for f in &r.files {
+    let action = match f.action {
+      p::RewindAction::Restore => "restore",
+      p::RewindAction::Recreate => "bring back",
+      p::RewindAction::Remove => "remove",
+      p::RewindAction::RemoveFolder => "remove the folder",
+      p::RewindAction::RecreateFolder => "bring back the folder",
+      p::RewindAction::Nothing => continue,
+    };
+    let line = match (f.outcome, &f.detail) {
+      (p::RewindOutcome::Done, _) => format!("  {action} {}", f.path),
+      (_, Some(why)) => format!("  {action} {} — {why}", f.path),
+      (_, None) => format!("  {action} {}", f.path),
+    };
+    out.push(line);
+  }
+  if out.is_empty() {
+    out.push("  (no files to put back)".to_string());
+  }
+  out
+}
+
+fn print_notices(lines: &[p::NoticeLine]) {
+  for n in lines {
+    print_notice(n.kind, &n.text);
+  }
 }
 
 /// Prints the lines a command returned, each in its kind's style.
@@ -1299,6 +1492,7 @@ impl Repl {
           retry: false,
           max_rounds: 0,
           error: Some("the session ended".into()),
+          limit: None,
         };
       };
       if let Event::TurnFinished(summary) = event {
@@ -1514,6 +1708,25 @@ impl Repl {
         }
         Ok(())
       }
+      Event::CheckpointRecorded { files, .. } => {
+        let n = files.len();
+        note(format!(
+          "chook kept what {} {} before; /undo puts {} back",
+          if n == 1 {
+            "the file".to_string()
+          } else {
+            format!("the {n} files")
+          },
+          if n == 1 { "was" } else { "were" },
+          if n == 1 { "it" } else { "them" }
+        ));
+        Ok(())
+      }
+      // `/rewind` prints what it did itself.
+      Event::Rewound(_) => Ok(()),
+      // A page web_fetch indexed: its own line says so.
+      Event::DocumentIndexed { document } if document.url.is_some() => Ok(()),
+      Event::WebFetched { .. } | Event::WebSearched { .. } => Ok(()),
       Event::DocumentIndexed { document } => {
         let (title, detail) = crate::documents_cmd::indexed_lines(&document);
         let task = self
@@ -1628,7 +1841,8 @@ impl Repl {
       | Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
-      | Event::McpServer(_) => Ok(()),
+      | Event::McpServer(_)
+      | Event::HookFinished { .. } => Ok(()),
       Event::HelperQuestion { name, question, .. } => {
         let options = if question.options.is_empty() {
           String::new()
@@ -1717,6 +1931,15 @@ impl Repl {
   /// Asks a new question and draws the answer. Without an answer, the
   /// question comes back to the next input line.
   async fn ask_question(&mut self, text: String) -> Asked {
+    self.ask_with(text, None).await
+  }
+
+  /// Asks `text`, or the custom command `call` (then `text` is not used).
+  async fn ask_with(
+    &mut self,
+    text: String,
+    call: Option<chook_protocol::CustomCommandCall>,
+  ) -> Asked {
     let mut files = self.pending.take();
     for word in crate::attachments::at_words(&text) {
       let cwd = std::env::current_dir().unwrap_or_default();
@@ -1764,11 +1987,21 @@ impl Repl {
       }
       files.retain(|a| !a.is_image());
     }
-    if text.trim().is_empty() && files.is_empty() {
+    if text.trim().is_empty() && files.is_empty() && call.is_none() {
       return Asked::Nothing;
     }
     let sent = files.clone();
-    self.engine.send_with(text, files);
+    match call {
+      Some(call) => {
+        if let Err(e) = self.engine.send_command(call, files) {
+          self.pending.restore(sent);
+          return Asked::Error(e);
+        }
+      }
+      None => {
+        self.engine.send_with(text, files);
+      }
+    }
     let s = self.follow_turn().await;
     self.footer(&s);
     if let Some(back) = s.returned.clone() {
@@ -1817,6 +2050,296 @@ impl Repl {
       note("stopped before the answer began; the question was not kept");
     }
     asked
+  }
+
+  /// `/init`: the model proposes the project's instruction file; the
+  /// change is asked about like any other.
+  async fn init(&mut self) {
+    self.engine.init_instructions();
+    let s = self.follow_turn().await;
+    self.footer(&s);
+    match s.outcome {
+      TurnOutcome::Error => {
+        print_error_text(s.error.as_deref().unwrap_or("the request failed"))
+      }
+      TurnOutcome::Stopped | TurnOutcome::Quit => {
+        note("stopped; nothing more is written")
+      }
+      _ => {}
+    }
+  }
+
+  /// `/undo`: puts back what the last turn that changed files changed.
+  async fn undo(&mut self) {
+    let list = match self.engine.checkpoints().await {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
+    };
+    if let Some(why) = &list.unavailable {
+      return warn(format!("file changes cannot be undone: {why}"));
+    }
+    let Some(last) = list
+      .turns
+      .iter()
+      .rev()
+      .find(|t| !t.files.is_empty() || !t.merges.is_empty())
+    else {
+      return note("no file changes to undo in this conversation");
+    };
+    let what = format!("question {} ({})", last.number, last.question);
+    self
+      .rewind_to(last.turn, p::RewindScope::Files, &what)
+      .await;
+  }
+
+  /// `/rewind`: a list of the questions; then what to take back.
+  async fn rewind(&mut self) {
+    let list = match self.engine.checkpoints().await {
+      Ok(list) => list,
+      Err(e) => return print_error(&e),
+    };
+    if list.turns.is_empty() {
+      return note("nothing to rewind: the conversation has no questions yet");
+    }
+    let Some(turn) = self.pick_turn(&list) else {
+      return note("nothing rewound");
+    };
+    let Some(chosen) = list.turns.iter().find(|t| t.turn == turn) else {
+      return;
+    };
+    let changed = list.unavailable.is_none()
+      && list
+        .turns
+        .iter()
+        .filter(|t| t.turn >= turn)
+        .any(|t| !t.files.is_empty() || !t.merges.is_empty());
+    let scope = if changed {
+      match self.pick_scope() {
+        Some(scope) => scope,
+        None => return note("nothing rewound"),
+      }
+    } else {
+      if let Some(why) = &list.unavailable {
+        note(format!("file changes cannot be undone here: {why}"));
+      } else {
+        note("these turns changed no files; only the conversation goes back");
+      }
+      p::RewindScope::Conversation
+    };
+    let what = format!("question {} ({})", chosen.number, chosen.question);
+    self.rewind_to(turn, scope, &what).await;
+  }
+
+  /// Picks the question to go back to before: a list in the chat, a
+  /// number elsewhere.
+  fn pick_turn(&mut self, list: &p::CheckpointList) -> Option<u64> {
+    let items: Vec<Item> = list
+      .turns
+      .iter()
+      .rev()
+      .map(|t| {
+        let files = checkpoint_files_label(t);
+        Item::new(&format!("#{} {}", t.number, t.question), &files)
+          .with_id(&t.turn.to_string())
+      })
+      .collect();
+    let mut picker =
+      Picker::new("Rewind to before a question", "by question", None);
+    picker.label =
+      Some("↑↓ choose · Enter go on (asks first) · Esc cancel".to_string());
+    picker.set_items(items);
+    let mut load = || None;
+    match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+      Some(Ok(id)) => id.and_then(|id| id.parse().ok()),
+      Some(Err(e)) => {
+        print_error(&e.into());
+        None
+      }
+      None => {
+        for t in &list.turns {
+          note(format!(
+            "{}. {} ({})",
+            t.number,
+            t.question,
+            checkpoint_files_label(t)
+          ));
+        }
+        let answer =
+          crate::approval::chat_line("rewind to before question number: ")
+            .ok()??;
+        let n: u32 = answer.trim().parse().ok()?;
+        list.turns.iter().find(|t| t.number == n).map(|t| t.turn)
+      }
+    }
+  }
+
+  /// Files, conversation or both.
+  fn pick_scope(&mut self) -> Option<p::RewindScope> {
+    let choices = [
+      (
+        "files and conversation",
+        "put the files back and go back to before the question",
+        p::RewindScope::Both,
+      ),
+      (
+        "files only",
+        "put the files back; the conversation stays",
+        p::RewindScope::Files,
+      ),
+      (
+        "conversation only",
+        "go back to before the question; the files stay as they are",
+        p::RewindScope::Conversation,
+      ),
+    ];
+    let mut picker = Picker::new("What to take back", "", None);
+    picker.set_items(
+      choices
+        .iter()
+        .map(|(name, about, _)| Item::new(name, about))
+        .collect(),
+    );
+    let mut load = || None;
+    let name =
+      match self.with_tui(|tui, hooks| tui.pick(picker, &mut load, hooks)) {
+        Some(Ok(name)) => name?,
+        Some(Err(e)) => {
+          print_error(&e.into());
+          return None;
+        }
+        None => {
+          let answer = crate::approval::chat_line(
+            "take back [b]oth, [f]iles only or [c]onversation only? ",
+          )
+          .ok()??;
+          match answer.trim() {
+            "b" | "both" => choices[0].0.to_string(),
+            "f" | "files" => choices[1].0.to_string(),
+            "c" | "conversation" => choices[2].0.to_string(),
+            _ => return None,
+          }
+        }
+      };
+    choices.iter().find(|c| c.0 == name).map(|c| c.2)
+  }
+
+  /// Shows what rewinding to before `turn` does, asks, and does it.
+  async fn rewind_to(&mut self, turn: u64, scope: p::RewindScope, what: &str) {
+    let ask = |conflicts| p::RewindParams {
+      turn,
+      scope,
+      conflicts,
+      dry_run: false,
+    };
+    let mut conflicts = p::RewindConflicts::Stop;
+    if scope != p::RewindScope::Conversation {
+      let dry = p::RewindParams {
+        dry_run: true,
+        ..ask(p::RewindConflicts::Stop)
+      };
+      let plan = match self.engine.rewind(dry).await {
+        Ok(plan) => plan,
+        Err(e) => return print_error(&e),
+      };
+      for line in rewind_lines(&plan) {
+        note(line);
+      }
+      print_notices(&plan.notices);
+      let doing = plan
+        .files
+        .iter()
+        .filter(|f| f.action != p::RewindAction::Nothing)
+        .count();
+      if doing == 0 && scope == p::RewindScope::Files {
+        return note("the files already are as they were; nothing to do");
+      }
+      if plan.conflicts > 0 {
+        let n = plan.conflicts;
+        let question = format!(
+          "{}{} changed by something else since chook changed {}: \
+           [o]verwrite {} too, [s]kip {}, or [n]o? ",
+          margin(),
+          if n == 1 {
+            "1 file was".to_string()
+          } else {
+            format!("{n} files were")
+          },
+          if n == 1 { "it" } else { "them" },
+          if n == 1 { "it" } else { "them" },
+          if n == 1 { "it" } else { "them" },
+        );
+        let answer =
+          tokio::task::block_in_place(|| crate::approval::chat_line(&question));
+        conflicts = match answer.ok().flatten().as_deref().map(str::trim) {
+          Some("o" | "overwrite") => p::RewindConflicts::Overwrite,
+          Some("s" | "skip") => p::RewindConflicts::Skip,
+          _ => return note("nothing rewound"),
+        };
+      }
+    }
+    if conflicts == p::RewindConflicts::Stop {
+      let question = format!(
+        "{}{} to before {what}?",
+        margin(),
+        match scope {
+          p::RewindScope::Files => "put the files back as they were",
+          p::RewindScope::Conversation => "take the conversation back",
+          p::RewindScope::Both => "put the files and the conversation back",
+        }
+      );
+      let yes = tokio::task::block_in_place(|| {
+        crate::approval::chat_confirm(&question, false)
+      })
+      .unwrap_or(false);
+      if !yes {
+        return note("nothing rewound");
+      }
+    }
+    let done = match self.engine.rewind(ask(conflicts)).await {
+      Ok(done) => done,
+      Err(e) => return print_error(&e),
+    };
+    let restored = done
+      .files
+      .iter()
+      .filter(|f| {
+        f.outcome == p::RewindOutcome::Done
+          && f.action != p::RewindAction::Nothing
+      })
+      .count();
+    for f in done
+      .files
+      .iter()
+      .filter(|f| f.outcome == p::RewindOutcome::Failed)
+    {
+      warn(format!(
+        "{}: not put back: {}",
+        f.path,
+        f.detail.as_deref().unwrap_or("failed")
+      ));
+    }
+    if scope != p::RewindScope::Conversation && done.applied {
+      note(format!(
+        "put back {}",
+        if restored == 1 {
+          "1 file".to_string()
+        } else {
+          format!("{restored} files")
+        }
+      ));
+    }
+    if done.conversation {
+      note(format!(
+        "the conversation is back to before {what}; its text is in the box \
+         to edit and send again"
+      ));
+      if let Some(q) = done.question {
+        self.prefill = q;
+      }
+    }
+    if !done.applied {
+      print_notices(&done.notices);
+    }
   }
 
   /// `/retry`: drops the last answer and asks again.
@@ -2006,6 +2529,17 @@ impl Repl {
       Input::Command(Command::McpPrompt(server, prompt, args)) => {
         if let Some(text) = self.mcp_prompt(&server, &prompt, &args) {
           return Box::pin(self.handle(Input::Text(text))).await;
+        }
+      }
+      Input::Command(Command::Custom(name, arguments)) => {
+        let call = chook_protocol::CustomCommandCall { name, arguments };
+        match self.ask_with(String::new(), Some(call)).await {
+          Asked::Answer => self.mascot(true),
+          Asked::Error(e) => {
+            print_error(&e);
+            self.mascot(false);
+          }
+          Asked::Partial | Asked::Nothing => {}
         }
       }
       Input::Command(command) => self.command(command).await,
@@ -2307,6 +2841,9 @@ impl Repl {
         Err(e) => print_error(&e),
       },
       Command::Retry => self.retry().await,
+      Command::Undo => self.undo().await,
+      Command::Rewind => self.rewind().await,
+      Command::Init => self.init().await,
       Command::Compact(focus) => self.compact(focus).await,
       Command::Context => self.context().await,
       Command::Usage => {
@@ -2361,7 +2898,9 @@ impl Repl {
       Command::Documents(arg) => self.documents(arg),
       Command::Instructions(arg) => self.instructions(arg).await,
       Command::Mcp(name) => self.mcp(name),
-      Command::McpPrompt(..) => {}
+      Command::McpPrompt(..) | Command::Custom(..) => {}
+      Command::Hooks(approve) => self.hooks(approve),
+      Command::Skills => self.skills(),
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
@@ -2393,6 +2932,130 @@ impl Repl {
         self.change_folders(FolderChange::Remove(name)).await
       }
       Command::Exit => {}
+    }
+  }
+
+  /// `/hooks`: the hooks and their state; `/hooks approve NAME` approves
+  /// a project's hook.
+  fn hooks(&mut self, approve: Option<String>) {
+    if let Some(name) = approve {
+      let list = self.engine.hooks_list();
+      let wanted: Vec<&chook_protocol::HookInfo> = list
+        .hooks
+        .iter()
+        .filter(|h| h.origin == "project" && !h.approved)
+        .filter(|h| name == "all" || h.name == name)
+        .collect();
+      for h in &wanted {
+        note(format!("{} ({}):", h.name, h.source));
+        for line in h.approval.as_deref().unwrap_or("").lines() {
+          note(format!("  {line}"));
+        }
+      }
+      if !wanted.is_empty() {
+        let question = format!(
+          "{}approve {} for this project?",
+          margin(),
+          if wanted.len() == 1 { "it" } else { "them" }
+        );
+        let yes = tokio::task::block_in_place(|| {
+          crate::approval::chat_confirm(&question, false)
+        })
+        .unwrap_or(false);
+        if !yes {
+          note("nothing approved");
+          return;
+        }
+      }
+      match self.engine.hooks_approve(&name) {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      }
+      return;
+    }
+    let list = self.engine.hooks_list();
+    for p in &list.problems {
+      warn(p);
+    }
+    if list.hooks.is_empty() {
+      note(
+        list
+          .unavailable
+          .unwrap_or_else(|| "no hooks are configured".into()),
+      );
+      return;
+    }
+    if let Some(why) = &list.unavailable {
+      warn(format!("hooks do not run in this session: {why}"));
+    }
+    for h in &list.hooks {
+      let state = match h.state {
+        chook_protocol::HookState::Ready => "ready",
+        chook_protocol::HookState::NeedsApproval => {
+          "waits for approval (/hooks approve NAME)"
+        }
+        chook_protocol::HookState::Off => "off",
+      };
+      let matcher = h
+        .matcher
+        .as_deref()
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+      ui::print_text(
+        &format!(
+          "  {} · {}{matcher} · {} · {state}\n    {}",
+          h.name, h.event, h.origin, h.run
+        ),
+        "    ",
+      );
+    }
+  }
+
+  /// `/skills`: the skills and the custom commands of the session.
+  fn skills(&mut self) {
+    let list = self.engine.custom_commands();
+    set_custom(&list);
+    for p in &list.problems {
+      warn(p);
+    }
+    if list.skills.is_empty() && list.commands.is_empty() {
+      note(
+        "no skills and no custom commands; see docs/custom-commands.md for \
+         where to put them",
+      );
+      return;
+    }
+    for s in &list.skills {
+      ui::print_text(
+        &format!("  skill {} ({}): {}", s.name, s.origin, s.description),
+        "    ",
+      );
+    }
+    for c in &list.commands {
+      let mut extra = Vec::new();
+      if !c.allowed_tools.is_empty() {
+        extra.push(format!("tools {}", c.allowed_tools.join(", ")));
+      }
+      if let Some(m) = &c.model {
+        extra.push(format!("model {m}"));
+      }
+      if let Some(e) = c.effort {
+        extra.push(format!("effort {}", effort_name(e)));
+      }
+      let extra = if extra.is_empty() {
+        String::new()
+      } else {
+        format!(" [{}]", extra.join(" · "))
+      };
+      ui::print_text(
+        &format!(
+          "  /{} ({}): {}{extra}",
+          c.name,
+          c.origin,
+          c.description.as_deref().unwrap_or("")
+        ),
+        "    ",
+      );
     }
   }
 
@@ -2667,8 +3330,8 @@ impl Repl {
             if row.narrower == 1 { "" } else { "s" }
           ));
         }
-        if row.class == Class::Net {
-          about.push_str(" · reserved");
+        if row.class == Class::Web {
+          about.push_str(" · new sites; web:search for searching");
         }
         items.push(Item::new(row.class.name(), &about));
       }
@@ -4303,6 +4966,13 @@ fn context_report(r: &chook_protocol::ContextReport) -> String {
   out
 }
 
+fn effort_name(e: chook_protocol::Effort) -> String {
+  serde_json::to_value(e)
+    .ok()
+    .and_then(|v| v.as_str().map(String::from))
+    .unwrap_or_default()
+}
+
 fn print_help() {
   let colors = stdout_colors();
   let (on, off) = if colors {
@@ -4315,6 +4985,15 @@ fn print_help() {
     // A long usage keeps a space before its text.
     let usage = format!("{name} {args} ");
     ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
+  }
+  let custom = CUSTOM.lock().expect("custom").clone();
+  if !custom.is_empty() {
+    println!();
+    println!("  Custom commands (Markdown files; see /skills):");
+    for (name, hint, what) in custom {
+      let usage = format!("/{name} {hint} ");
+      ui::print_text(&format!("  {on}{usage:<20}{off}{what}"), &hang);
+    }
   }
   println!();
   for (key, what) in KEYS {
@@ -4417,6 +5096,9 @@ mod tests {
     );
     assert_eq!(parse_input("/clear"), cmd(Command::Clear));
     assert_eq!(parse_input("/retry"), cmd(Command::Retry));
+    assert_eq!(parse_input("/undo"), cmd(Command::Undo));
+    assert_eq!(parse_input("/rewind"), cmd(Command::Rewind));
+    assert_eq!(parse_input("/init"), cmd(Command::Init));
     assert_eq!(parse_input("/usage"), cmd(Command::Usage));
     assert_eq!(parse_input("/save"), cmd(Command::Save(None)));
     assert_eq!(
@@ -4582,6 +5264,45 @@ mod tests {
   }
 
   #[test]
+  fn custom_commands_parse_complete_and_describe() {
+    let list = chook_protocol::CustomCommandList {
+      commands: vec![chook_protocol::CustomCommandInfo {
+        name: "zz-review".into(),
+        description: Some("Review a file".into()),
+        argument_hint: Some("FILE".into()),
+        origin: "project".into(),
+        path: "/p/.chook/commands/zz-review.md".into(),
+        allowed_tools: Vec::new(),
+        model: None,
+        effort: None,
+      }],
+      ..Default::default()
+    };
+    set_custom(&list);
+    assert_eq!(
+      parse_input("/zz-review src/a.rs  tests"),
+      cmd(Command::Custom(
+        "zz-review".into(),
+        "src/a.rs  tests".into()
+      ))
+    );
+    assert_eq!(
+      parse_input("/zz-review"),
+      cmd(Command::Custom("zz-review".into(), String::new()))
+    );
+    // Built-in commands win; unknown ones stay errors.
+    assert_eq!(parse_input("/help"), cmd(Command::Help));
+    assert!(matches!(parse_input("/zz-other"), Input::Invalid(_)));
+    let (start, found) = complete_input("/zz", 3, Vec::new);
+    assert_eq!((start, found), (0, vec!["/zz-review".to_string()]));
+    assert_eq!(
+      custom_description("/zz-review").as_deref(),
+      Some("FILE · Review a file")
+    );
+    assert_eq!(custom_description("/help"), None);
+  }
+
+  #[test]
   fn completes_commands() {
     let (start, found) = complete_input("/mo", 3, || panic!("not needed"));
     assert_eq!(start, 0);
@@ -4624,7 +5345,21 @@ mod tests {
     let (_, found) = complete_input("/ef", 3, Vec::new);
     assert!(found.is_empty());
     let (_, found) = complete_input("/re", 3, Vec::new);
-    assert_eq!(found, ["/resume", "/rename", "/retry", "/remove-dir"]);
+    assert_eq!(
+      found,
+      ["/resume", "/rename", "/retry", "/rewind", "/remove-dir"]
+    );
+  }
+
+  #[test]
+  fn custom_commands_cannot_take_a_built_in_name() {
+    for (name, _, _) in COMMANDS {
+      let name = name.trim_start_matches('/');
+      assert!(
+        chook_core::custom_commands::RESERVED.contains(&name),
+        "/{name} is not reserved for custom commands"
+      );
+    }
   }
 
   #[test]

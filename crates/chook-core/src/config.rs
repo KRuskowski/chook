@@ -215,6 +215,41 @@ impl PermissionsConfig {
 }
 
 /// `[sandbox]`: the kernel lock and what it lets through.
+/// `[web]`: web lookup (see docs/web.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+  /// `web_fetch` (and `web_search`, if there is a search) in sessions
+  /// with tools (default true).
+  pub enabled: Option<bool>,
+  /// Where searches go: `"provider"` (the provider's own search, where it
+  /// has one), `"searxng"`, `"brave"`, `"tavily"` or `"off"`. Unset: the
+  /// provider's own where it has one, else none.
+  pub search: Option<String>,
+  /// The SearXNG instance, for `search = "searxng"`.
+  pub searxng_url: Option<String>,
+  /// The search service's API key (Brave, Tavily), as for providers.
+  pub key: Option<String>,
+  pub key_env: Option<String>,
+  pub key_file: Option<String>,
+  pub key_cmd: Option<String>,
+  /// Fetch addresses on this computer and in private networks too
+  /// (default false).
+  pub allow_private: Option<bool>,
+}
+
+impl WebConfig {
+  pub fn key_source(&self) -> KeySource {
+    KeySource {
+      key: self.key.clone(),
+      key_env: self.key_env.clone(),
+      key_file: self.key_file.clone(),
+      key_cmd: self.key_cmd.clone(),
+      stored: None,
+    }
+  }
+}
+
 /// `[updates]`: the daily look for a newer release (see docs/updates.md).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,6 +348,17 @@ pub struct HelpersConfig {
   pub orchestrate: Option<bool>,
 }
 
+/// `[checkpoints]`: what chook keeps of the files before it changes them,
+/// so that `/undo` and `/rewind` can put them back (see docs/agent.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointsConfig {
+  /// Keep the files' earlier states (default true).
+  pub enabled: Option<bool>,
+  /// Most megabytes (MiB) kept per conversation (default 256).
+  pub max_mb: Option<u64>,
+}
+
 /// `[context]`: how chook keeps a long conversation inside the model's
 /// context window (see docs/context.md).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -393,6 +439,21 @@ pub struct RunConfig {
   pub protect_git: Option<bool>,
 }
 
+/// `[custom_commands]` of the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomCommandsConfig {
+  /// Custom commands and skills at all (default true).
+  pub enabled: Option<bool>,
+  /// Read Claude Code's `.claude/commands/` and `.claude/skills/` in
+  /// projects too (default true).
+  pub claude: Option<bool>,
+  /// Read `~/.claude/commands/` and `~/.claude/skills/` (default false).
+  pub claude_user: Option<bool>,
+  /// Offer skills to the model (default true).
+  pub skills: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -439,8 +500,20 @@ pub struct FileConfig {
   pub helpers: Option<HelpersConfig>,
   pub updates: Option<UpdatesConfig>,
   pub context: Option<ContextConfig>,
+  pub checkpoints: Option<CheckpointsConfig>,
   /// `[mcp]`: MCP servers (see docs/mcp.md).
   pub mcp: Option<crate::mcp::config::McpConfig>,
+  pub web: Option<WebConfig>,
+  /// `[[hooks]]`: commands run when something happens in a session (see
+  /// docs/hooks.md), checked by [`crate::hooks::parse_list`].
+  #[serde(default)]
+  pub hooks: Vec<toml::Value>,
+  /// Read the hooks of projects (`.chook/config.toml`) at all; each still
+  /// needs approving (default true).
+  pub project_hooks: Option<bool>,
+  /// `[custom_commands]`: custom slash commands and skills (see
+  /// docs/custom-commands.md).
+  pub custom_commands: Option<CustomCommandsConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -667,6 +740,9 @@ pub fn parse_file_config(text: &str) -> Result<FileConfig> {
   let mut file: FileConfig =
     toml::from_str(text).map_err(|e| anyhow!(describe_toml_error(text, &e)))?;
   validate(text, &file)?;
+  if !file.hooks.is_empty() {
+    crate::hooks::parse_list(text, Path::new(""), crate::hooks::Origin::User)?;
+  }
   file.text = Some(text.into());
   Ok(file)
 }
@@ -1378,8 +1454,10 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # asks), "auto-edit" (the default: changes inside the folder apply without
 # asking, helper agents ask) or "yolo" (nothing asks). Shift+Tab in the
 # chat switches it. Rules win over the mode: "<class>" or "<class>:<glob>"
-# with the classes read, write, edit, spawn, merge, exec, memory and net
-# ("memory:write" is saving, changing and forgetting memories). Globs
+# with the classes read, write, edit, delete, spawn, merge, run, exec,
+# memory, mcp and web ("memory:write" is saving, changing and forgetting
+# memories; "delete" asks in auto-edit too; "web" takes a domain, such as
+# "web:docs.rs", or "web:search"). Globs
 # are relative to the folder, or absolute ("~/notes/**"). A deny always
 # wins, then ask, then allow. A project can add rules of its own in
 # .chook/config.toml, but only deny and ask: it can never loosen these.
@@ -1481,6 +1559,53 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # elide_after = 4
 # auto_recall = true
 # compact_model = "claude-haiku-5-5"
+
+# What chook keeps of the files before it changes them, for /undo and
+# /rewind (docs/agent.md): on, and at most 256 MB per conversation.
+#
+# [checkpoints]
+# enabled = true
+# max_mb = 256
+
+# The web (docs/web.md): web_fetch reads a page, cut down to its content;
+# each new site asks first (rules: "web:docs.rs", "web:*.github.com").
+# web_search goes to: "provider" (Claude's own search; the default for a
+# Claude provider), "searxng" (with searxng_url), "brave" or "tavily"
+# (with an API key: key_env, key_file or key_cmd), or "off". Addresses
+# and queries leave this computer. Addresses on this computer and in
+# private networks are never fetched unless allow_private = true.
+#
+# [web]
+# enabled = true
+# search = "searxng"
+# searxng_url = "http://localhost:8888"
+# key_env = "BRAVE_API_KEY"
+# allow_private = false
+
+# Hooks (docs/hooks.md): commands of yours that run when something
+# happens: PreToolUse (may refuse a call), PostToolUse (after a call: a
+# formatter, the tests), UserPromptSubmit and SessionStart (may add
+# context), Stop, HelperStart, HelperStop. They run in the commands'
+# sandbox; {path} is the file of the call. A project's hooks (in its
+# .chook/config.toml) run only once approved with /hooks;
+# `project_hooks = false` at the top of this file ignores them.
+#
+# [[hooks]]
+# event = "PostToolUse"
+# match = "write|edit:**/*.rs"
+# run = "rustfmt {path}"
+# timeout = 60
+
+# Custom commands and skills (docs/custom-commands.md): Markdown files in
+# commands/ and skills/ next to this file, and in a project's
+# .chook/commands/ and .chook/skills/. claude reads a project's
+# .claude/commands/ and .claude/skills/ too, claude_user ~/.claude/'s.
+#
+# [custom_commands]
+# enabled = true
+# claude = true
+# claude_user = false
+# skills = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -1774,6 +1899,11 @@ mod tests {
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
     assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
+    assert_eq!(cfg.hooks.len(), 1);
+    assert_eq!(
+      cfg.custom_commands.as_ref().unwrap().claude_user,
+      Some(false)
+    );
     let sub = cfg.subagents();
     assert_eq!(sub.timeout, std::time::Duration::from_secs(15 * 60));
     assert_eq!(sub.workspaces_dir, Some(expand_tilde("~/chook-workspaces")));
@@ -2445,7 +2575,7 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, spawn, merge, run, exec, memory, mcp, net"
+       edit, delete, spawn, merge, run, exec, memory, mcp, web"
     );
     let e = err("[memory]\nbudget = 0\n");
     assert!(

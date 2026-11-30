@@ -10,7 +10,7 @@
 chook serve --stdio [options]
 ```
 
-The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-P/--project NAME`, `--add-dir DIR`, `--add-dir-read-only DIR`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
+The options are the session options of the command line: `-p/--provider`, `-m/--model`, `--url`, `-s/--system`, `-e/--effort`, `--reasoning`, `-t/--temperature`, `--max-tokens`, `-c/--continue`, `-r/--resume ID`, `--chat`, `--mode`, `--root`, `-P/--project NAME`, `--add-dir DIR`, `--add-dir-read-only DIR`, `-y/--yes`, `--allow/--ask/--deny RULE`, `--allow-secrets`, `--no-lockdown`, `--no-memory`, `--no-hooks`. Keys and the config file are found as for `chook` itself (`CHOOK_API_KEY`, `CHOOK_CONFIG`, the keyring).
 
 Like agent mode in the terminal, the server loads the config and the key, starts the helper supervisor and locks itself into the project folder with Landlock (Linux) before it reads anything. So the engine process can read and write the project, chook's data folder and nothing else; it cannot start programs (the model's commands go to the runner it started before the lock, see [commands.md](commands.md)), and with `network = "provider"` it can only reach the provider. A GUI that talks to it can run unconfined (it needs the GPU and the display) without giving the file tools any more reach.
 
@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*` methods and the `instructions/*` methods are answered at once, also during a turn.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
 
 ## Methods
 
@@ -49,7 +49,9 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)) |
 | `session/compact` | `{focus?}` | `Compacted`: compacts the conversation now (`/compact`); waits for a running turn; error `-32000` "nothing to compact yet" when there is nothing to summarize or cut down |
 | `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
-| `turn/send` | `{text, attachments?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some |
+| `session/checkpoints` | none | `CheckpointList`: every question of the conversation with the files its turn changed (see [Checkpoints](#checkpoints)) |
+| `session/rewind` | `{turn, scope?, conflicts?, dry_run?}` | `Rewound`: puts the files back as they were before a question and/or takes the conversation back to before it; waits for a running turn |
+| `turn/send` | `{text, attachments?, command?}` | `{queued}`; the turn runs in the background, its events end with `turn_finished`. `attachments` are files for the model (see [Attachments](#attachments)); `text` may be empty when there are some. `command` `{name, arguments}` sends a custom command instead of `text` (see [Custom commands and skills](#custom-commands-and-skills)); an unknown one fails with `-32000` |
 | `turn/retry` | none | `{queued}`: drops the last answer and asks the last question again |
 | `turn/cancel` | none | `{}`: stops what the running turn waits for (see below) |
 | `approval/answer` | `{id, decision, reason?}` | `{}`; error `-32000` for an id nobody waits for |
@@ -91,6 +93,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/list` | none | `InstructionsList`: the instruction files (`CHOOK.md`) that apply to the session (see [Instruction files](#instruction-files)) |
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
+| `instructions/init` | none | `{queued}`: a turn in which the model proposes the project's `CHOOK.md` (or improvements to it), always shown for approval (`/init`) |
 | `documents/list` | none | `DocumentList`: the indexed documents the session can search: the conversation's, the project's, global ones (see [Documents](#documents)) |
 | `documents/keep` | `{document, to?}` | `{document: DocumentInfo}`: keeps a document for `project` (the default) or `global`, or gives it back to the `conversation` |
 | `documents/forget` | `{document}` | `{document: DocumentInfo}`: deletes a document with its index (ask the user first); `document` is how it was |
@@ -104,6 +107,10 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `commands/list` | none | `CommandList`: the model's commands of this session, running ones first (see [Commands](#commands)) |
 | `commands/output` | `{id, since?}` | `CommandOutput`: what command `id` printed from byte `since` (default 0) |
 | `commands/stop` | `{id}` | `{}`: stops a running command and everything it started |
+| `hooks/list` | none | `HookList`: the session's hooks with their state (see [Hooks](#hooks)) |
+| `hooks/approve` | `{name}` | Changed; the user approves a project's hook (`all`: every one waiting) for this project. Only on the user's word, after showing its `approval` |
+| `custom_commands/list` | none | `CustomCommandList`: the custom commands and skills (see [Custom commands and skills](#custom-commands-and-skills)) |
+| `custom_commands/expand` | `{name, arguments?}` | `CustomCommandText`: the command's text with its arguments filled in, and what it sets for its turn |
 
 `name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
 
@@ -218,14 +225,29 @@ The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-par
 
 A large text file or PDF attached to a question is indexed instead of sent whole ([documents.md](documents.md)): the attachment in `user_message` and in the history carries `document`, and the model searches it with the `search_document` and `read_document` tools, whose lines come as `tool_started`/`tool_finished` like any call (`search_document "failed logons"` → `5 passages: p. 66, p. 67`). While it is indexed, `document_indexing` events report the progress (`stage` `reading`, `chunking`, `vectors`, `indexing`; `done` of `total`), and `document_indexed` follows once it is searchable, before the `user_message`. `capabilities.documents` says the session indexes files (it has the file tools); without, large files are cut as before and the methods fail with `-32000`.
 
-`DocumentInfo` ([document-result.json](protocol/document-result.json)) is `{id, name, format, size, pages?, lines?, chunks, text_tokens, headings, scope, scope_label?, vectors, added, in_conversation}`: `format` is `pdf`, `markdown`, `code` or `text`; `chunks` the passages it was cut into; `text_tokens` about what the whole text would cost; `scope` where it is kept: `conversation` (deleted with it), `project` (`scope_label` names the project) or `global`; `vectors` that meaning search is ready for it (until then search matches words); `added` RFC 3339. `DocumentList` is `{documents, enabled, off?, meaning}`: this conversation's first, then the project's and global ones, newest first within each; `meaning` that the local model is loaded. `document` in the params is a document's id or name. The methods act as the user, never wait for a turn, and need no approval.
+`DocumentInfo` ([document-result.json](protocol/document-result.json)) is `{id, name, format, size, pages?, lines?, chunks, text_tokens, headings, scope, scope_label?, vectors, added, in_conversation, url?}`: `format` is `pdf`, `markdown`, `code` or `text`; `chunks` the passages it was cut into; `text_tokens` about what the whole text would cost; `scope` where it is kept: `conversation` (deleted with it), `project` (`scope_label` names the project) or `global`; `vectors` that meaning search is ready for it (until then search matches words); `added` RFC 3339. `DocumentList` is `{documents, enabled, off?, meaning}`: this conversation's first, then the project's and global ones, newest first within each; `meaning` that the local model is loaded. `document` in the params is a document's id or name. The methods act as the user, never wait for a turn, and need no approval.
 
 ```text
 > {"jsonrpc":"2.0","id":11,"method":"documents/keep","params":{"document":"NIST.SP.800-53r5.pdf","to":"project"}}
 < {"jsonrpc":"2.0","id":11,"result":{"document":{"id":"d3fa2c1b0","name":"NIST.SP.800-53r5.pdf","format":"pdf","size":6073678,"pages":492,"chunks":795,"text_tokens":418110,"headings":357,"scope":"project","scope_label":"app","vectors":true,"added":"2026-11-29T17:10:00+01:00","in_conversation":false}}}
 ```
 
-The JSON Schemas are `document-*.json` in [protocol/](protocol/): `document-list`, `document-params` (`documents/forget`), `document-keep-params` and `document-result`.
+The JSON Schemas are `document-*.json` in [protocol/](protocol/): `document-list`, `document-params` (`documents/forget`), `document-keep-params` and `document-result`. A page `web_fetch` indexed is a document like any other, with its address in `url`.
+
+## Web
+
+The model's `web_fetch` and `web_search` calls ([web.md](web.md)) come as `tool_started`/`tool_finished` lines like any call (`web_fetch docs.rs/serde` → `docs.rs · "serde - Rust" · 120 KB → 9 KB · indexed, 12 passages`), and before the `tool_finished` the engine sends what they got, naming the line in `tool_id`:
+
+- `web_fetched` with `page` (`WebPage`): `{requested, url, domain, title?, status, kind, bytes, kept, tokens, indexed, document?, chunks?, cached, truncated, redirects}`: the address asked for and where it led, its host as the permission rules see it, the HTTP status (`304` when the cache was confirmed), `kind` (`html`, `markdown`, `text`, `json`, `pdf`), the bytes received and the bytes of text kept, about how many tokens those are, whether the page was indexed (then `document` is its id and `chunks` its passages, and a `document_indexed` event with `url` follows) and whether it came from the cache;
+- `web_searched` with `query`, `via` (`provider`, `searxng`, `brave`, `tavily`), `results` (`[{title, url, domain, snippet?}]`) and `error?`. Searches the provider ran inside its answer (Claude's server tool) get a line of their own after the request's text, with `via: "provider"`.
+
+A new site asks first: `approval_requested` with `class: "web"`, `verb: "fetch?"`, `target: "fetch from <host>"` and the rules `allow web:<host>` (session) and `allow = ["web:<host>"]` (permanent). Show the address as text and open it only when the user clicks it.
+
+```text
+< {"jsonrpc":"2.0","method":"event","params":{"type":"web_fetched","tool_id":"t7","page":{"requested":"https://docs.rs/serde","url":"https://docs.rs/serde/latest/serde/","domain":"docs.rs","title":"serde - Rust","status":200,"kind":"html","bytes":120344,"kept":9120,"tokens":2280,"indexed":false,"cached":false,"truncated":false,"redirects":1}}}
+```
+
+The schemas are in [event.json](protocol/event.json) (`WebPage`, `WebResult`).
 
 ## Workspaces
 
@@ -296,6 +318,37 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 < {"jsonrpc":"2.0","id":6,"result":{"saved":true,"file":{"id":"global",...,"size":33},"revision":"33-6f2f766ff8558754","current":null,"note":"Saved ~/.config/chook/CHOOK.md. chook follows it from your next message."}}
 > {"jsonrpc":"2.0","id":7,"method":"instructions/write","params":{"file":"global","text":"Answer in Dutch.\n","revision":"18-a797329f47539c70"}}
 < {"jsonrpc":"2.0","id":7,"result":{"saved":false,"file":{"id":"global",...},"revision":"33-6f2f766ff8558754","current":"Answer in German.\nKeep it short.\n","note":null}}
+```
+
+`instructions/init` (no params, result `{queued}` like `turn/send`) starts the turn of `/init` ([memory.md](memory.md#a-chookmd-written-by-the-model-init)): the model looks through the project and writes the project's `CHOOK.md`, or improves the `CHOOK.md` or `AGENTS.md` there. Its events are those of any turn; the change comes as an `approval_requested` in every mode, and nothing but that file can change in this turn. It fails like `turn/send` would (an `error` notice and a `turn_finished` with outcome `error`) in a session without file tools or in `chat` mode.
+
+## Checkpoints
+
+Before the file tools change anything, the engine keeps what each path was, per turn (see [agent.md](agent.md#undoing-changes-checkpoints)). A turn is named by the index of its question in the conversation's messages (`turn`; the same index as in `session/history`).
+
+| Type | Fields |
+| --- | --- |
+| `CheckpointList` | `turns: [CheckpointTurn], unavailable?, bytes, limit` |
+| `CheckpointTurn` | `turn, number, question, time?, files: [CheckpointFile], merges: [CheckpointMerge], unrecorded: [path]` |
+| `CheckpointFile` | `path, change, note?` |
+| `CheckpointMerge` | `helper, repo?, commit, revert` |
+| `RewindParams` | `turn, scope?, conflicts?, dry_run?` |
+| `Rewound` | `turn, dry_run, applied, files: [RewoundFile], conflicts, merges, unrecorded, conversation, question?, messages, notices` |
+| `RewoundFile` | `path, action, outcome, detail?` |
+
+- `session/checkpoints` lists every question, oldest first, also those whose turn changed nothing (they can still be rewound in the conversation). `number` counts the questions from 1; `question` is the start of its text. `change` is `created`, `modified`, `deleted`, `folder_created`, `folder_deleted` or `other`; a move shows as the old path `deleted` (`note` `moved to ...`) and the new one `created`. `unavailable` says why files cannot be put back in this session (no data folder, `[checkpoints] enabled = false`); `bytes` and `limit` are what the conversation keeps and may keep.
+- `session/rewind` goes back to before the question `turn`, over every turn from there on. `scope` is `both` (default), `files` or `conversation`. With the files, every path those turns changed gets back what it was before the first of them changed it; `action` says how (`restore`, `recreate`, `remove`, `remove_folder`, `recreate_folder`, `nothing`). A path whose state is not what chook left there (changed by something else since, or between two of chook's changes) is a conflict: with `conflicts` `stop` (default) nothing at all is done, the result has `applied: false`, the count in `conflicts` and those files with `outcome` `conflict` and why in `detail`; ask the user, then send again with `skip` (leave them, do the rest) or `overwrite`. `dry_run: true` only says what would happen. With the conversation (and not stopped), the question and everything after it are removed from the conversation and saved; `question` is its text, for the input box, and `messages` how many messages are left. What was put back is no longer listed.
+- `merges` are helpers' merges in those turns: git merge commits, which are not undone; `revert` is the command that undoes one (`git -C <folder> revert -m 1 <commit>`). `unrecorded` are files whose earlier state was not kept (larger than 64 MiB, or the conversation's limit was reached); they stay as they are. `notices` say all of this in words for the user.
+- Changes made by `run_command` and by other programs are not kept; one that touched a file chook changed shows as a conflict.
+- Events: `checkpoint_recorded` `{turn, files}` at the end of a turn that changed files (`files` as the model saw them), for a client to offer an undo on that question; `rewound` (`Rewound`) after a rewind that did something, also when another client asked for it. A client that shows the conversation reloads it (`session/history`) when `conversation` is set.
+
+The JSON Schemas are `checkpoint-list.json`, `rewind-params.json` and `rewound.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":8,"method":"session/checkpoints"}
+< {"jsonrpc":"2.0","id":8,"result":{"turns":[{"turn":0,"number":1,"question":"refactor","time":"2026-11-29T21:40:02+01:00","files":[{"path":"src/util.rs","change":"deleted","note":"moved to src/helpers.rs"},{"path":"src/helpers.rs","change":"created","note":"moved from src/util.rs"},{"path":"NOTES.md","change":"deleted","note":null}],"merges":[],"unrecorded":[]}],"unavailable":null,"bytes":102,"limit":268435456}}
+> {"jsonrpc":"2.0","id":9,"method":"session/rewind","params":{"turn":0,"scope":"files"}}
+< {"jsonrpc":"2.0","id":9,"result":{"turn":0,"dry_run":false,"applied":true,"files":[{"path":"src/util.rs","action":"recreate","outcome":"done","detail":null},{"path":"src/helpers.rs","action":"remove","outcome":"done","detail":null},{"path":"NOTES.md","action":"recreate","outcome":"done","detail":null}],"conflicts":0,"merges":[],"unrecorded":[],"conversation":false,"question":null,"messages":7,"notices":[]}}
 ```
 
 ## Long conversations
@@ -397,20 +450,63 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `command_started` | `id, command, cwd, background, tool_id?` | the model's command `id` started; `tool_id` is the `tool_started` line of its `run_command` call, which a client may draw as the command's card instead |
 | `command_output` | `id, text` | more output of command `id` (stdout and stderr together, colour codes taken out), a few times a second at most |
 | `command_finished` | `id, exit_code?, signal?, timed_out, stopped, error?, duration_ms, output_bytes, output_lines` | command `id` and everything it started have ended; `error` when it could not start |
+| `hook_finished` | `name, event, origin, outcome, reason?, context, message?, exit_code?, duration_ms, tool?` | a hook ran (after its `tool_started` and `tool_finished` lines with tool `hook`); see [Hooks](#hooks) |
 | `notice` | `kind, text` | something to tell the user: `note`, `warning`, `error` or `approval` |
 | `update_available` | `version, current, url, note?` | a newer chook release is published (`0.2.0`; `current` is the running version, `url` its release page, `note` a sentence on what happens next, e.g. that it is downloaded and installed at the next start); only after `update_check: true` in `initialize`, at most once per new version and session |
 | `document_indexing` | `name, stage, done, total` | a large file is being indexed: `stage` `reading`, `chunking`, `vectors` or `indexing`, `done` of `total` |
 | `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message` |
+| `checkpoint_recorded` | `turn, files` | the turn that just ended changed these files, and chook kept what they were (see [Checkpoints](#checkpoints)) |
+| `rewound` | `Rewound` | files were put back or the conversation taken back (`session/rewind`) |
+| `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message`; also a long web page, with `url` |
+| `web_fetched` | `tool_id?, page` | `web_fetch` got a page (`WebPage`, see [Web](#web)), before its `tool_finished` |
+| `web_searched` | `tool_id?, query, via, results, error?` | a web search ran: `web_search`, or the provider's own inside its answer (`via: "provider"`) |
 | `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 
-`usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
+`turn_finished` has `limit` when a limit of the session stopped the turn: `max_cost` (with outcome `stopped`) or `max_rounds` (outcome `rounds`; see [scripting.md](scripting.md#limits)). `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
 
 ## Commands
 
 The model's commands ([commands.md](commands.md)) are reported as they run: `command_started`, then `command_output` events as it prints, then `command_finished`. A foreground command belongs to its `run_command` call (`tool_id`), whose `tool_finished` follows; a background one goes on after its call, until it ends or `commands/stop`. Approving a command is an `approval_requested` with `class: "run"` and `verb: "run?"`; its `diff` is the command line.
 
 `CommandInfo` is `{id, command, cwd, background, running, seconds, exit_code?, state, output_bytes, output_lines}`; `state` is `running`, `exit 0`, `exit 1`, `timed out`, `stopped`, `killed by signal 9` or `not started: …`. `CommandList` is `{commands: [CommandInfo], unavailable?, sandbox?}`: `unavailable` says why the session has no commands, `sandbox` how they are confined (`commands: Landlock ABI 7, no network`). `CommandOutput` is `{command: CommandInfo, text, end}`: chook keeps the first 64 KB and the last 192 KB of every command's output, and a line `[… 3.4 MB left out …]` stands for what is no longer kept; `end` is the offset for the next `since`. Commands of helpers come inside their `helper` events; `commands/*` are about the session's own.
+
+## Hooks
+
+[Hooks](hooks.md) are the user's commands that run on events. Each that runs comes as a line of work like a tool call (`tool_started` and `tool_finished` with tool `hook`, title ``hook `NAME` (EVENT)``, detail `ok · 0.2 s`, `refused: …` or `failed: …`), then a `hook_finished` event with the details: `origin` `user` or `project`; `outcome` `ok`, `denied` (it refused the call or the question, `reason` says why) or `failed` (`reason` says why); `context` whether it added text for the model; `message` what it has to say to the user; `tool` the call of a `PreToolUse` or `PostToolUse` hook. A question a `UserPromptSubmit` hook refused ends with `turn_finished` with `nothing`, `returned` and the hook's reason in `error`.
+
+| Type | Fields |
+| --- | --- |
+| `HookList` | `hooks: [HookInfo], problems: [string], unavailable?` |
+| `HookInfo` | `name, event, matcher?, run, timeout_secs, fail_closed, origin, source, approved, state, approval?` |
+
+`state` is `ready`, `needs_approval` (a project's hook not approved for this definition: it does not run) or `off` (it cannot run in this session: no command runner, `--no-hooks`, a project's hook without a command sandbox). `approval` is, for a project's hook, what approving it lets it do, for a dialog. The JSON Schemas are `hook-list.json` and `hook-params.json` (`hooks/approve`).
+
+## Custom commands and skills
+
+[Custom commands](custom-commands.md) are Markdown files whose text becomes a message; skills are instructions the model loads with `use_skill` (a tool line like any other).
+
+| Type | Fields |
+| --- | --- |
+| `CustomCommandList` | `commands: [CustomCommandInfo], skills: [SkillInfo], problems: [string]` |
+| `CustomCommandInfo` | `name, description?, argument_hint?, origin, path, allowed_tools: [string], model?, effort?` |
+| `SkillInfo` | `name, description, origin, path` |
+| `CustomCommandCall` | `name, arguments` (everything after the name, as typed; default empty) |
+| `CustomCommandText` | `text, allowed_tools, model?, effort?` |
+
+`origin` is `user`, `claude-user`, `project` or `claude-project`; `problems` names files that could not be used and names taken by another file. `turn/send` with `command` sends the expanded text (the `user_message` event carries it) with the command's tools, model and effort for that turn only; a `notice` says what it set. The JSON Schemas are `custom-command-list.json`, `custom-command-call.json` and `custom-command-text.json`.
+
+```text
+> {"jsonrpc":"2.0","id":5,"method":"custom_commands/list"}
+< {"jsonrpc":"2.0","id":5,"result":{"commands":[{"name":"review","description":"Review a file","argument_hint":"FILE","origin":"user","path":"/home/me/.config/chook/commands/review.md","allowed_tools":[],"model":null,"effort":null}],"skills":[],"problems":[]}}
+> {"jsonrpc":"2.0","id":6,"method":"turn/send","params":{"text":"","command":{"name":"review","arguments":"src/parse.rs"}}}
+< {"jsonrpc":"2.0","id":6,"result":{"queued":false}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"user_message","text":"Review src/parse.rs carefully. …"}}
+```
+
+## Scripting
+
+`chook --output stream-json` ([scripting.md](scripting.md)) prints these same events, one per line, without the JSON-RPC envelope, and a `RunResult` ([run-result.json](protocol/run-result.json)) as the last line; `--input stream-json` reads `SendParams` lines.
 
 ## Example
 

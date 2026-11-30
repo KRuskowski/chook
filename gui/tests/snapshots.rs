@@ -411,6 +411,125 @@ fn streaming_transcript_with_code() {
   check("transcript", &mut app);
 }
 
+/// A turn that reads the web: a search, a page indexed, a page given
+/// whole, and a new site waiting for the user's yes.
+fn web_lines() -> Vec<Incoming> {
+  vec![
+    event(json!({"type": "user_message",
+                 "text": "How long do duck eggs take to hatch?"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 1})),
+    event(
+      json!({"type": "tool_started", "id": "w1", "tool": "web_search",
+                 "label": "web_search \"duck egg incubation\""}),
+    ),
+    event(json!({"type": "web_searched", "tool_id": "w1",
+      "query": "duck egg incubation", "via": "searxng",
+      "results": [
+        {"title": "Incubating duck eggs", "domain": "poultry.example.org",
+         "url": "https://poultry.example.org/ducks"},
+        {"title": "Hatching chart for waterfowl",
+         "domain": "hens.example.com",
+         "url": "https://hens.example.com/chart"},
+        {"title": "Muscovy ducks", "domain": "en.wikipedia.org",
+         "url": "https://en.wikipedia.org/wiki/Muscovy_duck"}]})),
+    event(
+      json!({"type": "tool_finished", "id": "w1", "outcome": "done",
+      "title": "web_search \"duck egg incubation\"",
+      "detail": "3 results: poultry.example.org, hens.example.com, \
+                 en.wikipedia.org",
+      "tool": "web_search"}),
+    ),
+    event(json!({"type": "tools_finished"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 2})),
+    event(
+      json!({"type": "tool_started", "id": "w2", "tool": "web_fetch",
+                 "label": "web_fetch en.wikipedia.org/wiki/Muscovy_duck"}),
+    ),
+    event(json!({"type": "web_fetched", "tool_id": "w2", "page": {
+      "requested": "https://en.wikipedia.org/wiki/Muscovy_duck",
+      "url": "https://en.wikipedia.org/wiki/Muscovy_duck",
+      "domain": "en.wikipedia.org", "title": "Muscovy duck - Wikipedia",
+      "status": 200, "kind": "html", "bytes": 412000, "kept": 61000,
+      "tokens": 15250, "indexed": true, "document": "d00c0ffee",
+      "chunks": 21}})),
+    event(
+      json!({"type": "tool_finished", "id": "w2", "outcome": "done",
+      "title": "web_fetch en.wikipedia.org/wiki/Muscovy_duck",
+      "detail": "en.wikipedia.org · \"Muscovy duck - Wikipedia\" · 402 KB → \
+                 60 KB · indexed, 21 passages",
+      "tool": "web_fetch"}),
+    ),
+    event(
+      json!({"type": "tool_started", "id": "w3", "tool": "web_fetch",
+                 "label": "web_fetch poultry.example.org/ducks"}),
+    ),
+    event(json!({"type": "web_fetched", "tool_id": "w3", "page": {
+      "requested": "https://poultry.example.org/ducks",
+      "url": "https://poultry.example.org/ducks",
+      "domain": "poultry.example.org", "title": "Incubating duck eggs",
+      "status": 200, "kind": "html", "bytes": 38000, "kept": 7400,
+      "tokens": 1850, "cached": true}})),
+    event(
+      json!({"type": "tool_finished", "id": "w3", "outcome": "done",
+      "title": "web_fetch poultry.example.org/ducks",
+      "detail": "poultry.example.org · \"Incubating duck eggs\" · 37 KB → \
+                 7 KB · cached",
+      "tool": "web_fetch"}),
+    ),
+    event(json!({"type": "approval_requested", "id": 2,
+      "title": "web_fetch hens.example.com/chart",
+      "summary": "Fetch https://hens.example.com/chart from hens.example.com",
+      "diff": "", "verb": "fetch?", "class": "web",
+      "target": "fetch from hens.example.com",
+      "answers": ["yes", "session", "permanent", "no", "decline", "quit"],
+      "session_rule": "allow web:hens.example.com",
+      "permanent_rule": "allow = [\"web:hens.example.com\"]",
+      "permanent_file": "/home/me/.config/chook/config.toml"})),
+  ]
+}
+
+#[test]
+fn web_cards_and_a_new_site() {
+  let mut app = session(true);
+  app.pump(web_lines());
+  check("web", &mut app);
+  // The page's title is a link, opened only by a click, by the browser.
+  let id = app
+    .shown()
+    .items()
+    .iter()
+    .find(|i| {
+      matches!(&i.entry, chook_gui::transcript::Entry::Tool { id: Some(t), .. }
+        if t == "w2")
+    })
+    .map(|i| i.id)
+    .unwrap();
+  assert!(app.glue.is_empty());
+  let action =
+    format!("web{id}:link:https://en.wikipedia.org/wiki/Muscovy_duck");
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  assert!(
+    find(&app, &action).is_some(),
+    "the link is not on the screen"
+  );
+  assert!(app.click(&action));
+  assert_eq!(
+    app.glue,
+    [chook_gui::app::GlueRequest::OpenUrl(
+      "https://en.wikipedia.org/wiki/Muscovy_duck".into()
+    )]
+  );
+  // Anything but the web is not opened.
+  app.glue.clear();
+  assert!(app.click(&format!("web{id}:link:file:///etc/passwd")));
+  assert!(app.glue.is_empty());
+}
+
 #[test]
 fn approval_card_with_diff() {
   let mut app = session(true);
@@ -1684,6 +1803,81 @@ fn the_model_picker_with_context_windows() {
   check("models-context", &mut app);
 }
 
+/// A refactor that moved, changed and deleted files, then a question
+/// about it; the first question offers to undo its changes.
+fn refactored() -> App {
+  let mut app = session(true);
+  app.pump([
+    event(json!({"type": "user_message",
+                 "text": "Rename `util` to `helpers` and drop NOTES.md"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "tool_started", "id": "t1", "tool": "move_file",
+                 "label": "preparing to move src/util.rs",
+                 "step": false})),
+    event(json!({"type": "tool_cleared", "id": "t1"})),
+    event(json!({"type": "change_shown",
+                 "title": "move_file src/util.rs → src/helpers.rs",
+                 "summary": "Move src/util.rs to src/helpers.rs",
+                 "diff": "rename from src/util.rs\nrename to src/helpers.rs\n"})),
+    event(json!({"type": "change_shown", "title": "delete_file NOTES.md",
+                 "summary": "Delete NOTES.md (2 lines)",
+                 "diff": "--- a/NOTES.md\n+++ /dev/null\n@@ -1,2 +0,0 @@\n\
+                          -# Notes\n-remove me\n"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "assistant_delta",
+                 "text": "Renamed the module and deleted `NOTES.md`."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "checkpoint_recorded", "turn": 0,
+                 "files": ["src/util.rs", "src/helpers.rs", "src/lib.rs",
+                           "NOTES.md"]})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+                 "model": "claude-opus", "usage": {"elapsed_ms": 4100},
+                 "budget": {}, "interrupted": false, "added": true,
+                 "nothing": false, "retry": false, "max_rounds": 30})),
+  ]);
+  app
+}
+
+#[test]
+fn a_question_whose_changes_can_be_undone() {
+  let mut app = refactored();
+  check("undo-changes", &mut app);
+}
+
+#[test]
+fn the_rewind_dialog() {
+  let mut app = refactored();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("undo:0"));
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 4, "result": {
+    "turns": [
+      {"turn": 0, "number": 1,
+       "question": "Rename `util` to `helpers` and drop NOTES.md",
+       "files": [
+         {"path": "src/util.rs", "change": "deleted",
+          "note": "moved to src/helpers.rs"},
+         {"path": "src/helpers.rs", "change": "created",
+          "note": "moved from src/util.rs"},
+         {"path": "src/lib.rs", "change": "modified"},
+         {"path": "NOTES.md", "change": "deleted"}],
+       "merges": [], "unrecorded": []},
+      {"turn": 7, "number": 2, "question": "Does anything still use util?",
+       "files": [], "merges": [], "unrecorded": []}],
+    "bytes": 2100, "limit": 268435456}}))]);
+  app.outbox();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 5, "result": {
+    "turn": 0, "dry_run": true, "applied": false,
+    "files": [
+      {"path": "src/util.rs", "action": "recreate", "outcome": "done"},
+      {"path": "src/helpers.rs", "action": "remove", "outcome": "done"},
+      {"path": "src/lib.rs", "action": "restore", "outcome": "conflict",
+       "detail": "changed by something else since"},
+      {"path": "NOTES.md", "action": "recreate", "outcome": "done"}],
+    "conflicts": 1, "conversation": false, "messages": 9}}))]);
+  check("rewind", &mut app);
+}
+
 /// A session with a server of the user's that is ready, a project's
 /// that waits for approval (from `mcp/list`, which the session's note
 /// about it asks for), and one that failed (from its event).
@@ -1762,4 +1956,126 @@ fn approving_a_projects_mcp_server() {
     .find(|r| r.method == "mcp/approve")
     .expect("sent");
   assert_eq!(approve.params["server"], "db");
+}
+
+/// A session whose custom commands are listed (asked for when `/` is
+/// typed), with a hook's line in the conversation.
+fn with_custom_commands() -> App {
+  let mut app = session(false);
+  app.pump([event(json!({"type": "user_message",
+    "text": "Fix add() in src/calc.rs"}))]);
+  app.pump([
+    event(
+      json!({"type": "tool_started", "id": "t1", "tool": "edit_file",
+      "label": "editing src/calc.rs"}),
+    ),
+    event(
+      json!({"type": "tool_finished", "id": "t1", "outcome": "done",
+      "title": "edit src/calc.rs", "detail": "+1 -1", "tool": "edit_file"}),
+    ),
+    event(json!({"type": "tool_started", "id": "t2", "tool": "hook",
+      "label": "hook rustfmt · PostToolUse"})),
+    event(
+      json!({"type": "tool_finished", "id": "t2", "outcome": "done",
+      "title": "hook `rustfmt` (PostToolUse)", "detail": "ok · 0.2 s",
+      "tool": "hook"}),
+    ),
+    event(json!({"type": "tool_started", "id": "t3", "tool": "hook",
+      "label": "hook no-lock-files · PreToolUse"})),
+    event(
+      json!({"type": "tool_finished", "id": "t3", "outcome": "failed",
+      "title": "hook `no-lock-files` (PreToolUse)",
+      "detail": "refused: lock files are generated; change the manifest",
+      "tool": "hook"}),
+    ),
+    event(json!({"type": "assistant_delta",
+      "text": "Fixed: `add` adds now. The formatter ran over the file."})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "claude-opus", "usage": {"elapsed_ms": 900},
+      "interrupted": false, "added": true, "nothing": false,
+      "retry": false, "max_rounds": 30})),
+  ]);
+  app.model.want_custom();
+  let id = app
+    .outbox()
+    .iter()
+    .find(|r| r.method == "custom_commands/list")
+    .map(|r| r.id.clone())
+    .expect("custom_commands/list");
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "commands": [
+      {"name": "release-notes", "description": "Draft the release notes \
+        from the changelog", "argument_hint": "VERSION",
+       "origin": "project", "path": "/p/.chook/commands/release-notes.md",
+       "allowed_tools": ["Read"]},
+      {"name": "review", "description": "Review a file for bugs and \
+        unclear names", "argument_hint": "FILE [FOCUS]", "origin": "user",
+       "path": "/c/commands/review.md", "allowed_tools": []},
+      {"name": "fix-issue", "description": "Fix an issue by its number",
+       "argument_hint": "NUMBER", "origin": "claude-project",
+       "path": "/p/.claude/commands/fix-issue.md", "allowed_tools": []}
+    ], "skills": [], "problems": []}}))]);
+  app
+}
+
+#[test]
+fn custom_commands_above_the_composer() {
+  let mut app = with_custom_commands();
+  app.composer = "/re".into();
+  app.interaction.focused_id = Some("composer".into());
+  let found: Vec<&str> = app
+    .model
+    .slash_matches("/re")
+    .iter()
+    .map(|c| c.name.as_str())
+    .collect();
+  assert_eq!(found, ["release-notes", "review"]);
+  check("slash", &mut app);
+  // A click puts the command in the composer for its arguments.
+  assert!(app.click("slash:review"));
+  assert_eq!(app.composer, "/review ");
+}
+
+#[test]
+fn approving_a_projects_hook() {
+  let mut app = session(false);
+  app.pump([event(json!({"type": "session_started", "resumed": false,
+    "messages": 0, "notes": ["the project has 1 hook that does not run \
+      until you approve it: fmt (/hooks)"]}))]);
+  let id = app
+    .outbox()
+    .iter()
+    .find(|r| r.method == "hooks/list")
+    .map(|r| r.id.clone())
+    .expect("hooks/list");
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "hooks": [{"name": "fmt", "event": "PostToolUse",
+      "matcher": "write|edit:**/*.rs", "run": "rustfmt {path}",
+      "timeout_secs": 60, "fail_closed": false, "origin": "project",
+      "source": "/home/me/calc/.chook/config.toml:1", "approved": false,
+      "state": "needs_approval",
+      "approval": "runs: rustfmt {path}\nwhen: PostToolUse matching \
+        write|edit:**/*.rs\nin the command sandbox (the project, the \
+        toolchains; the network as [run] network says), at most 60 s"}],
+    "problems": []}}))]);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  // The app menu offers it; a click on the entry closes the menu.
+  assert!(app.click("app-menu"));
+  let menu = app.menu.take().expect("the menu");
+  assert!(
+    menu.items.iter().any(|i| i.action == "hook:approve:fmt"),
+    "the hook in the menu"
+  );
+  assert!(app.click("hook:approve:fmt"));
+  assert!(!app.outbox().iter().any(|r| r.method == "hooks/approve"));
+  check("hook-approve", &mut app);
+  assert!(app.click("hookok:confirm"));
+  let sent = app.outbox();
+  let approve = sent
+    .iter()
+    .find(|r| r.method == "hooks/approve")
+    .expect("sent");
+  assert_eq!(approve.params["name"], "fmt");
 }

@@ -1220,3 +1220,125 @@ fn prompt_too_long_is_compacted_and_sent_again() {
     .count();
   assert_eq!(stale, 0, "{again}");
 }
+
+// --- The provider's own web search ---------------------------------------
+
+/// A `server_tool_use` block of the web search and its results.
+fn server_search(index: usize, id: &str, query: &str) -> Vec<Value> {
+  let input = json!({"query": query}).to_string();
+  let (a, b) = input.split_at(input.len() / 2);
+  vec![
+    json!({"type": "content_block_start", "index": index,
+      "content_block": {"type": "server_tool_use", "id": id,
+        "name": "web_search", "input": {}}}),
+    json!({"type": "content_block_delta", "index": index,
+      "delta": {"type": "input_json_delta", "partial_json": a}}),
+    json!({"type": "content_block_delta", "index": index,
+      "delta": {"type": "input_json_delta", "partial_json": b}}),
+    json!({"type": "content_block_stop", "index": index}),
+    json!({"type": "content_block_start", "index": index + 1,
+      "content_block": {"type": "web_search_tool_result", "tool_use_id": id,
+        "content": [{"type": "web_search_result", "title": "Incubation",
+          "url": "https://poultry.example.org/incubation",
+          "encrypted_content": "EqgfCioIARgB-secret",
+          "page_age": "May 2026"}]}}),
+    json!({"type": "content_block_stop", "index": index + 1}),
+  ]
+}
+
+#[test]
+fn the_providers_search_runs_in_the_answer_and_a_pause_goes_on() {
+  let mut first = vec![message_start(300, 0, 0)];
+  first.extend(text(0, "Searching."));
+  first.extend(server_search(1, "srvtoolu_1", "egg incubation days"));
+  first.push(json!({"type": "message_delta",
+    "delta": {"stop_reason": "pause_turn", "stop_sequence": null},
+    "usage": {"output_tokens": 30,
+              "server_tool_use": {"web_search_requests": 1}}}));
+  first.push(json!({"type": "message_stop"}));
+  let mock = MockServer::scripted(vec![
+    Reply::Events(first),
+    text_reply(" Eggs hatch in 21 days."),
+  ]);
+  let sb = Sandbox::new("websearch");
+  sb.write_config(&preset_config(&mock));
+  let project = sb.project(&[("notes.txt", "x\n")]);
+  let out = sb.run_detached(
+    &project,
+    &["-p", "anthropic", "-q", "--agent", "how long do eggs take?"],
+    &[KEY_ENV],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Searching.\n Eggs hatch in 21 days.\n");
+  let reqs = mock.messages_requests();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  let (a, b) = (reqs[0].json(), reqs[1].json());
+  // The server tool goes as it is, instead of chook's own web_search.
+  let tools = a["tools"].as_array().unwrap();
+  assert!(
+    tools.contains(&json!({"type": "web_search_20250305",
+                           "name": "web_search", "max_uses": 5})),
+    "{tools:#?}"
+  );
+  assert_eq!(
+    tools.iter().filter(|t| t["name"] == "web_search").count(),
+    1,
+    "{tools:#?}"
+  );
+  assert!(tools.iter().any(|t| t["name"] == "web_fetch"));
+  // The paused answer goes back unchanged, last, to let it go on.
+  let messages = b["messages"].as_array().unwrap();
+  let last = messages.last().unwrap();
+  assert_eq!(last["role"], "assistant");
+  assert_eq!(last["content"][1]["type"], "server_tool_use");
+  assert_eq!(last["content"][1]["input"]["query"], "egg incubation days");
+  assert_eq!(
+    last["content"][2]["content"][0]["encrypted_content"],
+    "EqgfCioIARgB-secret"
+  );
+  // The search is in the audit log, as the provider's.
+  let audit = std::fs::read_to_string(
+    sb.dir.join("xdg-data").join("chook").join("audit.log"),
+  )
+  .unwrap();
+  let line = audit
+    .lines()
+    .find(|l| l.contains("\"tool\":\"web_search\""))
+    .unwrap_or_else(|| panic!("{audit}"));
+  let v: Value = serde_json::from_str(line).unwrap();
+  assert_eq!(v["query"], "egg incubation days");
+  assert_eq!(v["via"], "provider");
+  assert_eq!(v["results"], 1);
+  assert_eq!(v["outcome"], "approved");
+}
+
+#[test]
+fn no_provider_search_when_switched_off_or_asked_about() {
+  for extra in [
+    "[web]\nsearch = \"off\"\n",
+    "[permissions]\nask = [\"web:search\"]\n",
+    "[web]\nenabled = false\n",
+  ] {
+    let mock = MockServer::scripted(vec![text_reply("ok")]);
+    let sb = Sandbox::new("nosearch");
+    sb.write_config(&format!("{}{extra}", preset_config(&mock)));
+    let project = sb.project(&[("notes.txt", "x\n")]);
+    let out = sb.run_detached(
+      &project,
+      &["-p", "anthropic", "-q", "--agent", "hi"],
+      &[KEY_ENV],
+    );
+    assert_ok(&out);
+    let a = mock.messages_requests()[0].json();
+    let tools = a["tools"].as_array().unwrap();
+    assert!(
+      !tools.iter().any(|t| t["name"] == "web_search"),
+      "{extra}: {tools:#?}"
+    );
+    assert_eq!(
+      tools.iter().any(|t| t["name"] == "web_fetch"),
+      !extra.contains("enabled = false"),
+      "{extra}"
+    );
+  }
+}

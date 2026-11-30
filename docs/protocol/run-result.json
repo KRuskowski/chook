@@ -1,0 +1,225 @@
+{
+  "$defs": {
+    "Outcome": {
+      "description": "How a piece of work ended.",
+      "oneOf": [
+        {
+          "enum": [
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Not carried out (declined, not allowed, stopped).",
+          "type": "string"
+        }
+      ]
+    },
+    "ToolCallSummary": {
+      "description": "One tool call of a run.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "What came of it (`120 lines`, why it was refused).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "title": {
+          "default": null,
+          "description": "The call, as the terminal shows it (`read src/main.rs`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "Usage": {
+      "description": "Tokens, cost and time of a turn (all of its requests together).",
+      "properties": {
+        "attachment_tokens": {
+          "description": "Of the prompt tokens, about how many the attachments (images, PDFs,\nfiles) of the conversation took: chook's estimate, the provider\ncounts them in `prompt_tokens`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_read": {
+          "default": null,
+          "description": "Prompt tokens that came from the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write": {
+          "default": null,
+          "description": "Prompt tokens added to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completion_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "default": null,
+          "description": "Dollars, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "How a run of `chook --output json` (or the last line of\n`--output stream-json`) ended.",
+  "properties": {
+    "answer": {
+      "description": "The model's last answer, in Markdown.",
+      "type": "string"
+    },
+    "cost": {
+      "default": null,
+      "description": "Dollars, when known.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "duration_ms": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "error": {
+      "default": null,
+      "description": "What went wrong, for `error` and the limits.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exit_code": {
+      "description": "The exit code chook ends with (see docs/scripting.md).",
+      "format": "int32",
+      "type": "integer"
+    },
+    "model": {
+      "type": "string"
+    },
+    "outcome": {
+      "description": "`answer`, `stopped`, `quit`, `rounds`, `error`, `refused` (a hook\nrefused the question), `max_turns` or `max_cost`.",
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "refused": {
+      "default": [],
+      "description": "Calls that needed a yes nobody could give (refused).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "requests": {
+      "description": "Requests to the model, over all turns.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session_id": {
+      "default": null,
+      "description": "The saved conversation (`chook --resume ID` continues it).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tool_calls": {
+      "items": {
+        "$ref": "#/$defs/ToolCallSummary"
+      },
+      "type": "array"
+    },
+    "turns": {
+      "description": "Questions sent (one, or each line of `--input stream-json`).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "type": {
+      "description": "Always `result`.",
+      "type": "string"
+    },
+    "usage": {
+      "$ref": "#/$defs/Usage",
+      "description": "All requests together."
+    }
+  },
+  "required": [
+    "type",
+    "outcome",
+    "exit_code",
+    "answer",
+    "model",
+    "provider",
+    "turns",
+    "requests",
+    "tool_calls",
+    "usage",
+    "duration_ms"
+  ],
+  "title": "RunResult",
+  "type": "object"
+}

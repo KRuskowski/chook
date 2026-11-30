@@ -18,6 +18,9 @@ pub enum GlueRequest {
   PickFiles,
   /// A screenshot (`area`: the user picks a part of the screen).
   Screenshot { area: bool },
+  /// A web address the user clicked, for the browser (only `http` and
+  /// `https`, see `gloomy_core::links::open_url`).
+  OpenUrl(String),
 }
 
 impl App {

@@ -102,6 +102,29 @@ A file inside the project is read at once. One outside it is read only after you
 
 Pictures of the conversation (yours, and those the model read with `read_file`) are drawn in the conversation where the terminal can show pictures: with the kitty graphics protocol in kitty, WezTerm and Ghostty, as sixels in foot, mlterm and other sixel terminals. Elsewhere, and inside tmux or screen, each is a line: `[image: plot.png, 1280×720, 412 KB]`. Pictures go into the conversation above the box and its scrollback like text; the box stays where it is. `CHOOK_IMAGES=kitty`, `sixel` or `text` chooses when the guess is wrong.
 
+## The web
+
+When the model reads the web ([web.md](web.md)), each call is a line: the domain, the page's title, how much of the page was kept, and whether it was indexed or came from the cache. Searches show their results' domains; searches the provider ran inside its answer come after the answer's text, marked `(by the provider)`:
+
+```
+ ● web_search "duck egg incubation"
+   ⎿ 3 results: poultry.example.org, hens.example.com, en.wikipedia.org
+ ● web_fetch en.wikipedia.org/wiki/Muscovy_duck
+   ⎿ en.wikipedia.org · "Muscovy duck - Wikipedia" · 412 KB → 61 KB · indexed, 21 passages
+ ● web_fetch poultry.example.org/ducks
+   ⎿ poultry.example.org · "Incubating duck eggs" · 38 KB → 7 KB · cached
+```
+
+A site no rule names asks first, with the address and the site: `y` once, `s` for every page of that site this session, `p` always (a rule in your config), `n`/`d` no:
+
+```
+ ● web_fetch hens.example.com/chart
+   ⎿ Fetch https://hens.example.com/chart from hens.example.com
+   fetch? [y/s/p/n/d/q]
+```
+
+`/permissions` lists the class `web` with its rules (`allow web:docs.rs`, `deny web:search`).
+
 ## Watching a helper
 
 Alt+1 (or Enter on its row, or `/watch login`) opens a helper's *view*. It takes over the window like a full-screen program does (the terminal's alternate screen) and shows:
@@ -188,6 +211,16 @@ When the conversation fills the model's context window, chook compacts it: a lin
 
 See [context.md](context.md) for how it works and the settings.
 
+## Undo and rewind
+
+| Command | What it does |
+|---|---|
+| `/undo` | put back the files of the last turn that changed files (lists them and asks first) |
+| `/rewind` | a list of the conversation's questions, newest first, each with the files its turn changed; Enter on one, then choose: files and conversation, files only, or conversation only |
+| `/init` | the model proposes a `CHOOK.md` for the project (or improvements to the one there), shown for your approval |
+
+After a turn that changed files, a dim line says `chook kept what the 3 files were before; /undo puts them back`. Before anything is put back, chook lists what it will do (`restore src/lib.rs`, `bring back NOTES.md`, `remove docs/api.md`, `remove the folder docs`) and asks `put the files back as they were to before question 2 (refactor)? [y/N]`. When something else changed one of the files since, its line says so and the question becomes `1 file was changed by something else since chook changed it: [o]verwrite it too, [s]kip it, or [n]o?`. A rewind of the conversation puts the question's text back into the input box. Merges of helpers in those turns are listed with the `git revert` command that undoes them. See [agent.md](agent.md#undoing-changes-checkpoints).
+
 ## MCP servers
 
 `/mcp` lists the [MCP servers](mcp.md) of the session in the footer's list: each with its state (ready with its tools, starting, waiting for your approval, off, failed with why), its transport and where it comes from (your config or the project's `.mcp.json`).
@@ -202,6 +235,33 @@ See [context.md](context.md) for how it works and the settings.
 Enter on a server shows what can be done with it, with its command line (for a project's server, exactly what approving it lets it do) and its fence: `approve`, `off` or `on` for this project, `restart`, and `tools`, which lists its tools by the names the model and the permission rules use (`mcp__github__get_issue`, `mcp:github:get_issue`) and its prompts as the commands that send them: `/mcp:SERVER:PROMPT ARGUMENTS`. `/mcp NAME` goes straight to one server. Without a terminal, `/mcp` prints the list.
 
 A call of an MCP tool shows as a line with the server, the tool and its arguments, then the first line of the result; Ctrl+C stops a call that takes too long and tells the server.
+
+## Hooks
+
+`/hooks` lists the session's [hooks](hooks.md): name, event, `match`, where it comes from and whether it runs (`ready`, `waits for approval`, `off`), with its command line. `/hooks approve NAME` (or `all`) shows what a project's hook would run and when, and asks before it approves it for this project.
+
+Each hook that runs is a line of its own, like a tool call:
+
+```
+ ● hook `fmt` (PostToolUse)
+   ⎿ ok · 0.2 s · added context
+```
+
+## Custom commands and skills
+
+[Custom commands](custom-commands.md) are typed like the built-in ones: `/review src/parse.rs`. Tab completes their names, and the list under the box shows each one's argument hint and description:
+
+```
+ ╭──────────────────────────────────────────────────────────╮
+ │ > /re                                                    │
+ ╰──────────────────────────────────────────────────────────╯
+      /rename
+      /resume
+      /retry
+      /review  FILE · Review a file for bugs and unclear names
+```
+
+`/help` lists them after the built-in commands, `/skills` lists the skills and the commands with where they come from and what their front matter sets (tools, model, effort). A command that sets them says so in a line before the answer (`/audit for this answer: model claude-haiku-5-5 · tools Read, Grep`).
 
 ## Folders
 

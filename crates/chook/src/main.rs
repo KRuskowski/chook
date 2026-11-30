@@ -14,6 +14,7 @@ mod attachments;
 mod chat;
 mod documents_cmd;
 mod fun;
+mod headless;
 mod instructions_cmd;
 mod mcp_dialog;
 mod memory_cli;
@@ -282,6 +283,42 @@ pub struct Cli {
   #[arg(long, help_heading = "Files and permissions")]
   pub workspaces: bool,
 
+  /// What to print: text (the default), json (one object when done) or
+  /// stream-json (every event as a JSON line, the result last). For
+  /// scripts and CI; see docs/scripting.md.
+  #[arg(
+    long,
+    value_enum,
+    value_name = "FORMAT",
+    default_value_t,
+    help_heading = "Scripting"
+  )]
+  pub output: headless::OutputFormat,
+
+  /// text (the question from the arguments and stdin; the default) or
+  /// stream-json (one message per line on stdin, `{"text": "..."}`).
+  #[arg(
+    long,
+    value_enum,
+    value_name = "FORMAT",
+    default_value_t,
+    help_heading = "Scripting"
+  )]
+  pub input: headless::InputFormat,
+
+  /// Most rounds of tool calls per question (default 30).
+  #[arg(long, value_name = "N", help_heading = "Scripting")]
+  pub max_turns: Option<usize>,
+
+  /// Stop once the answers cost this many dollars (needs the model's
+  /// price; see `chook -l`).
+  #[arg(long, value_name = "DOLLARS", help_heading = "Scripting")]
+  pub max_cost: Option<f64>,
+
+  /// Run no hooks this session (see docs/hooks.md).
+  #[arg(long, help_heading = "Files and permissions")]
+  pub no_hooks: bool,
+
   /// Start without memory: no remembered facts, no memory tools, no
   /// CHOOK.md instruction files.
   #[arg(long, help_heading = "Memory")]
@@ -437,11 +474,13 @@ fn main() -> ExitCode {
     mark_running();
     appimage_setup::offer();
   }
+  let output = cli.output;
   match start(cli) {
     Ok(code) => code,
     Err(e) => {
       let style = error_style();
       eprintln!("{}error:{} {e:#}", style.render(), style.render_reset());
+      headless::print_failure(output, &format!("{e:#}"));
       ExitCode::FAILURE
     }
   }
@@ -693,6 +732,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   });
   models::install(&file_config.models);
   chook_core::context::install(file_config.context.as_ref());
+  chook_core::checkpoints::install(file_config.checkpoints.as_ref());
 
   // The folders: a restart's, the project's, the root and --add-dir.
   let folders = if cli.chat_only(&file_config) || cli.list_models || cli.usage {
@@ -758,7 +798,12 @@ fn start(cli: Cli) -> Result<ExitCode> {
   };
   // A restarted session goes on with its conversation; the question and
   // piped input of the command line were for the first start.
-  let piped = if restarted { None } else { read_stdin()? };
+  let stream_in = cli.input == headless::InputFormat::StreamJson;
+  let piped = if restarted || stream_in {
+    None
+  } else {
+    read_stdin()?
+  };
   let stdin = piped.as_ref().and_then(Piped::text).map(str::to_string);
   let prompt = if restarted {
     String::new()
@@ -779,12 +824,33 @@ fn start(cli: Cli) -> Result<ExitCode> {
       bytes,
     )?);
   }
-  let interactive = restarted
-    || cli.interactive
-    || (prompt.trim().is_empty()
-      && std::io::stdin().is_terminal()
-      && files.is_empty());
+  let headless = cli.output != headless::OutputFormat::Text || stream_in;
+  if headless && cli.interactive {
+    bail!("--output and --input are for scripts; they do not go with -i");
+  }
+  if let Some(max) = cli.max_cost
+    && !(max > 0.0 && max.is_finite())
+  {
+    bail!("--max-cost takes a number of dollars above 0, e.g. 0.50");
+  }
+  if cli.max_turns == Some(0) {
+    bail!("--max-turns takes a number above 0");
+  }
+  if cli.max_cost.is_some() && chook_core::models::info(&model).price.is_none()
+  {
+    bail!(
+      "--max-cost needs the price of {model}, which chook does not know; \
+       set it under [models] in the config file (see docs/providers.md)"
+    );
+  }
+  let interactive = !headless
+    && (restarted
+      || cli.interactive
+      || (prompt.trim().is_empty()
+        && std::io::stdin().is_terminal()
+        && files.is_empty()));
   if !interactive
+    && !stream_in
     && matches!(start, Start::New)
     && prompt.trim().is_empty()
     && files.is_empty()
@@ -793,16 +859,20 @@ fn start(cli: Cli) -> Result<ExitCode> {
     bail!("nothing to ask: give a question or pipe some text in");
   }
   let carried = piped.as_ref().map(Piped::carried);
+  let custom = Arc::new(load_catalog(&file_config, folders.as_ref()));
   let agent = match folders {
     None => None,
-    Some(folders) => Some(start_tools(
-      &cli,
-      &provider,
-      &model,
-      &file_config,
-      carried.as_deref(),
-      folders,
-    )?),
+    Some(folders) => Some(
+      start_tools(
+        &cli,
+        &provider,
+        &model,
+        &file_config,
+        carried.as_deref(),
+        folders,
+      )?
+      .with_catalog(Arc::clone(&custom)),
+    ),
   };
   let effort = cli.effort.or_else(|| {
     file_config
@@ -832,6 +902,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
     effort,
     files,
     update,
+    custom,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
 }
@@ -859,6 +930,8 @@ fn relaunch_wanted(cli: &Cli, file: &FileConfig) -> bool {
     && !cli.chat_only(file)
     && !cli.list_models
     && !cli.usage
+    && cli.output == headless::OutputFormat::Text
+    && cli.input == headless::InputFormat::Text
     && (cli.interactive || cli.prompt.is_empty())
 }
 
@@ -892,6 +965,28 @@ struct Opening {
   files: Vec<chook_core::attach::Attachment>,
   /// The daily look for a newer release, when it is on.
   update: Option<updates::Check>,
+  /// Custom commands and skills.
+  custom: Arc<chook_core::custom_commands::Catalog>,
+}
+
+/// The custom commands and skills of the session, read now (the config
+/// folder is out of reach once the session is locked).
+fn load_catalog(
+  file: &FileConfig,
+  folders: Option<&project_cmd::SessionFolders>,
+) -> chook_core::custom_commands::Catalog {
+  use chook_core::custom_commands::{Catalog, Sources};
+  let paths = folders
+    .map(|f| f.folders.list.iter().map(|f| f.path.clone()).collect())
+    .unwrap_or_default();
+  Catalog::load(
+    Sources::from_config(
+      file.custom_commands.as_ref(),
+      config::config_path().as_deref(),
+      paths,
+    )
+    .tighten(),
+  )
 }
 
 /// `[updates] check` of the config file.
@@ -1097,6 +1192,10 @@ fn start_tools(
     .with_audit_log(AuditLog::in_dir(&data))
     .allow_secrets(cli.allow_secrets);
 
+  // The hooks: the user's config and the project files are read now,
+  // before the lock.
+  let hooks = session_hooks(cli, file, user_path.as_deref(), &folders, &data)?;
+
   // The temporary folder, made now so that the lock includes it; this
   // also removes what crashed sessions left there.
   if let Err(e) = chook_core::scratch::init(&data) {
@@ -1121,6 +1220,8 @@ fn start_tools(
       .map(|p| p.order.clone())
       .unwrap_or_default(),
   });
+  // The web: the search service's key is read now, before the lock.
+  let web_plan = web_plan(&settings, provider, file);
   let (supervisor, helpers_error) =
     if !helpers::is_helper() && (lock_planned || helper_setup.is_ok()) {
       start_supervisor(
@@ -1129,6 +1230,10 @@ fn start_tools(
           helpers: helper_setup.as_ref().ok().cloned(),
           exec: settings.exec.clone(),
           events: true,
+          web: web_plan.as_ref().map(|w| supervisor::WebSetup {
+            allow_private: w.allow_private,
+            search: w.searcher.clone(),
+          }),
         },
         lock_planned,
       )
@@ -1360,6 +1465,27 @@ fn start_tools(
       audit: Some(AuditLog::in_dir(&data)),
     },
   );
+  let web = web_plan.and_then(|plan| {
+    let route = if lock.active() {
+      // The locked network reaches only the provider: the supervisor
+      // fetches.
+      let (client, _) = supervisor.as_ref()?;
+      chook_core::web::Route::Supervisor(Arc::clone(client))
+    } else {
+      chook_core::web::Route::Direct {
+        fetcher: chook_core::web::net::Fetcher {
+          allow_private: plan.allow_private,
+          ..Default::default()
+        },
+        searcher: plan.searcher,
+      }
+    };
+    Some(Arc::new(chook_core::web::Web::new(
+      route,
+      plan.via,
+      Some(chook_core::web::cache::Cache::in_data_dir(&data)),
+    )))
+  });
   let mut agent = Agent::new(
     sandbox,
     &settings,
@@ -1367,9 +1493,11 @@ fn start_tools(
     helpers,
     supervisor.map(|(client, _)| client),
   )
+  .with_hooks(hooks)
   .with_memory(memory)
   .with_instructions(editor)
   .with_documents(documents)
+  .with_web(web)
   .with_folders(folders)
   .with_run(run);
   if let (Some(m), Some(plan)) = (mcp, mcp_plan) {
@@ -1382,6 +1510,130 @@ fn start_tools(
     agent = agent.with_mcp(m, plan);
   }
   Ok(agent)
+}
+
+/// The web of a session, before the lock.
+struct WebPlan {
+  via: chook_core::web::SearchVia,
+  searcher: Option<chook_core::web::search::Searcher>,
+  allow_private: bool,
+}
+
+/// What the settings say about the web (see docs/web.md): none when it
+/// is off or the session is a helper's; the search service with its key
+/// (read now, before the lock), or the provider's own search for a
+/// provider that speaks the Claude Messages API.
+fn web_plan(
+  settings: &settings::Settings,
+  provider: &Provider,
+  file: &FileConfig,
+) -> Option<WebPlan> {
+  use chook_core::settings::SearchChoice;
+  use chook_core::web::SearchVia;
+  if !settings.web.enabled || helpers::is_helper() {
+    return None;
+  }
+  let claude = provider.protocol == config::Protocol::Anthropic;
+  let mut searcher = None;
+  let via = match settings.web.search {
+    SearchChoice::Off => SearchVia::Off,
+    SearchChoice::Auto if claude => SearchVia::Provider,
+    SearchChoice::Auto => SearchVia::Off,
+    SearchChoice::Provider if claude => SearchVia::Provider,
+    SearchChoice::Provider => {
+      dim_note(&format!(
+        "[web] search = \"provider\": {} has no search of its own that \
+         works with chook's tools; web_search is off (docs/web.md)",
+        provider.name
+      ));
+      SearchVia::Off
+    }
+    SearchChoice::Service(backend) => {
+      let web = file.web.clone().unwrap_or_default();
+      // In the Windows sandbox the supervisor has the key already.
+      let key = if inside_confined_copy() {
+        Ok(None)
+      } else {
+        web.key_source().resolve()
+      };
+      match key.and_then(|key| {
+        let endpoint = settings
+          .web
+          .searxng_url
+          .clone()
+          .filter(|_| backend == chook_core::web::search::Backend::Searxng);
+        chook_core::web::search::Searcher::new(backend, endpoint, key)
+      }) {
+        Ok(s) => {
+          searcher = Some(s);
+          SearchVia::Service(backend)
+        }
+        Err(_) if inside_confined_copy() => SearchVia::Service(backend),
+        Err(e) => {
+          dim_note(&format!("web search is off: {e:#}"));
+          SearchVia::Off
+        }
+      }
+    }
+  };
+  Some(WebPlan {
+    via,
+    searcher,
+    allow_private: settings.web.allow_private,
+  })
+}
+
+/// True inside the sandboxed copy of chook (Windows).
+#[cfg(windows)]
+fn inside_confined_copy() -> bool {
+  chook_core::appcontainer::inside()
+}
+
+#[cfg(not(windows))]
+fn inside_confined_copy() -> bool {
+  false
+}
+
+/// The session's hooks (see chook_core::hooks): the user's `[[hooks]]`
+/// and the project files' (each waiting for approval).
+fn session_hooks(
+  cli: &Cli,
+  file: &FileConfig,
+  user_path: Option<&std::path::Path>,
+  folders: &chook_core::projects::Folders,
+  data: &std::path::Path,
+) -> Result<chook_core::hooks::Hooks> {
+  use chook_core::hooks::{Hooks, Setup};
+  let paths: Vec<PathBuf> =
+    folders.list.iter().map(|f| f.path.clone()).collect();
+  let user = match (&file.text, user_path) {
+    (Some(text), Some(path)) if !file.hooks.is_empty() => {
+      Some((text.as_ref(), path))
+    }
+    _ => None,
+  };
+  let (hooks, problems) =
+    Setup::load(user, &paths, file.project_hooks != Some(false))?;
+  let cwd = paths.first().cloned().unwrap_or_default();
+  // A helper's approvals are its project's.
+  let project = if helpers::is_helper() {
+    std::env::var_os(chook_core::memory::session::PROJECT_ENV)
+      .map(PathBuf::from)
+      .unwrap_or_else(|| cwd.clone())
+  } else {
+    cwd.clone()
+  };
+  Ok(Hooks::new(Setup {
+    hooks,
+    problems,
+    cwd,
+    project,
+    data_dir: Some(data.to_path_buf()),
+    audit: Some(AuditLog::in_dir(data)),
+    off: cli
+      .no_hooks
+      .then(|| "switched off with --no-hooks".to_string()),
+  }))
 }
 
 /// How the session's MCP servers are reached: a host process when the
@@ -1457,6 +1709,9 @@ fn carry(
       (dir.join("themes"), true),
       (dir.join("CHOOK.md"), false),
       (dir.join(chook_core::projects::DIR), true),
+      // Custom commands and skills (see chook_core::custom_commands).
+      (dir.join("commands"), true),
+      (dir.join("skills"), true),
     ] {
       read_only.push(path.clone());
       seal.push(Seal { path, folder });
@@ -1470,6 +1725,17 @@ fn carry(
   // (`~/.claude/CLAUDE.md`): readable inside, since the sandboxed copy
   // reads the instruction files again.
   read_only.extend(user_instruction_files.iter().cloned());
+  // Claude Code's own commands and skills, when the user asked for them.
+  if file
+    .custom_commands
+    .as_ref()
+    .and_then(|c| c.claude_user)
+    .unwrap_or(false)
+    && let Some(home) = dirs::home_dir()
+  {
+    read_only.push(home.join(".claude/commands"));
+    read_only.push(home.join(".claude/skills"));
+  }
   chook_core::appcontainer::Carry {
     kind,
     // Without a config file the warden hands over an empty one: the
@@ -1595,6 +1861,7 @@ fn build_session(
   model: String,
   effort: Option<effort::Effort>,
   agent: Option<Agent>,
+  custom: Arc<chook_core::custom_commands::Catalog>,
 ) -> Result<Session> {
   let client = Client::new(&provider)?;
   if cli.temperature.is_some()
@@ -1623,6 +1890,7 @@ fn build_session(
     effort_wanted: effort,
     effort: None,
     agent,
+    custom: Some(custom),
   })
 }
 
@@ -1633,12 +1901,37 @@ async fn run(
   opening: Opening,
   agent: Option<Agent>,
 ) -> Result<ExitCode> {
-  let session = build_session(&cli, provider, model, opening.effort, agent)?;
+  let session = build_session(
+    &cli,
+    provider,
+    model,
+    opening.effort,
+    agent,
+    Arc::clone(&opening.custom),
+  )?;
   let opts = TurnOptions {
     raw: cli.raw,
     show_reasoning: cli.reasoning,
     quiet: cli.quiet,
   };
+  if cli.output != headless::OutputFormat::Text
+    || cli.input == headless::InputFormat::StreamJson
+  {
+    return headless::run(
+      session,
+      headless::Run {
+        output: cli.output,
+        input: cli.input,
+        first: opening.prompt,
+        files: opening.files,
+        paths: cli.attach.clone(),
+        start: opening.start,
+        max_rounds: cli.max_turns,
+        max_cost: cli.max_cost,
+      },
+    )
+    .await;
+  }
   // One-shot questions go through the chat loop too, so they are saved and
   // `chook -c` can continue them.
   let first = repl::First {
@@ -1653,6 +1946,7 @@ async fn run(
     opening.interactive,
     opening.start,
     opening.update,
+    (cli.max_turns, cli.max_cost),
   )
   .await
 }

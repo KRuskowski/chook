@@ -1,0 +1,123 @@
+{
+  "$defs": {
+    "HookInfo": {
+      "description": "One hook.",
+      "properties": {
+        "approval": {
+          "default": null,
+          "description": "For a project's hook: what approving it lets it do, for a dialog.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approved": {
+          "description": "The user's own, or a project's approved for this definition.",
+          "type": "boolean"
+        },
+        "event": {
+          "description": "`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `SessionStart`,\n`Stop`, `HelperStart` or `HelperStop`.",
+          "type": "string"
+        },
+        "fail_closed": {
+          "description": "A failure refuses (for events that can refuse).",
+          "type": "boolean"
+        },
+        "matcher": {
+          "default": null,
+          "description": "Its `match`, as written.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "description": "`user` or `project`.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The command line, as written.",
+          "type": "string"
+        },
+        "source": {
+          "description": "`<file>:<line>`.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/HookState"
+        },
+        "timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "event",
+        "run",
+        "timeout_secs",
+        "fail_closed",
+        "origin",
+        "source",
+        "approved",
+        "state"
+      ],
+      "type": "object"
+    },
+    "HookState": {
+      "description": "Whether a hook runs.",
+      "oneOf": [
+        {
+          "const": "ready",
+          "description": "It runs when its event comes.",
+          "type": "string"
+        },
+        {
+          "const": "needs_approval",
+          "description": "A project's hook not approved for this definition: it does not run.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "It cannot run in this session (no command runner, `--no-hooks`, a\nproject's hook on a system without a command sandbox).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The hooks of a session.",
+  "properties": {
+    "hooks": {
+      "items": {
+        "$ref": "#/$defs/HookInfo"
+      },
+      "type": "array"
+    },
+    "problems": {
+      "default": [],
+      "description": "Definitions that could not be used (a bad project file), one line\neach.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "unavailable": {
+      "default": null,
+      "description": "Why no hook runs in this session, if none does.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "hooks"
+  ],
+  "title": "HookList",
+  "type": "object"
+}

@@ -29,7 +29,7 @@ use crate::model::{
   mode_name,
 };
 use crate::motion;
-use crate::transcript::{Entry, Item, ToolState};
+use crate::transcript::{Entry, Item, ToolState, Web};
 use crate::ui::{self, Icon, Look, Rich};
 
 pub mod attach;
@@ -37,6 +37,7 @@ pub mod documents;
 pub mod editor;
 pub mod instructions;
 pub mod memory;
+pub mod rewind;
 pub mod sidebar;
 
 pub const LIST_ID: &str = "transcript";
@@ -121,6 +122,11 @@ pub fn tool_icon(tool: &str) -> Icon {
   // resources.
   if t.starts_with("mcp__") || t.starts_with("mcp_") {
     Icon::Cpu
+  } else if t == "hook" {
+    // A hook of the user's or the project's (docs/hooks.md).
+    Icon::Zap
+  } else if t == "use_skill" {
+    Icon::WandSparkles
   } else if has(&["read", "view", "cat"]) {
     Icon::FileText
   } else if has(&["write", "edit", "patch", "replace"]) {
@@ -139,6 +145,134 @@ pub fn tool_icon(tool: &str) -> Icon {
     Icon::Globe
   } else {
     Icon::Wrench
+  }
+}
+
+/// A domain as a small chip: its name, no picture from the site.
+fn domain_chip(domain: &str, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let mut chip = ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 4.0,
+      align_items: Align::Center,
+      ..Layout::default()
+    },
+    3.0,
+    BoxStyle::fill(c.surface)
+      .with_radius(6.0)
+      .with_border(c.border, 1.0),
+    vec![
+      Rich::new()
+        .icon(Icon::Globe, c.text_secondary)
+        .add(" ", c.text)
+        .add(&ui::fit(domain, FontFace::Sans, 12.0, 260.0), c.text)
+        .label(12.0),
+    ],
+  );
+  ui::set_height(&mut chip, 22.0);
+  chip
+}
+
+/// A link for a web card's markdown: the text with `[`, `]` escaped,
+/// the address only when it is http or https.
+fn web_link(text: &str, url: &str) -> String {
+  let text = text.replace('[', "\\[").replace(']', "\\]");
+  if url.starts_with("https://") || url.starts_with("http://") {
+    let url = url
+      .replace(' ', "%20")
+      .replace(')', "%29")
+      .replace('(', "%28");
+    format!("[{text}]({url})")
+  } else {
+    text
+  }
+}
+
+/// What a web call got: the page's domain, its title as a link (opened
+/// only on a click), sizes and whether it was indexed; or a search's
+/// results. Links report `web<id>:link:<url>` (see `App::click`).
+fn web_card(id: u64, web: &Web, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let link_style = small_md(theme, c.text_secondary, 12.5);
+  match web {
+    Web::Page(p) => {
+      let mut meta = format!(
+        "{} → {}",
+        chook_protocol::attach::size_label(p.bytes),
+        chook_protocol::attach::size_label(p.kept)
+      );
+      if p.indexed {
+        meta.push_str(&format!(
+          " · indexed, {} passages",
+          p.chunks.unwrap_or_default()
+        ));
+      }
+      if p.cached {
+        meta.push_str(" · cached");
+      }
+      if p.truncated {
+        meta.push_str(" · cut at the size limit");
+      }
+      let head = ui::row(
+        8.0,
+        22.0,
+        vec![
+          domain_chip(&p.domain, theme),
+          ui::label(&meta, 12.0, c.text_secondary),
+        ],
+      );
+      let title = p.title.clone().unwrap_or_else(|| p.url.clone());
+      let link = ui::markdown(
+        Some(format!("web{id}")),
+        &web_link(&title, &p.url),
+        link_style,
+      );
+      ui::column(4.0, vec![head, link])
+    }
+    Web::Search {
+      via,
+      results,
+      error,
+      ..
+    } => {
+      let via = match via.as_str() {
+        "provider" => "the provider's search".to_string(),
+        "searxng" => "SearXNG".to_string(),
+        "brave" => "Brave Search".to_string(),
+        "tavily" => "Tavily".to_string(),
+        other => other.to_string(),
+      };
+      let mut lines: Vec<String> = results
+        .iter()
+        .take(8)
+        .map(|r| {
+          let title = if r.title.is_empty() { &r.url } else { &r.title };
+          format!("- {} · {}", web_link(title, &r.url), r.domain)
+        })
+        .collect();
+      if results.len() > 8 {
+        lines.push(format!("- … {} more", results.len() - 8));
+      }
+      if let Some(e) = error {
+        lines.push(e.clone());
+      }
+      let n = results.len();
+      let head = ui::label(
+        &format!("{n} result{} by {via}", if n == 1 { "" } else { "s" }),
+        12.0,
+        c.text_secondary,
+      );
+      let mut parts = vec![head];
+      if !lines.is_empty() {
+        parts.push(ui::markdown(
+          Some(format!("web{id}")),
+          &lines.join("\n"),
+          link_style,
+        ));
+      }
+      ui::column(4.0, parts)
+    }
   }
 }
 
@@ -1358,6 +1492,111 @@ fn indexing(m: &Model, theme: &Theme) -> Option<Widget> {
   )
 }
 
+/// Most custom commands the list above the composer shows.
+const SLASH_ROWS: usize = 8;
+
+/// The custom commands that fit the `/name` being typed in the
+/// composer, with their argument hints and descriptions: a click (or
+/// Tab, ↑↓ to choose) puts one in the composer.
+fn slash_list(app: &App) -> Option<Widget> {
+  if app.model.tab != Tab::Main {
+    return None;
+  }
+  let found = app.model.slash_matches(&app.composer);
+  if found.is_empty() {
+    return None;
+  }
+  let theme = &app.theme;
+  let c = &theme.colors;
+  // The main column, less its margins and the list's padding.
+  let width = (app.size.x - sidebar_width(app) - 46.0).max(240.0);
+  let selected = app.slash_selected.min(found.len() - 1);
+  let mut rows = vec![
+    Rich::new()
+      .icon(Icon::WandSparkles, pal().khaki)
+      .bold("Custom commands", c.text)
+      .add("   Tab puts it in · ↑↓ choose", c.text_disabled)
+      .label(12.0),
+  ];
+  let start = selected.saturating_sub(SLASH_ROWS - 1);
+  for (i, cmd) in found.iter().enumerate().skip(start).take(SLASH_ROWS) {
+    let name = format!("/{}", cmd.name);
+    let hint = cmd.argument_hint.clone().unwrap_or_default();
+    let what = cmd.description.clone().unwrap_or_default();
+    let origin = match cmd.origin.as_str() {
+      "user" => "yours",
+      "claude-user" => "yours (Claude Code)",
+      "claude-project" => "project (Claude Code)",
+      _ => "project",
+    };
+    let name_w = width * 0.26;
+    let hint_w = width * 0.16;
+    let action = format!("slash:{}", cmd.name);
+    let mut row = ui::clickable_row(
+      width,
+      28.0,
+      vec![
+        (
+          10.0,
+          ui::label_in(
+            &ui::fit(&name, FontFace::Mono, 13.0, name_w - 14.0),
+            13.0,
+            c.text,
+            Some("mono"),
+          ),
+        ),
+        (
+          10.0 + name_w,
+          ui::label(
+            &ui::fit(&hint, FontFace::Sans, 12.0, hint_w - 8.0),
+            12.0,
+            c.text_disabled,
+          ),
+        ),
+        (
+          10.0 + name_w + hint_w,
+          ui::label(
+            &ui::fit(
+              &what,
+              FontFace::Sans,
+              12.5,
+              width - name_w - hint_w - 120.0,
+            ),
+            12.5,
+            c.text_secondary,
+          ),
+        ),
+        (width - 100.0, ui::label(origin, 11.0, c.text_disabled)),
+      ],
+      &action,
+      i == selected,
+      theme,
+    );
+    ui::ease_hover_row(&mut row, app.hover(&action));
+    rows.push(row);
+  }
+  if found.len() > SLASH_ROWS {
+    rows.push(ui::label(
+      &format!("… {} more", found.len() - SLASH_ROWS),
+      11.5,
+      c.text_disabled,
+    ));
+  }
+  Some(ui::container(
+    Layout {
+      direction: Direction::Column,
+      spacing: 2.0,
+      align_items: Align::Start,
+      ..Layout::default()
+    },
+    8.0,
+    BoxStyle::fill(c.surface)
+      .with_radius(10.0)
+      .with_border(c.border, 1.0),
+    rows,
+  ))
+}
+
 fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
   if m.queued.is_empty() || m.tab != Tab::Main {
     return None;
@@ -1488,6 +1727,9 @@ pub fn session(app: &App, list: Widget) -> Widget {
   }
   if app.model.ready() && composer_shown(app) {
     body_children.push(working_slot(app));
+    if let Some(list) = slash_list(app) {
+      body_children.push(list);
+    }
     body_children.push(composer(app));
   }
   body_children.push(status_bar(app));
@@ -1690,7 +1932,12 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       card(BoxStyle::default(), children)
     }
-    Entry::User { text, attachments } => {
+    Entry::User {
+      text,
+      attachments,
+      turn,
+      changed,
+    } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
       let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
@@ -1724,6 +1971,23 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       if !text.trim().is_empty() || attachments.is_empty() {
         children.push(bubble);
+      }
+      // What its turn changed can be put back.
+      if let Some(t) = turn
+        && *changed > 0
+      {
+        let what = if *changed == 1 {
+          "Undo changes (1 file)".to_string()
+        } else {
+          format!("Undo changes ({changed} files)")
+        };
+        children.push(ui::icon_button(
+          Icon::Undo2,
+          &what,
+          &format!("undo:{t}"),
+          Look::Flat,
+          theme,
+        ));
       }
       margin(ui::container(
         Layout {
@@ -1783,6 +2047,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       detail,
       tool,
       attachments,
+      web,
       ..
     } => {
       // The tool's own icon once done; how it stands before and if not.
@@ -1799,7 +2064,10 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         _ => title.clone().unwrap_or_else(|| label.clone()),
       };
       let mut text = format!("**{dot}** {what}");
-      if let Some(d) = detail.as_ref().filter(|d| !d.is_empty()) {
+      // A web card says it all below.
+      if let Some(d) =
+        detail.as_ref().filter(|d| !d.is_empty() && web.is_none())
+      {
         text.push_str(" · ");
         text.push_str(d);
       }
@@ -1810,9 +2078,17 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         text = format!("{} {text}", Icon::CornerDownRight);
       }
       let line = ui::markdown(body_id, &text, s);
-      match attach::card_files(id, attachments, true, theme) {
-        Some(files) => indented(ui::column(6.0, vec![line, files])),
-        None => indented(line),
+      let mut parts = vec![line];
+      if let Some(w) = web {
+        parts.push(web_card(id, w, theme));
+      }
+      if let Some(files) = attach::card_files(id, attachments, true, theme) {
+        parts.push(files);
+      }
+      if parts.len() == 1 {
+        indented(parts.remove(0))
+      } else {
+        indented(ui::column(6.0, parts))
       }
     }
     Entry::Command {

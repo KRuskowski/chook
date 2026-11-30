@@ -1007,12 +1007,19 @@ fn read_only_agent_offers_no_write_tools() {
   );
   assert_ok(&out);
   // Plan mode (no status line with -q): only the reading tools, the
-  // memory's included.
+  // memory's and the web's included.
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 2);
   assert_eq!(
     tool_names(&reqs[0]),
-    ["list_files", "read_file", "search", "recall", "memory_get"]
+    [
+      "list_files",
+      "read_file",
+      "search",
+      "recall",
+      "memory_get",
+      "web_fetch"
+    ]
   );
   let result = tool_result(&reqs[1], "call_e1");
   assert!(result.contains("read-only"), "{result}");
@@ -1101,6 +1108,10 @@ fn file_tools_are_the_default_and_chat_has_none() {
       "search",
       "write_file",
       "edit_file",
+      "multi_edit",
+      "create_dir",
+      "delete_file",
+      "move_file",
       "run_command",
       "command_output",
       "stop_command",
@@ -1109,7 +1120,8 @@ fn file_tools_are_the_default_and_chat_has_none() {
       "remember",
       "link_memories",
       "forget_memory",
-      "supersede_memory"
+      "supersede_memory",
+      "web_fetch"
     ]
   );
   assert!(body(&reqs[1]).get("tools").is_none(), "{}", reqs[1].body);

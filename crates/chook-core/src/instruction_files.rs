@@ -76,6 +76,61 @@ pub fn template(scope: p::InstructionScope) -> String {
   )
 }
 
+/// What `/init` writes and what it tells the model: the project's
+/// `CHOOK.md` when there is one (to improve it), else its `AGENTS.md`
+/// when there is one (likewise), else a new `CHOOK.md`.
+pub fn init_target(root: &Path) -> (PathBuf, String) {
+  let chook = root.join(FILE_NAME);
+  let agents = root.join("AGENTS.md");
+  let (path, existing) = if chook.is_file() {
+    (chook, true)
+  } else if agents.is_file() {
+    (agents, true)
+  } else {
+    (chook, false)
+  };
+  let name = path
+    .file_name()
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  let mut prompt = format!(
+    "/init: Look through this project with list_files, search and \
+     read_file, then {} `{name}` at the top of the project folder: \
+     standing instructions for an AI coding assistant working in this \
+     repository. Keep it concise (about 60 lines at most, short bullet \
+     points under a few headings) and include only what you verified in \
+     the files:\n\
+     - how to build, test, lint and run it: the exact commands, from the \
+     build files, CI configuration, scripts and README;\n\
+     - the layout: the main folders and what they hold;\n\
+     - conventions the code and the repository follow (style, naming, \
+     formatting tools, tests, commit messages, changelog);\n\
+     - gotchas: anything surprising, generated files, what not to touch.\n\
+     No generic advice that holds for every project, and nothing \
+     secret. ",
+    if existing { "improve" } else { "write" }
+  );
+  if existing {
+    prompt.push_str(&format!(
+      "`{name}` exists already: read it first and propose improvements \
+       with edit_file or multi_edit: correct what is out of date, add what \
+       is missing, keep what is right and the user's own wording; do not \
+       start it over. If it needs nothing, say so and change nothing."
+    ));
+  } else {
+    prompt.push_str(
+      "Write it with write_file. Other instruction files the project has \
+       (CLAUDE.md, .cursorrules, ...) are worth reading; do not repeat \
+       them word for word.",
+    );
+  }
+  prompt.push_str(&format!(
+    " Only `{name}` can be changed now, and the user sees the change \
+     before it is written. End with a short note on what you wrote."
+  ));
+  (path, prompt)
+}
+
 /// The user's own instruction file: `CHOOK.md` in chook's config folder.
 pub fn global_path() -> Option<PathBuf> {
   instructions::user_dir().map(|d| d.join(FILE_NAME))

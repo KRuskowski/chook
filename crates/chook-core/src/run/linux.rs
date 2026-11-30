@@ -448,8 +448,11 @@ struct Prepared {
   argv: Vec<*const libc::c_char>,
   envp: Vec<*const libc::c_char>,
   cwd: CString,
+  /// The command's stdin: /dev/null, or a file holding its input.
   devnull: OwnedFd,
   out_w: OwnedFd,
+  /// The command's stdout when it is kept apart from its stderr.
+  stdout_w: Option<OwnedFd>,
   err_w: OwnedFd,
   nested: RawFd,
   pidns: bool,
@@ -464,6 +467,37 @@ fn pipe() -> Result<(OwnedFd, OwnedFd)> {
   }
   // SAFETY: two new descriptors owned from here on.
   Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// A file without a name holding `bytes`, read from the start: a
+/// command's stdin. A memory file (no path a command could open and
+/// change), else a pipe the bytes are written into first (they must fit
+/// its buffer: nothing reads it before the command starts).
+fn input_file(bytes: &[u8]) -> Result<File> {
+  use std::io::{Seek, Write};
+  // SAFETY: a plain system call with a NUL-terminated name.
+  let fd =
+    unsafe { libc::memfd_create(c"chook-input".as_ptr(), libc::MFD_CLOEXEC) };
+  if fd >= 0 {
+    // SAFETY: a new descriptor owned from here on.
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    file
+      .write_all(bytes)
+      .context("cannot write a command's input")?;
+    file
+      .seek(std::io::SeekFrom::Start(0))
+      .context("cannot write a command's input")?;
+    return Ok(file);
+  }
+  if bytes.len() > 4096 {
+    bail!("the command's input is too long for a pipe");
+  }
+  let (r, w) = pipe()?;
+  let mut w = File::from(w);
+  w.write_all(bytes)
+    .context("cannot write a command's input")?;
+  drop(w);
+  Ok(File::from(r))
 }
 
 /// clone(2) as fork, optionally into a new pid namespace.
@@ -544,12 +578,16 @@ unsafe fn reaper(p: &Prepared) -> ! {
       libc::sigemptyset(&mut empty);
       libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
       libc::dup2(p.devnull.as_raw_fd(), 0);
-      libc::dup2(p.out_w.as_raw_fd(), 1);
+      let stdout = p.stdout_w.as_ref().unwrap_or(&p.out_w);
+      libc::dup2(stdout.as_raw_fd(), 1);
       libc::dup2(p.out_w.as_raw_fd(), 2);
       libc::execve(p.shell.as_ptr(), p.argv.as_ptr(), p.envp.as_ptr());
       fail(err_w, 4);
     }
     libc::close(p.out_w.as_raw_fd());
+    if let Some(w) = &p.stdout_w {
+      libc::close(w.as_raw_fd());
+    }
     libc::close(p.err_w.as_raw_fd());
     libc::close(p.devnull.as_raw_fd());
     loop {
@@ -574,13 +612,17 @@ unsafe fn reaper(p: &Prepared) -> ! {
 
 impl Confined {
   /// Starts `command` with the shell of `setup` in `cwd`. The returned
-  /// file is the read end of its output (stdout and stderr).
+  /// file is the read end of its output (stdout and stderr; with `split`
+  /// stderr only, and the second file is the read end of its stdout).
+  /// `input` is what it reads on stdin (else /dev/null).
   pub fn spawn(
     &self,
     setup: &Setup,
     command: &str,
     cwd: &Path,
-  ) -> Result<(Proc, File)> {
+    input: Option<&[u8]>,
+    split: bool,
+  ) -> Result<(Proc, File, Option<File>)> {
     let Some((program, args)) = setup.shell.split_first() else {
       bail!("no shell is set");
     };
@@ -605,8 +647,17 @@ impl Confined {
     let mut argv_ptrs: Vec<*const libc::c_char> =
       argv.iter().map(|c| c.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
-    let devnull = File::open("/dev/null").context("cannot open /dev/null")?;
+    let devnull = match input {
+      Some(bytes) => input_file(bytes)?,
+      None => File::open("/dev/null").context("cannot open /dev/null")?,
+    };
     let (out_r, out_w) = pipe()?;
+    let (stdout_r, stdout_w) = if split {
+      let (r, w) = pipe()?;
+      (Some(File::from(r)), Some(w))
+    } else {
+      (None, None)
+    };
     let (err_r, err_w) = pipe()?;
     let prepared = Prepared {
       shell: cstr(program.as_bytes(), "shell")?,
@@ -617,6 +668,7 @@ impl Confined {
       cwd: cstr(cwd.as_os_str().as_bytes(), "folder")?,
       devnull: devnull.into(),
       out_w,
+      stdout_w,
       err_w,
       nested: self.nested.as_ref().map_or(-1, |f| f.as_raw_fd()),
       pidns: self.pidns.load(Ordering::Relaxed),
@@ -639,13 +691,17 @@ impl Confined {
         // SAFETY: in the child.
         unsafe { reaper(&prepared) };
       }
-      return self.after_clone(pid, prepared, out_r, err_r);
+      return self
+        .after_clone(pid, prepared, out_r, err_r)
+        .map(|(p, f)| (p, f, stdout_r));
     }
     if pid == 0 {
       // SAFETY: in the child.
       unsafe { reaper(&prepared) };
     }
-    self.after_clone(pid, prepared, out_r, err_r)
+    self
+      .after_clone(pid, prepared, out_r, err_r)
+      .map(|(p, f)| (p, f, stdout_r))
   }
 
   fn after_clone(

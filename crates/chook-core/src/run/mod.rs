@@ -698,6 +698,8 @@ mod tests {
       }),
       output,
       line: None,
+      stdout: None,
+      hidden: false,
     };
     let text = result_text(&info, 1000);
     assert!(

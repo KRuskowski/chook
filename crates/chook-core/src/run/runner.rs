@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::sys;
-use super::wire::{Message, Request, Setup};
+use super::wire::{MAX_INPUT, MAX_STDOUT, Message, Request, Setup};
 
 /// The hidden first argument that turns chook into the runner.
 pub const ARG: &str = "__runner";
@@ -57,6 +57,9 @@ struct Cmd {
   drained: bool,
   /// `Exited` was sent.
   reported: bool,
+  /// For a command with its stdout apart: what it printed there, once
+  /// all of it was read (`None` while it is read).
+  stdout: Option<Option<String>>,
 }
 
 struct Runner {
@@ -127,7 +130,9 @@ pub fn main() -> ExitCode {
         command,
         cwd,
         timeout_ms,
-      }) => runner.start(id, &command, &cwd, timeout_ms),
+        input,
+        split,
+      }) => runner.start(id, &command, &cwd, timeout_ms, input, split),
       Ok(Request::Stop { id }) => runner.stop(id),
       Ok(Request::Shutdown) => break,
       Err(e) => send(
@@ -155,10 +160,18 @@ impl Runner {
     command: &str,
     cwd: &std::path::Path,
     timeout_ms: Option<u64>,
+    input: Option<String>,
+    split: bool,
   ) {
     let failed = |message: String| {
       send(&self.out, &Message::Failed { id, message });
     };
+    if input.as_ref().is_some_and(|i| i.len() > MAX_INPUT) {
+      return failed(format!(
+        "the input is longer than {} KB",
+        MAX_INPUT / 1024
+      ));
+    }
     if !self
       .setup
       .cwd_roots
@@ -177,7 +190,14 @@ impl Runner {
       drop(cmds);
       return failed(format!("command {id} exists already"));
     }
-    let (proc, output) = match self.confined.spawn(&self.setup, command, cwd) {
+    let spawned = self.confined.spawn(
+      &self.setup,
+      command,
+      cwd,
+      input.as_deref().map(str::as_bytes),
+      split,
+    );
+    let (proc, output, stdout) = match spawned {
       Ok(p) => p,
       Err(e) => {
         drop(cmds);
@@ -199,6 +219,7 @@ impl Runner {
         exit: None,
         drained: false,
         reported: false,
+        stdout: if split { Some(None) } else { None },
       },
     );
     drop(cmds);
@@ -206,6 +227,10 @@ impl Runner {
     {
       let r = Arc::clone(self);
       std::thread::spawn(move || r.forward(id, output));
+    }
+    if let Some(file) = stdout {
+      let r = Arc::clone(self);
+      std::thread::spawn(move || r.collect_stdout(id, file));
     }
     let r = Arc::clone(self);
     self.confined.watch(
@@ -266,6 +291,30 @@ impl Runner {
     self.drained(id);
   }
 
+  /// Reads a split command's stdout to its end, keeping the first
+  /// [`MAX_STDOUT`] bytes for its `Exited`.
+  fn collect_stdout(&self, id: u64, mut file: std::fs::File) {
+    let mut kept = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+      match file.read(&mut buf) {
+        Ok(0) => break,
+        Ok(n) => {
+          let room = MAX_STDOUT.saturating_sub(kept.len());
+          kept.extend_from_slice(&buf[..n.min(room)]);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(_) => break,
+      }
+    }
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    let mut cmds = self.cmds.lock().expect("commands");
+    if let Some(c) = cmds.get_mut(&id) {
+      c.stdout = Some(Some(text));
+    }
+    self.report(&mut cmds, id);
+  }
+
   /// Sends the ring's text, the bytes before it as skipped.
   fn flush_ring(&self, id: u64, ring: &mut Vec<u8>, skipped: &mut u64) {
     let len = ring.len() as u64;
@@ -312,7 +361,8 @@ impl Runner {
     let Some((code, signal, at)) = c.exit else {
       return;
     };
-    if c.reported || !(c.drained || at.elapsed() > DRAIN) {
+    let stdout_in = !matches!(c.stdout, Some(None));
+    if c.reported || !((c.drained && stdout_in) || at.elapsed() > DRAIN) {
       return;
     }
     c.reported = true;
@@ -323,6 +373,7 @@ impl Runner {
       timed_out: c.timed_out,
       stopped: c.stopped,
       duration_ms: at.duration_since(c.started).as_millis() as u64,
+      stdout: c.stdout.take().map(Option::unwrap_or_default),
     };
     cmds.remove(&id);
     send(&self.out, &msg);

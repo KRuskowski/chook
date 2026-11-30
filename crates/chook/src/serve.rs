@@ -153,6 +153,10 @@ pub struct ServeArgs {
   /// No memory: neither remembered facts nor instruction files.
   #[arg(long)]
   pub no_memory: bool,
+
+  /// No hooks this session (see docs/hooks.md).
+  #[arg(long)]
+  pub no_hooks: bool,
 }
 
 impl ServeArgs {
@@ -182,6 +186,7 @@ impl ServeArgs {
     cli.allow_secrets = self.allow_secrets;
     cli.no_lockdown = self.no_lockdown;
     cli.no_memory = self.no_memory;
+    cli.no_hooks = self.no_hooks;
     cli.quiet = true;
     cli
   }
@@ -211,6 +216,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   let file_config = crate::config::load_file_config()?;
   crate::models::install(&file_config.models);
   chook_core::context::install(file_config.context.as_ref());
+  chook_core::checkpoints::install(file_config.checkpoints.as_ref());
   // The chicken fact of the initialize answer follows `fun = false`.
   crate::fun::set_enabled(file_config.fun != Some(false));
   // The folders: a restart's (CHOOK_RESTART), the project's, the root
@@ -252,16 +258,14 @@ fn start(cli: Cli) -> Result<ExitCode> {
       provider.name
     );
   };
+  let custom =
+    std::sync::Arc::new(crate::load_catalog(&file_config, folders.as_ref()));
   let agent = match folders {
     None => None,
-    Some(folders) => Some(crate::start_tools(
-      &cli,
-      &provider,
-      &model,
-      &file_config,
-      None,
-      folders,
-    )?),
+    Some(folders) => Some(
+      crate::start_tools(&cli, &provider, &model, &file_config, None, folders)?
+        .with_catalog(std::sync::Arc::clone(&custom)),
+    ),
   };
   // The log: how the engine is confined, as the terminal shows it.
   if let Some(a) = &agent {
@@ -280,11 +284,14 @@ fn start(cli: Cli) -> Result<ExitCode> {
     crate::apply_setting(&file_config),
     agent.as_ref(),
   );
-  let session = crate::build_session(&cli, provider, model, effort, agent)?;
+  let session =
+    crate::build_session(&cli, provider, model, effort, agent, custom)?;
   let opening = Opening {
     start,
     one_shot: false,
     quiet: true,
+    max_rounds: None,
+    max_cost: None,
   };
   let reasoning = cli.reasoning;
   crate::runtime()?.block_on(serve(session, opening, reasoning, update))
@@ -576,7 +583,24 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       with_params!(p::CompactParams, |p| later!(engine.compact(p.focus)))
     }
     method::SESSION_CONTEXT => later!(engine.context()),
+    method::SESSION_CHECKPOINTS => later!(engine.checkpoints()),
+    method::SESSION_REWIND => {
+      with_params!(p::RewindParams, |p| later!(engine.rewind(p)))
+    }
     method::TURN_SEND => with_params!(p::SendParams, |p| {
+      if let Some(call) = p.command {
+        return match engine.attachments_of(&p.attachments) {
+          Ok(files) => ready(
+            engine
+              .send_command(call, files)
+              .map_err(failed)
+              .and_then(value),
+          ),
+          Err(e) => {
+            ready(Err(rpc_error(error_code::INVALID_PARAMS, format!("{e:#}"))))
+          }
+        };
+      }
       if p.text.trim().is_empty() && p.attachments.is_empty() {
         return ready(Err(rpc_error(
           error_code::INVALID_PARAMS,
@@ -828,6 +852,7 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         e.instructions_read(&p.file).map_err(failed)
       })
     }),
+    method::INSTRUCTIONS_INIT => ready(value(engine.init_instructions())),
     method::INSTRUCTIONS_WRITE => {
       with_params!(p::InstructionsWriteParams, |p| {
         off_thread(engine, move |e| {
@@ -836,6 +861,21 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         })
       })
     }
+    method::HOOKS_LIST => ready(value(engine.hooks_list())),
+    method::CUSTOM_COMMANDS_LIST => ready(value(engine.custom_commands())),
+    method::CUSTOM_COMMANDS_EXPAND => {
+      with_params!(p::CustomCommandCall, |p| {
+        ready(engine.expand_command(&p).map_err(failed).and_then(value))
+      })
+    }
+    method::HOOKS_APPROVE => with_params!(p::HookParams, |p| {
+      ready(
+        engine
+          .hooks_approve(&p.name)
+          .map_err(failed)
+          .and_then(value),
+      )
+    }),
     method::MCP_LIST => ready(value(engine.mcp_list())),
     method::MCP_APPROVE => with_params!(p::McpServerParams, |p| {
       ready(

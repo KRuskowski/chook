@@ -56,6 +56,8 @@ model2vec-rs = { version = "0.5.1", default-features = false }
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
 # Reads the SQLite memory of earlier versions once, to convert it.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+# The compressed copies of checkpoints (crates/chook-core/src/checkpoints.rs).
+flate2 = "1.1.11"
 sha2 = "0.10.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -87,6 +89,11 @@ minisign-verify = "0.3.0"
 minisign = "0.10.0"
 embed-resource = "3.0.12"
 schemars = "1.2.3"
+# Web pages (chook-core/src/web): parsing HTML (html5ever) to cut it
+# down to its content as Markdown. Pure Rust.
+scraper = { version = "0.29.0", default-features = false }
+# scraper's tree, walked without recursion.
+ego-tree = "0.11.1"
 
 # Small, fast release binaries. panic stays "unwind" (the default): Ctrl+C
 # is handled through tokio's signal handling and does not depend on it.

@@ -37,6 +37,8 @@ pub struct Session {
   pub effort: Option<crate::effort::Effort>,
   /// File tools, unless chook was started with `--chat`.
   pub agent: Option<crate::agent::Agent>,
+  /// Custom commands and skills (see [`crate::custom_commands`]).
+  pub custom: Option<std::sync::Arc<crate::custom_commands::Catalog>>,
 }
 
 impl Session {
@@ -81,6 +83,20 @@ pub struct Turn {
   /// chook's estimate of the prompt tokens the attachments took (in the
   /// last request of the answer).
   pub attachment_tokens: Option<u64>,
+  /// Web searches the provider ran inside the answer.
+  pub searches: Vec<ProviderSearch>,
+  /// The provider paused the answer (`pause_turn`); sending it back lets
+  /// it go on.
+  pub paused: bool,
+}
+
+/// A web search the provider ran inside an answer (Claude's server
+/// tool, see [`crate::web::native`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderSearch {
+  pub query: String,
+  pub results: Vec<crate::web::search::Hit>,
+  pub error: Option<String>,
 }
 
 impl Turn {
@@ -124,6 +140,58 @@ impl Turn {
       attachment_tokens: self.attachment_tokens,
     }
   }
+}
+
+/// A search the provider ran, as a tool line with its results.
+fn show_provider_search(sink: &SharedSink, s: &ProviderSearch) {
+  let title = crate::web::title(
+    crate::web::SEARCH,
+    &serde_json::json!({ "query": s.query }).to_string(),
+  );
+  let task = crate::events::Task::start(sink, crate::web::SEARCH, &title);
+  sink.emit(Event::WebSearched {
+    tool_id: Some(task.id().to_string()),
+    query: s.query.clone(),
+    via: "provider".into(),
+    results: crate::web::results(&s.results),
+    error: s.error.clone(),
+  });
+  let summary = provider_search_summary(&s.results, s.error.as_deref());
+  task.finish(
+    if s.error.is_some() {
+      chook_protocol::Outcome::Failed
+    } else {
+      chook_protocol::Outcome::Done
+    },
+    Some(&title),
+    Some(&format!("{summary} (by the provider)")),
+  );
+}
+
+/// The line under a search: `5 results: docs.rs, github.com, ...`.
+pub fn provider_search_summary(
+  hits: &[crate::web::search::Hit],
+  error: Option<&str>,
+) -> String {
+  if let Some(e) = error {
+    return e.to_string();
+  }
+  let mut domains: Vec<String> = Vec::new();
+  for r in crate::web::results(hits) {
+    if !domains.contains(&r.domain) {
+      domains.push(r.domain);
+    }
+  }
+  let n = hits.len();
+  let mut text = format!("{n} result{}", if n == 1 { "" } else { "s" });
+  if !domains.is_empty() {
+    let shown: Vec<&str> = domains.iter().take(4).map(String::as_str).collect();
+    text.push_str(&format!(": {}", shown.join(", ")));
+    if domains.len() > 4 {
+      text.push_str(", …");
+    }
+  }
+  text
 }
 
 /// chook's estimate of the prompt tokens the attachments of `messages`
@@ -175,6 +243,8 @@ pub async fn run_turn(
   turn.attachment_tokens = attachment_tokens(messages, &session.model);
 
   let mut notices: Vec<String> = Vec::new();
+  // The provider's searches, open until their results come.
+  let mut searching: Vec<(String, String)> = Vec::new();
   loop {
     let chunk = tokio::select! {
       c = stream.next() => c,
@@ -214,11 +284,31 @@ pub async fn run_turn(
       Chunk::Notice(text) => notices.push(text),
       Chunk::ToolCallStarted(name) => sink.emit(Event::ToolPreparing { name }),
       Chunk::ToolCall(call) => turn.tool_calls.push(call),
+      // Shown once the answer's text is through (see below).
+      Chunk::ServerSearch { id, query } => searching.push((id, query)),
+      Chunk::ServerSearchResults { id, hits, error } => {
+        let query = searching
+          .iter()
+          .position(|(i, _)| *i == id)
+          .map(|i| searching.remove(i).1)
+          .unwrap_or_default();
+        turn.searches.push(ProviderSearch {
+          query,
+          results: hits,
+          error,
+        });
+      }
+      Chunk::Paused => turn.paused = true,
     }
   }
   sink.emit(Event::RequestFinished {
     interrupted: turn.interrupted,
   });
+  // The provider's searches get their lines after the text, which was
+  // streamed around them.
+  for s in &turn.searches {
+    show_provider_search(sink, s);
+  }
   for text in notices {
     sink.notice(NoticeKind::Warning, text);
   }

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A custom command with its arguments.",
+  "properties": {
+    "arguments": {
+      "default": "",
+      "description": "Everything after the name, as typed.",
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "CustomCommandCall",
+  "type": "object"
+}

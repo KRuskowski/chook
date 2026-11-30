@@ -34,15 +34,19 @@ When chook starts in your home folder or in `/`, it says so in a dim line: the m
 
 ## What the model can do
 
-The model gets five file tools, all working inside the folder (the *root*):
+The model gets these file tools, all working inside the folder (the *root*):
 
-| Tool | What it does |
-|------|--------------|
-| `list_files` | List files and folders, optionally recursive or filtered by a glob. Honors `.gitignore`; skips `.git`, `target`, `node_modules`. |
-| `read_file` | Read a text file (up to 256 KiB per call, or a range of lines). An image (PNG, JPEG, WebP, GIF) comes back as an image the model looks at, a PDF as its text; other binary files are refused. |
-| `search` | Search file contents with a regular expression. |
-| `write_file` | Create a file or replace its whole content. |
-| `edit_file` | Replace one exact piece of text in a file. |
+| Tool | What it does | Permission class |
+|------|--------------|------------------|
+| `list_files` | List files and folders, optionally recursive or filtered by a glob. Honors `.gitignore`; skips `.git`, `target`, `node_modules`. | `read` |
+| `read_file` | Read a text file (up to 256 KiB per call, or a range of lines). An image (PNG, JPEG, WebP, GIF) comes back as an image the model looks at, a PDF as its text; other binary files are refused. | `read` |
+| `search` | Search file contents with a regular expression. | `read` |
+| `write_file` | Create a file or replace its whole content. Missing folders are created. | `write` |
+| `edit_file` | Replace one exact piece of text in a file; with `replace_all`, every occurrence of it (a rename throughout the file). | `edit` |
+| `multi_edit` | Several exact replacements in one file at once, in order, each on the result of the one before. All or nothing: if one does not match, none is applied and the file stays as it was. | `edit` |
+| `create_dir` | Create a folder (and the missing folders above it). | `write` |
+| `delete_file` | Delete a file, or an empty folder. Asks in `auto-edit` mode too. | `delete` |
+| `move_file` | Move or rename a file or a folder (up to 1000 files and folders) within the project's folders, creating missing folders above the new path. It never replaces a folder, and replaces an existing file only with `overwrite: true`. | `edit` for the old path, `write` for the new one, and `delete` too when it replaces a file |
 
 In `plan` mode only the first three are offered.
 
@@ -52,9 +56,13 @@ In a git repository the model can also start [helper agents](subagents.md) that 
 
 When the conversation (or the project) has large documents, it also gets `search_document` and `read_document` to search them ([documents.md](documents.md)); they only read, so they work in `plan` mode too and need no permission.
 
+It can also read the web: `web_fetch` gets a page, cuts it down to its content (no navigation, ads or cookie banners) and gives it as Markdown, or indexes it like a large document when it is long; `web_search` searches through the service you set up, or your provider's own search. Each new site asks you first, also in `plan` mode, and addresses and queries leave your computer. [web.md](web.md) has the details.
+
 The model also gets the [memory](memory.md) tools (`remember`, `recall` and others) for facts that last between conversations, and the system prompt carries your `CHOOK.md` instruction files and an index of what is remembered. In `plan` mode the memory can be read but not changed.
 
 Once a long conversation was compacted to fit the model's context window, the model also gets `search_conversation` and `read_turn`, to look up what the summary left out: an earlier question, an answer, or a tool output that was cut down to a line ([context.md](context.md)).
+
+Paths work as everywhere else: relative to the folder, or with the folder's name in front in a [project of several folders](projects.md) (`api/src/main.rs`). A move between two folders of a project works when both may be written; nothing is ever moved into, out of or within a read-only folder. Links are neither deleted nor moved (that would act on what they point to), and a folder holding a link, a `.git` folder, a file that looks like a secret or chook's own files is not moved.
 
 With [MCP servers](mcp.md) set up (in your config, or approved from the project's `.mcp.json`), the model also gets their tools, named `mcp__<server>__<tool>`: a GitHub server's issues, a database's queries, a documentation search. Their calls are decided under the permission class `mcp`: in `auto-edit` a tool the server marks read-only runs without asking and every other one asks; each stdio server runs in a fence of its own on Linux.
 
@@ -126,7 +134,48 @@ Every change is shown under its call as a summary and a coloured diff. In `auto-
 
 Changes are written atomically: a file is either fully old or fully new, never half-written. An `edit_file` must match exactly one place in the file; if the file changed in the meantime, a later edit is re-applied to the new content only when it still matches exactly, and a `write_file` is refused rather than overwriting someone else's change.
 
+An approval shows what a change does. A delete shows the lines that go (the first 40 of them, then how many more), a move `rename from` and `rename to`, and when it replaces a file, the lines of that file too:
+
+```
+ ● delete_file NOTES.md
+   ⎿ Delete NOTES.md (12 lines)
+     --- a/NOTES.md
+     +++ /dev/null
+     @@ -1,12 +0,0 @@
+     -# Notes
+     ...
+   delete? [y/s/p/n/d/q]
+ ● move_file src/util.rs → src/helpers.rs
+   ⎿ Move src/util.rs to src/helpers.rs
+     rename from src/util.rs
+     rename to src/helpers.rs
+```
+
 A conversation is limited to 30 rounds of tool calls per question. After that chook stops and says so; reply "continue" to let the model go on. Ctrl+C stops the loop at any point; everything up to then stays in the conversation and is saved, so `chook -c` continues it.
+
+## Undoing changes: checkpoints
+
+Before the file tools change anything, chook keeps what each file was: its content and permission bits, or that it did not exist (a folder: that it was there, or not). It does this once per file and turn, before the first change of the turn to it, so a turn can always be put back as it was before it started. This works in any folder, with or without git, and has nothing to do with git's history.
+
+- **`/undo`** puts back the files of the last turn that changed files: changed files get their earlier content, deleted ones come back, created ones go, moved ones go back where they were, created folders are removed (when empty). It shows what it will do and asks first.
+- **`/rewind`** lists the conversation's questions with the files each turn changed, and goes back to before the one you pick. It then asks what to take back: the files and the conversation, the files only, or the conversation only. Taking the conversation back removes that question and everything after it, and puts the question's text back into the input box to change and send again. Every turn after the one you pick is rewound with it.
+- In the desktop app, a question that changed files has an "Undo changes" button, and the app's menu has Rewind; programs use `session/checkpoints` and `session/rewind` ([protocol.md](protocol.md#checkpoints)).
+
+chook never overwrites a change it did not make without asking. Before it puts a file back, it checks the file is still what chook left there; if something else changed it since (you, an editor, a formatter, a command), or between two of chook's own changes, the file is a conflict: nothing is done, chook lists such files and asks whether to overwrite them too, skip them, or stop. What a `PostToolUse` [hook](hooks.md) does to the file the call changed (a formatter, say) counts as part of chook's change: it is taken back with it, without asking.
+
+What is kept lies next to the saved conversation in chook's data folder (`conversations/<id>.checkpoints/`): an index and a compressed copy of each content, stored once however many times it comes up. A conversation keeps at most 256 MiB of copies; a file larger than 64 MiB is not kept. When a change cannot be kept, it is still made, and a warning says it cannot be undone (`/rewind` then names that file and leaves it as it is). What a rewind put back is no longer kept. Settings:
+
+```toml
+[checkpoints]
+enabled = true   # false: keep nothing, /undo and /rewind only take back the conversation
+max_mb = 256     # most megabytes kept per conversation
+```
+
+What checkpoints do not cover:
+
+- **Commands.** What `run_command` changes (a build's output, a formatter, a code generator, `git checkout`) and what other programs change is not kept: chook does not know which files a command will touch, and copying the whole project before every command would cost too much for a large one. chook does notice when a command (or anything else) changed a file chook changed too, and then asks before it overwrites that (see above); it does not take back a file only a command changed. To undo a command's changes use git, or ask the model to.
+- **Helpers' merges.** A [helper](subagents.md) works in its own copy and its work arrives as a git merge commit. `/rewind` lists the merges of the turns it goes back over and says how to undo each: `git -C <folder> revert -m 1 <commit>`. chook does not run it for you (the sandbox lets chook start no programs).
+- **`/retry`** asks again without taking back what the first answer changed; `/undo` first if you want that.
 
 ## Protection
 
@@ -156,7 +205,9 @@ macOS has no sandbox for chook yet. The modes, rules, path checks, approvals and
 - **Shift+Tab** switches the mode; `/mode` picks one from a list.
 - `/permissions` lists the classes, their current policy and every rule with its source, and lets you change a class for this session or remove session rules.
 - `/agent` shows the status line again; `/agent off` is `/mode chat`, `/agent on` goes back to the mode before. Earlier tool calls are then sent to the model as plain text, so the conversation stays readable for it.
-- `/retry` drops the last answer *and the tool calls that led to it* and asks again. Files that were already changed stay changed.
+- `/retry` drops the last answer *and the tool calls that led to it* and asks again. Files that were already changed stay changed; `/undo` puts them back first.
+- `/undo` and `/rewind` take back what turns changed, the files, the conversation or both ([Undoing changes](#undoing-changes-checkpoints)).
+- `/init` lets the model look through the project and propose a `CHOOK.md` ([memory.md](memory.md#a-chookmd-written-by-the-model-init)).
 - `/compact [focus]` makes a long conversation smaller now, `/context` shows what fills the model's context window; chook also compacts by itself when the window fills up, and keeps what it took out searchable ([context.md](context.md)).
 - A conversation can be continued without the tools (`chook --chat -c`); the tool calls are passed along as text.
 - `/agents`, `/merge NAME` and `/drop NAME` list, merge and delete [helper agents](subagents.md); `/workspaces` manages all their workspaces ([workspaces.md](workspaces.md)).
