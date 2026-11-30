@@ -73,6 +73,26 @@ Each call shows up as a line that is animated while it runs and then says how it
 
 When chook's error output is not a terminal (redirected to a file, say), the same calls are logged as plain one-liners instead: `✓ read src/main.rs (lines 1-120)`, `✗ read /etc/passwd: Access denied: …`, `– src/lib.rs: not applied, declined`.
 
+### The task list
+
+For a request of three or more distinct steps (changes in several places, a change with its tests, a plan of work) the model keeps a short task list with the tool `update_tasks`: it writes the plan before the first step (a few steps of a few words), keeps exactly one step in progress, marks each one done as soon as it is, and changes the list when the plan changes. For a question or a change of one or two simple steps it makes no list. Each call sends the whole list, which replaces the one before:
+
+```json
+{"tasks": [
+  {"title": "Read the parser", "state": "done"},
+  {"title": "Fix the off-by-one", "state": "in_progress"},
+  {"title": "Run the tests", "state": "open", "helper": "tests", "note": "cargo test -p parse"}
+]}
+```
+
+- A task is `open`, `in_progress`, `done` or `blocked`, with an optional `note` (why it is blocked, what came of it) and, for the [orchestrator](subagents.md#the-orchestrator), the short name of the `helper` working on it. Tasks of different helpers may be in progress at the same time, beside the model's own one.
+- `id` is optional: a task keeps the id it had when its title stays the same, else it gets its position (`1`, `2`, ...).
+- At most 20 tasks; a title is cut to 80 characters and a note to 160. A list that does not fit these rules (no title, an unknown state, a helper name that is no short name, too many tasks) is refused with the reason, and the list before stays. Two tasks of the model's own in progress are accepted, with a note to keep one.
+- The tool changes no file and needs no permission, so the model has it in every mode with tools, `plan` included; helpers keep lists of their own.
+- The list belongs to the conversation: it is saved with it, comes back with `chook -c` and `--resume`, and `/retry` takes back the changes of the answer it drops. When chook [compacts](context.md) the conversation, the summary carries the list as it was, so the model goes on with it.
+
+In the chat the list sits above the input box ([tui.md](tui.md#layout)); the desktop app shows it as a card above the message field ([gui/README.md](../gui/README.md)); programs that drive chook get it as the event `tasks_updated` and in `status` and `session/history` ([protocol.md](protocol.md#the-task-list)).
+
 ## Images, PDFs and files
 
 You can give the model files along with a question, and it can look at the pictures in the project.

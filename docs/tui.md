@@ -12,7 +12,11 @@ Everything below the conversation is pinned to the bottom of the window, in this
  ● hatched proj-login                                         terminal's scrollback
 
  ● login is on it, in its own copy of the project.
-
+ ◝ Pecking… (gemini) 12s                                      the working line
+   Tasks · 1/3 done                                           the task list
+   ✓ Read the login code
+   ▸ Review the session handling · login
+   ○ Write the summary
  ╭──────────────────────────────────────────────────────────╮  the input box
  │ > Ask anything · /help for commands                      │
  ╰──────────────────────────────────────────────────────────╯
@@ -21,6 +25,7 @@ Everything below the conversation is pinned to the bottom of the window, in this
 ```
 
 - **The conversation** uses the rest of the window. Lines that leave its top go into the terminal's own scrollback, so nothing printed ever disappears, and you scroll back with your terminal as usual.
+- **The task list** is the model's plan for a request of several steps (see [agent.md](agent.md#the-task-list)): a heading with how many steps are done, then a row per step, `✓` done, `▸` in progress (highlighted), `○` open, `!` blocked, with the helper working on it (`· login`) and a note. It is pinned like the box and takes no rows while there is no list. A long list shows the steps around the current one and says how many more there are. When the window is short, it folds to one line, `▸ 1/3 done · current: Review the session handling · login`; when there is no room even for that (and in a helper's view), it is not shown. Once every step is done it stays for 20 seconds, then goes until the model writes a new list.
 - **The input box** grows with long text (up to ten rows) and scrolls inside after that. While chook works it shows a dim `…`.
 - **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent, how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
 - **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a dot in the colour of its state, its short name, what it does right now (a silly verb while it waits for its model, the file it reads, `asks: apply? edit_file a.rs` when it needs your yes, or `done`, `failed`, `merged`), its tokens and cost so far, and how long it has run. With the poultry on, a little chick pecks in front of every running helper. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
