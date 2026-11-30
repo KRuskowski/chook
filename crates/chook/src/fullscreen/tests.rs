@@ -302,6 +302,24 @@ fn snapshot_workspaces_tab_with_sizes_ages_and_stale_ones() {
 }
 
 #[test]
+fn the_workspaces_folder_shows_the_home_folder_as_a_tilde() {
+  let Some(home) = chook_core::paths::home_dir() else {
+    return;
+  };
+  let dir = home.join("chook-data").join("workspaces");
+  let (mut ui, term) = setup(110, 16, Prefs::default());
+  with_data(&mut ui);
+  let _ = ui.show(Tab::Workspaces);
+  let mut list = workspaces_list();
+  list.workspaces_dir = Some(dir.display().to_string());
+  ui.panels.data.workspaces = Some(Ok(list));
+  let screen = frame(&mut ui, &term);
+  let shown = format!("~{}chook-data", std::path::MAIN_SEPARATOR);
+  assert!(screen.contains(&shown), "{screen}");
+  assert!(!screen.contains(&home.display().to_string()), "{screen}");
+}
+
+#[test]
 fn stale_workspaces_are_pruned_after_a_yes() {
   let (mut ui, term) = setup(110, 16, Prefs::default());
   with_data(&mut ui);
