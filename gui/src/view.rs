@@ -38,6 +38,7 @@ pub mod editor;
 pub mod instructions;
 pub mod memory;
 pub mod rewind;
+pub mod settings;
 pub mod sidebar;
 pub mod tasks;
 
@@ -2608,11 +2609,20 @@ pub fn splash(app: &App) -> Widget {
         .as_ref()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
+      let secs = m.started_at.map_or(0, |t| (app.now_secs() - t).max(0));
+      let clock = if secs >= 1 {
+        format!("  ·  {secs} s")
+      } else {
+        String::new()
+      };
       children.push(ui::markdown(
         None,
-        &format!("Starting chook in `{dir}`…"),
+        &format!("Starting chook in `{dir}`…{clock}"),
         small_md(theme, c.text_secondary, 14.0),
       ));
+      if secs >= SLOW_START_SECS {
+        children.push(slow_start(app, secs, width));
+      }
     }
     Phase::Failed(why) | Phase::Exited(why) => {
       let title = if matches!(m.phase, Phase::Failed(_)) {
@@ -2637,22 +2647,47 @@ pub fn splash(app: &App) -> Widget {
       if !log.is_empty() {
         let text = log.join("\n");
         let f = fence(&text);
+        children.push(ui::label(
+          "What chook said last:",
+          12.5,
+          c.text_secondary,
+        ));
         children.push(ui::markdown(
           Some("log".into()),
           &format!("{f}\n{text}\n{f}"),
           small_md(theme, c.text_secondary, 12.5),
         ));
       }
-      children.push(ui::row(
-        8.0,
-        34.0,
-        vec![ui::button(
-          "Choose a folder",
-          "choose",
+      let mut buttons = vec![
+        ui::icon_button(
+          Icon::RotateCcw,
+          "Try again",
+          "reopen",
           Look::Primary,
           theme,
-        )],
-      ));
+        ),
+        ui::icon_button(
+          Icon::Folder,
+          "Choose a folder",
+          "choose",
+          Look::Normal,
+          theme,
+        ),
+      ];
+      if let Some(f) = &m.log_file {
+        buttons.push(ui::icon_button(
+          Icon::FileText,
+          "Open log",
+          "log:open",
+          Look::Flat,
+          theme,
+        ));
+        children.push(buttons_row(buttons));
+        let path = ui::fit(&f.to_string_lossy(), FontFace::Sans, 11.5, width);
+        children.push(ui::label(&path, 11.5, c.text_disabled));
+      } else {
+        children.push(buttons_row(buttons));
+      }
     }
     Phase::Ready => {
       if let Some(fact) = m.server.as_ref().and_then(|s| s.fact.as_ref()) {
@@ -2703,6 +2738,56 @@ pub fn splash(app: &App) -> Widget {
     }
   }
   centered(children, width)
+}
+
+/// Seconds after which a start counts as slow.
+pub const SLOW_START_SECS: i64 = 6;
+
+fn buttons_row(buttons: Vec<Widget>) -> Widget {
+  ui::row(8.0, 34.0, buttons)
+}
+
+/// A start that takes long: say so, and offer to wait on or give up.
+/// There is no time limit; chook may just be slow on a busy computer.
+fn slow_start(app: &App, secs: i64, width: f32) -> Widget {
+  let theme = &app.theme;
+  let text = if app.model.keep_waiting {
+    format!(
+      "Still starting after {secs} s. The app waits as long as it takes; \
+       Cancel stops this chook."
+    )
+  } else {
+    format!(
+      "This usually takes a second or two. The computer seems busy \
+       (chook has been starting for {secs} s); it keeps trying, there is \
+       no time limit."
+    )
+  };
+  let mut buttons = Vec::new();
+  if !app.model.keep_waiting {
+    buttons.push(ui::icon_button(
+      Icon::Hourglass,
+      "Keep waiting",
+      "start:wait",
+      Look::Normal,
+      theme,
+    ));
+  }
+  buttons.push(ui::icon_button(
+    Icon::X,
+    "Cancel",
+    "start:cancel",
+    Look::Flat,
+    theme,
+  ));
+  settings::callout(
+    app,
+    Icon::Hourglass,
+    "chook is starting…",
+    &text,
+    width,
+    vec![buttons_row(buttons)],
+  )
 }
 
 fn sandbox_card(m: &Model, theme: &Theme) -> Widget {
@@ -2793,14 +2878,27 @@ pub fn chooser(app: &App) -> Widget {
   let Screen::Choose {
     recent,
     error,
+    notice,
     here,
   } = &app.screen
   else {
     return Widget::container();
   };
-  let mut children = vec![ui::spacer_fixed(40.0), mascot(app)];
+  let mut settings = ui::icon_button(
+    Icon::Settings,
+    "Settings",
+    "settings",
+    Look::Normal,
+    theme,
+  );
+  ui::ease_hover(&mut settings, app.hover("settings"));
+  let mut top = ui::row(8.0, 56.0, vec![mascot(app), ui::spacer(), settings]);
+  if let Widget::Container { layout, .. } = &mut top {
+    layout.align_items = Align::End;
+  }
+  let mut children = vec![ui::spacer_fixed(28.0), top];
   children.push(ui::label_in(
-    "Open a project folder",
+    "Open a folder to work in",
     22.0,
     c.text,
     Some("bold"),
@@ -2808,9 +2906,79 @@ pub fn chooser(app: &App) -> Widget {
   children.push(ui::markdown(
     None,
     "chook works in the folders you open and cannot reach anything \
-     outside them. Open one, or add several to a new project.",
+     outside them. Open one, a saved project, or a recent folder.",
     small_md(theme, c.text_secondary, 13.5),
   ));
+  if let Some(why) = app.provider_missing() {
+    children.push(settings::callout(
+      app,
+      Icon::TriangleAlert,
+      "Set up a provider first",
+      &format!(
+        "chook needs an AI provider and its key to answer ({}).",
+        why.trim_end_matches('.')
+      ),
+      width,
+      vec![ui::row(
+        8.0,
+        34.0,
+        vec![ui::icon_button(
+          Icon::ArrowRight,
+          "Set up a provider",
+          "settings:providers",
+          Look::Primary,
+          theme,
+        )],
+      )],
+    ));
+  }
+  // The main ways in: the system's folder dialog, a new project.
+  let mut open = ui::button_sized(
+    &ui::with_icon(Icon::FolderOpen, "Open folder…"),
+    "open-folder",
+    Look::Primary,
+    theme,
+    160.0,
+    40.0,
+  );
+  if let Widget::Button { disabled, .. } = &mut open {
+    *disabled = app.picking.is_some();
+  }
+  let mut project = ui::button_sized(
+    &ui::with_icon(Icon::Layers, "New project…"),
+    "project-browse",
+    Look::Normal,
+    theme,
+    160.0,
+    40.0,
+  );
+  ui::ease_hover(&mut project, app.hover("project-browse"));
+  let mut keys = hint_line(
+    &[("Ctrl+O", "open a folder"), ("Ctrl+,", "settings")],
+    theme,
+  )
+  .label(12.0);
+  ui::set_flex(&mut keys, 0.0);
+  children.push(ui::spacer_fixed(2.0));
+  children.push(ui::row(10.0, 42.0, vec![open, project, ui::spacer(), keys]));
+  if app.picking.is_some() {
+    children.push(
+      Rich::new()
+        .icon(Icon::LoaderCircle, c.text_secondary)
+        .add(
+          "The folder dialog is open (it may be behind this window).",
+          c.text_secondary,
+        )
+        .label(12.5),
+    );
+  }
+  if let Some(n) = notice {
+    children.push(ui::markdown(
+      None,
+      &format!("{}  {n}", Icon::TriangleAlert),
+      small_md(theme, c.warning, 13.0),
+    ));
+  }
   let mut path = Widget::text_area(PATH_ID);
   if let Widget::TextArea {
     placeholder,
@@ -2821,10 +2989,10 @@ pub fn chooser(app: &App) -> Widget {
     ..
   } = &mut path
   {
-    *placeholder = "/path/to/project".into();
+    *placeholder = "or type a folder's path (Tab completes)".into();
     *max_lines = 1;
     *style = TextAreaStyle::from_theme(theme);
-    style.padding = 9.0;
+    style.padding = 8.0;
     *flex = 1.0;
     *value = app.path_input.clone();
   }
@@ -2840,20 +3008,20 @@ pub fn chooser(app: &App) -> Widget {
     vec![
       path,
       ui::button_sized(
-        &ui::with_icon(Icon::FolderOpen, "Open"),
+        &ui::with_icon(Icon::CornerDownLeft, "Open"),
         "open-path",
-        Look::Primary,
+        Look::Normal,
         theme,
-        96.0,
-        37.0,
+        90.0,
+        35.0,
       ),
       ui::button_sized(
         &ui::with_icon(Icon::Plus, "Add to project"),
         "project-pick",
-        Look::Normal,
+        Look::Flat,
         theme,
         150.0,
-        37.0,
+        35.0,
       ),
     ],
   ));
@@ -2908,7 +3076,7 @@ pub fn chooser(app: &App) -> Widget {
     children.push(
       Rich::new()
         .icon(Icon::Layers, c.text_secondary)
-        .bold("Projects", c.text_secondary)
+        .bold("Open a project", c.text_secondary)
         .label(13.0),
     );
     for (i, p) in app.projects.iter().enumerate() {
@@ -2972,11 +3140,35 @@ pub fn chooser(app: &App) -> Widget {
     BoxStyle::fill(c.background),
     session_tabs(app)
       .into_iter()
-      .chain([centered(children, width)])
+      .chain([scrolling(centered(children, width), "start-page")])
       .collect(),
   );
   size_root(&mut root, app.size);
   root
+}
+
+/// `w` in a column that scrolls when it is taller than the window.
+fn scrolling(mut w: Widget, id: &str) -> Widget {
+  ui::set_flex(&mut w, 0.0);
+  let mut col = ui::container(
+    Layout {
+      direction: Direction::Column,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![w, ui::spacer_fixed(24.0)],
+  );
+  ui::set_flex(&mut col, 1.0);
+  if let Widget::Container {
+    scrollable, id: i, ..
+  } = &mut col
+  {
+    *scrollable = true;
+    *i = Some(id.to_string());
+  }
+  col
 }
 
 /// The start screen's card of a new project: its folders so far (each
@@ -2991,7 +3183,7 @@ fn new_project_card(app: &App, width: f32) -> Widget {
       .icon(Icon::Layers, pal().lavender)
       .bold("A new project", c.text)
       .add(
-        "  ·  add more folders with the field above (Tab completes)",
+        "  ·  add folders with Add folder…, or type a path above",
         c.text_secondary,
       )
       .label(13.5),
@@ -3061,6 +3253,13 @@ fn new_project_card(app: &App, width: f32) -> Widget {
     BoxStyle::default(),
     vec![
       name,
+      ui::icon_button(
+        Icon::Plus,
+        "Add folder…",
+        "project-browse",
+        Look::Normal,
+        theme,
+      ),
       ui::icon_button(
         Icon::FolderOpen,
         "Open without saving",
@@ -4245,6 +4444,13 @@ pub fn folders_popover(app: &App, inner: f32) -> Widget {
     BoxStyle::default(),
     vec![
       field,
+      ui::icon_button(
+        Icon::FolderOpen,
+        "",
+        "folder-browse",
+        Look::Normal,
+        theme,
+      ),
       ui::icon_button(Icon::Lock, "Read only", "folder-ro", ro_look, theme),
       ui::icon_button(Icon::Plus, "Add", "folder-add", Look::Primary, theme),
     ],

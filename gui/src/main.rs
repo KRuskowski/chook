@@ -13,8 +13,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chook_gui::app::{App, GlueRequest};
+use chook_gui::glue::{Jobs, SystemCli};
 use chook_gui::hub::Hub;
-use chook_gui::projects::{self, Launch};
+use chook_gui::picker::SystemPicker;
+use chook_gui::projects::Launch;
 use chook_gui::rpc::{Connection, Wake};
 use chook_gui::start::{self, Args};
 use gloomy_app::GloomyApp;
@@ -27,9 +29,8 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 const WIDTH: u32 = 1100;
 const HEIGHT: u32 = 780;
 
-/// What a job of the glue (a file picker, a screenshot) came to.
+/// What a job of the glue (a screenshot) came to.
 enum Done {
-  Files(Vec<PathBuf>),
   /// A screenshot: the PNG, None when the user cancelled.
   Screenshot(Result<Option<Vec<u8>>, String>),
 }
@@ -71,6 +72,8 @@ struct State {
   mods: winit::keyboard::ModifiersState,
   started: Instant,
   wake: Wake,
+  /// The dialogs and `chook config` commands.
+  jobs: Jobs,
   /// The glue's jobs report here.
   done_tx: std::sync::mpsc::Sender<Done>,
   done_rx: std::sync::mpsc::Receiver<Done>,
@@ -93,6 +96,7 @@ impl State {
       hub,
       args,
       wake,
+      jobs,
       ..
     } = self;
     let find = || {
@@ -110,16 +114,13 @@ impl State {
       Connection::spawn(&chook, launch, &args.serve_args, wake.clone())
         .map_err(|e| format!("cannot start {}: {e}", chook.display()))
     };
-    let mut project = |a: &[String]| -> Result<String, String> {
-      projects::project_command(&find()?, a)
+    // `chook project` commands and the list of saved projects run as
+    // jobs, off the window's thread (see `glue.rs`).
+    jobs.start(app);
+    let mut project = |_: &[String]| -> Result<String, String> {
+      Err("not on the window's thread".into())
     };
     let opened = hub.exchange(app, &mut spawn, &mut project);
-    // The saved projects, for the start screen: listed by chook itself.
-    if std::mem::take(&mut app.projects_stale)
-      && let Ok(chook) = find()
-    {
-      app.projects = projects::list_projects(&chook);
-    }
     if let Some(file) = &self.recent_file
       && !opened.is_empty()
     {
@@ -141,20 +142,12 @@ impl State {
   /// Starts what the app asked the glue for, each on a thread of its
   /// own (the dialogs block), and hands back what finished.
   fn jobs(&mut self) {
+    self.jobs.start(&mut self.app);
+    self.jobs.finish(&mut self.app);
     for req in std::mem::take(&mut self.app.glue) {
       let tx = self.done_tx.clone();
       let wake = self.wake.clone();
       match req {
-        GlueRequest::PickFiles => {
-          std::thread::spawn(move || {
-            let files = rfd::FileDialog::new()
-              .set_title("Attach files to the message")
-              .pick_files()
-              .unwrap_or_default();
-            let _ = tx.send(Done::Files(files));
-            wake();
-          });
-        }
         GlueRequest::OpenUrl(url) => {
           if let Err(e) =
             gloomy_core::links::open_url_with_schemes(&url, &["http", "https"])
@@ -175,11 +168,28 @@ impl State {
             wake();
           });
         }
+        GlueRequest::OpenFile(path) => {
+          let mut cmd =
+            gloomy_core::links::open_command(&path.to_string_lossy());
+          match cmd.spawn() {
+            Ok(mut child) => {
+              std::thread::spawn(move || {
+                let _ = child.wait();
+              });
+            }
+            Err(e) => self
+              .app
+              .glue_failed(&format!("cannot open {}: {e}", path.display())),
+          }
+        }
+        // The jobs took these.
+        GlueRequest::PickFiles
+        | GlueRequest::PickFolder { .. }
+        | GlueRequest::Config(_) => {}
       }
     }
     while let Ok(done) = self.done_rx.try_recv() {
       match done {
-        Done::Files(files) => self.app.attach_files(&files),
         Done::Screenshot(Ok(Some(png))) => {
           let name = format!(
             "screenshot-{}.png",
@@ -267,6 +277,19 @@ fn run(args: Args) -> anyhow::Result<()> {
   if let Some(file) = &settings_file {
     app.settings = start::load_settings(file);
   }
+  app.theme = app.settings.theme.theme();
+  if app.settings.reduced_motion {
+    app.set_reduced_motion(true);
+  }
+  // chook's settings: the start screen says when no provider is set up.
+  app.load_config();
+  let jobs = Jobs::new(
+    Arc::new(SystemPicker::new()),
+    Arc::new(SystemCli {
+      chosen: args.chook.clone(),
+    }),
+    wake.clone(),
+  );
   if let Some(dir) = dir {
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     app.open_request = Some(Launch::folder(&dir));
@@ -282,6 +305,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     mods: Default::default(),
     started: Instant::now(),
     wake,
+    jobs,
     done_tx,
     done_rx,
   }));
@@ -311,6 +335,10 @@ fn run(args: Args) -> anyhow::Result<()> {
       }
       if let Some(secs) = app.next_expiry() {
         win.redraw_after(Duration::from_secs_f32(secs.max(0.0) + 0.01));
+      }
+      // The clock of a chook that is starting.
+      if let Some(secs) = app.next_second() {
+        win.redraw_after(Duration::from_secs_f32(secs));
       }
       // The chick's next pose (a dozen a second while chook works).
       if let Some(secs) = app.next_pose() {
@@ -414,7 +442,13 @@ fn run(args: Args) -> anyhow::Result<()> {
       let pos = st.app.interaction.mouse_pos;
       st.app.scroll(pos, dy);
     })
-    .run()?;
+    .run()
+    .map_err(|e| {
+      // The window, not chook: a desktop closes the connection of a
+      // window that stopped answering (the app keeps its own thread
+      // free of chook for this reason).
+      anyhow::anyhow!("the window's connection to the desktop ended: {e}")
+    })?;
 
   // The window is gone: let every engine stop its helpers and exit.
   let mut st = state.borrow_mut();

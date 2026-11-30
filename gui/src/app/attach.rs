@@ -16,6 +16,15 @@ use gloomy_app::FileDrop;
 pub enum GlueRequest {
   /// The system's file picker, for files to attach.
   PickFiles,
+  /// The system's folder dialog, for session `session`.
+  PickFolder {
+    session: u64,
+    purpose: super::FolderPurpose,
+  },
+  /// A `chook config` command (settings, keys).
+  Config(super::ConfigJob),
+  /// A file of the app's own (a log) for the system to open.
+  OpenFile(PathBuf),
   /// A screenshot (`area`: the user picks a part of the screen).
   Screenshot { area: bool },
   /// A web address the user clicked, for the browser (only `http` and

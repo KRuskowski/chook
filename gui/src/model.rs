@@ -427,6 +427,13 @@ pub struct Model {
   notices: Vec<(NoticeKind, String)>,
   /// The server's stderr, newest last.
   pub log: VecDeque<String>,
+  /// The file the server's stderr is also written to.
+  pub log_file: Option<std::path::PathBuf>,
+  /// When the server was started, in seconds since 1970 (for how long
+  /// it takes to start).
+  pub started_at: Option<i64>,
+  /// The user chose to keep waiting for a slow start.
+  pub keep_waiting: bool,
   /// The helper whose merge was asked for from its tab: its merge
   /// questions show in that tab.
   merging: Option<String>,
@@ -492,6 +499,9 @@ impl Model {
       last_files: Vec::new(),
       notices: Vec::new(),
       log: VecDeque::new(),
+      log_file: None,
+      started_at: None,
+      keep_waiting: false,
       merging: None,
       routed: Vec::new(),
       workspaces: WorkspacesView::default(),
@@ -540,6 +550,11 @@ impl Model {
 
   fn notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
     self.notices.push((kind, text.into()));
+  }
+
+  /// chook did not start, or stopped.
+  pub fn down(&self) -> bool {
+    matches!(self.phase, Phase::Failed(_) | Phase::Exited(_))
   }
 
   pub fn ready(&self) -> bool {

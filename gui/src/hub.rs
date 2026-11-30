@@ -72,8 +72,10 @@ impl Hub {
       }
       match spawn(&launch) {
         Ok(conn) => {
+          let log = conn.log_file.clone();
           self.conns.insert(id, conn);
           app.session_started(id, &launch);
+          app.with_session(id, |a| a.model.log_file = log);
           opened.push(launch.dir);
         }
         Err(why) => app.session_failed(id, why),

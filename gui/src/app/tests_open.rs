@@ -1,0 +1,647 @@
+//! Opening folders with the folder dialog and the Settings view, driven
+//! through the glue's jobs with a scripted dialog and a scripted `chook`
+//! (no desktop, no chook program): choosing, cancelling, no dialog at
+//! all; reading and changing settings, a refused value, logging in with
+//! a key that never shows.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::*;
+use crate::glue::{ChookCli, Jobs};
+use crate::picker::{Picked, Picker};
+use gloomy_core::clipboard::MemoryClipboard;
+use serde_json::{Value, json};
+
+fn line(v: Value) -> Incoming {
+  Incoming::Line(v.to_string())
+}
+
+fn event(v: Value) -> Incoming {
+  line(json!({"jsonrpc": "2.0", "method": "event", "params": v}))
+}
+
+fn size() -> Vec2 {
+  Vec2::new(1000.0, 720.0)
+}
+
+/// Answers the folder dialog from a script.
+#[derive(Default)]
+struct ScriptedPicker {
+  folders: Mutex<VecDeque<Picked<PathBuf>>>,
+  titles: Mutex<Vec<String>>,
+}
+
+impl Picker for ScriptedPicker {
+  fn pick_folder(&self, title: &str, _: Option<&Path>) -> Picked<PathBuf> {
+    self.titles.lock().unwrap().push(title.to_string());
+    self
+      .folders
+      .lock()
+      .unwrap()
+      .pop_front()
+      .unwrap_or(Picked::Cancelled)
+  }
+
+  fn pick_files(&self, _: &str) -> Picked<Vec<PathBuf>> {
+    Picked::Cancelled
+  }
+}
+
+/// A `chook` that records its arguments and stdin and answers from a
+/// script: `config show` with `report`, everything else with the next
+/// answer (ok by default).
+#[derive(Default)]
+struct ScriptedCli {
+  report: Mutex<Value>,
+  answers: Mutex<VecDeque<Result<String, String>>>,
+  calls: Mutex<Vec<(Vec<String>, Option<String>)>>,
+}
+
+impl ChookCli for ScriptedCli {
+  fn run(
+    &self,
+    args: &[String],
+    stdin: Option<&str>,
+  ) -> Result<String, String> {
+    self
+      .calls
+      .lock()
+      .unwrap()
+      .push((args.to_vec(), stdin.map(str::to_string)));
+    if args.get(1).map(String::as_str) == Some("show") {
+      return Ok(self.report.lock().unwrap().to_string());
+    }
+    if args.first().map(String::as_str) == Some("project") {
+      return Ok("[]".into());
+    }
+    self
+      .answers
+      .lock()
+      .unwrap()
+      .pop_front()
+      .unwrap_or(Ok(String::new()))
+  }
+}
+
+impl ScriptedCli {
+  /// The calls other than `config show`.
+  fn changes(&self) -> Vec<(Vec<String>, Option<String>)> {
+    self
+      .calls
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|(a, _)| {
+        a.get(1).map(String::as_str) != Some("show") && a[0] != "project"
+      })
+      .cloned()
+      .collect()
+  }
+}
+
+struct Rig {
+  picker: Arc<ScriptedPicker>,
+  cli: Arc<ScriptedCli>,
+  jobs: Jobs,
+}
+
+impl Rig {
+  fn new() -> Rig {
+    let picker = Arc::new(ScriptedPicker::default());
+    let cli = Arc::new(ScriptedCli::default());
+    *cli.report.lock().unwrap() = report(false);
+    let jobs = Jobs::new(picker.clone(), cli.clone(), crate::rpc::no_wake());
+    Rig { picker, cli, jobs }
+  }
+
+  /// Starts what the app asked for and hands back what finished, until
+  /// nothing more comes.
+  fn run(&mut self, app: &mut App) {
+    loop {
+      self.jobs.start(app);
+      if !self.jobs.wait(app, Duration::from_millis(400)) {
+        break;
+      }
+    }
+    app.frame(size(), 0.0);
+  }
+}
+
+/// A `chook config show --json` report: `work` with a key and the
+/// default, or no key anywhere.
+fn report(keyed: bool) -> Value {
+  let key = |available: bool, kind: &str| {
+    json!({"needed": true, "available": available, "kind": kind,
+           "source": if available { "stored (keyring)" } else { "$K" },
+           "note": if available { Value::Null } else { json!("not set") }})
+  };
+  json!({
+    "file": "/home/me/.config/chook/config.toml", "exists": true,
+    "selected": if keyed { json!("work") } else { Value::Null },
+    "selection_error": if keyed { Value::Null }
+                       else { json!("no provider has a key") },
+    "providers": [
+      {"name": "openai", "url": "https://api.openai.com/v1",
+       "protocol": "openai", "builtin": true, "model": "gpt-x",
+       "key": key(false, "none")},
+      {"name": "work", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "default": keyed,
+       "model": "big", "key": key(keyed, "keyring")}
+    ],
+    "settings": [
+      {"key": "effort", "kind": "choice", "default": "",
+       "choices": ["low", "medium", "high", "xhigh", "max"]},
+      {"key": "permissions.mode", "kind": "choice", "default": "auto-edit",
+       "value": "ask"},
+      {"key": "memory.enabled", "kind": "bool", "default": "true"},
+      {"key": "max_agents", "kind": "int", "default": "3", "min": 1.0,
+       "max": 16.0},
+      {"key": "context.threshold", "kind": "float", "default": "0.8"}
+    ]
+  })
+}
+
+fn ready(dir: &Path) -> App {
+  let mut app = App::session(size(), dir);
+  app.outbox();
+  app.pump([
+    line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": false,
+                       "reasoning": false},
+      "models": [{"id": "a", "levels": ["low", "high"], "current": true}],
+      "status": {"model": "a", "provider": "p", "mode": "ask",
+                 "tools": true, "busy": false, "helpers": [],
+                 "folders": [{"name": "p", "path": dir, "writable": true}]},
+      "sandbox": {"root": dir, "locked": true, "lock": "Landlock",
+                  "helpers": false}}})),
+    event(json!({"type": "session_started", "resumed": false,
+                 "messages": 0})),
+  ]);
+  app.outbox();
+  app.frame(size(), 0.0);
+  app
+}
+
+fn ctrl(c: &str) -> InputEvent {
+  InputEvent::key(Key::Character(c.into()), Modifiers::CTRL)
+}
+
+fn key(k: Key) -> InputEvent {
+  InputEvent::key(k, Modifiers::NONE)
+}
+
+fn typed(app: &mut App, text: &str, clip: &mut MemoryClipboard) {
+  for c in text.chars() {
+    app.input(&InputEvent::typed(c), clip);
+  }
+}
+
+/// Whether a button of the tree reports `action`.
+fn has_action(w: &Widget, action: &str) -> bool {
+  match w {
+    Widget::Button { action: a, .. } => a == action,
+    Widget::Container { children, .. } => {
+      children.iter().any(|c| has_action(c, action))
+    }
+    _ => false,
+  }
+}
+
+/// The text of every label and button of the tree.
+fn texts(w: &Widget, out: &mut String) {
+  match w {
+    Widget::Label { text, .. } | Widget::Button { text, .. } => {
+      out.push_str(text);
+      out.push('\n');
+    }
+    Widget::Markdown { source, .. } => {
+      out.push_str(source);
+      out.push('\n');
+    }
+    Widget::TextArea { value, .. } => {
+      out.push_str(value);
+      out.push('\n');
+    }
+    Widget::Container { children, .. } => {
+      for c in children {
+        texts(c, out);
+      }
+    }
+    _ => {}
+  }
+}
+
+fn all_text(app: &App) -> String {
+  let mut s = String::new();
+  texts(&app.ui, &mut s);
+  if let Some(o) = &app.overlay {
+    texts(o, &mut s);
+  }
+  s
+}
+
+#[test]
+fn open_folder_shows_the_dialog_and_opens_what_was_chosen() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.frame(size(), 0.0);
+  assert!(has_action(&app.ui, "open-folder"), "no Open folder… button");
+  rig
+    .picker
+    .folders
+    .lock()
+    .unwrap()
+    .extend([Picked::Cancelled, Picked::Chosen(dir.path().to_path_buf())]);
+  // Cancelled: nothing happens, no error.
+  assert!(app.click("open-folder"));
+  assert_eq!(app.picking, Some(FolderPurpose::Open));
+  rig.run(&mut app);
+  assert_eq!(app.picking, None);
+  assert!(app.open_request.is_none());
+  assert!(matches!(
+    &app.screen,
+    Screen::Choose {
+      error: None,
+      notice: None,
+      ..
+    }
+  ));
+  // Ctrl+O on the start screen: chosen, and opened.
+  let mut clip = MemoryClipboard::new();
+  app.input(&ctrl("o"), &mut clip);
+  rig.run(&mut app);
+  assert_eq!(
+    app.open_request,
+    Some(Launch::folder(dir.path())),
+    "the chosen folder opens"
+  );
+  assert_eq!(
+    *rig.picker.titles.lock().unwrap(),
+    ["Open a folder in chook", "Open a folder in chook"]
+  );
+}
+
+#[test]
+fn without_a_dialog_the_path_field_takes_over_and_says_why() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.frame(size(), 0.0);
+  rig
+    .picker
+    .folders
+    .lock()
+    .unwrap()
+    .push_back(Picked::Unavailable(
+      "the system's file dialog cannot open here (no portal)".into(),
+    ));
+  app.click("open-folder");
+  rig.run(&mut app);
+  let Screen::Choose {
+    notice: Some(n), ..
+  } = &app.screen
+  else {
+    panic!("no notice: {:?}", app.screen);
+  };
+  assert!(
+    n.starts_with("The system's file dialog cannot open here"),
+    "{n}"
+  );
+  assert!(n.contains("Type the folder's path"), "{n}");
+  assert!(all_text(&app).contains("cannot open here"));
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(PATH_ID));
+  // The fallback: type the path, Enter opens it.
+  let mut clip = MemoryClipboard::new();
+  typed(&mut app, &dir.path().to_string_lossy(), &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  assert_eq!(app.open_request, Some(Launch::folder(dir.path())));
+}
+
+#[test]
+fn a_new_project_takes_its_folders_from_the_dialog() {
+  let a = tempfile::tempdir().unwrap();
+  let b = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.frame(size(), 0.0);
+  rig.picker.folders.lock().unwrap().extend([
+    Picked::Chosen(a.path().to_path_buf()),
+    Picked::Chosen(b.path().to_path_buf()),
+    Picked::Chosen(a.path().to_path_buf()),
+  ]);
+  for _ in 0..3 {
+    app.click("project-browse");
+    rig.run(&mut app);
+  }
+  let folders: Vec<&PathBuf> = app.new_project.iter().map(|(d, _)| d).collect();
+  assert_eq!(folders, [&a.path().to_path_buf(), &b.path().to_path_buf()]);
+  assert!(matches!(
+    &app.screen,
+    Screen::Choose { error: Some(e), .. } if e.contains("in the list already")
+  ));
+  // The card has the dialog's button too.
+  assert!(has_action(&app.ui, "project-browse"));
+  assert_eq!(
+    rig.picker.titles.lock().unwrap()[0],
+    "Add a folder to the new project"
+  );
+}
+
+#[test]
+fn a_session_adds_a_folder_and_opens_another_in_a_new_tab() {
+  let here = tempfile::tempdir().unwrap();
+  let other = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let mut app = ready(here.path());
+  rig.picker.folders.lock().unwrap().extend([
+    Picked::Chosen(other.path().to_path_buf()),
+    Picked::Chosen(other.path().to_path_buf()),
+  ]);
+  // The folders popover's dialog button: folders/add.
+  app.click("folders");
+  app.frame(size(), 0.0);
+  assert!(
+    app
+      .overlay
+      .as_ref()
+      .is_some_and(|o| has_action(o, "folder-browse"))
+  );
+  app.click("folder-browse");
+  rig.run(&mut app);
+  let out = app.outbox();
+  let add = out
+    .iter()
+    .find(|r| r.method == "folders/add")
+    .expect("added");
+  assert_eq!(add.params["path"], json!(other.path().to_string_lossy()));
+  // The app's menu: Open folder… opens a new tab with the folder.
+  app.model.folders_busy = false;
+  let mut clip = MemoryClipboard::new();
+  app.input(&key(Key::Escape), &mut clip);
+  app.click("app-menu");
+  let menu = app.menu.as_ref().expect("the menu");
+  assert!(menu.contains("open-folder") && menu.contains("settings"));
+  app.menu = None;
+  app.input(
+    &InputEvent::key(
+      Key::Character("o".into()),
+      Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::NONE
+      },
+    ),
+    &mut clip,
+  );
+  rig.run(&mut app);
+  assert_eq!(app.session_count(), 2);
+  assert_eq!(app.open_request, Some(Launch::folder(other.path())));
+}
+
+#[test]
+fn settings_open_from_everywhere_and_close_with_esc() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.frame(size(), 0.0);
+  assert!(has_action(&app.ui, "settings"), "no Settings button");
+  let mut clip = MemoryClipboard::new();
+  app.input(&ctrl(","), &mut clip);
+  assert!(app.settings_view.is_some());
+  rig.run(&mut app);
+  // Read from chook: no provider has a key, so the view says so.
+  assert!(app.config.report.is_some());
+  assert!(app.provider_missing().is_some());
+  let text = all_text(&app);
+  assert!(text.contains("No provider can answer yet"), "{text}");
+  assert!(text.contains("Providers & keys"));
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.settings_view.is_none());
+  app.frame(size(), 0.0);
+  // The start screen's hint leads there.
+  assert!(has_action(&app.ui, "settings:providers"));
+  assert!(all_text(&app).contains("Set up a provider first"));
+  app.click("settings:providers");
+  assert_eq!(
+    app.settings_view.as_ref().map(|v| v.section),
+    Some(Section::Providers)
+  );
+  // With a key, no hint.
+  *rig.cli.report.lock().unwrap() = report(true);
+  app.close_settings();
+  app.load_config();
+  rig.run(&mut app);
+  assert_eq!(app.provider_missing(), None);
+  assert!(!has_action(&app.ui, "settings:providers"));
+}
+
+#[test]
+fn a_change_is_written_by_chook_and_a_refusal_is_shown() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let mut app = ready(dir.path());
+  app.open_settings(Section::Behaviour);
+  rig.run(&mut app);
+  assert!(app.click("cfg-set:memory.enabled:false"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "memory.enabled", "false"]
+  );
+  assert!(
+    app.settings_view.as_ref().unwrap().saved.is_some(),
+    "says it saved"
+  );
+  // The threshold moves in steps of 5 %.
+  let before = rig.cli.changes().len();
+  app.click("cfg-step:context.threshold:up");
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "context.threshold", "0.85"]
+  );
+  assert_eq!(rig.cli.changes().len(), before + 1);
+  // chook refuses: the reason stays under the row.
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(Err("max_agents is a whole number from 1 to 16".into()));
+  app.click("cfg-step:max_agents:up");
+  rig.run(&mut app);
+  let v = app.settings_view.as_ref().unwrap();
+  assert!(v.errors["max_agents"].contains("from 1 to 16"));
+  assert!(all_text(&app).contains("from 1 to 16"));
+  // Effort and mode apply to the session on show as well.
+  app.open_settings(Section::Model);
+  rig.run(&mut app);
+  app.click("cfg-set:effort:high");
+  app.click("cfg-set:permissions.mode:plan");
+  let sent: Vec<String> =
+    app.outbox().iter().map(|r| r.method.clone()).collect();
+  assert!(sent.contains(&"effort/set".to_string()), "{sent:?}");
+  assert!(sent.contains(&"mode/set".to_string()), "{sent:?}");
+  rig.run(&mut app);
+  let changes = rig.cli.changes();
+  assert!(
+    changes
+      .iter()
+      .any(|(a, _)| a == &["config", "set", "permissions.mode", "plan"])
+  );
+  // "model's own" unsets the effort.
+  app.click("cfg-set:effort:");
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "unset", "effort"]
+  );
+}
+
+#[test]
+fn the_apps_own_settings_apply_at_once() {
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Appearance);
+  app.glue.clear();
+  app.click("cfg-set:app.theme:dark");
+  assert_eq!(app.settings.theme, crate::start::ThemeChoice::Dark);
+  assert_eq!(app.theme.colors.background, Theme::dark().colors.background);
+  app.click("cfg-set:app.motion:true");
+  assert!(app.settings.reduced_motion && app.reduced_motion());
+  app.click("cfg-set:app.tabs:always");
+  assert_eq!(app.settings.tabs, TabsMode::Always);
+  assert!(app.settings_changed);
+  // Nothing of this goes to chook.
+  assert!(app.glue.is_empty(), "{:?}", app.glue);
+}
+
+#[test]
+fn the_search_finds_settings_in_every_section() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  let mut clip = MemoryClipboard::new();
+  // Typing anywhere goes to the search.
+  typed(&mut app, "web", &mut clip);
+  assert_eq!(app.settings_view.as_ref().unwrap().query, "web");
+  let keys: Vec<&str> = app.settings_rows().iter().map(|r| r.key).collect();
+  assert_eq!(keys, ["web.enabled", "web.search"]);
+  app.frame(size(), 0.0);
+  assert!(all_text(&app).contains("Search results"));
+  // Esc clears the search first, then closes.
+  app.input(&key(Key::Escape), &mut clip);
+  assert_eq!(app.settings_view.as_ref().unwrap().query, "");
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.settings_view.is_none());
+}
+
+#[test]
+fn a_key_is_typed_pasted_and_sent_to_chook_but_never_shown() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  assert!(has_action(&app.ui, "cfg-login:openai"));
+  app.click("cfg-login:openai");
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_KEY_ID));
+  let mut clip = MemoryClipboard::new();
+  clip.set_text("  sk-pasted-SECRET \n");
+  typed(&mut app, "sk-", &mut clip);
+  app.input(&ctrl("v"), &mut clip);
+  typed(&mut app, "x", &mut clip);
+  app.input(&key(Key::Backspace), &mut clip);
+  app.frame(size(), 0.0);
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  assert_eq!(form.key, "sk-sk-pasted-SECRET");
+  // Dots on screen, never the key; not in the form's Debug either.
+  let text = all_text(&app);
+  assert!(!text.contains("SECRET"), "{text}");
+  assert!(text.contains("•••"), "{text}");
+  assert!(!format!("{form:?}").contains("SECRET"));
+  // A key chook does not accept: the form says why and stays.
+  rig.cli.answers.lock().unwrap().push_back(Err(
+    "✗ openai did not accept this key (Invalid API key).".into(),
+  ));
+  app.input(&key(Key::Enter), &mut clip);
+  let job = app.glue.iter().find_map(|g| match g {
+    GlueRequest::Config(j @ ConfigJob::Login { .. }) => Some(j.clone()),
+    _ => None,
+  });
+  let job = job.expect("a login");
+  assert!(!format!("{job:?}").contains("SECRET"));
+  rig.run(&mut app);
+  let (args, stdin) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args[..3], ["config", "login", "openai"]);
+  assert!(!args.iter().any(|a| a.contains("SECRET")), "{args:?}");
+  assert_eq!(stdin.as_deref(), Some("sk-sk-pasted-SECRET"));
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  assert!(form.error.unwrap().contains("did not accept"));
+  assert!(form.key.is_empty() && !form.busy);
+  // The right key: kept, the form closes, the list is read again.
+  *rig.cli.report.lock().unwrap() = report(true);
+  typed(&mut app, "sk-good", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  rig.run(&mut app);
+  let v = app.settings_view.as_ref().unwrap();
+  assert!(v.login.is_none());
+  assert!(v.saved.as_ref().unwrap().contains("Logged in to openai"));
+  assert_eq!(app.provider_missing(), None);
+}
+
+#[test]
+fn a_new_provider_is_checked_before_chook_is_asked() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  app.click("cfg-add");
+  app.frame(size(), 0.0);
+  let mut clip = MemoryClipboard::new();
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_NAME_ID));
+  typed(&mut app, "work", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "llm.example.com", &mut clip);
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  assert_eq!(
+    (form.provider.as_str(), form.url.as_str()),
+    ("work", "llm.example.com")
+  );
+  app.click("cfg-login-go");
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  assert!(form.error.unwrap().contains("already"), "work exists");
+  app.input(&key(Key::Tab), &mut clip);
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_KEY_ID));
+  // A new name, still without http(s).
+  if let Some(f) = app.login_form() {
+    f.provider = "local".into();
+  }
+  app.click("cfg-login-go");
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  assert!(form.error.unwrap().contains("http://"));
+  assert!(rig.cli.changes().is_empty(), "nothing was sent");
+  // A local server without a key: its settings only.
+  if let Some(f) = app.login_form() {
+    f.url = "http://localhost:8080/v1".into();
+  }
+  app.click("cfg-login-go");
+  rig.run(&mut app);
+  let (args, stdin) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(
+    args,
+    [
+      "config",
+      "set",
+      "providers.local.url",
+      "http://localhost:8080/v1",
+      "providers.local.auth",
+      "none",
+      "default",
+      "local"
+    ]
+  );
+  assert_eq!(stdin, None);
+}

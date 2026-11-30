@@ -14,7 +14,11 @@ chook-gui is a separate program. For each session (tab) it starts `chook serve -
 tabs = "auto"        # the tab bar: "auto" (with several sessions), "always" or "never"
 sidebar = "hidden"   # "shown" or "hidden"; it shows itself for the first helper anyway
 sidebar_width = 300  # dragged at its left edge
+theme = "psychotropic"  # or "dark", "high-contrast"
+reduced_motion = false  # true: nothing slides, fades or pecks
 ```
+
+Besides, each `chook serve` writes its stderr to a log file in `chook-gui/logs/` in the user's local data folder (the 20 newest are kept), so that why chook stopped can still be read; chook's own settings are written by `chook config` (see Settings below).
 
 ```
 chook-gui (gloomy, wgpu, winit)          chook serve --stdio (locked), one per tab
@@ -44,6 +48,9 @@ The session on show lives in the app's fields; the others are parked (`src/app/s
 | `src/hub.rs` | One child process per session: starts and stops them, moves lines and requests (the window and the end-to-end tests use it). |
 | `src/start.rs` | Command line, finding `chook`, recent folders, the settings file. |
 | `src/projects.rs` | How a session's chook starts (folder, `-P`, `--add-dir`, a restart), the saved projects from `chook project list --json`, the `chook project` commands, path completion. |
+| `src/picker.rs`, `src/app/open.rs` | The system's folder and file dialogs behind a `Picker` trait (`rfd`: the desktop portal on Linux, then zenity; IFileOpenDialog on Windows), telling a cancelled dialog from one that could not open; Open folder…, Add folder… and what a chosen folder is for. |
+| `src/glue.rs` | The jobs the window runs off its thread: the dialogs, `chook config` and `chook project` commands (one after the other on one thread), behind the `Picker` and `ChookCli` traits so that tests script them. |
+| `src/app/settings.rs`, `src/view/settings.rs` | The Settings view: its rows and sections, `chook config` jobs, the login form with its masked key field, the app's own settings. |
 | `src/main.rs` | The window. |
 
 **Web pages** ([docs/web.md](../docs/web.md)): a `web_fetch` line shows the page's domain as a chip (its name only: chook-gui fetches nothing from the site, no icon either), what was kept of the page, whether it was indexed or came from the cache, and the page's title as a link; a search shows its results as links with their domains. A link opens in the browser only when it is clicked, and only `http` and `https` (`gloomy_core::links::open_url`, run by the glue in `main.rs`). A new site asks with the usual approval card, `fetch?`.
@@ -60,7 +67,17 @@ cargo build --release
 target/release/chook-gui ~/projects/myapp
 ```
 
-It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Options after `--` go to `chook serve` (of every session), for example `chook-gui ~/app -- --mode ask`. Without a folder it opens a start screen with a path field, your saved projects and the recent folders.
+It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Options after `--` go to `chook serve` (of every session), for example `chook-gui ~/app -- --mode ask`. Without a folder it opens the start screen: **Open folder…** (the system's folder dialog), **New project…**, your saved projects and the recent folders, a path field (<kbd>Tab</kbd> completes) and **Settings** in the corner. When no provider can answer yet (no key anywhere), the start screen says so, with a button to Settings › Providers.
+
+<p align="center"><img src="docs/start.png" alt="The start screen: Open folder… and New project…, the keys for them, the path field, the recent folders, and Settings in the corner" width="720"></p>
+
+**Folder dialogs.** Open folder… (on the start screen, <kbd>Ctrl+O</kbd> there; in the app's menu, <kbd>Ctrl+Shift+O</kbd>, which opens the folder in a new tab, or in the same tab with tabs off), Add folder… of a new project and the folder button of a session's folders list open the system's folder dialog: on Linux the desktop portal's file chooser (GNOME, KDE, and the GTK portal on wlroots desktops; libdbus is opened at run time), else `zenity`; on Windows the system's dialog. The app runs it on a thread of its own. `rfd` answers "nothing chosen" both for a cancel and when no dialog could open; the app listens to what `rfd` logs meanwhile to tell them apart, and when no dialog could open the start screen says why and its path field takes over. A real dialog cannot be tested without a desktop: the tests script the `Picker` trait, and only the build checks the real one (Linux and the Windows cross-build).
+
+**Settings** (the gear on the start screen, the app's menu, <kbd>Ctrl+,</kbd>, with or without a session) replace the screen with a rail of sections and a search box (typing anywhere searches, <kbd>Esc</kbd> clears it, then closes): **Providers & keys** (each provider with its default model and where its key comes from, the default marked; Log in, a new key (the lock), Make default, remove a stored key (×); Add a provider… for any OpenAI-compatible server, without a key for a local one; Claude through the `ant` sign-in), **Model defaults** (model of the default provider, effort, mode), **Appearance** (theme, reduced motion, tab bar, sidebar), **Behaviour** (orchestration, helpers at once, memory, finding notes by meaning, web lookup and search, compacting and when, earlier conversations, updates) and **Instructions & tools** (to the Instructions panel and the app's menu with the MCP servers and hooks, and where the config file is). Each row says what it does in a sentence. The app reads chook's settings with `chook config show --json` and changes them with `chook config set`/`unset` (comments in the file stay, every value is checked first; a refused value shows its reason under the row), one after the other on the glue's job thread, and reads them back. A key is typed or pasted into a field that draws only dots, goes to `chook config login` on its stdin (never on a command line), is tried and kept in the keyring (or a private file) as `chook --login` does; the app keeps no key. Changes apply to new sessions; effort, mode and orchestration also to the session on show (`effort/set`, `mode/set`, `helpers/orchestrate`).
+
+<p align="center"><img src="docs/settings-providers.png" alt="Settings, Providers & keys: the providers with their models and keys, the default marked, the login form for Claude with the key as dots" width="720"></p>
+
+**Starting and stopping.** While a session's chook starts, its view shows for how long; after a few seconds it says that the computer seems busy and offers **Keep waiting** and **Cancel**, and there is no time limit. Nothing of chook runs on the window's thread: the process starts on a thread of its own, requests queue for a writer thread, and the `chook project` and `chook config` commands are jobs (a desktop closes a window that stops answering, which once ended the app with "Connection reset by peer"). When chook does not start or stops, the window stays: the view shows why (the exit status), chook's last lines of stderr, **Try again**, **Choose a folder** and **Open log**; a notification says the same, and for a tab not on show it leads there (the tab is marked too).
 
 **Projects of several folders** ([docs/projects.md](../docs/projects.md)). The start page lists your saved projects (as `chook project list` knows them) above the recent folders; a click opens one (`chook serve -P NAME`). To make a new one, type a folder in the path field (<kbd>Tab</kbd> completes the path) and press "Add to project", repeat for each folder, mark the ones chook may only read, give the project a name and press Create: the app asks chook to save it (`chook project new`) and opens it. "Open without saving" opens the folders for this session only (`--add-dir`). In a session, the folder button in the header (with the number of folders) opens a list of the session's folders with their access and path; folders are added there (optionally read-only) and removed. chook's sandbox cannot widen while it runs, so the app then starts the tab's chook again with the new folders (`folders/add` answers with `CHOOK_RESTART`) and the conversation comes back; in a saved project the change is also saved to the project (`chook project add` or `rm`). The header shows the project's name and its folders. The app never writes a project file itself.
 
@@ -140,6 +157,9 @@ How the binaries are built (`scripts/lib.sh`):
 | <kbd>Shift+Tab</kbd> | Next mode (chat, plan, ask, auto-edit, yolo) |
 | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Tab</kbd> after `/` | Choose a custom command in the list above the message field, put it in the field |
 | <kbd>Tab</kbd> on the start page | Completes the folder typed in the path field |
+| <kbd>Ctrl+O</kbd> on the start page | Open folder…: the system's folder dialog |
+| <kbd>Ctrl+Shift+O</kbd> | Open folder… in a new tab (the app's menu has it too) |
+| <kbd>Ctrl+,</kbd> | Settings, also without a session; <kbd>Esc</kbd> clears the search, then closes them |
 | <kbd>Ctrl+O</kbd> / <kbd>Ctrl+N</kbd> | Saved conversations in a popover below the header (search, resume, rename) / new conversation |
 | <kbd>Ctrl+Shift+M</kbd> | Memory, in place of the conversation: the layers side by side (drag a card to another one), a live search, the open reminders, the link graph; again closes it |
 | <kbd>Ctrl+Shift+I</kbd> | Instructions, in a panel beside the conversation: your `CHOOK.md`, the project's and the folders'; <kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+P</kbd> switches to the preview and back, <kbd>Esc</kbd> closes (unsaved text stays for next time) |
@@ -168,6 +188,8 @@ CI runs the same on Ubuntu 24.04 with Mesa's software Vulkan driver (`mesa-vulka
 
 - Model and transcript tests run scripted JSON-RPC lines through the state machine.
 - `tests/snapshots.rs` renders the main screens headlessly on a software adapter (`force_fallback_adapter`; `WGPU_ADAPTER_NAME=llvmpipe` pins one) and compares them with the screenshots in `docs/`. `CHOOK_GUI_BLESS=1` rewrites the images. Without any adapter the snapshots are skipped with a note, unless `CHOOK_GUI_REQUIRE_ADAPTER=1` is set (as in CI): then they fail. One of them checks pixel by pixel that the icons of the Send/Stop button and the header's buttons sit in their middle.
+- `src/app/tests_open.rs` drives the folder dialogs and Settings through the glue's jobs with a scripted `Picker` and a scripted `chook`: choosing, cancelling, no dialog at all (the path field), folders for a project and a session, settings changed and refused, a key typed and pasted that never shows and reaches chook only on stdin.
+- `tests/robust.rs` (Unix) plays chook with shell scripts through the hub: a start that takes long (no time limit; keep waiting, cancel), one that ends at once with messages on stderr (the window stays, the log file has them, Try again), and a tab in the background whose chook dies.
 - `tests/e2e.rs` builds this repository's `chook` (or takes `CHOOK_BIN`), starts `chook serve --stdio` against a mock provider, sends a message from the composer, answers the approval card with `y` and checks the written file; then it starts a new conversation, resumes the first and checks that it comes back in full, and lists the workspaces (the test folder is no git repository, so it says why there are none). A second test opens two tabs, each with its own `chook serve` in its own folder, through the same hub the window uses: a question arrives in the tab that is not on show, its notification leads there, it is answered, and closing the tab ends its process. A third adds a read-only folder from the header's folder list after a turn: the hub starts chook again with `CHOOK_RESTART`, and the test checks that the conversation and the folders are there; then a new tab puts a project of two folders together on the start page, chook saves it, and the project opens.
 
 No test opens a window.
@@ -187,6 +209,11 @@ No test opens a window.
 | ![Keeping a helper's notes](docs/approval-choices.png) | ![Start screen](docs/start.png) |
 | ![A resumed conversation](docs/resumed.png) | ![Right-click menu on a code block](docs/menu.png) |
 | ![Editing a note](docs/memory-edit.png) | ![Merging two repositories, reviewed in the helper's view](docs/merge-repos.png) |
+| ![Start screen without a provider: the hint to Settings](docs/start-no-provider.png) | ![No folder dialog on this desktop: the path field takes over](docs/start-no-dialog.png) |
+| ![Settings: Providers & keys with a login](docs/settings-providers.png) | ![Settings: no provider can answer yet](docs/settings-no-provider.png) |
+| ![Settings: model defaults](docs/settings-model.png) | ![Settings: appearance](docs/settings-appearance.png) |
+| ![Settings: behaviour](docs/settings-behaviour.png) | ![Settings: a search across sections](docs/settings-search.png) |
+| ![chook starting slowly on a busy computer](docs/starting-slow.png) | ![chook did not start: why, its last words, Try again, Open log](docs/start-failed.png) |
 | ![A conversation while the chick pecks](docs/transcript.png) | ![Your instructions, with an unsaved line](docs/instructions.png) |
 | ![The instructions as they read](docs/instructions-preview.png) | ![The project's instructions, changed elsewhere meanwhile](docs/instructions-conflict.png) |
 | ![A large PDF, indexed: the model searches it, and the Documents panel](docs/documents.png) | ![The web: a search's results, pages with their domain and link, a new site asking](docs/web.png) |

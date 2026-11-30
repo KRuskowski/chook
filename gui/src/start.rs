@@ -145,6 +145,48 @@ pub fn save_recent(file: &Path, list: &[PathBuf]) -> std::io::Result<()> {
   std::fs::write(file, text)
 }
 
+/// How many log files of chook's stderr are kept.
+pub const LOGS_KEPT: usize = 20;
+
+/// The folder of the logs: `<local data dir>/chook-gui/logs`.
+pub fn logs_dir() -> Option<PathBuf> {
+  dirs::data_local_dir().map(|d| d.join("chook-gui").join("logs"))
+}
+
+/// A new log file for one `chook serve`'s stderr, in [`logs_dir`]; the
+/// oldest go so that [`LOGS_KEPT`] stay.
+pub fn log_file() -> Option<PathBuf> {
+  let dir = logs_dir()?;
+  prune_logs(&dir, LOGS_KEPT.saturating_sub(1));
+  static N: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+  let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  let secs = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0, |d| d.as_secs());
+  Some(dir.join(format!("chook-serve-{secs}-{}-{n}.log", std::process::id())))
+}
+
+/// Removes all but the `keep` newest `chook-serve-*.log` files of `dir`.
+pub fn prune_logs(dir: &Path, keep: usize) {
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return;
+  };
+  let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
+    .flatten()
+    .filter(|e| {
+      let name = e.file_name().to_string_lossy().into_owned();
+      name.starts_with("chook-serve-") && name.ends_with(".log")
+    })
+    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+    .collect();
+  logs.sort();
+  let extra = logs.len().saturating_sub(keep);
+  for (_, path) in logs.into_iter().take(extra) {
+    let _ = std::fs::remove_file(path);
+  }
+}
+
 /// When the tab bar (one tab per session) shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabsMode {
@@ -175,6 +217,57 @@ impl TabsMode {
   }
 }
 
+/// The app's colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeChoice {
+  /// chook's own: dark with khaki, lavender and coral.
+  #[default]
+  Psychotropic,
+  /// A plainer dark one.
+  Dark,
+  /// Dark with stronger contrast.
+  HighContrast,
+}
+
+impl ThemeChoice {
+  pub const ALL: [ThemeChoice; 3] = [
+    ThemeChoice::Psychotropic,
+    ThemeChoice::Dark,
+    ThemeChoice::HighContrast,
+  ];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      ThemeChoice::Psychotropic => "psychotropic",
+      ThemeChoice::Dark => "dark",
+      ThemeChoice::HighContrast => "high-contrast",
+    }
+  }
+
+  /// For the Settings view.
+  pub fn label(self) -> &'static str {
+    match self {
+      ThemeChoice::Psychotropic => "chook",
+      ThemeChoice::Dark => "dark",
+      ThemeChoice::HighContrast => "high contrast",
+    }
+  }
+
+  pub fn parse(s: &str) -> Option<ThemeChoice> {
+    ThemeChoice::ALL.into_iter().find(|t| t.name() == s)
+  }
+
+  /// gloomy's theme of this choice.
+  pub fn theme(self) -> gloomy_core::Theme {
+    use gloomy_core::Theme;
+    match self {
+      ThemeChoice::Psychotropic => Theme::psychotropic(),
+      ThemeChoice::Dark => Theme::dark(),
+      ThemeChoice::HighContrast => Theme::high_contrast(),
+    }
+  }
+}
+
 /// The sidebar's width when nobody chose one.
 pub const SIDEBAR_WIDTH: f32 = 300.0;
 /// The narrowest and widest the sidebar can be dragged.
@@ -188,6 +281,8 @@ pub const SIDEBAR_MAX: f32 = 520.0;
 /// tabs = "auto"        # "auto" | "always" | "never"
 /// sidebar = "hidden"   # "shown" | "hidden"
 /// sidebar_width = 300
+/// theme = "psychotropic"   # "psychotropic" | "dark" | "high-contrast"
+/// reduced_motion = false
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -195,6 +290,9 @@ pub struct Settings {
   /// The sidebar is shown (else hidden until the first helper starts).
   pub sidebar: bool,
   pub sidebar_width: f32,
+  pub theme: ThemeChoice,
+  /// No animations (`--reduced-motion` switches them off too).
+  pub reduced_motion: bool,
 }
 
 impl Default for Settings {
@@ -203,6 +301,8 @@ impl Default for Settings {
       tabs: TabsMode::Auto,
       sidebar: false,
       sidebar_width: SIDEBAR_WIDTH,
+      theme: ThemeChoice::default(),
+      reduced_motion: false,
     }
   }
 }
@@ -234,6 +334,16 @@ impl Settings {
             s.sidebar_width = w.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
           }
         }
+        "theme" => {
+          if let Some(t) = ThemeChoice::parse(value) {
+            s.theme = t;
+          }
+        }
+        "reduced_motion" => match value {
+          "true" => s.reduced_motion = true,
+          "false" => s.reduced_motion = false,
+          _ => {}
+        },
         _ => {}
       }
     }
@@ -248,10 +358,15 @@ impl Settings {
        \"never\"\n\
        tabs = \"{}\"\n\
        sidebar = \"{}\"\n\
-       sidebar_width = {}\n",
+       sidebar_width = {}\n\
+       # theme: \"psychotropic\", \"dark\" or \"high-contrast\"\n\
+       theme = \"{}\"\n\
+       reduced_motion = {}\n",
       self.tabs.name(),
       if self.sidebar { "shown" } else { "hidden" },
-      self.sidebar_width.round()
+      self.sidebar_width.round(),
+      self.theme.name(),
+      self.reduced_motion
     )
   }
 }
@@ -286,6 +401,8 @@ mod tests {
       tabs: TabsMode::Always,
       sidebar: true,
       sidebar_width: 333.0,
+      theme: ThemeChoice::HighContrast,
+      reduced_motion: true,
     };
     assert_eq!(Settings::parse(&s.to_text()), s);
     let odd = "tabs = never\nsidebar = \"wide\"\nsidebar_width = 9999\n\
@@ -294,6 +411,10 @@ mod tests {
     assert_eq!(p.tabs, TabsMode::Never);
     assert!(!p.sidebar);
     assert_eq!(p.sidebar_width, SIDEBAR_MAX);
+    assert_eq!(p.theme, ThemeChoice::Psychotropic);
+    let p = Settings::parse("theme = \"dark\"\nreduced_motion = yes\n");
+    assert_eq!(p.theme, ThemeChoice::Dark);
+    assert!(!p.reduced_motion);
     assert_eq!(Settings::parse(""), Settings::default());
     let dir = std::env::temp_dir()
       .join(format!("chook-gui-settings-{}", std::process::id()));
@@ -369,6 +490,35 @@ mod tests {
     let out = remember(&list, Path::new("/new"));
     assert_eq!(out.len(), RECENT_MAX);
     assert!(!out.contains(&PathBuf::from(format!("/p{}", RECENT_MAX - 1))));
+  }
+
+  #[test]
+  fn only_the_newest_logs_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..5 {
+      let p = dir.path().join(format!("chook-serve-{i}.log"));
+      std::fs::write(&p, "x").unwrap();
+      let t = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs(1_000 + i);
+      std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+    }
+    std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+    prune_logs(dir.path(), 2);
+    let mut left: Vec<String> = std::fs::read_dir(dir.path())
+      .unwrap()
+      .flatten()
+      .map(|e| e.file_name().to_string_lossy().into_owned())
+      .collect();
+    left.sort();
+    assert_eq!(
+      left,
+      ["chook-serve-3.log", "chook-serve-4.log", "notes.txt"]
+    );
   }
 
   #[test]

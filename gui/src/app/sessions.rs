@@ -274,6 +274,7 @@ impl App {
     let screen = Screen::Choose {
       recent: self.recent.clone(),
       error: None,
+      notice: None,
       here,
     };
     let at = self.session_index() + 1;
@@ -380,6 +381,7 @@ impl App {
       self.reset_session(Screen::Choose {
         recent,
         error: None,
+        notice: None,
         here: None,
       });
       self.session_id = fresh;

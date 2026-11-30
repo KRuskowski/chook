@@ -483,6 +483,7 @@ dependencies = [
  "gloomy-core",
  "gloomy-driver",
  "image",
+ "log",
  "rfd",
  "serde",
  "serde_json",

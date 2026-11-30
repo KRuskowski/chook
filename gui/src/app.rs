@@ -64,12 +64,20 @@ mod attach;
 mod editor;
 mod instructions;
 mod memory;
+mod open;
 mod sessions;
+mod settings;
 
 pub use attach::GlueRequest;
 pub use editor::EditorState;
 pub use memory::MemDrag;
+pub use open::FolderPurpose;
 pub use sessions::TabInfo;
+pub use settings::{
+  ConfigJob, ConfigState, Control, LoginForm, ROWS, Row, SET_KEY_ID,
+  SET_LOGIN_MODEL_ID, SET_MODEL_ID, SET_NAME_ID, SET_SEARCH_ID, SET_URL_ID,
+  Section, SettingsView, choices as settings_choices,
+};
 
 /// Which screen is up.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +87,8 @@ pub enum Screen {
   Choose {
     recent: Vec<PathBuf>,
     error: Option<String>,
+    /// Why the folder dialog did not open: the path field is the way.
+    notice: Option<String>,
     here: Option<PathBuf>,
   },
   /// A session with `chook serve` (starting, running or failed).
@@ -247,6 +257,12 @@ pub struct App {
   editor_kept: Option<(String, String)>,
   /// Images wait for a yes: the model does not see them.
   pub confirm_blind: bool,
+  /// The Settings view, while open (in place of the screen).
+  pub settings_view: Option<SettingsView>,
+  /// chook's settings, as `chook config show` reported them.
+  pub config: ConfigState,
+  /// The folder dialog is open, for this.
+  pub picking: Option<FolderPurpose>,
 }
 
 impl App {
@@ -257,6 +273,7 @@ impl App {
     app.screen = Screen::Choose {
       recent,
       error: None,
+      notice: None,
       here: None,
     };
     app.interaction.focused_id = Some(PATH_ID.into());
@@ -291,6 +308,8 @@ impl App {
       ("ctrl+w", "close-tab"),
       ("ctrl+b", "sidebar"),
       ("ctrl+g", "editor"),
+      ("ctrl+shift+o", "open-folder"),
+      ("ctrl+,", "settings"),
     ] {
       shortcuts.bind(chord, action).expect("valid chord");
     }
@@ -383,6 +402,9 @@ impl App {
       editor: None,
       editor_kept: None,
       confirm_blind: false,
+      settings_view: None,
+      config: ConfigState::default(),
+      picking: None,
     }
   }
 
@@ -397,6 +419,7 @@ impl App {
   pub fn start_session(&mut self, dir: &Path) {
     self.screen = Screen::Session;
     self.model = Model::new();
+    self.model.started_at = Some(self.now_secs());
     self.dir = Some(dir.to_path_buf());
     self.lists.clear();
     self.list_tab = None;
@@ -428,8 +451,67 @@ impl App {
     self.reset_session(Screen::Choose {
       recent,
       error,
+      notice: None,
       here,
     });
+  }
+
+  /// chook of this session stopped or did not start: a notification
+  /// with its last words, which leads to the log (or, for a tab not on
+  /// show, to the tab). The window stays; the session's view says the
+  /// rest.
+  fn announce_down(&mut self, prefix: &str) {
+    let why = match &self.model.phase {
+      crate::model::Phase::Failed(w) | crate::model::Phase::Exited(w) => {
+        w.clone()
+      }
+      _ => return,
+    };
+    let last = self
+      .model
+      .log
+      .iter()
+      .rev()
+      .find(|l| !l.trim().is_empty())
+      .map(|l| {
+        let l = l.trim();
+        match l.char_indices().nth(140) {
+          Some((at, _)) => format!(": {}…", &l[..at]),
+          None => format!(": {l}"),
+        }
+      })
+      .unwrap_or_default();
+    let text = format!(
+      "{}  {prefix}chook stopped ({why}){last}",
+      ui_icon::OctagonAlert
+    );
+    if !prefix.is_empty() {
+      self.toasts.push_with_action(
+        text,
+        ToastKind::Error,
+        20.0,
+        "Show",
+        format!("session:show:{}", self.session_id),
+      );
+    } else if self.model.log_file.is_some() {
+      self.toasts.push_with_action(
+        text,
+        ToastKind::Error,
+        20.0,
+        "Open log",
+        "log:open".to_string(),
+      );
+    } else {
+      self.toasts.push(text, ToastKind::Error, 20.0);
+    }
+  }
+
+  /// Seconds until the view must be drawn again for a clock it shows
+  /// (how long chook has been starting).
+  pub fn next_second(&self) -> Option<f32> {
+    (self.screen == Screen::Session
+      && self.model.phase == crate::model::Phase::Starting)
+      .then_some(1.0)
   }
 
   /// This session back to `screen` with nothing in it.
@@ -450,10 +532,14 @@ impl App {
   /// show (see [`pump_session`](Self::pump_session) for any session).
   pub fn pump(&mut self, incoming: impl IntoIterator<Item = Incoming>) {
     let was_ready = self.model.ready();
+    let was_down = self.model.down();
     for i in incoming {
       self.model.handle(i);
     }
     let prefix = self.toast_prefix.clone().unwrap_or_default();
+    if !was_down && self.model.down() {
+      self.announce_down(&prefix);
+    }
     for (kind, text) in self.model.take_notices() {
       let (k, secs, icon) = match kind {
         NoticeKind::Note => (ToastKind::Info, 4.0, ui_icon::Info),
@@ -652,7 +738,11 @@ impl App {
         .tooltips
         .set(format!("{}:select:{i}", view::TABS_ID), format!("`{dir}`"));
     }
+    if self.settings_view.is_some() {
+      self.settings_tooltips();
+    }
     self.ui = match self.screen {
+      _ if self.settings_view.is_some() => view::settings::page(self),
       Screen::Choose { .. } => view::chooser(self),
       Screen::Session => {
         let list = self.transcript();
@@ -1074,7 +1164,15 @@ impl App {
       .anchor_rect("app-menu")
       .map(|(p, s)| Vec2::new(p.x + s.x - 230.0, p.y + s.y + 4.0))
       .unwrap_or(Vec2::new(self.size.x - 240.0, 60.0));
-    let mut items = Vec::new();
+    let mut items = vec![
+      MenuItem::new(
+        format!("{}  Open folder…", ui_icon::FolderOpen),
+        "open-folder",
+      )
+      .with_keys("Ctrl+Shift+O"),
+      MenuItem::new(format!("{}  Settings", ui_icon::Settings), "settings")
+        .with_keys("Ctrl+,"),
+    ];
     if self.settings.tabs != TabsMode::Never {
       items.push(
         MenuItem::new(format!("{}  New tab", ui_icon::Plus), "tab:new")
@@ -1158,7 +1256,10 @@ impl App {
   /// the sidebar: what can be done to it.
   pub fn right_click(&mut self, pos: Vec2) {
     self.tooltips.dismiss();
-    if self.modal() || self.screen != Screen::Session {
+    if self.modal()
+      || self.screen != Screen::Session
+      || self.settings_view.is_some()
+    {
       return;
     }
     let entry = self.hit(pos).and_then(|a| {
@@ -1281,6 +1382,10 @@ impl App {
       }
       return;
     }
+    if self.settings_view.is_some() {
+      self.settings_key(ev, clip);
+      return;
+    }
     if self.screen == Screen::Session {
       if self.editor.is_some() {
         self.editor_key(ev, clip);
@@ -1304,9 +1409,20 @@ impl App {
     if let Screen::Choose { .. } = self.screen {
       // The tabs' keys work here too: back to another session.
       if let Some(action) = self.shortcuts.action_for(ev)
-        && matches!(action, "new-tab" | "close-tab" | "next-tab" | "prev-tab")
+        && matches!(
+          action,
+          "new-tab"
+            | "close-tab"
+            | "next-tab"
+            | "prev-tab"
+            | "open-folder"
+            | "settings"
+            | "sessions"
+        )
       {
-        let action = action.to_string();
+        // Ctrl+O, the saved conversations in a session, opens a folder
+        // here.
+        let action = action.replace("sessions", "open-folder");
         self.shortcut(&action);
         return;
       }
@@ -1709,6 +1825,14 @@ impl App {
       "prev-tab" => self.model.cycle_tab(false),
       "new-tab" => self.new_tab(),
       "close-tab" => self.close_session(self.session_index()),
+      "open-folder" => self.open_folder_dialog(),
+      "settings" => {
+        if self.settings_view.is_some() {
+          self.close_settings();
+        } else {
+          self.open_settings(Section::Providers);
+        }
+      }
       _ => {
         if let Some(i) = action.strip_prefix("entry:") {
           self.select_entry(arg_index(i));
@@ -1857,6 +1981,8 @@ impl App {
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           FOLDER_ID => self.folder_input = text,
+          SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
+          | SET_LOGIN_MODEL_ID => self.settings_text(&id, text, false),
           PROJECT_NAME_ID => self.project_name = text,
           view::instructions::INSTR_ID => self.instr_text = text,
           view::editor::EDITOR_ID => {
@@ -1891,6 +2017,8 @@ impl App {
             self.memory_text(&id, text, true)
           }
           PATH_ID => self.open(Path::new(text.trim())),
+          SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
+          | SET_LOGIN_MODEL_ID => self.settings_text(&id, text, true),
           _ => {}
         },
       }
@@ -1994,18 +2122,10 @@ impl App {
       return;
     }
     let dir = expand_home(Path::new(&typed));
-    if !dir.is_dir() {
-      self.choose_error(format!("not a folder: {}", dir.display()));
-      return;
-    }
-    if self.new_project.iter().any(|(d, _)| *d == dir) {
-      self.choose_error(format!("{} is in the list already", dir.display()));
-      return;
-    }
-    self.new_project.push((dir, false));
-    self.path_input.clear();
-    if let Screen::Choose { error, .. } = &mut self.screen {
-      *error = None;
+    let before = self.new_project.len();
+    self.add_project_folder(dir);
+    if self.new_project.len() > before {
+      self.path_input.clear();
     }
   }
 
@@ -2114,6 +2234,11 @@ impl App {
     }
     let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
     if verb.starts_with("mem") && self.memory_click(verb, arg) {
+      return true;
+    }
+    if (verb == "settings" || verb.starts_with("cfg-"))
+      && self.settings_click(verb, arg)
+    {
       return true;
     }
     match (verb, arg) {
@@ -2474,6 +2599,15 @@ impl App {
         _ => return false,
       },
       ("choose", _) => self.close_request = true,
+      // A chook that is slow to start: wait on, or give up on it.
+      ("start", "wait") => self.model.keep_waiting = true,
+      ("start", "cancel") => self.close_request = true,
+      ("log", "open") => {
+        self.toasts.dismiss_action(action);
+        if let Some(f) = self.model.log_file.clone() {
+          self.glue.push(GlueRequest::OpenFile(f));
+        }
+      }
       ("reopen", _) => {
         self.open_request = self
           .launch
@@ -2482,6 +2616,9 @@ impl App {
       }
       ("project", i) => self.open_project(arg_index(i)),
       ("project-pick", _) => self.pick_for_project(),
+      ("open-folder", _) => self.open_folder_dialog(),
+      ("project-browse", _) => self.pick_folder(FolderPurpose::AddToProject),
+      ("folder-browse", _) => self.pick_folder(FolderPurpose::AddToSession),
       ("project-unpick", i) => {
         let i = arg_index(i);
         if i < self.new_project.len() {
@@ -2735,6 +2872,17 @@ fn static_tooltips_base() -> Tooltips {
     ("send", "Send (<kbd>Enter</kbd>)"),
     ("cancel", "Stop (<kbd>Esc</kbd>)"),
     ("models", "Model, effort and mode <kbd>Ctrl+M</kbd>"),
+    ("settings", "Providers, keys and settings <kbd>Ctrl+,</kbd>"),
+    (
+      "open-folder",
+      "Choose a folder with the system's dialog <kbd>Ctrl+O</kbd>",
+    ),
+    (
+      "project-browse",
+      "Choose a folder for a project of several folders",
+    ),
+    ("folder-browse", "Choose a folder with the system's dialog"),
+    ("cfg-close", "Back <kbd>Esc</kbd>"),
     (
       "sessions",
       "Saved conversations: search, resume, rename <kbd>Ctrl+O</kbd>",
@@ -3034,6 +3182,8 @@ fn expand_home(p: &Path) -> PathBuf {
 mod tests;
 #[cfg(test)]
 mod tests_attach;
+#[cfg(test)]
+mod tests_open;
 
 /// The app menu's lines for the project's hooks that wait for approval.
 fn hook_menu_items(

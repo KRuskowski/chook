@@ -2180,3 +2180,193 @@ fn a_folded_task_list_and_orchestration_in_the_menu() {
   assert!(app.click("app-menu"));
   check("tasks-menu", &mut app);
 }
+
+/// chook's settings as `chook config show --json` reports them: `work`
+/// as the default with a key in the keyring when `keyed`, else no key
+/// anywhere.
+fn config_report(keyed: bool) -> chook_protocol::ConfigReport {
+  let key = |available: bool, kind: &str, source: &str| {
+    json!({"needed": true, "available": available, "kind": kind,
+           "source": source,
+           "note": if available { Value::Null } else { json!("not set") }})
+  };
+  let v = json!({
+    "file": "/home/me/.config/chook/config.toml", "exists": true,
+    "selected": if keyed { json!("work") } else { Value::Null },
+    "selection_error": if keyed { Value::Null } else {
+      json!("no provider has a key: set one up with chook --login")
+    },
+    "providers": [
+      {"name": "work", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "default": keyed,
+       "model": "big-model",
+       "key": key(keyed, "keyring", "stored (keyring)")},
+      {"name": "openai", "url": "https://api.openai.com/v1",
+       "protocol": "openai", "builtin": true, "model": "gpt-6-luna",
+       "key": key(keyed, "env", "$OPENAI_API_KEY")},
+      {"name": "anthropic", "url": "https://api.anthropic.com",
+       "protocol": "anthropic", "builtin": true,
+       "model": "claude-opus-5-5",
+       "key": key(false, "none", "$ANTHROPIC_API_KEY")},
+      {"name": "gemini", "url": "https://generativelanguage.googleapis.com",
+       "protocol": "openai", "builtin": true,
+       "model": "gemini-flash-latest",
+       "key": key(false, "none", "$GEMINI_API_KEY")},
+      {"name": "ollama", "url": "http://localhost:11434/v1",
+       "protocol": "openai", "builtin": true,
+       "key": {"needed": false, "available": true, "kind": "none",
+               "source": "no key needed"}}
+    ],
+    "settings": [
+      {"key": "default", "kind": "text", "value": "work"},
+      {"key": "effort", "kind": "choice", "value": "high",
+       "choices": ["low", "medium", "high", "xhigh", "max"]},
+      {"key": "permissions.mode", "kind": "choice", "default": "auto-edit"},
+      {"key": "helpers.orchestrate", "kind": "bool", "default": "true"},
+      {"key": "max_agents", "kind": "int", "default": "3"},
+      {"key": "memory.enabled", "kind": "bool", "default": "true"},
+      {"key": "memory.embeddings", "kind": "choice", "default": "local"},
+      {"key": "web.enabled", "kind": "bool", "default": "true"},
+      {"key": "web.search", "kind": "choice", "default": ""},
+      {"key": "context.auto_compact", "kind": "bool", "default": "true"},
+      {"key": "context.threshold", "kind": "float", "value": "0.75",
+       "default": "0.8"},
+      {"key": "context.history", "kind": "choice", "default": "off"},
+      {"key": "updates.check", "kind": "bool", "default": "true"},
+      {"key": "updates.apply", "kind": "bool", "value": "false",
+       "default": "true"}
+    ]
+  });
+  serde_json::from_value(v).unwrap()
+}
+
+fn recent() -> Vec<PathBuf> {
+  vec![
+    PathBuf::from("/home/me/projects/calc"),
+    PathBuf::from("/home/me/projects/website"),
+    PathBuf::from("/home/me/notes"),
+  ]
+}
+
+/// The start screen when no provider has a key yet: the hint leads to
+/// Settings › Providers.
+#[test]
+fn the_start_screen_without_a_provider() {
+  let mut app = App::choose(Vec2::new(W as f32, H as f32), recent());
+  app.config.report = Some(config_report(false));
+  check("start-no-provider", &mut app);
+}
+
+/// The folder dialog could not open: the start screen says why and the
+/// path field takes over.
+#[test]
+fn the_start_screen_without_a_folder_dialog() {
+  use chook_gui::picker::Picked;
+  let mut app = App::choose(Vec2::new(W as f32, H as f32), recent());
+  app.config.report = Some(config_report(true));
+  assert!(app.click("open-folder"));
+  let id = app.session_id();
+  app.folder_picked(
+    id,
+    chook_gui::app::FolderPurpose::Open,
+    Picked::Unavailable(
+      "the system's file dialog cannot open here (Can't connect to a \
+       portal: libdbus-1.so not found; zenity is not installed either)"
+        .into(),
+    ),
+  );
+  app.path_input = "~/projects/ca".into();
+  check("start-no-dialog", &mut app);
+}
+
+fn settings_at(section: chook_gui::app::Section, keyed: bool) -> App {
+  let mut app = App::choose(Vec2::new(W as f32, H as f32), recent());
+  app.config.report = Some(config_report(keyed));
+  app.open_settings(section);
+  app.glue.clear();
+  app.config.loading = false;
+  app
+}
+
+#[test]
+fn settings_providers_and_a_login() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Providers, true);
+  assert!(app.click("cfg-login:anthropic"));
+  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
+    f.key = "sk-ant-not-a-real-key-0123456789".into();
+  }
+  check("settings-providers", &mut app);
+}
+
+#[test]
+fn settings_without_a_provider() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Providers, false);
+  check("settings-no-provider", &mut app);
+}
+
+#[test]
+fn settings_model_defaults() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Model, true);
+  check("settings-model", &mut app);
+}
+
+#[test]
+fn settings_appearance() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Appearance, true);
+  check("settings-appearance", &mut app);
+}
+
+#[test]
+fn settings_behaviour() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Behaviour, true);
+  check("settings-behaviour", &mut app);
+}
+
+#[test]
+fn settings_search() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Behaviour, true);
+  app.settings_view.as_mut().unwrap().query = "compact".into();
+  check("settings-search", &mut app);
+}
+
+/// chook takes long to start on a busy computer: the time so far, and
+/// the offer to keep waiting or cancel.
+#[test]
+fn a_slow_start() {
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/shingle"));
+  app.outbox();
+  app.now_override = Some(1_800_000_000);
+  app.model.started_at = Some(1_800_000_000 - 23);
+  check("starting-slow", &mut app);
+}
+
+/// chook ended before it was ready: why, its last words, Try again and
+/// its log.
+#[test]
+fn a_start_that_failed() {
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/shingle"));
+  app.outbox();
+  app.toasts.animate = false;
+  app.model.log_file = Some(PathBuf::from(
+    "/home/me/.local/share/chook-gui/logs/chook-serve-1800000000-4242-0.log",
+  ));
+  app.pump([
+    Incoming::Log("chook: reading config.toml".into()),
+    Incoming::Log(
+      "error: config file /home/me/.config/chook/config.toml: line 12, \
+       in [web]: unknown field `serch`, expected one of `enabled`, \
+       `search`, `searxng_url`"
+        .into(),
+    ),
+    Incoming::Closed("chook serve ended: exit status: 1".into()),
+  ]);
+  check("start-failed", &mut app);
+}

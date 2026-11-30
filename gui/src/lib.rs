@@ -22,11 +22,13 @@
 
 pub mod app;
 pub mod attach;
+pub mod glue;
 pub mod highlight;
 pub mod hub;
 pub mod memgraph;
 pub mod model;
 pub mod motion;
+pub mod picker;
 pub mod projects;
 pub mod rpc;
 pub mod start;
