@@ -1148,6 +1148,114 @@ mod tests {
     assert_eq!(count, 2);
   }
 
+  /// How many conversations each racer starts.
+  const RACE_EACH: usize = 20;
+
+  /// Starts [`RACE_EACH`] conversations created at `at` in `root`, the
+  /// models named `{tag}-{n}`, all at once with whoever else does.
+  fn race(root: &Path, at: DateTime<Local>, tag: &str) {
+    let store = Store::new(root);
+    for n in 0..RACE_EACH {
+      let mut conv = sample(&format!("{tag}-{n}"));
+      conv.created = at;
+      store.save(&mut conv).unwrap();
+    }
+  }
+
+  /// Every conversation started in `root` has a file of its own: none was
+  /// lost to another started in the same second.
+  fn check_race(root: &Path, tags: &[String]) {
+    let store = Store::new(root);
+    let list = store.list().unwrap();
+    let mut models: Vec<String> = list
+      .iter()
+      .map(|s| store.load(&s.id).unwrap().model)
+      .collect();
+    models.sort();
+    let mut want: Vec<String> = tags
+      .iter()
+      .flat_map(|t| (0..RACE_EACH).map(move |n| format!("{t}-{n}")))
+      .collect();
+    want.sort();
+    assert_eq!(models, want);
+  }
+
+  #[test]
+  fn threads_starting_in_the_same_second_lose_nothing() {
+    let tmp = TempDir::new();
+    let at = Local::now();
+    let tags: Vec<String> = (0..8).map(|t| format!("t{t}")).collect();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(tags.len()));
+    let racers: Vec<_> = tags
+      .iter()
+      .map(|tag| {
+        let (root, tag) = (tmp.0.clone(), tag.clone());
+        let start = std::sync::Arc::clone(&start);
+        std::thread::spawn(move || {
+          start.wait();
+          race(&root, at, &tag);
+        })
+      })
+      .collect();
+    for r in racers {
+      r.join().unwrap();
+    }
+    check_race(&tmp.0, &tags);
+  }
+
+  /// The other side of the test below: a separate process that races
+  /// when it is given a store to race in, and does nothing otherwise.
+  #[test]
+  fn race_in_another_process() {
+    let (Ok(root), Ok(at), Ok(tag), Ok(go)) = (
+      std::env::var("CHOOK_TEST_RACE_ROOT"),
+      std::env::var("CHOOK_TEST_RACE_AT"),
+      std::env::var("CHOOK_TEST_RACE_TAG"),
+      std::env::var("CHOOK_TEST_RACE_GO"),
+    ) else {
+      return;
+    };
+    let at = DateTime::parse_from_rfc3339(&at).unwrap();
+    // Both processes start at the same moment, not when each got going.
+    let go = std::time::UNIX_EPOCH
+      + std::time::Duration::from_millis(go.parse().unwrap());
+    while std::time::SystemTime::now() < go {
+      std::hint::spin_loop();
+    }
+    race(Path::new(&root), at.with_timezone(&Local), &tag);
+  }
+
+  #[test]
+  fn processes_starting_in_the_same_second_lose_nothing() {
+    let tmp = TempDir::new();
+    let at = Local::now().to_rfc3339();
+    let go = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      + std::time::Duration::from_millis(500);
+    let tags: Vec<String> = (0..2).map(|p| format!("p{p}")).collect();
+    let me = std::env::current_exe().unwrap();
+    let racers: Vec<_> = tags
+      .iter()
+      .map(|tag| {
+        std::process::Command::new(&me)
+          .args(["--exact", "store::tests::race_in_another_process"])
+          .args(["--test-threads", "1"])
+          .env("CHOOK_TEST_RACE_ROOT", &tmp.0)
+          .env("CHOOK_TEST_RACE_AT", &at)
+          .env("CHOOK_TEST_RACE_TAG", tag)
+          .env("CHOOK_TEST_RACE_GO", go.as_millis().to_string())
+          .stdout(std::process::Stdio::null())
+          .spawn()
+          .unwrap()
+      })
+      .collect();
+    for mut r in racers {
+      assert!(r.wait().unwrap().success());
+    }
+    check_race(&tmp.0, &tags);
+  }
+
   #[test]
   fn falls_back_to_newest_file_without_last_json() {
     let tmp = TempDir::new();
