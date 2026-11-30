@@ -67,6 +67,7 @@ mod memory;
 mod open;
 mod sessions;
 mod settings;
+mod sizes;
 
 pub use attach::GlueRequest;
 pub use editor::EditorState;
@@ -103,6 +104,9 @@ struct ListCache {
   /// Entry id and revision of each card.
   keys: Vec<(u64, u64)>,
   state: VirtualListState,
+  /// The text sizes and theme the cards were built with: when they
+  /// change, every card is built again.
+  look: Option<(crate::sizes::TextSizes, String)>,
 }
 
 /// Revision that no entry has: the card is rebuilt at the next sync.
@@ -271,6 +275,10 @@ pub struct App {
   pub config: ConfigState,
   /// The folder dialog is open, for this.
   pub picking: Option<FolderPurpose>,
+  /// The toast that shows the zoom, updated by the next zoom key.
+  zoom_toast: Option<u64>,
+  /// Ctrl and the wheel: movement not yet a zoom step.
+  wheel_zoom: crate::sizes::WheelZoom,
 }
 
 impl App {
@@ -421,6 +429,8 @@ impl App {
       settings_view: None,
       config: ConfigState::default(),
       picking: None,
+      zoom_toast: None,
+      wheel_zoom: Default::default(),
     }
   }
 
@@ -727,6 +737,8 @@ impl App {
 
   /// Rebuilds both trees from the state and lays them out.
   pub fn rebuild(&mut self) {
+    // The sizes the views build with (Settings › Appearance).
+    crate::ui::set_text_sizes(self.text_sizes());
     self.harvest();
     self.track_motion();
     self.memory_track();
@@ -967,6 +979,14 @@ impl App {
       return view::workspace_page(self);
     }
     let mut cache = self.lists.remove(&tab).unwrap_or_default();
+    // Other text sizes or colours: every card afresh.
+    let look = Some((self.text_sizes(), self.theme.name.clone()));
+    if cache.look != look {
+      for k in &mut cache.keys {
+        k.1 = STALE;
+      }
+      cache.look = look;
+    }
     // The card that showed the approval before is built afresh, as an
     // answered line.
     let active = self.active_entry(&tab);
@@ -1487,6 +1507,10 @@ impl App {
   }
 
   fn route_input(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    // Ctrl+= / Ctrl+- / Ctrl+0 zoom on every screen, in every field.
+    if self.zoom_key(ev) {
+      return;
+    }
     let key = plain_key(ev);
     if let Some(id) = self.confirm_close {
       if key == Some(Key::Escape) {
@@ -3450,6 +3474,8 @@ mod tests;
 mod tests_attach;
 #[cfg(test)]
 mod tests_open;
+#[cfg(test)]
+mod tests_sizes;
 
 /// The app menu's lines for the project's hooks that wait for approval.
 fn hook_menu_items(

@@ -1296,7 +1296,7 @@ fn field(
     *clear_on_submit = false;
     if mono {
       *monospace = true;
-      *font_size = 13.0;
+      *font_size = ui::text_sizes().code_px(13.0);
     }
   }
   w
