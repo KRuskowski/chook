@@ -23,9 +23,11 @@ Three things decide what happens to a tool call:
 Choose the mode:
 
 - with **Shift+Tab** in the chat's input box, which steps through `auto-edit`, `ask`, `plan`, `chat`, `yolo` and back to `auto-edit`. The status line under the box always shows the current mode;
-- with `/mode NAME` in the chat, or `/mode` for a list;
+- with `/mode NAME` in the chat, or `/mode` for a list; `/mode NAME --default` also makes it the mode new sessions start in (it writes `mode` under `[permissions]` in your config file; in the desktop app, "Use … for new sessions too" in the mode list does the same);
 - with `--mode NAME` on the command line. `--read-only` is the same as `--mode plan` and `--yes` the same as `--mode yolo`;
 - with `mode = "..."` under `[permissions]` in the config file.
+
+A mode chosen in a session holds for that session, also when chook starts it again (after a folder was added or removed, say); new sessions start in the mode of the config file. The status line shows `· this session` when the two differ. A project's `.chook/config.toml` still only makes the starting mode stricter; what you choose in a session is yours.
 
 `chat` mode keeps the sandbox: switching to it only stops sending the tools, and switching back works at any time. A chat started with `--chat` (or with `agent = false` in the config) is different: it never set up the sandbox, so it stays a plain chat; restart chook without `--chat` for the file tools.
 

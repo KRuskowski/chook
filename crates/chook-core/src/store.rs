@@ -739,16 +739,7 @@ impl Summary {
     let Some(root) = &self.root else {
       return String::new();
     };
-    match crate::paths::home_dir().and_then(|h| {
-      Path::new(root)
-        .strip_prefix(&h)
-        .ok()
-        .map(|rest| rest.to_path_buf())
-    }) {
-      Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-      Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
-      None => root.clone(),
-    }
+    crate::config::tilde(Path::new(root))
   }
 
   /// `2 h ago · gemini · work · 4 messages · ~/src/app`.

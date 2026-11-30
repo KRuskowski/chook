@@ -109,6 +109,22 @@ pub fn long(path: &Path) -> PathBuf {
   path.to_path_buf()
 }
 
+/// What follows `dir` in `path`, when `path` lies in `dir` (empty for
+/// `dir` itself). On Windows both with abbreviated parts spelled out
+/// (see [`long`]) and compared part by part ignoring case, as Windows
+/// names files: the home folder `C:\Users\RUNNER~1` holds
+/// `C:\Users\runneradmin\CHOOK.md`, and the other way round. Elsewhere
+/// `Path::strip_prefix`.
+pub fn below(path: &Path, dir: &Path) -> Option<PathBuf> {
+  #[cfg(windows)]
+  {
+    let (path, dir) = (long(path), long(dir));
+    behind(&path, &dir).map(|rest| rest.iter().collect())
+  }
+  #[cfg(not(windows))]
+  path.strip_prefix(dir).ok().map(Path::to_path_buf)
+}
+
 /// What this process has spelled out and made canonical, for the
 /// sandboxed copy.
 #[cfg(windows)]

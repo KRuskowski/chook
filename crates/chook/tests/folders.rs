@@ -15,7 +15,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const STEP: Duration = Duration::from_secs(30);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 type Seen = Arc<Mutex<Vec<Value>>>;
 
@@ -232,12 +236,12 @@ impl Server {
     let stdin = self.stdin.as_mut().unwrap();
     writeln!(stdin, "{msg}").unwrap();
     stdin.flush().unwrap();
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
-      let msg = match self.lines.recv_timeout(STEP) {
+      let msg = match self.lines.recv_timeout(LIMIT) {
         Ok(v) => v,
-        Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+        Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
         Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
       };
       if msg["id"] == id {
@@ -250,10 +254,10 @@ impl Server {
   fn turn(&mut self, text: &str) {
     let r = self.call("turn/send", json!({"text": text}));
     assert!(r["error"].is_null(), "{r}");
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no turn_finished");
-      let msg = self.lines.recv_timeout(STEP).expect("an event");
+      let msg = self.lines.recv_timeout(LIMIT).expect("an event");
       if msg["params"]["type"] == "turn_finished" {
         assert!(msg["params"]["error"].is_null(), "{msg}");
         return;
@@ -339,6 +343,9 @@ fn a_project_restarts_with_one_more_folder_in_the_same_conversation() {
       .unwrap()
       .contains("absolute")
   );
+  // The user switched this session to ask: the restart keeps it.
+  let set = server.call("mode/set", json!({"mode": "ask"}));
+  assert!(set["error"].is_null(), "{set}");
   let docs = home.home().join("docs");
   let changed =
     server.call("folders/add", json!({"path": docs, "read_only": true}));
@@ -365,6 +372,7 @@ fn a_project_restarts_with_one_more_folder_in_the_same_conversation() {
   );
   let status = &init["result"]["status"];
   assert_eq!(status["conversation"], conversation, "{init}");
+  assert_eq!(status["mode"], "ask", "the mode was lost: {init}");
   assert_eq!(names(&status["folders"]), ["api rw", "notes ro", "docs ro"]);
   let history = server.call("session/history", json!({}));
   let messages = history["result"]["messages"].as_array().unwrap().len();
@@ -386,10 +394,10 @@ fn a_project_restarts_with_one_more_folder_in_the_same_conversation() {
     json!({"text": "see this", "attachments": [{"path": "notes/todo.md"}]}),
   );
   assert!(r["error"].is_null(), "{r}");
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "no turn_finished");
-    let msg = server.lines.recv_timeout(STEP).expect("an event");
+    let msg = server.lines.recv_timeout(LIMIT).expect("an event");
     if msg["params"]["type"] == "turn_finished" {
       break;
     }
@@ -511,23 +519,32 @@ fn add_dir_in_the_terminal_starts_the_session_again() {
     }
   });
   let wait_for = |what: &str| {
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     let mut got = Vec::new();
     while Instant::now() < deadline {
-      if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
-        let hit = line.contains(what);
-        got.push(line);
-        if hit {
-          return got;
+      match rx.recv_timeout(Duration::from_millis(200)) {
+        Ok(line) => {
+          let hit = line.contains(what);
+          got.push(line);
+          if hit {
+            return got;
+          }
         }
+        Err(RecvTimeoutError::Disconnected) => {
+          panic!("chook ended before {what:?}: {got:#?}")
+        }
+        Err(RecvTimeoutError::Timeout) => {}
       }
     }
     panic!("no {what:?} in {got:#?}");
   };
-  let requests = |n: usize| {
-    let deadline = Instant::now() + STEP;
+  let mut requests = |n: usize| {
+    let deadline = Instant::now() + LIMIT;
     while seen.lock().unwrap().len() < n {
       assert!(Instant::now() < deadline, "{n} requests");
+      if let Ok(Some(status)) = child.try_wait() {
+        panic!("chook ended before {n} requests: {status}");
+      }
       thread::sleep(Duration::from_millis(50));
     }
   };
@@ -560,4 +577,46 @@ fn add_dir_in_the_terminal_starts_the_session_again() {
     .filter(|e| e.file_name().to_string_lossy().starts_with("restart-"))
     .collect();
   assert!(left.is_empty(), "{left:?}");
+}
+
+/// `mode/set` with `default`: the session's mode and the one new sessions
+/// start in, written to the config file (through the supervisor, as the
+/// session is locked); the next session starts in it.
+#[test]
+fn a_mode_can_become_the_default_of_new_sessions() {
+  let (url, _seen) = mock_provider();
+  let home = Home::new("mode-default");
+  let serve_cmd = || {
+    let mut cmd = home.command(&url);
+    cmd.args(["serve", "--stdio", "-m", "mock-a"]);
+    cmd
+  };
+  let mut server = Server::start(serve_cmd());
+  let init = server.call(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(init["result"]["status"]["mode"], "auto-edit", "{init}");
+  // Only this session.
+  let set = server.call("mode/set", json!({"mode": "ask"}));
+  assert!(set["error"].is_null(), "{set}");
+  let config = home.home().join("cfg/config.toml");
+  assert!(!std::fs::read_to_string(&config).unwrap().contains("mode"));
+  // And the default.
+  let set = server.call("mode/set", json!({"mode": "plan", "default": true}));
+  assert!(set["error"].is_null(), "{set}");
+  let text = set["result"].to_string();
+  assert!(text.contains("new ones"), "{text}");
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("mode = \"plan\""), "{file}");
+  let status = server.call("status", json!({}));
+  assert_eq!(status["result"]["mode"], "plan");
+  server.stop();
+  let mut server = Server::start(serve_cmd());
+  let init = server.call(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(init["result"]["status"]["mode"], "plan", "{init}");
+  server.stop();
 }

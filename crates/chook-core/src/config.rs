@@ -420,8 +420,12 @@ pub struct SandboxConfig {
 pub struct RunConfig {
   /// Offer `run_command` (default true).
   pub enabled: Option<bool>,
-  /// "none" (default), "provider" or "any".
+  /// "none", "provider" (default) or "any".
   pub network: Option<crate::run::Network>,
+  /// Commands that get HTTPS whatever `network` says (globs like `run`
+  /// rules); default: git's clone, fetch, pull, ls-remote and submodule
+  /// update.
+  pub network_commands: Option<Vec<String>>,
   /// Seconds before a command is stopped (default 120).
   pub timeout: Option<u64>,
   /// The longest time limit the model may ask for (default 600).
@@ -443,8 +447,8 @@ pub struct RunConfig {
   /// "sh" (default on Unix), "bash", "cmd" (default on Windows),
   /// "powershell" or "pwsh".
   pub shell: Option<String>,
-  /// Keep the repositories' `.git` folders read only for commands
-  /// (default true; Linux).
+  /// Keep the hooks and settings of the repositories' `.git` read only
+  /// for commands (default true; Linux).
   pub protect_git: Option<bool>,
 }
 
@@ -708,7 +712,7 @@ pub fn tilde(path: &Path) -> String {
 fn tilde_in(path: &Path, home: Option<&Path>) -> String {
   // A home folder of `/` would turn every path into `~/...`.
   let home = home.filter(|h| h.parent().is_some());
-  match home.and_then(|h| path.strip_prefix(h).ok()) {
+  match home.and_then(|h| crate::paths::below(path, h)) {
     Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
     Some(rest) => {
       format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
@@ -1533,13 +1537,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # network = "provider"
 
 # The model's commands (docs/commands.md): builds, tests, git, in a
-# sandbox of their own (the project, your toolchains, no network by
+# sandbox of their own (the project, your toolchains, HTTPS and DNS by
 # default). Rules such as "run:cargo test*" in the allow list under
-# permissions let commands run without asking.
+# permissions let commands run without asking. network = "none" keeps
+# them offline, except the commands of network_commands (HTTPS; by
+# default git clone, fetch, pull, ls-remote and submodule update).
 #
 # [run]
 # enabled = true
-# network = "none"
+# network = "provider"
+# network_commands = ["git clone*", "git fetch*", "npm install*"]
 # timeout = 120
 # max_timeout = 600
 # background = 4
@@ -1881,6 +1888,51 @@ pub fn add_rule_to_doc(
   Ok(true)
 }
 
+/// Adds `glob` to `[run] network_commands` in `doc`, starting the list
+/// from the defaults when the file has none (an unset list means the
+/// defaults). False when it was there already.
+pub fn add_network_command_to_doc(
+  doc: &mut toml_edit::DocumentMut,
+  glob: &str,
+) -> Result<bool> {
+  crate::run::network_glob(glob).map_err(|e| anyhow!("{e}"))?;
+  let glob = crate::run::cmdline::normalize_glob(glob);
+  let root = doc.as_table_mut();
+  if !root.contains_key("run") {
+    root.insert("run", toml_edit::Item::Table(toml_edit::Table::new()));
+  }
+  let table = root["run"]
+    .as_table_like_mut()
+    .context("`run` in the config file is not a table")?;
+  if table.get("network_commands").is_none() {
+    let mut list = toml_edit::Array::new();
+    for d in crate::run::DEFAULT_NETWORK_COMMANDS {
+      list.push(*d);
+    }
+    table.insert("network_commands", toml_edit::value(list));
+  }
+  let list = table
+    .get_mut("network_commands")
+    .and_then(|i| i.as_array_mut())
+    .context("`run.network_commands` is not a list")?;
+  if list.iter().any(|v| v.as_str() == Some(glob.as_str())) {
+    return Ok(false);
+  }
+  list.push(glob);
+  Ok(true)
+}
+
+/// Adds `glob` to `[run] network_commands` of the config file at `path`,
+/// keeping its comments. False when it was there already.
+pub fn add_network_command_at(path: &Path, glob: &str) -> Result<bool> {
+  let mut added = false;
+  edit_config_at(path, |doc| {
+    added = add_network_command_to_doc(doc, glob)?;
+    Ok(())
+  })?;
+  Ok(added)
+}
+
 /// Appends `rule` to the config file at `path`, keeping its comments.
 /// False when it was there already.
 pub fn add_rule_at(
@@ -2184,6 +2236,50 @@ mod tests {
       "/srv/x"
     );
     assert_eq!(tilde_in(Path::new("/srv/x"), None), "/srv/x");
+  }
+
+  /// On GitHub's Windows runner `TEMP` is `C:\Users\RUNNER~1\...`: a
+  /// home folder given in one form holds the paths given in the other,
+  /// files that do not exist yet included.
+  #[cfg(windows)]
+  #[test]
+  fn tilde_knows_the_home_folder_by_its_abbreviated_name_too() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let made = tmp.path().join("a home with a long name");
+    std::fs::create_dir_all(made.join("projects")).unwrap();
+    let long = crate::paths::canonical(&made).unwrap();
+    let wide: Vec<u16> =
+      long.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input; the buffer holds `buf.len()` units.
+    let n = unsafe {
+      windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+        wide.as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+      )
+    };
+    assert!(n != 0 && (n as usize) < buf.len());
+    let short =
+      PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+    if short == long {
+      eprintln!("no abbreviated names on this volume: nothing to check");
+      return;
+    }
+    let file = Path::new("projects").join("CHOOK.md");
+    assert_eq!(
+      tilde_in(&short.join(&file), Some(&long)),
+      r"~\projects\CHOOK.md"
+    );
+    assert_eq!(
+      tilde_in(&long.join(&file), Some(&short)),
+      r"~\projects\CHOOK.md"
+    );
+    assert_eq!(tilde_in(&short, Some(&long)), "~");
+    // Windows ignores case in names.
+    let upper = PathBuf::from(long.to_string_lossy().to_uppercase());
+    assert_eq!(tilde_in(&upper.join("x"), Some(&long)), r"~\x");
   }
 
   fn err(text: &str) -> String {

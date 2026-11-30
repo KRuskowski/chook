@@ -815,6 +815,16 @@ impl Engine {
     self.call_sync(move |st| st.set_mode(mode))
   }
 
+  /// Switches the mode and makes it the default of new sessions too
+  /// (`/mode NAME --default`).
+  pub fn set_default_mode(
+    &self,
+    mode: Mode,
+  ) -> impl Future<Output = Result<Changed>> + Send + 'static {
+    let done = self.call_sync(move |st| st.set_default_mode(mode));
+    async move { done.await? }
+  }
+
   /// The next mode (Shift+Tab); the text says what happened.
   pub fn cycle_mode(
     &self,
@@ -2874,8 +2884,15 @@ impl State {
     let saved = custom.as_ref().map(|c| self.enter_command(c));
     self.publish_status();
     let summary = match question {
-      Some((text, files)) => self.ask_question(text, files).await,
-      None => self.retry().await,
+      Some((text, files)) => {
+        self.ask_question(text, files, custom.is_some()).await
+      }
+      None => {
+        if let Some(a) = self.session.agent.as_mut() {
+          a.new_turn();
+        }
+        self.retry().await
+      }
     };
     self.end_checkpoint_turn();
     if let Some(saved) = saved {
@@ -3413,6 +3430,7 @@ impl State {
     &mut self,
     text: String,
     files: Vec<crate::attach::Attachment>,
+    custom: bool,
   ) -> TurnSummary {
     // The first question names the conversation, unless /rename did.
     let titled = self.conv.title.is_none()
@@ -3445,7 +3463,17 @@ impl State {
     let files = self.prepare_files(files);
     let infos = self.attachment_infos(&files);
     let mut entry = Entry::user_with(text.clone(), files);
-    entry.context = context;
+    // chook's own notes for the model (see agent/nudges.rs) go after
+    // what hooks added.
+    let notes = self
+      .session
+      .agent
+      .as_mut()
+      .and_then(|a| a.begin_turn(&text, custom));
+    entry.context = match (context, notes) {
+      (Some(c), Some(n)) => Some(format!("{c}\n\n{n}")),
+      (c, n) => c.or(n),
+    };
     self.conv.messages.push(entry);
     self.shared.sink.emit(Event::UserMessage {
       text: text.clone(),
@@ -4150,6 +4178,29 @@ impl State {
     changed
   }
 
+  fn set_default_mode(&mut self, mode: Mode) -> Result<Changed> {
+    let Some(agent) = &self.session.agent else {
+      bail!("{NO_TOOLS}");
+    };
+    let file = agent.save_default_mode(mode)?;
+    let mut changed = self.set_mode(mode);
+    let mut text = format!(
+      "mode {mode} for this session and new ones (in {})",
+      file.display()
+    );
+    if mode == Mode::Yolo {
+      text.push_str(
+        "; new sessions run everything without asking (deny rules and the \
+         sandbox still hold)",
+      );
+    }
+    changed.notices.push(p::NoticeLine {
+      kind: p::NoticeKind::Note,
+      text,
+    });
+    Ok(changed)
+  }
+
   fn cycle_mode(&mut self) -> String {
     let text = match &self.session.agent {
       None => NO_TOOLS.to_string(),
@@ -4278,6 +4329,7 @@ impl State {
       }
       FolderChange::Remove(name) => agent.folders.without(name)?,
     };
+    let mode = agent.mode().name().to_string();
     if !self.conv.messages.is_empty() {
       self.save();
     }
@@ -4289,6 +4341,7 @@ impl State {
     let restart = Restart {
       resume: resume.clone(),
       folders: Some(folders.clone()),
+      mode: Some(mode),
     };
     Ok(p::FoldersChanged {
       project: folders.project.clone(),

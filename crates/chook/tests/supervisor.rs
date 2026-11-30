@@ -455,7 +455,9 @@ fn add_rule_appends_to_the_user_config_only() {
   assert_eq!(added["type"], "rule_added", "{added}");
   assert_eq!(added["rule"], "allow = [\"edit:~/proj/src/main.rs\"]");
   assert_eq!(added["already"], false);
-  assert_eq!(added["file"], json!(config));
+  // On Windows with abbreviated parts spelled out, as chook names its
+  // config file (`TEMP` may be `C:\Users\RUNNER~1\...`).
+  assert_eq!(added["file"], json!(chook_core::paths::long(&config)));
   let again = sup.send(&json!({
     "op": "add_rule", "class": "edit", "glob": "~/proj/src/main.rs",
     "policy": "allow"

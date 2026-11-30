@@ -138,6 +138,7 @@ fn next(asked: &str, before: Option<&str>) -> String {
       Restart {
         resume: asked.resume,
         folders,
+        mode: asked.mode,
       }
       .to_env()
     }
@@ -235,6 +236,7 @@ mod tests {
     let restart = |resume: &str, f: Option<Folders>| Restart {
       resume: Some(resume.into()),
       folders: f,
+      mode: None,
     };
     let good = restart("c1", Some(folders(&["api", "web"]))).to_env();
     assert_eq!(next(&good, None), good);

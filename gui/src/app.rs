@@ -75,8 +75,9 @@ pub use open::FolderPurpose;
 pub use sessions::TabInfo;
 pub use settings::{
   ConfigJob, ConfigState, Control, LoginForm, ROWS, Row, SET_KEY_ID,
-  SET_LOGIN_MODEL_ID, SET_MODEL_ID, SET_NAME_ID, SET_SEARCH_ID, SET_URL_ID,
-  Section, SettingsView, choices as settings_choices,
+  SET_LOGIN_MODEL_ID, SET_MODEL_ID, SET_NAME_ID, SET_NETCMD_ID, SET_SEARCH_ID,
+  SET_URL_ID, Section, SettingsView, choices as settings_choices, list_text,
+  parse_list,
 };
 
 /// Which screen is up.
@@ -125,6 +126,13 @@ pub struct App {
   lists: HashMap<Tab, ListCache>,
   /// The tab whose list is in `ui`.
   list_tab: Option<Tab>,
+  /// The conversation's area as the last layout had it while the splash
+  /// showed (the splash fits itself into it).
+  pub splash_room: Option<Vec2>,
+  /// The compact splash shows its whole report (Details).
+  pub splash_details: bool,
+  /// The compact splash shows the keys (?).
+  pub splash_keys: bool,
   /// The text fields' values.
   pub composer: String,
   /// The custom command chosen in the list above the composer.
@@ -339,6 +347,9 @@ impl App {
       shortcuts,
       lists: HashMap::new(),
       list_tab: None,
+      splash_room: None,
+      splash_details: false,
+      splash_keys: false,
       composer: String::new(),
       slash_selected: 0,
       reason: String::new(),
@@ -741,6 +752,28 @@ impl App {
     if self.settings_view.is_some() {
       self.settings_tooltips();
     }
+    self.build_ui();
+    // The splash fits itself into the conversation's area, which only
+    // the layout knows: when that changed, once more with the new size
+    // (the area does not depend on what it holds).
+    if let Some(room) = self.splash_area()
+      && self.splash_room != Some(room)
+    {
+      self.splash_room = Some(room);
+      self.effects.get_mut().clear();
+      self.build_ui();
+    }
+    self.overlay = self.build_overlay();
+    if let Some(o) = &mut self.overlay {
+      o.mark_dirty();
+      compute_layout(o, 0.0, 0.0, self.size.x, self.size.y);
+    }
+    self.clamp_scrolling();
+    self.interaction.effects = self.effects.get_mut().drain(..).collect();
+  }
+
+  /// Builds the main tree and lays it out.
+  fn build_ui(&mut self) {
     self.ui = match self.screen {
       _ if self.settings_view.is_some() => view::settings::page(self),
       Screen::Choose { .. } => view::chooser(self),
@@ -751,12 +784,56 @@ impl App {
     };
     self.ui.mark_dirty();
     compute_layout(&mut self.ui, 0.0, 0.0, self.size.x, self.size.y);
-    self.overlay = self.build_overlay();
-    if let Some(o) = &mut self.overlay {
-      o.mark_dirty();
-      compute_layout(o, 0.0, 0.0, self.size.x, self.size.y);
+  }
+
+  /// The size of the conversation's area, while it shows the splash.
+  fn splash_area(&self) -> Option<Vec2> {
+    let b = absolute_bounds(&self.ui, &self.interaction, view::SPLASH_ID)?;
+    Some(Vec2::new(b.width.round(), b.height.round()))
+  }
+
+  /// Keeps every scrolling column within what it holds: no further than
+  /// its last child, and not at all when everything fits (the
+  /// conversation's area, which only clips). gloomy stops scrolling at
+  /// the top only.
+  fn clamp_scrolling(&mut self) {
+    fn walk(w: &Widget, out: &mut Vec<(String, f32)>) {
+      if let Widget::Container {
+        id,
+        scrollable,
+        bounds,
+        padding,
+        children,
+        ..
+      } = w
+      {
+        if *scrollable && let Some(id) = id {
+          let end = children
+            .iter()
+            .map(|c| {
+              let b = c.bounds();
+              b.y + b.height
+            })
+            .fold(0.0, f32::max)
+            + padding;
+          out.push((id.clone(), (end - bounds.height).max(0.0)));
+        }
+        for c in children {
+          walk(c, out);
+        }
+      }
     }
-    self.interaction.effects = self.effects.get_mut().drain(..).collect();
+    let mut limits = Vec::new();
+    walk(&self.ui, &mut limits);
+    if let Some(o) = &self.overlay {
+      walk(o, &mut limits);
+    }
+    for (id, max) in limits {
+      if let Some(off) = self.interaction.scroll_offsets.get_mut(&id) {
+        off.y = off.y.clamp(0.0, max);
+        off.x = 0.0;
+      }
+    }
   }
 
   /// Notices what moves: a tab change, a turn starting.
@@ -1709,12 +1786,33 @@ impl App {
     }
     match &self.model.dialog {
       Some(Dialog::Models(_)) => match key {
-        Some(Key::Up) => self.model.picker_move(-1),
-        Some(Key::Down) => self.model.picker_move(1),
+        Some(Key::Up) => {
+          self.model.picker_move(-1);
+          self.model_into_view();
+        }
+        Some(Key::Down) => {
+          self.model.picker_move(1);
+          self.model_into_view();
+        }
+        Some(Key::PageUp) => {
+          self.model.picker_move(-8);
+          self.model_into_view();
+        }
+        Some(Key::PageDown) => {
+          self.model.picker_move(8);
+          self.model_into_view();
+        }
         Some(Key::Left) => self.model.picker_effort(-1),
         Some(Key::Right) => self.model.picker_effort(1),
         Some(Key::Enter) => self.model.picker_apply(),
-        _ => {}
+        _ => {
+          // Everything else types into the search.
+          if let Some(o) = self.overlay.as_mut() {
+            self.interaction.focused_id = Some(view::MODELS_SEARCH_ID.into());
+            handle_input_event(o, &mut self.interaction, ev, clip);
+            self.text_events();
+          }
+        }
       },
       Some(Dialog::Context(_)) => {
         if key == Some(Key::Enter) {
@@ -1981,6 +2079,41 @@ impl App {
       self.popover_anchor = Some(anchor.to_string());
       self.anim.get_mut().remove("popover-in");
     }
+    if let Some(Dialog::Models(_)) = &self.model.dialog {
+      // Typing finds a model; the list starts at the one in use.
+      self.interaction.focused_id = Some(view::MODELS_SEARCH_ID.into());
+      self.interaction.scroll_offsets.remove(view::MODEL_LIST_ID);
+      self.model_into_view();
+    }
+  }
+
+  /// Scrolls the model picker's list so that the highlighted model is
+  /// in it.
+  fn model_into_view(&mut self) {
+    let Some(Dialog::Models(p)) = &self.model.dialog else {
+      return;
+    };
+    let rows = self.model.picker_rows();
+    let Some((top, bottom)) = view::model_row_span(&rows, p.selected) else {
+      return;
+    };
+    let room = self
+      .overlay
+      .as_ref()
+      .and_then(|o| absolute_bounds(o, &self.interaction, view::MODEL_LIST_ID))
+      .map_or((self.size.y - 290.0).max(3.0 * view::MODEL_ROW_STEP), |b| {
+        b.height
+      });
+    let off = self
+      .interaction
+      .scroll_offsets
+      .entry(view::MODEL_LIST_ID.to_string())
+      .or_insert(Vec2::ZERO);
+    if top < off.y {
+      off.y = top;
+    } else if bottom > off.y + room {
+      off.y = bottom - room;
+    }
   }
 
   /// Applies the text fields' changes and submits.
@@ -2003,6 +2136,11 @@ impl App {
             self.model.sessions_search(&text);
             self.sessions_query = text;
           }
+          view::MODELS_SEARCH_ID => {
+            self.model.picker_filter(&text);
+            self.interaction.scroll_offsets.remove(view::MODEL_LIST_ID);
+            self.model_into_view();
+          }
           WS_FIELD_ID => self.ws_text = text,
           MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
             self.memory_text(&id, text, false)
@@ -2011,7 +2149,9 @@ impl App {
           PATH_ID => self.path_input = text,
           FOLDER_ID => self.folder_input = text,
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
-          | SET_LOGIN_MODEL_ID => self.settings_text(&id, text, false),
+          | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
+            self.settings_text(&id, text, false)
+          }
           PROJECT_NAME_ID => self.project_name = text,
           view::instructions::INSTR_ID => self.instr_text = text,
           view::editor::EDITOR_ID => {
@@ -2047,7 +2187,9 @@ impl App {
           }
           PATH_ID => self.open(Path::new(text.trim())),
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
-          | SET_LOGIN_MODEL_ID => self.settings_text(&id, text, true),
+          | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
+            self.settings_text(&id, text, true)
+          }
           _ => {}
         },
       }
@@ -2271,6 +2413,8 @@ impl App {
       return true;
     }
     match (verb, arg) {
+      ("splash", "details") => self.splash_details = !self.splash_details,
+      ("splash", "keys") => self.splash_keys = !self.splash_keys,
       ("modal", "scrim") if self.editor.is_some() => {
         self.close_editor(false, false)
       }
@@ -2483,6 +2627,13 @@ impl App {
         self.model.mode_pick(arg_index(i));
         self.popover_anchor = None;
       }
+      ("mode-default", _) => {
+        if let Some(now) = self.model.status.as_ref().map(|s| s.mode) {
+          let name = view_mode(now).to_string();
+          self.save_default_mode(&name);
+          self.model.default_mode = Some(now);
+        }
+      }
       ("mode", m) => {
         if let Some(m) = MODES.iter().find(|x| view_mode(**x) == m) {
           self.model.set_mode(*m);
@@ -2648,10 +2799,16 @@ impl App {
         }
       }
       ("reopen", _) => {
-        self.open_request = self
+        let launch = self
           .launch
           .clone()
           .or_else(|| self.dir.as_deref().map(Launch::folder));
+        // The session goes on in the mode it was in.
+        let mode = self.model.status.as_ref().map(|s| view_mode(s.mode));
+        self.open_request = match (launch, mode) {
+          (Some(l), Some(m)) => Some(l.with_mode(m)),
+          (l, _) => l,
+        };
       }
       ("project", i) => self.open_project(arg_index(i)),
       ("project-pick", _) => self.pick_for_project(),
@@ -2887,6 +3044,7 @@ impl App {
       scroll_at(t, &mut interaction, pos, Vec2::new(0.0, dy));
     }
     self.interaction = interaction;
+    self.clamp_scrolling();
   }
 
   /// The transcript of the tab on show.
@@ -2931,6 +3089,11 @@ fn static_tooltips_base() -> Tooltips {
       "A new conversation; this one stays saved <kbd>Ctrl+N</kbd>",
     ),
     ("memory", "What chook remembers <kbd>Ctrl+Shift+M</kbd>"),
+    ("splash:keys", view::KEYS_HINT),
+    (
+      "splash:details",
+      "The sandbox, the model and the session's notes",
+    ),
     (
       "instructions",
       "Your standing instructions (CHOOK.md) <kbd>Ctrl+Shift+I</kbd>",

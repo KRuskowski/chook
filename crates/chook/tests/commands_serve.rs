@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(60);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 // A scripted provider.
 
@@ -221,9 +224,9 @@ impl Server {
   }
 
   fn next(&mut self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => {
         // How it ended and what it said, so that a failure elsewhere (CI)
         // explains itself.
@@ -252,7 +255,7 @@ impl Server {
     events: &mut Vec<Value>,
   ) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -445,7 +448,7 @@ fn commands_are_reported_listed_and_read() {
   server.ok("turn/send", json!({"text": "run it"}));
   let mut events = Vec::new();
   let mut asked = 0;
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();
@@ -550,6 +553,293 @@ fn windows_says_that_git_is_not_protected() {
   assert!(
     with.contains(".git is not protected: Windows cannot make it read only"),
     "{with}\n{status:#}"
+  );
+}
+
+// A command that fails without the network: chook asks whether to run it
+// again with the network (Linux, where each command gets its own).
+
+/// The provider's port, which `network = "provider"` opens for commands
+/// (HTTPS, DNS and the session's own ports): a command reaching it stands
+/// for one reaching a server on the internet.
+#[cfg(target_os = "linux")]
+fn network_router(
+  url: Arc<Mutex<String>>,
+  calls: usize,
+) -> impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static {
+  move |req: &Value| {
+    let answered = req["messages"]
+      .as_array()
+      .map_or(0, |m| m.iter().filter(|m| m["role"] == "tool").count());
+    if answered >= calls {
+      return text("done");
+    }
+    let base = url.lock().unwrap().trim_end_matches("/v1").to_string();
+    let command = format!("git ls-remote {base}/r.git");
+    let args = json!({ "command": command }).to_string();
+    vec![
+      json!({"tool_calls": [{"index": 0, "id": format!("c{answered}"),
+      "function": {"name": "run_command", "arguments": args}}]}),
+    ]
+  }
+}
+
+/// Runs one turn with the network off, answering each network question
+/// with `decision`. Returns the events, the questions and the provider's
+/// requests.
+#[cfg(target_os = "linux")]
+fn network_turn(
+  home: &Path,
+  decision: &str,
+  calls: usize,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+  let project = home.join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  std::fs::write(
+    home.join("config.toml"),
+    "[run]\nnetwork = \"none\"\nnetwork_commands = []\n",
+  )
+  .unwrap();
+  let shared = Arc::new(Mutex::new(String::new()));
+  let (url, seen) = provider(network_router(Arc::clone(&shared), calls));
+  *shared.lock().unwrap() = url.clone();
+  let mut server =
+    Server::start(home, &project, &url, &["--allow", "run:git*"]);
+  server.ok("turn/send", json!({"text": "list the remote"}));
+  let mut events = Vec::new();
+  let mut asked = Vec::new();
+  let deadline = Instant::now() + LIMIT;
+  loop {
+    assert!(Instant::now() < deadline, "the turn never finished");
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    if event["type"] == "approval_requested" {
+      asked.push(event.clone());
+      server.send(
+        "approval/answer",
+        json!({"id": event["id"], "decision": decision}),
+      );
+      continue;
+    }
+    let done = event["type"] == "turn_finished";
+    events.push(event);
+    if done {
+      break;
+    }
+  }
+  let requests = seen.lock().unwrap().clone();
+  (events, asked, requests)
+}
+
+/// What the commands printed, one text per command.
+#[cfg(target_os = "linux")]
+fn outputs(events: &[Value]) -> Vec<String> {
+  let ids: Vec<i64> = events
+    .iter()
+    .filter(|e| e["type"] == "command_started")
+    .map(|e| e["id"].as_i64().unwrap())
+    .collect();
+  ids
+    .iter()
+    .map(|id| {
+      events
+        .iter()
+        .filter(|e| e["type"] == "command_output" && e["id"] == *id)
+        .map(|e| e["text"].as_str().unwrap_or("").to_string())
+        .collect()
+    })
+    .collect()
+}
+
+/// The tool results the model got.
+#[cfg(target_os = "linux")]
+fn tool_results(requests: &[Value]) -> Vec<String> {
+  requests
+    .last()
+    .and_then(|r| r["messages"].as_array())
+    .map(|m| {
+      m.iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_string())
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn offline(out: &str) -> bool {
+  let lower = out.to_ascii_lowercase();
+  lower.contains("failed to connect") || lower.contains("couldn't connect")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_that_needs_the_network_asks_and_runs_again_once() {
+  let home = tempfile::tempdir().unwrap();
+  let (events, asked, requests) = network_turn(home.path(), "yes", 1);
+  assert_eq!(asked.len(), 1, "{asked:#?}");
+  let q = &asked[0];
+  assert_eq!(q["class"], "run");
+  assert!(q["summary"].as_str().unwrap().contains("needs"), "{q:#}");
+  let answers: Vec<&str> = q["answers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|a| a.as_str().unwrap())
+    .collect();
+  assert_eq!(answers, ["yes", "session", "permanent", "no", "quit"]);
+  assert!(
+    q["permanent_rule"]
+      .as_str()
+      .unwrap()
+      .contains("\"git ls-remote*\""),
+    "{q:#}"
+  );
+  let out = outputs(&events);
+  assert_eq!(out.len(), 2, "{out:#?}");
+  assert!(offline(&out[0]), "the first run was online: {}", out[0]);
+  assert!(!offline(&out[1]), "the second run was offline: {}", out[1]);
+  let results = tool_results(&requests);
+  assert!(results[0].contains("ran again"), "{results:#?}");
+  // Once: nothing written.
+  let config = std::fs::read_to_string(home.path().join("config.toml"));
+  assert_eq!(
+    config.unwrap(),
+    "[run]\nnetwork = \"none\"\nnetwork_commands = []\n"
+  );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_for_a_command_holds_for_the_session() {
+  let home = tempfile::tempdir().unwrap();
+  // The model runs the command twice: the second time it has the
+  // network at once.
+  let (events, asked, _) = network_turn(home.path(), "session", 2);
+  assert_eq!(asked.len(), 1, "{asked:#?}");
+  let out = outputs(&events);
+  assert_eq!(out.len(), 3, "{out:#?}");
+  assert!(offline(&out[0]) && !offline(&out[1]) && !offline(&out[2]));
+  let config = std::fs::read_to_string(home.path().join("config.toml"));
+  assert!(!config.unwrap().contains("ls-remote"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_for_a_command_can_be_kept_in_the_config() {
+  let home = tempfile::tempdir().unwrap();
+  let (events, asked, _) = network_turn(home.path(), "permanent", 1);
+  assert_eq!(asked.len(), 1, "{asked:#?}");
+  assert_eq!(outputs(&events).len(), 2);
+  let config =
+    std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+  assert!(
+    config.contains("network_commands = [\"git ls-remote*\"]"),
+    "{config}"
+  );
+  // The next session gives it the network without asking.
+  let (events, asked, _) = {
+    let project = home.path().join("app");
+    let shared = Arc::new(Mutex::new(String::new()));
+    let (url, seen) = provider(network_router(Arc::clone(&shared), 1));
+    *shared.lock().unwrap() = url.clone();
+    let mut server =
+      Server::start(home.path(), &project, &url, &["--allow", "run:git*"]);
+    server.ok("turn/send", json!({"text": "again"}));
+    let mut events = Vec::new();
+    let mut asked = Vec::new();
+    loop {
+      let msg = server.next();
+      if msg["method"] != "event" {
+        continue;
+      }
+      let event = msg["params"].clone();
+      if event["type"] == "approval_requested" {
+        asked.push(event.clone());
+        server.send(
+          "approval/answer",
+          json!({"id": event["id"], "decision": "no"}),
+        );
+        continue;
+      }
+      let done = event["type"] == "turn_finished";
+      events.push(event);
+      if done {
+        break;
+      }
+    }
+    let requests = seen.lock().unwrap().clone();
+    (events, asked, requests)
+  };
+  assert!(asked.is_empty(), "{asked:#?}");
+  let out = outputs(&events);
+  assert_eq!(out.len(), 1);
+  assert!(!offline(&out[0]), "{}", out[0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_no_keeps_the_command_offline() {
+  let home = tempfile::tempdir().unwrap();
+  let (events, asked, requests) = network_turn(home.path(), "no", 1);
+  assert_eq!(asked.len(), 1);
+  assert_eq!(outputs(&events).len(), 1);
+  let results = tool_results(&requests);
+  assert!(results[0].contains("did not allow"), "{results:#?}");
+}
+
+/// Without anyone to ask (a script, no terminal), a command that needs
+/// the network stays offline and the model is told why.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_anyone_to_ask_the_network_stays_off() {
+  use std::os::unix::process::CommandExt;
+  let home = tempfile::tempdir().unwrap();
+  let project = home.path().join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  std::fs::write(
+    home.path().join("config.toml"),
+    "[run]\nnetwork = \"none\"\nnetwork_commands = []\n",
+  )
+  .unwrap();
+  let shared = Arc::new(Mutex::new(String::new()));
+  let (url, seen) = provider(network_router(Arc::clone(&shared), 1));
+  *shared.lock().unwrap() = url.clone();
+  let h = home.path();
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+  cmd
+    .args(["--url", &url, "-m", "m", "--allow", "run:git*", "-q", "go"])
+    .env_clear()
+    .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
+    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    .env("HOME", h)
+    .env("XDG_CONFIG_HOME", h.join("xdg-config"))
+    .env("XDG_DATA_HOME", h.join("xdg-data"))
+    .env("CHOOK_DATA_DIR", h.join("data"))
+    .env("CHOOK_CONFIG", h.join("config.toml"))
+    .env("CHOOK_API_KEY", "sk-test")
+    .env("NO_COLOR", "1")
+    .current_dir(&project)
+    .stdin(Stdio::null());
+  // SAFETY: setsid is async-signal-safe: no terminal to ask on.
+  unsafe {
+    cmd.pre_exec(|| {
+      libc::setsid();
+      Ok(())
+    });
+  }
+  let out = cmd.output().expect("run chook");
+  let requests = seen.lock().unwrap().clone();
+  let results = tool_results(&requests);
+  assert_eq!(results.len(), 1, "{results:#?}\n{out:?}");
+  assert!(offline(&results[0]), "{}", results[0]);
+  assert!(
+    results[0].contains("nobody could be asked"),
+    "{}",
+    results[0]
   );
 }
 

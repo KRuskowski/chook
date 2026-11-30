@@ -2,6 +2,7 @@
 //! the transcript, without a window.
 
 use super::*;
+use crate::model::PickRow;
 use gloomy_core::clipboard::{Clipboard, MemoryClipboard};
 use serde_json::{Value, json};
 
@@ -2164,6 +2165,175 @@ fn the_sidebar_names_the_step_each_helper_works_on() {
       >= 2,
     "the card and the entry: {shown}"
   );
+}
+
+/// The sixteen models of a gateway: Gemini first in its list, and one
+/// for embeddings.
+const GATEWAY_MODELS: &[&str] = &[
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-lite",
+  "gemini-3-pro-preview",
+  "gemini-embedding-001",
+  "gemma-3-27b",
+  "gemma-3-12b",
+  "llama-3.3-70b",
+  "llama-4-maverick",
+  "gpt-oss-120b",
+  "gpt-oss-20b",
+  "mistral-small",
+  "mistral-medium",
+  "claude-sonnet",
+];
+
+/// A session with the gateway's models in a window as low as Karl's.
+fn gateway(w: f32, h: f32) -> App {
+  let mut app = App::session(Vec2::new(w, h), Path::new("/p"));
+  let models: Vec<Value> = GATEWAY_MODELS
+    .iter()
+    .map(|id| json!({"id": id, "levels": [], "current": *id == "gemini-2.5-flash"}))
+    .collect();
+  app.outbox();
+  app.pump([
+    line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+      "protocol_version": 1, "server_version": "0.1.0",
+      "capabilities": {"approvals": true, "helpers": false,
+                       "reasoning": false},
+      "models": models,
+      "status": {"model": "gemini-2.5-flash", "provider": "work",
+                 "mode": "ask", "tools": true, "busy": false,
+                 "helpers": []},
+      "sandbox": {"root": "/p", "locked": true, "lock": "Landlock",
+                  "helpers": false}}})),
+    event(json!({"type": "session_started", "resumed": false,
+                 "messages": 0})),
+  ]);
+  app.outbox();
+  app.frame(Vec2::new(w, h), 0.0);
+  app
+}
+
+/// The models a click can pick now: every `pick:N` under a point of the
+/// window.
+fn pickable(app: &App) -> std::collections::BTreeSet<String> {
+  let mut out = std::collections::BTreeSet::new();
+  for y in (0..app.size.y as i32).step_by(6) {
+    for x in (0..app.size.x as i32).step_by(40) {
+      if let Some(a) = app.hit(Vec2::new(x as f32, y as f32))
+        && let Some(i) = a.strip_prefix("pick:")
+      {
+        let i: usize = i.parse().unwrap();
+        out.insert(GATEWAY_MODELS[i].to_string());
+      }
+    }
+  }
+  out
+}
+
+#[test]
+fn every_model_is_reachable_by_wheel_and_by_search_in_a_low_window() {
+  let size = Vec2::new(1512.0, 611.0);
+  let mut app = gateway(size.x, size.y);
+  let mut clip = MemoryClipboard::new();
+  app.input(&InputEvent::key(Key::char('m'), Modifiers::CTRL), &mut clip);
+  app.outbox();
+  app.frame(size, 0.0);
+  app.settle();
+  assert!(app.popover_open());
+  let first = pickable(&app);
+  assert!(!first.is_empty(), "no model to click");
+  // The wheel over the list goes through all of them.
+  let at = {
+    let mut p = None;
+    'find: for y in (0..size.y as i32).step_by(4) {
+      for x in (0..size.x as i32).step_by(20) {
+        let v = Vec2::new(x as f32, y as f32);
+        if app.hit(v).is_some_and(|a| a.starts_with("pick:")) {
+          p = Some(v);
+          break 'find;
+        }
+      }
+    }
+    p.expect("a model's line")
+  };
+  let mut seen = first.clone();
+  for _ in 0..30 {
+    app.scroll(at, 60.0);
+    app.frame(size, 0.0);
+    app.settle();
+    seen.extend(pickable(&app));
+  }
+  let chat: Vec<&str> = GATEWAY_MODELS
+    .iter()
+    .copied()
+    .filter(|m| !m.contains("embedding"))
+    .collect();
+  for m in &chat {
+    assert!(seen.contains(*m), "{m} cannot be reached: {seen:?}");
+  }
+  // The embedding model is not offered for chat.
+  assert!(!seen.contains("gemini-embedding-001"), "{seen:?}");
+  // Typing narrows the list at once; Enter takes the first match.
+  typed(&mut app, "llama 4", &mut clip);
+  app.frame(size, 0.0);
+  app.settle();
+  assert_eq!(
+    pickable(&app).into_iter().collect::<Vec<_>>(),
+    ["llama-4-maverick"]
+  );
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["model/set"]);
+  assert_eq!(out[0].params["model"], "llama-4-maverick");
+}
+
+#[test]
+fn the_keys_scroll_the_model_list_and_families_have_headings() {
+  let size = Vec2::new(1512.0, 611.0);
+  let mut app = gateway(size.x, size.y);
+  let mut clip = MemoryClipboard::new();
+  app.input(&InputEvent::key(Key::char('m'), Modifiers::CTRL), &mut clip);
+  app.outbox();
+  app.frame(size, 0.0);
+  app.settle();
+  // Down to the last model: it is on show (clickable) when highlighted.
+  for _ in 0..14 {
+    app.input(&key(Key::Down), &mut clip);
+    app.frame(size, 0.0);
+    app.settle();
+  }
+  let Some(Dialog::Models(p)) = &app.model.dialog else {
+    panic!("no picker");
+  };
+  let last = GATEWAY_MODELS[p.selected];
+  assert!(pickable(&app).contains(last), "{last} is out of view");
+  // The family of the model in use comes first, under its heading.
+  let rows = app.model.picker_rows();
+  assert_eq!(rows[0], PickRow::Family("Gemini".into()));
+  let families: Vec<&PickRow> = rows
+    .iter()
+    .filter(|r| matches!(r, PickRow::Family(_)))
+    .collect();
+  assert_eq!(families.len(), 6, "{rows:?}");
+}
+
+#[test]
+fn chook_started_again_keeps_the_sessions_mode() {
+  let mut app = ready();
+  app.model.set_mode(Mode::Yolo);
+  app.pump([event(json!({"type": "status_changed", "model": "a",
+    "provider": "p", "mode": "yolo", "tools": true, "busy": false,
+    "helpers": []}))]);
+  // chook stopped; Try again.
+  app.pump([Incoming::Closed("exit status 1".into())]);
+  app.frame(size(), 0.0);
+  assert!(app.click("reopen"));
+  let launch = app.open_request.clone().expect("a start");
+  assert_eq!(launch.args, ["--mode", "yolo"]);
+  // A second time replaces it rather than adding one more.
+  assert_eq!(launch.with_mode("ask").args, ["--mode", "ask"]);
 }
 
 /// The Markdown of the transcript's cards.

@@ -81,7 +81,14 @@ fn main() -> ExitCode {
     ("cannot read outside the allowed folders", no_reads_outside),
     ("cannot write outside the project", no_writes_outside),
     ("has no network when it is off", no_network),
-    ("cannot change the repository's .git", git_stays_read_only),
+    (
+      "one command can be given its own network",
+      network_per_command,
+    ),
+    (
+      "cannot change git's hooks and settings, but can commit",
+      git_stays_read_only,
+    ),
     (
       "without user namespaces, says that .git is not protected",
       git_fallback_reported,
@@ -204,6 +211,9 @@ impl World {
       shell: Shell::Default,
       protect_git: !unconfined,
       confine: !unconfined,
+      // As in a session on Linux: the runner holds the most network a
+      // command may be given, each command its own.
+      per_command: !unconfined,
       home: Some(real_home.clone().unwrap_or(home.clone())),
       // Two more folders of the project: one to change, one to read.
       folders: vec![(base.join("api"), true), (base.join("notes"), false)],
@@ -386,19 +396,114 @@ fn git_stays_read_only(w: &World) -> Check {
   }
   let (code, out) = w.output(
     "echo evil > .git/hooks/post-merge; chmod +x .git/hooks/post-merge; \
-     echo '[core] fsmonitor = evil' >> .git/config; true",
+     echo '[core] fsmonitor = evil' >> .git/config; \
+     echo '* filter=evil' > .git/info/attributes; \
+     mv .git/config .git/config.old; true",
   )?;
   ensure!(code == Some(0), "{out}");
   ensure!(
     !w.root.join(".git/hooks/post-merge").exists(),
     "planted a hook: {out}"
   );
+  ensure!(
+    !w.root.join(".git/info/attributes").exists(),
+    "wrote .git/info/attributes: {out}"
+  );
   let config =
     std::fs::read_to_string(w.root.join(".git/config")).unwrap_or_default();
-  ensure!(!config.contains("evil"), "changed .git/config: {out}");
-  let (code, out) = w.output("git status --short && git log -1 2>&1; true")?;
-  ensure!(code == Some(0), "git status: {out}");
-  ensure!(!out.contains("fatal: not a git"), "{out}");
+  ensure!(
+    !config.is_empty() && !config.contains("evil"),
+    "changed .git/config: {out}"
+  );
+  // The rest of git works: commit, branch, stash, check out.
+  let (code, out) = w.output(
+    "git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false \
+       commit -q --allow-empty -m first && \
+     echo a > a.txt && git add a.txt && \
+     git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false \
+       commit -q -m second && \
+     git checkout -q -b feature && echo b > a.txt && \
+     git -c user.name=t -c user.email=t@example.com stash -q && \
+     git stash list && git checkout -q - && git log --oneline | wc -l 2>&1",
+  )?;
+  ensure!(code == Some(0), "git did not work: {out}");
+  ensure!(out.contains("stash@{0}"), "no stash: {out}");
+  ensure!(out.trim_end().ends_with('2'), "not two commits: {out}");
+  // A `commondir` would make git take its settings from elsewhere: the
+  // runner takes it out when the command ends.
+  let (code, out) = w.output(
+    "mkdir -p .git/evil && printf '[core]\\n\\tfsmonitor = x\\n' > \
+     .git/evil/config && echo evil > .git/commondir; true",
+  )?;
+  ensure!(code == Some(0), "{out}");
+  ensure!(
+    !w.root.join(".git/commondir").exists(),
+    "a commondir stayed: {out}"
+  );
+  ensure!(out.contains("commondir"), "not said: {out}");
+  let _ = std::fs::remove_dir_all(w.root.join(".git/evil"));
+  Ok(())
+}
+
+fn network_per_command(w: &World) -> Check {
+  use chook_core::run::wire::NetSetup;
+  let Some(max) = w.commands.report.max_network.clone() else {
+    return Err(format!(
+      "no network per command here: {:?}",
+      w.commands.report
+    ));
+  };
+  ensure!(max == NetSetup::Any, "the most is {max:?}");
+  let listener =
+    std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+  let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+  listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+  if !Path::new("/bin/bash").exists() {
+    return Err("bash is needed for this check".into());
+  }
+  let connect =
+    format!("bash -c 'echo hi > /dev/tcp/127.0.0.1/{port}' && echo SENT");
+  let run = |net: Option<NetSetup>| -> Result<String, String> {
+    let id = w
+      .commands
+      .start_with(
+        &connect,
+        &w.root,
+        ".",
+        commands::StartOptions {
+          timeout: Some(Duration::from_secs(20)),
+          network: net,
+          ..commands::StartOptions::default()
+        },
+      )
+      .map_err(|e| format!("{e:#}"))?;
+    ensure!(
+      w.commands.wait(id, Some(Duration::from_secs(30))),
+      "it did not end"
+    );
+    let info = w.commands.info(id).ok_or("no record")?;
+    Ok(info.output.text())
+  };
+  // Without (the setup's default): nothing gets through.
+  let out = run(None)?;
+  std::thread::sleep(Duration::from_millis(200));
+  ensure!(!out.contains("SENT"), "connected without network: {out}");
+  ensure!(listener.accept().is_err(), "a connection came through");
+  // Another port than the listener's: still nothing.
+  let out = run(Some(NetSetup::Ports(vec![port.wrapping_add(1).max(1)])))?;
+  ensure!(!out.contains("SENT"), "connected to another port: {out}");
+  ensure!(listener.accept().is_err(), "a connection came through");
+  // Its port (as `network_commands` give 443): it gets through.
+  let out = run(Some(NetSetup::Ports(vec![port])))?;
+  ensure!(out.contains("SENT"), "no connection with the port: {out}");
+  std::thread::sleep(Duration::from_millis(100));
+  ensure!(listener.accept().is_ok(), "the listener saw nothing");
+  // Every port.
+  let out = run(Some(NetSetup::Any))?;
+  ensure!(out.contains("SENT"), "no connection with every port: {out}");
+  // The next command without is offline again.
+  let out = run(None)?;
+  ensure!(!out.contains("SENT"), "online again: {out}");
   Ok(())
 }
 
