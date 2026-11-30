@@ -39,6 +39,7 @@ pub mod instructions;
 pub mod memory;
 pub mod rewind;
 pub mod sidebar;
+pub mod tasks;
 
 pub const LIST_ID: &str = "transcript";
 pub const COMPOSER_ID: &str = "composer";
@@ -52,6 +53,8 @@ pub const APPROVAL_ID: &str = "approval";
 pub const STATUS_ID: &str = "status";
 /// The line above the message field that shows chook at work.
 pub const WORKING_SLOT_ID: &str = "working-slot";
+/// The card of the model's task list.
+pub const TASKS_ID: &str = "tasks";
 /// The card of the open popover.
 pub const POPOVER_ID: &str = "popover";
 /// The side panel (memory, workspaces).
@@ -114,8 +117,29 @@ pub fn mode_blurb(mode: chook_protocol::Mode) -> &'static str {
   }
 }
 
+/// The icons of chook's own tools that the words of their names would
+/// get wrong: the helpers', the team's, the task list.
+const TOOL_ICONS: [(&str, Icon); 13] = [
+  ("spawn_agent", Icon::GitFork),
+  ("message_agent", Icon::MessageSquare),
+  ("agent_status", Icon::Activity),
+  ("wait_agents", Icon::Hourglass),
+  ("agent_diff", Icon::FileDiff),
+  ("request_merge", Icon::GitMerge),
+  ("ask_orchestrator", Icon::CircleHelp),
+  ("report", Icon::Bell),
+  ("board_post", Icon::StickyNote),
+  ("board_search", Icon::Search),
+  ("board_read", Icon::Inbox),
+  ("board_promote", Icon::Star),
+  ("update_tasks", Icon::ListChecks),
+];
+
 /// The icon of a tool, by the tool's name.
 pub fn tool_icon(tool: &str) -> Icon {
+  if let Some((_, icon)) = TOOL_ICONS.iter().find(|(n, _)| *n == tool) {
+    return *icon;
+  }
   let t = tool.to_ascii_lowercase();
   let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
   // An MCP server's tool (`mcp__<server>__<tool>`), or reading its
@@ -1726,6 +1750,9 @@ pub fn session(app: &App, list: Widget) -> Widget {
     body_children.push(e);
   }
   if app.model.ready() && composer_shown(app) {
+    if let Some(card) = tasks::card(app) {
+      body_children.push(card);
+    }
     body_children.push(working_slot(app));
     if let Some(list) = slash_list(app) {
       body_children.push(list);

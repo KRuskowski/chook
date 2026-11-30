@@ -55,7 +55,7 @@ They cannot:
 | `HelperStart` | a helper agent started working | the helper's name | no | no |
 | `HelperStop` | a helper finished, failed, timed out or was stopped | the helper's name | no | no |
 
-`PreToolUse` and `PostToolUse` see every tool call the model makes: the file tools, `run_command`, MCP tools, the memory tools, `web_fetch` and `web_search`, starting helpers, merges, `use_skill`. What a `PostToolUse` hook does to the file a file tool changed counts as part of that change for `/undo` and `/rewind` ([agent.md](agent.md#undoing-changes-checkpoints)): it is taken back with it instead of being reported as changed by something else.
+`PreToolUse` and `PostToolUse` see every tool call the model makes: the file tools, `run_command`, MCP tools, the memory tools, `web_fetch` and `web_search`, starting helpers, merges, `use_skill`. The engine's own tools on the conversation itself (`search_conversation`, `read_turn` and the task list's `update_tasks`) run no hooks: they change no file and reach nothing outside chook. What a `PostToolUse` hook does to the file a file tool changed counts as part of that change for `/undo` and `/rewind` ([agent.md](agent.md#undoing-changes-checkpoints)): it is taken back with it instead of being reported as changed by something else.
 
 ## Settings
 

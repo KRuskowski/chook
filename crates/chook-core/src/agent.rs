@@ -672,9 +672,10 @@ impl Agent {
       return None;
     }
     if self.init.is_some() {
-      // `/init`: look around and write the one file, in any mode.
+      // `/init`: look around and write the one file, in any mode; the
+      // task list, which the system prompt mentions, changes no file.
       let all = tools::definitions(crate::sandbox::Access::ReadWrite);
-      let list = all
+      let mut list: Vec<Value> = all
         .as_array()
         .into_iter()
         .flatten()
@@ -684,6 +685,7 @@ impl Agent {
         })
         .cloned()
         .collect();
+      list.push(crate::tasks::definition());
       return Some(Value::Array(list));
     }
     let [read, write, edit, delete, spawn, merge] = offered;
@@ -702,6 +704,8 @@ impl Agent {
         list.push(def.clone());
       }
     }
+    // The task list changes no file: in every mode with tools.
+    list.push(crate::tasks::definition());
     if let Ok(h) = &self.helpers {
       for def in h.definitions() {
         let keep = match def["function"]["name"].as_str().unwrap_or("") {
@@ -994,6 +998,9 @@ impl Agent {
     } else if self.mode() != Mode::Plan {
       text.push_str(" You cannot run commands in this session.");
     }
+    text.push_str(&crate::tasks::prompt(
+      !helpers::is_helper() && self.helpers.is_ok() && self.orchestrating(),
+    ));
     if helpers::is_helper() {
       text.push_str(helpers::HELPER_PROMPT);
       if self.team.as_ref().is_some_and(|l| l.has_board()) {
@@ -1365,7 +1372,9 @@ impl Agent {
     call: &ToolCall,
     local: &mut dyn FnMut(&ToolCall) -> Option<Local>,
   ) -> Option<Local> {
-    if !crate::context::tools::is_tool(&call.name) {
+    if !crate::context::tools::is_tool(&call.name)
+      && !crate::tasks::is_tool(&call.name)
+    {
       return None;
     }
     let task = Task::start(&self.events, &call.name, &working_label(call));
@@ -3777,6 +3786,7 @@ fn working_label(call: &ToolCall) -> String {
     "read_turn" => {
       format!("reading message #{}", args["n"].as_u64().unwrap_or(0))
     }
+    "update_tasks" => "updating the task list".into(),
     "run_command" => {
       format!(
         "running `{}`",
@@ -3912,6 +3922,10 @@ pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
         "run `{}`",
         clip(text("command").as_deref().unwrap_or(""), 70)
       )
+    }
+    "update_tasks" => {
+      let n = args["tasks"].as_array().map_or(0, Vec::len);
+      format!("update tasks ({n})")
     }
     name => format!("{} {}", clip(name, 64), clip(&call.arguments, 80)),
   }
@@ -4162,6 +4176,32 @@ mod tests {
     let text = agent.system_prompt();
     assert!(text.contains("are not available here"), "{text}");
     assert!(!text.contains("orchestrator"), "{text}");
+    // The task list, without the helpers' part.
+    assert!(
+      text.contains("Plan and track your work with update_tasks"),
+      "{text}"
+    );
+    assert!(!text.contains("(`helper`: its short name)"), "{text}");
+  }
+
+  #[test]
+  fn the_task_list_is_offered_in_every_mode_with_tools() {
+    let (_tmp, agent) = agent_with("", &crate::settings::Flags::default());
+    let names = |agent: &Agent| -> Vec<String> {
+      agent
+        .tools()
+        .and_then(|t| t.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+        .collect()
+    };
+    for mode in [Mode::Plan, Mode::Ask, Mode::AutoEdit, Mode::Yolo] {
+      agent.set_mode(mode);
+      assert!(names(&agent).contains(&"update_tasks".into()), "{mode}");
+    }
+    agent.set_mode(Mode::Chat);
+    assert!(agent.tools().is_none());
   }
 }
 
@@ -4354,7 +4394,8 @@ mod file_op_tests {
         "search",
         "write_file",
         "edit_file",
-        "multi_edit"
+        "multi_edit",
+        "update_tasks"
       ]
     );
     let ran = agent.run_calls(&[
@@ -4376,7 +4417,16 @@ mod file_op_tests {
       std::fs::read_to_string(root.join("keep.txt")).unwrap(),
       "keep\n"
     );
+    // Plan mode again: the reading tools and the task list.
     agent.init = None;
-    assert!(agent.tools().unwrap().as_array().unwrap().len() == 3);
+    let names: Vec<String> = agent
+      .tools()
+      .unwrap()
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|d| d["function"]["name"].as_str().unwrap().to_string())
+      .collect();
+    assert_eq!(names, ["list_files", "read_file", "search", "update_tasks"]);
   }
 }

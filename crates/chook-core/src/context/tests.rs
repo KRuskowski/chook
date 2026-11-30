@@ -228,6 +228,7 @@ fn a_summary_keeps_the_last_questions_word_for_word() {
     tokens_before: 0,
     tokens_after: 0,
     archived: false,
+    tasks: Vec::new(),
   });
   assert_eq!(summary_end(&done, MODEL, 2, 1_000_000), None);
 }
@@ -263,6 +264,7 @@ fn old_large_outputs_are_elided_first() {
     tokens_before: 0,
     tokens_after: 0,
     archived: true,
+    tasks: Vec::new(),
   });
   let sent = compacted.sent();
   assert_eq!(sent.len(), conv.messages.len());
@@ -327,6 +329,7 @@ fn summarized() -> Conversation {
     tokens_before: 0,
     tokens_after: 0,
     archived: true,
+    tasks: Vec::new(),
   });
   conv
 }
@@ -1129,6 +1132,7 @@ fn measure_long_session() {
     tokens_before: before,
     tokens_after: 0,
     archived: true,
+    tasks: Vec::new(),
   });
   let after = fixed + conversation_tokens(&conv, MODEL);
   println!(
@@ -1496,6 +1500,7 @@ fn measure_repeated_compactions() {
       tokens_before: before,
       tokens_after: 0,
       archived: true,
+      tasks: Vec::new(),
     });
     let after = conversation_tokens(&conv, MODEL);
     let asked: Vec<usize> = (0..facts.len())
@@ -1519,4 +1524,104 @@ fn measure_repeated_compactions() {
 
 fn questions_of(conv: &Conversation) -> Vec<usize> {
   questions(&conv.messages)
+}
+
+fn tasks_of(titles: &[(&str, chook_protocol::TaskState)]) -> Vec<TaskItem> {
+  titles
+    .iter()
+    .enumerate()
+    .map(|(i, (title, state))| TaskItem {
+      id: (i + 1).to_string(),
+      title: title.to_string(),
+      state: *state,
+      helper: (*title == "write the tests").then(|| "tests".to_string()),
+      note: None,
+    })
+    .collect()
+}
+
+use chook_protocol::{TaskItem, TaskState};
+
+#[tokio::test]
+async fn a_summary_keeps_the_task_list_and_later_requests_carry_it() {
+  let (url, _seen) = mock("## Goals\n- review the q files");
+  let mut conv = agent_conversation();
+  conv.tasks = tasks_of(&[
+    ("read the q files", TaskState::Done),
+    ("write the tests", TaskState::InProgress),
+    ("tidy up", TaskState::Open),
+  ]);
+  let settings = Settings::default();
+  let job = Job {
+    reason: CompactReason::Manual,
+    focus: None,
+    settings: &settings,
+    model: "mock-model",
+    summarizer: "mock-cheap",
+    window: Some(200_000),
+    fixed: 500,
+    archive: None,
+    scale: 1.0,
+    started: &|| {},
+  };
+  let o =
+    compact::compact(&job, &mut conv, &client(&url), &Interrupt::default())
+      .await
+      .unwrap()
+      .expect("compacted");
+  assert!(o.summarized > 0);
+  // The list stays the conversation's, and the summary carries it as
+  // it was.
+  assert_eq!(conv.tasks.len(), 3);
+  assert_eq!(o.compaction.tasks, conv.tasks);
+  let text = conv.compaction().unwrap().summary_text().unwrap();
+  assert!(text.contains("## Your task list"), "{text}");
+  assert!(
+    text.contains(
+      "[x] 1. read the q files\n[>] 2. write the tests (helper tests)\n\
+       [ ] 3. tidy up"
+    ),
+    "{text}"
+  );
+  // What the model gets next: the summary, list included.
+  let request = conv.request();
+  let first = request
+    .iter()
+    .find(|m| m.role == "user")
+    .map(|m| m.content.clone())
+    .unwrap();
+  assert!(first.contains("[>] 2. write the tests"), "{first}");
+  // A chat without tools is not told of a tool it lacks.
+  let plain = conv.compaction().unwrap().summary_for(false).unwrap();
+  assert!(!plain.contains("update_tasks"), "{plain}");
+}
+
+#[test]
+fn the_task_list_round_trips_through_the_store() {
+  let dir = TempDir::new();
+  let store = Store::new(&dir.0);
+  let mut conv = summarized();
+  conv.tasks = tasks_of(&[
+    ("read the q files", TaskState::Done),
+    ("write the tests", TaskState::Blocked),
+  ]);
+  conv.tasks[1].note = Some("waiting for the fixture".into());
+  store.save(&mut conv).unwrap();
+  let back = store.load(conv.id.as_ref().unwrap()).unwrap();
+  assert_eq!(back.tasks, conv.tasks);
+  assert_eq!(back, conv);
+  // Older files without a list load with none.
+  let mut old = agent_conversation();
+  store.save(&mut old).unwrap();
+  let path = dir
+    .0
+    .join(format!("conversations/{}.json", old.id.clone().unwrap()));
+  assert!(!std::fs::read_to_string(path).unwrap().contains("\"tasks\""));
+  assert!(
+    store
+      .load(old.id.as_ref().unwrap())
+      .unwrap()
+      .tasks
+      .is_empty()
+  );
 }

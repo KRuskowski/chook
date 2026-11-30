@@ -766,7 +766,8 @@ fn init_proposes_chook_md_for_approval_and_improves_one_that_exists() {
         "search",
         "write_file",
         "edit_file",
-        "multi_edit"
+        "multi_edit",
+        "update_tasks"
       ]
     );
     let refused = seen
@@ -796,4 +797,88 @@ fn init_proposes_chook_md_for_approval_and_improves_one_that_exists() {
   let seen = seen.lock().unwrap();
   let tools = seen[seen.len() - 1]["tools"].as_array().unwrap().len();
   assert!(tools > 6, "{tools}");
+}
+
+/// The task list's state as `status` reports it: (title, state).
+fn task_states(status: &Value) -> Vec<(String, String)> {
+  status["tasks"]
+    .as_array()
+    .map(|list| {
+      list
+        .iter()
+        .map(|t| {
+          let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
+          (s("title"), s("state"))
+        })
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+#[test]
+fn rewinding_the_conversation_takes_the_task_list_back() {
+  let home = tempfile::tempdir().unwrap();
+  let project = home.path().join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  let plan = |first: &str| {
+    json!({"tasks": [
+      {"title": "Read the parser", "state": first},
+      {"title": "Fix the off-by-one", "state": "open"},
+      {"title": "Run the tests", "state": "open"}
+    ]})
+  };
+  let (url, _seen) = provider(move |req| {
+    if after_tools(req) {
+      return text("Noted.");
+    }
+    match last_user(req).as_str() {
+      "plan" => calls(&[("update_tasks", plan("in_progress"))]),
+      _ => calls(&[("update_tasks", plan("done"))]),
+    }
+  });
+  let mut server = Server::start(home.path(), &project, &url, &[]);
+  server.ok("turn/send", json!({"text": "plan"}));
+  server.finish_turn(&mut |e| panic!("nothing asks: {e}"));
+  server.ok("turn/send", json!({"text": "tick"}));
+  server.finish_turn(&mut |e| panic!("nothing asks: {e}"));
+  let status = server.ok("status", json!({}));
+  assert_eq!(task_states(&status)[0].1, "done", "{status:#}");
+
+  // Back to before the second question: the list as the first left it,
+  // reported at once.
+  let list = server.ok("session/checkpoints", json!({}));
+  let second = list["turns"][1]["turn"].clone();
+  let mut events = Vec::new();
+  let done = server.call(
+    "session/rewind",
+    json!({"turn": second, "scope": "conversation"}),
+    &mut events,
+  );
+  assert_eq!(done["result"]["conversation"], true, "{done:#}");
+  // Events and responses travel apart; it may come just after.
+  let deadline = Instant::now() + STEP;
+  while !events.iter().any(|e| e["type"] == "tasks_updated") {
+    assert!(Instant::now() < deadline, "no tasks_updated: {events:#?}");
+    let msg = server.next();
+    if msg["method"] == "event" {
+      events.push(msg["params"].clone());
+    }
+  }
+  let updated = events.iter().find(|e| e["type"] == "tasks_updated");
+  let updated = updated.unwrap();
+  assert_eq!(updated["tasks"][0]["state"], "in_progress", "{updated:#}");
+  let status = server.ok("status", json!({}));
+  let states = task_states(&status);
+  assert_eq!(states.len(), 3, "{status:#}");
+  assert_eq!(states[0].1, "in_progress", "{status:#}");
+  let history = server.ok("session/history", json!({}));
+  assert_eq!(history["tasks"][0]["state"], "in_progress", "{history:#}");
+
+  // Back to before the first: no list at all.
+  server.ok(
+    "session/rewind",
+    json!({"turn": 0, "scope": "conversation"}),
+  );
+  let status = server.ok("status", json!({}));
+  assert!(task_states(&status).is_empty(), "{status:#}");
 }

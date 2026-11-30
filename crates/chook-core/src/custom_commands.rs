@@ -798,7 +798,7 @@ impl ToolLimit {
   /// classes (`read`, `edit`, `delete`, `run`, `mcp`, `memory`, `web`),
   /// Claude Code's names (`Read`, `Edit`, `Write`, `Grep`, `Glob`, `LS`,
   /// `Bash`, `Bash(git add:*)`, `Task`, `WebFetch`, `WebSearch`,
-  /// `mcp__server__tool`).
+  /// `TodoWrite`, `mcp__server__tool`).
   pub fn parse(list: &[String]) -> ToolLimit {
     let mut l = ToolLimit {
       shown: list.to_vec(),
@@ -819,6 +819,7 @@ impl ToolLimit {
         "Glob" | "LS" | "list_files" => &["list_files"],
         "WebFetch" => &["web_fetch"],
         "WebSearch" => &["web_search"],
+        "TodoWrite" => &[crate::tasks::UPDATE],
         "read" => &["read_file", "list_files", "search"],
         "write" => &["write_file", "create_dir"],
         "edit" => &["edit_file", "multi_edit", "move_file"],
@@ -866,11 +867,15 @@ impl ToolLimit {
 
   /// Whether the turn may call `tool` at all.
   pub fn allows_tool(&self, tool: &str) -> bool {
-    // The engine's own tools on the conversation and loading a skill
-    // never change anything.
+    // The engine's own tools on the conversation, the task list and
+    // loading a skill never change anything.
     if matches!(
       tool,
-      "use_skill" | "search_conversation" | "read_turn" | "search_document"
+      "use_skill"
+        | "search_conversation"
+        | "read_turn"
+        | "search_document"
+        | crate::tasks::UPDATE
     ) {
       return true;
     }
@@ -1039,6 +1044,11 @@ mod tests {
     let l = ToolLimit::parse(&["run_command".into()]);
     assert!(l.allows_command("anything at all"));
     assert!(l.allows_tool("command_output"));
+    // The task list changes no file: always there, and Claude Code's
+    // name for it is known.
+    assert!(l.allows_tool("update_tasks"));
+    let l = ToolLimit::parse(&["TodoWrite".into()]);
+    assert!(l.unknown.is_empty(), "{:?}", l.unknown);
   }
 
   #[test]

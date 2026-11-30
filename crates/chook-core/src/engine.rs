@@ -279,6 +279,11 @@ impl Engine {
       messages: st.conv.messages.len() as u64,
       notes: intro,
     });
+    if !st.conv.tasks.is_empty() {
+      shared.sink.emit(Event::TasksUpdated {
+        tasks: st.conv.tasks.clone(),
+      });
+    }
     st.publish_status();
     st.note_session();
     let task = tokio::spawn(async move {
@@ -1097,7 +1102,11 @@ impl Engine {
         let m = &info.meta;
         HelperInfo {
           workspace: m.name.clone(),
-          short_name: m.short_name.clone(),
+          // A name a later helper of this session took over is its now.
+          short_name: m
+            .short_name
+            .clone()
+            .filter(|s| !mine.contains(&m.name) || h.resolve(s) == m.name),
           state: m.state.into(),
           model: m.model.clone(),
           task: m.task.clone(),
@@ -1867,6 +1876,20 @@ pub fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
   Ok(bytes)
 }
 
+/// Reports a task list `update_tasks` just saved, at once (other calls
+/// of the round, such as a wait for helpers, may take long).
+fn publish_tasks(shared: &Shared, tasks: &[p::TaskItem]) {
+  let status = {
+    let mut stored = shared.status.lock().expect("status");
+    stored.tasks = tasks.to_vec();
+    stored.clone()
+  };
+  shared.sink.emit(Event::TasksUpdated {
+    tasks: tasks.to_vec(),
+  });
+  shared.sink.emit(Event::StatusChanged(status));
+}
+
 fn plural(n: usize) -> &'static str {
   if n == 1 { "" } else { "s" }
 }
@@ -2058,6 +2081,8 @@ fn placeholder_status(session: &Session) -> Status {
     context: None,
     project: None,
     folders: Vec::new(),
+    tasks: Vec::new(),
+    orchestrate: None,
   }
 }
 
@@ -2246,7 +2271,23 @@ impl State {
         .as_ref()
         .map(|a| folder_infos(&a.folders))
         .unwrap_or_default(),
+      tasks: self.conv.tasks.clone(),
+      orchestrate: self
+        .session
+        .agent
+        .as_ref()
+        .filter(|a| a.helpers.is_ok())
+        .map(|a| a.orchestrate()),
     }
+  }
+
+  /// Reports the task list (after `update_tasks` or another
+  /// conversation).
+  fn tasks_changed(&self) {
+    self.shared.sink.emit(Event::TasksUpdated {
+      tasks: self.conv.tasks.clone(),
+    });
+    self.publish_status();
   }
 
   /// The meter of the status line.
@@ -3040,7 +3081,8 @@ impl State {
       } else {
         None
       };
-      let conv = &self.conv;
+      let conv = &mut self.conv;
+      let shared = &self.shared;
       let ran = match self
         .session
         .agent
@@ -3049,6 +3091,13 @@ impl State {
       {
         Some(agent) => tokio::task::block_in_place(|| {
           agent.run_calls_with(&calls, &mut |call| {
+            if crate::tasks::is_tool(&call.name) {
+              let done = crate::tasks::run(&call.arguments, &mut conv.tasks);
+              if !done.failed {
+                publish_tasks(shared, &conv.tasks);
+              }
+              return Some(done);
+            }
             Some(ctx::tools::run(
               &call.name,
               &call.arguments,
@@ -3378,7 +3427,14 @@ impl State {
     }
     let old = self.conv.messages.split_off(question + 1);
     let compactions = self.conv.compactions.clone();
+    let tasks = self.conv.tasks.clone();
     self.conv.fit_compactions();
+    // The list as the calls that are left made it.
+    self.conv.tasks =
+      crate::tasks::replay(&self.conv.messages).unwrap_or_default();
+    if self.conv.tasks != tasks {
+      self.tasks_changed();
+    }
     let asked = self.ask().await;
     let stopped_early = matches!(asked.end, Ok(End::Stopped)) && !asked.added;
     if stopped_early
@@ -3386,6 +3442,10 @@ impl State {
     {
       self.conv.messages.extend(old);
       self.conv.compactions = compactions;
+      if self.conv.tasks != tasks {
+        self.conv.tasks = tasks;
+        self.tasks_changed();
+      }
     }
     self.summary(&asked, stopped_early, true)
   }
@@ -3518,6 +3578,12 @@ impl State {
       out.question = Some(self.conv.messages[turn].content.clone());
       self.conv.messages.truncate(turn);
       self.conv.fit_compactions();
+      // The task list as the calls that are left made it.
+      let tasks = crate::tasks::replay(&self.conv.messages).unwrap_or_default();
+      if tasks != self.conv.tasks {
+        self.conv.tasks = tasks;
+        self.tasks_changed();
+      }
       if let Some(rec) = &self.checkpoints {
         rec.forget_from(turn);
       }
@@ -3665,7 +3731,7 @@ impl State {
       messages: self.conv.messages.len() as u64,
       notes,
     });
-    self.publish_status();
+    self.tasks_changed();
   }
 
   fn info(&self, notes: Vec<String>) -> SessionInfo {

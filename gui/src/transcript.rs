@@ -7,7 +7,8 @@
 use chook_protocol::{
   ApprovalRequest, Attachment, Compacted, Decision, Event, HelperQuestion,
   HistoryCompaction, HistoryMessage, HistoryRole, NoticeKind, Outcome,
-  QuestionEnd, TurnOutcome, TurnSummary, Usage, WebPage, WebResult,
+  QuestionEnd, TaskItem, TaskState, TurnOutcome, TurnSummary, Usage, WebPage,
+  WebResult,
 };
 
 /// What a web call got, for its card (see docs/web.md).
@@ -220,6 +221,11 @@ pub struct Transcript {
   pub returned: Option<String>,
   /// What the finished turns took.
   pub totals: Totals,
+  /// The model's task list (`tasks_updated`), for the pinned card.
+  pub tasks: Vec<TaskItem>,
+  /// The list was all done when the next question came: the card goes
+  /// until the model writes a new one.
+  pub tasks_put_away: bool,
 }
 
 impl Transcript {
@@ -229,6 +235,42 @@ impl Transcript {
 
   pub fn items(&self) -> &[Item] {
     &self.items
+  }
+
+  /// A new task list (an event, or the history of a resumed
+  /// conversation).
+  pub fn set_tasks(&mut self, tasks: Vec<TaskItem>) {
+    if tasks != self.tasks {
+      self.tasks_put_away = false;
+    }
+    self.tasks = tasks;
+  }
+
+  /// The task list as the card shows it: none once it was put away.
+  pub fn shown_tasks(&self) -> &[TaskItem] {
+    if self.tasks_put_away {
+      &[]
+    } else {
+      &self.tasks
+    }
+  }
+
+  /// The task helper `name` works on: in progress first, else the next
+  /// one of its that is not done.
+  pub fn task_of(&self, name: &str) -> Option<&TaskItem> {
+    let mine = |t: &&TaskItem| t.helper.as_deref() == Some(name);
+    self
+      .tasks
+      .iter()
+      .filter(mine)
+      .find(|t| t.state == TaskState::InProgress)
+      .or_else(|| {
+        self
+          .tasks
+          .iter()
+          .filter(mine)
+          .find(|t| t.state != TaskState::Done)
+      })
   }
 
   pub fn len(&self) -> usize {
@@ -721,6 +763,9 @@ impl Transcript {
         });
       }
       Event::UserMessage { text, attachments } => {
+        if all_done(&self.tasks) {
+          self.tasks_put_away = true;
+        }
         self.finish_request();
         self.busy = true;
         self.returned = None;
@@ -982,6 +1027,10 @@ impl Transcript {
         }),
         None => return false,
       },
+      Event::TasksUpdated { tasks } => {
+        self.set_tasks(tasks.clone());
+        return false;
+      }
       Event::ApprovalRequested(req) => self.approval(req),
       Event::ApprovalResolved { id, decision: d } => {
         let found = self.items.iter().rev().find_map(|i| match &i.entry {
@@ -1092,6 +1141,11 @@ impl Transcript {
       });
     }
   }
+}
+
+/// Whether every task of a list is done.
+pub fn all_done(tasks: &[TaskItem]) -> bool {
+  !tasks.is_empty() && tasks.iter().all(|t| t.state == TaskState::Done)
 }
 
 #[cfg(test)]

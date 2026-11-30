@@ -2019,6 +2019,91 @@ fn with_custom_commands() -> App {
   app
 }
 
+/// The orchestrator at work: its task list with the helpers on their
+/// steps, the helpers in the sidebar, and the tool lines of the helper
+/// and team tools, each with its own icon.
+fn orchestrating() -> App {
+  let mut app = session(true);
+  app.pump([
+    event(json!({"type": "status_changed", "model": "claude-opus",
+      "effort": "high", "provider": "work", "mode": "ask", "tools": true,
+      "busy": true, "helpers": ["tests", "docs"],
+      "budget": {"spend": 12.5, "max": 50.0}, "orchestrate": true})),
+    event(json!({"type": "user_message",
+                 "text": "Fix `add`, with tests and docs."})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "tools_started", "count": 3})),
+  ]);
+  let lines = [
+    (
+      "t1",
+      "update_tasks",
+      "update tasks",
+      "0/4 done · now: Read calc.rs",
+    ),
+    ("t2", "spawn_agent", "spawn_agent tests", "started tests"),
+    (
+      "t3",
+      "message_agent",
+      "sent helper tests more instructions",
+      "sent",
+    ),
+    (
+      "t4",
+      "wait_agents",
+      "waited for helpers",
+      "docs asks a question",
+    ),
+    (
+      "t5",
+      "board_post",
+      "posted #1 [decision] add stays i64",
+      "#1",
+    ),
+    ("t6", "board_read", "read the board", "1 entry"),
+    (
+      "t7",
+      "agent_diff",
+      "looked at the changes of tests",
+      "1 file",
+    ),
+  ];
+  for (id, tool, title, detail) in lines {
+    app.pump([
+      event(json!({"type": "tool_started", "id": id, "tool": tool,
+                   "label": title})),
+      event(json!({"type": "tool_finished", "id": id, "outcome": "done",
+                   "title": title, "detail": detail, "tool": tool})),
+    ]);
+  }
+  app.pump([
+    event(json!({"type": "helper_update", "name": "tests",
+      "workspace": "calc-tests", "state": "running",
+      "model": "gpt-oss-120b"})),
+    event(json!({"type": "helper_update", "name": "docs",
+      "workspace": "calc-docs", "state": "running",
+      "model": "gpt-oss-120b"})),
+    event(json!({"type": "tasks_updated", "tasks": [
+      {"id": "1", "title": "Read calc.rs", "state": "done"},
+      {"id": "2", "title": "Fix add()", "state": "done"},
+      {"id": "3", "title": "Tests for add and sub", "state": "in_progress",
+       "helper": "tests"},
+      {"id": "4", "title": "Document the module", "state": "in_progress",
+       "helper": "docs", "note": "waits for the answer on units"},
+      {"id": "5", "title": "Review and merge", "state": "open"}
+    ]})),
+  ]);
+  for (name, tool, label) in [
+    ("tests", "ask_orchestrator", "asking the orchestrator"),
+    ("docs", "report", "reporting progress"),
+  ] {
+    app.pump([event(json!({"type": "helper", "name": name,
+      "workspace": format!("calc-{name}"), "event": {"type":
+      "tool_started", "id": "h1", "tool": tool, "label": label}}))]);
+  }
+  app
+}
+
 #[test]
 fn custom_commands_above_the_composer() {
   let mut app = with_custom_commands();
@@ -2078,4 +2163,20 @@ fn approving_a_projects_hook() {
     .find(|r| r.method == "hooks/approve")
     .expect("sent");
   assert_eq!(approve.params["name"], "fmt");
+}
+
+#[test]
+fn a_task_list_with_helpers_on_its_steps() {
+  let mut app = orchestrating();
+  check("tasks", &mut app);
+}
+
+#[test]
+fn a_folded_task_list_and_orchestration_in_the_menu() {
+  let mut app = orchestrating();
+  app.tasks_collapsed = true;
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  assert!(app.click("app-menu"));
+  check("tasks-menu", &mut app);
 }

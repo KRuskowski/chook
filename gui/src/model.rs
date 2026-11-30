@@ -754,6 +754,7 @@ impl Model {
       Pending::History => {
         if let Ok(h) = parse::<p::History>(result) {
           self.main.load_history_with(&h.messages, &h.compactions);
+          self.main.set_tasks(h.tasks);
           // Which of its questions' changes can be undone.
           self.refresh_changes();
         }
@@ -907,6 +908,10 @@ impl Model {
   fn initialized(&mut self, init: InitializeResult) {
     self.phase = Phase::Ready;
     self.models = init.models;
+    // A continued conversation's list (its event may have come first).
+    if !init.status.tasks.is_empty() {
+      self.main.set_tasks(init.status.tasks.clone());
+    }
     self.status = Some(init.status);
     let helpers = init.capabilities.helpers;
     self.server = Some(ServerInfo {
@@ -1037,6 +1042,7 @@ impl Model {
       return;
     }
     let name = info.name().to_string();
+    self.pass_name(&name, &info.workspace);
     let fresh = self.helper(&name).is_none();
     if fresh {
       self
@@ -1239,6 +1245,7 @@ impl Model {
     workspace: &str,
     f: impl FnOnce(&mut Helper),
   ) {
+    self.pass_name(name, workspace);
     if self.helper(name).is_none() {
       self
         .helpers
@@ -1382,6 +1389,22 @@ impl Model {
       .is_some_and(|s| s.capabilities.helper_approvals)
   }
 
+  /// A helper of another workspace goes by `name` now (the one that had
+  /// it was merged or dropped): the old entry keeps its workspace name.
+  fn pass_name(&mut self, name: &str, workspace: &str) {
+    if name == workspace {
+      return;
+    }
+    for h in &mut self.helpers {
+      if h.name == name && h.workspace != workspace {
+        h.name = h.workspace.clone();
+        if self.tab == Tab::Helper(name.to_string()) {
+          self.tab = Tab::Helper(h.name.clone());
+        }
+      }
+    }
+  }
+
   fn helper_update(
     &mut self,
     name: &str,
@@ -1390,6 +1413,7 @@ impl Model {
     model: Option<String>,
     text: Option<String>,
   ) {
+    self.pass_name(name, workspace);
     let before = self.helper(name).map(|h| h.state);
     if before.is_none() {
       self.helpers.push(Helper::new(name, workspace, state));
@@ -1421,6 +1445,7 @@ impl Model {
   }
 
   fn helper_event(&mut self, name: &str, workspace: &str, event: Event) {
+    self.pass_name(name, workspace);
     if self.helper(name).is_none() {
       self
         .helpers
@@ -1852,6 +1877,16 @@ impl Model {
   }
 
   /// The next mode, as Shift+Tab in the terminal.
+  /// Whether chook orchestrates its helpers, for the rest of the
+  /// session (`helpers/orchestrate`); the status says when it is set.
+  pub fn set_orchestrate(&mut self, on: bool) {
+    self.request(
+      method::HELPERS_ORCHESTRATE,
+      json!({"on": on}),
+      Pending::Changed,
+    );
+  }
+
   pub fn cycle_mode(&mut self) {
     let Some(now) = self.status.as_ref().map(|s| s.mode) else {
       return;
@@ -2683,6 +2718,70 @@ mod tests {
     assert_eq!(m.take_outbox()[0].params["name"], "release notes");
     m.new_session();
     assert_eq!(methods(&m.take_outbox()), ["session/new"]);
+  }
+
+  #[test]
+  fn the_task_list_follows_its_events_history_and_questions() {
+    let mut m = ready(true);
+    let plan = json!([
+      {"id": "1", "title": "Read", "state": "done"},
+      {"id": "2", "title": "Tests", "state": "in_progress",
+       "helper": "tests"},
+      {"id": "3", "title": "Docs", "state": "open", "helper": "docs"}
+    ]);
+    m.line(&event(json!({"type": "tasks_updated", "tasks": plan})));
+    assert_eq!(m.main.shown_tasks().len(), 3);
+    assert_eq!(m.main.task_of("tests").unwrap().title, "Tests");
+    assert_eq!(m.main.task_of("docs").unwrap().title, "Docs");
+    assert!(m.main.task_of("api").is_none());
+    // A helper's own list stays in its view.
+    m.line(&event(json!({"type": "helper", "name": "tests",
+      "workspace": "p-tests", "event": {"type": "tasks_updated",
+      "tasks": [{"id": "1", "title": "Write", "state": "open"}]}})));
+    assert_eq!(m.helper("tests").unwrap().transcript.tasks.len(), 1);
+    assert_eq!(m.main.tasks.len(), 3);
+    // All done: the card stays until the next question, then goes.
+    let done = json!([{"id": "1", "title": "Read", "state": "done"}]);
+    m.line(&event(json!({"type": "tasks_updated", "tasks": done})));
+    assert_eq!(m.main.shown_tasks().len(), 1);
+    m.line(&event(json!({"type": "user_message", "text": "next"})));
+    assert!(m.main.shown_tasks().is_empty());
+    // A resumed conversation brings its list with the history.
+    m.line(&event(json!({"type": "session_started", "resumed": true,
+      "messages": 2})));
+    let out = m.take_outbox();
+    let history = out
+      .iter()
+      .find(|r| r.method == "session/history")
+      .expect("history asked");
+    let id = history.id.clone();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id, "result": {"messages": [],
+        "tasks": [{"id": "a", "title": "Again", "state": "in_progress"}]}})
+      .to_string(),
+    );
+    assert_eq!(m.main.shown_tasks()[0].title, "Again");
+  }
+
+  #[test]
+  fn a_short_name_taken_over_leaves_the_old_helper_its_workspace_name() {
+    let mut m = ready(true);
+    m.line(&event(json!({"type": "helper_update", "name": "tests",
+      "workspace": "p-tests", "state": "merged"})));
+    m.line(&event(json!({"type": "helper_update", "name": "tests",
+      "workspace": "p-tests-2", "state": "running"})));
+    let names: Vec<(&str, &str)> = m
+      .helpers
+      .iter()
+      .map(|h| (h.name.as_str(), h.workspace.as_str()))
+      .collect();
+    assert_eq!(names, [("p-tests", "p-tests"), ("tests", "p-tests-2")]);
+    m.line(&event(json!({"type": "helper", "name": "tests",
+      "workspace": "p-tests-2", "event":
+        {"type": "assistant_delta", "text": "New"}})));
+    assert_eq!(m.helper("tests").unwrap().workspace, "p-tests-2");
+    assert_eq!(m.helper("tests").unwrap().unread, 1);
+    assert_eq!(m.helper("p-tests").unwrap().unread, 0);
   }
 
   #[test]

@@ -771,6 +771,9 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
           .and_then(value),
       )
     }),
+    method::HELPERS_ORCHESTRATE => with_params!(p::OrchestrateParams, |p| {
+      later!(engine.set_orchestrate(Some(p.on)))
+    }),
     method::HELPERS_ANSWER => with_params!(p::HelperAnswerParams, |p| {
       ready(
         engine

@@ -1842,7 +1842,8 @@ impl Repl {
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
       | Event::McpServer(_)
-      | Event::HookFinished { .. } => Ok(()),
+      | Event::HookFinished { .. }
+      | Event::TasksUpdated { .. } => Ok(()),
       Event::HelperQuestion { name, question, .. } => {
         let options = if question.options.is_empty() {
           String::new()
@@ -4710,6 +4711,7 @@ fn status_line(s: &chook_protocol::Status) -> Status {
     badge: None,
     project: s.project.clone(),
     folders: s.folders.len(),
+    tasks: s.tasks.clone(),
   }
 }
 

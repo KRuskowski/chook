@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. `turn/cancel`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
 
 ## Methods
 
@@ -46,7 +46,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `session/resume` | `{id?}` | `SessionInfo`; without an id, the most recent conversation |
 | `session/list` | none | `{sessions: [{id, title, updated, model, provider, messages, root?}]}`, newest first |
 | `session/rename` | `{name}` | `SessionInfo` |
-| `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)) |
+| `session/history` | none | `{id?, title?, messages: [HistoryMessage], compactions?: [HistoryCompaction], tasks?: [TaskItem]}`: the current conversation message by message, to show a resumed one in full; also the messages a compaction summarized, with where (see [Long conversations](#long-conversations)), and the task list (see [The task list](#the-task-list)) |
 | `session/compact` | `{focus?}` | `Compacted`: compacts the conversation now (`/compact`); waits for a running turn; error `-32000` "nothing to compact yet" when there is nothing to summarize or cut down |
 | `session/context` | none | `ContextReport`: what fills the model's context window, part by part (`/context`) |
 | `session/checkpoints` | none | `CheckpointList`: every question of the conversation with the files its turn changed (see [Checkpoints](#checkpoints)) |
@@ -68,6 +68,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `helpers/approve` | `{name, id, decision, reason?}` | `{}`: answers a helper's approval request (see [Helpers' approvals](#helpers-approvals)) |
 | `helpers/rename` | `{name, new_name}` | Changed; a new short name for a helper of this session (the old one keeps working) |
 | `helpers/answer` | `{name, id, text}` | `{}`: the user answers a helper's question (`helper_question`) directly (see [Helpers' questions, reports and the board](#helpers-questions-reports-and-the-board)) |
+| `helpers/orchestrate` | `{on}` | Changed: whether the model is the orchestrator of its helpers, for the rest of the session (`/orchestrate on\|off`); `status` says which applies (`orchestrate`). Without helpers the notice says why and nothing changes |
 | `board/list` | `{since?, kind?, query?}` | `{entries: [BoardEntry], unavailable?}`: the team board of the conversation; `since` only entries with a higher id, `query` a search by words and meaning (best first; without one, oldest first) |
 | `board/promote` | `{ids}` | Changed; keeps decisions and interfaces of the board as notes in the project's memory |
 | `team/reply` | `{id, text}` | `{}`: only for a helper engine: the answer to its `team_call` (the supervisor sends it) |
@@ -112,13 +113,13 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `custom_commands/list` | none | `CustomCommandList`: the custom commands and skills (see [Custom commands and skills](#custom-commands-and-skills)) |
 | `custom_commands/expand` | `{name, arguments?}` | `CustomCommandText`: the command's text with its arguments filled in, and what it sets for its turn |
 
-`name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters.
+`name` of a helper is its short name (`login`) or its workspace name (`myproject-login`). A short name is lower-case letters, digits and dashes, starting with a letter, at most 24 characters. Once a helper was merged or dropped, a new helper of the session may take its short name; from then on the name means the new one (in `helper_update`, `helper` and `helpers/list`, where the old workspace goes by its workspace name).
 
 Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`, `plan`, `ask`, `auto-edit` or `yolo`; `decision` is `yes`, `session`, `permanent`, `no`, `decline`, `quit` or `unavailable` (the letters `y`, `s`, `p`, `n`, `d`, `q` of the terminal prompt are accepted too). `approval/answer` also takes `choice`, for a request with `choices` (below).
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, context?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know), `context` is its context window in tokens (absent when chook does not know it).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off.
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers).
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
@@ -437,6 +438,7 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `tool_attachments` | `id, attachments` | the files a tool call gave the model (an image `read_file` read), for showing under its line |
 | `turn_finished` | `outcome, model, usage, budget, interrupted, added, nothing, returned?, retry, max_rounds, error?` | the turn is over; outcome `answer`, `stopped`, `quit`, `rounds` or `error` |
 | `status_changed` | `Status` | model, effort, mode, budget, cost or helpers changed |
+| `tasks_updated` | `tasks` | the model's task list changed: `update_tasks`, a new or resumed conversation, a retry that took a change back; the whole list, empty when there is none |
 | `helper_update` | `name, workspace, state, model?, text?, outcome?` | a helper was queued, started, finished or renamed (`text`: `myproject-login finished · 2 files changed`, only when it finished) |
 | `helper` | `name, workspace, event` | an event of a helper agent, as its own engine sent it |
 | `compaction_started` | `reason` | the model is asked for a summary of the older part (`manual`, `auto` or `overflow`), which may take a moment; cutting outputs down needs none and sends no `compaction_started`. It ends with `context_compacted`, or (when the summary failed) with the next `request_started` or `turn_finished`, or the error of `session/compact` |
@@ -464,6 +466,14 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `error` | `message` | something failed outside a turn |
 
 `turn_finished` has `limit` when a limit of the session stopped the turn: `max_cost` (with outcome `stopped`) or `max_rounds` (outcome `rounds`; see [scripting.md](scripting.md#limits)). `usage` is `{prompt_tokens?, completion_tokens?, cache_read?, cache_write?, cost?, elapsed_ms}` for all requests of the turn together; `budget` is the key's spend and limit including this turn, when the provider reports them. With `nothing`, the turn stopped or failed before anything came back, and the question was taken out of the conversation again (`returned` holds it, for the input box).
+
+## The task list
+
+The model keeps a list of the steps of its work with its tool `update_tasks` ([agent.md](agent.md#the-task-list)). Each call replaces the whole list; the engine checks it, saves it with the conversation and reports it at once as `tasks_updated {tasks}`, before the other calls of the same round have finished (say a `wait_agents`). The tool's line is a `tool_started`/`tool_finished` pair with the title `update tasks` and the detail `1/3 done · now: Fix the off-by-one`.
+
+`TaskItem` is `{id, title, state, helper?, note?}`: `state` is `open`, `in_progress`, `done` or `blocked`; `helper` the short name of the helper working on it; `note` a word on it. At most 20 items, titles of at most 80 characters, notes of at most 160. Show the item `in_progress` without a `helper` as the current one (several may be in progress when helpers work on them).
+
+The list is in `status` (`tasks`) and in `session/history` (`tasks`), so a client that comes later, or one that shows a resumed conversation, has it without waiting for an event. A new conversation sends `tasks_updated` with an empty list, a resumed one with its list. Helpers keep lists of their own, which come inside their `helper` events.
 
 ## Commands
 

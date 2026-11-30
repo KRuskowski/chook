@@ -180,6 +180,11 @@ pub struct App {
   last_tab: Tab,
   /// The direction of the last tab change: 1 to the right, -1 left.
   tab_direction: f32,
+  /// The task list's card is folded to its heading.
+  pub tasks_collapsed: bool,
+  /// The steps of the list on show at the last rebuild, and its tab: a
+  /// step that is done now gets its tick animated.
+  tasks_seen: (Tab, HashMap<String, chook_protocol::TaskState>),
   /// Seconds the clock showed when the running turn began.
   turn_started: Option<f64>,
   /// When each running helper of this session was first seen running.
@@ -346,6 +351,8 @@ impl App {
       unfolded: HashSet::new(),
       last_tab: Tab::Main,
       tab_direction: 1.0,
+      tasks_collapsed: false,
+      tasks_seen: (Tab::Main, HashMap::new()),
       turn_started: None,
       helper_started: HashMap::new(),
       resume_after_start: false,
@@ -697,6 +704,7 @@ impl App {
       );
       self.last_tab = tab;
     }
+    self.track_tasks();
     let busy = self.shown_busy();
     let now = self.anim.get_mut().now();
     match (busy, self.turn_started) {
@@ -704,6 +712,37 @@ impl App {
       (false, Some(_)) => self.turn_started = None,
       _ => {}
     }
+  }
+
+  /// Starts the tick of each step of the list on show that is done
+  /// since the last rebuild (not of a list that just came into view).
+  fn track_tasks(&mut self) {
+    use chook_protocol::TaskState;
+    let tab = self.model.tab.clone();
+    let now: HashMap<String, TaskState> = self
+      .model
+      .shown()
+      .shown_tasks()
+      .iter()
+      .map(|t| (t.id.clone(), t.state))
+      .collect();
+    if self.tasks_seen.0 == tab {
+      for (id, state) in &now {
+        let before = self.tasks_seen.1.get(id);
+        if *state == TaskState::Done
+          && before.is_some_and(|b| *b != TaskState::Done)
+        {
+          self.anim.get_mut().start(
+            &format!("task-done:{id}"),
+            0.0,
+            1.0,
+            motion::TICK,
+            Easing::OutBack,
+          );
+        }
+      }
+    }
+    self.tasks_seen = (tab, now);
   }
 
   /// The tab on show is at work: the main session's turn, or the
@@ -1064,6 +1103,19 @@ impl App {
     }
     if self.screen == Screen::Session && self.model.ready() {
       items.extend(mcp_menu_items(&self.model.mcp));
+      // Whether chook hands the work to helpers (`/orchestrate`).
+      let on = self.model.status.as_ref().and_then(|s| s.orchestrate);
+      if let Some(on) = on {
+        let (mark, verb) = if on {
+          (ui_icon::Check, "off")
+        } else {
+          (ui_icon::Minus, "on")
+        };
+        items.push(MenuItem::new(
+          format!("{mark}  Orchestrate helpers"),
+          format!("orchestrate:{verb}"),
+        ));
+      }
       items.extend(hook_menu_items(&self.model.hooks));
       items.extend(custom_menu_items(&self.model.custom));
     }
@@ -2084,6 +2136,8 @@ impl App {
       | ("instructions", _)
       | ("documents", _) => self.shortcut(verb),
       ("sidebar", "toggle") => self.toggle_sidebar(),
+      ("tasks", "toggle") => self.tasks_collapsed = !self.tasks_collapsed,
+      ("orchestrate", on) => self.model.set_orchestrate(on == "on"),
       ("sidebar", "resize") => {}
       // An option of a helper's question, in its view: the answer.
       ("question", rest) => {

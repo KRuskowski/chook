@@ -291,6 +291,19 @@ struct EntryLook {
   warned: bool,
 }
 
+/// An entry's line while it works on a step of the task list: the
+/// step, then what it does right now.
+fn task_line(title: &str, activity: Option<String>, theme: &Theme) -> Rich {
+  let c = &theme.colors;
+  let mut r = Rich::new()
+    .icon(Icon::ListChecks, pal().khaki)
+    .add(title, c.text_secondary);
+  if let Some(a) = activity {
+    r = r.add("  ·  ", c.text_disabled).add(&a, c.text_disabled);
+  }
+  r
+}
+
 fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
   let theme = &app.theme;
   let c = &theme.colors;
@@ -306,8 +319,12 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
       let t = &m.main;
       let busy = m.busy();
       let waiting = waits(tab);
+      let own = super::tasks::current(t.shown_tasks())
+        .filter(|task| busy && task.helper.is_none());
       let line = if waiting {
         waiting_line()
+      } else if let Some(task) = own {
+        task_line(&task.title, t.activity(), theme)
       } else if let Some(a) = t.activity() {
         Rich::new().add(&a, c.text_secondary)
       } else if !m.ready() {
@@ -357,6 +374,10 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
           .icon(Icon::TriangleAlert, c.error)
           .add(&format!("{}: ", r.kind.name()), c.error)
           .add(&r.text, c.text_secondary)
+      } else if let Some(task) = m.main.task_of(&h.name).filter(|_| h.active())
+      {
+        // Which step of the orchestrator's list it works on.
+        task_line(&task.title, h.transcript.activity(), theme)
       } else if let Some(a) = h.transcript.activity().filter(|_| h.active()) {
         Rich::new().add(&a, c.text_secondary)
       } else if h.active() {

@@ -20,6 +20,8 @@ pub const POP: f32 = 0.16;
 pub const ARRIVE: f32 = 0.3;
 /// Seconds the transcript takes to change tabs.
 pub const TAB_SWITCH: f32 = 0.22;
+/// Seconds a step's tick takes to pop in when the step is done.
+pub const TICK: f32 = 0.45;
 /// Poses per second of the chick and the shimmer: stepped, so a running
 /// turn redraws a dozen times a second instead of every frame.
 pub const STEPS_PER_SEC: f32 = 12.0;

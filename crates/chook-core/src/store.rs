@@ -137,6 +137,10 @@ pub struct Compaction {
   /// model can look them up.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub archived: bool,
+  /// The model's task list when the summary was written: the summary
+  /// carries it, since the calls that made it are summarized away.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tasks: Vec<chook_protocol::TaskItem>,
 }
 
 impl Compaction {
@@ -177,11 +181,19 @@ impl Compaction {
     } else {
       ""
     };
-    Some(format!(
+    let mut text = format!(
       "[The earlier part of this conversation ({range}) was summarized by \
        chook to stay within the context window.{lookup}]\n\n{}",
       summary.trim()
-    ))
+    );
+    if !self.tasks.is_empty() && tools {
+      text.push_str(&format!(
+        "\n\n## Your task list\nAs you left it with update_tasks (send \
+         the whole list again to change it):\n{}",
+        crate::tasks::render(&self.tasks)
+      ));
+    }
+    Some(text)
   }
 }
 
@@ -340,6 +352,9 @@ pub struct Conversation {
   /// first; see [`Compaction`].
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub compactions: Vec<Compaction>,
+  /// The model's task list (`update_tasks`), as it is now.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tasks: Vec<chook_protocol::TaskItem>,
 }
 
 impl Conversation {
@@ -356,6 +371,7 @@ impl Conversation {
       system,
       messages: Vec::new(),
       compactions: Vec::new(),
+      tasks: Vec::new(),
     }
   }
 
