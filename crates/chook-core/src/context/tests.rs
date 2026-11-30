@@ -1520,3 +1520,293 @@ fn measure_repeated_compactions() {
 fn questions_of(conv: &Conversation) -> Vec<usize> {
   questions(&conv.messages)
 }
+
+/// A model of meaning for tests: a vector of hashed words, so texts that
+/// share words are close (deterministic, nothing to download).
+struct HashedWords;
+
+const HASHED_DIMS: usize = 128;
+
+impl crate::memory::embed::Embedder for HashedWords {
+  fn model(&self) -> Option<crate::memory::store::VectorModel> {
+    Some(crate::memory::store::VectorModel {
+      key: "test:hashed-words".into(),
+      dims: HASHED_DIMS,
+    })
+  }
+  fn ready(&self) -> bool {
+    true
+  }
+  fn query(&self, text: &str) -> crate::memory::embed::QueryVector {
+    crate::memory::embed::QueryVector {
+      vector: Some(hashed_words(text)),
+      note: None,
+    }
+  }
+  fn passages(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+    Ok(texts.iter().map(|t| hashed_words(t)).collect())
+  }
+}
+
+fn hashed_words(text: &str) -> Vec<f32> {
+  let mut v = vec![0f32; HASHED_DIMS];
+  for w in text.split(|c: char| !c.is_alphanumeric()) {
+    if w.len() < 3 {
+      continue;
+    }
+    let h = crate::memory::store::text_hash(&w.to_lowercase()) as usize;
+    v[h % HASHED_DIMS] += 1.0;
+  }
+  let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+  v.iter().map(|x| x / n).collect()
+}
+
+/// Each passage as `[message, first line, last line, score, coverage,
+/// similarity]`.
+fn passages_json(found: &[super::archive::Passage]) -> Value {
+  Value::Array(
+    found
+      .iter()
+      .map(|p| {
+        json!([
+          p.message,
+          p.lines.0,
+          p.lines.1,
+          format!("{:.6}", p.score),
+          format!("{:.6}", p.coverage),
+          p.similarity.map(|s| format!("{s:.6}")),
+        ])
+      })
+      .collect(),
+  )
+}
+
+fn recall_json(r: Option<crate::store::Recall>) -> Value {
+  match r {
+    None => Value::Null,
+    Some(r) => json!({
+      "messages": r.messages,
+      "passages": r.passages,
+      "text": format!("{:016x}", crate::memory::store::text_hash(&r.text)),
+    }),
+  }
+}
+
+/// The archive's search and automatic recall give exactly the results
+/// they gave before the retrieval layer was shared with the documents:
+/// the first 80 turns of the long session of [`measure_long_session`] by
+/// words and by words and meaning (a model of hashed words), every
+/// question asked there, and four repeated compactions of
+/// [`measure_repeated_compactions`].
+#[test]
+fn archive_results_match_the_golden_file() {
+  let (mut conv, _) = long_session(80);
+  let s = Settings::default();
+  let elided = elidable(&conv, MODEL, s.elide_after, s.elide_min_tokens);
+  let q = questions(&conv.messages);
+  let upto = q[q.len() - s.keep_turns];
+  conv.compactions.push(Compaction {
+    upto,
+    at: conv.messages.len(),
+    summary: Some("## Goals\n- review every module\n".to_string()),
+    elided: elided.into_iter().filter(|&i| i >= upto).collect(),
+    reason: CompactReason::Auto,
+    created: Local::now(),
+    model: None,
+    focus: None,
+    tokens_before: 0,
+    tokens_after: 0,
+    archived: true,
+  });
+  let mut asked: Vec<String> =
+    PLANTED.iter().map(|p| p.2.to_string()).collect();
+  asked.extend(
+    PLANTED
+      .iter()
+      .map(|p| format!("{} Answer in one line.", p.2)),
+  );
+  asked.extend(PARAPHRASED.iter().map(|(_, q)| q.to_string()));
+  asked.extend(UNRELATED.iter().map(|q| q.to_string()));
+  asked.extend(NEAR_MISSES.iter().map(|q| q.to_string()));
+  let runs: Vec<(&str, Option<Arc<dyn crate::memory::embed::Embedder>>)> =
+    vec![("words", None), ("meaning", Some(Arc::new(HashedWords)))];
+  let mut out: Vec<(String, Value)> = Vec::new();
+  for (name, embedder) in runs {
+    let dir = TempDir::new();
+    let archive = Archive::open(&dir.0.join("g.archive"), embedder).unwrap();
+    let all: Vec<usize> = (0..upto).collect();
+    let written = archive.index(&conv, &all).unwrap();
+    out.push((
+      format!("{name}: archive"),
+      json!({"passages": written, "len": archive.len()}),
+    ));
+    for question in &asked {
+      let found = archive.search(&conv, question, 5).unwrap();
+      out.push((
+        format!("{name}: {question}"),
+        json!({
+          "found": passages_json(&found),
+          "recall": recall_json(tools::recall(question, &conv, &archive, &s)),
+        }),
+      ));
+    }
+  }
+  // Repeated compactions, by words.
+  let (first, phases, facts) = phased_session(3);
+  let questions_all: Vec<&str> =
+    PLANTED.iter().chain(LATER).map(|f| f.2).collect();
+  let tmp = TempDir::new();
+  let archive = Archive::open(&tmp.0.join("p.archive"), None).unwrap();
+  let mut conv = first;
+  for cycle in 1..=4 {
+    if cycle > 1 {
+      conv.messages.extend(phases[cycle - 2].iter().cloned());
+    }
+    let prev = conv.compaction().map(|c| c.upto).unwrap_or(0);
+    let q = questions_of(&conv);
+    let upto = q[q.len() - s.keep_turns];
+    let which: Vec<usize> = (prev..upto).collect();
+    archive.index(&conv, &which).unwrap();
+    conv.compactions.push(Compaction {
+      upto,
+      at: conv.messages.len(),
+      summary: Some("## Goals\n- review the code\n".to_string()),
+      elided: Vec::new(),
+      reason: CompactReason::Auto,
+      created: Local::now(),
+      model: None,
+      focus: None,
+      tokens_before: 0,
+      tokens_after: 0,
+      archived: true,
+    });
+    out.push((format!("cycle {cycle}: archive"), json!(archive.len())));
+    for i in 0..facts.len() {
+      if facts[i].0 > 0 && facts[i].0 <= upto {
+        let found = archive.search(&conv, questions_all[i], 5).unwrap();
+        out.push((
+          format!("cycle {cycle}: {}", questions_all[i]),
+          passages_json(&found),
+        ));
+      }
+    }
+  }
+  crate::documents::tests::golden("archive-search.txt", &out);
+}
+
+/// An archive written before the retrieval layer was shared
+/// (`src/testdata/retrieval/v1-archive`): the first 14 turns of the long
+/// session saved as a conversation, its first 12 turns archived with
+/// vectors of [`HashedWords`], and what search found in it then.
+const V1_ARCHIVE: &str = "src/testdata/retrieval/v1-archive";
+
+fn v1_archive_results(conv: &Conversation, archive: &Archive) -> Value {
+  let s = Settings::default();
+  let asked: Vec<&str> = PLANTED.iter().take(5).map(|p| p.2).collect();
+  let results: Vec<Value> = asked
+    .iter()
+    .map(|q| {
+      json!({"q": q, "found": passages_json(&archive.search(conv, q, 3)
+        .unwrap()),
+        "recall": recall_json(tools::recall(q, conv, archive, &s))})
+    })
+    .collect();
+  json!({"len": archive.len(), "messages": archive.messages().unwrap(),
+         "results": results})
+}
+
+fn v1_conversation(turns: usize) -> Conversation {
+  let (mut conv, _) = long_session(turns);
+  conv.created = chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z")
+    .unwrap()
+    .with_timezone(&Local);
+  conv.updated = conv.created;
+  conv
+}
+
+/// Writes [`V1_ARCHIVE`] (run once, with the code before the change).
+#[test]
+#[ignore = "writes the fixture"]
+fn write_v1_archive_fixture() {
+  let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(V1_ARCHIVE);
+  let _ = std::fs::remove_dir_all(&root);
+  let mut conv = v1_conversation(14);
+  conv.id = Some("2026-11-01_10-00-00".into());
+  let upto = 12 * 4;
+  conv.compactions.push(Compaction {
+    upto,
+    at: conv.messages.len(),
+    summary: Some("## Goals\n- review every module\n".to_string()),
+    elided: Vec::new(),
+    reason: CompactReason::Auto,
+    created: conv.created,
+    model: None,
+    focus: None,
+    tokens_before: 0,
+    tokens_after: 0,
+    archived: true,
+  });
+  let data = root.join("data");
+  let dir = data.join("conversations");
+  std::fs::create_dir_all(&dir).unwrap();
+  std::fs::write(
+    dir.join("2026-11-01_10-00-00.json"),
+    serde_json::to_string_pretty(&conv).unwrap(),
+  )
+  .unwrap();
+  let archive = Archive::open(
+    &super::archive::dir_for(&data, "2026-11-01_10-00-00"),
+    Some(Arc::new(HashedWords)),
+  )
+  .unwrap();
+  let which: Vec<usize> = (0..upto).collect();
+  archive.index(&conv, &which).unwrap();
+  let results = v1_archive_results(&conv, &archive);
+  std::fs::write(
+    root.join("expected.json"),
+    serde_json::to_string_pretty(&results).unwrap() + "\n",
+  )
+  .unwrap();
+}
+
+/// An archive written before the retrieval layer was shared keeps
+/// working: searched with the same results, and written to.
+#[test]
+fn an_archive_stored_before_still_works() {
+  let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(V1_ARCHIVE);
+  let tmp = TempDir::new();
+  copy_tree(&fixture.join("data"), &tmp.0);
+  let store = Store::new(&tmp.0);
+  let mut conv = store.load("2026-11-01_10-00-00").unwrap();
+  let dir = super::archive::dir_for(&tmp.0, "2026-11-01_10-00-00");
+  let want: Value = serde_json::from_str(
+    &std::fs::read_to_string(fixture.join("expected.json")).unwrap(),
+  )
+  .unwrap();
+  {
+    let archive = Archive::open(&dir, Some(Arc::new(HashedWords))).unwrap();
+    assert_eq!(v1_archive_results(&conv, &archive), want);
+  }
+  // Written to: the rest of the session archived.
+  let longer = v1_conversation(14);
+  conv.messages = longer.messages;
+  let archive = Archive::open(&dir, Some(Arc::new(HashedWords))).unwrap();
+  let all: Vec<usize> = (0..conv.messages.len()).collect();
+  assert!(archive.index(&conv, &all).unwrap() > 0);
+  assert_eq!(archive.messages().unwrap().len(), conv.messages.len());
+  let found = archive.search(&conv, PLANTED[0].2, 3).unwrap();
+  assert!(!found.is_empty());
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+  std::fs::create_dir_all(to).unwrap();
+  for e in std::fs::read_dir(from).unwrap() {
+    let e = e.unwrap();
+    let target = to.join(e.file_name());
+    if e.file_type().unwrap().is_dir() {
+      copy_tree(&e.path(), &target);
+    } else {
+      std::fs::copy(e.path(), &target).unwrap();
+    }
+  }
+}

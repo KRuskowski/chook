@@ -1,0 +1,120 @@
+{
+  "scope": {
+    "kind": "project",
+    "key": "git:example.org/me/manual",
+    "name": "manual"
+  },
+  "documents": [
+    {
+      "id": "d14de5e53",
+      "key": 350117459,
+      "name": "permissions.md",
+      "format": "markdown",
+      "size": 23219,
+      "lines": 260,
+      "chunks": 16,
+      "text_tokens": 5805,
+      "headings": [
+        {
+          "level": 1,
+          "title": "Permissions and the sandbox",
+          "line": 1
+        },
+        {
+          "level": 2,
+          "title": "Modes",
+          "line": 13
+        },
+        {
+          "level": 3,
+          "title": "What each mode does by default",
+          "line": 32
+        },
+        {
+          "level": 2,
+          "title": "Classes",
+          "line": 51
+        },
+        {
+          "level": 2,
+          "title": "Rules",
+          "line": 66
+        },
+        {
+          "level": 2,
+          "title": "Where rules come from, and which one wins",
+          "line": 98
+        },
+        {
+          "level": 3,
+          "title": "The project's `.chook/config.toml`",
+          "line": 116
+        },
+        {
+          "level": 2,
+          "title": "Approving a call",
+          "line": 137
+        },
+        {
+          "level": 2,
+          "title": "`/permissions`",
+          "line": 160
+        },
+        {
+          "level": 2,
+          "title": "The sandbox",
+          "line": 169
+        },
+        {
+          "level": 3,
+          "title": "Path checks (every system)",
+          "line": 181
+        },
+        {
+          "level": 3,
+          "title": "Folders of a project",
+          "line": 185
+        },
+        {
+          "level": 3,
+          "title": "Extra folders",
+          "line": 189
+        },
+        {
+          "level": 3,
+          "title": "Landlock (Linux)",
+          "line": 193
+        },
+        {
+          "level": 3,
+          "title": "AppContainer (Windows)",
+          "line": 203
+        },
+        {
+          "level": 3,
+          "title": "Network",
+          "line": 209
+        },
+        {
+          "level": 3,
+          "title": "What the sandbox does not cover",
+          "line": 223
+        },
+        {
+          "level": 2,
+          "title": "The supervisor: what the locked chook asks for",
+          "line": 233
+        },
+        {
+          "level": 2,
+          "title": "The audit log",
+          "line": 251
+        }
+      ],
+      "outline": "Markdown, 260 lines, 23 KB, about 5805 tokens; indexed in 16 passages.\nContents:\n- Permissions and the sandbox (line 1)\n  - Modes (line 13)\n    - What each mode does by default (line 32)\n  - Classes (line 51)\n  - Rules (line 66)\n  - Where rules come from, and which one wins (line 98)\n    - The project's `.chook/config.toml` (line 116)\n  - Approving a call (line 137)\n  - `/permissions` (line 160)\n  - The sandbox (line 169)\n    - Path checks (every system) (line 181)\n    - Folders of a project (line 185)\n    - Extra folders (line 189)\n    - Landlock (Linux) (line 193)\n    - AppContainer (Windows) (line 203)\n    - Network (line 209)\n    - What the sandbox does not cover (line 223)\n  - The supervisor: what the locked chook asks for (line 233)\n  - The audit log (line 251)\nBegins: \"# Permissions and the sandbox chook lets the model work with the files of one folder and run commands there (see [agent.md](agent.md) and [commands.md](commands.md)). This page describes what it may do there without asking, what needs your yes, what is never allowed, and how chook keeps it inside th…\"\n",
+      "sha256": "f633809a8a93c73595d6d193dffca30959ae515b5e32139e52d7d1ee829f5e07",
+      "added": "2026-11-30T02:12:26.201207217+01:00",
+      "vectors": "test:words"
+    }
+  ]
+}
