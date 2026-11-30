@@ -130,7 +130,7 @@ run = "echo '{\"decision\":\"allow\"}'"
   let mut server =
     Server::start(home.path(), &project, &url, &["--mode", "ask"]);
   server.send("turn/send", json!({"text": "note it"}));
-  let deadline = Instant::now() + common::STEP;
+  let deadline = Instant::now() + common::LIMIT;
   let mut asked = None;
   while asked.is_none() {
     assert!(Instant::now() < deadline, "no approval request");

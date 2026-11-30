@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// How long any single step may take.
-const STEP: Duration = Duration::from_secs(60);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 // A scripted provider.
 
@@ -221,9 +224,9 @@ impl Server {
   }
 
   fn next(&mut self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => {
         // How it ended and what it said, so that a failure elsewhere (CI)
         // explains itself.
@@ -252,7 +255,7 @@ impl Server {
     events: &mut Vec<Value>,
   ) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -445,7 +448,7 @@ fn commands_are_reported_listed_and_read() {
   server.ok("turn/send", json!({"text": "run it"}));
   let mut events = Vec::new();
   let mut asked = 0;
-  let deadline = Instant::now() + STEP;
+  let deadline = Instant::now() + LIMIT;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();

@@ -1,0 +1,15 @@
+# The repository keeps LF line endings on every platform. Tests compare
+# generated text with files in testdata byte for byte, and Git for
+# Windows would otherwise check text out with CRLF (core.autocrlf).
+* text=auto eol=lf
+
+# PowerShell scripts are run on Windows only.
+*.ps1 text eol=crlf
+
+# Binary files: never touch their bytes.
+*.png binary
+*.gif binary
+*.ico binary
+*.ttf binary
+*.otf binary
+crates/chook-core/src/testdata/retrieval/*/data/** binary

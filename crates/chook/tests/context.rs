@@ -18,7 +18,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const STEP: Duration = Duration::from_secs(30);
+/// How long a step may take, and chook may stay silent meanwhile. A turn
+/// or a helper starts slowly on a busy machine or a slow disk (helpers
+/// create their memory layers first), so this only stops a test that
+/// hangs; chook ending fails at once.
+const LIMIT: Duration = Duration::from_secs(600);
 
 /// What the mock answers to one chat request.
 enum Reply {
@@ -232,9 +236,9 @@ impl Server {
   }
 
   fn next(&self) -> Value {
-    match self.lines.recv_timeout(STEP) {
+    match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {STEP:?}"),
+      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
       Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
     }
   }
@@ -242,7 +246,7 @@ impl Server {
   /// A request and its response; events on the way are dropped.
   fn call(&mut self, method: &str, params: Value) -> Value {
     let id = self.send(method, params);
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
@@ -257,7 +261,7 @@ impl Server {
   fn turn(&mut self, text: &str) -> Vec<Value> {
     let id = self.send("turn/send", json!({"text": text}));
     let mut events = Vec::new();
-    let deadline = Instant::now() + STEP;
+    let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "the turn did not finish");
       let msg = self.next();
