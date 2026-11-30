@@ -383,6 +383,14 @@ pub fn dollars(v: f64) -> String {
 }
 
 /// `prompt→completion tok` of a usage, if known.
+/// What the session cost so far: chook's requests and its helpers'.
+pub fn session_total(s: &chook_protocol::Status) -> Option<f64> {
+  match (s.session_cost, s.helpers_cost) {
+    (Some(a), Some(b)) => Some(a + b),
+    (a, b) => a.or(b),
+  }
+}
+
 pub fn usage_text(u: &Usage) -> Option<String> {
   let (p, c) = (u.prompt_tokens?, u.completion_tokens.unwrap_or(0));
   let mut s = format!("{}→{} tok", tokens(p), tokens(c));
@@ -1121,7 +1129,19 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       context_tip(s.context.as_ref().expect("a meter")),
     ));
   }
-  if let Some(u) = &s.last
+  // While the model works, its answer so far (after each request); then
+  // the last answer.
+  if let Some(u) = &s.turn
+    && let Some(t) = usage_text(u)
+  {
+    out.push(piece(
+      Rich::new().icon(Icon::Zap, dim).add(&t, c.text_secondary),
+      "status:tokens",
+      "This answer so far: tokens in → out of its requests together, \
+       counted as each one ends"
+        .into(),
+    ));
+  } else if let Some(u) = &s.last
     && let Some(t) = usage_text(u)
   {
     out.push(piece(
@@ -1133,13 +1153,22 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       ),
     ));
   }
-  if let Some(cost) = s.session_cost {
+  if let Some(cost) = session_total(s) {
+    let tip = match s.helpers_cost {
+      Some(h) => format!(
+        "What this conversation cost so far: {} for chook, {} for its \
+         helpers",
+        dollars(s.session_cost.unwrap_or(0.0)),
+        dollars(h)
+      ),
+      None => "What this conversation cost so far".into(),
+    };
     out.push(piece(
       Rich::new()
         .icon(Icon::Coins, dim)
         .add(&format!("{} session", dollars(cost)), c.text_secondary),
       "status:cost",
-      "What this conversation cost so far".into(),
+      tip,
     ));
   }
   if let Some(spend) = s.budget.spend {

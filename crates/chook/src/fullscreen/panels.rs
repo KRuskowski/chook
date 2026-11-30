@@ -129,7 +129,8 @@ pub enum Role {
 
 pub type Span = (String, Role);
 
-/// A button under a list: the key that does the same, and its word.
+/// A button of a tab: the key that does the same (`Enter/w`: either),
+/// and its word. They are shown in the hint bar (or under the list).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Button {
   pub key: &'static str,
@@ -158,6 +159,9 @@ pub enum Act {
   Undo,
   Rewind,
   Refresh,
+  /// The facts of the next knowledge layer (Tab in the Memory tab).
+  NextLayer,
+  PrevLayer,
 }
 
 /// A tab's content, ready to be drawn.
@@ -375,6 +379,39 @@ const B_BACK: Button = Button {
   act: Act::Back,
 };
 
+const B_WATCH: Button = Button {
+  key: "Enter/w",
+  label: "watch",
+  act: Act::Watch,
+};
+
+const B_LAYER: Button = Button {
+  key: "Tab",
+  label: "next layer",
+  act: Act::NextLayer,
+};
+
+const B_FORGET: Button = Button {
+  key: "x",
+  label: "forget",
+  act: Act::Forget,
+};
+
+const B_DONE: Button = Button {
+  key: "t",
+  label: "done/open",
+  act: Act::Done,
+};
+
+impl Button {
+  /// True when the letter `c` is (one of) its key(s).
+  fn has_letter(&self, c: char) -> bool {
+    let mut buf = [0; 4];
+    let c: &str = c.encode_utf8(&mut buf);
+    self.key == c || self.key.split('/').any(|k| k == c)
+  }
+}
+
 impl Panels {
   fn sel(&self, tab: Tab) -> usize {
     self.sel[tab.index()]
@@ -578,13 +615,9 @@ impl Panels {
       }));
     }
     s.buttons = vec![
+      B_WATCH,
       Button {
-        key: "Enter",
-        label: "watch",
-        act: Act::Watch,
-      },
-      Button {
-        key: "s",
+        key: "m",
         label: "message",
         act: Act::Message,
       },
@@ -599,7 +632,7 @@ impl Panels {
         act: Act::Cancel,
       },
       Button {
-        key: "m",
+        key: "M",
         label: "merge",
         act: Act::Merge,
       },
@@ -686,13 +719,9 @@ impl Panels {
       }
     }
     s.buttons = vec![
+      B_WATCH,
       Button {
-        key: "w",
-        label: "watch",
-        act: Act::Watch,
-      },
-      Button {
-        key: "m",
+        key: "M",
         label: "merge",
         act: Act::Merge,
       },
@@ -758,6 +787,7 @@ impl Panels {
             label: "open",
             act: Act::Open,
           },
+          B_LAYER,
           Button {
             key: "/",
             label: "search",
@@ -852,22 +882,14 @@ impl Panels {
           }
         }
         s.buttons = vec![
-          B_BACK,
-          Button {
-            key: "f",
-            label: "forget",
-            act: Act::Forget,
-          },
           Button {
             key: "e",
             label: "describe",
             act: Act::Describe,
           },
-          Button {
-            key: "x",
-            label: "done/open",
-            act: Act::Done,
-          },
+          B_FORGET,
+          B_DONE,
+          B_BACK,
         ];
       }
     }
@@ -923,7 +945,7 @@ impl Panels {
       );
     }
     s.buttons = vec![Button {
-      key: "Enter",
+      key: "Enter/w",
       label: "watch its helper",
       act: Act::Watch,
     }];
@@ -979,12 +1001,12 @@ impl Panels {
           .push(vec![(format!("kept as the note {n}"), Role::Dim)]);
       }
       s.buttons = vec![
-        B_BACK,
         Button {
           key: "k",
           label: "keep as a project note",
           act: Act::Keep,
         },
+        B_BACK,
       ];
       return s;
     }
@@ -1221,15 +1243,18 @@ impl Panels {
         return Some(self.act(tab, act));
       }
       Code::Esc => return Some(self.act(tab, Act::Back)),
-      Code::Char('/') if tab == Tab::Memory => {
-        return Some(self.act(tab, Act::Search));
+      Code::Tab if tab == Tab::Memory && key.mods == 0 => {
+        return Some(self.act(tab, Act::NextLayer));
       }
-      Code::Char(c) if key.mods & CTRL == 0 && key.mods == 0 => {
+      Code::BackTab if tab == Tab::Memory => {
+        return Some(self.act(tab, Act::PrevLayer));
+      }
+      Code::Char(c) if key.mods == 0 => {
         let sheet = self.sheet(tab, 80, 10);
         let act = sheet
           .buttons
           .iter()
-          .find(|b| b.key.len() == 1 && b.key.starts_with(c))
+          .find(|b| b.has_letter(c))
           .map(|b| b.act)?;
         return Some(self.act(tab, act));
       }
@@ -1318,12 +1343,17 @@ impl Panels {
           return vec![Effect::Show(Tab::Chat)];
         }
         Tab::Memory => {
-          let back = match std::mem::take(&mut self.memory) {
-            MemView::Fact { back, .. } => *back,
-            _ => MemView::Layers,
+          let (back, sel) = match std::mem::take(&mut self.memory) {
+            MemView::Fact { back, .. } => (*back, 0),
+            // Back on the layers, the one just left stays selected.
+            MemView::Facts { layer, .. } => (
+              MemView::Layers,
+              self.layer_index(&layer).unwrap_or_default(),
+            ),
+            _ => (MemView::Layers, 0),
           };
           self.memory = back;
-          self.set_sel(tab, 0);
+          self.set_sel(tab, sel);
           return self.memory_refresh();
         }
         Tab::Board if self.open_board.is_some() => {
@@ -1477,8 +1507,48 @@ impl Panels {
     }
   }
 
+  /// Where the layer `id` is in the list of layers.
+  fn layer_index(&self, id: &str) -> Option<usize> {
+    match &self.data.layers {
+      Some(Ok(l)) => l.layers.iter().position(|x| x.id == id),
+      _ => None,
+    }
+  }
+
+  /// Tab and Shift+Tab: the facts of the next (or the previous) layer;
+  /// from the list of layers, the selected one's.
+  fn step_layer(&mut self, back: bool) -> Vec<Effect> {
+    let Some(Ok(l)) = &self.data.layers else {
+      return Vec::new();
+    };
+    let n = l.layers.len();
+    if n == 0 {
+      return Vec::new();
+    }
+    let i = match &self.memory {
+      MemView::Layers => self.sel(Tab::Memory).min(n - 1),
+      MemView::Facts { layer, .. } => match self.layer_index(layer) {
+        Some(i) if back => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+        None => 0,
+      },
+      _ => 0,
+    };
+    let layer = &l.layers[i];
+    self.memory = MemView::Facts {
+      layer: layer.id.clone(),
+      label: layer.label.clone(),
+      facts: None,
+    };
+    self.set_sel(Tab::Memory, 0);
+    self.text_scroll = 0;
+    self.memory_refresh()
+  }
+
   fn memory_act(&mut self, act: Act) -> Vec<Effect> {
     match act {
+      Act::NextLayer => return self.step_layer(false),
+      Act::PrevLayer => return self.step_layer(true),
       Act::Search => {
         self.ask = Some(Ask::Line {
           label: "search the memory for".into(),
@@ -1714,31 +1784,19 @@ fn fact_list_buttons() -> Vec<Button> {
       label: "read",
       act: Act::Open,
     },
-    B_BACK,
     Button {
       key: "/",
       label: "search",
       act: Act::Search,
     },
     Button {
-      key: "f",
-      label: "forget",
-      act: Act::Forget,
-    },
-    Button {
       key: "e",
       label: "describe",
       act: Act::Describe,
     },
-    Button {
-      key: "x",
-      label: "done/open",
-      act: Act::Done,
-    },
-    Button {
-      key: "g",
-      label: "refresh",
-      act: Act::Refresh,
-    },
+    B_FORGET,
+    B_DONE,
+    B_LAYER,
+    B_BACK,
   ]
 }

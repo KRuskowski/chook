@@ -412,9 +412,15 @@ fn decode_csi(body: &[u8], fin: u8, raw: &[u8]) -> Token {
           _ => return other(),
         },
       };
-      let mods = mods_of(modp);
+      let mut mods = mods_of(modp);
       let code = match code {
         Code::Tab if mods & SHIFT != 0 => Code::BackTab,
+        // Shift with a letter is the capital letter, as the terminal
+        // sends it without the protocol (`M` merges in the tabs).
+        Code::Char(c) if mods & SHIFT != 0 && c.is_ascii_lowercase() => {
+          mods &= !SHIFT;
+          Code::Char(c.to_ascii_uppercase())
+        }
         c => c,
       };
       Token::Key(Key::new(code, mods), raw.to_vec())
@@ -583,5 +589,24 @@ mod tests {
     assert_eq!(key(&t[4]), Key::plain(Code::F(5)));
     assert_eq!(key(&t[5]), Key::plain(Code::Enter));
     assert_eq!(key(&t[6]), Key::new(Code::BackTab, SHIFT));
+  }
+
+  #[test]
+  fn the_full_screens_own_keys_in_their_encodings() {
+    // Alt+3 (legacy and kitty), F3 (both), Ctrl+PgUp, Ctrl+PgDn,
+    // Alt+Right, Alt+s, and Shift+m through the kitty protocol.
+    let t = keys(
+      b"\x1b3\x1b[51;3u\x1b[13~\x1bOR\x1b[5;5~\x1b[6;5~\x1b[1;3C\x1bs\
+        \x1b[109;2u",
+    );
+    assert_eq!(key(&t[0]), Key::new(Code::Char('3'), ALT));
+    assert_eq!(key(&t[1]), Key::new(Code::Char('3'), ALT));
+    assert_eq!(key(&t[2]), Key::plain(Code::F(3)));
+    assert_eq!(key(&t[3]), Key::plain(Code::F(3)));
+    assert_eq!(key(&t[4]), Key::new(Code::PageUp, CTRL));
+    assert_eq!(key(&t[5]), Key::new(Code::PageDown, CTRL));
+    assert_eq!(key(&t[6]), Key::new(Code::Right, ALT));
+    assert_eq!(key(&t[7]), Key::new(Code::Char('s'), ALT));
+    assert_eq!(key(&t[8]), Key::plain(Code::Char('M')));
   }
 }
