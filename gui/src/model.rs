@@ -1257,7 +1257,7 @@ impl Model {
   fn event(&mut self, event: Event) {
     match event {
       Event::StatusChanged(s) => {
-        self.status = Some(s);
+        self.status = Some(*s);
         self.check_history();
       }
       Event::Notice { kind, text } => self.notice(kind, text),
@@ -1361,11 +1361,29 @@ impl Model {
         total,
       } => self.indexing(name, stage, done, total),
       Event::DocumentIndexed { ref document } => self.indexed(document),
+      // A request ended: the session's cost, the context meter, the
+      // key's budget and the running turn's tokens are the newest there
+      // are, before the turn is over.
+      Event::UsageUpdated(ref u) => {
+        if let Some(s) = &mut self.status {
+          s.session_cost = u.session_cost;
+          s.helpers_cost = u.helpers_cost;
+          s.context = Some(u.context.clone());
+          if u.budget.spend.is_some() {
+            s.budget = u.budget.clone();
+          }
+          if u.turn.is_some() {
+            s.turn = u.turn.clone();
+          }
+        }
+        self.main.apply(&event);
+      }
       Event::TurnFinished(ref summary) => {
         // The turn is over even if no status_changed follows; its tokens
         // and the key's budget are the newest there are.
         if let Some(s) = &mut self.status {
           s.busy = false;
+          s.turn = None;
           if summary.usage.prompt_tokens.is_some() {
             s.last = Some(summary.usage.clone());
           }
@@ -3071,6 +3089,54 @@ mod tests {
     assert!(!m.busy());
     let s = m.status.as_ref().unwrap();
     assert_eq!(s.budget.spend, Some(2.5));
+  }
+
+  fn usage_updated(round: u64, cost: f64) -> String {
+    event(json!({"type": "usage_updated", "source": "answer",
+      "request": {"prompt_tokens": 1000, "completion_tokens": 50,
+                  "cost": 0.01, "elapsed_ms": 400},
+      "turn": {"prompt_tokens": 1000 * round, "completion_tokens": 50 * round,
+               "cost": cost, "elapsed_ms": 400 * round},
+      "session_cost": cost, "helpers_cost": 0.5,
+      "context": {"window": 100000, "used": 10000 * round,
+                  "reported": true, "auto_compact": true, "threshold": 0.8},
+      "budget": {"spend": 2.0 + cost, "max": 10.0}}))
+  }
+
+  #[test]
+  fn usage_moves_on_after_each_request_of_a_turn() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "status_changed", "model": "big",
+      "provider": "work", "mode": "ask", "tools": true, "busy": true,
+      "helpers": [], "session_cost": 0.0})));
+    for round in 1..=3 {
+      m.line(&usage_updated(round, 0.01 * round as f64));
+      let s = m.status.as_ref().unwrap();
+      assert_eq!(s.session_cost, Some(0.01 * round as f64));
+      assert_eq!(s.helpers_cost, Some(0.5));
+      assert_eq!(s.context.as_ref().unwrap().used, 10000 * round);
+      assert_eq!(s.budget.spend, Some(2.0 + 0.01 * round as f64));
+      let turn = s.turn.as_ref().unwrap();
+      assert_eq!(turn.prompt_tokens, Some(1000 * round));
+      // The conversation's totals (the sidebar) follow too.
+      assert_eq!(m.main.totals.tokens(), 1050 * round);
+      assert!(m.busy());
+    }
+    // The status bar shows the answer so far and the session's total.
+    let s = m.status.as_ref().unwrap();
+    let total = crate::view::session_total(s).unwrap();
+    assert!((total - 0.53).abs() < 1e-9, "{total}");
+    m.line(&event(json!({"type": "turn_finished", "outcome": "answer",
+      "model": "big", "usage": {"prompt_tokens": 3000,
+      "completion_tokens": 150, "cost": 0.03, "elapsed_ms": 1200},
+      "interrupted": false, "added": true, "nothing": false,
+      "retry": false, "max_rounds": 30})));
+    let s = m.status.as_ref().unwrap();
+    assert!(s.turn.is_none());
+    assert_eq!(s.last.as_ref().unwrap().prompt_tokens, Some(3000));
+    // Counted once, not again at the end.
+    assert_eq!(m.main.totals.tokens(), 3150);
+    assert_eq!(m.main.totals.cost, Some(0.03));
   }
 
   fn texts(m: &Model) -> Vec<&str> {

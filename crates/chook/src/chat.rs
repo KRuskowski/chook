@@ -306,6 +306,27 @@ pub fn footer_text(
   parts.join(" · ")
 }
 
+/// The running answer's tokens so far, for the chat's status line while
+/// the model works: `this answer 41k→2.1k` (all its requests together,
+/// updated after each of them).
+pub fn turn_text(usage: &Usage) -> String {
+  use chook_core::context::short_count;
+  match (usage.prompt_tokens, usage.completion_tokens) {
+    (Some(p), Some(c)) => {
+      format!("this answer {}→{}", short_count(p), short_count(c))
+    }
+    _ => "this answer".to_string(),
+  }
+}
+
+/// What the session cost: its own requests and its helpers' together.
+pub fn total_cost(own: Option<f64>, helpers: Option<f64>) -> Option<f64> {
+  match (own, helpers) {
+    (Some(a), Some(b)) => Some(a + b),
+    (a, b) => a.or(b),
+  }
+}
+
 /// Tokens and time of an answer, short, for the chat's status line:
 /// `last 211→108 · 1.5s`, with `· 180 cached` when part of the prompt came
 /// from the provider's prompt cache.

@@ -9,9 +9,11 @@ use std::time::Instant;
 use chook_protocol as p;
 use serde_json::json;
 
+use super::grid::{BOLD, UNDERLINE};
+use super::keys::{ALT, CTRL, SHIFT};
 use super::keys::{BUTTON_LEFT, Code, Key, Mouse, MouseKind, Token};
 use super::panels::{Effect, MemView, Tab, Want};
-use super::ui::{Mode, Prefs, Ui, layout};
+use super::ui::{Focus, Mode, Prefs, Ui, layout};
 use super::vt::Term;
 
 fn snapshot(name: &str, actual: &str) {
@@ -170,15 +172,23 @@ fn key(
 #[test]
 fn layout_at_several_sizes() {
   let p = Prefs::default();
+  // No frames: the chat has the whole width, between the tab bar and
+  // the hint bar.
   let l = layout(100, 30, p);
-  assert!(l.framed && l.top.is_some() && l.hints.is_some());
-  assert_eq!((l.inner.w, l.inner.h), (98, 26));
+  assert!(l.top.is_some() && l.hints.is_some());
+  assert_eq!(
+    (l.inner.x, l.inner.y, l.inner.w, l.inner.h),
+    (0, 1, 100, 28)
+  );
+  // The side pane: a column of space, its line, a space, its content.
   let l = layout(100, 30, Prefs { side: true, ..p });
-  assert_eq!(l.side.unwrap().w, 26);
-  assert_eq!(l.main.w, 74);
-  // Too narrow for the side pane, too short for frames and hints.
+  let side = l.side.unwrap();
+  assert_eq!((side.x, side.w), (74, 26));
+  assert_eq!(l.inner.w, 73);
+  assert_eq!(l.side_inner.unwrap().x, 76);
+  // Too narrow for the side pane, too short for the hints.
   let l = layout(70, 13, Prefs { side: true, ..p });
-  assert!(l.side.is_none() && !l.framed && l.hints.is_none());
+  assert!(l.side.is_none() && l.hints.is_none());
   assert_eq!((l.inner.w, l.inner.h), (70, 12));
   // Tiny: the chat gets everything.
   let l = layout(30, 8, p);
@@ -269,11 +279,13 @@ fn rows_and_buttons_of_the_agents_tab_act_on_the_helper() {
   with_data(&mut ui);
   let _ = ui.show(Tab::Agents);
   let screen = frame(&mut ui, &term);
-  // A click selects the row of `api`, the button merges it in the chat.
+  // A click selects the row of `api`; its key in the hint bar merges it
+  // in the chat.
   let (x, y) = find(&screen, " api ");
   click(&mut ui, &term, x + 2, y);
   let screen = frame(&mut ui, &term);
-  let (bx, by) = find(&screen, "m merge");
+  let (bx, by) = find(&screen, "M merge");
+  assert_eq!(by, 29, "in the hint bar:\n{screen}");
   let effects = click(&mut ui, &term, bx, by);
   assert_eq!(effects, [Effect::Command("/merge api".into())]);
   assert_eq!(ui.tab, Tab::Chat, "the chat shows the merge");
@@ -285,8 +297,8 @@ fn rows_and_buttons_of_the_agents_tab_act_on_the_helper() {
     [Effect::Rpc(Want::Done(_), m, params)]
       if *m == p::method::HELPERS_CANCEL && params["name"] == "api"
   ));
-  // A message is typed into the button row, then sent.
-  key(&mut ui, &term, Code::Char('s'), 0, b"s");
+  // A message is typed into the line under the list, then sent.
+  key(&mut ui, &term, Code::Char('m'), 0, b"m");
   for c in "hi".chars() {
     key(&mut ui, &term, Code::Char(c), 0, c.to_string().as_bytes());
   }
@@ -348,8 +360,13 @@ fn the_wheel_scrolls_and_typing_follows_the_end_again() {
   };
   ui.token(&term, Token::Mouse(wheel), Instant::now());
   assert_eq!(ui.viewer.offset, 3);
+  // How far back, in the tab bar: in short where the tabs need the room.
   let screen = frame(&mut ui, &term);
-  assert!(screen.contains("↑ 3 of"), "{screen}");
+  let top = screen.lines().next().unwrap();
+  assert!(top.contains("↑ 3/") && top.contains("Files"), "{screen}");
+  ui.resize(140, 30);
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("↑ 3 of 36 lines back"), "{screen}");
   // The chat's footer stays put while the conversation scrolls.
   assert!(screen.contains("Ask anything"), "{screen}");
   let effects = key(&mut ui, &term, Code::Char('x'), 0, b"x");
@@ -473,7 +490,7 @@ fn forgetting_a_note_asks_first() {
     label: "global".into(),
     facts: Some(Ok(vec![fact])),
   };
-  let effects = key(&mut ui, &term, Code::Char('f'), 0, b"f");
+  let effects = key(&mut ui, &term, Code::Char('x'), 0, b"x");
   assert!(effects.is_empty());
   let screen = frame(&mut ui, &term);
   assert!(screen.contains("forget prefers-short-answers?"), "{screen}");
@@ -497,4 +514,500 @@ fn inline_is_kept_when_asked_for_or_without_a_terminal() {
   assert!(!super::wanted(false, Some(&inline)));
   // The tests' output is not a terminal.
   assert!(!super::wanted(false, None));
+}
+
+// ---- Keyboard only ----
+
+fn press(ui: &mut Ui, term: &Term, code: Code, mods: u8) -> Vec<Effect> {
+  // The bytes do not matter to the full screen's own keys; typed text
+  // is checked by the tests that forward it.
+  let raw = match code {
+    Code::Char(c) if mods == 0 => c.to_string().into_bytes(),
+    _ => b"\x1b[?".to_vec(),
+  };
+  key(ui, term, code, mods, &raw)
+}
+
+fn layers() -> p::MemoryLayers {
+  serde_json::from_value(json!({
+    "layers": [
+      {"id": "agent:main", "kind": "agent", "label": "agent main",
+       "facts": 2, "writable": true},
+      {"id": "project:proj", "kind": "project", "label": "project proj",
+       "facts": 14, "open_reminders": 1, "writable": true},
+      {"id": "global", "kind": "global", "label": "global", "facts": 5,
+       "writable": true}
+    ],
+    "meaning": {"mode": "off"}
+  }))
+  .unwrap()
+}
+
+fn fact(name: &str, reminder: bool) -> p::MemoryFact {
+  let mut v = json!({
+    "name": name, "kind": "user", "region": "global",
+    "layer": "global", "region_label": "global",
+    "description": format!("about {name}"), "importance": 2,
+    "source": "user", "created": "2026-11-01T00:00:00Z",
+    "updated": "2026-11-02T00:00:00Z"
+  });
+  if reminder {
+    v["reminder"] = json!({});
+  }
+  serde_json::from_value(v).unwrap()
+}
+
+/// The facts the engine answers for `layer`.
+fn give_facts(ui: &mut Ui, layer: &str, facts: Vec<p::MemoryFact>) {
+  let list = json!({"facts": facts, "regions": [], "enabled": true});
+  let label = layer.to_string();
+  ui.panels.answer(
+    Tab::Memory,
+    Want::Facts {
+      layer: layer.into(),
+      label,
+    },
+    Ok(list),
+  );
+}
+
+fn rpc_method(effects: &[Effect]) -> Option<&'static str> {
+  effects.iter().find_map(|e| match e {
+    Effect::Rpc(_, m, _) => Some(*m),
+    _ => None,
+  })
+}
+
+#[test]
+fn alt_digits_and_function_keys_pick_the_tabs() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  for (i, tab) in Tab::ALL.iter().enumerate() {
+    let digit = char::from(b'1' + i as u8);
+    let effects = press(&mut ui, &term, Code::Char(digit), ALT);
+    assert_eq!(ui.tab, *tab, "Alt+{digit}");
+    // Nothing of it reaches the chat.
+    assert!(
+      !effects.iter().any(|e| matches!(e, Effect::Forward(_))),
+      "{effects:?}"
+    );
+    press(&mut ui, &term, Code::F(1), 0);
+    assert_eq!(ui.tab, Tab::Chat);
+    press(&mut ui, &term, Code::F(i as u8 + 1), 0);
+    assert_eq!(ui.tab, *tab, "F{}", i + 1);
+    press(&mut ui, &term, Code::F(1), 0);
+  }
+  // Alt+8, Alt+9 and Alt+0 stay the chat's (watch a helper, the main
+  // agent).
+  let effects = key(&mut ui, &term, Code::Char('0'), ALT, b"\x1b0");
+  assert_eq!(effects, [Effect::Forward(b"\x1b0".to_vec())]);
+  let effects = key(&mut ui, &term, Code::Char('8'), ALT, b"\x1b8");
+  assert_eq!(effects, [Effect::Forward(b"\x1b8".to_vec())]);
+  assert_eq!(ui.tab, Tab::Chat);
+}
+
+#[test]
+fn ctrl_page_keys_and_alt_arrows_go_to_the_tab_before_and_after() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  press(&mut ui, &term, Code::PageDown, CTRL);
+  assert_eq!(ui.tab, Tab::Agents);
+  press(&mut ui, &term, Code::PageDown, CTRL);
+  assert_eq!(ui.tab, Tab::Memory);
+  press(&mut ui, &term, Code::PageUp, CTRL);
+  assert_eq!(ui.tab, Tab::Agents);
+  // Outside the chat, Alt+Right and Alt+Left do the same.
+  press(&mut ui, &term, Code::Right, ALT);
+  assert_eq!(ui.tab, Tab::Memory);
+  press(&mut ui, &term, Code::Left, ALT);
+  press(&mut ui, &term, Code::Left, ALT);
+  assert_eq!(ui.tab, Tab::Chat);
+  // From the chat round to the last tab.
+  press(&mut ui, &term, Code::PageUp, CTRL);
+  assert_eq!(ui.tab, Tab::Files);
+  press(&mut ui, &term, Code::PageDown, CTRL);
+  assert_eq!(ui.tab, Tab::Chat);
+  // In the chat, Alt+Left and Alt+Right move the box's cursor by words.
+  let effects = key(&mut ui, &term, Code::Left, ALT, b"\x1b[1;3D");
+  assert_eq!(effects, [Effect::Forward(b"\x1b[1;3D".to_vec())]);
+  assert_eq!(ui.tab, Tab::Chat);
+  // Esc in a tab: back to the chat.
+  press(&mut ui, &term, Code::Char('4'), ALT);
+  assert_eq!(ui.tab, Tab::Workspaces);
+  press(&mut ui, &term, Code::Esc, 0);
+  assert_eq!(ui.tab, Tab::Chat);
+}
+
+#[test]
+fn the_tab_keys_work_in_scroll_mode_and_after_ctrl_t() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  frame(&mut ui, &term);
+  press(&mut ui, &term, Code::PageUp, 0);
+  assert_eq!(ui.mode, Mode::Scroll);
+  press(&mut ui, &term, Code::Char('3'), ALT);
+  assert_eq!((ui.tab, ui.mode), (Tab::Memory, Mode::Normal));
+  key(&mut ui, &term, Code::Char('t'), CTRL, b"\x14");
+  assert_eq!(ui.mode, Mode::Tabs);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  assert_eq!((ui.tab, ui.mode), (Tab::Agents, Mode::Normal));
+  // While a search is typed, the keys are the search's.
+  press(&mut ui, &term, Code::F(1), 0);
+  press(&mut ui, &term, Code::PageUp, 0);
+  press(&mut ui, &term, Code::Char('/'), 0);
+  assert_eq!(ui.mode, Mode::Search);
+  press(&mut ui, &term, Code::Char('3'), ALT);
+  assert_eq!((ui.tab, ui.mode), (Tab::Chat, Mode::Search));
+}
+
+#[test]
+fn the_agents_tab_by_keys() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  assert_eq!(ui.tab, Tab::Agents);
+  // j and k, Down and Up, End and Home move the selection.
+  press(&mut ui, &term, Code::Char('j'), 0);
+  let selected = |ui: &Ui| ui.panels.sheet(Tab::Agents, 80, 10).selected;
+  assert_eq!(selected(&ui), Some(1));
+  press(&mut ui, &term, Code::Char('k'), 0);
+  assert_eq!(selected(&ui), Some(0));
+  press(&mut ui, &term, Code::End, 0);
+  assert_eq!(selected(&ui), Some(1));
+  press(&mut ui, &term, Code::Up, 0);
+  press(&mut ui, &term, Code::Down, 0);
+  assert_eq!(selected(&ui), Some(1));
+  // Each action key on api, the selected helper.
+  let cases: [(char, Effect); 3] = [
+    ('w', Effect::Command("/watch api".into())),
+    ('M', Effect::Command("/merge api".into())),
+    ('d', Effect::Command("/drop api".into())),
+  ];
+  for (c, want) in cases {
+    let effects = press(&mut ui, &term, Code::Char(c), 0);
+    assert_eq!(effects, [want], "{c}");
+    assert_eq!(ui.tab, Tab::Chat, "{c} shows the chat");
+    press(&mut ui, &term, Code::Char('2'), ALT);
+  }
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(effects, [Effect::Command("/watch api".into())]);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let effects = press(&mut ui, &term, Code::Char('r'), 0);
+  assert_eq!(effects, [Effect::Type("/nick api ".into())]);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let effects = press(&mut ui, &term, Code::Char('c'), 0);
+  assert_eq!(rpc_method(&effects), Some(p::method::HELPERS_CANCEL));
+  // a answers api's question, in the line under the list.
+  press(&mut ui, &term, Code::Char('a'), 0);
+  for c in "cents".chars() {
+    press(&mut ui, &term, Code::Char(c), 0);
+  }
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("cents or euros?): cents"), "{screen}");
+  assert!(screen.contains("Enter done"), "the hints: {screen}");
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert!(matches!(
+    &effects[..],
+    [Effect::Rpc(_, m, params)]
+      if *m == p::method::HELPERS_ANSWER && params["id"] == 7
+  ));
+  // m: a message; Esc drops it, a second Esc goes to the chat.
+  press(&mut ui, &term, Code::Char('m'), 0);
+  press(&mut ui, &term, Code::Char('x'), 0);
+  press(&mut ui, &term, Code::Esc, 0);
+  assert_eq!(ui.tab, Tab::Agents);
+  assert!(ui.panels.ask.is_none());
+  press(&mut ui, &term, Code::Esc, 0);
+  assert_eq!(ui.tab, Tab::Chat);
+}
+
+#[test]
+fn shift_with_a_letter_through_the_keyboard_protocol_is_the_capital() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let mut t = super::keys::Tokenizer::default();
+  let tokens = t.feed(b"\x1b[109;2u");
+  let effects = ui.token(&term, tokens[0].clone(), Instant::now());
+  assert_eq!(effects, [Effect::Command("/merge login".into())]);
+}
+
+#[test]
+fn the_memory_tab_by_keys() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  let effects = press(&mut ui, &term, Code::Char('3'), ALT);
+  assert_eq!(rpc_method(&effects), Some(p::method::MEMORY_LAYERS));
+  ui.panels.data.layers = Some(Ok(layers()));
+  // Down, Enter: the project's facts.
+  press(&mut ui, &term, Code::Down, 0);
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert!(matches!(
+    &effects[..],
+    [Effect::Rpc(_, m, params)]
+      if *m == p::method::MEMORY_LIST && params["layer"] == "project:proj"
+  ));
+  give_facts(
+    &mut ui,
+    "project:proj",
+    vec![fact("short-answers", false), fact("call-mum", true)],
+  );
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("Memory · project proj"), "{screen}");
+  // Tab: the next layer, Shift+Tab the one before.
+  let effects = press(&mut ui, &term, Code::Tab, 0);
+  assert!(matches!(
+    &effects[..],
+    [Effect::Rpc(_, _, params)] if params["layer"] == "global"
+  ));
+  let effects = press(&mut ui, &term, Code::BackTab, SHIFT);
+  assert!(matches!(
+    &effects[..],
+    [Effect::Rpc(_, _, params)] if params["layer"] == "project:proj"
+  ));
+  give_facts(
+    &mut ui,
+    "project:proj",
+    vec![fact("short-answers", false), fact("call-mum", true)],
+  );
+  // t marks the reminder done; e changes the description; x forgets.
+  press(&mut ui, &term, Code::Char('j'), 0);
+  let effects = press(&mut ui, &term, Code::Char('t'), 0);
+  assert!(matches!(
+    &effects[..],
+    [Effect::Rpc(_, m, params)]
+      if *m == p::method::MEMORY_UPDATE && params["done"] == true
+  ));
+  press(&mut ui, &term, Code::Char('e'), 0);
+  let screen = frame(&mut ui, &term);
+  assert!(
+    screen.contains("new description of call-mum: about call-mum"),
+    "{screen}"
+  );
+  press(&mut ui, &term, Code::Esc, 0);
+  press(&mut ui, &term, Code::Char('x'), 0);
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("forget call-mum?"), "{screen}");
+  press(&mut ui, &term, Code::Char('n'), 0);
+  // Enter reads the fact, Esc goes back to the list, again to the
+  // layers (with the project selected), again to the chat.
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(rpc_method(&effects), Some(p::method::MEMORY_GET));
+  assert!(matches!(ui.panels.memory, MemView::Fact { .. }));
+  press(&mut ui, &term, Code::Esc, 0);
+  assert!(matches!(ui.panels.memory, MemView::Facts { .. }));
+  press(&mut ui, &term, Code::Esc, 0);
+  assert!(matches!(ui.panels.memory, MemView::Layers));
+  assert_eq!(ui.panels.sheet(Tab::Memory, 80, 10).selected, Some(1));
+  // / searches.
+  press(&mut ui, &term, Code::Char('/'), 0);
+  for c in "mum".chars() {
+    press(&mut ui, &term, Code::Char(c), 0);
+  }
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert!(matches!(
+    &effects[..],
+    [Effect::Rpc(_, m, params)]
+      if *m == p::method::MEMORY_RECALL && params["query"] == "mum"
+  ));
+  press(&mut ui, &term, Code::Esc, 0);
+  press(&mut ui, &term, Code::Esc, 0);
+  assert_eq!(ui.tab, Tab::Chat);
+}
+
+#[test]
+fn the_other_tabs_by_keys() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  with_data(&mut ui);
+  // Workspaces: M asks before it merges, w watches a live one.
+  press(&mut ui, &term, Code::Char('4'), ALT);
+  let list: p::WorkspaceList = serde_json::from_value(json!({
+    "workspaces": [{
+      "name": "proj-login", "short_name": "login", "state": "running",
+      "task": "review", "branch": "chook/login", "live": true,
+      "created": "2026-11-30T10:00:00Z", "repos": [], "files_changed": 2
+    }]
+  }))
+  .unwrap();
+  ui.panels.data.workspaces = Some(Ok(list));
+  press(&mut ui, &term, Code::Char('M'), 0);
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("merge login (2 files)"), "{screen}");
+  let effects = press(&mut ui, &term, Code::Char('y'), 0);
+  assert_eq!(rpc_method(&effects), Some(p::method::WORKSPACES_MERGE));
+  let effects = press(&mut ui, &term, Code::Char('w'), 0);
+  assert_eq!(effects, [Effect::Command("/watch login".into())]);
+  // Tasks: Enter watches the helper on the step.
+  press(&mut ui, &term, Code::Char('5'), ALT);
+  press(&mut ui, &term, Code::Down, 0);
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(effects, [Effect::Command("/watch login".into())]);
+  // Board: Enter reads, k keeps (after asking), Esc back.
+  press(&mut ui, &term, Code::Char('6'), ALT);
+  let board: p::BoardList = serde_json::from_value(json!({
+    "entries": [{"id": 3, "author": "api", "kind": "decision",
+                 "text": "prices in cents", "at": 0}]
+  }))
+  .unwrap();
+  ui.panels.data.board = Some(Ok(board));
+  press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(ui.panels.open_board, Some(3));
+  press(&mut ui, &term, Code::Char('k'), 0);
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(rpc_method(&effects), Some(p::method::BOARD_PROMOTE));
+  press(&mut ui, &term, Code::Esc, 0);
+  assert_eq!((ui.tab, ui.panels.open_board), (Tab::Board, None));
+  // Files: Enter on a file asks for its diff, u undoes in the chat.
+  press(&mut ui, &term, Code::Char('7'), ALT);
+  let cps: p::CheckpointList = serde_json::from_value(json!({
+    "turns": [{"turn": 1, "number": 1, "question": "fix it",
+               "files": [{"path": "src/a.rs", "change": "modified"}]}]
+  }))
+  .unwrap();
+  ui.panels.data.checkpoints = Some(Ok(cps));
+  press(&mut ui, &term, Code::Char('j'), 0);
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(effects, [Effect::Diff("src/a.rs".into())]);
+  let effects = press(&mut ui, &term, Code::Char('u'), 0);
+  assert_eq!(effects, [Effect::Command("/undo".into())]);
+  assert_eq!(ui.tab, Tab::Chat);
+}
+
+#[test]
+fn the_side_pane_opens_takes_the_focus_and_gives_it_back() {
+  let (mut ui, term) = setup(120, 32, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('s'), ALT);
+  assert!(ui.prefs.side && ui.layout().side.is_some());
+  assert_eq!(ui.focus, Focus::Main);
+  // Alt+W: into it. The chat's cursor goes, a row is marked.
+  press(&mut ui, &term, Code::Char('w'), ALT);
+  assert_eq!(ui.focus, Focus::Side);
+  let (_, cursor) = ui.render(&term, Instant::now());
+  assert!(cursor.is_none());
+  // Down to the helper api, Enter watches it.
+  press(&mut ui, &term, Code::Down, 0);
+  press(&mut ui, &term, Code::Char('j'), 0);
+  let (grid, _) = ui.render(&term, Instant::now());
+  let screen = grid.plain();
+  assert!(screen.contains("Enter watch"), "the hints: {screen}");
+  // The row of api is marked (reversed without colours), in the side
+  // pane only.
+  let side_x = ui.layout().side_inner.unwrap().x;
+  let y = (0..32)
+    .find(|&y| grid.text_of(y, side_x, 120).contains("api"))
+    .expect("api in the side pane");
+  let reversed =
+    |x: usize| grid.get(x, y).unwrap().style.flags & super::grid::REVERSE != 0;
+  assert!(reversed(side_x) && reversed(119) && !reversed(2));
+  let effects = press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!(effects, [Effect::Command("/watch api".into())]);
+  assert_eq!(ui.focus, Focus::Main);
+  // A heading opens its tab.
+  press(&mut ui, &term, Code::Char('w'), ALT);
+  press(&mut ui, &term, Code::End, 0);
+  press(&mut ui, &term, Code::Enter, 0);
+  assert_eq!((ui.tab, ui.focus), (Tab::Memory, Focus::Main));
+  // Right from a tab's list goes into it, Esc (or Left) back.
+  press(&mut ui, &term, Code::Right, 0);
+  assert_eq!(ui.focus, Focus::Side);
+  press(&mut ui, &term, Code::Esc, 0);
+  assert_eq!((ui.tab, ui.focus), (Tab::Memory, Focus::Main));
+  // Typing in the side pane goes to the chat's box.
+  press(&mut ui, &term, Code::Char('w'), ALT);
+  let effects = press(&mut ui, &term, Code::Char('h'), 0);
+  assert_eq!(effects, [Effect::Forward(b"h".to_vec())]);
+  assert_eq!((ui.tab, ui.focus), (Tab::Chat, Focus::Main));
+  // Alt+S closes it, with the focus.
+  press(&mut ui, &term, Code::Char('w'), ALT);
+  press(&mut ui, &term, Code::Char('s'), ALT);
+  assert!(!ui.prefs.side);
+  assert_eq!(ui.focus, Focus::Main);
+}
+
+#[test]
+fn a_narrow_window_says_why_there_is_no_side_pane() {
+  let (mut ui, term) = setup(70, 24, Prefs::default());
+  press(&mut ui, &term, Code::Char('w'), ALT);
+  assert_eq!(ui.focus, Focus::Main);
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("needs a window of 80 columns"), "{screen}");
+}
+
+#[test]
+fn the_current_tab_and_the_selection_are_marked() {
+  let (mut ui, term) = setup(100, 30, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let (grid, _) = ui.render(&term, Instant::now());
+  let screen = grid.plain();
+  let (x, _) = find(&screen, "Agents");
+  let style = grid.get(x, 0).unwrap().style;
+  assert!(style.flags & UNDERLINE != 0 && style.flags & BOLD != 0);
+  let (cx, _) = find(&screen, "Chat");
+  assert_eq!(grid.get(cx, 0).unwrap().style.flags & UNDERLINE, 0);
+  // Without colours the selected row is reversed, all the way across.
+  let (_, y) = find(&screen, "login ");
+  let row = grid.row(y);
+  assert!(
+    row
+      .iter()
+      .all(|c| c.style.flags & super::grid::REVERSE != 0)
+  );
+}
+
+#[test]
+fn a_tabs_keys_go_under_its_list_when_the_hint_bar_has_no_room() {
+  // Wide enough: the keys are in the hint bar only.
+  let (mut ui, term) = setup(100, 24, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let screen = frame(&mut ui, &term);
+  assert_eq!(screen.matches("c cancel").count(), 1, "{screen}");
+  assert_eq!(find(&screen, "c cancel").1, 23);
+  // Narrow: those the hint bar has no room for are under the list, each
+  // key once.
+  let (mut ui, term) = setup(60, 16, Prefs::default());
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let screen = frame(&mut ui, &term);
+  snapshot("agents-60x16", &screen);
+  for k in ["w watch", "m message", "c cancel", "M merge", "r rename"] {
+    assert_eq!(screen.matches(k).count(), 1, "{k}: {screen}");
+  }
+  // Without the hint bar too.
+  let (mut ui, term) = setup(
+    100,
+    24,
+    Prefs {
+      hints: false,
+      ..Prefs::default()
+    },
+  );
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let screen = frame(&mut ui, &term);
+  assert!(screen.contains("r rename"), "{screen}");
+}
+
+#[test]
+fn snapshot_memory_facts_with_the_side_pane_focused_90x24() {
+  let (mut ui, term) = setup(
+    90,
+    24,
+    Prefs {
+      side: true,
+      ..Prefs::default()
+    },
+  );
+  with_data(&mut ui);
+  press(&mut ui, &term, Code::Char('3'), ALT);
+  ui.panels.data.layers = Some(Ok(layers()));
+  press(&mut ui, &term, Code::Char('j'), 0);
+  press(&mut ui, &term, Code::Enter, 0);
+  give_facts(
+    &mut ui,
+    "project:proj",
+    vec![fact("short-answers", false), fact("call-mum", true)],
+  );
+  snapshot("memory-facts-90x24", &frame(&mut ui, &term));
+  press(&mut ui, &term, Code::Char('w'), ALT);
+  press(&mut ui, &term, Code::Down, 0);
+  snapshot("side-focus-90x24", &frame(&mut ui, &term));
 }

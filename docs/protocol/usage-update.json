@@ -1,0 +1,217 @@
+{
+  "$defs": {
+    "Budget": {
+      "description": "Spend and limit of the key, when the provider reports them.",
+      "properties": {
+        "max": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spend": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ContextStatus": {
+      "description": "How full the model's context window is, for the status line's meter.",
+      "properties": {
+        "auto_compact": {
+          "description": "Compaction starts by itself at `threshold` of the window.",
+          "type": "boolean"
+        },
+        "compactions": {
+          "default": 0,
+          "description": "How often this conversation was compacted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reported": {
+          "default": false,
+          "description": "`used` rests on a count from the provider (false: chook's estimate\nalone, before the first answer).",
+          "type": "boolean"
+        },
+        "threshold": {
+          "format": "double",
+          "type": "number"
+        },
+        "used": {
+          "description": "Tokens the next request takes: the provider's count of the last\nrequest, scaled for what came since.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window": {
+          "default": null,
+          "description": "The model's window in tokens; none when chook does not know it\n(`[models.\"name\"] context = N` tells it).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "used",
+        "auto_compact",
+        "threshold"
+      ],
+      "type": "object"
+    },
+    "Usage": {
+      "description": "Tokens, cost and time of a turn (all of its requests together).",
+      "properties": {
+        "attachment_tokens": {
+          "description": "Of the prompt tokens, about how many the attachments (images, PDFs,\nfiles) of the conversation took: chook's estimate, the provider\ncounts them in `prompt_tokens`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_read": {
+          "default": null,
+          "description": "Prompt tokens that came from the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write": {
+          "default": null,
+          "description": "Prompt tokens added to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completion_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "default": null,
+          "description": "Dollars, when the provider says.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "UsageSource": {
+      "description": "What a request reported by `usage_updated` was for.",
+      "oneOf": [
+        {
+          "const": "answer",
+          "description": "The model's answer: a request of the turn (one per round of tool\ncalls).",
+          "type": "string"
+        },
+        {
+          "const": "compaction",
+          "description": "A summary of the older part of the conversation (compaction).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Tokens and cost after one request to the model ended, as the\nprovider reported them (`usage_updated`). Nothing is estimated: a\nrequest counts once its answer is complete.",
+  "properties": {
+    "budget": {
+      "$ref": "#/$defs/Budget",
+      "default": {
+        "max": null,
+        "spend": null
+      },
+      "description": "Spend and limit of the key, this turn so far included, when the\nprovider reports them."
+    },
+    "context": {
+      "$ref": "#/$defs/ContextStatus",
+      "description": "How full the context window is now."
+    },
+    "helpers_cost": {
+      "description": "As in [`Status::helpers_cost`].",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "request": {
+      "$ref": "#/$defs/Usage",
+      "description": "That request alone."
+    },
+    "session_cost": {
+      "default": null,
+      "description": "As in [`Status::session_cost`], this request included.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "source": {
+      "$ref": "#/$defs/UsageSource"
+    },
+    "turn": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Usage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The running turn so far: its answer requests together, as\n`turn_finished` reports them at its end; none outside a turn (a\n`/compact`)."
+    }
+  },
+  "required": [
+    "source",
+    "request",
+    "context"
+  ],
+  "title": "UsageUpdate",
+  "type": "object"
+}

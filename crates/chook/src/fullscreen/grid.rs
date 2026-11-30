@@ -213,16 +213,6 @@ impl Rect {
   pub fn right(&self) -> usize {
     self.x + self.w
   }
-
-  /// The inside of a frame around this rectangle.
-  pub fn inner(&self) -> Rect {
-    Rect {
-      x: self.x + 1,
-      y: self.y + 1,
-      w: self.w.saturating_sub(2),
-      h: self.h.saturating_sub(2),
-    }
-  }
 }
 
 /// A frame of the whole screen.
@@ -524,10 +514,10 @@ mod tests {
   }
 
   #[test]
-  fn rects_know_their_inside() {
+  fn rects_know_what_they_contain() {
     let r = Rect::new(2, 3, 10, 5);
     assert!(r.contains(2, 3) && r.contains(11, 7));
     assert!(!r.contains(12, 3) && !r.contains(2, 8));
-    assert_eq!(r.inner(), Rect::new(3, 4, 8, 3));
+    assert_eq!((r.right(), r.bottom()), (12, 8));
   }
 }

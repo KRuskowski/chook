@@ -204,12 +204,18 @@ pub struct Totals {
 
 impl Totals {
   fn add(&mut self, u: &Usage) {
+    self.add_tokens(u);
+    self.ms += u.elapsed_ms;
+  }
+
+  /// Tokens and dollars of `u`, not its time (a running turn's time is
+  /// counted by the clock).
+  fn add_tokens(&mut self, u: &Usage) {
     self.tokens_in += u.prompt_tokens.unwrap_or(0);
     self.tokens_out += u.completion_tokens.unwrap_or(0);
     if let Some(c) = u.cost {
       self.cost = Some(self.cost.unwrap_or(0.0) + c);
     }
-    self.ms += u.elapsed_ms;
   }
 
   /// Tokens in and out together.
@@ -236,6 +242,8 @@ pub struct Transcript {
   /// A turn is running: from the user's message (or the first request)
   /// to `turn_finished`.
   pub busy: bool,
+  /// What its finished turns took; `totals` adds the running one.
+  finished: Totals,
   /// The question of a turn that brought nothing back, for the composer.
   pub returned: Option<String>,
   /// What the finished turns took.
@@ -851,6 +859,7 @@ impl Transcript {
         self.current = None;
         self.busy = false;
         self.totals = Totals::default();
+        self.finished = Totals::default();
         self.push(Entry::Session {
           title: title.clone(),
           resumed: *resumed,
@@ -1211,6 +1220,14 @@ impl Transcript {
           });
         }
       }
+      // The running turn so far: tokens and cost after each request.
+      Event::UsageUpdated(u) => {
+        if let Some(turn) = &u.turn {
+          self.totals = self.finished;
+          self.totals.add_tokens(turn);
+        }
+        return false;
+      }
       Event::StatusChanged(_)
       | Event::HelperUpdate { .. }
       | Event::Helper { .. }
@@ -1239,7 +1256,8 @@ impl Transcript {
     self.finish_request();
     self.drop_compacting();
     self.busy = false;
-    self.totals.add(&s.usage);
+    self.finished.add(&s.usage);
+    self.totals = self.finished;
     // Lines of work that never got a final form.
     self.remove_where(|e| {
       matches!(

@@ -1303,6 +1303,20 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/UsageUpdate",
+          "description": "A request to the model ended and its tokens are counted: after\neach round of the turn and each summary of a compaction. The status\nsays the same from then on.",
+          "properties": {
+            "type": {
+              "const": "usage_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "$ref": "#/$defs/Status",
           "description": "Model, effort, mode, budget, cost or helpers changed.",
           "properties": {
@@ -2825,6 +2839,14 @@
           },
           "type": "array"
         },
+        "helpers_cost": {
+          "description": "What the session's helpers cost so far, on top of `session_cost`\n(the session's total is the two together), when their provider\nsays; none without helpers.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "last": {
           "anyOf": [
             {
@@ -2899,6 +2921,17 @@
         "tools": {
           "description": "The session has file tools at all (false after `--chat`).",
           "type": "boolean"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The running turn so far: tokens, cost and time of its requests\ntogether, after each of them; none between turns."
         }
       },
       "required": [
@@ -3149,6 +3182,80 @@
       },
       "required": [
         "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "UsageSource": {
+      "description": "What a request reported by `usage_updated` was for.",
+      "oneOf": [
+        {
+          "const": "answer",
+          "description": "The model's answer: a request of the turn (one per round of tool\ncalls).",
+          "type": "string"
+        },
+        {
+          "const": "compaction",
+          "description": "A summary of the older part of the conversation (compaction).",
+          "type": "string"
+        }
+      ]
+    },
+    "UsageUpdate": {
+      "description": "Tokens and cost after one request to the model ended, as the\nprovider reported them (`usage_updated`). Nothing is estimated: a\nrequest counts once its answer is complete.",
+      "properties": {
+        "budget": {
+          "$ref": "#/$defs/Budget",
+          "default": {
+            "max": null,
+            "spend": null
+          },
+          "description": "Spend and limit of the key, this turn so far included, when the\nprovider reports them."
+        },
+        "context": {
+          "$ref": "#/$defs/ContextStatus",
+          "description": "How full the context window is now."
+        },
+        "helpers_cost": {
+          "description": "As in [`Status::helpers_cost`].",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "request": {
+          "$ref": "#/$defs/Usage",
+          "description": "That request alone."
+        },
+        "session_cost": {
+          "default": null,
+          "description": "As in [`Status::session_cost`], this request included.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/UsageSource"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The running turn so far: its answer requests together, as\n`turn_finished` reports them at its end; none outside a turn (a\n`/compact`)."
+        }
+      },
+      "required": [
+        "source",
+        "request",
+        "context"
       ],
       "type": "object"
     },
