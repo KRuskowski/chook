@@ -157,6 +157,7 @@ impl Model {
   pub(super) fn rewound(&mut self, r: &Rewound) {
     if r.conversation {
       self.main.clear_messages();
+      self.mark_history_asked();
       self.request(method::SESSION_HISTORY, Value::Null, Pending::History);
     } else {
       self.refresh_changes();

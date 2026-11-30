@@ -118,6 +118,8 @@ pub enum Entry {
     title: String,
     summary: String,
     diff: String,
+    /// A long diff is shown whole, not only its first lines.
+    expanded: bool,
   },
   /// An approval request and, once answered, the answer.
   Approval {
@@ -151,6 +153,11 @@ pub enum Entry {
   },
   /// A compaction runs (until it is done or the turn ends).
   Compacting,
+  /// The messages of a resumed conversation are on their way
+  /// (`session/history`).
+  Loading {
+    messages: u64,
+  },
   /// Automatic recall sent passages of these earlier messages with the
   /// question before.
   Recalled {
@@ -343,6 +350,45 @@ impl Transcript {
     })
   }
 
+  /// The messages of a resumed conversation are on their way, or could
+  /// not be had (which the transcript says, rather than the start page).
+  pub fn loading(&self) -> bool {
+    self.items.iter().any(|i| {
+      matches!(
+        i.entry,
+        Entry::Loading { .. }
+          | Entry::Note {
+            kind: NoticeKind::Error,
+            ..
+          }
+      )
+    })
+  }
+
+  /// Shows that the messages of a resumed conversation are on their way.
+  pub fn start_loading(&mut self, messages: u64) {
+    self.push(Entry::Loading { messages });
+  }
+
+  /// The messages could not be had: says why, where they would be.
+  pub fn loading_failed(&mut self, why: &str) {
+    let Some(i) = self
+      .items
+      .iter()
+      .position(|i| matches!(i.entry, Entry::Loading { .. }))
+    else {
+      return;
+    };
+    let id = self.items[i].id;
+    let text = format!("The conversation's messages could not be shown: {why}");
+    self.update(id, |e| {
+      *e = Entry::Note {
+        kind: NoticeKind::Error,
+        text,
+      }
+    });
+  }
+
   /// True when the user has asked something in this conversation.
   pub fn has_messages(&self) -> bool {
     self
@@ -441,6 +487,15 @@ impl Transcript {
   pub fn toggle_command(&mut self, id: u64) {
     self.update(id, |e| {
       if let Entry::Command { expanded, .. } = e {
+        *expanded = !*expanded;
+      }
+    });
+  }
+
+  /// Folds or unfolds the diff of the change entry `id`.
+  pub fn toggle_change(&mut self, id: u64) {
+    self.update(id, |e| {
+      if let Entry::Change { expanded, .. } = e {
         *expanded = !*expanded;
       }
     });
@@ -592,6 +647,7 @@ impl Transcript {
     messages: &[HistoryMessage],
     compactions: &[HistoryCompaction],
   ) {
+    self.remove_where(|e| matches!(e, Entry::Loading { .. }));
     let mut entries = Vec::new();
     let mut lines: Vec<(String, usize)> = Vec::new();
     let mut seen: Vec<u64> = Vec::new();
@@ -685,11 +741,7 @@ impl Transcript {
       });
     }
     // After the start of the conversation, before anything newer.
-    let at = self
-      .items
-      .iter()
-      .position(|i| matches!(i.entry, Entry::Session { .. }))
-      .map_or(0, |i| i + 1);
+    let at = self.session_start();
     let mut new = Vec::new();
     for entry in entries {
       let id = self.tick();
@@ -724,13 +776,44 @@ impl Transcript {
   /// Drops everything after the start of the conversation, before the
   /// history is loaded again (after a rewind of the conversation).
   pub fn clear_messages(&mut self) {
-    let keep = self
-      .items
-      .iter()
-      .position(|i| matches!(i.entry, Entry::Session { .. }))
-      .map_or(0, |i| i + 1);
+    let keep = self.session_start();
     self.items.truncate(keep);
     self.current = None;
+  }
+
+  /// Where the current conversation's messages start: after its banner
+  /// (the last one, see [`Transcript::start_below`]).
+  fn session_start(&self) -> usize {
+    self
+      .items
+      .iter()
+      .rposition(|i| matches!(i.entry, Entry::Session { .. }))
+      .map_or(0, |i| i + 1)
+  }
+
+  /// A conversation the window did not ask for started: unlike
+  /// [`Transcript::apply`], which starts over, what is on show stays,
+  /// and the new conversation follows under its own banner.
+  pub fn start_below(&mut self, event: &Event) {
+    let Event::SessionStarted {
+      title,
+      resumed,
+      messages,
+      notes,
+      ..
+    } = event
+    else {
+      return;
+    };
+    self.finish_request();
+    self.current = None;
+    self.busy = false;
+    self.push(Entry::Session {
+      title: title.clone(),
+      resumed: *resumed,
+      messages: *messages,
+      notes: notes.clone(),
+    });
   }
 
   /// Adds an approval request to the transcript.
@@ -944,6 +1027,7 @@ impl Transcript {
           title: title.clone(),
           summary: summary.clone(),
           diff: diff.clone(),
+          expanded: false,
         });
       }
       Event::CommandStarted {
@@ -1179,6 +1263,7 @@ mod tests {
         Entry::Tool { .. } => "tool",
         Entry::Command { .. } => "command",
         Entry::Change { .. } => "change",
+        Entry::Loading { .. } => "loading",
         Entry::Approval { .. } => "approval",
         Entry::Turn { .. } => "turn",
         Entry::Error { .. } => "error",
