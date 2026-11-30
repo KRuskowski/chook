@@ -45,6 +45,7 @@ pub mod proto;
 pub mod providers;
 pub mod registry;
 pub mod relaunch;
+pub mod retrieval;
 pub mod run;
 pub mod sandbox;
 pub mod scratch;

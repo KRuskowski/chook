@@ -147,6 +147,8 @@ struct Shared {
   instructions: Option<Arc<crate::instruction_files::Editor>>,
   /// Large files indexed for search, with the file tools.
   documents: Option<Arc<crate::documents::Documents>>,
+  /// Earlier conversations, with the memory and `[context] history`.
+  history: Option<Arc<ctx::history::History>>,
   /// The provider reads PDFs (the Claude API), so short ones go as they
   /// are.
   native_pdf: AtomicBool,
@@ -214,6 +216,7 @@ impl Engine {
       }
       _ => None,
     };
+    let history = open_history(&session, store.as_ref());
     let shared = Arc::new(Shared {
       sink: shared_sink.clone(),
       interrupt: Arc::clone(&interrupt),
@@ -229,6 +232,7 @@ impl Engine {
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
       instructions: session.agent.as_ref().and_then(|a| a.instructions.clone()),
       documents: session.agent.as_ref().and_then(|a| a.documents.clone()),
+      history,
       native_pdf: AtomicBool::new(false),
       indexing: AtomicBool::new(false),
       team: session.agent.as_ref().and_then(|a| a.team.clone()),
@@ -263,6 +267,7 @@ impl Engine {
       reported: None,
       archive: None,
       archive_warned: false,
+      history_warned: false,
       compacted_at: None,
       checkpoints,
       pending_context: None,
@@ -286,6 +291,7 @@ impl Engine {
     }
     st.publish_status();
     st.note_session();
+    st.start_history();
     let task = tokio::spawn(async move {
       st.session_start_hooks("start");
       while let Some(job) = rx.recv().await {
@@ -607,6 +613,74 @@ impl Engine {
   ) -> impl Future<Output = Result<SessionList>> + Send + 'static {
     let f = self.call_sync(|st| st.list_sessions());
     async move { f.await? }
+  }
+
+  /// Deletes the saved conversation `id` (not the current one) with its
+  /// archive, documents and history passages (`session/delete`).
+  pub fn delete_session(
+    &self,
+    id: String,
+  ) -> impl Future<Output = Result<p::SessionDeleted>> + Send + 'static {
+    let f = self.call_sync(move |st| st.delete_session(&id));
+    async move { f.await? }
+  }
+
+  /// Searches the text of earlier conversations (`history/search`,
+  /// `/history search`). Never waits for a turn.
+  pub fn history_search(
+    &self,
+    params: p::HistorySearchParams,
+  ) -> Result<p::HistorySearchResult> {
+    let Some(h) = &self.shared.history else {
+      return Ok(p::HistorySearchResult {
+        enabled: false,
+        mode: "off".into(),
+        ..p::HistorySearchResult::default()
+      });
+    };
+    let limit = params.limit.unwrap_or(10).clamp(1, 50) as usize;
+    let hits = if params.query.trim().is_empty() {
+      Vec::new()
+    } else {
+      h.search(&params.query, limit, None)?
+    };
+    let words = crate::retrieval::words::stemmed::words(&params.query);
+    Ok(p::HistorySearchResult {
+      enabled: true,
+      mode: h.mode().name().to_string(),
+      meaning: h.meaning(),
+      hits: hits
+        .into_iter()
+        .map(|x| {
+          let searchable = format!(
+            "{}\n{}",
+            x.passage.call.as_deref().unwrap_or(""),
+            x.passage.text
+          );
+          p::HistoryHit {
+            words: crate::retrieval::words::stemmed::matched(
+              &words,
+              &searchable,
+            ),
+            meaning: x
+              .passage
+              .similarity
+              .is_some_and(|s| s >= ctx::tools::MIN_SIMILARITY),
+            conversation: x.conversation,
+            title: x.title,
+            created: x.created.to_rfc3339(),
+            project: x.project,
+            message: x.passage.message as u64,
+            role: x.passage.role,
+            call: x.passage.call,
+            first_line: x.passage.lines.0 as u64,
+            last_line: x.passage.lines.1 as u64,
+            text: x.passage.text,
+            score: x.passage.score,
+          }
+        })
+        .collect(),
+    })
   }
 
   /// The messages of the current conversation.
@@ -2125,6 +2199,8 @@ struct State {
   archive: Option<(String, Arc<Archive>)>,
   /// The archive could not be opened (said once).
   archive_warned: bool,
+  /// The conversation could not be put into the history (said once).
+  history_warned: bool,
   /// Messages at the last automatic compaction: none again until the
   /// conversation grew.
   compacted_at: Option<usize>,
@@ -2314,10 +2390,13 @@ impl State {
   fn tools_now(&self) -> Option<serde_json::Value> {
     let agent = self.session.agent.as_ref()?;
     let mut tools = agent.tools()?;
-    if !self.conv.compactions.is_empty()
-      && let serde_json::Value::Array(list) = &mut tools
-    {
-      list.extend(ctx::tools::definitions());
+    let compacted = !self.conv.compactions.is_empty();
+    if let serde_json::Value::Array(list) = &mut tools {
+      if self.shared.history.is_some() {
+        list.extend(ctx::tools::history_definitions(compacted));
+      } else if compacted {
+        list.extend(ctx::tools::definitions());
+      }
     }
     // The provider's own web search (see crate::web::native).
     if self.session.provider.protocol == config::Protocol::Anthropic
@@ -2456,6 +2535,7 @@ impl State {
     }
     self.reported = None;
     self.save();
+    self.history_index(false);
     let done = crate::proto::compacted(&o);
     self.shared.sink.emit(Event::ContextCompacted(done.clone()));
     if let Some(note) = &o.note {
@@ -2516,11 +2596,64 @@ impl State {
   /// Passages of the archive for a new question (automatic recall).
   fn recall_for(&mut self, question: &str) -> Option<crate::store::Recall> {
     let s = ctx::settings();
-    if !s.auto_recall || self.conv.compaction().is_none() {
+    if !s.auto_recall {
       return None;
     }
-    let archive = self.open_archive()?;
-    ctx::tools::recall(question, &self.conv, &archive, &s)
+    let from_archive = match self.conv.compaction() {
+      Some(_) => self
+        .open_archive()
+        .and_then(|a| ctx::tools::recall(question, &self.conv, &a, &s)),
+      None => None,
+    };
+    let from_history = match &self.shared.history {
+      Some(h) if s.history_recall => {
+        let used = from_archive.as_ref().map_or(0, |r| r.passages);
+        let tokens = from_archive
+          .as_ref()
+          .map_or(0, |r| ctx::estimate_text(&r.text));
+        ctx::tools::recall_history(
+          question,
+          &self.conv,
+          h,
+          s.recall_passages.saturating_sub(used),
+          s.recall_budget.saturating_sub(tokens),
+        )
+      }
+      _ => None,
+    };
+    ctx::tools::merge(from_archive, from_history)
+  }
+
+  /// The earlier conversations a recall took passages from, for the
+  /// event.
+  fn recalled_conversations(
+    &self,
+    r: &crate::store::Recall,
+  ) -> Vec<p::RecalledConversation> {
+    let Some(h) = &self.shared.history else {
+      return Vec::new();
+    };
+    let known = h.conversations();
+    let mut out: Vec<p::RecalledConversation> = Vec::new();
+    for at in &r.history {
+      let Some((id, n)) = at.rsplit_once('#') else {
+        continue;
+      };
+      let n = n.parse().unwrap_or(0);
+      match out.iter_mut().find(|c| c.id == id) {
+        Some(c) => c.messages.push(n),
+        None => out.push(p::RecalledConversation {
+          id: id.to_string(),
+          title: known
+            .iter()
+            .find(|(_, c)| c.id == id)
+            .map(|(_, c)| c.title.clone())
+            .unwrap_or_default(),
+          messages: vec![n],
+        }),
+      }
+    }
+    out
   }
 
   /// `/context`: what fills the window, part by part.
@@ -2591,6 +2724,13 @@ impl State {
       threshold: s.threshold,
       auto_recall: s.auto_recall,
       compact_model: s.compact_model,
+      history: self
+        .shared
+        .history
+        .as_ref()
+        .map_or("off", |h| h.mode().name())
+        .to_string(),
+      history_recall: self.shared.history.is_some() && s.history_recall,
     }
   }
 
@@ -3083,6 +3223,7 @@ impl State {
       };
       let conv = &mut self.conv;
       let shared = &self.shared;
+      let history = self.shared.history.clone();
       let ran = match self
         .session
         .agent
@@ -3103,6 +3244,7 @@ impl State {
               &call.arguments,
               conv,
               archive.as_deref(),
+              history.as_deref(),
             ))
           })
         }),
@@ -3307,6 +3449,7 @@ impl State {
       self.shared.sink.emit(Event::ContextRecalled {
         passages: recall.passages as u32,
         messages: recall.messages.iter().map(|&n| n as u64).collect(),
+        conversations: self.recalled_conversations(&recall),
       });
       if let Some(last) = self.conv.messages.last_mut() {
         last.recalled = Some(recall);
@@ -3691,6 +3834,7 @@ impl State {
   }
 
   fn new_conversation(&mut self) -> SessionInfo {
+    self.history_index(true);
     if let Some(m) = &self.shared.memory {
       m.refresh();
     }
@@ -3761,6 +3905,7 @@ impl State {
     if !self.conv.messages.is_empty() {
       self.save();
     }
+    self.history_index(true);
     let mut lines = adopt(&mut self.session, &mut conv);
     self.session.fit_effort();
     lines.extend(recap(&conv, &self.session.model));
@@ -3775,6 +3920,85 @@ impl State {
     self.started(true, lines.clone());
     self.session_start_hooks("resume");
     Ok(self.info(lines))
+  }
+
+  /// Puts the conversation into the history: what compactions archived
+  /// (at once after one), or, when it `ends`, all of it (see
+  /// [`ctx::history::Turns`]). Never fails the session: a problem is
+  /// said once (and caught up with at the next start).
+  fn history_index(&mut self, ends: bool) {
+    let Some(h) = self.shared.history.clone() else {
+      return;
+    };
+    if self.conv.id.is_none() || self.conv.messages.is_empty() {
+      return;
+    }
+    let r = if ends {
+      h.index_ended(&self.conv)
+    } else {
+      h.index(&self.conv, &ctx::history::archived(&self.conv), false)
+    };
+    if let Err(e) = r {
+      crate::trace::event(|| format!("history: {e:#}"));
+      if !self.history_warned {
+        self.history_warned = true;
+        self.notice(
+          NoticeKind::Warning,
+          format!(
+            "this conversation could not be put into the conversation \
+             history, so later conversations cannot search it yet: {e:#}"
+          ),
+        );
+      }
+    }
+  }
+
+  /// Starts the thread that brings the history up to date: conversations
+  /// of this project saved before (or while another process kept them),
+  /// passages of deleted conversations, vectors once the model is there.
+  fn start_history(&self) {
+    let Some(h) = self.shared.history.clone() else {
+      return;
+    };
+    let Some(store) = &self.store else {
+      return;
+    };
+    let data = store.root().to_path_buf();
+    let root = self.conv.root.clone();
+    let current = self.conv.id.clone();
+    let _ = std::thread::Builder::new()
+      .name("chook-history".into())
+      .spawn(move || {
+        let keep = |id: &str| Some(id) == current.as_deref();
+        ctx::history::sweep(&data, &keep);
+        if let Some(root) = root {
+          h.catch_up(&root, current.as_deref(), HISTORY_CATCH_UP);
+        }
+        let _ = h.fill_vectors();
+      });
+  }
+
+  /// Deletes the saved conversation `id` with all that belongs to it;
+  /// not the current one.
+  fn delete_session(&mut self, id: &str) -> Result<p::SessionDeleted> {
+    let Some(store) = &self.store else {
+      bail!("this system has no data folder for conversations");
+    };
+    if self.conv.id.as_deref() == Some(id) {
+      bail!(
+        "`{id}` is the conversation of this session; start or resume \
+         another one first"
+      );
+    }
+    let d = store.delete(id)?;
+    Ok(p::SessionDeleted {
+      id: id.to_string(),
+      title: d.title,
+      archive: d.archive,
+      documents: d.documents,
+      history: d.history,
+      checkpoints: d.checkpoints,
+    })
   }
 
   fn list_sessions(&self) -> Result<SessionList> {
@@ -4068,6 +4292,7 @@ impl State {
   /// Stops the helpers and the supervisor, and ends the memory's session
   /// (idempotent).
   fn stop(&mut self) {
+    self.history_index(true);
     if let Some(h) = &self.shared.helpers {
       h.stop();
     }
@@ -4084,6 +4309,47 @@ impl State {
 pub const NO_TOOLS: &str = "this chat was started without file tools \
   (--chat, or agent = false in the config); the sandbox can only be set up \
   when chook starts, so restart chook without them to use another mode";
+
+/// Conversations of this project the history catches up with at the
+/// start of a session, the newest first.
+const HISTORY_CATCH_UP: usize = 200;
+
+/// The history of earlier conversations, when `[context] history` asks
+/// for it: only for a main session with the memory on (not with
+/// `--no-memory`, not for a helper), with the local model of its
+/// documents or memory for meaning search.
+fn open_history(
+  session: &Session,
+  store: Option<&Store>,
+) -> Option<Arc<ctx::history::History>> {
+  let s = ctx::settings();
+  if s.history == ctx::history::Mode::Off || helpers::is_helper() {
+    return None;
+  }
+  let agent = session.agent.as_ref()?;
+  let memory = agent.memory.as_ref().filter(|m| m.is_on())?;
+  let root = agent.sandbox.root();
+  let project = memory.project.clone().unwrap_or_else(|| {
+    let p = crate::memory::types::ProjectRef::at(root);
+    match crate::memory::project::origin_url(root) {
+      Some(url) => p.with_remote(&url),
+      None => p,
+    }
+  });
+  let embedder = agent
+    .documents
+    .as_ref()
+    .and_then(|d| d.embedder())
+    .or_else(|| memory.local_embedder());
+  ctx::history::History::new(
+    store?.root(),
+    &project,
+    s.history,
+    s.history_turns,
+    embedder,
+  )
+  .map(Arc::new)
+}
 
 /// A new conversation for `session`, noting the folder it started in.
 fn fresh_conversation(session: &Session) -> Conversation {

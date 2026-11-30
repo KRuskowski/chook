@@ -9,6 +9,7 @@ use super::*;
 use crate::attach::from_bytes;
 use crate::memory::embed::{Embedder, QueryVector};
 use crate::memory::store::VectorModel;
+use serde_json::{Value, json};
 
 /// Paragraphs of `words` words each, numbered so every one differs.
 fn prose(paragraphs: usize, words: usize, topic: &str) -> String {
@@ -938,4 +939,236 @@ fn pages_of_one_line_that_look_alike_are_all_kept() {
     "{}",
     first.text
   );
+}
+
+/// Questions about [`HANDBOOK`], mostly in other words than it uses.
+const HANDBOOK_QUESTIONS: &[&str] = &[
+  "which folders may the model change without asking",
+  "how do I stop the model from reading secrets",
+  "what happens when a helper wants to ask me something",
+  "how are the changes of a helper merged back",
+  "how many helpers run at the same time",
+  "how does chook check that an update is genuine",
+  "what does the sandbox do on Windows",
+  "is the network blocked by the sandbox",
+  "where is the audit log kept",
+  "why was Velopack not chosen",
+  "the apt repository signing key",
+  "approve a call once or always",
+  "Landlock kernel version needed",
+  "plan mode only reads",
+  "rules in the project's config file override mine",
+  "minisign public key",
+  "Wie lange darf ein Helfer arbeiten?",
+  "nothing in here: quokka recipes for dinner",
+];
+
+/// The handbook of the golden test: three chapters of chook's docs, kept
+/// as they were so the results stay comparable.
+const HANDBOOK: &str = include_str!("../testdata/retrieval/handbook.md");
+
+/// The search results for [`HANDBOOK_QUESTIONS`], one line each: the
+/// passages (document, number, score, words, meaning) in order.
+fn handbook_results(docs: &Documents, run: &str) -> Vec<(String, Value)> {
+  let mut out = Vec::new();
+  for q in HANDBOOK_QUESTIONS {
+    let found = docs.search(q, None, 8).unwrap();
+    let hits: Vec<Value> = found
+      .hits
+      .iter()
+      .map(|h| {
+        json!([
+          h.doc.name,
+          h.passage.n(),
+          format!("{:.6}", h.score),
+          h.words,
+          h.meaning
+        ])
+      })
+      .collect();
+    out.push((
+      format!("{run}: {q}"),
+      json!({"meaning": found.meaning, "hits": hits}),
+    ));
+  }
+  out
+}
+
+/// Compares `lines` (a name and a value each) with the golden file
+/// `name` in `src/testdata/retrieval/`, one line each;
+/// `CHOOK_BLESS_RETRIEVAL=1` writes it.
+pub(crate) fn golden(name: &str, lines: &[(String, Value)]) {
+  let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("src/testdata/retrieval")
+    .join(name);
+  let text: String = lines.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+  if std::env::var_os("CHOOK_BLESS_RETRIEVAL").is_some() {
+    std::fs::write(&path, &text).unwrap();
+    return;
+  }
+  let want = std::fs::read_to_string(&path)
+    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+  if want != text {
+    let got = path.with_extension("actual");
+    std::fs::write(&got, &text).unwrap();
+    let first = want
+      .lines()
+      .zip(text.lines())
+      .position(|(a, b)| a != b)
+      .unwrap_or(want.lines().count().min(text.lines().count()));
+    panic!(
+      "search results differ from {} from line {} on (all of them are in \
+       {})",
+      path.display(),
+      first + 1,
+      got.display()
+    );
+  }
+}
+
+/// Search gives exactly the results it gave before the retrieval layer
+/// was shared with the conversation archive: by words, and by words and
+/// meaning (a model of hashed words), on a real handbook and the manual,
+/// with a kept document in a second set.
+#[test]
+fn search_results_match_the_golden_file() {
+  let data = data_dir();
+  let work = tempfile::tempdir().unwrap();
+  let docs = Documents::open(data.path(), Some(&project(work.path())));
+  save_conversation(data.path(), "c1");
+  let a = from_bytes("handbook.md", HANDBOOK.as_bytes()).unwrap();
+  docs.index("c1", &a, &|_, _, _| {}).unwrap();
+  index_manual(&docs, "c1");
+  docs.keep("manual.md", p::DocumentScope::Project).unwrap();
+  let mut lines = handbook_results(&docs, "words");
+  let model = words_model(true);
+  docs.set_embedder(model);
+  assert_eq!(docs.fill_vectors().unwrap(), 2);
+  lines.extend(handbook_results(&docs, "meaning"));
+  golden("documents-search.txt", &lines);
+}
+
+/// The document store written by chook 0.x before the retrieval layer
+/// was shared (`src/testdata/retrieval/v1-documents`): a data folder with
+/// the manual in conversation `c1` (vectors of [`words_model`]) and the
+/// handbook's first chapter kept for the project, and what search found
+/// in it then.
+const V1_DOCUMENTS: &str = "src/testdata/retrieval/v1-documents";
+const V1_QUESTIONS: &[&str] = &[
+  "oil every km",
+  "my automobile",
+  "kitten sleeps",
+  "invoices paid thirty days",
+  "which folders may the model change without asking",
+  "the audit log",
+];
+
+fn v1_results(docs: &Documents) -> Value {
+  let list: Vec<Value> = docs
+    .list()
+    .unwrap()
+    .iter()
+    .map(|l| {
+      json!({"name": l.doc.name, "scope": l.scope.label(),
+                    "vectors": l.doc.vectors})
+    })
+    .collect();
+  let found: Vec<Value> = V1_QUESTIONS
+    .iter()
+    .map(|q| {
+      let found = docs.search(q, None, 3).unwrap();
+      let hits: Vec<Value> = found
+        .hits
+        .iter()
+        .map(|h| {
+          json!({"doc": h.doc.name, "n": h.passage.n(),
+                 "score": format!("{:.9}", h.score), "words": h.words,
+                 "meaning": h.meaning})
+        })
+        .collect();
+      json!({"q": q, "meaning": found.meaning, "hits": hits})
+    })
+    .collect();
+  json!({"list": list, "found": found})
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+  std::fs::create_dir_all(to).unwrap();
+  for e in std::fs::read_dir(from).unwrap() {
+    let e = e.unwrap();
+    let target = to.join(e.file_name());
+    if e.file_type().unwrap().is_dir() {
+      copy_dir(&e.path(), &target);
+    } else {
+      std::fs::copy(e.path(), &target).unwrap();
+    }
+  }
+}
+
+/// Writes [`V1_DOCUMENTS`] (run once, with the code before the change).
+#[test]
+#[ignore = "writes the fixture"]
+fn write_v1_documents_fixture() {
+  let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(V1_DOCUMENTS);
+  let _ = std::fs::remove_dir_all(&root);
+  let data = root.join("data");
+  let docs = Documents::open(&data, Some(&project(Path::new("/nowhere"))));
+  docs.set_embedder(words_model(true));
+  save_conversation(&data, "c1");
+  save_conversation(&data, "c2");
+  let first = HANDBOOK.split("\n# Helper agents").next().unwrap();
+  let a = from_bytes("permissions.md", first.as_bytes()).unwrap();
+  docs.index("c2", &a, &|_, _, _| {}).unwrap();
+  docs
+    .keep("permissions.md", p::DocumentScope::Project)
+    .unwrap();
+  index_manual(&docs, "c1");
+  let results = v1_results(&docs);
+  std::fs::write(
+    root.join("expected.json"),
+    serde_json::to_string_pretty(&results).unwrap() + "\n",
+  )
+  .unwrap();
+}
+
+/// Document sets written before the retrieval layer was shared keep
+/// working: listed, searched with the same results, and written to.
+#[test]
+fn documents_stored_before_still_work() {
+  let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(V1_DOCUMENTS);
+  let tmp = tempfile::tempdir().unwrap();
+  copy_dir(&fixture.join("data"), tmp.path());
+  let docs = Documents::open(tmp.path(), Some(&project(Path::new("/x"))));
+  docs.set_embedder(words_model(true));
+  docs.set_conversation(Some("c1".into()));
+  let want: Value = serde_json::from_str(
+    &std::fs::read_to_string(fixture.join("expected.json")).unwrap(),
+  )
+  .unwrap();
+  assert_eq!(v1_results(&docs), want);
+  // Written to: one more document, the manual kept and forgotten.
+  index_manual_named(&docs, "c1", "other.md");
+  assert_eq!(docs.list().unwrap().len(), 3);
+  docs.forget("other.md").unwrap();
+  // The same passages (BM25 counts the deleted ones until muninn merges
+  // its segments, so scores may move a little).
+  let places = |v: &Value| -> Vec<Vec<(Value, Value)>> {
+    v["found"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|f| {
+        f["hits"]
+          .as_array()
+          .unwrap()
+          .iter()
+          .map(|h| (h["doc"].clone(), h["n"].clone()))
+          .collect()
+      })
+      .collect()
+  };
+  assert_eq!(places(&v1_results(&docs)), places(&want));
+  docs.keep("manual.md", p::DocumentScope::Global).unwrap();
+  let found = docs.search("automobile", None, 1).unwrap();
+  assert!(found.meaning && found.hits[0].passage.text.contains("car needs"));
 }

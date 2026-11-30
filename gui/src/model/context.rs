@@ -415,7 +415,16 @@ mod tests {
     assert_eq!(kinds(&m), ["user", "recalled"]);
     assert!(matches!(
       &m.main.items()[1].entry,
-      Entry::Recalled { passages: 2, messages } if messages == &[12, 40]
+      Entry::Recalled { passages: 2, messages, .. } if messages == &[12, 40]
+    ));
+    // From an earlier conversation: its title.
+    m.line(&event(json!({"type": "context_recalled", "passages": 1,
+      "messages": [], "conversations": [{"id": "c1",
+      "title": "Set up staging", "messages": [3]}]})));
+    assert!(matches!(
+      &m.main.items()[2].entry,
+      Entry::Recalled { conversations, .. }
+        if conversations == &["Set up staging".to_string()]
     ));
   }
 

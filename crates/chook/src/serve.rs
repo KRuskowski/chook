@@ -587,6 +587,12 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::SESSION_REWIND => {
       with_params!(p::RewindParams, |p| later!(engine.rewind(p)))
     }
+    method::SESSION_DELETE => with_params!(p::SessionDeleteParams, |p| {
+      later!(engine.delete_session(p.id))
+    }),
+    method::HISTORY_SEARCH => with_params!(p::HistorySearchParams, |p| {
+      off_thread(engine, move |e| e.history_search(p).map_err(failed))
+    }),
     method::TURN_SEND => with_params!(p::SendParams, |p| {
       if let Some(call) = p.command {
         return match engine.attachments_of(&p.attachments) {

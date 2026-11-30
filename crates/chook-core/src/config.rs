@@ -379,6 +379,15 @@ pub struct ContextConfig {
   /// Before each question after a compaction, look up the archive of the
   /// summarized part and add what fits the question (default true).
   pub auto_recall: Option<bool>,
+  /// Search earlier conversations: `off` (the default), `project` (this
+  /// project's) or `all` (every project's).
+  pub history: Option<crate::context::history::Mode>,
+  /// What of a conversation goes into the history: `all` (every message,
+  /// the default) or `archived` (what compactions archived).
+  pub history_turns: Option<crate::context::history::Turns>,
+  /// Automatic recall also adds what fits a question from earlier
+  /// conversations (default false; needs `history`).
+  pub history_recall: Option<bool>,
 }
 
 /// Characters of the memory index at the start of a session.
@@ -1556,6 +1565,12 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # elide_after = 4
 # auto_recall = true
 # compact_model = "claude-haiku-5-5"
+#
+# Earlier conversations, searchable from a new one (off by default; they
+# stay on this computer): history = "project" for this project's, "all"
+# for every project's; history_recall = true adds what fits each question.
+# history = "project"
+# history_recall = false
 
 # What chook keeps of the files before it changes them, for /undo and
 # /rewind (docs/agent.md): on, and at most 256 MB per conversation.

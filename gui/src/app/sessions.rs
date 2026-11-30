@@ -24,6 +24,7 @@ pub(crate) struct Parked {
   composer: String,
   reason: String,
   rename: String,
+  sessions_query: String,
   helper_name: String,
   path_input: String,
   mem_name: String,
@@ -72,6 +73,7 @@ impl Parked {
       composer: String::new(),
       reason: String::new(),
       rename: String::new(),
+      sessions_query: String::new(),
       helper_name: String::new(),
       path_input: String::new(),
       mem_name: String::new(),
@@ -146,6 +148,7 @@ impl App {
     swap(&mut self.composer, &mut p.composer);
     swap(&mut self.reason, &mut p.reason);
     swap(&mut self.rename, &mut p.rename);
+    swap(&mut self.sessions_query, &mut p.sessions_query);
     swap(&mut self.helper_name, &mut p.helper_name);
     swap(&mut self.path_input, &mut p.path_input);
     swap(&mut self.mem_name, &mut p.mem_name);

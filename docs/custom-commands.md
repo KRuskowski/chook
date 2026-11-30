@@ -57,7 +57,7 @@ A list (`a, b` or `[a, b]` or one `- a` per line) of what the answer may use; ev
 | `Bash` | `run_command` (and `command_output`, `stop_command`) |
 | `Bash(git diff:*)` | `run_command` only for command lines starting with `git diff`; with several such entries, each command of a line must fit one of them |
 
-Entries chook has no tool for (`NotebookEdit`, …) are left out with a warning. Loading a skill, searching the conversation and keeping the task list (`update_tasks`) are always allowed.
+Entries chook has no tool for (`NotebookEdit`, …) are left out with a warning. Loading a skill, searching the conversation and earlier conversations, and keeping the task list (`update_tasks`) are always allowed.
 
 ### Where they come from, and which one wins
 

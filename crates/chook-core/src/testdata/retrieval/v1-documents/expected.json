@@ -1,0 +1,216 @@
+{
+  "found": [
+    {
+      "hits": [
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 4,
+          "score": "1.000000000",
+          "words": [
+            "oil",
+            "every",
+            "km"
+          ]
+        },
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 3,
+          "score": "0.974511802",
+          "words": [
+            "oil",
+            "every",
+            "km"
+          ]
+        },
+        {
+          "doc": "permissions.md",
+          "meaning": false,
+          "n": 1,
+          "score": "0.020988066",
+          "words": [
+            "every"
+          ]
+        }
+      ],
+      "meaning": true,
+      "q": "oil every km"
+    },
+    {
+      "hits": [
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 3,
+          "score": "1.000000000",
+          "words": []
+        },
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 4,
+          "score": "1.000000000",
+          "words": []
+        }
+      ],
+      "meaning": true,
+      "q": "my automobile"
+    },
+    {
+      "hits": [
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 13,
+          "score": "1.000000000",
+          "words": [
+            "sleeps"
+          ]
+        },
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 12,
+          "score": "0.699999988",
+          "words": [
+            "sleeps"
+          ]
+        },
+        {
+          "doc": "permissions.md",
+          "meaning": true,
+          "n": 5,
+          "score": "0.000000000",
+          "words": []
+        }
+      ],
+      "meaning": true,
+      "q": "kitten sleeps"
+    },
+    {
+      "hits": [
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 31,
+          "score": "1.000000000",
+          "words": [
+            "invoices",
+            "paid",
+            "thirty",
+            "days"
+          ]
+        },
+        {
+          "doc": "manual.md",
+          "meaning": true,
+          "n": 30,
+          "score": "0.970958114",
+          "words": [
+            "invoices",
+            "paid",
+            "thirty",
+            "days"
+          ]
+        },
+        {
+          "doc": "manual.md",
+          "meaning": false,
+          "n": 13,
+          "score": "0.006004147",
+          "words": []
+        }
+      ],
+      "meaning": true,
+      "q": "invoices paid thirty days"
+    },
+    {
+      "hits": [
+        {
+          "doc": "permissions.md",
+          "meaning": true,
+          "n": 8,
+          "score": "1.000000000",
+          "words": [
+            "folders",
+            "model",
+            "change"
+          ]
+        },
+        {
+          "doc": "permissions.md",
+          "meaning": true,
+          "n": 9,
+          "score": "0.750137758",
+          "words": [
+            "folders",
+            "model",
+            "change"
+          ]
+        },
+        {
+          "doc": "permissions.md",
+          "meaning": false,
+          "n": 1,
+          "score": "0.328061940",
+          "words": [
+            "model",
+            "change",
+            "without",
+            "asking"
+          ]
+        }
+      ],
+      "meaning": true,
+      "q": "which folders may the model change without asking"
+    },
+    {
+      "hits": [
+        {
+          "doc": "permissions.md",
+          "meaning": false,
+          "n": 15,
+          "score": "1.000000000",
+          "words": [
+            "audit",
+            "log"
+          ]
+        },
+        {
+          "doc": "permissions.md",
+          "meaning": false,
+          "n": 9,
+          "score": "0.328379914",
+          "words": [
+            "audit",
+            "log"
+          ]
+        },
+        {
+          "doc": "permissions.md",
+          "meaning": false,
+          "n": 12,
+          "score": "0.157345210",
+          "words": [
+            "log"
+          ]
+        }
+      ],
+      "meaning": true,
+      "q": "the audit log"
+    }
+  ],
+  "list": [
+    {
+      "name": "manual.md",
+      "scope": "this conversation",
+      "vectors": "test:words"
+    },
+    {
+      "name": "permissions.md",
+      "scope": "project manual",
+      "vectors": "test:words"
+    }
+  ]
+}

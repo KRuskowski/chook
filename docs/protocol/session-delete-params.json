@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `session/delete` takes.",
+  "properties": {
+    "id": {
+      "description": "The conversation's id (from `session/list`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "title": "SessionDeleteParams",
+  "type": "object"
+}

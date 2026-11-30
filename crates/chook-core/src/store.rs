@@ -64,8 +64,9 @@ pub struct Entry {
   pub context: Option<String>,
 }
 
-/// Passages of the summarized part of a conversation, sent with a
-/// question (see docs/context.md, automatic recall).
+/// Passages of the summarized part of a conversation (and of earlier
+/// conversations), sent with a question (see docs/context.md, automatic
+/// recall).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Recall {
   /// The block as the model gets it.
@@ -75,6 +76,10 @@ pub struct Recall {
   /// How many passages it holds.
   #[serde(default)]
   pub passages: usize,
+  /// The passages of earlier conversations it holds, as
+  /// `<conversation>#<message>` (see [`crate::context::history`]).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub history: Vec<String>,
 }
 
 /// Why a conversation was compacted.
@@ -776,6 +781,20 @@ fn fence_for(text: &str) -> String {
   "`".repeat((longest + 1).max(3))
 }
 
+/// What [`Store::delete`] deleted besides the conversation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Deleted {
+  pub title: String,
+  /// Its archive (what compactions left out).
+  pub archive: bool,
+  /// Its documents.
+  pub documents: bool,
+  /// Its passages in the conversation history.
+  pub history: bool,
+  /// Its checkpoints (what `/undo` and `/rewind` put back).
+  pub checkpoints: bool,
+}
+
 /// Where conversations live.
 pub struct Store {
   root: PathBuf,
@@ -915,6 +934,63 @@ impl Store {
       })?;
     conv.id = Some(id.to_string());
     Ok(conv)
+  }
+
+  /// Deletes the saved conversation `id` with everything that belongs to
+  /// it: its archive, its documents, its passages in the conversation
+  /// history and its checkpoints (its task list is part of its file).
+  /// Fails when another chook process has it open.
+  pub fn delete(&self, id: &str) -> Result<Deleted> {
+    // The same check as for loading: an id, not a path.
+    let conv = self.load(id)?;
+    let archive = crate::context::archive::dir_for(&self.root, id);
+    if archive.is_dir() {
+      let open = crate::retrieval::store::open_database(
+        &archive,
+        true,
+        std::time::Duration::from_millis(200),
+      );
+      if open.is_err() {
+        anyhow::bail!(
+          "conversation `{id}` is open in another chook session; end it \
+           there first"
+        );
+      }
+    }
+    let path = self.conversations().join(format!("{id}.json"));
+    fs::remove_file(&path)
+      .with_context(|| format!("cannot delete {}", path.display()))?;
+    // `chook -c` must not bring it back.
+    if let Ok(text) = fs::read_to_string(self.last_path())
+      && let Ok(last) = serde_json::from_str::<Conversation>(&text)
+      && last.created == conv.created
+      && last.messages == conv.messages
+    {
+      let _ = fs::remove_file(self.last_path());
+    }
+    let mut out = Deleted {
+      title: conv.title(),
+      ..Deleted::default()
+    };
+    if archive.is_dir() {
+      out.archive = crate::retrieval::sweep::remove(&archive).is_ok();
+    }
+    let docs = self
+      .root
+      .join(crate::documents::store::DIR_NAME)
+      .join("conversations")
+      .join(id);
+    if docs.is_dir() {
+      out.documents = crate::retrieval::sweep::remove(&docs).is_ok();
+    }
+    out.history = crate::context::history::remove_conversation(&self.root, id)
+      .unwrap_or(false);
+    let checkpoints =
+      crate::checkpoints::Recorder::dir_for(&self.conversations(), id);
+    if checkpoints.is_dir() {
+      out.checkpoints = crate::retrieval::sweep::remove(&checkpoints).is_ok();
+    }
+    Ok(out)
   }
 
   /// The model of the latest conversation, if it was with `provider`.

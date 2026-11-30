@@ -53,7 +53,7 @@ A line says what happened: `compacted the conversation: 812k tokens → 96k toke
 
 Everything a compaction summarizes or cuts down is indexed in an archive that belongs to the conversation: a small muninn database next to the saved conversation (`<data dir>/conversations/<id>.archive/`), on this computer only. Questions and answers are indexed whole, long outputs in pieces of about 1,500 characters at line breaks, each with its message number.
 
-The archive is searched like the memory: by words (BM25) and, once the local embedding model of the memory is downloaded (`chook --memory fetch-model`, 76 MB), also by meaning, so a question in other words finds the passage too. Until then it matches words. The archive uses only that local model, never a provider's embeddings: the conversation's text stays here.
+The archive is searched like the memory: by words (BM25) and, once the local embedding model of the memory is downloaded (`chook --memory fetch-model`, 76 MB), also by meaning, so a question in other words finds the passage too. Until then it matches words. The archive uses only that local model, never a provider's embeddings: the conversation's text stays here. The archive, the [large documents](documents.md) and the conversation history below share one way of storing and searching passages; each keeps the tuning that was measured for it (for the archive: meaning weighs 0.3 against words, English word endings are ignored).
 
 Three ways back in:
 
@@ -79,7 +79,33 @@ If a request is refused because it does not fit the window (the Claude API's `pr
 
 The saved conversation keeps every message as it was, and notes where it was compacted. `/resume` and `chook -c` continue with the compacted state, so the next request is as small as the last one before. The desktop app shows the whole conversation with a divider where it was summarized: "conversation summarized here · show summary". `/save` writes the whole conversation too.
 
-Deleting a conversation's file? Delete its `.archive` folder next to it as well.
+`chook sessions rm ID` (or `/sessions rm ID` in the chat, after a question) deletes a saved conversation with everything that belongs to it: its archive, its [documents](documents.md#keeping-documents), its passages in the conversation history and its [checkpoints](agent.md#undoing-changes-checkpoints) (its task list is part of the conversation's file). `chook sessions list` (or `/sessions`) lists them. A conversation's file deleted by hand takes its archive with it too: chook removes archives without a conversation when it next starts.
+
+## Searching earlier conversations
+
+The archive is about one conversation. Switched on, the **conversation history** makes earlier conversations of the same project searchable from a new one: what you decided last week, the port you looked up yesterday, the error you fixed in another session.
+
+```toml
+[context]
+history = "project"     # "off" (the default), "project" or "all" (every project's)
+history_recall = false  # also add what fits each question from earlier conversations
+history_turns = "all"   # "all" (the default) or "archived": only what compactions summarized
+```
+
+When a conversation ends (you start or resume another one, or chook stops), its messages go into the history of its project: questions and answers whole, long outputs in pieces, as in the archive. What a compaction archives goes in at once. A conversation that changed is taken in again, message by message. When the history is switched on, the conversations saved in the project folder before (the newest 200) are taken in too, in the background. A project is recognised as for the memory and the documents: by the address of its `origin` remote, else by its folder.
+
+- **`search_history(query, limit?)`**: the model searches the earlier conversations when you refer to something discussed before. Each passage names its conversation, its date and the message: `"Set up the staging database" (2026-11-10, 2026-11-10_10-00-00) #5 · user · lines 1-1`.
+- **`read_turn(n, conversation)`**: reads message #N of that earlier conversation in full.
+- **Automatic recall** (with `history_recall = true`): before each question, the passages of earlier conversations that fit it well go in front of it as "From earlier conversations", after those of the archive and within the same budget; a line says so: `recalled 1 passage from earlier conversations ("Set up the staging database" #5)`.
+- In the terminal, `/history search WORDS` shows what the history finds; in the desktop app, the field of the conversations list (the history button in the header) searches titles and, with the history on, what was said; Enter or a click resumes the conversation.
+
+With `history = "all"` the model and the search see the conversations of every project; each still goes into the history of its own project. The current conversation is never among the results: its earlier part is what `search_conversation` is for.
+
+Privacy:
+
+- **It stays on this computer.** The history lives in `conversation-history/` in chook's data folder (`~/.local/share/chook/conversation-history/` on Linux), one small database per project, readable only by you. Search and the local model run here; the model sees only the passages it is given.
+- It is off by default, and off with `--no-memory` or `[memory] enabled = false`, in chat mode (no file tools) and for helper agents.
+- Deleting a conversation (`chook sessions rm`, `/sessions rm`, `session/delete`, or its file by hand) removes its passages from the history.
 
 ## Helpers
 
@@ -95,6 +121,9 @@ keep_turns = 2        # questions kept word for word after a summary
 elide_after = 4       # outputs and files older than this many questions may become a stub
 auto_recall = true    # add what fits a new question from the archive
 compact_model = "claude-haiku-5-5"   # a cheaper model for the summaries (same provider)
+history = "off"       # search earlier conversations: "project" or "all"
+history_recall = false   # automatic recall also from earlier conversations
+history_turns = "all"    # what goes into the history: "all" or "archived"
 ```
 
 For a model chook does not know, or to try compaction with a small window:
@@ -156,6 +185,21 @@ A really long session is compacted again and again, each new summary written fro
 - The archive itself does not get worse as it grows: after each compaction, the right message for every detail planted so far was among the first five search results (36 of 36 at the end, with 2,082 passages from eight compactions), and first for 34 of 36. That part needs no model; it is `measure_repeated_compactions` in `crates/chook-core/src/context/tests.rs`.
 - The live part is `scripts/measure/compaction-decay.py`; this run cost $0.71. It was run with chook's own config file, so automatic recall could not be switched off separately; tools without recall were measured once, in the table above (26 of 30).
 
-## Later: across conversations
+### Across conversations
 
-The archive is built so that it can grow beyond one conversation: a project-wide "conversation history" that past sessions are searched in, opt-in, would be one more archive whose passages also name their conversation, searched the same way. It is not there yet.
+Measured on five synthetic earlier conversations of 30 questions each, every one about one subject (a staging database, a flaky test, a release checklist, a billing export, a slow search page; 1,352 passages in the history), with four details planted in each: in a question, in an answer, or as a single line inside a tool output. In a new conversation each of the 20 details was asked for on its own. The test is `measure_history` in `crates/chook-core/src/context/history/tests.rs`; no model answers, it measures what search and automatic recall find.
+
+| | words (BM25) | words and meaning |
+| --- | --- | --- |
+| the right conversation first | 19 / 20 | 19 / 20 |
+| ... among the first 5 | 20 / 20 | 20 / 20 |
+| the right message first | 15 / 20 | 15 / 20 |
+| ... among the first 5 | 18 / 20 | 17 / 20 |
+| automatic recall sends it | 17 / 20 | 15 / 20 |
+| recall for 5 questions about nothing in the history | 0 / 5 | 0 / 5 |
+
+The right conversation is always among the first five; where the right message is not, another message of the same conversation is, and `read_turn` gets the model there. As in the archive, meaning adds nothing on this material and costs a little: the passages are long and full of code.
+
+### The same numbers after sharing the retrieval layer
+
+The archive and the documents used to store and search their passages each in their own way; now they share one ([documents.md](documents.md#finding-passages)). The numbers of this page did not change: `measure_long_session` and `measure_repeated_compactions` gave the same counts, passage for passage, before and after (with the local model: words 28, 29, 30 of 30 first, among 3, among 5, recall 30 of 30; words and meaning 28, 29, 29, recall 29; after eight compactions 34 first and 36 among 5 of 36). `archive_results_match_the_golden_file` checks on every build that search and automatic recall still give exactly what they gave before, and `an_archive_stored_before_still_works` that an archive written by the earlier code is searched with the same results and can be written to.

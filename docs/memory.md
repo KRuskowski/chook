@@ -7,7 +7,7 @@ chook remembers things between conversations in two ways:
 
 The memory stays on your computer: the facts are kept in chook's data folder, and finding them by meaning works with a small model that runs on your computer too (see [Finding facts by meaning](#finding-facts-by-meaning)). Facts reach your provider only as part of a conversation, like everything else the model reads.
 
-Large text files and PDFs you attach are kept apart from the memory, in a document store of their own that uses the same local model for search by meaning: see [documents.md](documents.md).
+Large text files and PDFs you attach are kept apart from the memory, in a document store of their own that uses the same local model for search by meaning: see [documents.md](documents.md). So are the archive of a long conversation and, if you switch it on, the history of earlier conversations, which the model can search from a new one: see [context.md](context.md#nothing-is-lost-the-archive) and [Searching earlier conversations](context.md#searching-earlier-conversations). Documents, archive and history store and search their passages the same way; `--no-memory` also switches the conversation history off.
 
 Both are on by default whenever chook works with your files (not in a plain `--chat`). `/memory` in the chat shows what is kept; `--no-memory` starts a session without either.
 

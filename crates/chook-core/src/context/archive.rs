@@ -10,42 +10,78 @@
 //! a hash of that message, so a passage of a message that was taken back
 //! (`/retry`) is never served.
 //!
-//! Search is hybrid, as the memory's recall: BM25 over the words (English
-//! stemming) and, when the local embedding model is there, cosine
-//! similarity of meaning, fused by muninn's weighted fusion (meaning 0.3,
-//! words 0.7).
-//! Until the model is downloaded, words only; passages get their vectors
-//! later, when it is.
+//! Search is hybrid, with the retrieval layer the documents use too
+//! ([`crate::retrieval`], tuned as
+//! [`crate::retrieval::search::CONVERSATIONS`]): BM25 over the words
+//! (English stemming) and, when the local embedding model is there,
+//! cosine similarity of meaning, fused by muninn's weighted fusion
+//! (meaning 0.3, words 0.7). Until the model is downloaded, words only;
+//! passages get their vectors later, when it is.
 //!
-//! The seam for searching across conversations later: an [`Archive`] is a
-//! directory and a set of passages with their message numbers; a
-//! project-wide history would be one more archive whose passages also
-//! name their conversation, searched with the same [`Archive::search`].
+//! The history of past conversations ([`super::history`]) keeps the same
+//! passages ([`message_passages`]) with the conversation they come from,
+//! searched the same way.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
-use muninn::{Document, Id, Query};
+use muninn::{Document, Id};
 use serde_json::{Value, json};
 
 use crate::memory::embed::Embedder;
+use crate::memory::store::VectorModel;
+use crate::retrieval::search as hybrid;
+use crate::retrieval::store::{Layout, Store};
 use crate::store::{Conversation, Entry};
+
+pub use crate::retrieval::words::stemmed::{coverage, stem, tokens, words};
 
 /// The collection of passages.
 const PASSAGES: &str = "passages";
 /// About this many characters make one passage of a long message.
 pub const PIECE_CHARS: usize = 1_500;
-/// The weight of meaning against words. Lower than the memory's 0.7:
-/// passages of a conversation are long and full of code, where words
-/// find a detail and meaning blurs it (on the synthetic session of
-/// docs/context.md, 0.3 matched words alone, 0.5 and 0.7 lost first
-/// places).
-const MEANING_WEIGHT: f32 = 0.3;
 /// Most passages one message gives (a huge output is still searchable
 /// in its first part; read_turn shows all of it).
-const MAX_PIECES: usize = 400;
+pub const MAX_PIECES: usize = 400;
+
+/// How an archive keeps its passages: `passages` with the text in
+/// `body` (English stemming and stop words: `shards` finds
+/// `SHARD_COUNT`, identifiers split at `_` anyway), `v_<model>` with the
+/// vectors.
+pub static LAYOUT: Layout = Layout {
+  text: PASSAGES,
+  schema: passages_schema,
+  fields: &[("body", None)],
+  vectors: vector_collection,
+  vector_schema,
+  vector_prefix: "v_",
+};
+
+fn passages_schema() -> muninn::Schema {
+  muninn::Schema::text(["body"])
+    .analyzer(muninn::AnalyzerConfig::english())
+    .filterable(muninn::FieldSpec::integer("n"))
+}
+
+/// `v_` and the model's key with everything but letters and digits as
+/// `_`.
+pub fn vector_collection(model: &VectorModel) -> String {
+  let key: String = model
+    .key
+    .chars()
+    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+    .collect();
+  format!("v_{key}")
+}
+
+fn vector_schema(model: &VectorModel) -> muninn::Schema {
+  muninn::Schema::vector(muninn::VectorField::flat(
+    model.dims,
+    muninn::Metric::Cosine,
+  ))
+}
 
 /// One passage of the archive.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,8 +130,7 @@ pub fn dir_for(store_root: &Path, id: &str) -> PathBuf {
 /// A conversation's archive.
 pub struct Archive {
   dir: PathBuf,
-  db: muninn::Database,
-  passages: muninn::Collection,
+  store: Store,
   embedder: Option<Arc<dyn Embedder>>,
   /// The passages that have a vector of the current model.
   vectors: Mutex<HashSet<u64>>,
@@ -195,87 +230,44 @@ pub fn pieces(text: &str) -> Vec<((usize, usize), String)> {
   out
 }
 
-/// Strips the common English plural and verb endings, so `shards`
-/// matches `shard` and `rotated` `rotate`d text (a rough stem, for
-/// telling how well a passage fits; search itself stems properly).
-pub fn stem(word: &str) -> String {
-  let n = word.chars().count();
-  for (suffix, keep) in [("ies", "y"), ("es", ""), ("s", ""), ("ing", "")] {
-    if n > suffix.len() + 3
-      && let Some(base) = word.strip_suffix(suffix)
-    {
-      return format!("{base}{keep}");
-    }
-  }
-  match word.strip_suffix("ed") {
-    Some(base) if n > 5 => base.to_string(),
-    _ => word.to_string(),
-  }
+/// One passage of a message, as the archive and the history keep it.
+pub struct Piece {
+  /// Its number among the message's passages, from 0.
+  pub piece: usize,
+  /// The lines of the message it covers, from 1.
+  pub lines: (usize, usize),
+  /// What search looks at: the call a tool output answers and the text.
+  pub body: String,
+  /// The text.
+  pub text: String,
 }
 
-/// The words of `text`, lower case and stemmed, split at everything but
-/// letters and digits (so `max_upload_mb` is three words).
-pub fn tokens(text: &str) -> HashSet<String> {
-  text
-    .split(|c: char| !c.is_alphanumeric())
-    .filter(|w| !w.is_empty())
-    .map(|w| stem(&w.to_lowercase()))
-    .collect()
-}
-
-/// The distinct words of a query that say something: stemmed, at least
-/// three characters (numbers two), not a common English or German
-/// filler word.
-pub fn words(text: &str) -> Vec<String> {
-  const STOP: &[&str] = &[
-    "the", "and", "for", "are", "was", "were", "that", "this", "with", "what",
-    "which", "who", "how", "why", "when", "where", "did", "does", "has",
-    "have", "had", "you", "your", "our", "its", "from", "into", "about",
-    "there", "their", "them", "then", "than", "can", "could", "would",
-    "should", "will", "not", "but", "all", "any", "one", "use", "used", "set",
-    "get", "many", "much", "there", "der", "die", "das", "und", "ist", "wie",
-    "wir", "ich", "mit", "von", "den", "dem", "des", "ein", "eine", "nicht",
-    "auf",
-  ];
-  let mut seen = HashSet::new();
-  text
-    .split(|c: char| !c.is_alphanumeric())
-    .map(str::to_lowercase)
-    .filter(|w| {
-      let digits = w.chars().all(|c| c.is_ascii_digit());
-      w.chars().count() >= if digits { 2 } else { 3 }
-        && !STOP.contains(&w.as_str())
+/// The passages of message `i` of `conv` (at most [`MAX_PIECES`]), with
+/// the call it answers (a tool output) and its hash.
+pub fn message_passages(
+  conv: &Conversation,
+  i: usize,
+) -> (Vec<Piece>, Option<String>, u64) {
+  let e = &conv.messages[i];
+  let call = call_of(conv, e);
+  let text = entry_text(conv, i);
+  // The call and the role are searchable too.
+  let head = match &call {
+    Some(c) => format!("output of {c}\n"),
+    None => String::new(),
+  };
+  let pieces = pieces(&text)
+    .into_iter()
+    .take(MAX_PIECES)
+    .enumerate()
+    .map(|(piece, (lines, body))| Piece {
+      piece,
+      lines,
+      body: format!("{head}{body}"),
+      text: body,
     })
-    .map(|w| stem(&w))
-    .filter(|w| seen.insert(w.clone()))
-    .collect()
-}
-
-/// How much of `query` (its words, each weighted by how rare it is in
-/// the archive: `weights`) `text` has, from 0 to 1.
-pub fn coverage(query: &[String], weights: &[f64], text: &str) -> f64 {
-  let total: f64 = weights.iter().sum();
-  if query.is_empty() || total <= 0.0 {
-    return 0.0;
-  }
-  let have = tokens(text);
-  let found: f64 = query
-    .iter()
-    .zip(weights)
-    .filter(|(w, _)| have.contains(w.as_str()))
-    .map(|(_, weight)| weight)
-    .sum();
-  found / total
-}
-
-fn vector_collection(e: &dyn Embedder) -> Option<(String, usize)> {
-  let model = e.model()?;
-  let key: String = model
-    .key
-    .chars()
-    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
     .collect();
-  Some((format!("v_{key}"), model.dims))
+  (pieces, call, entry_hash(e))
 }
 
 impl Archive {
@@ -289,70 +281,26 @@ impl Archive {
       .with_context(|| format!("cannot create {}", dir.display()))?;
     let db = muninn::Database::open(dir, muninn::Options::default())
       .with_context(|| format!("cannot open {}", dir.display()))?;
-    let passages = match db.collection(PASSAGES) {
-      Ok(c) => c,
-      Err(muninn::Error::NotFound(_)) => db.create_collection(
-        PASSAGES,
-        // English stemming and stop words: `shards` finds `SHARD_COUNT`
-        // (identifiers split at `_` anyway).
-        muninn::Schema::text(["body"])
-          .analyzer(muninn::AnalyzerConfig::english())
-          .filterable(muninn::FieldSpec::integer("n")),
-      )?,
-      Err(e) => return Err(e.into()),
+    let store = Store::new(db, &LAYOUT, true)?;
+    let have = match embedder.as_deref().and_then(|e| e.model()) {
+      Some(model) => store.vector_ids(&model)?,
+      None => HashSet::new(),
     };
-    let archive = Archive {
+    Ok(Archive {
       dir: dir.to_path_buf(),
-      db,
-      passages,
+      store,
       embedder,
-      vectors: Mutex::new(HashSet::new()),
-    };
-    if let Some(c) = archive.vector_store(false)? {
-      let mut have = archive.vectors.lock().unwrap_or_else(|e| e.into_inner());
-      for doc in c.scan(None)? {
-        if let Id::U64(id) = doc?.id {
-          have.insert(id);
-        }
-      }
-    }
-    Ok(archive)
+      vectors: Mutex::new(have),
+    })
   }
 
   pub fn dir(&self) -> &Path {
     &self.dir
   }
 
-  /// The vector collection of the current model; created when `create`.
-  fn vector_store(&self, create: bool) -> Result<Option<muninn::Collection>> {
-    let Some((name, dims)) =
-      self.embedder.as_deref().and_then(vector_collection)
-    else {
-      return Ok(None);
-    };
-    match self.db.collection(&name) {
-      Ok(c) => Ok(Some(c)),
-      Err(muninn::Error::NotFound(_)) if create => {
-        Ok(Some(self.db.create_collection(
-          &name,
-          muninn::Schema::vector(muninn::VectorField::flat(
-            dims,
-            muninn::Metric::Cosine,
-          )),
-        )?))
-      }
-      Err(muninn::Error::NotFound(_)) => Ok(None),
-      Err(e) => Err(e.into()),
-    }
-  }
-
   /// How many passages the archive holds.
   pub fn len(&self) -> usize {
-    self
-      .passages
-      .stats()
-      .map(|s| s.live_docs as usize)
-      .unwrap_or(0)
+    self.store.len()
   }
 
   pub fn is_empty(&self) -> bool {
@@ -370,41 +318,32 @@ impl Archive {
       };
       let n = i + 1;
       let hash = entry_hash(e);
-      let first = Id::U64(passage_id(n, 0));
-      if let Some(doc) = self.passages.get(&first)?
+      if let Some(doc) = self.store.get(passage_id(n, 0))?
         && doc.payload["h"].as_u64() == Some(hash)
       {
         continue;
       }
       // A message that changed (retry) loses its old passages.
       for piece in 0..MAX_PIECES {
-        let id = Id::U64(passage_id(n, piece));
-        if self.passages.get(&id)?.is_none() {
+        let id = passage_id(n, piece);
+        if self.store.get(id)?.is_none() {
           break;
         }
-        deletes.push(id);
+        deletes.push(Id::U64(id));
       }
-      let call = call_of(conv, e);
-      let text = entry_text(conv, i);
-      for (piece, (lines, body)) in
-        pieces(&text).into_iter().take(MAX_PIECES).enumerate()
-      {
-        // The call and the role are searchable too.
-        let head = match &call {
-          Some(c) => format!("output of {c}\n"),
-          None => String::new(),
-        };
+      let (pieces, call, _) = message_passages(conv, i);
+      for p in pieces {
         docs.push(
-          Document::new(passage_id(n, piece))
-            .text("body", format!("{head}{body}"))
+          Document::new(passage_id(n, p.piece))
+            .text("body", p.body)
             .payload(json!({
               "n": n,
               "h": hash,
               "role": e.role,
               "call": call,
-              "l0": lines.0,
-              "l1": lines.1,
-              "text": body,
+              "l0": p.lines.0,
+              "l1": p.lines.1,
+              "text": p.text,
             })),
         );
       }
@@ -420,8 +359,8 @@ impl Archive {
         _ => None,
       })
       .collect();
-    self.passages.write(&docs, &deletes)?;
-    self.passages.flush()?;
+    self.store.write(&docs, &deletes)?;
+    self.store.flush()?;
     {
       let mut have = self.vectors.lock().unwrap_or_else(|e| e.into_inner());
       for id in &ids {
@@ -438,42 +377,43 @@ impl Archive {
     let Some(embedder) = self.embedder.as_ref().filter(|e| e.ready()) else {
       return Ok(0);
     };
+    let Some(model) = embedder.model() else {
+      return Ok(0);
+    };
     let have = self
       .vectors
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .clone();
-    let mut todo: Vec<(u64, String)> = Vec::new();
-    for doc in self.passages.scan(None)? {
-      let doc = doc?;
-      if let Id::U64(id) = doc.id
-        && !have.contains(&id)
-      {
-        let text = doc.payload["text"].as_str().unwrap_or("").to_string();
-        todo.push((id, text));
-      }
-    }
+    let todo: Vec<(u64, String)> = self
+      .store
+      .missing_vectors(&have)?
+      .into_iter()
+      .filter_map(|doc| match doc.id {
+        Id::U64(id) => {
+          Some((id, doc.payload["text"].as_str().unwrap_or("").to_string()))
+        }
+        Id::Str(_) => None,
+      })
+      .collect();
     if todo.is_empty() {
       return Ok(0);
     }
-    let Some(store) = self.vector_store(true)? else {
-      return Ok(0);
-    };
     let mut done = 0;
-    for batch in todo.chunks(64) {
+    for batch in todo.chunks(crate::retrieval::VECTOR_BATCH) {
       let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
       let vectors = embedder.passages(&texts)?;
-      let docs: Vec<Document> = batch
+      let items = batch
         .iter()
         .zip(vectors)
-        .map(|((id, _), v)| Document::new(*id).vector(v))
+        .map(|((id, _), v)| (*id, v, None))
         .collect();
-      store.upsert(&docs)?;
+      self.store.write_vectors(&model, items)?;
       let mut have = self.vectors.lock().unwrap_or_else(|e| e.into_inner());
       have.extend(batch.iter().map(|(id, _)| *id));
-      done += docs.len();
+      done += batch.len();
     }
-    store.flush()?;
+    self.store.flush_vectors(&model)?;
     Ok(done)
   }
 
@@ -489,41 +429,13 @@ impl Archive {
     let limit = limit.max(1);
     let wide = (limit * 4).max(20);
     let _ = self.fill_vectors();
-    let text_hits: Vec<muninn::SearchHit> = if query.trim().is_empty() {
-      Vec::new()
-    } else {
-      self
-        .passages
-        .search(&Query::text(query).fields(["body"]).k(wide))?
-    };
-    let mut similarity: std::collections::HashMap<u64, f64> =
-      std::collections::HashMap::new();
-    let mut vector_hits: Vec<muninn::SearchHit> = Vec::new();
-    if let Some(e) = &self.embedder
-      && let Some(v) = e.query(query).vector
-      && let Some(store) = self.vector_store(false)?
-    {
-      for hit in store.search(&Query::vector(v).k(wide))? {
-        if let Id::U64(id) = hit.id {
-          similarity.insert(id, f64::from(hit.score));
-        }
-        vector_hits.push(hit);
-      }
-    }
-    let fused = if vector_hits.is_empty() {
-      text_hits
-    } else {
-      muninn::Fusion::Weighted {
-        vector: MEANING_WEIGHT,
-        text: 1.0 - MEANING_WEIGHT,
-      }
-      .fuse(&vector_hits, &text_hits, wide)
-    };
+    let fused =
+      search_store(&self.store, self.embedder.as_deref(), query, wide)?;
     let q = words(query);
     let weights = self.weights(&q);
     let mut out = Vec::new();
     for hit in fused {
-      let Some(doc) = self.passages.get(&hit.id)? else {
+      let Some(doc) = self.store.get(hit.id)? else {
         continue;
       };
       let p = &doc.payload;
@@ -536,25 +448,7 @@ impl Archive {
       if !fresh {
         continue;
       }
-      let text = p["text"].as_str().unwrap_or("").to_string();
-      let call = p["call"].as_str().map(str::to_string);
-      let searchable = format!("{}\n{text}", call.as_deref().unwrap_or(""));
-      out.push(Passage {
-        message: n,
-        role: p["role"].as_str().unwrap_or("").to_string(),
-        call,
-        lines: (
-          p["l0"].as_u64().unwrap_or(1) as usize,
-          p["l1"].as_u64().unwrap_or(1) as usize,
-        ),
-        coverage: coverage(&q, &weights, &searchable),
-        similarity: match hit.id {
-          Id::U64(id) => similarity.get(&id).copied(),
-          _ => None,
-        },
-        score: f64::from(hit.score),
-        text,
-      });
+      out.push(passage_of(p, &hit, &q, &weights));
       if out.len() >= limit {
         break;
       }
@@ -565,35 +459,16 @@ impl Archive {
   /// How much each word says: its inverse document frequency in the
   /// archive (a word in every passage says nothing, a rare one a lot).
   fn weights(&self, words: &[String]) -> Vec<f64> {
-    let n = self.len().max(1) as f64;
-    words
-      .iter()
-      .map(|w| {
-        let df = self
-          .passages
-          .search(
-            &Query::text(w.as_str())
-              .fields(["body"])
-              .k(self.len().max(1)),
-          )
-          .map(|hits| hits.len())
-          .unwrap_or(0) as f64;
-        // A word no passage has cannot tell passages apart ("answer in
-        // one line"); it counts for nothing.
-        if df == 0.0 {
-          0.0
-        } else {
-          ((n + 1.0) / (df + 1.0)).ln().max(0.05)
-        }
-      })
-      .collect()
+    crate::retrieval::words::stemmed::weights(words, self.len(), &|w| {
+      self.store.document_frequency(w)
+    })
   }
 
   /// The messages (numbered from 1) the archive has passages of.
   pub fn messages(&self) -> Result<Vec<usize>> {
     let mut out = std::collections::BTreeSet::new();
-    for doc in self.passages.scan(None)? {
-      if let Some(n) = doc?.payload["n"].as_u64() {
+    for doc in self.store.scan(None)? {
+      if let Some(n) = doc.payload["n"].as_u64() {
         out.insert(n as usize);
       }
     }
@@ -603,6 +478,59 @@ impl Archive {
   /// The embedding model is loaded, so search also goes by meaning.
   pub fn meaning(&self) -> bool {
     self.embedder.as_ref().is_some_and(|e| e.ready())
+  }
+}
+
+/// The fused hits of `query` in `store` (a conversation's passages): at
+/// most `wide`, best first, by words and, with `embedder`'s model, by
+/// meaning, tuned as [`hybrid::CONVERSATIONS`].
+pub fn search_store(
+  store: &Store,
+  embedder: Option<&dyn Embedder>,
+  query: &str,
+  wide: usize,
+) -> Result<Vec<hybrid::Ranked>> {
+  let text = store.search_text(query, None, wide)?;
+  let mut vector = Vec::new();
+  if let Some(e) = embedder
+    && let Some(model) = e.model()
+    && let Some(v) = e.query(query).vector
+  {
+    vector = store.search_vectors(&model, &v, None, wide)?;
+  }
+  Ok(hybrid::fuse(
+    text,
+    vector,
+    &hybrid::CONVERSATIONS,
+    0.0,
+    wide,
+  ))
+}
+
+/// A passage of a conversation as its payload `p` keeps it, found as
+/// `hit`, with how much of the query's words `q` (weighed by `weights`)
+/// it has.
+pub fn passage_of(
+  p: &Value,
+  hit: &hybrid::Ranked,
+  q: &[String],
+  weights: &[f64],
+) -> Passage {
+  let text = p["text"].as_str().unwrap_or("").to_string();
+  let call = p["call"].as_str().map(str::to_string);
+  let searchable = format!("{}\n{text}", call.as_deref().unwrap_or(""));
+  Passage {
+    message: p["n"].as_u64().unwrap_or(0) as usize,
+    role: p["role"].as_str().unwrap_or("").to_string(),
+    call,
+    lines: (
+      p["l0"].as_u64().unwrap_or(1) as usize,
+      p["l1"].as_u64().unwrap_or(1) as usize,
+    ),
+    coverage: coverage(q, weights, &searchable),
+    similarity: hit.similarity,
+    score: hit.score,
+    text,
   }
 }
 

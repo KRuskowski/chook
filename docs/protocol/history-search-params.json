@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `history/search` takes.",
+  "properties": {
+    "limit": {
+      "default": null,
+      "description": "Most passages (default 10, at most 50).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "query": {
+      "description": "Words or a question.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "title": "HistorySearchParams",
+  "type": "object"
+}

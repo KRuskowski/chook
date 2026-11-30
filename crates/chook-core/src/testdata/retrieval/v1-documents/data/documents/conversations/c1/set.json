@@ -1,0 +1,49 @@
+{
+  "scope": {
+    "kind": "conversation",
+    "id": "c1"
+  },
+  "documents": [
+    {
+      "id": "d03120459",
+      "key": 51512409,
+      "name": "manual.md",
+      "format": "markdown",
+      "size": 91009,
+      "lines": 338,
+      "chunks": 36,
+      "text_tokens": 22753,
+      "headings": [
+        {
+          "level": 1,
+          "title": "Manual",
+          "line": 1
+        },
+        {
+          "level": 2,
+          "title": "Engines",
+          "line": 3
+        },
+        {
+          "level": 2,
+          "title": "Pets",
+          "line": 87
+        },
+        {
+          "level": 2,
+          "title": "Weather",
+          "line": 171
+        },
+        {
+          "level": 2,
+          "title": "Money",
+          "line": 255
+        }
+      ],
+      "outline": "Markdown, 338 lines, 91 KB, about 22753 tokens; indexed in 36 passages.\nContents:\n- Manual (line 1)\n  - Engines (line 3)\n  - Pets (line 87)\n  - Weather (line 171)\n  - Money (line 255)\nBegins: \"# Manual ## Engines Paragraph 0 about filler0n: filler0n0 filler0n1 filler0n2 filler0n3 filler0n4 filler0n5 filler0n6 filler0n7 filler0n8 filler0n9 filler0n10 filler0n11 filler0n12 filler0n0 filler0n1 filler0n2 filler0n3 filler0n4 filler0n5 filler0n6 filler0n7 filler0n8 filler0n9 filler0n10 filler0n…\"\n",
+      "sha256": "5ab410d0988c90587b0e77b5240841203dd5bd375786d4e0401f9d9fef0484d1",
+      "added": "2026-11-30T02:13:07.196955786+01:00",
+      "vectors": "test:words"
+    }
+  ]
+}

@@ -176,9 +176,13 @@ pub enum Dialog {
     selected: usize,
   },
   /// Saved conversations; `None` while `session/list` is on its way.
+  /// `query` filters them by title and, with the conversation history
+  /// on, searches what was said in them (`found`).
   Sessions {
     list: Option<Vec<SessionSummary>>,
     selected: usize,
+    query: String,
+    found: Option<p::HistorySearchResult>,
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
@@ -263,6 +267,25 @@ pub enum WorkspaceStage {
   Resume(String),
 }
 
+/// A row of the session list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionRow {
+  /// A saved conversation.
+  Saved(SessionSummary),
+  /// A passage of one, found by what was said in it.
+  Said(p::HistoryHit),
+}
+
+impl SessionRow {
+  /// The conversation's id.
+  pub fn id(&self) -> &str {
+    match self {
+      SessionRow::Saved(s) => &s.id,
+      SessionRow::Said(h) => &h.conversation,
+    }
+  }
+}
+
 /// What a request was for, to route its response.
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
@@ -279,6 +302,8 @@ enum Pending {
   Merged,
   SessionInfo,
   Sessions,
+  /// `history/search` for the sessions popover, with its query.
+  HistorySearch(String),
   Helpers,
   HelperEvents(String),
   Workspaces,
@@ -709,6 +734,22 @@ impl Model {
           }
         }
         self.request(method::HOOKS_LIST, Value::Null, Pending::Hooks);
+      }
+      Pending::HistorySearch(asked) => {
+        if let (
+          Ok(r),
+          Some(Dialog::Sessions {
+            query,
+            found,
+            selected,
+            ..
+          }),
+        ) = (parse::<p::HistorySearchResult>(result), &mut self.dialog)
+          && *query == asked
+        {
+          *found = Some(r);
+          *selected = 0;
+        }
       }
       Pending::McpList => {
         if let Ok(list) = parse::<p::McpList>(result) {
@@ -1960,20 +2001,96 @@ impl Model {
       self.dialog = Some(Dialog::Sessions {
         list: None,
         selected: 0,
+        query: String::new(),
+        found: None,
       });
       self.request(method::SESSION_LIST, Value::Null, Pending::Sessions);
+      // Whether the history is on, so the field can say what it searches.
+      self.request(
+        method::HISTORY_SEARCH,
+        json!({"query": ""}),
+        Pending::HistorySearch(String::new()),
+      );
     }
+  }
+
+  /// The search field of the session list changed: the titles that have
+  /// `text` at once, and with the history on what was said, when the
+  /// answer comes.
+  pub fn sessions_search(&mut self, text: &str) {
+    let Some(Dialog::Sessions {
+      query,
+      selected,
+      found,
+      ..
+    }) = &mut self.dialog
+    else {
+      return;
+    };
+    if *query == text {
+      return;
+    }
+    *query = text.to_string();
+    *selected = 0;
+    let enabled = found.as_ref().is_some_and(|f| f.enabled);
+    if let Some(f) = found.as_mut() {
+      f.hits.clear();
+    }
+    if enabled && !text.trim().is_empty() {
+      self.request(
+        method::HISTORY_SEARCH,
+        json!({"query": text, "limit": 8}),
+        Pending::HistorySearch(text.to_string()),
+      );
+    }
+  }
+
+  /// The rows of the session list: the saved conversations whose title
+  /// or folder has the query, then the passages of earlier conversations
+  /// that match it.
+  pub fn sessions_rows(&self) -> Vec<SessionRow> {
+    let Some(Dialog::Sessions {
+      list, query, found, ..
+    }) = &self.dialog
+    else {
+      return Vec::new();
+    };
+    let want = query.trim().to_lowercase();
+    let mut rows: Vec<SessionRow> = list
+      .iter()
+      .flatten()
+      .filter(|s| {
+        want.is_empty()
+          || s.title.to_lowercase().contains(&want)
+          || s
+            .root
+            .as_deref()
+            .is_some_and(|r| r.to_lowercase().contains(&want))
+      })
+      .map(|s| SessionRow::Saved(s.clone()))
+      .collect();
+    if !want.is_empty()
+      && let Some(f) = found
+    {
+      rows.extend(f.hits.iter().cloned().map(SessionRow::Said));
+    }
+    rows
+  }
+
+  /// The history is on: the search field also searches what was said.
+  pub fn sessions_search_content(&self) -> bool {
+    matches!(
+      &self.dialog,
+      Some(Dialog::Sessions { found: Some(f), .. }) if f.enabled
+    )
   }
 
   /// Moves the highlight in the session list.
   pub fn sessions_move(&mut self, delta: i32) {
-    if let Some(Dialog::Sessions {
-      list: Some(list),
-      selected,
-    }) = &mut self.dialog
-      && !list.is_empty()
+    let n = self.sessions_rows().len() as i64;
+    if let Some(Dialog::Sessions { selected, .. }) = &mut self.dialog
+      && n > 0
     {
-      let n = list.len() as i64;
       *selected = (*selected as i64 + delta as i64).rem_euclid(n) as usize;
     }
   }
@@ -1981,10 +2098,10 @@ impl Model {
   /// Resumes the highlighted conversation, or `id`.
   pub fn resume(&mut self, id: Option<String>) {
     let id = id.or_else(|| match &self.dialog {
-      Some(Dialog::Sessions {
-        list: Some(list),
-        selected,
-      }) => list.get(*selected).map(|s| s.id.clone()),
+      Some(Dialog::Sessions { selected, .. }) => self
+        .sessions_rows()
+        .get(*selected)
+        .map(|r| r.id().to_string()),
       _ => None,
     });
     let Some(id) = id else {
@@ -2700,7 +2817,10 @@ mod tests {
   fn sessions_list_resume_and_rename() {
     let mut m = ready(false);
     m.open_sessions();
-    assert_eq!(methods(&m.take_outbox()), ["session/list"]);
+    assert_eq!(
+      methods(&m.take_outbox()),
+      ["session/list", "history/search"]
+    );
     m.line(
       &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessions": [
         {"id": "a", "title": "first", "updated": "2026-11-01T10:00:00Z",

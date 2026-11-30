@@ -3783,6 +3783,7 @@ fn working_label(call: &ToolCall) -> String {
       format!("preparing to move {}", args["from"].as_str().unwrap_or("?"))
     }
     "search_conversation" => "searching the earlier conversation".into(),
+    "search_history" => "searching earlier conversations".into(),
     "read_turn" => {
       format!("reading message #{}", args["n"].as_u64().unwrap_or(0))
     }

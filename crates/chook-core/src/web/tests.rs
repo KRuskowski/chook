@@ -373,6 +373,19 @@ fn a_long_page_is_indexed_and_searched_for_its_focus() {
   assert_eq!(listed.doc.url.as_deref(), Some(mock.url("/long").as_str()));
   assert_eq!(listed.doc.name, format!("127.0.0.1/long"));
   assert_eq!(listed.doc.format, Format::Markdown);
+  // Later searches (search_document) find it through the retrieval
+  // layer, also after the documents are opened again.
+  drop(docs);
+  let docs = Documents::open(data.path(), None);
+  docs.set_conversation(Some("c1".into()));
+  let found = docs.search("eggshells strong", Some(&id), 3).unwrap();
+  let best = &found.hits[0];
+  assert_eq!(best.doc.id, id);
+  assert!(best.passage.text.contains("Oyster shell grit"), "{best:?}");
+  assert!(!best.words.is_empty(), "{best:?}");
+  let all = docs.search("roosts in winter", None, 5).unwrap();
+  assert!(all.hits.iter().all(|h| h.doc.id == id), "{:?}", all.hits);
+  assert!(!all.hits.is_empty());
 }
 
 #[test]

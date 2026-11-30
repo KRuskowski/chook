@@ -54,6 +54,8 @@ Search combines two ways of finding, like the [memory](memory.md#finding-facts-b
 
 When the local model is not downloaded yet (or `[memory] embeddings = "off"`), search matches words only, and the passages get their vectors in the background as soon as the model is there. Documents always use the local model, never a provider's embeddings: their text is not sent anywhere to be indexed.
 
+Documents, the [archive of a long conversation](context.md#nothing-is-lost-the-archive) and the [conversation history](context.md#searching-earlier-conversations) store and search their passages the same way (`chook_core::retrieval`); each keeps its own tuning. For documents, meaning weighs 0.7 against words, as in the memory, and a passage counts as close in meaning only when it stands out from the others. Document sets made by earlier versions are used as they are.
+
 How well it works, measured on this computer with two public documents: a 492-page PDF (NIST SP 800-53, revision 5, a US government publication) with 32 questions, and a 1.2 MB Markdown book (The Rust Programming Language, all chapters in one file, 25,942 lines) with 16 questions. The questions are asked in other words than the documents use, each with the page or lines that answer it:
 
 | | PDF: right page among the first 5 | PDF: right page first | book: right lines among the first 5 | book: right lines first |
@@ -74,9 +76,18 @@ How well it works, measured on this computer with two public documents: a 492-pa
 
 So a question costs about 1% of what sending the whole document would. `cargo run --release -p chook-core --example documents_bench -- FILE QUESTIONS.json [MEMORY_DIR]` measures this for any document.
 
+When documents started to share their storage and search with the conversation archive, the same two documents were measured again, before and after the change, with new questions (32 for the PDF, 16 for the book; the questions of the table above were not kept): every question found the same passages in the same order, so the counts are the same too.
+
+| | PDF: right page among the first 5 | PDF: right page first | book: right lines among the first 5 | book: right lines first |
+|---|---|---|---|---|
+| words only, before and after | 62% | 31% | 75% | 31% |
+| words and meaning, before and after | 72% | 41% | 75% | 69% |
+
+`search_results_match_the_golden_file` (in `crates/chook-core/src/documents/tests.rs`) checks on every build that search gives exactly what it gave before, and `documents_stored_before_still_work` that document sets written by the earlier code are listed, searched with the same results and written to.
+
 ## Keeping documents
 
-A document belongs to its conversation: it is saved with it, is there again after `chook -c` or `--resume`, and is deleted when the conversation is (chook deletes the documents of conversations whose file is gone when it next starts).
+A document belongs to its conversation: it is saved with it, is there again after `chook -c` or `--resume`, and is deleted when the conversation is (`chook sessions rm ID` or `/sessions rm ID` deletes a conversation with its documents; chook deletes the documents of conversations whose file is gone when it next starts).
 
 To use a document in later conversations too, keep it:
 

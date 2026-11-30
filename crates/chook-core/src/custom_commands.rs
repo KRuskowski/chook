@@ -196,6 +196,8 @@ pub const RESERVED: &[&str] = &[
   "new",
   "resume",
   "rename",
+  "sessions",
+  "history",
   "retry",
   "undo",
   "rewind",
@@ -873,6 +875,7 @@ impl ToolLimit {
       tool,
       "use_skill"
         | "search_conversation"
+        | "search_history"
         | "read_turn"
         | "search_document"
         | crate::tasks::UPDATE
@@ -1044,9 +1047,10 @@ mod tests {
     let l = ToolLimit::parse(&["run_command".into()]);
     assert!(l.allows_command("anything at all"));
     assert!(l.allows_tool("command_output"));
-    // The task list changes no file: always there, and Claude Code's
-    // name for it is known.
+    // The task list and the conversation tools change nothing: always
+    // there, and Claude Code's name for the list is known.
     assert!(l.allows_tool("update_tasks"));
+    assert!(l.allows_tool("search_history"));
     let l = ToolLimit::parse(&["TodoWrite".into()]);
     assert!(l.unknown.is_empty(), "{:?}", l.unknown);
   }

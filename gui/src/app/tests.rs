@@ -185,6 +185,8 @@ fn the_sessions_dialog_renames_from_its_field() {
   app.input(&InputEvent::key(Key::char('o'), Modifiers::CTRL), &mut clip);
   app.outbox();
   app.frame(size(), 0.0);
+  // Typing searches; Tab goes to the name.
+  app.input(&key(Key::Tab), &mut clip);
   typed(&mut app, "release", &mut clip);
   app.input(&key(Key::Enter), &mut clip);
   let out = app.outbox();
@@ -192,6 +194,83 @@ fn the_sessions_dialog_renames_from_its_field() {
   assert_eq!(out[0].params["name"], "release");
   app.input(&key(Key::Escape), &mut clip);
   assert!(!app.popover_open());
+}
+
+/// A `session/list` and a `history/search` answer for the sessions
+/// popover just opened (`out`: what it sent).
+fn sessions_answered(app: &mut App, out: &[Request], enabled: bool) {
+  assert_eq!(methods(out), ["session/list", "history/search"]);
+  app.pump([
+    line(
+      json!({"jsonrpc": "2.0", "id": out[0].id, "result": {"sessions": [
+      {"id": "s1", "title": "Release checklist", "updated":
+        "2026-11-20T10:00:00+01:00", "model": "a", "provider": "p",
+        "messages": 8},
+      {"id": "s2", "title": "Staging database", "updated":
+        "2026-11-19T10:00:00+01:00", "model": "a", "provider": "p",
+        "messages": 4}]}}),
+    ),
+    line(json!({"jsonrpc": "2.0", "id": out[1].id, "result": {
+      "enabled": enabled, "mode": if enabled { "project" } else { "off" },
+      "meaning": false, "hits": []}})),
+  ]);
+}
+
+#[test]
+fn the_sessions_field_filters_titles_and_searches_what_was_said() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.input(&InputEvent::key(Key::char('o'), Modifiers::CTRL), &mut clip);
+  let out = app.outbox();
+  sessions_answered(&mut app, &out, true);
+  app.frame(size(), 0.0);
+  typed(&mut app, "port", &mut clip);
+  // No title has it; the history is asked, once per change.
+  let out = app.outbox();
+  assert_eq!(methods(&out).last().unwrap(), "history/search");
+  assert_eq!(out.last().unwrap().params["query"], "port");
+  assert!(app.model.sessions_rows().is_empty());
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out.last().unwrap().id,
+    "result": {"enabled": true, "mode": "project", "meaning": false,
+      "hits": [{"conversation": "s2", "title": "Staging database",
+        "created": "2026-11-19T10:00:00+01:00", "project": "p",
+        "message": 3, "role": "user", "first_line": 1, "last_line": 1,
+        "text": "The staging database listens on port 6543.", "score": 3.2,
+        "words": ["port"], "meaning": false}]}}))]);
+  app.frame(size(), 0.0);
+  let rows = app.model.sessions_rows();
+  assert_eq!(rows.len(), 1);
+  assert_eq!(rows[0].id(), "s2");
+  let shown = overlay_texts(&app);
+  assert!(
+    shown.iter().any(|t| t == "Said in earlier conversations"),
+    "{shown:?}"
+  );
+  assert!(shown.iter().any(|t| t.contains("Search titles and what")));
+  // Enter resumes the conversation it was said in.
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["session/resume"]);
+  assert_eq!(out[0].params["id"], "s2");
+}
+
+#[test]
+fn without_the_history_the_sessions_field_filters_titles_only() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.input(&InputEvent::key(Key::char('o'), Modifiers::CTRL), &mut clip);
+  let out = app.outbox();
+  sessions_answered(&mut app, &out, false);
+  app.frame(size(), 0.0);
+  let shown = overlay_texts(&app);
+  assert!(shown.iter().any(|t| t == "Search titles"), "{shown:?}");
+  typed(&mut app, "stag", &mut clip);
+  assert!(app.outbox().is_empty(), "nothing to ask");
+  let rows = app.model.sessions_rows();
+  assert_eq!(rows.len(), 1);
+  assert_eq!(rows[0].id(), "s2");
+  app.input(&key(Key::Enter), &mut clip);
+  assert_eq!(app.outbox()[0].params["id"], "s2");
 }
 
 /// The Markdown widget of the card for entry `id`, with its source.
@@ -1185,6 +1264,21 @@ fn helper_update(name: &str, state: &str) -> Incoming {
 fn helper_event(name: &str, e: Value) -> Incoming {
   event(json!({"type": "helper", "name": name,
     "workspace": format!("p-{name}"), "event": e}))
+}
+
+/// Every text and placeholder in the popover or dialog on show.
+fn overlay_texts(app: &App) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(o) = &app.overlay {
+    walk(o, &mut |w| match w {
+      Widget::Label { text, .. } | Widget::Button { text, .. } => {
+        out.push(text.clone())
+      }
+      Widget::TextArea { placeholder, .. } => out.push(placeholder.clone()),
+      _ => {}
+    });
+  }
+  out
 }
 
 /// Every text in the main tree, markup included.

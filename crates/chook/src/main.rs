@@ -24,6 +24,7 @@ mod project_cmd;
 mod render;
 mod repl;
 mod serve;
+mod sessions_cmd;
 mod theme;
 mod tui;
 mod ui;
@@ -69,6 +70,7 @@ Examples:
   chook -P shop                      open the project `shop` (several folders)
   chook --add-dir ~/notes            ... or add a folder for this session
   chook project new shop ~/api ~/web make a project of several folders
+  chook sessions rm ID               delete a saved conversation
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
   chook memory search \"tabs\"         what chook remembers (memory --help)
@@ -453,6 +455,10 @@ fn main() -> ExitCode {
   // `chook project ...`: the project definitions.
   if project_cmd::wanted(&args) {
     return project_cmd::main(args[2..].to_vec());
+  }
+  // `chook sessions ...`: the saved conversations.
+  if sessions_cmd::wanted(&args) {
+    return sessions_cmd::main(args[2..].to_vec());
   }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain

@@ -25,8 +25,8 @@ use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 
 use crate::app::{App, Screen};
 use crate::model::{
-  ApprovalStage, Asked, Dialog, Model, Phase, Tab, WorkspaceStage, effort_name,
-  mode_name,
+  ApprovalStage, Asked, Dialog, Model, Phase, SessionRow, Tab, WorkspaceStage,
+  effort_name, mode_name,
 };
 use crate::motion;
 use crate::transcript::{Entry, Item, ToolState, Web};
@@ -63,6 +63,8 @@ pub const PANEL_ID: &str = "panel";
 pub const BODY_ID: &str = "transcript-body";
 pub const REASON_ID: &str = "reason";
 pub const RENAME_ID: &str = "session-name";
+/// The sessions popover's search field.
+pub const SESSIONS_SEARCH_ID: &str = "session-search";
 pub const PATH_ID: &str = "path";
 /// The folders popover's path field.
 pub const FOLDER_ID: &str = "folder-path";
@@ -2381,14 +2383,34 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         .add("compacting the conversation…", c.text_secondary)
         .label(13.0),
     ),
-    Entry::Recalled { passages, messages } => {
+    Entry::Recalled {
+      passages,
+      messages,
+      conversations,
+    } => {
       let list: Vec<String> =
         messages.iter().map(|n| format!("#{n}")).collect();
-      let text = format!(
-        "recalled {passages} passage{} from earlier ({})",
-        if *passages == 1 { "" } else { "s" },
-        list.join(", ")
-      );
+      let titles: Vec<String> =
+        conversations.iter().map(|t| format!("“{t}”")).collect();
+      let s = if *passages == 1 { "" } else { "s" };
+      let text = match (list.is_empty(), titles.is_empty()) {
+        (_, true) => {
+          format!(
+            "recalled {passages} passage{s} from earlier ({})",
+            list.join(", ")
+          )
+        }
+        (true, false) => format!(
+          "recalled {passages} passage{s} from earlier conversations ({})",
+          titles.join(", ")
+        ),
+        (false, false) => format!(
+          "recalled {passages} passage{s} from earlier ({}) and from \
+           earlier conversations ({})",
+          list.join(", "),
+          titles.join(", ")
+        ),
+      };
       let mut line = Rich::new()
         .icon(Icon::History, p.sky)
         .add(&text, c.text_disabled)
@@ -3977,19 +3999,52 @@ fn trim(v: f64) -> String {
 }
 
 /// Saved conversations, and renaming the current one: a popover below
-/// the header's button.
+/// the header's button. Its field filters them by title and, with the
+/// conversation history on, finds what was said in them.
 pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
-  let Some(Dialog::Sessions { list, selected }) = &app.model.dialog else {
+  let Some(Dialog::Sessions {
+    list,
+    selected,
+    query,
+    ..
+  }) = &app.model.dialog
+  else {
     return Widget::container();
   };
   let mut children = vec![popover_title(
     Icon::History,
     "Conversations",
-    &[("↑↓", ""), ("Enter", "resumes"), ("Esc", "")],
+    &[
+      ("↑↓", ""),
+      ("Enter", "resumes"),
+      ("Tab", "renames"),
+      ("Esc", ""),
+    ],
     theme,
   )];
+  let mut search = Widget::text_area(SESSIONS_SEARCH_ID);
+  if let Widget::TextArea {
+    placeholder,
+    max_lines,
+    style,
+    value,
+    ..
+  } = &mut search
+  {
+    *placeholder = if app.model.sessions_search_content() {
+      "Search titles and what was said".into()
+    } else {
+      "Search titles".into()
+    };
+    *max_lines = 1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 8.0;
+    *value = app.sessions_query.clone();
+  }
+  children.push(search);
+  let rows = app.model.sessions_rows();
   match list {
     None => children.push(
       Rich::new()
@@ -4003,31 +4058,68 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
         .add("No saved conversations yet.", c.text_secondary)
         .label(13.0),
     ),
-    Some(list) => {
-      let max_rows = ((app.size.y - 300.0) / 36.0).clamp(3.0, 12.0) as usize;
+    Some(_) if rows.is_empty() => children.push(
+      Rich::new()
+        .icon(Icon::Search, c.text_disabled)
+        .add(&format!("Nothing matches “{query}”."), c.text_secondary)
+        .label(13.0),
+    ),
+    Some(_) => {
+      let max_rows = ((app.size.y - 340.0) / 36.0).clamp(3.0, 12.0) as usize;
       let start = selected
         .saturating_sub(max_rows / 2)
-        .min(list.len().saturating_sub(max_rows));
-      for (i, s) in list.iter().enumerate().skip(start).take(max_rows) {
-        let when = s.updated.get(..16).unwrap_or(&s.updated).replace('T', " ");
-        let title = ui::fit(&s.title, FontFace::SansBold, 14.0, inner * 0.5);
+        .min(rows.len().saturating_sub(max_rows));
+      let mut said_shown = false;
+      for (i, r) in rows.iter().enumerate().skip(start).take(max_rows) {
         let action = format!("resume:{i}");
-        let mut row = ui::clickable_row(
-          inner,
-          34.0,
-          vec![
-            (10.0, ui::icon(Icon::MessageSquare, 14.0, c.text_disabled)),
-            (32.0, ui::label_in(&title, 14.0, c.text, Some("bold"))),
-            (inner * 0.58, ui::label(&when, 12.0, c.text_secondary)),
-            (
-              inner * 0.84,
-              ui::label(&format!("{} msgs", s.messages), 12.0, c.text_disabled),
-            ),
-          ],
-          &action,
-          i == *selected,
-          theme,
-        );
+        let cells = match r {
+          SessionRow::Saved(s) => {
+            let when =
+              s.updated.get(..16).unwrap_or(&s.updated).replace('T', " ");
+            let title =
+              ui::fit(&s.title, FontFace::SansBold, 14.0, inner * 0.5);
+            vec![
+              (10.0, ui::icon(Icon::MessageSquare, 14.0, c.text_disabled)),
+              (32.0, ui::label_in(&title, 14.0, c.text, Some("bold"))),
+              (inner * 0.58, ui::label(&when, 12.0, c.text_secondary)),
+              (
+                inner * 0.84,
+                ui::label(
+                  &format!("{} msgs", s.messages),
+                  12.0,
+                  c.text_disabled,
+                ),
+              ),
+            ]
+          }
+          SessionRow::Said(h) => {
+            if !said_shown {
+              said_shown = true;
+              children.push(ui::label(
+                "Said in earlier conversations",
+                12.0,
+                c.text_secondary,
+              ));
+            }
+            let title =
+              ui::fit(&h.title, FontFace::SansBold, 14.0, inner * 0.36);
+            let text: String =
+              h.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let said = ui::fit(
+              &format!("#{} · {text}", h.message),
+              FontFace::Sans,
+              12.0,
+              inner * 0.56,
+            );
+            vec![
+              (10.0, ui::icon(Icon::Search, 14.0, c.text_disabled)),
+              (32.0, ui::label_in(&title, 14.0, c.text, Some("bold"))),
+              (inner * 0.42, ui::label(&said, 12.0, c.text_secondary)),
+            ]
+          }
+        };
+        let mut row =
+          ui::clickable_row(inner, 34.0, cells, &action, i == *selected, theme);
         ui::ease_hover_row(&mut row, app.hover(&action));
         children.push(row);
       }
