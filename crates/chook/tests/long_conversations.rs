@@ -121,7 +121,11 @@ fn rounds(conv: Option<&Value>, rounds: usize) -> Duration {
   let home = tmp.path().join("home");
   let project = tmp.path().join("project");
   std::fs::create_dir_all(&project).unwrap();
-  std::fs::write(project.join("a.txt"), "x\n").unwrap();
+  // A different file each round: the same call over and over would be
+  // stopped as a loop, which is not what this test measures.
+  for i in 0..rounds {
+    std::fs::write(project.join(format!("a{i}.txt")), "x\n").unwrap();
+  }
   let mut extra = vec!["--yes".to_string()];
   if let Some(c) = conv {
     extra.extend(["--resume".to_string(), store(&home, c)]);
@@ -136,7 +140,11 @@ fn rounds(conv: Option<&Value>, rounds: usize) -> Duration {
       .filter(|m| m["role"] == "tool")
       .count();
     if since < rounds {
-      tool_call(&format!("r{since}"), "list_files", json!({}))
+      tool_call(
+        &format!("r{since}"),
+        "read_file",
+        json!({"path": format!("a{since}.txt")}),
+      )
     } else {
       text("done")
     }
