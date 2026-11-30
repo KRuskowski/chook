@@ -112,13 +112,16 @@ impl Cache {
   }
 
   /// Writes the cache through a temporary file, so that a session that
-  /// reads it at the same time sees the old or the new one.
+  /// reads it at the same time sees the old or the new one. Not flushed
+  /// to disk: a cache lost to a power loss only means checking again.
   pub fn save(&self, data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(data_dir)
       .with_context(|| format!("cannot create {}", data_dir.display()))?;
     let path = Cache::path(data_dir);
     let text = serde_json::to_string_pretty(self)?;
-    crate::scratch::atomic_write(&path, text.as_bytes())
+    crate::scratch::AtomicWrite::new(&path)
+      .durable(false)
+      .write(text.as_bytes())
       .with_context(|| format!("cannot write {}", path.display()))
   }
 

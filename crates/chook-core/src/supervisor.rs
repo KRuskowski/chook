@@ -1213,8 +1213,14 @@ impl Supervisor {
     {
       bail!("bad session id");
     }
-    let created = self.ws().create_in(task, hint, repos.as_deref());
-    let mut meta = match created {
+    let created = self.ws().create_with(
+      task,
+      hint,
+      repos.as_deref(),
+      short_name.clone(),
+      session,
+    );
+    let meta = match created {
       Ok(meta) => meta,
       Err(e) => {
         if let Some(s) = &short_name {
@@ -1223,12 +1229,6 @@ impl Supervisor {
         return Err(e);
       }
     };
-    if short_name.is_some() || session.is_some() {
-      let _guard = self.meta_lock.lock().unwrap();
-      meta.short_name = short_name.clone();
-      meta.session = session;
-      self.ws().save(&meta)?;
-    }
     Ok(Reply::Created {
       workspace: meta.name,
       branch: meta.branch,

@@ -306,6 +306,31 @@ fn atomic_write_replaces_and_leaves_nothing_behind() {
   assert!(atomic_write(&b.path().join("missing/x"), b"x").is_err());
 }
 
+#[test]
+fn only_durable_writes_are_flushed() {
+  let b = base();
+  let path = b.path().join("record.json");
+  let before = flushes();
+  AtomicWrite::new(&path)
+    .durable(false)
+    .write(b"one")
+    .unwrap();
+  assert_eq!(flushes(), before, "a rebuildable file is not flushed");
+  assert_eq!(fs::read(&path).unwrap(), b"one");
+  AtomicWrite::new(&path)
+    .durable(false)
+    .write(b"two")
+    .unwrap();
+  assert_eq!(fs::read(&path).unwrap(), b"two");
+  // Replaced through a sibling all the same: nothing is left behind.
+  assert_eq!(fs::read_dir(b.path()).unwrap().count(), 1);
+  atomic_write(&path, b"three").unwrap();
+  // The file, and on Unix its folder.
+  let expected = if cfg!(unix) { 2 } else { 1 };
+  assert_eq!(flushes(), before + expected);
+  assert_eq!(fs::read(&path).unwrap(), b"three");
+}
+
 #[cfg(unix)]
 #[test]
 fn atomic_write_sets_the_permissions_asked_for() {

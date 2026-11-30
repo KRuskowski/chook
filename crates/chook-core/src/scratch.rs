@@ -34,7 +34,9 @@
 //! sibling lies in the same folder (a rename cannot cross file systems)
 //! and has a random name, so two processes writing the same file never
 //! share it; siblings older than an hour (left by a crash) are removed
-//! the first time a process writes into that folder.
+//! the first time a process writes into that folder. State that chook
+//! can rebuild skips the flush ([`AtomicWrite::durable`]): still whole
+//! after a crash of chook, but not guaranteed after a power loss.
 //!
 //! The sandbox: the locked session's folder is in its writable set
 //! (`lockdown::restrict_with` adds it), helpers get folders of their own,
@@ -207,8 +209,12 @@ impl Scratch {
       }
     }
     // Windows deletes an open file only when the last handle goes, and a
-    // folder only when it is empty: unlock first.
-    drop(self.lock.take());
+    // folder only when it is empty: unlock first. Explicitly: a child
+    // process just forked holds a copy of the file until it starts its
+    // program, and with it the lock, which unlocking releases.
+    if let Some(lock) = self.lock.take() {
+      let _ = lock.unlock();
+    }
     if self.removable {
       let _ = fs::remove_dir_all(&self.root);
     }
@@ -473,6 +479,7 @@ pub struct AtomicWrite<'a> {
   path: &'a Path,
   mode: Mode,
   before_rename: Option<Hook<'a>>,
+  durable: bool,
 }
 
 impl<'a> AtomicWrite<'a> {
@@ -481,7 +488,20 @@ impl<'a> AtomicWrite<'a> {
       path,
       mode: Mode::Default,
       before_rename: None,
+      durable: true,
     }
+  }
+
+  /// `false` skips both flushes (file and folder). Readers still see the
+  /// old file or the new one, and a crash or kill of chook leaves one of
+  /// them; after a power loss or a crash of the system the file may be
+  /// the old one, or empty. Only for state chook rebuilds when it finds
+  /// it missing or unreadable (the records of helper workspaces, caches),
+  /// never for what the user would lose: on a busy disk each flush can
+  /// take a second. On by default.
+  pub fn durable(mut self, on: bool) -> Self {
+    self.durable = on;
+    self
   }
 
   /// The new file gets the permissions of the one it replaces.
@@ -554,7 +574,10 @@ impl<'a> AtomicWrite<'a> {
         Mode::Private => set_private(&file)?,
         Mode::Exact(p) => file.set_permissions(p.clone())?,
       }
-      file.sync_all()?;
+      if self.durable {
+        file.sync_all()?;
+        count_flush();
+      }
       drop(file);
       if let Some(f) = self.before_rename {
         f(&tmp)?;
@@ -565,7 +588,9 @@ impl<'a> AtomicWrite<'a> {
       let _ = fs::remove_file(&tmp);
       return written;
     }
-    sync_dir(dir);
+    if self.durable {
+      sync_dir(dir);
+    }
     remove_stale_siblings(dir);
     Ok(())
   }
@@ -790,8 +815,28 @@ fn sync_dir(dir: &Path) {
   #[cfg(unix)]
   if let Ok(d) = File::open(dir) {
     let _ = d.sync_all();
+    count_flush();
   }
   let _ = dir;
+}
+
+#[cfg(test)]
+thread_local! {
+  /// Flushes [`AtomicWrite`] made in this thread, for tests.
+  pub(crate) static FLUSHES: std::cell::Cell<u64> =
+    const { std::cell::Cell::new(0) };
+}
+
+/// Counts a flush in tests; nothing otherwise.
+fn count_flush() {
+  #[cfg(test)]
+  FLUSHES.with(|n| n.set(n.get() + 1));
+}
+
+/// The flushes [`AtomicWrite`] made in this thread so far (tests).
+#[cfg(test)]
+pub(crate) fn flushes() -> u64 {
+  FLUSHES.with(|n| n.get())
 }
 
 /// `what` is a part of a name: letters, digits, `-` and `_`, at most 40;

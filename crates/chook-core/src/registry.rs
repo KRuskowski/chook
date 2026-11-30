@@ -13,7 +13,10 @@
 //!
 //! Only the supervisor writes records, one file each, written to a
 //! temporary file and renamed, so two chook sessions on the same
-//! workspaces folder never see half a record.
+//! workspaces folder never see half a record. Records are rebuildable
+//! state: only merged and dropped ones are flushed to disk (see
+//! `workspace::write_meta`); a record a power loss left empty
+//! counts as missing, and `adopt` rebuilds it.
 
 use std::path::{Path, PathBuf};
 

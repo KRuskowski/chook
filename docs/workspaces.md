@@ -66,6 +66,8 @@ Dropping a workspace deletes its folder but keeps its record, as `dropped`, unti
 
 Workspaces made by an older chook have only `workspace.json`. The first session after the update takes them in (they are marked "from an older chook"): every field is checked (names, commit ids, the project), and where its repositories are comes from your project, never from the file. A workspace folder without a usable `workspace.json` is taken in when it holds clones of your repositories; its changes are then counted from where its clones started.
 
+Records are written so that a crash of chook never leaves half a record. Only the user's own decisions (merged, also in part, and dropped) are also flushed to the disk before chook goes on; the rest (created, queued, running, finished, a new name) is chook's bookkeeping and is not, because each flush can take a second on a busy disk and a new helper's record changes four times while it starts. After a power loss such a record may be an older one or empty. An empty or unreadable record counts as missing, and the next session takes the folder in again as above, from its `workspace.json` or its clones; the helper's work itself is in its clone and its conversation, which are flushed.
+
 ## Projects with several repositories
 
 There are three ways to make a project of several repositories. The third, a saved project of several folders (`chook -P NAME`, or folders added with `--add-dir`), is described in [projects.md](projects.md#helpers): every folder that is a git repository becomes a repository of the workspaces, named after the folder and merged in the project's `order`; folders without git are left out. The other two:

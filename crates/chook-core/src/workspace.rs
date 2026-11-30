@@ -713,9 +713,11 @@ impl Workspaces {
 
   /// Keeps the record (with the time of the change), and a copy in the
   /// workspace folder while there is one. A change of state must follow
-  /// [`State::can_become`].
+  /// [`State::can_become`]. A record that would not change is not written
+  /// again. See [`write_meta`] for what is flushed to disk.
   pub fn save(&self, meta: &Meta) -> Result<()> {
-    if let Some(old) = self.registry().get(&meta.name)
+    let old = self.registry().get(&meta.name);
+    if let Some(old) = &old
       && old.state != meta.state
       && !old.state.can_become(meta.state)
     {
@@ -725,6 +727,15 @@ impl Workspaces {
         old.state.name(),
         meta.state.name()
       );
+    }
+    let unchanged = old.is_some_and(|old| {
+      Meta {
+        updated: meta.updated,
+        ..old
+      } == *meta
+    });
+    if unchanged {
+      return Ok(());
     }
     let mut meta = meta.clone();
     meta.updated = Some(Local::now());
@@ -769,11 +780,29 @@ pub(crate) fn read_meta(path: &Path) -> Result<Meta> {
 }
 
 /// Written to a temporary file and renamed, so readers never see half a
-/// file.
+/// file, also when chook crashes.
+///
+/// Only the user's own decisions (merged, also in part, and dropped) are
+/// flushed to disk. Everything else in a record is chook's bookkeeping
+/// while a helper is made, runs and ends; flushing it made starting a
+/// helper seconds slower on a busy disk. After a power loss such a
+/// record may be older or empty: an unreadable record counts as missing,
+/// and [`Workspaces::adopt`] rebuilds it from the copy in the folder or
+/// from the clones themselves (the helper's work is in its clone and its
+/// conversation, which are flushed).
 pub(crate) fn write_meta(path: &Path, meta: &Meta) -> Result<()> {
   let text = serde_json::to_string_pretty(meta)? + "\n";
-  crate::scratch::atomic_write(path, text.as_bytes())
+  crate::scratch::AtomicWrite::new(path)
+    .durable(durable(meta))
+    .write(text.as_bytes())
     .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Whether a record is flushed to disk: see [`write_meta`]. Also once
+/// one repository of several is merged, and the rest failed.
+fn durable(meta: &Meta) -> bool {
+  matches!(meta.state, State::Merged | State::Dropped)
+    || meta.repos.iter().any(|r| r.merged.is_some())
 }
 
 /// Every workspace in `dir`, of any project, oldest first: the records,
@@ -962,6 +991,20 @@ impl Workspaces {
     hint: Option<&str>,
     pick: Option<&[String]>,
   ) -> Result<Meta> {
+    self.create_with(task, hint, pick, None, None)
+  }
+
+  /// Like [`Workspaces::create_in`], with the helper's short name and the
+  /// conversation that starts it in the record from the start (one write
+  /// instead of two).
+  pub fn create_with(
+    &self,
+    task: &str,
+    hint: Option<&str>,
+    pick: Option<&[String]>,
+    short_name: Option<String>,
+    session: Option<String>,
+  ) -> Result<Meta> {
     let chosen = self.chosen(pick)?;
     let mut bases = Vec::new();
     for repo in &chosen {
@@ -1024,9 +1067,9 @@ impl Workspaces {
       error: None,
       files_changed: None,
       lock: None,
-      short_name: None,
+      short_name,
       repos,
-      session: None,
+      session,
       updated: None,
       last_task: None,
       adopted: false,
@@ -2915,6 +2958,60 @@ mod multi_tests {
     // Its name is not given out again while the record is there.
     let next = again.create("price", None).unwrap();
     assert_eq!(next.name, "shop-price-2");
+  }
+
+  #[test]
+  fn only_the_users_decisions_are_flushed_to_disk() {
+    let m = multi(&[]);
+    let before = crate::scratch::flushes();
+    let mut meta = m
+      .ws
+      .create_with("price", None, None, Some("docs".into()), Some("c".into()))
+      .unwrap();
+    // Made with its short name and session in one record.
+    assert_eq!(meta.short_name.as_deref(), Some("docs"));
+    assert_eq!(meta.session.as_deref(), Some("c"));
+    for state in [State::Queued, State::Running, State::Done] {
+      meta.state = state;
+      m.ws.save(&meta).unwrap();
+    }
+    assert_eq!(crate::scratch::flushes(), before, "bookkeeping is not");
+    // An unchanged record is not written again.
+    let kept = m.ws.load(&meta.name).unwrap();
+    m.ws.save(&kept).unwrap();
+    assert_eq!(m.ws.load(&meta.name).unwrap().updated, kept.updated);
+    // Merged is the user's decision: the record and its copy, each with
+    // its folder on Unix.
+    meta.state = State::Merged;
+    m.ws.save(&meta).unwrap();
+    let expected = if cfg!(unix) { 4 } else { 2 };
+    assert_eq!(crate::scratch::flushes(), before + expected);
+    assert_ne!(m.ws.load(&meta.name).unwrap().updated, kept.updated);
+  }
+
+  #[test]
+  fn records_emptied_by_a_power_loss_are_rebuilt() {
+    let m = multi(&[]);
+    let a = m.ws.create("price", None).unwrap();
+    let b = m.ws.create("stock", None).unwrap();
+    // An unflushed record after a power loss: there, but empty.
+    let reg = m.ws.registry();
+    std::fs::write(reg.path().join(format!("{}.json", a.name)), "").unwrap();
+    std::fs::write(reg.path().join(format!("{}.json", b.name)), "").unwrap();
+    // The copy of b is empty as well.
+    let b_copy = m.ws.path(&b.name).unwrap().join(META_FILE);
+    std::fs::write(&b_copy, "").unwrap();
+    assert!(m.ws.load(&a.name).is_err());
+    assert!(m.ws.list().is_empty());
+    assert_eq!(m.ws.adopt(), [a.name.clone(), b.name.clone()]);
+    // a from its copy, as it was.
+    let a2 = m.ws.load(&a.name).unwrap();
+    assert_eq!((a2.task.as_str(), a2.repos.clone()), ("price", a.repos));
+    // b from its clones.
+    let b2 = m.ws.load(&b.name).unwrap();
+    assert_eq!(b2.branch, b.name);
+    assert_eq!(b2.repos[0].base_commit, b.repos[0].base_commit);
+    assert_eq!(m.ws.list().len(), 2);
   }
 
   #[test]
