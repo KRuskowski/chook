@@ -173,7 +173,7 @@ pub fn memory_page(app: &App) -> Widget {
   let Some(list) = &v.list else {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("loading…", c.text_secondary)
         .label(13.0),
     );
@@ -1179,7 +1179,7 @@ fn details(app: &App, v: &MemoryView, height: f32) -> Widget {
       }
       _ => children.push(
         Rich::new()
-          .icon(Icon::LoaderCircle, c.info)
+          .spinner(c.info)
           .add("loading…", c.text_secondary)
           .label(12.5),
       ),
@@ -1465,7 +1465,7 @@ fn graph(app: &App, v: &MemoryView, width: f32, height: f32) -> Widget {
   children.push(bg);
   let (Some(g), Some(layout)) = (&v.graph, app.mem_layout()) else {
     let mut l = Rich::new()
-      .icon(Icon::LoaderCircle, c.info)
+      .spinner(c.info)
       .add("drawing the links…", c.text_secondary)
       .label(13.0);
     if let Widget::Label { x, y, .. } = &mut l {

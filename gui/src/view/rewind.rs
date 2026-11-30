@@ -28,7 +28,7 @@ pub fn rewind_dialog(app: &App, width: f32) -> Widget {
   let Some(list) = &view.list else {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("loading…", c.text_secondary)
         .label(13.0),
     );
@@ -97,7 +97,7 @@ pub fn rewind_dialog(app: &App, width: f32) -> Widget {
       Some(r) => children.extend(file_lines(r, inner, theme)),
       None => children.push(
         Rich::new()
-          .icon(Icon::LoaderCircle, c.info)
+          .spinner(c.info)
           .add("looking at the files…", c.text_secondary)
           .label(12.5),
       ),
@@ -190,7 +190,7 @@ fn actions(view: &RewindView, theme: &Theme) -> Widget {
   let busy = view.busy;
   let go = |text: &str, action: &str, look: Look| {
     if busy {
-      ui::icon_button(Icon::LoaderCircle, text, "", Look::Normal, theme)
+      ui::icon_button(Sign::Spinner, text, "", Look::Normal, theme)
     } else {
       ui::button(text, action, look, theme)
     }

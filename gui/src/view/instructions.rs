@@ -63,7 +63,7 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
   let Some(list) = &view.list else {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("loading…", c.text_secondary)
         .label(13.0),
     );
@@ -200,7 +200,7 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
   if view.doc.is_none() {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("reading…", c.text_secondary)
         .label(13.0),
     );
@@ -470,7 +470,7 @@ fn footer(app: &App, view: &InstructionsView, inner: f32) -> Widget {
     ));
   }
   let save = if view.saving {
-    ui::icon_button(Icon::LoaderCircle, "Saving", "", Look::Normal, theme)
+    ui::icon_button(Sign::Spinner, "Saving", "", Look::Normal, theme)
   } else if view.conflict.is_some() || over {
     ui::icon_button(Icon::Check, "Save", "", Look::Normal, theme)
   } else {

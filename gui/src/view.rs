@@ -30,7 +30,7 @@ use crate::model::{
 };
 use crate::motion;
 use crate::transcript::{Entry, Item, ToolState, Web};
-use crate::ui::{self, Icon, Look, Rich};
+use crate::ui::{self, Icon, Look, Rich, Sign};
 
 pub mod attach;
 pub mod documents;
@@ -303,18 +303,19 @@ fn web_card(id: u64, web: &Web, theme: &Theme) -> Widget {
   }
 }
 
-/// The icon of a helper state.
-pub fn state_icon(s: HelperState) -> Icon {
-  match s {
+/// The sign of a helper state: an icon, or a spinner while it runs.
+pub fn state_icon(s: HelperState) -> Sign {
+  let icon = match s {
     HelperState::Created | HelperState::Queued => Icon::Hourglass,
-    HelperState::Running => Icon::LoaderCircle,
+    HelperState::Running => return Sign::Spinner,
     HelperState::Done => Icon::CircleCheck,
     HelperState::Failed => Icon::CircleX,
     HelperState::Timeout => Icon::TimerOff,
     HelperState::Interrupted => Icon::CirclePause,
     HelperState::Merged => Icon::GitMerge,
     HelperState::Dropped => Icon::Trash2,
-  }
+  };
+  Sign::Icon(icon)
 }
 
 /// Colour of an effort level, green to coral.
@@ -2112,12 +2113,12 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       ..
     } => {
       // The tool's own icon once done; how it stands before and if not.
-      let (dot, color) = match state {
-        ToolState::Preparing => (Icon::CircleDashed, c.text_disabled),
-        ToolState::Running => (Icon::LoaderCircle, c.info),
-        ToolState::Done => (tool_icon(tool), c.success),
-        ToolState::Failed => (Icon::CircleX, c.error),
-        ToolState::Skipped => (Icon::CircleSlash, c.text_disabled),
+      let (dot, color): (Sign, Color) = match state {
+        ToolState::Preparing => (Icon::CircleDashed.into(), c.text_disabled),
+        ToolState::Running => (Sign::Spinner, c.info),
+        ToolState::Done => (tool_icon(tool).into(), c.success),
+        ToolState::Failed => (Icon::CircleX.into(), c.error),
+        ToolState::Skipped => (Icon::CircleSlash.into(), c.text_disabled),
       };
       let what = match state {
         ToolState::Preparing => format!("preparing {tool}…"),
@@ -2167,15 +2168,20 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       expanded,
       ..
     } => {
-      let (icon, color, state) = match (running, exit_code, ended) {
-        (true, _, _) => (Icon::LoaderCircle, c.info, "running…".to_string()),
-        (false, _, Some(how)) => (Icon::CircleX, c.error, how.clone()),
-        (false, Some(0), None) => (Icon::Terminal, c.success, "exit 0".into()),
-        (false, Some(code), None) => {
-          (Icon::CircleX, c.error, format!("exit {code}"))
-        }
-        (false, None, None) => (Icon::CircleX, c.error, "ended".into()),
-      };
+      let (icon, color, state): (Sign, Color, String) =
+        match (running, exit_code, ended) {
+          (true, _, _) => (Sign::Spinner, c.info, "running…".to_string()),
+          (false, _, Some(how)) => (Icon::CircleX.into(), c.error, how.clone()),
+          (false, Some(0), None) => {
+            (Icon::Terminal.into(), c.success, "exit 0".into())
+          }
+          (false, Some(code), None) => {
+            (Icon::CircleX.into(), c.error, format!("exit {code}"))
+          }
+          (false, None, None) => {
+            (Icon::CircleX.into(), c.error, "ended".into())
+          }
+        };
       let first = command.lines().next().unwrap_or("");
       let shown: String = first.chars().take(120).collect();
       let mut head = Rich::new()
@@ -2445,7 +2451,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     }
     Entry::Loading { messages } => indented(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add(
           &format!("Loading the conversation… ({messages} messages)"),
           c.text_secondary,
@@ -2454,7 +2460,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     ),
     Entry::Compacting => indented(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("compacting the conversation…", c.text_secondary)
         .label(13.0),
     ),
@@ -3295,7 +3301,7 @@ pub fn chooser(app: &App) -> Widget {
   if app.picking.is_some() {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.text_secondary)
+        .spinner(c.text_secondary)
         .add(
           "The folder dialog is open (it may be behind this window).",
           c.text_secondary,
@@ -4094,7 +4100,7 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
   let Some(r) = &view.report else {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("counting…", c.text_secondary)
         .label(13.0),
     );
@@ -4365,7 +4371,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   if picker.loading && m.models.is_empty() {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("asking the provider…", c.text_secondary)
         .label(13.0),
     );
@@ -4812,7 +4818,7 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   match list {
     None => children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("loading…", c.text_secondary)
         .label(13.0),
     ),
@@ -5243,7 +5249,7 @@ pub fn workspace_page(app: &App) -> Widget {
   let Some(d) = app.model.shown_workspace() else {
     children.push(
       Rich::new()
-        .icon(Icon::LoaderCircle, c.info)
+        .spinner(c.info)
         .add("looking at the workspace…", c.text_secondary)
         .label(13.0),
     );

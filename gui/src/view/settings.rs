@@ -702,7 +702,7 @@ fn login_card(app: &App, form: &LoginForm, width: f32) -> Widget {
     Icon::Minus
   };
   let go = if form.busy {
-    ui::with_icon(Icon::LoaderCircle, "Checking the key…")
+    ui::with_icon(Sign::Spinner, "Checking the key…")
   } else {
     ui::with_icon(Icon::Check, "Check and keep")
   };
@@ -952,7 +952,7 @@ fn header(app: &App) -> Widget {
   }
   let status = match v {
     Some(v) if v.pending > 0 => Rich::new()
-      .icon(Icon::LoaderCircle, c.text_secondary)
+      .spinner(c.text_secondary)
       .add("saving…", c.text_secondary),
     Some(v) => match &v.saved {
       Some(s) => Rich::new()

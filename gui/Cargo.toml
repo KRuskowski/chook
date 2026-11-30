@@ -21,8 +21,8 @@ path = "src/main.rs"
 [dependencies]
 chook-protocol = { path = "../crates/chook-protocol" }
 # gloomy from crates.io (https://github.com/KRuskowski/gloomy).
-gloomy-core = { version = "0.3.0", features = ["clipboard"] }
-gloomy-app = { version = "0.3.0" }
+gloomy-core = { version = "0.3.1", features = ["clipboard"] }
+gloomy-app = { version = "0.3.1" }
 # The versions gloomy builds on.
 winit = "0.29"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -43,7 +43,7 @@ embed-resource = "3.0.12"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-gloomy-driver = { version = "0.3.0" }
+gloomy-driver = { version = "0.3.1" }
 
 [profile.release]
 lto = "thin"
