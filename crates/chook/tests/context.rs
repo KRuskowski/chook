@@ -765,8 +765,10 @@ fn earlier_conversations_are_searched_recalled_and_deleted() {
       .as_str()
       .unwrap()
       .to_string();
+  // A passage is headed `"<title>" (<date>, <id>)`: the first
+  // conversation's, not one whose id only starts the same way.
   assert!(
-    result.contains("6543") && result.contains(&first),
+    result.contains("6543") && result.contains(&format!(", {first})")),
     "{result}"
   );
   assert!(
@@ -796,8 +798,16 @@ fn earlier_conversations_are_searched_recalled_and_deleted() {
       .all(|h| h["conversation"] != first.as_str()),
     "{found}"
   );
+  // Started in the same second, the current conversation's id is the
+  // first one's with `-2` added: compare whole ids.
   let list = server.call("session/list", json!({}));
-  assert!(!list.to_string().contains(&first), "{list}");
+  let ids: Vec<&str> = list["result"]["sessions"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|s| s["id"].as_str().unwrap())
+    .collect();
+  assert_eq!(ids, [current.as_str()], "{list}");
 }
 
 #[test]
@@ -852,9 +862,28 @@ fn chook_sessions_lists_and_deletes_saved_conversations() {
       .env("APPDATA", dir.join("appdata"))
       .env("CHOOK_DATA_DIR", dir.join("data"))
       .env("CHOOK_CONFIG", dir.join("config.toml"))
-      .stdin(Stdio::null())
-      .output()
-      .unwrap()
+      .stdin(Stdio::null());
+    // Without a terminal, as the test means: chook asks on the terminal
+    // device (/dev/tty, CONIN$) even when stdin is not one, so a child of
+    // a terminal or console waits for an answer nobody gives.
+    #[cfg(unix)]
+    {
+      use std::os::unix::process::CommandExt;
+      // SAFETY: setsid is async-signal-safe and touches no memory.
+      unsafe {
+        cmd.pre_exec(|| {
+          libc::setsid();
+          Ok(())
+        });
+      }
+    }
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      const DETACHED_PROCESS: u32 = 0x0000_0008;
+      cmd.creation_flags(DETACHED_PROCESS);
+    }
+    cmd.output().unwrap()
   };
   let out = chook(&["sessions", "list"]);
   let text = String::from_utf8_lossy(&out.stdout).to_string();
