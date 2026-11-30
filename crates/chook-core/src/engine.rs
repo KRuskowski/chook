@@ -2869,8 +2869,15 @@ impl State {
     let saved = custom.as_ref().map(|c| self.enter_command(c));
     self.publish_status();
     let summary = match question {
-      Some((text, files)) => self.ask_question(text, files).await,
-      None => self.retry().await,
+      Some((text, files)) => {
+        self.ask_question(text, files, custom.is_some()).await
+      }
+      None => {
+        if let Some(a) = self.session.agent.as_mut() {
+          a.new_turn();
+        }
+        self.retry().await
+      }
     };
     self.end_checkpoint_turn();
     if let Some(saved) = saved {
@@ -3407,6 +3414,7 @@ impl State {
     &mut self,
     text: String,
     files: Vec<crate::attach::Attachment>,
+    custom: bool,
   ) -> TurnSummary {
     // The first question names the conversation, unless /rename did.
     let titled = self.conv.title.is_none()
@@ -3439,7 +3447,17 @@ impl State {
     let files = self.prepare_files(files);
     let infos = self.attachment_infos(&files);
     let mut entry = Entry::user_with(text.clone(), files);
-    entry.context = context;
+    // chook's own notes for the model (see agent/nudges.rs) go after
+    // what hooks added.
+    let notes = self
+      .session
+      .agent
+      .as_mut()
+      .and_then(|a| a.begin_turn(&text, custom));
+    entry.context = match (context, notes) {
+      (Some(c), Some(n)) => Some(format!("{c}\n\n{n}")),
+      (c, n) => c.or(n),
+    };
     self.conv.messages.push(entry);
     self.shared.sink.emit(Event::UserMessage {
       text: text.clone(),
