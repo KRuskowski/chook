@@ -223,6 +223,7 @@ pub const RESERVED: &[&str] = &[
   "workspaces",
   "merge",
   "drop",
+  "prune",
   "helpers",
   "watch",
   "main",
@@ -831,6 +832,7 @@ impl ToolLimit {
         "Bash" | "run_command" | "run" => &["run_command"],
         "Task" | "spawn" => &["spawn_agent", "message_agent"],
         "merge" => &["request_merge"],
+        "helpers" => &["drop_agent", "cleanup_agents"],
         "memory" => &[
           "recall",
           "memory_get",

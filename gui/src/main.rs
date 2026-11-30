@@ -349,6 +349,10 @@ fn run(args: Args) -> anyhow::Result<()> {
       if let Some(secs) = app.next_second() {
         win.redraw_after(Duration::from_secs_f32(secs));
       }
+      // The workspaces again, while their sizes are being measured.
+      if let Some(secs) = app.next_poll() {
+        win.redraw_after(Duration::from_secs_f32(secs + 0.01));
+      }
       // The chick's next pose (a dozen a second while chook works).
       if let Some(secs) = app.next_pose() {
         win.redraw_after(Duration::from_secs_f32(secs.max(0.0) + 0.001));

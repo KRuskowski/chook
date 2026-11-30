@@ -325,8 +325,9 @@ pub mod method {
   /// A new short name for a workspace; params:
   /// [`crate::WorkspaceRenameParams`], result: [`crate::Changed`].
   pub const WORKSPACES_RENAME: &str = "workspaces/rename";
-  /// Drops every merged workspace and forgets the dropped ones; result:
-  /// [`crate::WorkspacePruned`].
+  /// Drops every merged workspace and forgets the dropped ones; with
+  /// [`crate::WorkspacePruneParams`] `stale`, also the stale ones (the
+  /// client asks first); result: [`crate::WorkspacePruned`].
   pub const WORKSPACES_PRUNE: &str = "workspaces/prune";
   /// A new turn of a finished helper in its workspace; params:
   /// [`crate::WorkspaceResumeParams`], result: [`crate::Changed`].
@@ -750,6 +751,34 @@ pub struct Status {
   /// none in a chat without file tools.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub sandbox: Option<Box<SandboxStatus>>,
+  /// What the project's helper workspaces take on disk; none in a
+  /// session without helpers (or before it was looked at).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub workspaces: Option<Box<WorkspaceUsage>>,
+}
+
+/// The project's helper workspaces in a few numbers, for a status line
+/// or a sidebar: what they take, and the ones to clean up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceUsage {
+  /// Workspaces with a folder.
+  pub count: u64,
+  /// What their folders take, as far as measured.
+  pub disk_bytes: u64,
+  /// Some sizes are still being measured.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// Merged workspaces whose folder is still there.
+  #[serde(default)]
+  pub merged: u64,
+  /// Stale workspaces (finished, never merged, unchanged for
+  /// `stale_days`), by display name; `workspaces/prune` with `stale`
+  /// deletes them.
+  #[serde(default)]
+  pub stale: Vec<String>,
+  /// After how many days a finished, unmerged workspace is stale.
+  pub stale_days: u32,
 }
 
 /// How full the model's context window is, for the status line's meter.
@@ -3373,9 +3402,17 @@ pub struct WorkspaceInfo {
   pub finished: Option<String>,
   #[serde(default)]
   pub elapsed_secs: Option<i64>,
-  /// What its folder takes on disk.
+  /// What its folder takes on disk, as last measured.
   #[serde(default)]
   pub disk_bytes: Option<u64>,
+  /// Its size is being measured (in the background); `disk_bytes` is
+  /// older or missing. Ask again in a moment.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// Finished, never merged, and unchanged for the project's
+  /// `stale_days`.
+  #[serde(default)]
+  pub stale: bool,
   /// Its folder: the clone, or with several repositories the folder of
   /// the clones.
   #[serde(default)]
@@ -3423,6 +3460,29 @@ pub struct WorkspaceList {
   /// The project's repositories, in merge order.
   #[serde(default)]
   pub repos: Vec<String>,
+  /// What all workspace folders take together, as far as measured.
+  #[serde(default)]
+  pub disk_bytes: Option<u64>,
+  /// Some sizes are still being measured; ask again in a moment.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// After how many days a finished, unmerged workspace is stale.
+  #[serde(default)]
+  pub stale_days: Option<u32>,
+  /// Merged workspaces are kept (`[helpers] keep_merged`); otherwise
+  /// they are deleted right after the merge.
+  #[serde(default)]
+  pub keep_merged: bool,
+}
+
+/// `workspaces/prune`; no params is the plain prune.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspacePruneParams {
+  /// Also delete the stale workspaces, unmerged changes included. The
+  /// client asks the user first.
+  #[serde(default)]
+  pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3459,6 +3519,9 @@ pub struct WorkspacePruned {
   pub dropped: Vec<String>,
   /// Records removed (the dropped ones, and those just dropped).
   pub removed: Vec<String>,
+  /// What the deleted folders took.
+  #[serde(default)]
+  pub freed_bytes: u64,
   /// What to tell the user.
   #[serde(default)]
   pub notices: Vec<NoticeLine>,
@@ -4609,6 +4672,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<WorkspaceResumeParams>(),
     ),
     ("workspace-pruned.json", one::<WorkspacePruned>()),
+    ("workspace-prune-params.json", one::<WorkspacePruneParams>()),
     ("instructions-list.json", one::<InstructionsList>()),
     (
       "instructions-file-params.json",

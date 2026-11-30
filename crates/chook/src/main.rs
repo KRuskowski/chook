@@ -291,7 +291,8 @@ pub struct Cli {
   #[arg(long, help_heading = "Files and permissions")]
   pub no_lockdown: bool,
 
-  /// List the workspaces of helper agents (all projects) and exit.
+  /// List the workspaces of helper agents (all projects) with what they
+  /// take on disk, and exit; with --output json as one JSON object.
   #[arg(long, help_heading = "Files and permissions")]
   pub workspaces: bool,
 
@@ -696,8 +697,15 @@ fn start(cli: Cli) -> Result<ExitCode> {
   }
   if cli.workspaces {
     let file = config::load_file_config()?;
+    let stale_days = file
+      .helpers
+      .as_ref()
+      .and_then(|h| h.stale_days)
+      .filter(|d| *d > 0)
+      .unwrap_or(chook_core::settings::DEFAULT_STALE_DAYS);
+    let json = cli.output != headless::OutputFormat::Text;
     match file.subagents().workspaces_dir {
-      Some(dir) => helpers::print_workspaces(&dir),
+      Some(dir) => helpers::print_workspaces(&dir, stale_days, json),
       None => bail!("this system has no data folder; set workspaces_dir"),
     }
     return Ok(ExitCode::SUCCESS);
@@ -1284,7 +1292,10 @@ fn start_tools(
     (Err(u), _, _) => Err(u.clone()),
     (Ok(_), _, Some(why)) => Err(helpers::Unavailable(why)),
     (Ok(hs), Some((client, confinement)), None) => Ok(Arc::new(
-      helpers::connect(Arc::clone(client), hs, *confinement),
+      helpers::connect(Arc::clone(client), hs, *confinement).with_hygiene(
+        settings.helpers.keep_merged,
+        settings.helpers.stale_days,
+      ),
     )),
     (Ok(_), None, None) => {
       Err(helpers::Unavailable("the supervisor is not running".into()))

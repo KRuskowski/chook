@@ -337,6 +337,9 @@ pub enum WorkspaceStage {
   List,
   ConfirmDrop(String),
   ConfirmPrune,
+  /// Delete the stale workspaces (finished, never merged, unchanged for
+  /// a while), their unmerged work included.
+  ConfirmPruneStale,
   /// A new short name for the workspace (the app's text field).
   Rename(String),
   /// The next message for a finished helper (the app's text field).
@@ -2739,6 +2742,28 @@ impl Model {
     true
   }
 
+  /// The stale workspaces of the list: finished, never merged, unchanged
+  /// for the project's `stale_days`.
+  pub fn stale_workspaces(&self) -> Vec<&WorkspaceInfo> {
+    let Some(list) = &self.workspaces.list else {
+      return Vec::new();
+    };
+    list
+      .workspaces
+      .iter()
+      .filter(|w| w.stale && !w.live)
+      .collect()
+  }
+
+  /// Some workspace sizes are still being measured.
+  pub fn workspaces_measuring(&self) -> bool {
+    self
+      .workspaces
+      .list
+      .as_ref()
+      .is_some_and(|l| l.disk_pending)
+  }
+
   /// Asks for the workspaces again (the sidebar lists them).
   pub fn open_workspaces(&mut self) {
     if self.ready() {
@@ -2859,6 +2884,11 @@ impl Model {
       WorkspaceStage::ConfirmPrune => self.request(
         method::WORKSPACES_PRUNE,
         Value::Null,
+        Pending::WorkspacePruned,
+      ),
+      WorkspaceStage::ConfirmPruneStale => self.request(
+        method::WORKSPACES_PRUNE,
+        json!({"stale": true}),
         Pending::WorkspacePruned,
       ),
       WorkspaceStage::Rename(name) => {

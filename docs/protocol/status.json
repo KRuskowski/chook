@@ -521,6 +521,55 @@
         "elapsed_ms"
       ],
       "type": "object"
+    },
+    "WorkspaceUsage": {
+      "description": "The project's helper workspaces in a few numbers, for a status line\nor a sidebar: what they take, and the ones to clean up.",
+      "properties": {
+        "count": {
+          "description": "Workspaces with a folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_bytes": {
+          "description": "What their folders take, as far as measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_pending": {
+          "default": false,
+          "description": "Some sizes are still being measured.",
+          "type": "boolean"
+        },
+        "merged": {
+          "default": 0,
+          "description": "Merged workspaces whose folder is still there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale": {
+          "default": [],
+          "description": "Stale workspaces (finished, never merged, unchanged for\n`stale_days`), by display name; `workspaces/prune` with `stale`\ndeletes them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stale_days": {
+          "description": "After how many days a finished, unmerged workspace is stale.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count",
+        "disk_bytes",
+        "stale_days"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -701,6 +750,17 @@
         }
       ],
       "description": "The running turn so far: tokens, cost and time of its requests\ntogether, after each of them; none between turns."
+    },
+    "workspaces": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceUsage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the project's helper workspaces take on disk; none in a\nsession without helpers (or before it was looked at)."
     }
   },
   "required": [

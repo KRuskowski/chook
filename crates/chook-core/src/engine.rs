@@ -1894,38 +1894,54 @@ impl Engine {
   /// the memory. The client asks first.
   pub fn drop_helper(&self, name: &str) -> Result<Changed> {
     let h = self.helpers()?;
-    // Named before the folder goes, so that it matches the helper's.
-    let ws = self
-      .shared
-      .memory
-      .as_ref()
-      .filter(|m| m.is_on())
-      .map(|m| m.helper_workspace(&h.resolve(name), &h.workspaces_dir));
-    let workspace = h.drop_workspace(name)?;
-    let mut changed = Changed::note(format!("deleted workspace {workspace}"));
-    if let (Some(m), Some(ws)) = (&self.shared.memory, ws)
-      && let Some(mut mem) = m.lock()
-    {
-      match mem.drop_workspace(&ws) {
-        Ok(0) => {}
-        Ok(n) => {
-          changed = changed.and(
-            NoticeKind::Note,
-            format!(
-              "deleted the {n} memory note{} of {workspace}",
-              if n == 1 { "" } else { "s" }
-            ),
-          )
-        }
-        Err(e) => {
-          changed = changed.and(
-            NoticeKind::Warning,
-            format!("could not delete the memory notes of {workspace}: {e:#}"),
-          )
-        }
-      }
+    let d = crate::hygiene::drop(h, self.shared.memory.as_ref(), name)?;
+    let workspace = &d.workspace;
+    let mut changed = Changed::note(match d.freed {
+      Some(b) => format!(
+        "deleted workspace {workspace} (freed {})",
+        crate::workspace::human_size(b)
+      ),
+      None => format!("deleted workspace {workspace}"),
+    });
+    if d.notes > 0 {
+      changed = changed.and(
+        NoticeKind::Note,
+        format!(
+          "deleted the {} memory note{} of {workspace}",
+          d.notes,
+          plural(d.notes)
+        ),
+      );
     }
+    if let Some(e) = &d.notes_error {
+      changed = changed.and(
+        NoticeKind::Warning,
+        format!("could not delete the memory notes of {workspace}: {e}"),
+      );
+    }
+    self.refresh_workspace_usage();
     Ok(changed)
+  }
+
+  /// Updates the status's workspace numbers (see [`workspace_usage`])
+  /// without waiting for a busy supervisor, and reports a change.
+  pub fn refresh_workspace_usage(&self) {
+    let Some(h) = &self.shared.helpers else {
+      return;
+    };
+    let usage = h.usage_now().map(|all| Box::new(workspace_usage(h, &all)));
+    let status = {
+      let mut stored = self.shared.status.lock().expect("status");
+      if stored.workspaces == usage || usage.is_none() {
+        return;
+      }
+      stored.workspaces = usage;
+      stored.clone()
+    };
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
   }
 
   /// Shows a finished helper's changes (an approval request) and merges
@@ -1972,19 +1988,28 @@ impl Engine {
     };
     h.report_finished();
     let mine = h.session_names();
-    let workspaces = h
+    let now = chrono::Local::now();
+    let workspaces: Vec<p::WorkspaceInfo> = h
       .inspect(None, false)?
       .iter()
       .map(|d| {
         let this = mine.contains(&d.info.meta.name);
-        crate::proto::workspace_info(d, this, false)
+        let mut w = crate::proto::workspace_info(d, this, false);
+        w.stale = crate::workspace::is_stale(&d.info.meta, h.stale_days, now);
+        w
       })
       .collect();
+    let (total, pending) = workspace_totals(&workspaces);
+    self.refresh_workspace_usage();
     Ok(p::WorkspaceList {
       workspaces,
       unavailable: None,
       workspaces_dir: Some(h.workspaces_dir.display().to_string()),
       repos: h.repos.clone(),
+      disk_bytes: Some(total),
+      disk_pending: pending,
+      stale_days: Some(h.stale_days),
+      keep_merged: h.keep_merged,
     })
   }
 
@@ -2000,7 +2025,13 @@ impl Engine {
       .next()
       .ok_or_else(|| anyhow!("there is no workspace named `{name}`"))?;
     let this = h.session_names().contains(&workspace);
-    Ok(crate::proto::workspace_info(&d, this, true))
+    let mut w = crate::proto::workspace_info(&d, this, true);
+    w.stale = crate::workspace::is_stale(
+      &d.info.meta,
+      h.stale_days,
+      chrono::Local::now(),
+    );
+    Ok(w)
   }
 
   /// [`Engine::merge_helper`] for any workspace of the project, also one
@@ -2042,10 +2073,15 @@ impl Engine {
   }
 
   /// Drops every merged workspace (folder and memory notes) and forgets
-  /// the dropped ones (`workspaces/prune`). The client asks first.
-  pub fn prune_workspaces(&self) -> Result<p::WorkspacePruned> {
+  /// the dropped ones (`workspaces/prune`); with `stale`, also the stale
+  /// ones, unmerged work included. The client asks first.
+  pub fn prune_workspaces(&self, stale: bool) -> Result<p::WorkspacePruned> {
     let h = self.helpers()?;
-    let (dropped, removed) = h.prune()?;
+    let crate::helpers::Pruned {
+      dropped,
+      removed,
+      freed,
+    } = h.prune(stale)?;
     let mut changed = Changed::default();
     let mut notes = 0;
     for name in &dropped {
@@ -2067,10 +2103,12 @@ impl Engine {
     let forgotten = removed.iter().filter(|n| !dropped.contains(n)).count();
     let mut text = match (dropped.len(), forgotten) {
       (0, 0) => "nothing to prune".to_string(),
+      (d, 0) if stale => format!("deleted {d} workspace{}", plural(d)),
       (d, 0) => format!("deleted {d} merged workspace{}", plural(d)),
       (0, f) => format!("forgot {f} dropped workspace{}", plural(f)),
       (d, f) => format!(
-        "deleted {d} merged workspace{} and forgot {f} dropped one{}",
+        "deleted {d} {}workspace{} and forgot {f} dropped one{}",
+        if stale { "" } else { "merged " },
         plural(d),
         plural(f)
       ),
@@ -2078,11 +2116,17 @@ impl Engine {
     if notes > 0 {
       text.push_str(&format!(" ({notes} memory note{})", plural(notes)));
     }
+    if freed > 0 {
+      text
+        .push_str(&format!(", freed {}", crate::workspace::human_size(freed)));
+    }
     let mut notices = Changed::note(text).notices;
     notices.extend(changed.notices);
+    self.refresh_workspace_usage();
     Ok(p::WorkspacePruned {
       dropped,
       removed,
+      freed_bytes: freed,
       notices,
     })
   }
@@ -2531,6 +2575,40 @@ fn publish_tasks(shared: &Shared, tasks: &[p::TaskItem]) {
   shared.sink.emit(Event::StatusChanged(Box::new(status)));
 }
 
+/// The status's numbers about the workspaces in `all`.
+fn workspace_usage(
+  h: &crate::helpers::Helpers,
+  all: &[crate::supervisor::Usage],
+) -> p::WorkspaceUsage {
+  let s = crate::helpers::summarize(all, h.stale_days, chrono::Local::now());
+  p::WorkspaceUsage {
+    count: s.count as u64,
+    disk_bytes: s.disk_bytes,
+    disk_pending: s.pending,
+    merged: s.merged.len() as u64,
+    stale: s.stale,
+    stale_days: s.stale_days,
+  }
+}
+
+/// What the workspaces of a list take together, and whether some sizes
+/// are still being measured.
+fn workspace_totals(list: &[p::WorkspaceInfo]) -> (u64, bool) {
+  let mut total = 0;
+  let mut pending = false;
+  for w in list {
+    if w.state == p::HelperState::Dropped {
+      continue;
+    }
+    match w.disk_bytes {
+      Some(b) => total += b,
+      None => pending = true,
+    }
+    pending |= w.disk_pending;
+  }
+  (total, pending)
+}
+
 fn plural(n: usize) -> &'static str {
   if n == 1 { "" } else { "s" }
 }
@@ -2741,6 +2819,7 @@ fn placeholder_status(session: &Session) -> Status {
     tasks: Vec::new(),
     orchestrate: None,
     sandbox: None,
+    workspaces: None,
   }
 }
 
@@ -3018,6 +3097,9 @@ impl State {
         .agent
         .as_ref()
         .map(|a| Box::new(sandbox_status(a))),
+      workspaces: self.shared.helpers.as_ref().and_then(|h| {
+        h.usage_now().map(|all| Box::new(workspace_usage(h, &all)))
+      }),
     }
   }
 

@@ -1000,6 +1000,15 @@ fn workspace_header(app: &App, children: &mut Vec<Widget>) {
       Look::Danger,
     ));
   }
+  if !app.model.stale_workspaces().is_empty() {
+    children.push(header_button(
+      app,
+      Icon::Clock,
+      "",
+      "ws-prune-stale",
+      Look::Flat,
+    ));
+  }
   children.push(header_button(app, Icon::Eraser, "", "ws-prune", Look::Flat));
 }
 
@@ -1202,6 +1211,31 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       format!("At work: {}", s.helpers.join(", ")),
     ));
   }
+  if let Some(u) = s.workspaces.as_deref()
+    && (u.disk_bytes > WORKSPACES_BIG || !u.stale.is_empty())
+  {
+    let big = u.disk_bytes > WORKSPACES_BIG;
+    let mut rich = Rich::new().icon(Icon::Database, dim).add(
+      &format!("workspaces {}", bytes(u.disk_bytes)),
+      if big { c.warning } else { c.text_secondary },
+    );
+    let mut tip = format!(
+      "The helpers' {} workspace{} take {} on disk",
+      u.count,
+      if u.count == 1 { "" } else { "s" },
+      bytes(u.disk_bytes)
+    );
+    if !u.stale.is_empty() {
+      rich = rich.add(&format!(" · {} stale", u.stale.len()), c.warning);
+      tip.push_str(&format!(
+        "  ·  stale (finished, never merged, unchanged for {} days): {}",
+        u.stale_days,
+        u.stale.join(", ")
+      ));
+    }
+    tip.push_str("  ·  click for the workspaces");
+    out.push(piece(rich, "status:workspaces", tip));
+  }
   if let Some(mem) = s.memory.as_ref().filter(|m| m.enabled) {
     let n = mem.facts;
     let text = if n == 1 {
@@ -1257,10 +1291,14 @@ fn context_tip(c: &chook_protocol::ContextStatus) -> String {
   tip
 }
 
+/// From this size on the workspaces show in the status line.
+const WORKSPACES_BIG: u64 = 1_000_000_000;
+
 /// Status pieces in the order they give way when the line does not fit
 /// beside the sidebar: the model, its effort and the mode stay longest.
-const STATUS_DROP_ORDER: [&str; 7] = [
+const STATUS_DROP_ORDER: [&str; 8] = [
   "status:tokens",
+  "status:workspaces",
   "status:notes",
   "status:helpers",
   "status:cost",
@@ -5436,6 +5474,26 @@ pub fn workspace_page(app: &App) -> Widget {
       Icon::Eraser,
       "Prune",
     )),
+    WorkspaceStage::ConfirmPruneStale => {
+      let names: Vec<String> = app
+        .model
+        .stale_workspaces()
+        .iter()
+        .map(|w| format!("**{}**", w.display_name()))
+        .collect();
+      let days = list.and_then(|l| l.stale_days).unwrap_or(14);
+      Some((
+        format!(
+          "Prune the stale workspaces? {} {} deleted: finished helpers \
+           whose work was never merged and that did not change for {days} \
+           days. Their unmerged changes and memory notes are gone.",
+          names.join(", "),
+          if names.len() == 1 { "is" } else { "are" }
+        ),
+        Icon::Clock,
+        "Prune stale",
+      ))
+    }
     _ => None,
   };
   if let Some((text, icon, verb)) = ask {

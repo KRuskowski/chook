@@ -4,7 +4,8 @@
 //! commits ahead and behind, changed lines, the room it takes and its age.
 //! Enter on one prints it in full and offers what can be done with it:
 //! watch, merge, resume, rename, open (a shell there, or its path), drop.
-//! The list ends with `prune` when there are merged or dropped leftovers.
+//! The list ends with `prune` when there are merged or dropped leftovers,
+//! and `prune stale` when finished helpers' unmerged work went stale.
 //!
 //! The dialog only chooses; what it chose comes back as an [`Action`],
 //! which the chat carries out (a merge needs the chat's event loop for
@@ -29,6 +30,7 @@ use crate::wrap;
 const DIM: Style = Style::new().effects(Effects::DIMMED);
 const BOLD: Style = Style::new().effects(Effects::BOLD);
 const PRUNE: &str = "\u{1}prune";
+const PRUNE_STALE: &str = "\u{1}prune-stale";
 
 /// What the user chose to do with a workspace (by its workspace name).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +51,8 @@ pub enum Action {
   Path(String),
   /// Drop the merged ones and forget the dropped ones (asks first).
   Prune,
+  /// Drop the stale ones, unmerged work included (asks first).
+  PruneStale,
 }
 
 /// `/workspaces`: the dialog. `pick` is `None` without an input box: the
@@ -90,6 +94,9 @@ pub fn run(
     if chosen == PRUNE {
       return Some(Action::Prune);
     }
+    if chosen == PRUNE_STALE {
+      return Some(Action::PruneStale);
+    }
     match workspace(engine, &chosen, pick, shell) {
       Ok(Some(action)) => return Some(action),
       Ok(None) => {}
@@ -120,9 +127,16 @@ fn choose(list: &WorkspaceList, pick: &mut Pick) -> Result<Option<String>> {
   if let Some(about) = prune_about(&list.workspaces) {
     items.push(Item::new("prune", &about).with_id(PRUNE));
   }
+  if let Some(about) = stale_about(list) {
+    items.push(Item::new("prune stale", &about).with_id(PRUNE_STALE));
+  }
   let n = list.workspaces.len();
   let mut picker = Picker::new(
-    &format!("Workspaces · {n}{}", repos_title(&list.repos)),
+    &format!(
+      "Workspaces · {n}{}{}",
+      total_title(list),
+      repos_title(&list.repos)
+    ),
     "workspaces",
     None,
   );
@@ -139,6 +153,36 @@ fn repos_title(repos: &[String]) -> String {
   } else {
     String::new()
   }
+}
+
+/// ` · 710 MB` (` · 710 MB…` while sizes are still measured).
+pub fn total_title(list: &WorkspaceList) -> String {
+  match list.disk_bytes {
+    Some(b) if b > 0 || list.disk_pending => format!(
+      " · {}{}",
+      human_size(b),
+      if list.disk_pending { "…" } else { "" }
+    ),
+    _ => String::new(),
+  }
+}
+
+/// `delete 3 stale (unmerged work, unchanged for 14 days or more)`, when
+/// there are stale workspaces.
+pub fn stale_about(list: &WorkspaceList) -> Option<String> {
+  let n = list
+    .workspaces
+    .iter()
+    .filter(|w| w.stale && !w.live)
+    .count();
+  (n > 0).then(|| {
+    format!(
+      "delete {n} stale (unmerged work, unchanged for {} days or more)",
+      list
+        .stale_days
+        .unwrap_or(chook_core::settings::DEFAULT_STALE_DAYS)
+    )
+  })
 }
 
 /// `delete 2 merged · forget 1 dropped`, when there is anything to prune.
@@ -225,10 +269,17 @@ pub fn columns(
     (_, _, Some(f)) => format!("{f} file{}", if f == 1 { "" } else { "s" }),
     _ => "–".to_string(),
   };
-  let size = w.disk_bytes.map(human_size).unwrap_or_else(|| "–".into());
+  let size = match (w.disk_bytes, w.disk_pending) {
+    (Some(b), false) => human_size(b),
+    (Some(b), true) => format!("{}…", human_size(b)),
+    (None, true) => "…".to_string(),
+    (None, false) => "–".to_string(),
+  };
   let when = age(w.updated.as_deref().unwrap_or(&w.created), now);
   let state = if w.live && w.state == HelperState::Running {
     "running".to_string()
+  } else if w.stale {
+    format!("{} · stale", state_name(w.state))
   } else {
     state_name(w.state).to_string()
   };
@@ -488,6 +539,20 @@ fn print_plain(list: &WorkspaceList) {
   for item in rows(&list.workspaces, now) {
     ui::print_text(&format!("{}  {}", item.name, item.about), "    ");
   }
+  if let Some(b) = list.disk_bytes {
+    note(&format!(
+      "together {}{}",
+      human_size(b),
+      if list.disk_pending {
+        " so far (still measuring)"
+      } else {
+        ""
+      }
+    ));
+  }
+  if let Some(about) = stale_about(list) {
+    note(&format!("/prune stale: {about}"));
+  }
   if let Some(dir) = &list.workspaces_dir {
     note(&format!("workspaces in {dir}"));
   }
@@ -548,6 +613,8 @@ mod tests {
       finished: None,
       elapsed_secs: None,
       disk_bytes: Some(1_250_000),
+      disk_pending: false,
+      stale: false,
       path: Some(format!("/ws/{name}")),
       multi: repos.len() > 1,
       repos,
@@ -657,6 +724,33 @@ mod tests {
       Some("delete 1 merged · forget 2 dropped")
     );
     assert_eq!(prune_about(&list[3..]), None);
+  }
+
+  #[test]
+  fn stale_workspaces_and_the_total_are_shown() {
+    let mut old = ws("a", HelperState::Done, vec![repo("app", 1, 5)]);
+    old.stale = true;
+    let mut measuring = ws("b", HelperState::Failed, vec![]);
+    measuring.disk_pending = true;
+    measuring.disk_bytes = None;
+    let mut list = WorkspaceList {
+      workspaces: vec![old.clone(), measuring.clone()],
+      disk_bytes: Some(710_000_000),
+      disk_pending: true,
+      stale_days: Some(14),
+      ..WorkspaceList::default()
+    };
+    assert_eq!(columns(&old, noon())[0], "done · stale");
+    assert_eq!(columns(&measuring, noon())[5], "…");
+    assert_eq!(total_title(&list), " · 710 MB…");
+    assert_eq!(
+      stale_about(&list).as_deref(),
+      Some("delete 1 stale (unmerged work, unchanged for 14 days or more)")
+    );
+    list.disk_pending = false;
+    list.workspaces.remove(0);
+    assert_eq!(total_title(&list), " · 710 MB");
+    assert_eq!(stale_about(&list), None);
   }
 
   #[test]

@@ -898,9 +898,9 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
           .and_then(value),
       )
     }),
-    method::WORKSPACES_PRUNE => {
-      off_thread(engine, |e| e.prune_workspaces().map_err(failed))
-    }
+    method::WORKSPACES_PRUNE => with_params!(p::WorkspacePruneParams, |p| {
+      off_thread(engine, move |e| e.prune_workspaces(p.stale).map_err(failed))
+    }),
     method::WORKSPACES_RESUME => with_params!(p::WorkspaceResumeParams, |p| {
       if p.text.trim().is_empty() {
         ready(Err(rpc_error(

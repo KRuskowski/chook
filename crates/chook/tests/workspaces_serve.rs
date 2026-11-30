@@ -526,7 +526,11 @@ fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {
   .unwrap();
   std::fs::write(
     home.join("config.toml"),
-    format!("workspaces_dir = '{}'\n", home.join("ws").display()),
+    // Merged workspaces stay, so that the test can look at one.
+    format!(
+      "workspaces_dir = '{}'\n[helpers]\nkeep_merged = true\n",
+      home.join("ws").display()
+    ),
   )
   .unwrap();
   (tmp, home, shop)
