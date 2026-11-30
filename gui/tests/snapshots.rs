@@ -411,6 +411,125 @@ fn streaming_transcript_with_code() {
   check("transcript", &mut app);
 }
 
+/// A turn that reads the web: a search, a page indexed, a page given
+/// whole, and a new site waiting for the user's yes.
+fn web_lines() -> Vec<Incoming> {
+  vec![
+    event(json!({"type": "user_message",
+                 "text": "How long do duck eggs take to hatch?"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 1})),
+    event(
+      json!({"type": "tool_started", "id": "w1", "tool": "web_search",
+                 "label": "web_search \"duck egg incubation\""}),
+    ),
+    event(json!({"type": "web_searched", "tool_id": "w1",
+      "query": "duck egg incubation", "via": "searxng",
+      "results": [
+        {"title": "Incubating duck eggs", "domain": "poultry.example.org",
+         "url": "https://poultry.example.org/ducks"},
+        {"title": "Hatching chart for waterfowl",
+         "domain": "hens.example.com",
+         "url": "https://hens.example.com/chart"},
+        {"title": "Muscovy ducks", "domain": "en.wikipedia.org",
+         "url": "https://en.wikipedia.org/wiki/Muscovy_duck"}]})),
+    event(
+      json!({"type": "tool_finished", "id": "w1", "outcome": "done",
+      "title": "web_search \"duck egg incubation\"",
+      "detail": "3 results: poultry.example.org, hens.example.com, \
+                 en.wikipedia.org",
+      "tool": "web_search"}),
+    ),
+    event(json!({"type": "tools_finished"})),
+    event(json!({"type": "request_started", "model": "claude-opus"})),
+    event(json!({"type": "request_finished", "interrupted": false})),
+    event(json!({"type": "tools_started", "count": 2})),
+    event(
+      json!({"type": "tool_started", "id": "w2", "tool": "web_fetch",
+                 "label": "web_fetch en.wikipedia.org/wiki/Muscovy_duck"}),
+    ),
+    event(json!({"type": "web_fetched", "tool_id": "w2", "page": {
+      "requested": "https://en.wikipedia.org/wiki/Muscovy_duck",
+      "url": "https://en.wikipedia.org/wiki/Muscovy_duck",
+      "domain": "en.wikipedia.org", "title": "Muscovy duck - Wikipedia",
+      "status": 200, "kind": "html", "bytes": 412000, "kept": 61000,
+      "tokens": 15250, "indexed": true, "document": "d00c0ffee",
+      "chunks": 21}})),
+    event(
+      json!({"type": "tool_finished", "id": "w2", "outcome": "done",
+      "title": "web_fetch en.wikipedia.org/wiki/Muscovy_duck",
+      "detail": "en.wikipedia.org · \"Muscovy duck - Wikipedia\" · 402 KB → \
+                 60 KB · indexed, 21 passages",
+      "tool": "web_fetch"}),
+    ),
+    event(
+      json!({"type": "tool_started", "id": "w3", "tool": "web_fetch",
+                 "label": "web_fetch poultry.example.org/ducks"}),
+    ),
+    event(json!({"type": "web_fetched", "tool_id": "w3", "page": {
+      "requested": "https://poultry.example.org/ducks",
+      "url": "https://poultry.example.org/ducks",
+      "domain": "poultry.example.org", "title": "Incubating duck eggs",
+      "status": 200, "kind": "html", "bytes": 38000, "kept": 7400,
+      "tokens": 1850, "cached": true}})),
+    event(
+      json!({"type": "tool_finished", "id": "w3", "outcome": "done",
+      "title": "web_fetch poultry.example.org/ducks",
+      "detail": "poultry.example.org · \"Incubating duck eggs\" · 37 KB → \
+                 7 KB · cached",
+      "tool": "web_fetch"}),
+    ),
+    event(json!({"type": "approval_requested", "id": 2,
+      "title": "web_fetch hens.example.com/chart",
+      "summary": "Fetch https://hens.example.com/chart from hens.example.com",
+      "diff": "", "verb": "fetch?", "class": "web",
+      "target": "fetch from hens.example.com",
+      "answers": ["yes", "session", "permanent", "no", "decline", "quit"],
+      "session_rule": "allow web:hens.example.com",
+      "permanent_rule": "allow = [\"web:hens.example.com\"]",
+      "permanent_file": "/home/me/.config/chook/config.toml"})),
+  ]
+}
+
+#[test]
+fn web_cards_and_a_new_site() {
+  let mut app = session(true);
+  app.pump(web_lines());
+  check("web", &mut app);
+  // The page's title is a link, opened only by a click, by the browser.
+  let id = app
+    .shown()
+    .items()
+    .iter()
+    .find(|i| {
+      matches!(&i.entry, chook_gui::transcript::Entry::Tool { id: Some(t), .. }
+        if t == "w2")
+    })
+    .map(|i| i.id)
+    .unwrap();
+  assert!(app.glue.is_empty());
+  let action =
+    format!("web{id}:link:https://en.wikipedia.org/wiki/Muscovy_duck");
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  app.settle();
+  assert!(
+    find(&app, &action).is_some(),
+    "the link is not on the screen"
+  );
+  assert!(app.click(&action));
+  assert_eq!(
+    app.glue,
+    [chook_gui::app::GlueRequest::OpenUrl(
+      "https://en.wikipedia.org/wiki/Muscovy_duck".into()
+    )]
+  );
+  // Anything but the web is not opened.
+  app.glue.clear();
+  assert!(app.click(&format!("web{id}:link:file:///etc/passwd")));
+  assert!(app.glue.is_empty());
+}
+
 #[test]
 fn approval_card_with_diff() {
   let mut app = session(true);

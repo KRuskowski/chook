@@ -221,14 +221,29 @@ The JSON Schemas are `memory-*.json` in [protocol/](protocol/): `memory-list-par
 
 A large text file or PDF attached to a question is indexed instead of sent whole ([documents.md](documents.md)): the attachment in `user_message` and in the history carries `document`, and the model searches it with the `search_document` and `read_document` tools, whose lines come as `tool_started`/`tool_finished` like any call (`search_document "failed logons"` → `5 passages: p. 66, p. 67`). While it is indexed, `document_indexing` events report the progress (`stage` `reading`, `chunking`, `vectors`, `indexing`; `done` of `total`), and `document_indexed` follows once it is searchable, before the `user_message`. `capabilities.documents` says the session indexes files (it has the file tools); without, large files are cut as before and the methods fail with `-32000`.
 
-`DocumentInfo` ([document-result.json](protocol/document-result.json)) is `{id, name, format, size, pages?, lines?, chunks, text_tokens, headings, scope, scope_label?, vectors, added, in_conversation}`: `format` is `pdf`, `markdown`, `code` or `text`; `chunks` the passages it was cut into; `text_tokens` about what the whole text would cost; `scope` where it is kept: `conversation` (deleted with it), `project` (`scope_label` names the project) or `global`; `vectors` that meaning search is ready for it (until then search matches words); `added` RFC 3339. `DocumentList` is `{documents, enabled, off?, meaning}`: this conversation's first, then the project's and global ones, newest first within each; `meaning` that the local model is loaded. `document` in the params is a document's id or name. The methods act as the user, never wait for a turn, and need no approval.
+`DocumentInfo` ([document-result.json](protocol/document-result.json)) is `{id, name, format, size, pages?, lines?, chunks, text_tokens, headings, scope, scope_label?, vectors, added, in_conversation, url?}`: `format` is `pdf`, `markdown`, `code` or `text`; `chunks` the passages it was cut into; `text_tokens` about what the whole text would cost; `scope` where it is kept: `conversation` (deleted with it), `project` (`scope_label` names the project) or `global`; `vectors` that meaning search is ready for it (until then search matches words); `added` RFC 3339. `DocumentList` is `{documents, enabled, off?, meaning}`: this conversation's first, then the project's and global ones, newest first within each; `meaning` that the local model is loaded. `document` in the params is a document's id or name. The methods act as the user, never wait for a turn, and need no approval.
 
 ```text
 > {"jsonrpc":"2.0","id":11,"method":"documents/keep","params":{"document":"NIST.SP.800-53r5.pdf","to":"project"}}
 < {"jsonrpc":"2.0","id":11,"result":{"document":{"id":"d3fa2c1b0","name":"NIST.SP.800-53r5.pdf","format":"pdf","size":6073678,"pages":492,"chunks":795,"text_tokens":418110,"headings":357,"scope":"project","scope_label":"app","vectors":true,"added":"2026-11-29T17:10:00+01:00","in_conversation":false}}}
 ```
 
-The JSON Schemas are `document-*.json` in [protocol/](protocol/): `document-list`, `document-params` (`documents/forget`), `document-keep-params` and `document-result`.
+The JSON Schemas are `document-*.json` in [protocol/](protocol/): `document-list`, `document-params` (`documents/forget`), `document-keep-params` and `document-result`. A page `web_fetch` indexed is a document like any other, with its address in `url`.
+
+## Web
+
+The model's `web_fetch` and `web_search` calls ([web.md](web.md)) come as `tool_started`/`tool_finished` lines like any call (`web_fetch docs.rs/serde` → `docs.rs · "serde - Rust" · 120 KB → 9 KB · indexed, 12 passages`), and before the `tool_finished` the engine sends what they got, naming the line in `tool_id`:
+
+- `web_fetched` with `page` (`WebPage`): `{requested, url, domain, title?, status, kind, bytes, kept, tokens, indexed, document?, chunks?, cached, truncated, redirects}`: the address asked for and where it led, its host as the permission rules see it, the HTTP status (`304` when the cache was confirmed), `kind` (`html`, `markdown`, `text`, `json`, `pdf`), the bytes received and the bytes of text kept, about how many tokens those are, whether the page was indexed (then `document` is its id and `chunks` its passages, and a `document_indexed` event with `url` follows) and whether it came from the cache;
+- `web_searched` with `query`, `via` (`provider`, `searxng`, `brave`, `tavily`), `results` (`[{title, url, domain, snippet?}]`) and `error?`. Searches the provider ran inside its answer (Claude's server tool) get a line of their own after the request's text, with `via: "provider"`.
+
+A new site asks first: `approval_requested` with `class: "web"`, `verb: "fetch?"`, `target: "fetch from <host>"` and the rules `allow web:<host>` (session) and `allow = ["web:<host>"]` (permanent). Show the address as text and open it only when the user clicks it.
+
+```text
+< {"jsonrpc":"2.0","method":"event","params":{"type":"web_fetched","tool_id":"t7","page":{"requested":"https://docs.rs/serde","url":"https://docs.rs/serde/latest/serde/","domain":"docs.rs","title":"serde - Rust","status":200,"kind":"html","bytes":120344,"kept":9120,"tokens":2280,"indexed":false,"cached":false,"truncated":false,"redirects":1}}}
+```
+
+The schemas are in [event.json](protocol/event.json) (`WebPage`, `WebResult`).
 
 ## Workspaces
 
@@ -437,6 +452,9 @@ Server to client: `{"jsonrpc": "2.0", "method": "event", "params": {"type": "...
 | `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message` |
 | `checkpoint_recorded` | `turn, files` | the turn that just ended changed these files, and chook kept what they were (see [Checkpoints](#checkpoints)) |
 | `rewound` | `Rewound` | files were put back or the conversation taken back (`session/rewind`) |
+| `document_indexed` | `document` | a file is indexed and searchable (`DocumentInfo`), before its `user_message`; also a long web page, with `url` |
+| `web_fetched` | `tool_id?, page` | `web_fetch` got a page (`WebPage`, see [Web](#web)), before its `tool_finished` |
+| `web_searched` | `tool_id?, query, via, results, error?` | a web search ran: `web_search`, or the provider's own inside its answer (`via: "provider"`) |
 | `mcp_server` | `McpServerInfo` | an MCP server's state, tools or prompts changed (see [MCP servers](#mcp-servers)) |
 | `error` | `message` | something failed outside a turn |
 

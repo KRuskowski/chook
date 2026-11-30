@@ -29,7 +29,7 @@ use crate::model::{
   mode_name,
 };
 use crate::motion;
-use crate::transcript::{Entry, Item, ToolState};
+use crate::transcript::{Entry, Item, ToolState, Web};
 use crate::ui::{self, Icon, Look, Rich};
 
 pub mod attach;
@@ -140,6 +140,134 @@ pub fn tool_icon(tool: &str) -> Icon {
     Icon::Globe
   } else {
     Icon::Wrench
+  }
+}
+
+/// A domain as a small chip: its name, no picture from the site.
+fn domain_chip(domain: &str, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let mut chip = ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 4.0,
+      align_items: Align::Center,
+      ..Layout::default()
+    },
+    3.0,
+    BoxStyle::fill(c.surface)
+      .with_radius(6.0)
+      .with_border(c.border, 1.0),
+    vec![
+      Rich::new()
+        .icon(Icon::Globe, c.text_secondary)
+        .add(" ", c.text)
+        .add(&ui::fit(domain, FontFace::Sans, 12.0, 260.0), c.text)
+        .label(12.0),
+    ],
+  );
+  ui::set_height(&mut chip, 22.0);
+  chip
+}
+
+/// A link for a web card's markdown: the text with `[`, `]` escaped,
+/// the address only when it is http or https.
+fn web_link(text: &str, url: &str) -> String {
+  let text = text.replace('[', "\\[").replace(']', "\\]");
+  if url.starts_with("https://") || url.starts_with("http://") {
+    let url = url
+      .replace(' ', "%20")
+      .replace(')', "%29")
+      .replace('(', "%28");
+    format!("[{text}]({url})")
+  } else {
+    text
+  }
+}
+
+/// What a web call got: the page's domain, its title as a link (opened
+/// only on a click), sizes and whether it was indexed; or a search's
+/// results. Links report `web<id>:link:<url>` (see `App::click`).
+fn web_card(id: u64, web: &Web, theme: &Theme) -> Widget {
+  let c = &theme.colors;
+  let link_style = small_md(theme, c.text_secondary, 12.5);
+  match web {
+    Web::Page(p) => {
+      let mut meta = format!(
+        "{} → {}",
+        chook_protocol::attach::size_label(p.bytes),
+        chook_protocol::attach::size_label(p.kept)
+      );
+      if p.indexed {
+        meta.push_str(&format!(
+          " · indexed, {} passages",
+          p.chunks.unwrap_or_default()
+        ));
+      }
+      if p.cached {
+        meta.push_str(" · cached");
+      }
+      if p.truncated {
+        meta.push_str(" · cut at the size limit");
+      }
+      let head = ui::row(
+        8.0,
+        22.0,
+        vec![
+          domain_chip(&p.domain, theme),
+          ui::label(&meta, 12.0, c.text_secondary),
+        ],
+      );
+      let title = p.title.clone().unwrap_or_else(|| p.url.clone());
+      let link = ui::markdown(
+        Some(format!("web{id}")),
+        &web_link(&title, &p.url),
+        link_style,
+      );
+      ui::column(4.0, vec![head, link])
+    }
+    Web::Search {
+      via,
+      results,
+      error,
+      ..
+    } => {
+      let via = match via.as_str() {
+        "provider" => "the provider's search".to_string(),
+        "searxng" => "SearXNG".to_string(),
+        "brave" => "Brave Search".to_string(),
+        "tavily" => "Tavily".to_string(),
+        other => other.to_string(),
+      };
+      let mut lines: Vec<String> = results
+        .iter()
+        .take(8)
+        .map(|r| {
+          let title = if r.title.is_empty() { &r.url } else { &r.title };
+          format!("- {} · {}", web_link(title, &r.url), r.domain)
+        })
+        .collect();
+      if results.len() > 8 {
+        lines.push(format!("- … {} more", results.len() - 8));
+      }
+      if let Some(e) = error {
+        lines.push(e.clone());
+      }
+      let n = results.len();
+      let head = ui::label(
+        &format!("{n} result{} by {via}", if n == 1 { "" } else { "s" }),
+        12.0,
+        c.text_secondary,
+      );
+      let mut parts = vec![head];
+      if !lines.is_empty() {
+        parts.push(ui::markdown(
+          Some(format!("web{id}")),
+          &lines.join("\n"),
+          link_style,
+        ));
+      }
+      ui::column(4.0, parts)
+    }
   }
 }
 
@@ -1806,6 +1934,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       detail,
       tool,
       attachments,
+      web,
       ..
     } => {
       // The tool's own icon once done; how it stands before and if not.
@@ -1822,7 +1951,10 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         _ => title.clone().unwrap_or_else(|| label.clone()),
       };
       let mut text = format!("**{dot}** {what}");
-      if let Some(d) = detail.as_ref().filter(|d| !d.is_empty()) {
+      // A web card says it all below.
+      if let Some(d) =
+        detail.as_ref().filter(|d| !d.is_empty() && web.is_none())
+      {
         text.push_str(" · ");
         text.push_str(d);
       }
@@ -1833,9 +1965,17 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         text = format!("{} {text}", Icon::CornerDownRight);
       }
       let line = ui::markdown(body_id, &text, s);
-      match attach::card_files(id, attachments, true, theme) {
-        Some(files) => indented(ui::column(6.0, vec![line, files])),
-        None => indented(line),
+      let mut parts = vec![line];
+      if let Some(w) = web {
+        parts.push(web_card(id, w, theme));
+      }
+      if let Some(files) = attach::card_files(id, attachments, true, theme) {
+        parts.push(files);
+      }
+      if parts.len() == 1 {
+        indented(parts.remove(0))
+      } else {
+        indented(ui::column(6.0, parts))
       }
     }
     Entry::Command {

@@ -97,6 +97,22 @@ pub fn plan(a: &Attachment, native: bool) -> Plan {
   if index { Plan::Index } else { Plan::Send }
 }
 
+/// What [`Documents::index_source`] indexes.
+#[derive(Debug, Clone, Default)]
+pub struct Source {
+  pub name: String,
+  /// Bytes of the original (the file, the page as fetched).
+  pub size: u64,
+  pub format: Format,
+  /// The text (not for a PDF).
+  pub text: String,
+  /// A PDF's pages.
+  pub pages: Vec<String>,
+  pub bookmarks: Vec<Bookmark>,
+  /// The web address it came from.
+  pub url: Option<String>,
+}
+
 /// A document with the set it is in.
 #[derive(Debug, Clone)]
 pub struct Listed {
@@ -133,6 +149,7 @@ impl Listed {
       vectors: d.vectors.is_some(),
       added: d.added.clone(),
       in_conversation: self.in_conversation,
+      url: d.url.clone(),
     }
   }
 }
@@ -390,13 +407,46 @@ impl Documents {
     a: &Attachment,
     progress: Progress,
   ) -> Result<Attachment> {
-    let started = std::time::Instant::now();
     progress("reading", 0, 1);
     let (format, text, pages, bookmarks) = source(a)?;
+    let doc = self.index_source(
+      conversation,
+      &Source {
+        name: a.name.clone(),
+        size: a.size,
+        format,
+        text,
+        pages,
+        bookmarks,
+        url: None,
+      },
+      progress,
+    )?;
+    Ok(attachment_of(a, &doc))
+  }
+
+  /// Indexes a text (or a PDF's pages) in the conversation
+  /// `conversation`, reporting progress: the document, or the one indexed
+  /// before with the same text.
+  pub fn index_source(
+    &self,
+    conversation: &str,
+    src: &Source,
+    progress: Progress,
+  ) -> Result<DocMeta> {
+    let started = std::time::Instant::now();
+    let Source {
+      format,
+      text,
+      pages,
+      bookmarks,
+      ..
+    } = src;
+    let (format, text, pages, bookmarks) = (*format, text, pages, bookmarks);
     let sha = {
       let mut h = Sha256::new();
       h.update(text.as_bytes());
-      for p in &pages {
+      for p in pages {
         h.update(p.as_bytes());
         h.update(b"\x0c");
       }
@@ -408,20 +458,20 @@ impl Documents {
     self.set_conversation(Some(conversation.to_string()));
     if let Some(known) = self.list()?.into_iter().find(|l| l.doc.sha256 == sha)
     {
-      return Ok(attachment_of(a, &known.doc));
+      return Ok(known.doc);
     }
     let total_pages = pages.len() as u64;
     progress("chunking", 0, total_pages.max(1));
     let cut = if format == Format::Pdf {
-      chunk::cut_pdf(&pages, &bookmarks)
+      chunk::cut_pdf(pages, bookmarks)
     } else {
-      chunk::cut_text(format, &text)
+      chunk::cut_text(format, text)
     };
     if cut.chunks.is_empty() {
-      bail!("`{}` has no text to index (a scan?)", a.name);
+      bail!("`{}` has no text to index (a scan?)", src.name);
     }
     if cut.chunks.len() as u64 >= store::MAX_CHUNKS as u64 {
-      bail!("`{}` is too long to index", a.name);
+      bail!("`{}` is too long to index", src.name);
     }
     let n = cut.chunks.len() as u64;
     progress("chunking", total_pages.max(1), total_pages.max(1));
@@ -470,7 +520,7 @@ impl Documents {
     let text_tokens = text_bytes.div_ceil(4);
     let outline = outline::outline(&outline::Facts {
       format,
-      size: a.size,
+      size: src.size,
       pages: page_count,
       lines,
       chunks: n as u32,
@@ -481,9 +531,9 @@ impl Documents {
     let doc = DocMeta {
       id: format!("d{key:08x}"),
       key,
-      name: a.name.clone(),
+      name: src.name.clone(),
       format,
-      size: a.size,
+      size: src.size,
       pages: page_count,
       lines,
       chunks: n as u32,
@@ -493,6 +543,7 @@ impl Documents {
       sha256: sha,
       added: chrono::Local::now().to_rfc3339(),
       vectors: None,
+      url: src.url.clone(),
     };
     open.add(
       doc.clone(),
@@ -505,12 +556,12 @@ impl Documents {
     crate::trace::event(|| {
       format!(
         "documents: indexed {} ({} passages) in {} ms",
-        a.name,
+        src.name,
         n,
         started.elapsed().as_millis()
       )
     });
-    Ok(attachment_of(a, &doc))
+    Ok(doc)
   }
 
   /// Moves a document to `to` (`project` or `global`, or back to this

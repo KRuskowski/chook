@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>coop::Roost - Rust</title></head>
+<body>
+<div class="topbar">
+  <div class="menu"><a href="/">Docs home</a> <a href="/search">Search</a></div>
+</div>
+<div class="wrapper">
+  <div class="toc">
+    <a href="#methods">Methods</a> <a href="#examples">Examples</a>
+  </div>
+  <div class="body">
+    <div class="content">
+      <h1>Struct <code>coop::Roost</code></h1>
+      <pre class="rust item-decl">pub struct Roost { /* private fields */ }</pre>
+      <p>A place where hens sleep. Each roost holds up to
+        <code>capacity</code> hens and keeps them in the order they came.</p>
+      <h2 id="methods">Methods</h2>
+      <dl>
+        <dt><code>fn new(capacity: usize) -&gt; Roost</code></dt>
+        <dd>Makes an empty roost.</dd>
+        <dt><code>fn perch(&amp;mut self, hen: Hen) -&gt; Result&lt;(), Full&gt;</code></dt>
+        <dd>Adds a hen, or says the roost is full.</dd>
+      </dl>
+      <h2 id="examples">Examples</h2>
+      <pre><code class="language-rust">let mut r = Roost::new(2);
+r.perch(Hen::new("Ada")).unwrap();
+// A string with ``` in it.
+let fence = "```";</code></pre>
+      <p>See also <a href="https://docs.example.org/coop/struct.Hen.html">Hen</a>
+        and <a href="struct.Nest.html">Nest</a>.</p>
+    </div>
+  </div>
+</div>
+<div class="footer-links"><a href="/terms">Terms</a> · <a href="/status">Status</a></div>
+</body>
+</html>

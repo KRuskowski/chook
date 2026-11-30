@@ -198,6 +198,14 @@ impl std::fmt::Debug for Sandbox {
   }
 }
 
+/// What some audit lines keep besides the paths: a command, a web
+/// fetch or search.
+#[derive(Default)]
+struct Extra {
+  command: Option<crate::audit::CommandRecord>,
+  web: Option<crate::audit::WebRecord>,
+}
+
 impl Sandbox {
   /// Locks the tools into `root`, which must be an existing folder.
   pub fn new(root: impl AsRef<Path>, access: Access) -> io::Result<Sandbox> {
@@ -619,7 +627,28 @@ impl Sandbox {
     detail: Option<&str>,
     command: crate::audit::CommandRecord,
   ) {
-    self.log_with(tool, Vec::new(), outcome, bytes, detail, Some(command));
+    let extra = Extra {
+      command: Some(command),
+      web: None,
+    };
+    self.log_with(tool, Vec::new(), outcome, bytes, detail, extra);
+  }
+
+  /// Records a `web_fetch` or `web_search` call with what went where.
+  pub fn record_web(
+    &self,
+    tool: &str,
+    outcome: Outcome,
+    bytes: u64,
+    detail: Option<&str>,
+    web: crate::audit::WebRecord,
+  ) {
+    let paths = web.url.iter().cloned().collect();
+    let extra = Extra {
+      command: None,
+      web: Some(web),
+    };
+    self.log_with(tool, paths, outcome, bytes, detail, extra);
   }
 
   fn log(
@@ -630,7 +659,7 @@ impl Sandbox {
     bytes: u64,
     detail: Option<&str>,
   ) {
-    self.log_with(tool, paths, outcome, bytes, detail, None);
+    self.log_with(tool, paths, outcome, bytes, detail, Extra::default());
   }
 
   fn log_with(
@@ -640,7 +669,7 @@ impl Sandbox {
     outcome: Outcome,
     bytes: u64,
     detail: Option<&str>,
-    command: Option<crate::audit::CommandRecord>,
+    extra: Extra,
   ) {
     if let Ok(mut last) = self.last_outcome.lock() {
       *last = Some(outcome);
@@ -651,7 +680,8 @@ impl Sandbox {
     entry.bytes = bytes;
     entry.detail = detail;
     entry.decision = self.decision.lock().ok().and_then(|d| d.clone());
-    entry.command = command;
+    entry.command = extra.command;
+    entry.web = extra.web;
     if let Err(e) = audit.record(&entry)
       && let Ok(mut slot) = self.audit_error.lock()
     {

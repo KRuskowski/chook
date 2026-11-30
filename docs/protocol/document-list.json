@@ -97,6 +97,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "url": {
+          "description": "A web page's address (fetched with `web_fetch`, see docs/web.md).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "vectors": {
           "description": "Every passage has its vector for meaning search; until then search\nmatches words only.",
           "type": "boolean"

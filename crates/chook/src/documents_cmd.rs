@@ -194,6 +194,7 @@ mod tests {
       vectors,
       added: "2026-11-29T12:00:00+01:00".into(),
       in_conversation: scope == p::DocumentScope::Conversation,
+      url: None,
     }
   }
 

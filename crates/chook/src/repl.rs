@@ -1625,6 +1625,9 @@ impl Repl {
       }
       // `/rewind` prints what it did itself.
       Event::Rewound(_) => Ok(()),
+      // A page web_fetch indexed: its own line says so.
+      Event::DocumentIndexed { document } if document.url.is_some() => Ok(()),
+      Event::WebFetched { .. } | Event::WebSearched { .. } => Ok(()),
       Event::DocumentIndexed { document } => {
         let (title, detail) = crate::documents_cmd::indexed_lines(&document);
         let task = self
@@ -3071,8 +3074,8 @@ impl Repl {
             if row.narrower == 1 { "" } else { "s" }
           ));
         }
-        if row.class == Class::Net {
-          about.push_str(" · reserved");
+        if row.class == Class::Web {
+          about.push_str(" · new sites; web:search for searching");
         }
         items.push(Item::new(row.class.name(), &about));
       }

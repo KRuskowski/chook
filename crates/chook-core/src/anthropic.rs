@@ -250,6 +250,10 @@ pub fn convert_tools(tools: &Value) -> Vec<Value> {
     .into_iter()
     .flatten()
     .filter_map(|t| {
+      // The provider's own tools (web search) go as they are.
+      if crate::web::native::is_server_tool(t) {
+        return Some(t.clone());
+      }
       let f = t.get("function").unwrap_or(t);
       let name = f["name"].as_str()?;
       let mut tool = Map::new();
@@ -285,6 +289,8 @@ pub struct Usage {
   pub cache_read: u64,
   /// Input tokens written to the prompt cache.
   pub cache_write: u64,
+  /// Web searches the provider ran (its `web_search` server tool).
+  pub web_searches: u64,
 }
 
 impl Usage {
@@ -306,6 +312,9 @@ impl Usage {
     }
     if let Some(n) = field("cache_creation_input_tokens") {
       self.cache_write = n;
+    }
+    if let Some(n) = u["server_tool_use"]["web_search_requests"].as_u64() {
+      self.web_searches = n;
     }
   }
 }
@@ -390,7 +399,8 @@ pub fn cost(model: &str, u: &Usage) -> Option<f64> {
     per(u.input, p.input)
       + per(u.cache_write, p.cache_write)
       + per(u.cache_read, p.cache_read)
-      + per(u.output, p.output),
+      + per(u.output, p.output)
+      + u.web_searches as f64 * crate::web::native::PRICE_PER_SEARCH,
   )
 }
 
@@ -450,7 +460,7 @@ impl Decoder {
       "content_block_start" => {
         let block = v["content_block"].clone();
         match block["type"].as_str().unwrap_or("") {
-          "tool_use" => {
+          "tool_use" | "server_tool_use" => {
             if let Some(name) = block["name"].as_str() {
               events.push(Event::ToolCallStarted(name.to_string()));
             }
@@ -467,6 +477,7 @@ impl Decoder {
               events.push(Event::Reasoning(t.to_string()));
             }
           }
+          "web_search_tool_result" => events.push(search_results(&block)),
           _ => {}
         }
         *self.slot(index) = block;
@@ -519,6 +530,12 @@ impl Decoder {
           if let Ok(input) = serde_json::from_str::<Value>(&self.json[index]) {
             self.blocks[index]["input"] = input;
           }
+        }
+        if let Some(query) = crate::web::native::query_of(&self.blocks[index]) {
+          events.push(Event::ServerSearch {
+            id: self.blocks[index]["id"].as_str().unwrap_or("").to_string(),
+            query,
+          });
         }
       }
       "message_delta" => {
@@ -607,11 +624,9 @@ impl Decoder {
          context window; /new starts a fresh one"
           .into(),
       )),
-      "pause_turn" => events.push(Event::Notice(
-        "the provider paused this answer; say \"continue\" to let the \
-         model go on"
-          .into(),
-      )),
+      // The provider's own tools ran out of rounds: sending the answer
+      // back lets them go on.
+      "pause_turn" => events.push(Event::Paused),
       _ => {}
     }
     Ok(events)
@@ -639,6 +654,15 @@ impl Decoder {
             events.push(Event::Content(t.to_string()));
           }
         }
+        "server_tool_use" => {
+          if let Some(query) = crate::web::native::query_of(block) {
+            events.push(Event::ServerSearch {
+              id: block["id"].as_str().unwrap_or("").to_string(),
+              query,
+            });
+          }
+        }
+        "web_search_tool_result" => events.push(search_results(block)),
         _ => {}
       }
       d.blocks.push(block.clone());
@@ -650,6 +674,19 @@ impl Decoder {
     d.stopped = true;
     events.extend(d.finish()?);
     Ok(events)
+  }
+}
+
+/// The event for a `web_search_tool_result` block.
+fn search_results(block: &Value) -> Event {
+  let (hits, error) = match crate::web::native::results_of(block) {
+    Ok(hits) => (hits, None),
+    Err(code) => (Vec::new(), Some(crate::web::native::explain(&code))),
+  };
+  Event::ServerSearchResults {
+    id: block["tool_use_id"].as_str().unwrap_or("").to_string(),
+    hits,
+    error,
   }
 }
 

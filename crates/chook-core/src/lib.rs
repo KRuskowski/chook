@@ -54,4 +54,5 @@ pub mod term;
 pub mod tools;
 pub mod trace;
 pub mod updates;
+pub mod web;
 pub mod workspace;

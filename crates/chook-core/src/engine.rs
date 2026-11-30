@@ -2094,11 +2094,19 @@ impl State {
   /// The tools of the next request: the agent's, and once the
   /// conversation was compacted, the ones that look back into it.
   fn tools_now(&self) -> Option<serde_json::Value> {
-    let mut tools = self.session.agent.as_ref().and_then(|a| a.tools())?;
+    let agent = self.session.agent.as_ref()?;
+    let mut tools = agent.tools()?;
     if !self.conv.compactions.is_empty()
       && let serde_json::Value::Array(list) = &mut tools
     {
       list.extend(ctx::tools::definitions());
+    }
+    // The provider's own web search (see crate::web::native).
+    if self.session.provider.protocol == config::Protocol::Anthropic
+      && let Some(search) = agent.native_search_tool()
+      && let serde_json::Value::Array(list) = &mut tools
+    {
+      list.push(search);
     }
     Some(tools)
   }
@@ -2612,7 +2620,24 @@ impl State {
         Some(t) => t.add(&turn),
         None => total = Some(turn.clone()),
       }
+      if !turn.searches.is_empty()
+        && let Some(agent) = &self.session.agent
+      {
+        agent.record_provider_searches(&turn.searches);
+      }
       let model = self.session.model.clone();
+      // The provider paused its own tools' work (web search): the answer
+      // so far goes back as it is, and the provider goes on.
+      if turn.paused && !turn.interrupted && turn.tool_calls.is_empty() {
+        let entry = Entry::assistant(turn.content, &model, false)
+          .with_blocks(turn.blocks);
+        self.conv.messages.push(entry);
+        rounds += 1;
+        if rounds >= MAX_ROUNDS {
+          break Ok(End::Rounds);
+        }
+        continue;
+      }
       if turn.interrupted || turn.tool_calls.is_empty() {
         if !turn.content.trim().is_empty() || !turn.interrupted {
           let entry = Entry::assistant(turn.content, &model, turn.interrupted)
@@ -2632,9 +2657,11 @@ impl State {
       );
       // A helper's workspace records the conversation it came from, which
       // gets its id when it is first saved; the checkpoints of changes
-      // are kept under that id too.
+      // are kept under that id too, and so are the pages web_fetch
+      // indexes in the conversation.
       let changes = |c: &crate::client::ToolCall| {
         c.name == "spawn_agent"
+          || c.name == crate::web::FETCH
           || crate::tools::WRITE_TOOLS.contains(&c.name.as_str())
       };
       if self.conv.id.is_none() && calls.iter().any(changes) {

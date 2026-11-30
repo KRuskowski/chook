@@ -19,6 +19,7 @@ An AI assistant that works on your files, in a window or in the terminal, with a
 - **Memory.** `CHOOK.md` instruction files (and the `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Copilot files a project may already have) plus facts the model remembers between conversations, all kept on your computer. See [docs/memory.md](docs/memory.md).
 - **Long sessions.** A meter shows how full the model's context window is. When it fills up, chook summarizes the older part and keeps everything it took out searchable on your computer, so details come back when they are needed. See [docs/context.md](docs/context.md).
 - **MCP servers.** Model Context Protocol tool servers (GitHub, an issue tracker, a database) from your config, or from a project's `.mcp.json` once you approve them; the same permission rules apply, and on Linux each runs in a sandbox. See [docs/mcp.md](docs/mcp.md).
+- **Web pages and search.** The model reads the pages you name or it finds, cut down to their content, and searches the web (Claude's own search, or SearXNG, Brave or Tavily). Each new site asks you first, and pages on your own computer or in your private network are not read unless you allow it. See [docs/web.md](docs/web.md).
 - **Images, PDFs and files.** Attach screenshots, photos, PDFs and text files (`-a`, `@path`, `/screenshot`, or drop and paste them in the desktop app); the model also looks at the images in your project. Images are scaled down and sent without their metadata; large documents are indexed on your computer and searched instead of sent whole. See [docs/agent.md](docs/agent.md#images-pdfs-and-files) and [docs/documents.md](docs/documents.md).
 - **A desktop app and a terminal app.** The same engine behind both: saved conversations to resume, `/model` with effort levels and prices, Ctrl+G for your editor, colour themes, signed updates that install themselves, and a chicken fact at every start.
 - **Scriptable.** `git diff | chook "review this"` works from the shell. `chook serve --stdio` lets other programs drive it ([docs/protocol.md](docs/protocol.md)).
@@ -61,6 +62,7 @@ chook-gui starts chook in the project folder you choose and talks to it in the b
 - [docs/tui.md](docs/tui.md): the terminal screen and all its keys
 - [docs/context.md](docs/context.md): long conversations: the context meter, compaction and the conversation's archive
 - [docs/mcp.md](docs/mcp.md): MCP servers, their approval and their sandbox
+- [docs/web.md](docs/web.md): reading web pages and searching the web, and what leaves your computer
 - [docs/windows.md](docs/windows.md): what differs on Windows
 - [docs/updates.md](docs/updates.md): how chook tells you about new versions, what it sends, and the plans for updating
 - [docs/themes.md](docs/themes.md), [docs/effort.md](docs/effort.md), [docs/architecture.md](docs/architecture.md)

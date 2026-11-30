@@ -215,6 +215,41 @@ impl PermissionsConfig {
 }
 
 /// `[sandbox]`: the kernel lock and what it lets through.
+/// `[web]`: web lookup (see docs/web.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+  /// `web_fetch` (and `web_search`, if there is a search) in sessions
+  /// with tools (default true).
+  pub enabled: Option<bool>,
+  /// Where searches go: `"provider"` (the provider's own search, where it
+  /// has one), `"searxng"`, `"brave"`, `"tavily"` or `"off"`. Unset: the
+  /// provider's own where it has one, else none.
+  pub search: Option<String>,
+  /// The SearXNG instance, for `search = "searxng"`.
+  pub searxng_url: Option<String>,
+  /// The search service's API key (Brave, Tavily), as for providers.
+  pub key: Option<String>,
+  pub key_env: Option<String>,
+  pub key_file: Option<String>,
+  pub key_cmd: Option<String>,
+  /// Fetch addresses on this computer and in private networks too
+  /// (default false).
+  pub allow_private: Option<bool>,
+}
+
+impl WebConfig {
+  pub fn key_source(&self) -> KeySource {
+    KeySource {
+      key: self.key.clone(),
+      key_env: self.key_env.clone(),
+      key_file: self.key_file.clone(),
+      key_cmd: self.key_cmd.clone(),
+      stored: None,
+    }
+  }
+}
+
 /// `[updates]`: the daily look for a newer release (see docs/updates.md).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,6 +488,7 @@ pub struct FileConfig {
   pub checkpoints: Option<CheckpointsConfig>,
   /// `[mcp]`: MCP servers (see docs/mcp.md).
   pub mcp: Option<crate::mcp::config::McpConfig>,
+  pub web: Option<WebConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1388,8 +1424,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # asking, helper agents ask) or "yolo" (nothing asks). Shift+Tab in the
 # chat switches it. Rules win over the mode: "<class>" or "<class>:<glob>"
 # with the classes read, write, edit, delete, spawn, merge, run, exec,
-# memory, mcp and net ("memory:write" is saving, changing and forgetting
-# memories; "delete" asks in auto-edit too). Globs
+# memory, mcp and web ("memory:write" is saving, changing and forgetting
+# memories; "delete" asks in auto-edit too; "web" takes a domain, such as
+# "web:docs.rs", or "web:search"). Globs
 # are relative to the folder, or absolute ("~/notes/**"). A deny always
 # wins, then ask, then allow. A project can add rules of its own in
 # .chook/config.toml, but only deny and ask: it can never loosen these.
@@ -1498,6 +1535,21 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # [checkpoints]
 # enabled = true
 # max_mb = 256
+
+# The web (docs/web.md): web_fetch reads a page, cut down to its content;
+# each new site asks first (rules: "web:docs.rs", "web:*.github.com").
+# web_search goes to: "provider" (Claude's own search; the default for a
+# Claude provider), "searxng" (with searxng_url), "brave" or "tavily"
+# (with an API key: key_env, key_file or key_cmd), or "off". Addresses
+# and queries leave this computer. Addresses on this computer and in
+# private networks are never fetched unless allow_private = true.
+#
+# [web]
+# enabled = true
+# search = "searxng"
+# searxng_url = "http://localhost:8888"
+# key_env = "BRAVE_API_KEY"
+# allow_private = false
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -2462,7 +2514,7 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, delete, spawn, merge, run, exec, memory, mcp, net"
+       edit, delete, spawn, merge, run, exec, memory, mcp, web"
     );
     let e = err("[memory]\nbudget = 0\n");
     assert!(
