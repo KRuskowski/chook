@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Prints the CHANGELOG.md section for a version, for the GitHub release
-# notes: the text under "## <version>" up to the next "## " heading. Falls
+# notes: the text under "## <version>" (which may be followed by a date,
+# as in "## 1.2.3 — 2026-01-31") up to the next "## " heading. Falls
 # back to the "## Unreleased" section when the version has none yet, and
 # fails when neither exists or the section is empty.
 #
@@ -14,14 +15,14 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 # Prints the body of section "## $1" of CHANGELOG.md without leading and
-# trailing blank lines.
+# trailing blank lines. Only the heading's first word counts, so a date
+# after the version does not matter.
 section() {
   awk -v want="$1" '
     /^## / {
       if (found) exit
-      heading = substr($0, 4)
-      sub(/[[:space:]]+$/, "", heading)
-      found = (heading == want)
+      split(substr($0, 4), words, /[[:space:]]+/)
+      found = (words[1] == want)
       next
     }
     found {
