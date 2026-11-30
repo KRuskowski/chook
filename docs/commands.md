@@ -177,6 +177,7 @@ macOS has no sandbox for chook yet, and `--no-lockdown` (or `landlock = false`, 
 - **Other processes' command lines** in `/proc` (Linux): a command can see what other programs were started with, not their environment or memory.
 - **`/dev/shm` and `/tmp`** are not shared with commands; programs that insist on `/tmp` itself fail.
 - **Kernels without Landlock** (before 5.13, or Landlock switched off): commands are not confined and each one asks.
+- **`NUL` on Windows.** Windows lets everyone open the null device `NUL`, but "everyone" does not include programs in an AppContainer, so on most systems a command's `>nul` or `2>nul` fails with "Access is denied" and cmd does not run that command (some systems open `NUL` to AppContainers too; there it works). chook tells the model when this is so, and it then sends unwanted output to a file in `%TEMP%` instead or leaves it alone. Programs that open `NUL` themselves (git and Python do, now and then) get the same error. PowerShell's `$null` and `Out-Null` are not affected.
 - **Commands that read the terminal**: there is none; stdin is empty. A command that waits for input waits until its time limit.
 
 ## In the chat
