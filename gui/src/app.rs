@@ -3408,7 +3408,8 @@ fn static_tooltips_base() -> Tooltips {
     ("helper:cancel", "Stop this helper; its work so far is kept"),
     (
       "helper:merge",
-      "Bring this helper's changes into the project (asks first)",
+      "Bring this helper's changes into the project (asks first, except \
+       in yolo mode)",
     ),
     ("helper:drop", "Delete this helper's workspace (asks first)"),
     ("helper:rename", "Give this helper another short name"),
@@ -3447,7 +3448,8 @@ fn static_tooltips_base() -> Tooltips {
     ("panel:close", "Close the panel <kbd>Esc</kbd>"),
     (
       "ws-merge",
-      "Bring its changes into your repositories (asks first)",
+      "Bring its changes into your repositories (asks first, except in \
+       yolo mode)",
     ),
     (
       "ws-resume",
@@ -3502,7 +3504,9 @@ fn static_tooltips_base() -> Tooltips {
 fn verb_tip(verb: &str) -> &'static str {
   match verb {
     "cancel" => "Stop it; its work so far is kept",
-    "merge" => "Bring its changes into the project (asks first)",
+    "merge" => {
+      "Bring its changes into the project (asks first, except in yolo mode)"
+    }
     "resume" => "Give it its next task, in the message field",
     "rename" => "Give it another short name",
     "drop" => "Delete its workspace (asks first)",

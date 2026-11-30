@@ -99,6 +99,9 @@ pub const WEB_SEARCH: &str = "search";
 /// changes were never merged.
 pub const HELPERS_DROP: &str = "drop";
 pub const HELPERS_DISCARD: &str = "discard";
+/// Days chook keeps the copy of unmerged work it deleted without asking
+/// (`helpers:discard` allowed, as in `yolo` mode).
+pub const DISCARD_KEEP_DAYS: u64 = 14;
 
 impl Class {
   pub const ALL: [Class; 12] = [
@@ -385,13 +388,17 @@ impl Mode {
   }
 
   /// The policy for deleting a helper's workspace with changes that were
-  /// never merged, when no rule matches: it asks in every mode with
-  /// tools, `yolo` included, since the work would be lost; an `allow =
+  /// never merged, when no rule matches: it asks in `ask` and
+  /// `auto-edit`, since the work would be lost. `yolo` goes ahead: the
+  /// user chose not to be asked, and chook keeps a copy of the work for
+  /// [`DISCARD_KEEP_DAYS`] days whenever it deletes unmerged work
+  /// without asking (see [`crate::hygiene`]). An `allow =
   /// ["helpers:discard"]` rule (or `s` at the question) lets it go
-  /// without asking.
+  /// without asking in the other modes too.
   pub fn helpers_discard_policy(self) -> Policy {
     match self {
       Mode::Chat | Mode::Plan => Policy::Deny,
+      Mode::Yolo => Policy::Allow,
       _ => Policy::Ask,
     }
   }
@@ -1603,7 +1610,7 @@ mod tests {
   }
 
   #[test]
-  fn dropping_helpers_loses_nothing_discarding_always_asks() {
+  fn dropping_helpers_loses_nothing_discarding_asks_except_in_yolo() {
     let drop = Subject::Name(HELPERS_DROP);
     let discard = Subject::Name(HELPERS_DISCARD);
     let o = Origin::Default;
@@ -1613,8 +1620,8 @@ mod tests {
       (Mode::Plan, Policy::Deny, Policy::Deny),
       (Mode::Ask, Policy::Allow, Policy::Ask),
       (Mode::AutoEdit, Policy::Allow, Policy::Ask),
-      // Unmerged work is never lost without a yes, also in yolo.
-      (Mode::Yolo, Policy::Allow, Policy::Ask),
+      // yolo asks nothing; chook keeps a copy of the unmerged work.
+      (Mode::Yolo, Policy::Allow, Policy::Allow),
     ] {
       let d = none.decide(mode, o, Class::Helpers, &drop);
       assert_eq!(d.policy, want_drop, "{mode} drop");
@@ -1635,6 +1642,11 @@ mod tests {
     let v = p.decide(Mode::AutoEdit, o, Class::Helpers, &discard);
     assert_eq!(v.policy, Policy::Allow);
     let v = p.decide(Mode::AutoEdit, o, Class::Helpers, &drop);
+    assert_eq!(v.policy, Policy::Ask);
+    // The user's ask rule holds in yolo too.
+    let p =
+      Permissions::new(vec![rule("helpers:discard", Policy::Ask, user(1))]);
+    let v = p.decide(Mode::Yolo, o, Class::Helpers, &discard);
     assert_eq!(v.policy, Policy::Ask);
     assert_eq!(Class::of_tool("drop_agent"), Some(Class::Helpers));
     assert_eq!(Class::of_tool("cleanup_agents"), Some(Class::Helpers));

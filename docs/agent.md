@@ -188,6 +188,8 @@ Enter lets the model go on for as many rounds again (then chook asks again). `n`
 
 **Loops.** What really guards against a runaway model is loop detection. When the model makes the same call with the same arguments a third time within its last ten calls, or takes turns between the same two calls (A, B, A, B), with no successful change to a file in between, chook adds a note to that call's result: it already did this, the result was the same, change the approach or answer with what it has. A command (`run_command`) may change files, so only the very same command again and again counts; waiting for helpers (`wait_agents`, `agent_status`) and looking at a background command's output (`command_output`) never do. If the model goes on circling after the note, chook asks you as above ("The model seems to be going in circles: …"). The chat shows a line each time it tells the model.
 
+**In `yolo` mode** chook does not ask at `max_rounds`: the model goes on, and a line in the chat says so, up to five times `max_rounds` (1000 rounds with the default). There chook asks after all, since the round limit is a safety net against a run that costs more than anyone wanted; after a *Keep going* the next question comes another five times `max_rounds` later. A model that goes on circling after chook's note is stopped instead of asking: it sums up what it found, and a message from you lets it go on. `max_turn_cost` asks in every mode, `yolo` included.
+
 **Cost.** `[agent] max_turn_cost` asks the same once one question has cost that many dollars (the provider's figure, else the model's price, see [providers.md](providers.md); without either it cannot tell). Going on allows as much again.
 
 ```toml

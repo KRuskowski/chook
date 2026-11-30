@@ -662,6 +662,19 @@ impl Helpers {
   /// Deletes the workspace of a helper that is not running; the
   /// workspace's name and what its folder took.
   pub fn drop_workspace(&self, name: &str) -> Result<(String, Option<u64>)> {
+    self
+      .drop_workspace_keeping(name, false)
+      .map(|(workspace, freed, _)| (workspace, freed))
+  }
+
+  /// [`Helpers::drop_workspace`], with `keep` after keeping a copy of
+  /// its unmerged work (see [`Helpers::delete_keeping`]); also the copy's
+  /// folder.
+  pub fn drop_workspace_keeping(
+    &self,
+    name: &str,
+    keep: bool,
+  ) -> Result<(String, Option<u64>, Option<PathBuf>)> {
     let workspace = self.resolve(name);
     workspace::validate_name(&workspace)?;
     let info = self
@@ -675,8 +688,8 @@ impl Helpers {
         info.meta.state.name()
       );
     }
-    let freed = self.delete(&workspace)?;
-    Ok((workspace, freed))
+    let (freed, kept) = self.delete_keeping(&workspace, keep)?;
+    Ok((workspace, freed, kept))
   }
 
   /// One line for the status (see [`status_line`]), with the stale
@@ -855,6 +868,7 @@ impl Helpers {
       Err(e) => {
         let _ = self.call(&Request::Delete {
           workspace: workspace.clone(),
+          keep: false,
         });
         return Err(e);
       }
@@ -1351,12 +1365,25 @@ impl Helpers {
 
   /// Deletes a workspace's folder; what it took, as far as known.
   pub fn delete(&self, name: &str) -> Result<Option<u64>> {
+    self.delete_keeping(name, false).map(|(freed, _)| freed)
+  }
+
+  /// Deletes a workspace's folder, with `keep` after keeping a copy of
+  /// its unmerged work in chook's data folder (see
+  /// [`workspace::Workspaces::keep_copy`]); what it took, as far as
+  /// known, and the copy's folder.
+  pub fn delete_keeping(
+    &self,
+    name: &str,
+    keep: bool,
+  ) -> Result<(Option<u64>, Option<PathBuf>)> {
     match self.call(&Request::Delete {
       workspace: name.to_string(),
+      keep,
     })? {
-      Reply::Deleted { freed, .. } => {
+      Reply::Deleted { freed, kept, .. } => {
         self.shared.watched.lock().expect("watched").remove(name);
-        Ok(freed)
+        Ok((freed, kept))
       }
       _ => bail!("unexpected answer from the supervisor"),
     }
@@ -1902,9 +1929,10 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
     ),
     function(
       "request_merge",
-      "Ask the user to merge a finished helper's changes into the project. \
-       chook shows them the full diff; if they approve, the helper's \
-       branch is merged into the project's current branch."
+      "Merge a finished helper's changes into the project's current \
+       branch. chook shows the user the full diff and asks first when \
+       their mode wants that (in yolo mode it merges without asking); do \
+       not ask the user yourself beforehand."
         .to_string(),
       json!({
         "name": {"type": "string", "description": "The helper's name."}
@@ -1916,8 +1944,9 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
       "Delete a finished helper's workspace (its copy of the project, its \
        branch there, its log) once its work is merged or not wanted. \
        Goes without asking when nothing unmerged would be lost; when it \
-       holds changes that were never merged, the user is asked first. \
-       Not for a queued or running helper."
+       holds changes that were never merged, the user is asked first (in \
+       yolo mode chook keeps a copy instead). Not for a queued or running \
+       helper."
         .to_string(),
       json!({
         "name": {"type": "string", "description": "The helper's name."}
@@ -2008,7 +2037,7 @@ fn helper_text(
        message_agent instead of starting a new one.{board} Review every \
        result critically with agent_diff and its test results: when it is \
        not right, send it back with concrete corrections; when it is, \
-       call request_merge, which merges it if the user approves. Do \
+       call request_merge, which asks the user if their mode wants it. Do \
        yourself only what is not worth delegating: questions, edits of a \
        few lines in one place, coordination, merge conflicts, the final \
        integration. At the end, tell the user which helper did what.",
@@ -2033,7 +2062,7 @@ fn helper_text(
        their copy. After starting helpers, call wait_agents (or \
        agent_status), review each result with agent_diff, and only then \
        call request_merge, which shows the changes to the user and merges \
-       them into the project if they approve. Give each helper a stable \
+       them (asking first if their mode wants it). Give each helper a stable \
        short_name per area of work (docs, tests, api): it keeps what it \
        learns under that name for its later runs."
     )

@@ -18,7 +18,7 @@ Three things decide what happens to a tool call:
 | `plan` | Read-only: list, read and search files. Changes, commands and helpers are refused. |
 | `ask` | Reads inside the folder are free; every change, every command, every helper and every merge asks you first. |
 | `auto-edit` | **The default.** Changes inside the folder are applied without asking (you still see each diff); commands an `allow` rule covers run; other commands, starting helpers and merging their work ask. |
-| `yolo` | Everything without asking. Deny rules and the sandbox still apply. |
+| `yolo` | Everything without asking: also merging helpers' work, running a command again with more network, and going on past the round limit (up to five times it). Deny rules, your own `ask` rules, the cost limit per question and the sandbox still apply. What still asks is in [What asks in which mode](#what-asks-in-which-mode). |
 
 Choose the mode:
 
@@ -42,7 +42,7 @@ A mode chosen in a session holds for that session, also when chook starts it aga
 | `spawn` | deny | deny | ask | ask | allow |
 | `merge` | deny | deny | ask | ask | allow |
 | `helpers:drop` | deny | deny | allow | allow | allow |
-| `helpers:discard` | deny | deny | ask | ask | ask |
+| `helpers:discard` | deny | deny | ask | ask | allow (a copy is kept) |
 | `run` | deny | deny | ask | ask | allow |
 | `exec` | allow | allow | allow | allow | allow |
 | `memory:read` | deny | allow | allow | allow | allow |
@@ -52,7 +52,7 @@ A mode chosen in a session holds for that session, also when chook starts it aga
 | `web` (a site no rule names) | deny | ask | ask | ask | allow |
 | `web:search` | deny | allow | allow | allow | allow |
 
-For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Deleting a helper's workspace that holds nothing unmerged (`helpers:drop`: its work was merged, or it changed nothing) loses nothing, so it goes without asking; deleting one whose changes were never merged (`helpers:discard`) asks in every mode, `yolo` included, so the model never throws away work without your yes; `allow = ["helpers:discard"]` (or `s` at the question) lets it go ahead, `deny = ["helpers"]` keeps the model from deleting any workspace, also the automatic deletion after a merge ([subagents.md](subagents.md#cleaning-up)). Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does. Deleting asks in `auto-edit` mode inside the project too, since it is the one change that removes something; `allow = ["delete"]` (or `delete:build/**`) lets it go ahead without asking, and `/undo` brings a deleted file back either way ([agent.md](agent.md#undoing-changes-checkpoints)).
+For files in an extra folder of `[sandbox]` (outside the project), `ask` mode also asks before reads, and `auto-edit` asks before changes. An MCP tool counts as read-only when its server marks it so (`readOnlyHint`) and chook believes the server's marks: your own servers, never those of a project's `.mcp.json` ([mcp.md](mcp.md#permissions)); in `plan` and `chat` the other MCP tools are not even offered. Deleting a helper's workspace that holds nothing unmerged (`helpers:drop`: its work was merged, or it changed nothing) loses nothing, so it goes without asking; deleting one whose changes were never merged (`helpers:discard`) asks in `ask` and `auto-edit`. In `yolo` it goes ahead, and so does it wherever `allow = ["helpers:discard"]` (or `s` at the question) lets it: whenever chook deletes unmerged work without asking you, it first keeps a copy of it for 14 days in the `discarded` folder of chook's data folder (a git bundle of the helper's commits, its uncommitted changes included, its memory notes, and a `README.txt` that says how to get them back), and says so in a notice. `ask = ["helpers:discard"]` asks also in `yolo`; `deny = ["helpers"]` keeps the model from deleting any workspace, also the automatic deletion after a merge ([subagents.md](subagents.md#cleaning-up)). Saving to the memory changes no file, so `ask` mode does not ask for it; `ask = ["memory:write"]` does. Deleting asks in `auto-edit` mode inside the project too, since it is the one change that removes something; `allow = ["delete"]` (or `delete:build/**`) lets it go ahead without asking, and `/undo` brings a deleted file back either way ([agent.md](agent.md#undoing-changes-checkpoints)).
 
 A call that touches several paths is decided for each of them, and the strictest answer counts: `move_file` from `src/a.rs` to `lib/a.rs` needs `edit` on `src/a.rs` and `write` on `lib/a.rs`, plus `delete` on `lib/a.rs` when it replaces a file there; moving a folder is decided for every file in it too, so `deny = ["edit:src/secret/**"]` also keeps `src` from being moved. One question covers the whole call, and `s` or `p` at it adds a rule for each path that asked (`allow edit:src/a.rs, allow write:lib/a.rs`). A rule written for `write` or `edit` before this version does not cover `delete`: a deny for changes to a folder (`deny = ["edit:vendor/**", "write:vendor/**"]`) wants `"delete:vendor/**"` next to it.
 
@@ -168,6 +168,32 @@ When a call needs your yes, chook shows what it would do (for a change, the diff
 | `q` | No, and stop the whole answer. Ctrl+C does the same. |
 
 The question is asked on the terminal itself (`/dev/tty`, `CONIN$` on Windows), so it works with piped input too. Without a terminal (a script, cron, CI), a call that needs a yes is refused and the model is told to have you rerun chook in a mode that allows it.
+
+## What asks in which mode
+
+Besides the classes above, chook asks a few questions of its own. This is every question there is, and when it comes. "asks" means you get the question; "–" means it never comes up there (the mode does not let it happen).
+
+| Question | `chat` | `plan` | `ask` | `auto-edit` | `yolo` |
+|----------|--------|--------|-------|-------------|--------|
+| A change, a deletion, a command, a helper, a web site, an MCP tool (the classes above) | – | – | asks (reads are free) | as the [table above](#what-each-mode-does-by-default) says | no |
+| Merging a helper's work, the model's `request_merge` | – | – | asks | asks | no: the summary shows as a notice |
+| Merging a helper's work you started (`/merge`, the desktop app's Merge button, `/workspaces`) | asks | asks | asks | asks | no: the summary shows as a notice |
+| Keeping a merged helper's memory notes | asks | asks | asks | asks | no: kept for the project, named in a notice |
+| Deleting a helper's work that was never merged (`drop_agent`) | – | – | asks | asks | no: a copy is kept for 14 days |
+| Running a command again with more network after it failed for want of it | – | – | asks | asks | no: once more with HTTPS, then once more with every port if that was not enough, never beyond what the project's `.chook/config.toml` allows; a notice says so |
+| A helper's question whether to run a command again with more network | – | – | asks | asks | no, as above |
+| "Keep going?" at `[agent] max_rounds` rounds of tool calls | – | asks | asks | asks | no until five times `max_rounds` (1000 rounds by default), then asks |
+| "Keep going?" when the model goes in circles after chook told it | – | asks | asks | asks | no: chook stops it and it sums up; send a message to go on |
+| "Keep going?" at `[agent] max_turn_cost` | – | asks | asks | asks | asks |
+| A question of the model or a helper (`ask_orchestrator` with `escalate`, the [team's](subagents.md) questions) | – | asks | asks | asks | asks: they are real questions, not approvals |
+
+`yolo` never decides past your own rules: an `ask` rule (`ask = ["merge"]`, `ask = ["helpers:discard"]`, `ask = ["memory:write"]` for the notes) asks there too, and a `deny` rule refuses. A merge you started yourself is never refused by a deny rule, which is about the model: it asks instead. `p` at the network question is the only answer that writes to your config file; `yolo` never changes it.
+
+Scripts and clients that cannot ask (`--output json`, `chook -q` without a terminal) get no question in any mode: what would ask is refused, and at a limit the model sums up.
+
+Some confirmations are about what **you** do, not the model, and come in every mode: deleting a conversation, a document or a workspace yourself (`/drop`, `/prune`), putting files back with `/rewind` when they changed since, overwriting an instruction file that was changed elsewhere, attaching a file from outside the project, sending images to a model that cannot see them, and approving a project's own hooks and MCP servers, which run programs from the project ([hooks.md](hooks.md#a-projects-hooks), [mcp.md](mcp.md#a-projects-servers-mcpjson)). `/init` always shows the file it would write first.
+
+The status line at the start says this in short for `yolo`, for example `yolo (no questions for changes, commands, helpers, merges and network retries; asks after 1000 rounds and for your ask rules)`.
 
 ## `/permissions`
 

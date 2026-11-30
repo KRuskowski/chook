@@ -29,7 +29,7 @@
 //! off, so a file planted in a clone cannot make the supervisor run it.
 //! (The file tools already refuse to write inside `.git`.)
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -43,6 +43,11 @@ pub const META_FILE: &str = "workspace.json";
 pub const DATA_DIR: &str = ".chook";
 /// The helper's stderr, inside [`DATA_DIR`].
 pub const LOG_FILE: &str = "helper.log";
+/// The folder in chook's data folder with copies of helpers' unmerged
+/// work that was deleted without asking (see [`Workspaces::keep_copy`]).
+pub const KEPT_DIR: &str = "discarded";
+/// What a kept copy says about itself.
+pub const KEPT_README: &str = "README.txt";
 /// Where the root receives a workspace's branch for the merge.
 const INCOMING: &str = "refs/chook/incoming";
 /// Longest workspace name.
@@ -1825,6 +1830,81 @@ impl Workspaces {
     })
   }
 
+  /// Saves the work of a workspace that was never merged into a new
+  /// folder below `into` (see [`KEPT_DIR`]), before it is deleted
+  /// without the user's yes: for each clone a git bundle of its commits
+  /// since the workspace started, with whatever was uncommitted
+  /// committed first, and a `README.txt` that says how to get it back.
+  /// The project has the base commits, so a bundle holds only the
+  /// helper's own commits. Returns the folder.
+  pub fn keep_copy(&self, meta: &Meta, into: &Path) -> Result<PathBuf> {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let dir = into.join(format!("{}-{stamp}", meta.name));
+    std::fs::create_dir_all(&dir)
+      .with_context(|| format!("cannot create {}", dir.display()))?;
+    let mut bundles = Vec::new();
+    for repo in meta.repo_list() {
+      if repo.merged.is_some() {
+        continue;
+      }
+      let clone = self.clone_path(meta, &repo.name)?;
+      if !clone.is_dir() {
+        continue;
+      }
+      check_commit(&repo.base_commit)?;
+      git(&clone, Trust::Workspace, &["add", "-A"])?;
+      let staged =
+        git_status(&clone, Trust::Workspace, &["diff", "--cached", "--quiet"])?;
+      if !staged.status.success() {
+        let message = format!(
+          "Uncommitted changes of {}, kept when its workspace was deleted",
+          meta.name
+        );
+        git(
+          &clone,
+          Trust::Workspace,
+          &["commit", "--quiet", "--no-verify", "-m", &message],
+        )?;
+      }
+      let range = format!("{}..HEAD", repo.base_commit);
+      let count =
+        git(&clone, Trust::Workspace, &["rev-list", "--count", &range])?;
+      if count.trim() == "0" {
+        continue;
+      }
+      let file = dir.join(format!("{}.bundle", repo.name));
+      let mut args: Vec<OsString> = vec!["bundle".into(), "create".into()];
+      args.push(file.clone().into_os_string());
+      args.push(range.into());
+      git(&clone, Trust::Workspace, &args)?;
+      bundles.push((repo.name.clone(), repo.source.clone()));
+    }
+    let mut text = format!(
+      "Work of the helper workspace {}, which was deleted without asking \
+       before it was merged.\nTask: {}\n\nchook deletes this folder {} \
+       days after it was made.\n",
+      meta.name,
+      task_summary(&meta.task),
+      crate::permissions::DISCARD_KEEP_DAYS
+    );
+    for (name, source) in &bundles {
+      text.push_str(&format!(
+        "\nTo get the commits of {name} back as the branch {}, run in {}:\n\
+         \n  git fetch \"{}\" HEAD:refs/heads/{}\n",
+        meta.name,
+        source.display(),
+        dir.join(format!("{name}.bundle")).display(),
+        meta.name
+      ));
+    }
+    if bundles.is_empty() {
+      text.push_str("\nIt had no changes to files.\n");
+    }
+    std::fs::write(dir.join(KEPT_README), text)
+      .with_context(|| format!("cannot write in {}", dir.display()))?;
+    Ok(dir)
+  }
+
   /// Deletes a workspace folder (clones, the copy of the record, the
   /// helper's data). The record stays (see [`crate::registry`]).
   pub fn delete(&self, name: &str) -> Result<()> {
@@ -1889,6 +1969,32 @@ fn branch_of(repo: &Path) -> Option<String> {
 
 /// A commit id from a record: hex only, so that it can never become an
 /// option of git.
+/// Deletes the folders below `dir` (copies kept by
+/// [`Workspaces::keep_copy`]) that are older than `days`; the names of
+/// those it deleted. A missing `dir` is nothing to do.
+pub fn prune_kept(dir: &Path, days: u64) -> Vec<String> {
+  let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
+  let now = std::time::SystemTime::now();
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return Vec::new();
+  };
+  let mut gone = Vec::new();
+  for entry in entries.flatten() {
+    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+      continue;
+    };
+    let old = meta
+      .modified()
+      .ok()
+      .and_then(|m| now.duration_since(m).ok())
+      .is_some_and(|age| age > max_age);
+    if meta.is_dir() && old && std::fs::remove_dir_all(entry.path()).is_ok() {
+      gone.push(entry.file_name().to_string_lossy().into_owned());
+    }
+  }
+  gone
+}
+
 fn check_commit(commit: &str) -> Result<()> {
   if commit.len() < 4
     || commit.len() > 64
@@ -2228,6 +2334,24 @@ mod short_name_tests {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn kept_copies_go_after_their_days() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(KEPT_DIR);
+    assert!(prune_kept(&dir, 14).is_empty());
+    std::fs::create_dir_all(dir.join("p-fix-20261130-101010")).unwrap();
+    std::fs::write(dir.join("p-fix-20261130-101010/README.txt"), "x").unwrap();
+    std::fs::write(dir.join("stray.txt"), "a file, not a copy").unwrap();
+    // Young enough: it stays.
+    assert!(prune_kept(&dir, 14).is_empty());
+    assert!(dir.join("p-fix-20261130-101010").is_dir());
+    // Older than no days at all: it goes; files there are left alone.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(prune_kept(&dir, 0), ["p-fix-20261130-101010"]);
+    assert!(!dir.join("p-fix-20261130-101010").exists());
+    assert!(dir.join("stray.txt").is_file());
+  }
 
   /// A git command for test setup that ignores the developer's global
   /// configuration (signing, hooks).

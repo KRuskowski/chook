@@ -20,6 +20,9 @@ use crate::memory::session::SessionMemory;
 use crate::supervisor::DiffInfo;
 use crate::workspace::{self, State};
 
+/// The memory notes of a helper in the copy of its discarded work.
+pub const NOTES_FILE: &str = "notes.md";
+
 /// What deleting a workspace would lose.
 #[derive(Debug, Clone)]
 pub struct Assessment {
@@ -84,6 +87,8 @@ pub struct Dropped {
   pub notes: usize,
   /// Why its notes could not be deleted.
   pub notes_error: Option<String>,
+  /// The folder with the copy of its unmerged work (see [`drop_keeping`]).
+  pub kept: Option<std::path::PathBuf>,
 }
 
 impl Dropped {
@@ -174,20 +179,59 @@ pub fn drop(
   mem: Option<&Arc<SessionMemory>>,
   workspace: &str,
 ) -> Result<Dropped> {
+  drop_keeping(h, mem, workspace, false)
+}
+
+/// [`drop`]; with `keep`, a copy of the unmerged work is kept first in
+/// chook's data folder (for
+/// [`crate::permissions::DISCARD_KEEP_DAYS`] days): a git bundle of each
+/// clone's commits (uncommitted changes committed first) and the
+/// helper's memory notes in `notes.md`. When the copy cannot be made,
+/// nothing is deleted.
+pub fn drop_keeping(
+  h: &Helpers,
+  mem: Option<&Arc<SessionMemory>>,
+  workspace: &str,
+  keep: bool,
+) -> Result<Dropped> {
   // Named before the folder goes, so that it matches the helper's.
   let ws = memory_on(mem)
     .map(|m| m.helper_workspace(&h.resolve(workspace), &h.workspaces_dir));
   let name = h.display_name(workspace);
-  let (workspace, freed) = h.drop_workspace(workspace)?;
+  let (workspace, freed, kept) = h.drop_workspace_keeping(workspace, keep)?;
   let mut out = Dropped {
     workspace,
     name,
     freed,
+    kept,
     ..Dropped::default()
   };
   if let (Some(m), Some(ws)) = (memory_on(mem), ws)
     && let Some(mut memory) = m.lock()
   {
+    if let Some(dir) = &out.kept
+      && let Ok(facts) = memory.workspace_facts(&ws)
+      && !facts.is_empty()
+    {
+      let text: String = facts
+        .iter()
+        .map(|f| {
+          format!(
+            "## {} ({})\n\n{}\n\n{}\n\n",
+            f.name,
+            f.kind,
+            f.description,
+            f.body.trim()
+          )
+        })
+        .collect();
+      let file = dir.join(NOTES_FILE);
+      if let Err(e) = std::fs::write(&file, text) {
+        out.notes_error =
+          Some(format!("could not keep them in {}: {e}", file.display()));
+        return Ok(out);
+      }
+    }
     match memory.drop_workspace(&ws) {
       Ok(n) => out.notes = n,
       Err(e) => out.notes_error = Some(format!("{e:#}")),
@@ -312,6 +356,7 @@ mod tests {
       freed: Some(120_000_000),
       notes: 2,
       notes_error: None,
+      kept: None,
     };
     assert_eq!(
       d.line(),

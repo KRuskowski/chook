@@ -626,6 +626,19 @@ fn network_turn(
   decision: &str,
   calls: usize,
 ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+  network_turn_with(home, decision, calls, &["--allow", "run:git*"], None)
+}
+
+/// [`network_turn`] with these flags, and the project's
+/// `.chook/config.toml` when given.
+#[cfg(target_os = "linux")]
+fn network_turn_with(
+  home: &Path,
+  decision: &str,
+  calls: usize,
+  flags: &[&str],
+  project_config: Option<&str>,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
   let project = home.join("app");
   std::fs::create_dir_all(&project).unwrap();
   std::fs::write(
@@ -633,11 +646,14 @@ fn network_turn(
     "[run]\nnetwork = \"none\"\nnetwork_commands = []\n",
   )
   .unwrap();
+  if let Some(config) = project_config {
+    std::fs::create_dir_all(project.join(".chook")).unwrap();
+    std::fs::write(project.join(".chook/config.toml"), config).unwrap();
+  }
   let shared = Arc::new(Mutex::new(String::new()));
   let (url, seen) = provider(network_router(Arc::clone(&shared), calls));
   *shared.lock().unwrap() = url.clone();
-  let mut server =
-    Server::start(home, &project, &url, &["--allow", "run:git*"]);
+  let mut server = Server::start(home, &project, &url, flags);
   server.ok("turn/send", json!({"text": "list the remote"}));
   let mut events = Vec::new();
   let mut asked = Vec::new();
@@ -742,6 +758,58 @@ fn a_command_that_needs_the_network_asks_and_runs_again_once() {
   assert_eq!(
     config.unwrap(),
     "[run]\nnetwork = \"none\"\nnetwork_commands = []\n"
+  );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_yolo_a_command_that_needs_the_network_runs_again_without_asking() {
+  let home = tempfile::tempdir().unwrap();
+  let flags = ["--mode", "yolo"];
+  let (events, asked, requests) =
+    network_turn_with(home.path(), "no", 1, &flags, None);
+  assert!(asked.is_empty(), "yolo asks nothing: {asked:#?}");
+  let out = outputs(&events);
+  assert_eq!(out.len(), 2, "{out:#?}");
+  assert!(offline(&out[0]), "the first run was online: {}", out[0]);
+  assert!(!offline(&out[1]), "the second run was offline: {}", out[1]);
+  let results = tool_results(&requests);
+  assert!(
+    results[0].contains("In yolo mode chook ran it again"),
+    "{results:#?}"
+  );
+  let said = events.iter().any(|e| {
+    e["type"] == "notice"
+      && e["text"].as_str().is_some_and(|t| {
+        t.contains("ran it again with network: TCP only to ports")
+          && t.contains("without asking (yolo mode)")
+      })
+  });
+  assert!(said, "{events:#?}");
+  // The user's config stays as it was.
+  let config = std::fs::read_to_string(home.path().join("config.toml"));
+  assert_eq!(
+    config.unwrap(),
+    "[run]\nnetwork = \"none\"\nnetwork_commands = []\n"
+  );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_yolo_a_project_that_keeps_commands_offline_is_not_overruled() {
+  let home = tempfile::tempdir().unwrap();
+  let flags = ["--mode", "yolo"];
+  let project = "[run]\nnetwork = \"none\"\n";
+  let (events, asked, requests) =
+    network_turn_with(home.path(), "no", 1, &flags, Some(project));
+  assert!(asked.is_empty(), "{asked:#?}");
+  let out = outputs(&events);
+  assert_eq!(out.len(), 1, "{out:#?}");
+  assert!(offline(&out[0]), "{}", out[0]);
+  let results = tool_results(&requests);
+  assert!(
+    results[0].contains("a project's file can only tighten"),
+    "{results:#?}"
   );
 }
 

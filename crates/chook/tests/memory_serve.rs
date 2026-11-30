@@ -1057,6 +1057,71 @@ fn helpers_keep_notes_in_their_workspace_until_merged_or_dropped() {
   );
 }
 
+#[test]
+fn in_yolo_a_merge_keeps_the_helpers_notes_without_a_question() {
+  let (url, _seen) = provider(helper_script);
+  let (_tmp, home, project) = scratch("helpers-yolo", true);
+  let mut server = Server::start(&home, &project, &url, &["--mode", "yolo"]);
+  let mut no_approvals = |e: &Value| -> Value {
+    panic!("unexpected approval request {e}");
+  };
+  server.ok("turn/send", json!({"text": "delegate"}));
+  server.finish_turn(&mut no_approvals);
+
+  // The user's merge (the desktop app's button) asks nothing in yolo:
+  // neither the merge nor the notes.
+  let merge = server.send("helpers/merge", json!({"name": "project-fix-add"}));
+  let deadline = Instant::now() + LIMIT;
+  let mut events = Vec::new();
+  let merged = loop {
+    assert!(Instant::now() < deadline, "the merge never finished");
+    let msg = server.next();
+    if msg["id"] == merge {
+      break msg;
+    }
+    assert_ne!(
+      msg["params"]["type"], "approval_requested",
+      "yolo asks nothing: {msg}"
+    );
+    if msg["method"] == "event" {
+      events.push(msg["params"].clone());
+    }
+  };
+  assert!(merged["error"].is_null(), "{merged}");
+  let notes = merged["result"]["notices"].to_string();
+  assert!(notes.contains("Merged `project-fix-add`"), "{merged}");
+  assert!(
+    notes.contains(
+      "Kept 1 memory note of `project-fix-add` for the project project \
+       (parse-test-is-flaky) without asking"
+    ),
+    "{merged}"
+  );
+  // The summary of the merge is in the transcript, with why it did not
+  // ask.
+  let shown: Vec<String> = events
+    .iter()
+    .chain(merged["result"]["notices"].as_array().into_iter().flatten())
+    .filter_map(|e| e["text"].as_str().map(str::to_string))
+    .collect();
+  assert!(
+    shown
+      .iter()
+      .any(|t| t.starts_with("Merge helper project-fix-add into")
+        && t.contains("merged without asking (mode yolo")),
+    "{shown:#?}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.join("calc.py"))
+      .unwrap()
+      .replace("\r\n", "\n"),
+    "def add(a, b):\n  return a + b\n"
+  );
+  let list = server.ok("memory/list", json!({}));
+  assert_eq!(list["facts"][0]["name"], "parse-test-is-flaky", "{list}");
+  assert_eq!(list["facts"][0]["region"], "project");
+}
+
 /// `chook ARGS` in `project` with the scratch home; stdout, stderr and
 /// whether it succeeded.
 fn chook_cli(

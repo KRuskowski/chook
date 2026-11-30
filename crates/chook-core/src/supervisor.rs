@@ -281,6 +281,10 @@ pub enum Request {
   },
   Delete {
     workspace: String,
+    /// Keep a copy of its unmerged work first, in chook's data folder
+    /// (see [`crate::workspace::Workspaces::keep_copy`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep: bool,
   },
   /// A message for a running helper, answered in a turn of its own.
   HelperMessage {
@@ -611,6 +615,9 @@ pub enum Reply {
     /// What its folder took, as far as known.
     #[serde(default)]
     freed: Option<u64>,
+    /// The folder with the copy of its unmerged work, when one was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<PathBuf>,
   },
   /// The message went to the helper.
   Sent {
@@ -1225,7 +1232,7 @@ impl Supervisor {
       Request::Status { workspace } => self.status(workspace.as_deref()),
       Request::Diff { workspace } => self.diff(&workspace),
       Request::Merge { workspace } => self.merge(&workspace),
-      Request::Delete { workspace } => self.delete(&workspace),
+      Request::Delete { workspace, keep } => self.delete(&workspace, keep),
       Request::HelperMessage { workspace, text } => {
         self.message(&workspace, &text)
       }
@@ -2010,7 +2017,7 @@ impl Supervisor {
     })
   }
 
-  fn delete(&self, name: &str) -> Result<Reply> {
+  fn delete(&self, name: &str, keep: bool) -> Result<Reply> {
     let meta = {
       let _guard = self.meta_lock.lock().unwrap();
       self.ws().load(name)?
@@ -2026,6 +2033,20 @@ impl Supervisor {
     }
     let folder = self.ws().path(name)?;
     let freed = folder.is_dir().then(|| self.freed(name, &folder));
+    // A copy of the work first: when it cannot be made, nothing goes.
+    let kept = if keep && folder.is_dir() {
+      let into = crate::config::data_dir()
+        .context("this system has no data folder for the copy")?
+        .join(workspace::KEPT_DIR);
+      workspace::prune_kept(&into, crate::permissions::DISCARD_KEEP_DAYS);
+      let dir = self
+        .ws()
+        .keep_copy(&meta, &into)
+        .context("could not keep a copy of its work, so it was not deleted")?;
+      Some(dir)
+    } else {
+      None
+    };
     self.ws().delete(name)?;
     self.sizes.forget(name);
     let _guard = self.meta_lock.lock().unwrap();
@@ -2042,6 +2063,7 @@ impl Supervisor {
     Ok(Reply::Deleted {
       workspace: name.to_string(),
       freed,
+      kept,
     })
   }
 
@@ -3249,6 +3271,11 @@ mod tests {
       },
       Request::Delete {
         workspace: "p-fix".into(),
+        keep: false,
+      },
+      Request::Delete {
+        workspace: "p-fix".into(),
+        keep: true,
       },
       Request::RunEditor {
         text: "draft\nmore".into(),

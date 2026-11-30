@@ -41,7 +41,7 @@ use crate::team;
 use crate::tools;
 use crate::workspace;
 
-mod commands;
+pub(crate) mod commands;
 mod nudges;
 
 /// What the model is told when a change cannot be approved.
@@ -996,10 +996,15 @@ impl Agent {
     }
     parts.extend([
       place,
-      if mode == Mode::Chat {
-        "chat (no tools offered; Shift+Tab or /mode switches)".to_string()
-      } else {
-        mode.name().to_string()
+      match mode {
+        Mode::Chat => {
+          "chat (no tools offered; Shift+Tab or /mode switches)".to_string()
+        }
+        // A helper is in yolo for its tools whatever the user's mode.
+        Mode::Yolo if !helpers::is_helper() => {
+          format!("yolo ({})", yolo_questions(&self.limits))
+        }
+        _ => mode.name().to_string(),
       },
       self.lock.describe(),
     ]);
@@ -3261,9 +3266,16 @@ impl Agent {
   /// After a merge: when the helper saved notes in its workspace's
   /// memory, asks the user whether to keep them for the project, for
   /// every project, or not at all (they go when the workspace is
-  /// dropped). In `yolo` mode they are kept for the project without
-  /// asking. Returns what happened, for the model.
-  fn offer_workspace_notes(&self, workspace: &str) -> Option<String> {
+  /// dropped). The question follows the merge's: a merge that went
+  /// without asking (`asked` false: `yolo`, or an allow rule) keeps them
+  /// for the project without asking too, unless a rule asks before or
+  /// denies changes to the memory (`memory:write`). Returns what
+  /// happened, for the model.
+  fn offer_workspace_notes(
+    &self,
+    workspace: &str,
+    asked: bool,
+  ) -> Option<String> {
     let mem = self.memory_on()?;
     let h = self.helpers.as_ref().ok()?;
     let ws = mem.helper_workspace(workspace, &h.workspaces_dir);
@@ -3278,7 +3290,8 @@ impl Agent {
       .as_ref()
       .map(memory::project::project_name)
       .unwrap_or_else(|| "this project".to_string());
-    let choice = if self.mode() == Mode::Yolo {
+    let write = self.decide(Class::Memory, &Subject::Name(MEMORY_WRITE));
+    let choice = if !asked && write.policy == Policy::Allow {
       "project".to_string()
     } else {
       let list: String = facts
@@ -3339,6 +3352,12 @@ impl Agent {
           r.moved.len(),
           if r.moved.len() == 1 { "note" } else { "notes" }
         );
+        if !r.moved.is_empty() {
+          text.push_str(&format!(" ({})", r.moved.join(", ")));
+        }
+        if choice != "global" && !asked {
+          text.push_str(" without asking, like the merge");
+        }
         if !r.conflicts.is_empty() {
           text.push_str(&format!(
             "; not moved, because a memory of that name exists there: {}",
@@ -3355,9 +3374,13 @@ impl Agent {
   }
 
   /// Shows a finished helper's changes and merges them into the project
-  /// when allowed (`request_merge`) or when the user says yes (`/merge`,
-  /// `by_user`, always asks). Returns the result for the model and
-  /// whether the user chose to stop.
+  /// when allowed, or when the user says yes. The `merge` class decides,
+  /// as for any call: `yolo` (or an allow rule) merges without asking,
+  /// with the summary as a notice; the other modes ask. A merge the user
+  /// started (`/merge`, the desktop app's button: `by_user`) asks the
+  /// same way, except that a deny rule, which is about the model, does
+  /// not refuse it. Returns the result for the model and whether the
+  /// user chose to stop.
   pub fn merge_helper(&mut self, name: &str, by_user: bool) -> (String, bool) {
     let h = match &self.helpers {
       Ok(h) => h,
@@ -3373,15 +3396,18 @@ impl Agent {
       self.skipped("request_merge", &text);
       return (text, false);
     }
-    let v = if by_user {
+    // The user's own merge never meets a deny: it asks instead.
+    let by_user_verdict = |v: Verdict| -> Verdict {
+      if !by_user || v.policy == Policy::Allow {
+        return v;
+      }
       Verdict {
         policy: Policy::Ask,
         rule: None,
         source: "/merge typed by the user".into(),
       }
-    } else {
-      self.decide(Class::Merge, &Subject::Name(name))
     };
+    let v = by_user_verdict(self.decide(Class::Merge, &Subject::Name(name)));
     self.sandbox.set_decision(Some(audit_decision(&v, None)));
     if v.policy == Policy::Deny {
       let text = self.refusal("request_merge", Class::Merge, &v);
@@ -3435,8 +3461,8 @@ impl Agent {
       .filter(|r| !r.files.is_empty() && r.merged.is_none())
       .map(|r| r.repo.clone())
       .collect();
-    let v = if d.multi && !by_user {
-      let v = self.decide_helper(Class::Merge, name, &changed);
+    let v = if d.multi {
+      let v = by_user_verdict(self.decide_helper(Class::Merge, name, &changed));
       self.sandbox.set_decision(Some(audit_decision(&v, None)));
       if v.policy == Policy::Deny {
         let text = self.refusal("request_merge", Class::Merge, &v);
@@ -3476,13 +3502,21 @@ impl Agent {
       d.diff.removed
     );
     let title = format!("merge helper {name}");
-    let approval = if v.policy == Policy::Allow {
+    let asked = v.policy != Policy::Allow;
+    let approval = if !asked {
       let change = Change {
         title: &title,
         summary: &summary,
         diff: &d.diff.patch,
       };
       self.show_change(&change);
+      self.events.notice(
+        NoticeKind::Approval,
+        format!(
+          "{summary}: merged without asking ({})",
+          v.rule.as_deref().unwrap_or(&v.source)
+        ),
+      );
       Approval::Yes("y")
     } else {
       let pending = Pending {
@@ -3539,7 +3573,9 @@ impl Agent {
             match &m.failed {
               None => {
                 task.finish(Outcome::Done, None, Some(&line));
-                if let Some(kept) = self.offer_workspace_notes(&d.workspace) {
+                if let Some(kept) =
+                  self.offer_workspace_notes(&d.workspace, asked)
+                {
                   text.push(' ');
                   text.push_str(&kept);
                 }
@@ -3580,7 +3616,8 @@ impl Agent {
                ({files} file{}).",
               if files == 1 { "" } else { "s" }
             );
-            if let Some(kept) = self.offer_workspace_notes(&d.workspace) {
+            if let Some(kept) = self.offer_workspace_notes(&d.workspace, asked)
+            {
               text.push(' ');
               text.push_str(&kept);
             }
@@ -3779,9 +3816,13 @@ impl Agent {
       }
       Policy::Allow => {}
     }
+    // Unmerged work deleted without a yes (yolo, or an allow rule): a
+    // copy of it stays for a while, so that nothing is truly lost.
+    let keep = a.loses_work() && v.policy == Policy::Allow;
     let task =
       Task::step(&self.events, TOOL, &format!("dropping helper {}", a.name));
-    match crate::hygiene::drop(&h, self.memory_on(), &a.workspace) {
+    match crate::hygiene::drop_keeping(&h, self.memory_on(), &a.workspace, keep)
+    {
       Ok(d) => {
         self.sandbox.record(
           TOOL,
@@ -3796,10 +3837,31 @@ impl Agent {
             format!("could not delete the memory notes of {}: {e}", a.name),
           );
         }
-        let lost = if a.loses_work() {
-          format!(" Its unmerged work ({}) is gone.", a.what_is_lost())
-        } else {
-          String::new()
+        let lost = match &d.kept {
+          Some(dir) => {
+            let line = format!(
+              "discarded {}'s unmerged work ({}) without asking ({}); a \
+               copy is kept for {} days in {} (its README.txt says how to \
+               get it back)",
+              a.name,
+              a.what_is_lost(),
+              v.rule.as_deref().unwrap_or(&v.source),
+              crate::permissions::DISCARD_KEEP_DAYS,
+              dir.display()
+            );
+            self.events.notice(NoticeKind::Warning, &line);
+            format!(
+              " Its unmerged work ({}) was not merged; chook keeps a copy \
+               for {} days in {}.",
+              a.what_is_lost(),
+              crate::permissions::DISCARD_KEEP_DAYS,
+              dir.display()
+            )
+          }
+          None if a.loses_work() => {
+            format!(" Its unmerged work ({}) is gone.", a.what_is_lost())
+          }
+          None => String::new(),
         };
         (format!("Dropped `{}`: {}.{lost}", a.name, d.line()), false)
       }
@@ -4457,7 +4519,28 @@ pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
   }
 }
 
-fn clip(s: &str, max: usize) -> String {
+/// What `yolo` mode skips and what it still asks, for the status line:
+/// `no questions for changes, commands, helpers, merges and network
+/// retries; asks at the cost limit, after 1000 rounds and for your ask
+/// rules`.
+pub fn yolo_questions(limits: &crate::limits::Limits) -> String {
+  let mut still = Vec::new();
+  if limits.max_turn_cost.is_some() {
+    still.push("at the cost limit".to_string());
+  }
+  if let Some(n) = limits.max_rounds {
+    let cap = n.saturating_mul(crate::engine::YOLO_ROUNDS);
+    still.push(format!("after {cap} rounds"));
+  }
+  still.push("for your ask rules".to_string());
+  format!(
+    "no questions for changes, commands, helpers, merges and network \
+     retries; asks {}",
+    crate::hygiene::join_and(&still)
+  )
+}
+
+pub(crate) fn clip(s: &str, max: usize) -> String {
   match s.char_indices().nth(max) {
     Some((i, _)) => format!("{}…", &s[..i]),
     None => s.to_string(),

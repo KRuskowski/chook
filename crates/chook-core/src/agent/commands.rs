@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chook_protocol::{Decision, NoticeKind, Outcome};
+use chook_protocol::{ApprovalRequest, Decision, NoticeKind, Outcome};
 use serde_json::Value;
 
 use super::{
@@ -303,13 +303,34 @@ impl Agent {
         return format!("{before}{text}");
       };
       let ssh = run::ssh_failure(&output);
-      let wider = tools.wider_than(&used);
+      let mut wider = tools.wider_than(&used);
+      // yolo answers the question itself: yes, as far as a project's
+      // `.chook/config.toml` lets commands have the network. A helper
+      // runs in yolo for its tools whatever the user's mode, so it asks,
+      // and the parent answers by the user's mode (see the engine).
+      let auto = self.mode() == Mode::Yolo && !crate::helpers::is_helper();
+      let mut held = None;
+      if auto {
+        wider.retain(|n| match retry_allowed(tools, n) {
+          Ok(()) => true,
+          Err(why) => {
+            held.get_or_insert(why);
+            false
+          }
+        });
+      }
       let Some(next) = wider.first().cloned().filter(|_| !ssh) else {
         let hint = if ssh {
           "Commands cannot use SSH (no SSH agent, no keys, port 22 only \
            when the user allows every port): use the https:// URL of the \
            repository instead."
             .to_string()
+        } else if let Some(why) = held {
+          format!(
+            "It looks like this command needed the network ({sign}); it \
+             had {}, and no more: {why}. The user can run it themselves.",
+            used.describe()
+          )
         } else {
           format!(
             "It looks like this command needed the network ({sign}); it \
@@ -320,6 +341,30 @@ impl Agent {
         };
         return format!("{before}{text}\n{hint}");
       };
+      if auto {
+        let shown = super::clip(run.command, 60);
+        self.events.notice(
+          NoticeKind::Approval,
+          format!(
+            "`{shown}` failed for want of the network ({}); ran it again \
+             with {} without asking (yolo mode)",
+            first_line(&sign),
+            next.describe()
+          ),
+        );
+        let label = format!("running `{shown}` again");
+        let task = Task::start(&self.events, "run_command", &label);
+        before.push_str(&format!(
+          "The run with {} failed for want of the network ({sign}). In \
+           yolo mode chook ran it again with {} without asking.\n",
+          used.describe(),
+          next.describe()
+        ));
+        (text, id) =
+          self.execute(tools, task, run, Some(next.clone()), stopped);
+        used = next;
+        continue;
+      }
       match self.ask_network(tools, run, &sign, &used, &next) {
         NetAnswer::Yes => {
           let label =
@@ -394,7 +439,7 @@ impl Agent {
       crate::config::config_path()
         .unwrap_or_else(|| std::path::PathBuf::from("the config file"))
     });
-    let request = chook_protocol::ApprovalRequest {
+    let request = ApprovalRequest {
       id: 0,
       title: format!("network for `{}`", super::clip(run.command, 70)),
       summary: format!(
@@ -404,7 +449,7 @@ impl Agent {
         next.describe()
       ),
       diff: run.command.to_string(),
-      verb: "run again with the network?".to_string(),
+      verb: NETWORK_RETRY_VERB.to_string(),
       class: Class::Run.name().to_string(),
       target: format!("network for {}", globs.join(", ")),
       answers,
@@ -828,5 +873,68 @@ impl Agent {
     }
     task.finish(Outcome::Done, Some(&title), Some(&state));
     format!("Command {id}: {state}.")
+  }
+}
+
+/// The verb of the question whether to run a command again with the
+/// network (see [`Agent::ask_network`]); the engine knows a helper's
+/// question by it.
+pub const NETWORK_RETRY_VERB: &str = "run again with the network?";
+
+/// The network a question whether to run a command again asks for: with
+/// HTTPS it offers `p` (which writes `network_commands`), with every port
+/// it does not. `None` for any other question.
+pub fn network_retry_level(request: &ApprovalRequest) -> Option<run::Network> {
+  if request.verb != NETWORK_RETRY_VERB {
+    return None;
+  }
+  Some(if request.answers.contains(&Decision::Permanent) {
+    run::Network::Provider
+  } else {
+    run::Network::Any
+  })
+}
+
+/// Whether a command may be run again with `next` without asking: not
+/// beyond what a project's `.chook/config.toml` lets commands have.
+fn retry_allowed(tools: &RunTools, next: &NetSetup) -> Result<(), String> {
+  let level = if tools.https.as_ref() == Some(next) {
+    run::Network::Provider
+  } else {
+    run::Network::Any
+  };
+  tools.settings.network_allowed(level)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn question(verb: &str, answers: Vec<Decision>) -> ApprovalRequest {
+    ApprovalRequest {
+      id: 1,
+      title: "network for `git clone x`".into(),
+      summary: String::new(),
+      diff: "git clone x".into(),
+      verb: verb.into(),
+      class: "run".into(),
+      target: String::new(),
+      answers,
+      session_rule: None,
+      permanent_rule: None,
+      permanent_file: None,
+      choices: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn the_network_question_is_known_with_its_level() {
+    use Decision::{No, Permanent, Quit, Session, Yes};
+    let https = question(NETWORK_RETRY_VERB, vec![Yes, Session, Permanent, No]);
+    assert_eq!(network_retry_level(&https), Some(run::Network::Provider));
+    let all = question(NETWORK_RETRY_VERB, vec![Yes, Session, No, Quit]);
+    assert_eq!(network_retry_level(&all), Some(run::Network::Any));
+    let other = question("run?", vec![Yes, Session, Permanent, No]);
+    assert_eq!(network_retry_level(&other), None);
   }
 }

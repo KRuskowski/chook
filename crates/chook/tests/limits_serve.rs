@@ -4,8 +4,10 @@
 //! `turn/continue`; going on gives another as many rounds, stopping asks
 //! the model once more for a summary. A client that cannot ask, and a
 //! helper, get the summary at once. The same call again and again gets
-//! the model a nudge, then the question. Every event is checked against
-//! its JSON Schema in docs/protocol/.
+//! the model a nudge, then the question. In `yolo` mode the rounds go on
+//! by themselves up to five times the limit, and a loop ends with the
+//! summary instead of the question. Every event is checked against its
+//! JSON Schema in docs/protocol/.
 
 mod common;
 
@@ -359,4 +361,85 @@ fn a_helper_stops_with_a_summary_and_reports_it() {
     last.contains("the orchestrator can send you a message"),
     "{last}"
   );
+}
+
+#[test]
+fn in_yolo_the_rounds_go_on_up_to_five_times_the_limit() {
+  let _serial = serial();
+  let (home, project) = world("[agent]\nmax_rounds = 2\n", 14);
+  let (url, seen) = common::provider(explores);
+  let (mut server, _) = Server::launch(
+    home.path(),
+    &project,
+    &url,
+    &["--mode", "yolo"],
+    &[],
+    json!({"continue_prompts": true}),
+  );
+  let mut events = Vec::new();
+  send(&mut server, "look at the project");
+  // No question at 2, 4, 6 or 8 rounds: the first comes at 10.
+  let asked = until(&mut server, &mut events, "continue_requested");
+  assert_eq!(asked["reason"], "rounds");
+  assert_eq!(asked["rounds"], 10, "{asked}");
+  assert_eq!(seen.lock().unwrap().len(), 10);
+  let went_on: Vec<&str> = common::of(&events, "notice")
+    .iter()
+    .filter_map(|n| n["text"].as_str())
+    .filter(|t| t.contains("going on without asking (yolo mode)"))
+    .collect();
+  assert_eq!(went_on.len(), 4, "{events:#?}");
+  assert!(went_on[0].contains("up to 10 rounds"), "{went_on:?}");
+  // Going on there: another ten rounds before the next question.
+  server.ok(
+    "turn/continue",
+    json!({"id": asked["id"], "keep_going": true}),
+  );
+  until(&mut server, &mut events, "continue_resolved");
+  // Only 14 files: the model reads past them and its calls fail, which
+  // is no loop either; the next question comes at 20.
+  let again = until(&mut server, &mut events, "continue_requested");
+  assert_eq!(again["rounds"], 20, "{again}");
+  server.ok(
+    "turn/continue",
+    json!({"id": again["id"], "keep_going": false}),
+  );
+  let done = until(&mut server, &mut events, "turn_finished");
+  assert_eq!(done["outcome"], "rounds", "{done}");
+  assert_eq!(done["summarized"], true, "{done}");
+}
+
+#[test]
+fn in_yolo_going_in_circles_ends_with_a_summary_without_a_question() {
+  let _serial = serial();
+  let (home, project) = world("", 2);
+  let (url, seen) = common::provider(circles);
+  let (mut server, _) = Server::launch(
+    home.path(),
+    &project,
+    &url,
+    &["--mode", "yolo"],
+    &[],
+    json!({"continue_prompts": true}),
+  );
+  let mut events = Vec::new();
+  send(&mut server, "look");
+  let done = until(&mut server, &mut events, "turn_finished");
+  assert!(common::of(&events, "continue_requested").is_empty());
+  assert_eq!(done["outcome"], "rounds", "{done}");
+  assert_eq!(done["limit"], "loop", "{done}");
+  assert_eq!(done["summarized"], true, "{done}");
+  let stopped = common::of(&events, "notice").iter().any(|n| {
+    n["text"]
+      .as_str()
+      .unwrap()
+      .contains("stopped: the model kept making the same calls")
+  });
+  assert!(stopped, "{events:#?}");
+  let seen = seen.lock().unwrap();
+  // The nudge first (third call), the stop at the next loop.
+  assert_eq!(seen.len(), 5);
+  let last = tool_results(&seen[4]).pop().unwrap();
+  assert!(last.contains("chook stopped the work"), "{last}");
+  assert!(last.contains("kept making the same calls"), "{last}");
 }

@@ -448,3 +448,139 @@ fn a_merged_helper_goes_with_the_merge_and_its_commits_stay() {
     "alpha fixed\n"
   );
 }
+
+#[test]
+fn in_yolo_unmerged_work_is_dropped_and_a_copy_kept() {
+  let (_tmp, home, app) = world("");
+  let never = Arc::new(AtomicBool::new(true));
+  let (url, seen) = provider(move |req| {
+    if is_helper(req) {
+      return helper_answer(req, &never);
+    }
+    match results(req) {
+      0 => calls(&[(
+        "s_keep",
+        "spawn_agent",
+        json!({"task": "KEEP", "short_name": "keep"}),
+      )]),
+      1 => calls(&[("wait", "wait_agents", json!({}))]),
+      2 => calls(&[("d_keep", "drop_agent", json!({"name": "keep"}))]),
+      _ => text("Dropped."),
+    }
+  });
+  let mut server = Server::start(&home, &app, &url, &["--mode", "yolo"]);
+  server.ok("turn/send", json!({"text": "go"}));
+  let (events, asked) = finish_turn(&mut server, &mut |e| {
+    panic!("yolo asks nothing: {e:#}");
+  });
+  assert!(asked.is_empty());
+  let reqs: Vec<Value> = seen.lock().unwrap().clone();
+  let dropped = tool_result(&reqs, "d_keep");
+  assert!(dropped.starts_with("Dropped `keep`"), "{dropped}");
+  assert!(
+    dropped.contains("chook keeps a copy for 14 days in"),
+    "{dropped}"
+  );
+  let warned = events.iter().any(|e| {
+    e["type"] == "notice"
+      && e["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("discarded keep's unmerged work"))
+  });
+  assert!(warned, "{events:#?}");
+  let list = server.ok("workspaces/list", json!({}));
+  let keep = find(&list, "keep");
+  assert_eq!(keep["state"], "dropped");
+  let name = keep["name"].as_str().unwrap().to_string();
+  assert!(!home.join("ws").join(&name).exists());
+
+  // The copy: one folder with a bundle of the helper's commit and a
+  // README that says how to get it back.
+  let kept: Vec<PathBuf> = std::fs::read_dir(home.join("data/discarded"))
+    .expect("a folder for the copies")
+    .flatten()
+    .map(|e| e.path())
+    .collect();
+  assert_eq!(kept.len(), 1, "{kept:?}");
+  assert!(
+    kept[0]
+      .file_name()
+      .unwrap()
+      .to_string_lossy()
+      .starts_with(&format!("{name}-")),
+    "{kept:?}"
+  );
+  let readme = std::fs::read_to_string(kept[0].join("README.txt")).unwrap();
+  assert!(readme.contains("git fetch"), "{readme}");
+  let bundle = kept[0].join("app.bundle");
+  assert!(bundle.is_file(), "{readme}");
+  // The project gets the work back from the bundle.
+  let target = format!("HEAD:refs/heads/{name}");
+  tgit(&app, &["fetch", "-q", bundle.to_str().unwrap(), &target]);
+  assert_eq!(
+    tgit(&app, &["show", &format!("{name}:c.txt")]),
+    "gamma kept"
+  );
+}
+
+/// A helper runs in yolo for its tools whatever the user's mode, so its
+/// question whether to run a command again with the network goes to the
+/// parent; in yolo the parent answers it itself (Linux, where each
+/// command gets its own network).
+#[cfg(target_os = "linux")]
+#[test]
+fn in_yolo_a_helpers_network_question_is_answered_without_the_user() {
+  let (_tmp, home, app) =
+    world("[run]\nnetwork = \"none\"\nnetwork_commands = []\n");
+  let base = Arc::new(std::sync::Mutex::new(String::new()));
+  let at = Arc::clone(&base);
+  let (url, seen) = provider(move |req| {
+    if is_helper(req) {
+      if results(req) == 0 {
+        let base = at.lock().unwrap().trim_end_matches("/v1").to_string();
+        let command = format!("git ls-remote {base}/r.git");
+        return calls(&[("net", "run_command", json!({"command": command}))]);
+      }
+      return text("Listed.");
+    }
+    match results(req) {
+      0 => calls(&[(
+        "s_net",
+        "spawn_agent",
+        json!({"task": "NET", "short_name": "net"}),
+      )]),
+      1 => calls(&[("wait", "wait_agents", json!({}))]),
+      _ => text("Done."),
+    }
+  });
+  *base.lock().unwrap() = url.clone();
+  let mut server = Server::start_with(
+    &home,
+    &app,
+    &url,
+    &["--mode", "yolo"],
+    &[],
+    json!({"helper_approvals": true}),
+  );
+  server.ok("turn/send", json!({"text": "go"}));
+  let (events, asked) = finish_turn(&mut server, &mut |e| {
+    panic!("yolo asks nothing: {e:#}");
+  });
+  assert!(asked.is_empty());
+  let flat = serde_json::to_string(&events).unwrap();
+  assert!(
+    !flat.contains("approval_requested"),
+    "the client saw the helper's question: {events:#?}"
+  );
+  let said = events.iter().any(|e| {
+    e["type"] == "notice"
+      && e["text"].as_str().is_some_and(|t| {
+        t.contains("failed for want of the network")
+          && t.contains("without asking (yolo mode)")
+      })
+  });
+  assert!(said, "{events:#?}");
+  let reqs: Vec<Value> = seen.lock().unwrap().clone();
+  let ran = tool_result(&reqs, "net");
+  assert!(ran.contains("ran again"), "{ran}");
+}

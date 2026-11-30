@@ -213,6 +213,9 @@ struct Shared {
   helper_approvals: AtomicBool,
   /// Helpers' approval requests waiting for the client: workspace, id.
   helper_asks: Mutex<std::collections::HashSet<(String, u64)>>,
+  /// Helpers' approval requests the user's mode answered (see
+  /// [`helper_approval`]): workspace, id.
+  helper_auto: Mutex<std::collections::HashSet<(String, u64)>>,
   /// The client asks the user when a question reaches a limit.
   continue_prompts: AtomicBool,
   /// Questions at a limit waiting for the client's answer, by id.
@@ -451,6 +454,7 @@ impl Engine {
       helper_log: Mutex::new(HashMap::new()),
       helper_approvals: AtomicBool::new(false),
       helper_asks: Mutex::new(std::collections::HashSet::new()),
+      helper_auto: Mutex::new(std::collections::HashSet::new()),
       continue_prompts: AtomicBool::new(false),
       continues: Mutex::new(HashMap::new()),
       memory: session.agent.as_ref().and_then(|a| a.memory.clone()),
@@ -2620,6 +2624,9 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
     // A helper's request ended: the session's total moves on with it,
     // right after the helper's own event.
     let mut costs_moved = None;
+    // A helper's question the user's mode answered: the client never
+    // sees it (the notice says what happened).
+    let mut answered = false;
     if let Event::Helper {
       workspace, event, ..
     } = &event
@@ -2633,7 +2640,7 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
         }
         list.push_back((**event).clone());
       }
-      helper_approval(&shared, workspace, event);
+      answered = helper_approval(&shared, workspace, event);
       let moved = shared
         .costs
         .lock()
@@ -2654,7 +2661,9 @@ fn logging_sink(shared: std::sync::Weak<Shared>, sink: Sink) -> Sink {
     {
       helper_hooks(&shared, name, workspace, *state, model.as_deref());
     }
-    sink(event);
+    if !answered {
+      sink(event);
+    }
     if let Some(shared) = costs_moved {
       shared.publish_costs();
     }
@@ -2713,11 +2722,63 @@ fn helper_hooks(
   });
 }
 
-/// Keeps track of a helper's approval request, or answers it
-/// `unavailable` when the client does not ask the user for helpers.
-fn helper_approval(shared: &Shared, workspace: &str, event: &Event) {
+/// The answer the user's mode gives a helper's question itself. A
+/// helper runs in `yolo` for its tools whatever the user's mode, so it
+/// asks the questions that follow the mode (running a command again with
+/// the network), and the parent answers them here: in `yolo` with yes,
+/// as far as the project's `.chook/config.toml` lets commands have the
+/// network, and else no with the reason. `None`: the user is asked.
+fn mode_answer(
+  shared: &Shared,
+  request: &ApprovalRequest,
+) -> Option<(Decision, Option<String>)> {
+  let outside = shared.outside.as_ref()?;
+  if outside.modes.mode() != Mode::Yolo {
+    return None;
+  }
+  let level = agent::commands::network_retry_level(request)?;
+  let allowed = match &shared.commands {
+    Ok(tools) => tools.settings.network_allowed(level),
+    Err(why) => Err(why.clone()),
+  };
+  Some(match allowed {
+    Ok(()) => (Decision::Yes, None),
+    Err(why) => (Decision::No, Some(why)),
+  })
+}
+
+/// Keeps track of a helper's approval request, answers it by the user's
+/// mode (see [`mode_answer`]), or answers it `unavailable` when the
+/// client does not ask the user for helpers. True when the mode answered
+/// it: the client is not to see the request, nor its end.
+fn helper_approval(shared: &Shared, workspace: &str, event: &Event) -> bool {
   match event {
     Event::ApprovalRequested(r) => {
+      if let Some((decision, reason)) = mode_answer(shared, r) {
+        let key = (workspace.to_string(), r.id);
+        shared.helper_auto.lock().expect("helper auto").insert(key);
+        let text = match &reason {
+          None => format!(
+            "helper {workspace}: `{}` failed for want of the network; it \
+             runs again with more network without asking (yolo mode)",
+            crate::agent::clip(r.diff.trim(), 60)
+          ),
+          Some(why) => format!(
+            "helper {workspace}: `{}` failed for want of the network; not \
+             run again: {why}",
+            crate::agent::clip(r.diff.trim(), 60)
+          ),
+        };
+        shared.sink.notice(NoticeKind::Approval, text);
+        if let Some(helpers) = shared.helpers.clone() {
+          // On a thread of its own, as below.
+          let (workspace, id) = (workspace.to_string(), r.id);
+          std::thread::spawn(move || {
+            let _ = helpers.answer_approval(&workspace, id, decision, reason);
+          });
+        }
+        return true;
+      }
       if shared.helper_approvals.load(Ordering::SeqCst) {
         let key = (workspace.to_string(), r.id);
         shared.helper_asks.lock().expect("helper asks").insert(key);
@@ -2733,10 +2794,14 @@ fn helper_approval(shared: &Shared, workspace: &str, event: &Event) {
     }
     Event::ApprovalResolved { id, .. } => {
       let key = (workspace.to_string(), *id);
+      if shared.helper_auto.lock().expect("helper auto").remove(&key) {
+        return true;
+      }
       shared.helper_asks.lock().expect("helper asks").remove(&key);
     }
     _ => {}
   }
+  false
 }
 
 /// The file tools' way of asking: an `approval_requested` event, then
@@ -2875,6 +2940,20 @@ impl Pause {
       Pause::Cost => p::ContinueReason::Cost,
     }
   }
+}
+
+/// In `yolo` mode a question goes on by itself at `[agent] max_rounds`
+/// and asks only at this many times that (1000 rounds by default): the
+/// round limit is a safety net for the cost, and the cost limit
+/// (`max_turn_cost`) asks in every mode.
+pub const YOLO_ROUNDS: usize = 5;
+
+/// The rounds at which a question in `yolo` mode asks next, from
+/// `rounds` on; `None` without a round limit.
+fn yolo_cap(limits: &Limits, rounds: usize) -> Option<usize> {
+  limits
+    .max_rounds
+    .map(|n| rounds.saturating_add(n.saturating_mul(YOLO_ROUNDS)))
 }
 
 /// What happens at a limit.
@@ -3954,6 +4033,9 @@ impl State {
     // Where the question pauses next: rounds, dollars of this question.
     let mut next_rounds = limits.max_rounds;
     let mut next_cost = limits.max_turn_cost;
+    // Where yolo mode stops going on by itself and asks (see
+    // [`YOLO_ROUNDS`]).
+    let mut cap = yolo_cap(&limits, 0);
     let spent_before = self.spent;
     let mut guard = LoopGuard::default();
     let mut wrap: Option<Wrap> = None;
@@ -4103,7 +4185,10 @@ impl State {
         }
         if next_rounds.is_some_and(|n| rounds >= n) {
           // No tool result to add the request for a summary to.
-          match self.at_limit(&Pause::Rounds, rounds, 0.0, &limits).await {
+          match self
+            .at_limit(&Pause::Rounds, rounds, 0.0, &limits, &mut cap)
+            .await
+          {
             Go::On => {
               next_rounds = limits.max_rounds.map(|step| rounds + step);
               continue;
@@ -4284,7 +4369,7 @@ impl State {
         None => None,
       };
       if let Some(pause) = pause {
-        match self.at_limit(&pause, rounds, cost, &limits).await {
+        match self.at_limit(&pause, rounds, cost, &limits, &mut cap).await {
           Go::On => match pause {
             Pause::Rounds => {
               next_rounds = limits.max_rounds.map(|step| rounds + step);
@@ -4413,6 +4498,7 @@ impl State {
     rounds: usize,
     cost: f64,
     limits: &Limits,
+    cap: &mut Option<usize>,
   ) -> Go {
     let end = pause.end();
     if self.hard_limits {
@@ -4442,6 +4528,37 @@ impl State {
         format!("stopped after {why}; the model sums up what it found"),
       );
       return Go::Wrap(end);
+    }
+    // yolo asks only about money: the rounds go on up to a hard cap, a
+    // loop the model was told about ends the question with a summary.
+    if self.yolo() {
+      match pause {
+        Pause::Rounds if cap.is_some_and(|c| rounds < c) => {
+          self.notice(
+            NoticeKind::Note,
+            format!(
+              "{} of tool calls on this question; going on without asking \
+               (yolo mode), up to {}",
+              rounds_text(rounds),
+              rounds_text(cap.unwrap_or(rounds))
+            ),
+          );
+          return Go::On;
+        }
+        Pause::Loop(r) => {
+          self.notice(
+            NoticeKind::Warning,
+            format!(
+              "stopped: the model kept making the same calls ({}) although \
+               chook told it; it sums up what it found (send a message to go \
+               on)",
+              r.describe()
+            ),
+          );
+          return Go::Wrap(end);
+        }
+        _ => {}
+      }
     }
     let (text, more) = match pause {
       Pause::Rounds => (
@@ -4507,10 +4624,24 @@ impl State {
       keep_going: answer == Some(true),
     });
     match answer {
-      Some(true) => Go::On,
+      Some(true) => {
+        if matches!(pause, Pause::Rounds) {
+          *cap = yolo_cap(limits, rounds);
+        }
+        Go::On
+      }
       Some(false) => Go::Wrap(end),
       None => Go::Stop(End::Stopped),
     }
+  }
+
+  /// The session runs in `yolo` mode.
+  fn yolo(&self) -> bool {
+    self
+      .session
+      .agent
+      .as_ref()
+      .is_some_and(|a| a.mode() == Mode::Yolo)
   }
 
   /// Adds the request for a summary to the last tool result. False when
@@ -4522,8 +4653,10 @@ impl State {
     cost: f64,
   ) -> bool {
     let helper = self.shared.team.is_some();
-    let who = if helper || !self.shared.continue_prompts.load(Ordering::SeqCst)
-    {
+    let by_chook = helper
+      || !self.shared.continue_prompts.load(Ordering::SeqCst)
+      || matches!(pause, Pause::Loop(_)) && self.yolo();
+    let who = if by_chook {
       "chook stopped the work on this question"
     } else {
       "The user stopped the work on this question"
@@ -5746,6 +5879,36 @@ fn command_info(i: &crate::run::Info) -> p::CommandInfo {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn yolo_asks_at_five_times_the_round_limit() {
+    let limits = Limits {
+      max_rounds: Some(200),
+      max_turn_cost: Some(2.0),
+    };
+    assert_eq!(yolo_cap(&limits, 0), Some(1000));
+    // After a yes at the cap, the next is as far again.
+    assert_eq!(yolo_cap(&limits, 1000), Some(2000));
+    let none = Limits {
+      max_rounds: None,
+      max_turn_cost: None,
+    };
+    assert_eq!(yolo_cap(&none, 0), None);
+    // The status line names what still asks.
+    let text = agent::yolo_questions(&limits);
+    assert!(text.contains("merges and network retries"), "{text}");
+    assert!(
+      text.ends_with(
+        "asks at the cost limit, after 1000 rounds and for your ask rules"
+      ),
+      "{text}"
+    );
+    assert_eq!(
+      agent::yolo_questions(&none),
+      "no questions for changes, commands, helpers, merges and network \
+       retries; asks for your ask rules"
+    );
+  }
 
   #[test]
   fn previews_are_short() {
