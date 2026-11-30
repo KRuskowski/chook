@@ -931,7 +931,8 @@ impl Transcript {
       | Event::UpdateAvailable { .. }
       | Event::DocumentIndexing { .. }
       | Event::DocumentIndexed { .. }
-      | Event::McpServer(_) => return false,
+      | Event::McpServer(_)
+      | Event::HookFinished { .. } => return false,
     }
     true
   }

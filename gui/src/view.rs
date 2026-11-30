@@ -121,6 +121,11 @@ pub fn tool_icon(tool: &str) -> Icon {
   // resources.
   if t.starts_with("mcp__") || t.starts_with("mcp_") {
     Icon::Cpu
+  } else if t == "hook" {
+    // A hook of the user's or the project's (docs/hooks.md).
+    Icon::Zap
+  } else if t == "use_skill" {
+    Icon::WandSparkles
   } else if has(&["read", "view", "cat"]) {
     Icon::FileText
   } else if has(&["write", "edit", "patch", "replace"]) {
@@ -1358,6 +1363,111 @@ fn indexing(m: &Model, theme: &Theme) -> Option<Widget> {
   )
 }
 
+/// Most custom commands the list above the composer shows.
+const SLASH_ROWS: usize = 8;
+
+/// The custom commands that fit the `/name` being typed in the
+/// composer, with their argument hints and descriptions: a click (or
+/// Tab, ↑↓ to choose) puts one in the composer.
+fn slash_list(app: &App) -> Option<Widget> {
+  if app.model.tab != Tab::Main {
+    return None;
+  }
+  let found = app.model.slash_matches(&app.composer);
+  if found.is_empty() {
+    return None;
+  }
+  let theme = &app.theme;
+  let c = &theme.colors;
+  // The main column, less its margins and the list's padding.
+  let width = (app.size.x - sidebar_width(app) - 46.0).max(240.0);
+  let selected = app.slash_selected.min(found.len() - 1);
+  let mut rows = vec![
+    Rich::new()
+      .icon(Icon::WandSparkles, pal().khaki)
+      .bold("Custom commands", c.text)
+      .add("   Tab puts it in · ↑↓ choose", c.text_disabled)
+      .label(12.0),
+  ];
+  let start = selected.saturating_sub(SLASH_ROWS - 1);
+  for (i, cmd) in found.iter().enumerate().skip(start).take(SLASH_ROWS) {
+    let name = format!("/{}", cmd.name);
+    let hint = cmd.argument_hint.clone().unwrap_or_default();
+    let what = cmd.description.clone().unwrap_or_default();
+    let origin = match cmd.origin.as_str() {
+      "user" => "yours",
+      "claude-user" => "yours (Claude Code)",
+      "claude-project" => "project (Claude Code)",
+      _ => "project",
+    };
+    let name_w = width * 0.26;
+    let hint_w = width * 0.16;
+    let action = format!("slash:{}", cmd.name);
+    let mut row = ui::clickable_row(
+      width,
+      28.0,
+      vec![
+        (
+          10.0,
+          ui::label_in(
+            &ui::fit(&name, FontFace::Mono, 13.0, name_w - 14.0),
+            13.0,
+            c.text,
+            Some("mono"),
+          ),
+        ),
+        (
+          10.0 + name_w,
+          ui::label(
+            &ui::fit(&hint, FontFace::Sans, 12.0, hint_w - 8.0),
+            12.0,
+            c.text_disabled,
+          ),
+        ),
+        (
+          10.0 + name_w + hint_w,
+          ui::label(
+            &ui::fit(
+              &what,
+              FontFace::Sans,
+              12.5,
+              width - name_w - hint_w - 120.0,
+            ),
+            12.5,
+            c.text_secondary,
+          ),
+        ),
+        (width - 100.0, ui::label(origin, 11.0, c.text_disabled)),
+      ],
+      &action,
+      i == selected,
+      theme,
+    );
+    ui::ease_hover_row(&mut row, app.hover(&action));
+    rows.push(row);
+  }
+  if found.len() > SLASH_ROWS {
+    rows.push(ui::label(
+      &format!("… {} more", found.len() - SLASH_ROWS),
+      11.5,
+      c.text_disabled,
+    ));
+  }
+  Some(ui::container(
+    Layout {
+      direction: Direction::Column,
+      spacing: 2.0,
+      align_items: Align::Start,
+      ..Layout::default()
+    },
+    8.0,
+    BoxStyle::fill(c.surface)
+      .with_radius(10.0)
+      .with_border(c.border, 1.0),
+    rows,
+  ))
+}
+
 fn queued(m: &Model, theme: &Theme) -> Option<Widget> {
   if m.queued.is_empty() || m.tab != Tab::Main {
     return None;
@@ -1488,6 +1598,9 @@ pub fn session(app: &App, list: Widget) -> Widget {
   }
   if app.model.ready() && composer_shown(app) {
     body_children.push(working_slot(app));
+    if let Some(list) = slash_list(app) {
+      body_children.push(list);
+    }
     body_children.push(composer(app));
   }
   body_children.push(status_bar(app));

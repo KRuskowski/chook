@@ -87,6 +87,10 @@ It finds `chook` next to itself, else on `PATH`; `--chook PATH` chooses one. Opt
 
 <p align="center"><img src="docs/mcp-approve.png" alt="The app asking whether to run a project's MCP server, with its command line, the environment variable it gets and its access to the project; an MCP tool call in the conversation behind it" width="720"></p>
 
+**Custom commands and hooks.** Typing `/` in the message field lists your [custom commands](../docs/custom-commands.md) above it as you type their name, each with its argument hint, its description and where it comes from (yours, the project's, Claude Code's); <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Tab</kbd> or a click puts `/name ` in the field for its arguments, and <kbd>Enter</kbd> sends it: chook fills in the arguments and applies the command's tools, model and effort for that answer. The app's menu (≡) lists them too. [Hooks](../docs/hooks.md) that run show as tool cards with a lightning icon (`hook \`fmt\` (PostToolUse)`, `ok · 0.2 s`); a project's hooks that wait for approval are in the menu ("Approve hook NAME…"), which shows exactly what the hook would run before it approves it, and a notification says so when the session starts.
+
+<p align="center"><img src="docs/slash.png" alt="Typing /re in the message field: the custom commands /release-notes and /review listed above it with their argument hints, descriptions and where they come from" width="720"></p>
+
 **Resumed conversations** are shown in full: after `session/resume` (or `chook-gui DIR -- -c`) the app asks `session/history` for the stored messages and rebuilds the questions, answers and tool lines.
 
 ## Packaging
@@ -117,6 +121,7 @@ How the binaries are built (`scripts/lib.sh`):
 | <kbd>Ctrl+M</kbd> | Model popover on the status line: ↑↓ model, ←→ effort, Enter applies; a click on a model takes it |
 | Click on effort, mode | The effort meter (click, drag or ←→; each change applies at once) or the modes (↑↓ Enter, or a click) open above the status line |
 | <kbd>Shift+Tab</kbd> | Next mode (chat, plan, ask, auto-edit, yolo) |
+| <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Tab</kbd> after `/` | Choose a custom command in the list above the message field, put it in the field |
 | <kbd>Tab</kbd> on the start page | Completes the folder typed in the path field |
 | <kbd>Ctrl+O</kbd> / <kbd>Ctrl+N</kbd> | Saved conversations in a popover below the header (resume, rename) / new conversation |
 | <kbd>Ctrl+Shift+M</kbd> | Memory, in place of the conversation: the layers side by side (drag a card to another one), a live search, the open reminders, the link graph; again closes it |
@@ -167,4 +172,5 @@ No test opens a window.
 | ![Editing a note](docs/memory-edit.png) | ![Merging two repositories, reviewed in the helper's view](docs/merge-repos.png) |
 | ![A conversation while the chick pecks](docs/transcript.png) | ![Your instructions, with an unsaved line](docs/instructions.png) |
 | ![The instructions as they read](docs/instructions-preview.png) | ![The project's instructions, changed elsewhere meanwhile](docs/instructions-conflict.png) |
-| ![A large PDF, indexed: the model searches it, and the Documents panel](docs/documents.png) | |
+| ![A large PDF, indexed: the model searches it, and the Documents panel](docs/documents.png) | ![Custom commands above the message field; hooks' lines in the conversation](docs/slash.png) |
+| ![Approving a project's hook](docs/hook-approve.png) | |

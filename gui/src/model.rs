@@ -195,6 +195,9 @@ pub enum Dialog {
   Board,
   /// Ask before `mcp/approve`: a server of the project's `.mcp.json`.
   ConfirmMcp(String),
+  /// Ask before `hooks/approve`: a hook of the project's
+  /// `.chook/config.toml`.
+  ConfirmHook(String),
   /// The session's folders, with a field to add one.
   Folders,
 }
@@ -305,6 +308,12 @@ enum Pending {
   BoardPromoted,
   /// `mcp/list`.
   McpList,
+  /// `custom_commands/list`.
+  CustomCommands,
+  /// `hooks/list`.
+  Hooks,
+  /// `hooks/approve`: notices, then the list again.
+  HookApproved,
   /// `folders/add` or `folders/remove`: the change, for the app.
   Folders(FolderChange),
   Plain,
@@ -404,6 +413,13 @@ pub struct Model {
   /// The session's MCP servers, as `mcp/list` and `mcp_server` events
   /// tell.
   pub mcp: Vec<p::McpServerInfo>,
+  /// The custom commands (`/name`) of the session, for the composer's
+  /// list and the menu.
+  pub custom: Vec<p::CustomCommandInfo>,
+  /// The session's hooks, for the menu (approving a project's).
+  pub hooks: Vec<p::HookInfo>,
+  /// `custom_commands/list` was sent.
+  custom_asked: bool,
   /// The engine accepted a change of folders: the app starts it again
   /// with the restart (see docs/protocol.md#folders).
   pub restart: Option<(FolderChange, p::FoldersChanged)>,
@@ -450,6 +466,9 @@ impl Model {
       indexing: None,
       documents_wanted: None,
       mcp: Vec::new(),
+      custom: Vec::new(),
+      hooks: Vec::new(),
+      custom_asked: false,
     };
     m.request(
       method::INITIALIZE,
@@ -649,6 +668,38 @@ impl Model {
         {
           *l = Some(list.sessions);
         }
+      }
+      Pending::CustomCommands => {
+        if let Ok(list) = parse::<p::CustomCommandList>(result) {
+          self.custom = list.commands;
+        }
+      }
+      Pending::Hooks => {
+        if let Ok(list) = parse::<p::HookList>(result) {
+          let waiting: Vec<&str> = list
+            .hooks
+            .iter()
+            .filter(|h| h.state == p::HookState::NeedsApproval)
+            .map(|h| h.name.as_str())
+            .collect();
+          if !waiting.is_empty() {
+            let text = format!(
+              "The project has hooks that wait for your approval: {}. The \
+               menu (≡) shows them.",
+              waiting.join(", ")
+            );
+            self.notice(NoticeKind::Note, text);
+          }
+          self.hooks = list.hooks;
+        }
+      }
+      Pending::HookApproved => {
+        if let Ok(c) = parse::<p::Changed>(result) {
+          for n in c.notices {
+            self.notice(n.kind, n.text);
+          }
+        }
+        self.request(method::HOOKS_LIST, Value::Null, Pending::Hooks);
       }
       Pending::McpList => {
         if let Ok(list) = parse::<p::McpList>(result) {
@@ -854,6 +905,76 @@ impl Model {
     }
   }
 
+  /// Asks for the custom commands once (when `/` is first typed, or the
+  /// menu opens).
+  pub fn want_custom(&mut self) {
+    if self.custom_asked || !self.ready() {
+      return;
+    }
+    self.custom_asked = true;
+    self.request(
+      method::CUSTOM_COMMANDS_LIST,
+      Value::Null,
+      Pending::CustomCommands,
+    );
+  }
+
+  /// The custom commands whose name starts with what the composer holds
+  /// (`/re` lists `/review`), while the name is typed: none once a space
+  /// follows it, and none for `//`.
+  pub fn slash_matches(&self, composer: &str) -> Vec<&p::CustomCommandInfo> {
+    let Some(typed) = composer.strip_prefix('/') else {
+      return Vec::new();
+    };
+    if typed.starts_with('/') || typed.contains(char::is_whitespace) {
+      return Vec::new();
+    }
+    self
+      .custom
+      .iter()
+      .filter(|c| c.name.starts_with(typed))
+      .collect()
+  }
+
+  /// `/name arguments` of a custom command, when `text` is one.
+  fn custom_call(&self, text: &str) -> Option<p::CustomCommandCall> {
+    let rest = text.trim().strip_prefix('/')?;
+    if rest.starts_with('/') {
+      return None;
+    }
+    let (name, args) = match rest.split_once(char::is_whitespace) {
+      Some((n, a)) => (n, a.trim()),
+      None => (rest, ""),
+    };
+    self
+      .custom
+      .iter()
+      .any(|c| c.name == name)
+      .then(|| p::CustomCommandCall {
+        name: name.to_string(),
+        arguments: args.to_string(),
+      })
+  }
+
+  /// An action of the app menu on a hook: `approve` (asks first).
+  pub fn hook_action(&mut self, action: &str, name: &str) {
+    if action == "approve" {
+      self.dialog = Some(Dialog::ConfirmHook(name.to_string()));
+    }
+  }
+
+  /// Approves the hook the confirmation was about.
+  pub fn hook_approve_confirmed(&mut self) {
+    let Some(Dialog::ConfirmHook(name)) = self.dialog.take() else {
+      return;
+    };
+    self.request(
+      method::HOOKS_APPROVE,
+      json!({ "name": name }),
+      Pending::HookApproved,
+    );
+  }
+
   /// An MCP server's new state.
   fn mcp_server(&mut self, info: p::McpServerInfo) {
     match self.mcp.iter_mut().find(|s| s.name == info.name) {
@@ -1028,6 +1149,10 @@ impl Model {
         // notes say there are some.
         if notes.iter().any(|n| n.contains("MCP server")) {
           self.request(method::MCP_LIST, Value::Null, Pending::McpList);
+        }
+        // Likewise for a project's hooks.
+        if notes.iter().any(|n| n.contains("(/hooks)")) {
+          self.request(method::HOOKS_LIST, Value::Null, Pending::Hooks);
         }
         self.queued.clear();
         self.approvals.retain(|a| a.helper.is_some());
@@ -1346,6 +1471,10 @@ impl Model {
         let mut params = json!({"text": text});
         if !files.is_empty() {
           params["attachments"] = json!(files);
+        }
+        // `/name args` of a custom command: the engine expands it.
+        if let Some(call) = self.custom_call(&text) {
+          params["command"] = json!(call);
         }
         self.request(method::TURN_SEND, params, Pending::Send(text, files));
       }
@@ -3220,5 +3349,91 @@ mod tests {
     let out = m.take_outbox();
     assert_eq!(methods(&out), [method::MCP_ENABLE, method::MCP_RESTART]);
     assert_eq!(out[0].params["enabled"], true);
+  }
+
+  fn id_of(r: &Request) -> i64 {
+    match r.id {
+      Id::Number(n) => n,
+      _ => unreachable!(),
+    }
+  }
+
+  #[test]
+  fn custom_commands_are_listed_matched_and_sent_as_commands() {
+    let mut m = ready(false);
+    m.want_custom();
+    m.want_custom();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::CUSTOM_COMMANDS_LIST], "asked once");
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {
+        "commands": [
+          {"name": "review", "description": "Review a file",
+           "argument_hint": "FILE", "origin": "user", "path": "/c/review.md",
+           "allowed_tools": []},
+          {"name": "release-notes", "origin": "project",
+           "path": "/p/.chook/commands/release-notes.md",
+           "allowed_tools": ["Read"]}],
+        "skills": [], "problems": []}})
+      .to_string(),
+    );
+    let names = |c: &str| -> Vec<String> {
+      m.slash_matches(c).iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names("/re"), ["review", "release-notes"]);
+    assert_eq!(names("/rev"), ["review"]);
+    assert!(names("/review src").is_empty(), "the name is typed");
+    assert!(names("//re").is_empty());
+    assert!(names("re").is_empty());
+    // `/review src/a.rs` goes as the command; other text as text.
+    assert!(m.submit("/review src/a.rs tests"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::TURN_SEND]);
+    assert_eq!(
+      out[0].params["command"],
+      json!({"name": "review", "arguments": "src/a.rs tests"})
+    );
+    assert!(m.submit("/unknown thing"));
+    let out = m.take_outbox();
+    assert!(out[0].params.get("command").is_none());
+  }
+
+  #[test]
+  fn a_projects_hooks_are_listed_and_approved_after_a_confirmation() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "session_started", "resumed": false,
+      "messages": 0, "notes": ["the project has 1 hook that does not run \
+        until you approve it: fmt (/hooks)"]})));
+    let out = m.take_outbox();
+    let list = out.iter().find(|r| r.method == method::HOOKS_LIST).unwrap();
+    let hook = json!({"name": "fmt", "event": "PostToolUse",
+      "matcher": "edit:**/*.rs", "run": "rustfmt {path}", "timeout_secs": 60,
+      "fail_closed": false, "origin": "project",
+      "source": "/p/.chook/config.toml:1", "approved": false,
+      "state": "needs_approval", "approval": "runs: rustfmt {path}"});
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id_of(list), "result": {
+        "hooks": [hook], "problems": []}})
+      .to_string(),
+    );
+    assert_eq!(m.hooks.len(), 1);
+    assert!(
+      m.take_notices()
+        .iter()
+        .any(|(_, t)| t.contains("hooks that wait for your approval: fmt"))
+    );
+    m.hook_action("approve", "fmt");
+    assert!(matches!(m.dialog, Some(Dialog::ConfirmHook(_))));
+    assert!(m.take_outbox().is_empty(), "nothing before the yes");
+    m.hook_approve_confirmed();
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::HOOKS_APPROVE]);
+    assert_eq!(out[0].params, json!({"name": "fmt"}));
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": id_of(&out[0]), "result": {
+        "notices": [{"kind": "note", "text": "approved fmt"}]}})
+      .to_string(),
+    );
+    assert_eq!(methods(&m.take_outbox()), [method::HOOKS_LIST]);
   }
 }
