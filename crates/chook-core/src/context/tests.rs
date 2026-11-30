@@ -1708,6 +1708,10 @@ fn recall_json(r: Option<crate::store::Recall>) -> Value {
 /// [`measure_repeated_compactions`].
 #[test]
 fn archive_results_match_the_golden_file() {
+  let test = "context::tests::archive_results_match_the_golden_file";
+  if crate::documents::tests::with_scalar_kernels(test) {
+    return;
+  }
   let (mut conv, _) = long_session(80);
   let s = Settings::default();
   let elided = elidable(&conv, MODEL, s.elide_after, s.elide_min_tokens);
@@ -1838,6 +1842,10 @@ fn v1_conversation(turns: usize) -> Conversation {
 #[test]
 #[ignore = "writes the fixture"]
 fn write_v1_archive_fixture() {
+  let test = "context::tests::write_v1_archive_fixture";
+  if crate::documents::tests::with_scalar_kernels(test) {
+    return;
+  }
   let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(V1_ARCHIVE);
   let _ = std::fs::remove_dir_all(&root);
   let mut conv = v1_conversation(14);
@@ -1884,6 +1892,10 @@ fn write_v1_archive_fixture() {
 /// working: searched with the same results, and written to.
 #[test]
 fn an_archive_stored_before_still_works() {
+  let test = "context::tests::an_archive_stored_before_still_works";
+  if crate::documents::tests::with_scalar_kernels(test) {
+    return;
+  }
   let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(V1_ARCHIVE);
   let tmp = TempDir::new();
   copy_tree(&fixture.join("data"), &tmp.0);
