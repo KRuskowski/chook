@@ -2303,7 +2303,9 @@ fn memory_is_remembered_recalled_and_forgotten_across_sessions() {
   assert!(saved.starts_with("Saved [build-needs-nightly]"), "{saved}");
   let note = tool_result(&reqs[2], "m2");
   assert!(note.contains("in agent main"), "{note}");
-  assert!(stderr(&out).contains("✓ remember build-needs-nightly"));
+  assert!(stderr(&out).contains(
+    "✓ remembered: The project builds only with a nightly toolchain"
+  ));
   // Both are kept: the agent's note outlives the session.
   assert_eq!(
     facts(),

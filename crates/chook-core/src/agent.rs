@@ -42,6 +42,7 @@ use crate::tools;
 use crate::workspace;
 
 mod commands;
+mod nudges;
 
 /// Most rounds of tool calls for one question before chook stops asking
 /// the model again.
@@ -247,6 +248,8 @@ pub struct Agent {
   /// Where the agent reports what it does.
   events: SharedSink,
   approver: Approver,
+  /// What the running turn did, for the note about helpers.
+  turn: nudges::TurnCounts,
 }
 
 impl Agent {
@@ -312,6 +315,7 @@ impl Agent {
       init: None,
       events: SharedSink::default(),
       approver: nobody(),
+      turn: nudges::TurnCounts::default(),
     }
   }
 
@@ -922,8 +926,10 @@ impl Agent {
       Ok(_) => {}
       Err(why) => parts.push(format!("no commands ({why})")),
     }
-    if let Ok(h) = &self.helpers {
-      parts.push(h.status(self.orchestrate()));
+    match &self.helpers {
+      Ok(h) => parts.push(h.status(self.orchestrate())),
+      Err(why) if mode != Mode::Chat => parts.extend(why.hint()),
+      Err(_) => {}
     }
     parts.join(" · ")
   }
@@ -1161,6 +1167,7 @@ impl Agent {
     local: &mut dyn FnMut(&ToolCall) -> Option<Local>,
   ) -> Ran {
     let mut ran = Ran::default();
+    self.turn.begin_round();
     for call in calls {
       if ran.stopped {
         self.skipped(
@@ -1481,6 +1488,10 @@ impl Agent {
     if let Some(news) = self.team_news() {
       out.push_str("\n\n");
       out.push_str(&news);
+    }
+    if let Some(note) = self.delegation_note(call) {
+      out.push_str("\n\n");
+      out.push_str(&note);
     }
     out
   }
@@ -2489,6 +2500,11 @@ impl Agent {
       failed.then_some(result.as_str()),
     );
     let summary = first_line(result.trim_start_matches("Error: "));
+    let title = if failed {
+      title
+    } else {
+      saved_title(call, &result).unwrap_or(title)
+    };
     task.finish(
       if failed {
         Outcome::Failed
@@ -3717,6 +3733,28 @@ fn memory_title(call: &ToolCall) -> String {
   }
 }
 
+/// The line of a `remember` that saved a note, in words the user
+/// reads: `remembered: Prefers short answers` (`memory updated: …` for
+/// a note that was there).
+fn saved_title(call: &ToolCall, result: &str) -> Option<String> {
+  if call.name != "remember" {
+    return None;
+  }
+  let verb = if result.starts_with("Saved ") {
+    "remembered"
+  } else if result.starts_with("Updated ") {
+    "memory updated"
+  } else {
+    return None;
+  };
+  let args = memory_args(call);
+  let about = match args["description"].as_str().map(str::trim) {
+    Some(d) if !d.is_empty() => d.to_string(),
+    _ => args["name"].as_str().unwrap_or("").trim().replace('-', " "),
+  };
+  Some(format!("{verb}: {}", clip(&about, 80)))
+}
+
 /// What a memory call's line says while it runs.
 fn memory_label(call: &ToolCall) -> String {
   match call.name.as_str() {
@@ -4209,6 +4247,99 @@ mod tests {
       "{text}"
     );
     assert!(!text.contains("(`helper`: its short name)"), "{text}");
+  }
+
+  /// An agent of `agent_with` with a memory of its own.
+  fn agent_with_memory(
+    flags: &crate::settings::Flags,
+  ) -> (tempfile::TempDir, Agent) {
+    let (tmp, agent) = agent_with("", flags);
+    let root = agent.sandbox.root().to_path_buf();
+    let data = root.join(".data");
+    let settings = crate::settings::MemorySettings {
+      enabled: true,
+      instructions: false,
+      budget: 2_000,
+      off: None,
+      sources: Default::default(),
+      embeddings: crate::settings::Embeddings::Off,
+    };
+    let memory = SessionMemory::open_in(&settings, None, &root, &root, &data);
+    assert!(memory.is_on());
+    (tmp, agent.with_memory(memory))
+  }
+
+  #[test]
+  fn a_stated_preference_gets_a_note_to_remember_it() {
+    let flags = crate::settings::Flags::default();
+    let (_tmp, mut agent) = agent_with_memory(&flags);
+    let note = agent.begin_turn("I prefer short answers.", false).unwrap();
+    assert!(note.contains("save it now with remember"), "{note}");
+    // Plain questions, custom commands and plan mode get none; helpers
+    // are not available here, so broad work gets no note about them.
+    assert_eq!(agent.begin_turn("What does main return?", false), None);
+    assert_eq!(agent.begin_turn("Always use tabs.", true), None);
+    assert_eq!(
+      agent.begin_turn("Add tests for all three modules.", false),
+      None
+    );
+    agent.set_mode(Mode::Plan);
+    assert_eq!(agent.begin_turn("I prefer short answers.", false), None);
+    // Nor where a rule keeps the model from writing the memory.
+    let deny = crate::settings::Flags {
+      deny: vec!["memory:write".into()],
+      ..Default::default()
+    };
+    let (_tmp, mut agent) = agent_with_memory(&deny);
+    assert_eq!(agent.begin_turn("I prefer short answers.", false), None);
+    // Nor without a memory.
+    let (_tmp, mut agent) = agent_with("", &flags);
+    assert_eq!(agent.begin_turn("I prefer short answers.", false), None);
+  }
+
+  #[test]
+  fn a_saved_note_shows_as_remembered() {
+    let call = |args: Value| ToolCall {
+      id: "c".into(),
+      name: "remember".into(),
+      arguments: args.to_string(),
+    };
+    let args = serde_json::json!({
+      "name": "prefers-short-answers",
+      "description": "Prefers short answers"
+    });
+    assert_eq!(
+      saved_title(&call(args.clone()), "Saved [prefers-short-answers] in …"),
+      Some("remembered: Prefers short answers".into())
+    );
+    assert_eq!(
+      saved_title(&call(args.clone()), "Updated [prefers-short-answers] …"),
+      Some("memory updated: Prefers short answers".into())
+    );
+    assert_eq!(saved_title(&call(args), "Marked [x] done."), None);
+    let bare = serde_json::json!({"name": "uses-tabs"});
+    assert_eq!(
+      saved_title(&call(bare), "Saved [uses-tabs] in …"),
+      Some("remembered: uses tabs".into())
+    );
+  }
+
+  #[test]
+  fn without_a_repository_the_user_and_the_model_hear_how_to_get_helpers() {
+    let why = Unavailable(
+      "the project folder is not the top of a git repository and holds \
+       none (helpers work in git clones of it)"
+        .into(),
+    );
+    let hint = why.hint().unwrap();
+    assert!(hint.contains("run git init"), "{hint}");
+    let text = helpers::system_prompt(Err(&why), true);
+    assert!(text.contains("tell them: run git init"), "{text}");
+    let other = Unavailable("no data folder".into());
+    assert_eq!(other.hint().unwrap(), "no helpers: no data folder");
+    assert!(!helpers::system_prompt(Err(&other), true).contains("git init"));
+    let (_tmp, agent) = agent_with("", &crate::settings::Flags::default());
+    assert!(agent.status().contains("no helpers: not in this test"));
   }
 
   #[test]
