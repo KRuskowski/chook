@@ -1237,6 +1237,7 @@ impl Transcript {
       | Event::HelperReport { .. }
       | Event::BoardPosted { .. }
       | Event::Notice { .. }
+      | Event::RequestWaiting { .. }
       | Event::UpdateAvailable { .. }
       | Event::DocumentIndexing { .. }
       | Event::DocumentIndexed { .. }

@@ -472,8 +472,10 @@ enum Mode {
 pub type Hook<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
 
 /// Replaces a file through a temporary sibling: written, flushed to disk
-/// ([`File::sync_all`]), renamed over the file, and the folder flushed
-/// (Unix). On failure the sibling is removed and the file is unchanged.
+/// ([`File::sync_all`]), renamed over the file (on Windows waiting a
+/// moment for a program that holds it, see [`rename_over`]), and the
+/// folder flushed (Unix). On failure the sibling is removed and the file
+/// is unchanged.
 /// The parent folder must exist.
 pub struct AtomicWrite<'a> {
   path: &'a Path,
@@ -582,7 +584,7 @@ impl<'a> AtomicWrite<'a> {
       if let Some(f) = self.before_rename {
         f(&tmp)?;
       }
-      fs::rename(&tmp, self.path)
+      rename_over(&tmp, self.path)
     })();
     if written.is_err() {
       let _ = fs::remove_file(&tmp);
@@ -594,6 +596,45 @@ impl<'a> AtomicWrite<'a> {
     remove_stale_siblings(dir);
     Ok(())
   }
+}
+
+/// How long [`rename_over`] keeps trying while another program holds the
+/// file (Windows).
+#[cfg(windows)]
+const REPLACE_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Renames `from` over the file `to`. On Windows, a program that has `to`
+/// open without sharing its deletion (a virus scanner or the search
+/// indexer looking at the file just written, a backup) makes the rename
+/// fail with "access denied" until it closes the file, usually within
+/// milliseconds: then it is tried again, for up to [`REPLACE_PATIENCE`].
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+  #[cfg(windows)]
+  {
+    let deadline = std::time::Instant::now() + REPLACE_PATIENCE;
+    let mut pause = Duration::from_millis(5);
+    loop {
+      match fs::rename(from, to) {
+        Err(e)
+          if held_by_another(&e)
+            && std::time::Instant::now() + pause < deadline =>
+        {
+          std::thread::sleep(pause);
+          pause = (pause * 2).min(Duration::from_millis(100));
+        }
+        done => return done,
+      }
+    }
+  }
+  #[cfg(not(windows))]
+  fs::rename(from, to)
+}
+
+/// Windows: the error of a rename over a file another program holds
+/// (ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION).
+#[cfg(windows)]
+fn held_by_another(e: &io::Error) -> bool {
+  matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Creates `path` (and its parents) for the user alone: 0700 on Unix,

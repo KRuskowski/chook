@@ -309,8 +309,52 @@ fn line(msg: &impl Serialize) -> Out {
   Out::Line(serde_json::to_string(msg).unwrap_or_default())
 }
 
-/// Writes everything, in order, one message per line. Events wait in the
-/// channel until the `initialize` answer is out.
+/// The session's events on their way to the writer. They are held back
+/// until the `initialize` answer is out, then go straight to the writer
+/// as they happen: an answer sent after an event is written after it
+/// (that of a command that waited for the turn after `turn_finished`,
+/// see docs/protocol.md, "During a turn").
+struct Events {
+  out: mpsc::UnboundedSender<Out>,
+  /// The events before the `initialize` answer; None once it is out.
+  held: std::sync::Mutex<Option<Vec<Out>>>,
+}
+
+impl Events {
+  fn new(out: mpsc::UnboundedSender<Out>) -> Events {
+    Events {
+      out,
+      held: std::sync::Mutex::new(Some(Vec::new())),
+    }
+  }
+
+  fn send(&self, event: &Event) {
+    if let Event::TurnFinished(s) = event
+      && let Some(e) = &s.error
+    {
+      eprintln!("error: {e}");
+    }
+    let text = line(&Notification::event(event));
+    // Under the lock, so that the held ones go first.
+    let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+    match held.as_mut() {
+      Some(waiting) => waiting.push(text),
+      None => {
+        let _ = self.out.send(text);
+      }
+    }
+  }
+
+  /// Sends what was held back; later events go out at once.
+  fn release(&self) {
+    let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+    for text in held.take().unwrap_or_default() {
+      let _ = self.out.send(text);
+    }
+  }
+}
+
+/// Writes everything, in order, one message per line.
 fn writer(mut rx: mpsc::UnboundedReceiver<Out>) -> std::thread::JoinHandle<()> {
   std::thread::spawn(move || {
     let stdout = std::io::stdout();
@@ -394,11 +438,12 @@ async fn serve(
     return Ok(ExitCode::FAILURE);
   }
 
-  // Events are queued behind the initialize answer.
-  let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
-  let sink: Sink = std::sync::Arc::new(move |event| {
-    let _ = event_tx.send(event);
-  });
+  // Events are held behind the initialize answer.
+  let events = std::sync::Arc::new(Events::new(out_tx.clone()));
+  let sink: Sink = {
+    let events = std::sync::Arc::clone(&events);
+    std::sync::Arc::new(move |event| events.send(&event))
+  };
   let (engine, task) = match Engine::start(session, opening, sink) {
     Ok(started) => started,
     Err(e) => {
@@ -451,19 +496,7 @@ async fn serve(
   if let Some(check) = update {
     chook_core::updates::spawn(check, engine.sink());
   }
-  let forward = {
-    let out_tx = out_tx.clone();
-    tokio::spawn(async move {
-      while let Some(event) = event_rx.recv().await {
-        if let Event::TurnFinished(s) = &event
-          && let Some(e) = &s.error
-        {
-          eprintln!("error: {e}");
-        }
-        let _ = out_tx.send(line(&Notification::event(&event)));
-      }
-    })
-  };
+  events.release();
 
   loop {
     let text = match lines.next_line().await {
@@ -496,6 +529,15 @@ async fn serve(
       break;
     }
     let id = request.id.clone();
+    // Said before the request is queued, so it always comes before the
+    // answer.
+    if waits(&engine, &request.method, &request.params) {
+      let event = Event::RequestWaiting {
+        id: id.clone(),
+        method: request.method.clone(),
+      };
+      let _ = out_tx.send(line(&Notification::event(&event)));
+    }
     let reply = dispatch(&engine, &request.method, request.params);
     let out_tx = out_tx.clone();
     tokio::spawn(async move {
@@ -515,13 +557,36 @@ async fn serve(
   let _ = engine.shutdown().await;
   drop(engine);
   let _ = task.await;
-  let _ = tokio::time::timeout(Duration::from_secs(2), forward).await;
   let _ = out_tx.send(Out::Close);
   let _ = tokio::task::spawn_blocking(move || writer.join()).await;
   Ok(ExitCode::SUCCESS)
 }
 
 type Reply = BoxFuture<'static, Result<Value, RpcError>>;
+
+/// Whether request `name` changes the session in a way that waits for
+/// the running turn (or compaction, or merge) right now. Reads never
+/// wait (see docs/protocol.md, "During a turn").
+pub(crate) fn waits(engine: &Engine, name: &str, params: &Value) -> bool {
+  let flag = |key: &str| params.get(key).and_then(Value::as_bool);
+  let queued = match name {
+    method::SESSION_NEW
+    | method::SESSION_RESUME
+    | method::SESSION_COMPACT
+    | method::MODEL_SET
+    | method::EFFORT_SET
+    | method::HELPERS_ORCHESTRATE
+    | method::HELPERS_MERGE
+    | method::WORKSPACES_MERGE => true,
+    method::SESSION_REWIND => flag("dry_run") != Some(true),
+    // Applies at once during a turn, unless it is the new default too.
+    method::MODE_SET => {
+      flag("default") == Some(true) || !engine.mode_applies_now()
+    }
+    _ => false,
+  };
+  queued && engine.occupied()
+}
 
 fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
   RpcError {
@@ -678,6 +743,9 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))
     }
+    method::SANDBOX_SET => {
+      with_params!(p::SandboxSetParams, |p| { later!(engine.set_sandbox(p)) })
+    }
     method::COMMANDS_LIST => ready(value(engine.list_commands())),
     method::COMMANDS_OUTPUT => with_params!(p::CommandOutputParams, |p| {
       ready(
@@ -720,14 +788,16 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_DROP => with_params!(p::HelperParams, |p| {
       ready(engine.drop_helper(&p.name).map_err(failed).and_then(value))
     }),
+    // Reads of the memory run off the reader's way: a search may embed
+    // the query, and the database may be busy with a turn's tool call.
     method::MEMORY_LIST => with_params!(p::MemoryListParams, |p| {
-      ready(engine.memory_list(p).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_list(p).map_err(failed))
     }),
     method::MEMORY_RECALL => with_params!(p::MemoryRecallParams, |p| {
-      ready(engine.memory_recall(p).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_recall(p).map_err(failed))
     }),
     method::MEMORY_GET => with_params!(p::MemoryNameParams, |p| {
-      ready(engine.memory_get(&p.name).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_get(&p.name).map_err(failed))
     }),
     method::MEMORY_REMEMBER => with_params!(p::MemoryRememberParams, |p| {
       ready(engine.memory_remember(p).map_err(failed).and_then(value))
@@ -752,7 +822,7 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       ready(engine.memory_update(p).map_err(failed).and_then(value))
     }),
     method::MEMORY_LAYERS => {
-      ready(engine.memory_layers().map_err(failed).and_then(value))
+      off_thread(engine, |e| e.memory_layers().map_err(failed))
     }
     method::MEMORY_MOVE => with_params!(p::MemoryMoveParams, |p| {
       ready(engine.memory_move(p).map_err(failed).and_then(value))
@@ -761,10 +831,10 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       ready(engine.memory_forget_many(p).map_err(failed).and_then(value))
     }),
     method::MEMORY_GRAPH => with_params!(p::MemoryGraphParams, |p| {
-      ready(engine.memory_graph(p).map_err(failed).and_then(value))
+      off_thread(engine, move |e| e.memory_graph(p).map_err(failed))
     }),
     method::DOCUMENTS_LIST => {
-      ready(engine.documents_list().map_err(failed).and_then(value))
+      off_thread(engine, |e| e.documents_list().map_err(failed))
     }
     method::DOCUMENTS_KEEP => with_params!(p::DocumentKeepParams, |p| {
       let to = p.to.unwrap_or(p::DocumentScope::Project);
@@ -860,9 +930,9 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
           .and_then(value),
       )
     }),
-    method::WORKSPACES_PRUNE => {
-      off_thread(engine, |e| e.prune_workspaces().map_err(failed))
-    }
+    method::WORKSPACES_PRUNE => with_params!(p::WorkspacePruneParams, |p| {
+      off_thread(engine, move |e| e.prune_workspaces(p.stale).map_err(failed))
+    }),
     method::WORKSPACES_RESUME => with_params!(p::WorkspaceResumeParams, |p| {
       if p.text.trim().is_empty() {
         ready(Err(rpc_error(

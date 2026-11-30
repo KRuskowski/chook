@@ -10,6 +10,7 @@ use gloomy_core::widget::Color;
 use gloomy_core::{MarkdownStyle, Theme, Widget};
 
 use crate::highlight;
+use crate::sizes::TextSizes;
 
 /// `#rrggbb` of a linear colour, for rich text markup.
 pub fn hex(c: Color) -> String {
@@ -417,15 +418,45 @@ pub fn spacer() -> Widget {
   s
 }
 
-/// The Markdown style of the transcript, from the theme.
+thread_local! {
+  /// The text sizes the views build with: the app sets them from its
+  /// settings before each rebuild (see `App::rebuild`).
+  static TEXT_SIZES: std::cell::Cell<TextSizes> =
+    std::cell::Cell::new(TextSizes::default());
+}
+
+/// Sets the text sizes the views build with from now on.
+pub fn set_text_sizes(sizes: TextSizes) {
+  TEXT_SIZES.with(|s| s.set(sizes));
+}
+
+/// The text sizes the views build with.
+pub fn text_sizes() -> TextSizes {
+  TEXT_SIZES.with(|s| s.get())
+}
+
+/// The Markdown style of the transcript, from the theme: code at the
+/// chosen code size (in proportion to the text around it).
 pub fn markdown_style(theme: &Theme) -> MarkdownStyle {
   let mut s = MarkdownStyle::from_theme(theme);
   s.code_block_background = gloomy_core::srgb_hex("#121212");
   s.show_code_language = true;
   // Fira Code's letters are smaller than Liberation Mono's at the same
   // size; at the full size they match the 0.92 the default was made
-  // for.
-  s.code_scale = 1.0;
+  // for. The chosen code size scales it.
+  s.code_scale = text_sizes().code / crate::sizes::CODE_DEFAULT;
+  s
+}
+
+/// The style of messages and answers: the text at the chosen
+/// conversation size, its code at the chosen code size.
+pub fn conversation_style(theme: &Theme) -> MarkdownStyle {
+  let sizes = text_sizes();
+  let mut s = markdown_style(theme);
+  // Code at the code size whatever the text around it.
+  let base = s.font_size;
+  s.font_size = sizes.conversation_px(base);
+  s.code_scale = sizes.code_px(base) / s.font_size;
   s
 }
 

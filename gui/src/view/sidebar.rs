@@ -59,21 +59,15 @@ pub fn sidebar(app: &App) -> Option<Widget> {
   for (i, tab) in targets.iter().enumerate() {
     if i == agents {
       list.extend(board_section(app, inner));
-      let prune = (!m.listed_workspaces().is_empty()).then(|| {
-        let mut b =
-          ui::icon_button(Icon::Eraser, "", "prune", Look::Flat, theme);
-        small(&mut b, 24.0);
-        b
-      });
       list.push(ui::spacer_fixed(6.0));
-      list.push(section("Workspaces", prune, theme));
+      list.push(workspaces_head(app));
     }
     list.push(entry(app, i, tab, inner, hovered == Some(i)));
   }
   if targets.len() == agents {
     list.extend(board_section(app, inner));
     list.push(ui::spacer_fixed(6.0));
-    list.push(section("Workspaces", None, theme));
+    list.push(workspaces_head(app));
     list.push(no_workspaces(app, inner));
   }
   let mut scroller = ui::column(2.0, list);
@@ -228,6 +222,48 @@ fn section(title: &str, button: Option<Widget>, theme: &Theme) -> Widget {
     ui::spacer(),
   ];
   children.extend(button);
+  ui::row(4.0, 24.0, children)
+}
+
+/// The workspaces section's title: what they take together (`…` while
+/// sizes are still measured), how many went stale, and the buttons that
+/// prune the stale ones and the merged ones (both ask first).
+fn workspaces_head(app: &App) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let mut children = vec![ui::label_in(
+    "WORKSPACES",
+    11.0,
+    c.text_disabled,
+    Some("bold"),
+  )];
+  let stale = m.stale_workspaces().len();
+  if let Some(l) = &m.workspaces.list {
+    let mut info = Rich::new();
+    if let Some(b) = l.disk_bytes.filter(|b| *b > 0 || l.disk_pending) {
+      let more = if l.disk_pending { "…" } else { "" };
+      info = info.add(&format!("  {}{more}", bytes(b)), c.text_disabled);
+    }
+    if stale > 0 {
+      info = info.add(&format!("  · {stale} stale"), c.warning);
+    }
+    if !info.is_empty() {
+      children.push(info.label(11.0));
+    }
+  }
+  children.push(ui::spacer());
+  if stale > 0 {
+    let mut b =
+      ui::icon_button(Icon::Clock, "", "ws-prune-stale", Look::Flat, theme);
+    small(&mut b, 24.0);
+    children.push(b);
+  }
+  if !m.listed_workspaces().is_empty() {
+    let mut b = ui::icon_button(Icon::Eraser, "", "prune", Look::Flat, theme);
+    small(&mut b, 24.0);
+    children.push(b);
+  }
   ui::row(4.0, 24.0, children)
 }
 
@@ -405,11 +441,33 @@ fn look_of(app: &App, tab: &Tab) -> Option<EntryLook> {
       let w = m.workspaces.get(name)?;
       let mut line =
         Rich::new().add(state_name(w.state), state_color(w.state, theme));
+      if w.stale {
+        line = line.add(" · stale", c.warning);
+      }
       if w.state != HelperState::Dropped {
         line = line.add("  ", c.text).append(diffstat(w.added, w.removed));
+        if let Some(n) = w.files_changed.filter(|n| *n > 0) {
+          let files = if n == 1 {
+            "  1 file".to_string()
+          } else {
+            format!("  {n} files")
+          };
+          line = line.add(&files, c.text_disabled);
+        }
       }
       let when = w.updated.as_deref().unwrap_or(&w.created);
       let mut meta = Rich::new();
+      let size = match (w.disk_bytes, w.disk_pending) {
+        (Some(b), false) => Some(bytes(b)),
+        (Some(b), true) => Some(format!("{}…", bytes(b))),
+        (None, true) => Some("…".to_string()),
+        (None, false) => None,
+      };
+      if let Some(size) = size {
+        meta = meta
+          .add(&size, c.text_secondary)
+          .add(" · ", c.text_disabled);
+      }
       if let Some(t) = rfc3339_secs(when) {
         meta = meta.add(&age(app.now_secs() - t), c.text_disabled);
       }

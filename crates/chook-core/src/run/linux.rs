@@ -385,7 +385,10 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
         .into(),
     );
   }
-  let per_command = seccomp && ceiling != setup.network;
+  // Each command gets its own network (`max_network`): also less than
+  // the runner's default, which the session may change while it runs.
+  let per_command =
+    seccomp && setup.max_network.as_ref().is_some_and(|m| *m == ceiling);
   let report = Report {
     confined: true,
     mechanism: format!("Landlock ABI {}", abi_n.min(8)),

@@ -228,6 +228,9 @@ struct Server {
   child: Child,
   stdin: Option<ChildStdin>,
   lines: Receiver<Value>,
+  /// What [`Server::ok`] read on the way to its response, for the next
+  /// reads: an event the request caused may come before its response.
+  backlog: std::cell::RefCell<std::collections::VecDeque<Value>>,
   next_id: i64,
 }
 
@@ -275,6 +278,7 @@ impl Server {
       stdin: child.stdin.take(),
       child,
       lines: rx,
+      backlog: Default::default(),
       next_id: 1,
     };
     let id = server.send(
@@ -304,6 +308,9 @@ impl Server {
   }
 
   fn next(&self) -> Value {
+    if let Some(v) = self.backlog.borrow_mut().pop_front() {
+      return v;
+    }
     match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
       Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
@@ -333,9 +340,21 @@ impl Server {
     }
   }
 
-  /// [`Server::call`], expecting a result.
+  /// Sends a request and reads until its response, expecting a result.
+  /// What comes on the way is read again by the next reads.
   fn ok(&mut self, method: &str, params: Value) -> Value {
-    let reply = self.call(method, params, &mut Vec::new());
+    let mut passed: Vec<Value> = self.backlog.get_mut().drain(..).collect();
+    let id = self.send(method, params);
+    let deadline = Instant::now() + LIMIT;
+    let reply = loop {
+      assert!(Instant::now() < deadline, "no response to {method}");
+      let msg = self.next();
+      if msg["id"] == id {
+        break msg;
+      }
+      passed.push(msg);
+    };
+    self.backlog.get_mut().extend(passed);
     assert!(reply["error"].is_null(), "{method}: {reply}");
     reply["result"].clone()
   }
@@ -711,8 +730,14 @@ fn an_unanswered_question_times_out_and_the_helper_decides() {
 #[test]
 fn a_question_passed_on_to_the_user_is_answered_by_the_client() {
   let (_tmp, home, shop) = scratch("");
-  let (url, seen) = provider(|req: &Value| {
+  let marks = Marks::default();
+  let m = marks.clone();
+  let (url, seen) = provider(move |req: &Value| {
     if is_helper(req) {
+      if position(req).1 > 0 {
+        // Busy with the answer until the orchestrator's wait has ended.
+        m.wait("woken");
+      }
       return asking_helper(req);
     }
     match position(req).1 {
@@ -729,18 +754,31 @@ fn a_question_passed_on_to_the_user_is_answered_by_the_client() {
                "escalate": true}),
       ),
       3 => call("p_wait2", "wait_agents", json!({})),
+      // The user's answer stopped that wait; the helper still works.
+      4 => {
+        m.set("woken");
+        call("p_wait3", "wait_agents", json!({}))
+      }
       _ => text("The user decided."),
     }
   });
   let mut server = Server::start(&home, &shop, &url, &FLAGS);
+  let mut question = None;
   let mut answered = false;
   let events = server.turn("change the price unit", &mut |s, e| {
-    if e["type"] == "helper_question"
-      && e["question"]["escalated"] == true
-      && !answered
-    {
+    if e["type"] == "helper_question" && e["question"]["escalated"] == true {
       assert_eq!(e["question"]["note"], "This is a business decision.", "{e}");
-      let params = json!({"name": "price", "id": e["question"]["id"],
+      question = Some(e["question"]["id"].clone());
+    }
+    // The user answers once the round that passed the question on is
+    // over, as a slow machine does: the answer is news that came after
+    // that round's results, so it stops the next wait, and the turn may
+    // end only once the helper is done with it.
+    if e["type"] == "tools_finished"
+      && !answered
+      && let Some(id) = &question
+    {
+      let params = json!({"name": "price", "id": id,
                           "text": "Euros, please."});
       fits("helper-answer-params.json", &params);
       s.send("helpers/answer", params);
@@ -751,11 +789,21 @@ fn a_question_passed_on_to_the_user_is_answered_by_the_client() {
   let reqs = seen.lock().unwrap().clone();
   let passed = tool_result(&reqs, "p_pass");
   assert!(passed.contains("user"), "{passed}");
+  // The orchestrator heard the answer at once, in the wait it stopped ...
+  let woken = tool_result(&reqs, "p_wait2");
+  assert!(woken.contains("Stopped waiting"), "{woken}");
+  assert!(woken.contains("The user answered"), "{woken}");
+  assert!(woken.contains("Euros, please."), "{woken}");
+  // ... and waited on until the helper had finished with it.
+  let waited = tool_result(&reqs, "p_wait3");
+  assert!(waited.contains(": done"), "{waited}");
+  assert!(
+    waited.contains("the user answered: Euros, please."),
+    "{waited}"
+  );
   let got = tool_result(&reqs, "h_ask");
   assert!(got.contains("Euros, please."), "{got}");
   assert!(got.contains("the user"), "{got}");
-  let waited = tool_result(&reqs, "p_wait2");
-  assert!(waited.contains("Euros, please."), "{waited}");
   let resolved = of_type(&events, "helper_question_resolved");
   assert_eq!(resolved.len(), 1, "{events:#?}");
   assert_eq!(resolved[0]["by"], "user");

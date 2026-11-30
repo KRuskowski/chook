@@ -31,8 +31,8 @@ use crate::lockdown::{Level, Report};
 use crate::memory::session::SessionMemory;
 use crate::memory::{self, PromoteTo};
 use crate::permissions::{
-  self, Class, MEMORY_READ, MEMORY_WRITE, Mode, Origin, Permissions, Policy,
-  Rule, Source, Subject, Verdict, WEB_SEARCH,
+  self, Class, HELPERS_DISCARD, HELPERS_DROP, MEMORY_READ, MEMORY_WRITE, Mode,
+  Origin, Permissions, Policy, Rule, Source, Subject, Verdict, WEB_SEARCH,
 };
 use crate::sandbox::{Located, Sandbox, Visibility, VisibilityFn};
 use crate::settings::Settings;
@@ -699,6 +699,14 @@ impl Agent {
       && s.perms.offered(s.mode, s.origin, Class::Spawn)
   }
 
+  /// Whether the model gets `drop_agent` and `cleanup_agents`: not in
+  /// `plan` or `chat`, nor when a rule denies `helpers` altogether.
+  pub fn helper_cleanup_offered(&self) -> bool {
+    let s = self.state();
+    !matches!(s.mode, Mode::Plan | Mode::Chat)
+      && s.perms.offered(s.mode, s.origin, Class::Helpers)
+  }
+
   /// Shift+Tab: the next mode (see [`Mode::next`]).
   pub fn cycle_mode(&self) -> Mode {
     self.mode_switch().cycle()
@@ -783,6 +791,7 @@ impl Agent {
           offered(Class::Delete),
           offered(Class::Spawn),
           offered(Class::Merge),
+          offered(Class::Helpers),
         ],
       )
     };
@@ -806,7 +815,7 @@ impl Agent {
       list.push(crate::tasks::definition());
       return Some(Value::Array(list));
     }
-    let [read, write, edit, delete, spawn, merge] = offered;
+    let [read, write, edit, delete, spawn, merge, cleanup] = offered;
     let mut list: Vec<Value> = Vec::new();
     let all = tools::definitions(crate::sandbox::Access::ReadWrite);
     for def in all.as_array().into_iter().flatten() {
@@ -829,6 +838,7 @@ impl Agent {
         let keep = match def["function"]["name"].as_str().unwrap_or("") {
           "spawn_agent" | "message_agent" => spawn,
           "request_merge" => merge,
+          "drop_agent" | "cleanup_agents" => cleanup,
           _ => true,
         };
         if keep {
@@ -1106,7 +1116,11 @@ impl Agent {
     if self.run_offered()
       && let Ok(r) = &self.run
     {
-      text.push_str(&crate::run::prompt(&r.settings, &r.commands.report));
+      text.push_str(&crate::run::prompt(
+        &r.settings,
+        &r.live(),
+        &r.commands.report,
+      ));
       if let Some(first) = self.sandbox.members().first() {
         text.push_str(&format!(
           " Commands start in the first folder (`{}`); give `cwd` with a \
@@ -1131,6 +1145,11 @@ impl Agent {
         self.helpers.as_ref().map(|h| h.as_ref()),
         self.orchestrating(),
       ));
+      if let Ok(h) = &self.helpers
+        && self.helper_cleanup_offered()
+      {
+        text.push_str(h.hygiene_prompt());
+      }
     }
     if let Some(mcp) = &self.mcp
       && !mcp.ready_names().is_empty()
@@ -2265,6 +2284,16 @@ impl Agent {
     let name = args["name"].as_str().unwrap_or("").trim().to_string();
     if call.name == "request_merge" {
       let (result, stop) = self.merge_helper(&name, false);
+      *stopped |= stop;
+      return result;
+    }
+    if call.name == "drop_agent" {
+      let (result, stop) = self.drop_agent(&name);
+      *stopped |= stop;
+      return result;
+    }
+    if call.name == "cleanup_agents" {
+      let (result, stop) = self.cleanup_agents();
       *stopped |= stop;
       return result;
     }
@@ -3510,14 +3539,12 @@ impl Agent {
             match &m.failed {
               None => {
                 task.finish(Outcome::Done, None, Some(&line));
-                text.push_str(&format!(
-                  " Its workspace stays until the user drops it (/drop \
-                   {name})."
-                ));
                 if let Some(kept) = self.offer_workspace_notes(&d.workspace) {
                   text.push(' ');
                   text.push_str(&kept);
                 }
+                text.push(' ');
+                text.push_str(&self.after_merge(name, &d.workspace));
               }
               Some(why) => {
                 task.finish(Outcome::Failed, None, Some(&line));
@@ -3550,14 +3577,15 @@ impl Agent {
             task.finish(Outcome::Done, None, Some(&line));
             let mut text = format!(
               "Merged `{name}` into `{into}` as merge commit {short} \
-               ({files} file{}). Its workspace stays until the user drops \
-               it (/drop {name}).",
+               ({files} file{}).",
               if files == 1 { "" } else { "s" }
             );
             if let Some(kept) = self.offer_workspace_notes(&d.workspace) {
               text.push(' ');
               text.push_str(&kept);
             }
+            text.push(' ');
+            text.push_str(&self.after_merge(name, &d.workspace));
             (text, false)
           }
           Err(e) => {
@@ -3608,6 +3636,326 @@ impl Agent {
         )
       }
     }
+  }
+
+  /// After a complete merge: deletes the helper's workspace, unless the
+  /// user keeps merged ones (`[helpers] keep_merged`) or a rule denies
+  /// `helpers:drop`. Nothing is lost: the helper's commits are in the
+  /// project's history now. What happened, for the model.
+  fn after_merge(&self, name: &str, workspace: &str) -> String {
+    let stays = |why: &str| {
+      format!(
+        "Its workspace stays ({why}) until it is dropped (drop_agent, or \
+         /drop {name})."
+      )
+    };
+    let Ok(h) = &self.helpers else {
+      return stays("helpers are not available");
+    };
+    if h.keep_merged {
+      return stays("[helpers] keep_merged = true");
+    }
+    let v = self.decide(Class::Helpers, &Subject::Name(HELPERS_DROP));
+    if v.policy == Policy::Deny {
+      return stays(v.rule.as_deref().unwrap_or("helpers:drop is not allowed"));
+    }
+    match crate::hygiene::drop(h, self.memory_on(), workspace) {
+      Ok(d) => {
+        let line =
+          format!("{}; its commits stay in the project's history", d.line());
+        self.events.notice(NoticeKind::Note, &line);
+        if let Some(e) = &d.notes_error {
+          self.events.notice(
+            NoticeKind::Warning,
+            format!("could not delete the memory notes of {workspace}: {e}"),
+          );
+        }
+        self.sandbox.record(
+          "drop_agent",
+          vec![workspace.to_string()],
+          audit::Outcome::Approved,
+          Some("merged: deleted after the merge"),
+        );
+        format!(
+          "Its workspace was deleted after the merge ({}); its commits stay \
+           in the project's history.",
+          d.freed
+            .map(|b| format!("freed {}", workspace::human_size(b)))
+            .unwrap_or_else(|| "nothing to free".to_string())
+        )
+      }
+      Err(e) => stays(&format!("deleting it failed: {e:#}")),
+    }
+  }
+
+  /// `drop_agent`: deletes a finished helper's workspace. Without asking
+  /// when nothing unmerged is lost (`helpers:drop`); with unmerged work
+  /// it asks (`helpers:discard`, which asks in every mode unless a rule
+  /// allows it). Returns the result for the model and whether the user
+  /// chose to stop.
+  fn drop_agent(&mut self, name: &str) -> (String, bool) {
+    const TOOL: &str = "drop_agent";
+    let Ok(h) = self.helpers.as_ref().map(Arc::clone) else {
+      return ("Not dropped: helpers are not available.".into(), false);
+    };
+    if name.is_empty() {
+      return ("Error: drop_agent needs a name".into(), false);
+    }
+    let task =
+      Task::start(&self.events, TOOL, &format!("looking at helper {name}"));
+    let a = match crate::hygiene::assess(&h, self.memory_on(), name) {
+      Ok(a) => a,
+      Err(e) => {
+        let text = format!("Not dropped: {e:#}");
+        task.fail(&first_line(&text));
+        return (text, false);
+      }
+    };
+    drop(task);
+    let subject = if a.loses_work() {
+      HELPERS_DISCARD
+    } else {
+      HELPERS_DROP
+    };
+    let v = self.decide(Class::Helpers, &Subject::Name(subject));
+    self.sandbox.set_decision(Some(audit_decision(&v, None)));
+    match v.policy {
+      Policy::Deny => {
+        let text = self.refusal(TOOL, Class::Helpers, &v);
+        self.skipped(
+          TOOL,
+          &format!("{}: not dropped, {}", a.name, first_line(&text)),
+        );
+        self.sandbox.record(
+          TOOL,
+          vec![a.workspace.clone()],
+          audit::Outcome::Denied,
+          Some(&text),
+        );
+        return (text, false);
+      }
+      Policy::Ask => {
+        let title = format!("drop helper {}", a.name);
+        let summary = if a.loses_work() {
+          format!(
+            "Delete helper {}'s workspace and its work that was never \
+             merged: {}",
+            a.name,
+            a.what_is_lost()
+          )
+        } else {
+          format!(
+            "Delete helper {}'s workspace (nothing unmerged is lost)",
+            a.name
+          )
+        };
+        let body = drop_body(&a);
+        let pending = Pending {
+          title: &title,
+          summary: &summary,
+          body: &body,
+          verb: "drop it?",
+          class: Class::Helpers,
+          located: None,
+          glob: Some(subject),
+          more: Vec::new(),
+          permanent_glob: None,
+        };
+        match self.approve(&pending) {
+          Approval::Yes(key) => {
+            self
+              .sandbox
+              .set_decision(Some(audit_decision(&v, Some(key))));
+          }
+          other => {
+            let mut stop = false;
+            let text = self.not_done(TOOL, None, &v, other, &mut stop);
+            return (
+              format!("{text} `{}` and its work stay as they are.", a.name),
+              stop,
+            );
+          }
+        }
+      }
+      Policy::Allow => {}
+    }
+    let task =
+      Task::step(&self.events, TOOL, &format!("dropping helper {}", a.name));
+    match crate::hygiene::drop(&h, self.memory_on(), &a.workspace) {
+      Ok(d) => {
+        self.sandbox.record(
+          TOOL,
+          vec![a.workspace.clone()],
+          audit::Outcome::Approved,
+          None,
+        );
+        task.finish(Outcome::Done, None, Some(&d.line()));
+        if let Some(e) = &d.notes_error {
+          self.events.notice(
+            NoticeKind::Warning,
+            format!("could not delete the memory notes of {}: {e}", a.name),
+          );
+        }
+        let lost = if a.loses_work() {
+          format!(" Its unmerged work ({}) is gone.", a.what_is_lost())
+        } else {
+          String::new()
+        };
+        (format!("Dropped `{}`: {}.{lost}", a.name, d.line()), false)
+      }
+      Err(e) => {
+        let text = format!("Not dropped: {e:#}");
+        self.sandbox.record(
+          TOOL,
+          vec![a.workspace.clone()],
+          audit::Outcome::Error,
+          Some(&text),
+        );
+        task.fail(&first_line(&text));
+        (text, false)
+      }
+    }
+  }
+
+  /// `cleanup_agents`: deletes every workspace that holds nothing
+  /// unmerged (see [`crate::hygiene::cleanup_plan`]), decided once as
+  /// `helpers:drop`. Says what went, what it freed, and which helpers'
+  /// unmerged work stays.
+  fn cleanup_agents(&mut self) -> (String, bool) {
+    const TOOL: &str = "cleanup_agents";
+    let Ok(h) = self.helpers.as_ref().map(Arc::clone) else {
+      return ("Not cleaned up: helpers are not available.".into(), false);
+    };
+    let task =
+      Task::start(&self.events, TOOL, "looking for workspaces to delete");
+    let plan = match crate::hygiene::cleanup_plan(&h, self.memory_on()) {
+      Ok(p) => p,
+      Err(e) => {
+        let text = format!("Not cleaned up: {e:#}");
+        task.fail(&first_line(&text));
+        return (text, false);
+      }
+    };
+    let names: Vec<String> = plan.drop.iter().map(|a| a.name.clone()).collect();
+    let mut text = String::new();
+    if names.is_empty() {
+      task.skip("no workspace to delete");
+      text.push_str(
+        "Nothing to delete: no workspace holds only merged or no \
+                     work.",
+      );
+    } else {
+      drop(task);
+      let v = self.decide(Class::Helpers, &Subject::Name(HELPERS_DROP));
+      self.sandbox.set_decision(Some(audit_decision(&v, None)));
+      let go = match v.policy {
+        Policy::Deny => {
+          let refused = self.refusal(TOOL, Class::Helpers, &v);
+          self.skipped(
+            TOOL,
+            &format!("not cleaned up, {}", first_line(&refused)),
+          );
+          self.sandbox.record(
+            TOOL,
+            names.clone(),
+            audit::Outcome::Denied,
+            Some(&refused),
+          );
+          return (refused, false);
+        }
+        Policy::Ask => {
+          let summary = format!(
+            "Delete the workspaces of {} (nothing unmerged is lost)",
+            crate::hygiene::join_and(&names)
+          );
+          let body: String = plan
+            .drop
+            .iter()
+            .map(|a| format!("- {} ({})\n", a.name, a.state.name()))
+            .collect();
+          let pending = Pending {
+            title: "clean up helpers",
+            summary: &summary,
+            body: &body,
+            verb: "delete them?",
+            class: Class::Helpers,
+            located: None,
+            glob: Some(HELPERS_DROP),
+            more: Vec::new(),
+            permanent_glob: None,
+          };
+          match self.approve(&pending) {
+            Approval::Yes(key) => {
+              self
+                .sandbox
+                .set_decision(Some(audit_decision(&v, Some(key))));
+              true
+            }
+            other => {
+              let mut stop = false;
+              let t = self.not_done(TOOL, None, &v, other, &mut stop);
+              return (t, stop);
+            }
+          }
+        }
+        Policy::Allow => true,
+      };
+      if go {
+        let task = Task::step(&self.events, TOOL, "deleting workspaces");
+        let mut gone = Vec::new();
+        let mut freed = 0u64;
+        let mut failed = Vec::new();
+        for a in &plan.drop {
+          match crate::hygiene::drop(&h, self.memory_on(), &a.workspace) {
+            Ok(d) => {
+              freed += d.freed.unwrap_or(0);
+              gone.push(d.name.clone());
+            }
+            Err(e) => failed.push(format!("{} ({e:#})", a.name)),
+          }
+        }
+        self
+          .sandbox
+          .record(TOOL, gone.clone(), audit::Outcome::Approved, None);
+        let line = format!(
+          "deleted {} workspace{} (freed {})",
+          gone.len(),
+          if gone.len() == 1 { "" } else { "s" },
+          workspace::human_size(freed)
+        );
+        task.finish(Outcome::Done, None, Some(&line));
+        text.push_str(&format!(
+          "Deleted the workspaces of {} (freed {}).",
+          crate::hygiene::join_and(&gone),
+          workspace::human_size(freed)
+        ));
+        if !failed.is_empty() {
+          text.push_str(&format!(" Could not delete: {}.", failed.join(", ")));
+        }
+      }
+    }
+    for (name, what) in &plan.kept {
+      text.push_str(&format!(
+        " `{name}` keeps its unmerged work ({what}): merge it \
+         (request_merge), or drop it (drop_agent, which asks the user)."
+      ));
+    }
+    if !plan.kept_merged.is_empty() {
+      text.push_str(&format!(
+        " Merged workspaces stay because the user keeps them ([helpers] \
+         keep_merged): {}.",
+        crate::hygiene::join_and(&plan.kept_merged)
+      ));
+    }
+    if !plan.stale.is_empty() {
+      text.push_str(&format!(
+        " Stale (finished, never merged, unchanged for {} days or more): \
+         {}; tell the user, who can delete them with /prune stale.",
+        h.stale_days,
+        crate::hygiene::join_and(&plan.stale)
+      ));
+    }
+    (text, false)
   }
 
   /// Notes a helper's merge commit with the checkpoints, so `/rewind`
@@ -3678,6 +4026,45 @@ impl Agent {
       Some(text),
     );
   }
+}
+
+/// What the question before dropping a helper shows: its unmerged
+/// changes (cut when long) and its uncommitted files.
+fn drop_body(a: &crate::hygiene::Assessment) -> String {
+  const LIMIT: usize = 64 * 1024;
+  let mut body = String::new();
+  if !a.files.is_empty()
+    && let Some(d) = &a.diff
+  {
+    let patch = &d.diff.patch;
+    if patch.len() > LIMIT {
+      let mut end = LIMIT;
+      while !patch.is_char_boundary(end) {
+        end -= 1;
+      }
+      body.push_str(&patch[..end]);
+      body.push_str(&format!("\n[… {} bytes more]\n", patch.len() - end));
+    } else {
+      body.push_str(patch);
+    }
+  }
+  if !a.uncommitted.is_empty() {
+    if !body.is_empty() && !body.ends_with('\n') {
+      body.push('\n');
+    }
+    body.push_str("# uncommitted in the workspace\n");
+    for f in &a.uncommitted {
+      body.push_str(&format!("{f}\n"));
+    }
+  }
+  if a.notes > 0 {
+    body.push_str(&format!(
+      "# {} memory note{} the helper kept in its workspace\n",
+      a.notes,
+      if a.notes == 1 { "" } else { "s" }
+    ));
+  }
+  body
 }
 
 /// The tools that write the instruction file during `/init`.

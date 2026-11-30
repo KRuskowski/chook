@@ -372,6 +372,13 @@ pub struct HelpersConfig {
   /// true); false: it delegates independent subtasks and does the rest
   /// itself.
   pub orchestrate: Option<bool>,
+  /// Keep a helper's workspace after its work was merged (default
+  /// false: it is deleted right after the merge; its commits stay in the
+  /// project's history).
+  pub keep_merged: Option<bool>,
+  /// Days after which a finished helper whose work was never merged is
+  /// listed as stale (default 14).
+  pub stale_days: Option<u32>,
 }
 
 /// `[checkpoints]`: what chook keeps of the files before it changes them,
@@ -1611,10 +1618,11 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # asks), "auto-edit" (the default: changes inside the folder apply without
 # asking, helper agents ask) or "yolo" (nothing asks). Shift+Tab in the
 # chat switches it. Rules win over the mode: "<class>" or "<class>:<glob>"
-# with the classes read, write, edit, delete, spawn, merge, run, exec,
-# memory, mcp and web ("memory:write" is saving, changing and forgetting
-# memories; "delete" asks in auto-edit too; "web" takes a domain, such as
-# "web:docs.rs", or "web:search"). Globs
+# with the classes read, write, edit, delete, spawn, merge, helpers, run,
+# exec, memory, mcp and web ("memory:write" is saving, changing and
+# forgetting memories; "delete" asks in auto-edit too; "helpers:discard"
+# is deleting a helper's unmerged work, which always asks; "web" takes a
+# domain, such as "web:docs.rs", or "web:search"). Globs
 # are relative to the folder, or absolute ("~/notes/**"). A deny always
 # wins, then ask, then allow. A project can add rules of its own in
 # .chook/config.toml, but only deny and ask: it can never loosen these.
@@ -1686,10 +1694,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # helpers, reviews their changes and asks you to merge them. false: it
 # does most of the work itself and delegates only independent parts.
 # /orchestrate in the chat switches it for a session; a project can only
-# switch it off.
+# switch it off. keep_merged = false (the default) deletes a helper's
+# workspace right after its work was merged (its commits stay in your
+# project's history); true keeps it until you drop it. Finished helpers
+# whose work was never merged count as stale after stale_days days:
+# chook lists them, and /prune stale deletes them after asking.
 #
 # [helpers]
 # orchestrate = true
+# keep_merged = false
+# stale_days = 14
 
 # How long one question may keep the tools busy (docs/agent.md). After
 # max_rounds rounds of tool calls chook asks whether to go on (scripts
@@ -2857,7 +2871,7 @@ auth = \"none\"
       e,
       "line 5, in [permissions]: allow entry `wirte:x`: `wirte` is not a \
        permission class; did you mean `write`? use one of read, write, \
-       edit, delete, spawn, merge, run, exec, memory, mcp, web"
+       edit, delete, spawn, merge, helpers, run, exec, memory, mcp, web"
     );
     let e = err("[memory]\nbudget = 0\n");
     assert!(

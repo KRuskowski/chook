@@ -50,6 +50,13 @@
       },
       "type": "array"
     },
+    "freed_bytes": {
+      "default": 0,
+      "description": "What the deleted folders took.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "notices": {
       "default": [],
       "description": "What to tell the user.",

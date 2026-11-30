@@ -78,6 +78,8 @@ pub const SETTINGS: &[Setting] = &[
   setting("effort", Kind::Choice(EFFORTS), ""),
   setting("permissions.mode", Kind::Choice(MODES), "auto-edit"),
   setting("helpers.orchestrate", Kind::Bool, "true"),
+  setting("helpers.keep_merged", Kind::Bool, "false"),
+  setting("helpers.stale_days", Kind::Int { min: 1, max: 3650 }, "14"),
   setting("max_agents", Kind::Int { min: 1, max: 16 }, "3"),
   setting(
     "agent.max_rounds",

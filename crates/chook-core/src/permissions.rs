@@ -2,7 +2,8 @@
 //! and what is never allowed.
 //!
 //! Every tool call belongs to a *class* ([`Class`]): `read`, `write`,
-//! `edit`, `delete`, `spawn`, `merge`, `run` (the model's commands),
+//! `edit`, `delete`, `spawn`, `merge`, `helpers` (deleting helpers'
+//! workspaces), `run` (the model's commands),
 //! `exec` (programs started on the user's behalf, such as the editor),
 //! `memory` (the persistent memory's tools), `mcp` (the tools of MCP
 //! servers) and `web` (fetching pages and searching the web, by domain).
@@ -20,7 +21,9 @@
 //! everything below a folder it matches. Globs are always matched against
 //! the canonical path the sandbox resolved (links followed), never against
 //! what the model wrote. For `spawn` and `merge` the glob is matched
-//! against the helper's name, for `exec` against the program (`editor`),
+//! against the helper's name, for `helpers` against `drop` (a workspace
+//! that holds nothing unmerged) or `discard` (one with unmerged changes),
+//! for `exec` against the program (`editor`),
 //! for `memory` against `read` or `write` (what the memory tool does),
 //! for `web` against the host of the address (`*.github.com` also covers
 //! `github.com`) or, for a search, the word `search`,
@@ -68,6 +71,10 @@ pub enum Class {
   Spawn,
   /// `request_merge`.
   Merge,
+  /// `drop_agent`, `cleanup_agents`: deleting helpers' workspaces, by
+  /// [`HELPERS_DROP`] (nothing unmerged is lost) or [`HELPERS_DISCARD`]
+  /// (unmerged changes go with it).
+  Helpers,
   /// `run_command`: the model's commands, in the runner's sandbox.
   Run,
   /// Programs the supervisor starts on the user's behalf (the editor).
@@ -87,15 +94,21 @@ pub const MEMORY_READ: &str = "read";
 pub const MEMORY_WRITE: &str = "write";
 /// What a `web` rule's glob is matched against for a search.
 pub const WEB_SEARCH: &str = "search";
+/// What a `helpers` rule's glob is matched against: deleting a workspace
+/// whose work is merged or that changed nothing, and deleting one whose
+/// changes were never merged.
+pub const HELPERS_DROP: &str = "drop";
+pub const HELPERS_DISCARD: &str = "discard";
 
 impl Class {
-  pub const ALL: [Class; 11] = [
+  pub const ALL: [Class; 12] = [
     Class::Read,
     Class::Write,
     Class::Edit,
     Class::Delete,
     Class::Spawn,
     Class::Merge,
+    Class::Helpers,
     Class::Run,
     Class::Exec,
     Class::Memory,
@@ -111,6 +124,7 @@ impl Class {
       Class::Delete => "delete",
       Class::Spawn => "spawn",
       Class::Merge => "merge",
+      Class::Helpers => "helpers",
       Class::Run => "run",
       Class::Exec => "exec",
       Class::Memory => "memory",
@@ -139,6 +153,7 @@ impl Class {
       "move_file" => Some(Class::Edit),
       "spawn_agent" | "message_agent" => Some(Class::Spawn),
       "request_merge" => Some(Class::Merge),
+      "drop_agent" | "cleanup_agents" => Some(Class::Helpers),
       "run_command" => Some(Class::Run),
       name if crate::memory::tools::is_memory_tool(name) => Some(Class::Memory),
       name if crate::mcp::is_tool(name) => Some(Class::Mcp),
@@ -164,6 +179,9 @@ impl Class {
       Class::Delete => "delete_file, a file move_file replaces",
       Class::Spawn => "spawn_agent, message_agent (helper agents)",
       Class::Merge => "request_merge (merging a helper's work)",
+      Class::Helpers => {
+        "drop_agent, cleanup_agents (helpers:drop, helpers:discard)"
+      }
       Class::Run => "run_command (the model's commands, in a sandbox)",
       Class::Exec => "programs chook starts for you (the editor)",
       Class::Memory => "the memory tools (memory:read, memory:write)",
@@ -315,6 +333,11 @@ impl Mode {
       (Mode::Chat, _) => Deny,
       // The memory never touches the project's files.
       (_, Class::Memory) => Allow,
+      // Deleting a helper's workspace that holds nothing unmerged loses
+      // nothing (see [`Mode::helpers_discard_policy`] for the rest); plan
+      // mode changes nothing.
+      (Mode::Plan, Class::Helpers) => Deny,
+      (_, Class::Helpers) => Allow,
       (Mode::Yolo, _) => Allow,
       // Every new site asks, also in plan mode (reading the web changes
       // nothing here, but the address leaves the computer).
@@ -358,6 +381,18 @@ impl Mode {
     match self {
       Mode::Chat | Mode::Plan => Policy::Deny,
       _ => Policy::Allow,
+    }
+  }
+
+  /// The policy for deleting a helper's workspace with changes that were
+  /// never merged, when no rule matches: it asks in every mode with
+  /// tools, `yolo` included, since the work would be lost; an `allow =
+  /// ["helpers:discard"]` rule (or `s` at the question) lets it go
+  /// without asking.
+  pub fn helpers_discard_policy(self) -> Policy {
+    match self {
+      Mode::Chat | Mode::Plan => Policy::Deny,
+      _ => Policy::Ask,
     }
   }
 
@@ -738,6 +773,15 @@ pub fn parse_rule(
          `<helper>@<repository>`, with one `@`"
       ));
     }
+    if class == Class::Helpers
+      && !compile(glob, false)
+        .is_ok_and(|m| m.is_match(HELPERS_DROP) || m.is_match(HELPERS_DISCARD))
+    {
+      return err(format!(
+        "`helpers` rules are `helpers`, `helpers:drop` or `helpers:discard` \
+         (got `helpers:{glob}`)"
+      ));
+    }
     if class == Class::Memory && ![MEMORY_READ, MEMORY_WRITE].contains(&glob) {
       return err(format!(
         "`memory` rules are `memory`, `memory:read` or `memory:write` (got \
@@ -1045,6 +1089,9 @@ impl Permissions {
       }
       (Class::Mcp, _) => mode.mcp_policy(false),
       (Class::Web, Subject::Name(WEB_SEARCH)) => mode.web_search_policy(),
+      (Class::Helpers, Subject::Name(HELPERS_DISCARD)) => {
+        mode.helpers_discard_policy()
+      }
       _ => mode.default_policy(class, subject.outside()),
     };
     Verdict {
@@ -1531,14 +1578,14 @@ mod tests {
   #[test]
   fn mode_defaults_per_class() {
     use Policy::{Allow as A, Ask as K, Deny as D};
-    // read, write, edit, delete, spawn, merge, run, exec, memory
-    // (reading), mcp (inside the project); web below.
-    let table: [(Mode, [Policy; 10]); 5] = [
-      (Mode::Chat, [D, D, D, D, D, D, D, A, D, D]),
-      (Mode::Plan, [A, D, D, D, D, D, D, A, A, D]),
-      (Mode::Ask, [A, K, K, K, K, K, K, A, A, K]),
-      (Mode::AutoEdit, [A, A, A, K, K, K, K, A, A, K]),
-      (Mode::Yolo, [A, A, A, A, A, A, A, A, A, A]),
+    // read, write, edit, delete, spawn, merge, helpers (dropping),
+    // run, exec, memory (reading), mcp (inside the project); web below.
+    let table: [(Mode, [Policy; 11]); 5] = [
+      (Mode::Chat, [D, D, D, D, D, D, D, D, A, D, D]),
+      (Mode::Plan, [A, D, D, D, D, D, D, D, A, A, D]),
+      (Mode::Ask, [A, K, K, K, K, K, A, K, A, A, K]),
+      (Mode::AutoEdit, [A, A, A, K, K, K, A, K, A, A, K]),
+      (Mode::Yolo, [A, A, A, A, A, A, A, A, A, A, A]),
     ];
     for (mode, expected) in table {
       for (class, want) in Class::ALL.into_iter().zip(expected) {
@@ -1553,6 +1600,51 @@ mod tests {
     assert_eq!(Mode::AutoEdit.default_policy(Class::Delete, true), K);
     assert_eq!(Mode::Yolo.default_policy(Class::Write, true), A);
     assert_eq!(Mode::Plan.default_policy(Class::Read, true), A);
+  }
+
+  #[test]
+  fn dropping_helpers_loses_nothing_discarding_always_asks() {
+    let drop = Subject::Name(HELPERS_DROP);
+    let discard = Subject::Name(HELPERS_DISCARD);
+    let o = Origin::Default;
+    let none = Permissions::new(Vec::new());
+    for (mode, want_drop, want_discard) in [
+      (Mode::Chat, Policy::Deny, Policy::Deny),
+      (Mode::Plan, Policy::Deny, Policy::Deny),
+      (Mode::Ask, Policy::Allow, Policy::Ask),
+      (Mode::AutoEdit, Policy::Allow, Policy::Ask),
+      // Unmerged work is never lost without a yes, also in yolo.
+      (Mode::Yolo, Policy::Allow, Policy::Ask),
+    ] {
+      let d = none.decide(mode, o, Class::Helpers, &drop);
+      assert_eq!(d.policy, want_drop, "{mode} drop");
+      let d = none.decide(mode, o, Class::Helpers, &discard);
+      assert_eq!(d.policy, want_discard, "{mode} discard");
+    }
+    // The user's rules: a deny of the class covers both, an allow of
+    // discard lets it go without asking, an ask of drop asks.
+    let p = Permissions::new(vec![rule("helpers", Policy::Deny, user(1))]);
+    for s in [&drop, &discard] {
+      let v = p.decide(Mode::Yolo, o, Class::Helpers, s);
+      assert_eq!(v.policy, Policy::Deny);
+    }
+    let p = Permissions::new(vec![
+      rule("helpers:discard", Policy::Allow, user(1)),
+      rule("helpers:drop", Policy::Ask, user(2)),
+    ]);
+    let v = p.decide(Mode::AutoEdit, o, Class::Helpers, &discard);
+    assert_eq!(v.policy, Policy::Allow);
+    let v = p.decide(Mode::AutoEdit, o, Class::Helpers, &drop);
+    assert_eq!(v.policy, Policy::Ask);
+    assert_eq!(Class::of_tool("drop_agent"), Some(Class::Helpers));
+    assert_eq!(Class::of_tool("cleanup_agents"), Some(Class::Helpers));
+    assert_eq!(Class::parse("helpers"), Some(Class::Helpers));
+    // Only the two words are rules of the class.
+    let bad = parse_rule("helpers:delete", Policy::Allow, Source::Flag, None)
+      .unwrap_err()
+      .to_string();
+    assert!(bad.contains("helpers:drop"), "{bad}");
+    assert!(parse_rule("helpers:d*", Policy::Deny, Source::Flag, None).is_ok());
   }
 
   #[test]

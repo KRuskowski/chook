@@ -1234,19 +1234,11 @@ impl Mcp {
         if !keep(s, t) {
           continue;
         }
-        let mut description = format!("(MCP server `{}`) ", s.def.name);
-        if let Some(title) = &t.title
-          && !t.description.starts_with(title.as_str())
-        {
-          description.push_str(&format!("{title}. "));
-        }
-        description.push_str(&t.description);
-        let description: String = description.chars().take(2048).collect();
         out.push(json!({
           "type": "function",
           "function": {
             "name": t.model_name,
-            "description": description,
+            "description": tool_description(&s.def.name, t),
             "parameters": t.schema,
           }
         }));
@@ -1807,9 +1799,75 @@ pub fn session(
   Some(Mcp::new(defs, root, data_dir))
 }
 
+/// What the model reads about a server's tool: the server, the tool's
+/// title and its description. A tool with neither gets one made of its
+/// name, its server and its parameters' names: some providers refuse a
+/// tool without a description (see [`crate::client::described`]).
+fn tool_description(server: &str, t: &Tool) -> String {
+  let blank = |x: &str| x.trim().is_empty();
+  let description =
+    if blank(&t.description) && t.title.as_deref().is_none_or(blank) {
+      format!(
+        "Tool `{}` from MCP server `{server}`.{}",
+        t.name,
+        crate::client::parameters_note(&t.schema)
+      )
+    } else {
+      let mut d = format!("(MCP server `{server}`) ");
+      if let Some(title) = t.title.as_deref().filter(|x| !blank(x))
+        && !t.description.starts_with(title)
+      {
+        d.push_str(&format!("{title}. "));
+      }
+      d.push_str(&t.description);
+      d.trim_end().to_string()
+    };
+  description.chars().take(2048).collect()
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn tools_without_a_description_get_one() {
+    let tool = |title: Option<&str>, description: &str| Tool {
+      name: "lookup".into(),
+      model_name: "mcp__wiki__lookup".into(),
+      title: title.map(str::to_string),
+      description: description.into(),
+      schema: json!({"type": "object", "properties": {
+        "page": {"type": "string"}, "section": {"type": "string"}}}),
+      read_only: false,
+      headers: Vec::new(),
+    };
+    assert_eq!(
+      tool_description("wiki", &tool(None, "")),
+      "Tool `lookup` from MCP server `wiki`. Parameters: `page`, `section`."
+    );
+    assert_eq!(
+      tool_description("wiki", &tool(Some(" "), " \n")),
+      "Tool `lookup` from MCP server `wiki`. Parameters: `page`, `section`."
+    );
+    let mut bare = tool(None, "");
+    bare.schema = json!({"type": "object"});
+    assert_eq!(
+      tool_description("wiki", &bare),
+      "Tool `lookup` from MCP server `wiki`."
+    );
+    assert_eq!(
+      tool_description("wiki", &tool(Some("Look up"), "")),
+      "(MCP server `wiki`) Look up."
+    );
+    assert_eq!(
+      tool_description("wiki", &tool(Some("Look up"), "Finds a page.")),
+      "(MCP server `wiki`) Look up. Finds a page."
+    );
+    assert_eq!(
+      tool_description("wiki", &tool(None, "Finds a page.")),
+      "(MCP server `wiki`) Finds a page."
+    );
+  }
 
   #[test]
   fn header_params_are_found_on_plain_properties_only() {

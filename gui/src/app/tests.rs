@@ -2481,3 +2481,324 @@ fn a_resumed_conversation_says_it_is_loading_and_why_it_failed() {
     card_markdown(&app)
   );
 }
+
+/// The sidebar out, with `list` as the answer to `workspaces/list`.
+fn with_workspace_list(list: Value) -> App {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.input(
+    &InputEvent::key(Key::char('w'), Modifiers::CTRL_SHIFT),
+    &mut clip,
+  );
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/list"]);
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id,
+                        "result": list}))]);
+  app.outbox();
+  settled(&mut app);
+  app
+}
+
+/// A workspace for `workspaces/list`.
+fn ws_entry(name: &str, state: &str, bytes: Option<u64>) -> Value {
+  json!({"name": format!("p-{name}"), "short_name": name, "state": state,
+    "task": "t", "branch": format!("p-{name}"), "this_session": false,
+    "live": false, "created": "2026-11-28T10:00:00Z", "multi": false,
+    "disk_bytes": bytes, "files_changed": 2, "added": 12, "removed": 3,
+    "repos": []})
+}
+
+#[test]
+fn the_workspaces_section_shows_sizes_ages_and_stale_ones() {
+  let mut old = ws_entry("old", "done", Some(700_000_000));
+  old["stale"] = json!(true);
+  let mut new = ws_entry("new", "failed", None);
+  new["disk_pending"] = json!(true);
+  let app = with_workspace_list(json!({
+    "workspaces": [old, new], "repos": ["p"],
+    "disk_bytes": 700_000_000u64, "disk_pending": true, "stale_days": 14}));
+  let all = texts(&app).join("\n");
+  // The section's head: the total so far, and how many went stale.
+  assert!(all.contains("700.0 MB…"), "{all}");
+  assert!(all.contains("1 stale"), "{all}");
+  // Each entry: its size (… while measured), and stale ones say so.
+  assert!(all.contains("700.0 MB"), "{all}");
+  assert!(all.contains("stale"), "{all}");
+  assert!(all.contains('…'), "{all}");
+  assert!(spot(&app, "ws-prune-stale").is_some(), "{all}");
+}
+
+#[test]
+fn prune_stale_asks_names_them_and_prunes_with_stale() {
+  let mut old = ws_entry("old", "done", Some(1_000));
+  old["stale"] = json!(true);
+  let mut app = with_workspace_list(json!({
+    "workspaces": [old, ws_entry("fresh", "done", Some(10))],
+    "repos": ["p"], "disk_bytes": 1010, "stale_days": 14}));
+  let mut clip = MemoryClipboard::new();
+  assert!(app.click("ws-prune-stale"));
+  assert_eq!(
+    app.model.workspaces.stage,
+    WorkspaceStage::ConfirmPruneStale
+  );
+  settled(&mut app);
+  // The question is the card's Markdown.
+  let mut asked = String::new();
+  walk(&app.ui, &mut |w| {
+    if let Widget::Markdown { source, .. } = w {
+      asked.push_str(source);
+    }
+  });
+  assert!(asked.contains("**old**"), "{asked}");
+  assert!(!asked.contains("fresh"), "{asked}");
+  assert!(asked.contains("never merged"), "{asked}");
+  // Its view shows (workspaces/get), nothing is pruned before the yes.
+  let before = methods(&app.outbox());
+  assert!(!before.contains(&"workspaces/prune".into()), "{before:?}");
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/prune"]);
+  assert_eq!(out[0].params, json!({"stale": true}));
+}
+
+#[test]
+fn sizes_being_measured_are_asked_for_again() {
+  let mut app = with_workspace_list(json!({
+    "workspaces": [ws_entry("x", "done", None)], "repos": ["p"],
+    "disk_bytes": 0, "disk_pending": true}));
+  app.frame(size(), 1.0);
+  assert!(app.outbox().is_empty(), "not at once");
+  assert!(app.next_poll().is_some());
+  app.frame(size(), 0.6);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["workspaces/list"]);
+  // Measured: no more asking.
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+    "workspaces": [ws_entry("x", "done", Some(5))], "repos": ["p"],
+    "disk_bytes": 5, "disk_pending": false}}))]);
+  for _ in 0..4 {
+    app.frame(size(), 1.0);
+  }
+  assert!(app.outbox().is_empty());
+  assert!(app.next_poll().is_none());
+}
+
+#[test]
+fn big_or_stale_workspaces_show_in_the_status_line() {
+  let mut app = ready();
+  let status = |usage: Value| {
+    event(
+      json!({"type": "status_changed", "model": "a", "provider": "p",
+      "mode": "ask", "tools": true, "busy": false, "helpers": [],
+      "workspaces": usage}),
+    )
+  };
+  let find = |app: &App| {
+    view::status_pieces(&app.model, &app.theme)
+      .into_iter()
+      .find(|p| p.action == Some("status:workspaces"))
+      .map(|p| p.rich.text().to_string())
+  };
+  app.pump([status(json!({"count": 3, "disk_bytes": 400_000_000u64,
+                          "stale": [], "stale_days": 14}))]);
+  assert_eq!(find(&app), None, "small and fresh: nothing");
+  app.pump([status(json!({"count": 3, "disk_bytes": 1_200_000_000u64,
+                          "stale": [], "stale_days": 14}))]);
+  let shown = find(&app).unwrap_or_default();
+  assert!(shown.ends_with("workspaces 1.2 GB"), "{shown}");
+  app.pump([status(json!({"count": 3, "disk_bytes": 1_000u64,
+                          "stale": ["a", "b"], "stale_days": 14}))]);
+  let shown = find(&app).unwrap_or_default();
+  assert!(shown.ends_with("workspaces 1 KB · 2 stale"), "{shown}");
+  // A click brings out the sidebar with the workspaces, fresh.
+  assert!(!app.sidebar_shown());
+  app.outbox();
+  assert!(app.click("status:workspaces"));
+  assert!(app.sidebar_shown());
+  assert_eq!(methods(&app.outbox()), ["workspaces/list"]);
+}
+
+fn working(app: &mut App) {
+  app.pump([event(
+    json!({"type": "status_changed", "model": "a", "provider": "p",
+           "mode": "ask", "tools": true, "busy": true, "helpers": []}),
+  )]);
+  assert!(app.model.busy());
+}
+
+fn sent_texts(out: &[Request]) -> Vec<String> {
+  out
+    .iter()
+    .filter(|r| r.method == "turn/send")
+    .map(|r| r.params["text"].as_str().unwrap_or_default().to_string())
+    .collect()
+}
+
+#[test]
+fn ctrl_n_in_the_list_of_commands_moves_and_starts_no_conversation() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  working(&mut app);
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  typed(&mut app, "/", &mut clip);
+  app.outbox();
+  assert!(app.model.slash_matches("/").len() > 3);
+  chord(&mut app, "ctrl+n", &mut clip);
+  chord(&mut app, "ctrl+n", &mut clip);
+  assert_eq!(app.slash_selected, 2);
+  chord(&mut app, "ctrl+p", &mut clip);
+  assert_eq!(app.slash_selected, 1);
+  app.input(&key(Key::Down), &mut clip);
+  assert_eq!(app.slash_selected, 2);
+  let out = app.outbox();
+  assert!(
+    !methods(&out).contains(&"session/new".to_string()),
+    "{out:?}"
+  );
+  assert!(
+    app.model.dialog.is_none(),
+    "no Keep working / Stop question"
+  );
+  assert_eq!(app.composer, "/");
+  // Esc closes the list and does not stop the turn.
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(!app.slash_open());
+  assert!(!methods(&app.outbox()).contains(&"turn/cancel".to_string()));
+  // Without the list, Ctrl+N is a new conversation, which asks first
+  // while a turn runs.
+  app.composer.clear();
+  chord(&mut app, "ctrl+n", &mut clip);
+  assert!(matches!(
+    app.model.dialog,
+    Some(Dialog::ConfirmSwitch(None))
+  ));
+  assert!(!methods(&app.outbox()).contains(&"session/new".to_string()));
+}
+
+#[test]
+fn a_built_in_command_runs_in_the_app_and_never_goes_to_the_model() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  // `/usage` (and `/cost`): a note, nothing sent.
+  typed(&mut app, "/usage", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  assert!(sent_texts(&out).is_empty(), "{out:?}");
+  assert_eq!(app.composer, "");
+  // `/mo` and Enter: the chosen command, the model list.
+  typed(&mut app, "/mo", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  assert!(matches!(app.model.dialog, Some(Dialog::Models(_))));
+  app.input(&key(Key::Escape), &mut clip);
+  app.outbox();
+  // A command the app has no view for stays in the composer.
+  app.composer = "/compact".into();
+  app.slash_closed = Some("/compact".into());
+  app.send("/compact".into());
+  assert!(sent_texts(&app.outbox()).is_empty());
+  assert_eq!(app.composer, "/compact", "kept, to be put right");
+}
+
+#[test]
+fn up_and_down_go_through_what_was_sent_and_back_to_the_draft() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  for text in ["first", "second"] {
+    typed(&mut app, text, &mut clip);
+    app.input(&key(Key::Enter), &mut clip);
+  }
+  assert_eq!(sent_texts(&app.outbox()), ["first", "second"]);
+  typed(&mut app, "draft", &mut clip);
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "second");
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "first");
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "first", "the oldest stays");
+  app.input(&key(Key::Down), &mut clip);
+  assert_eq!(app.composer, "second");
+  app.input(&key(Key::Down), &mut clip);
+  assert_eq!(app.composer, "draft", "the text being typed comes back");
+  // A repeat is kept once.
+  app.composer.clear();
+  app.send("second".into());
+  assert_eq!(app.history.entries(), ["first", "second"]);
+}
+
+#[test]
+fn queued_messages_come_back_before_the_history() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  typed(&mut app, "older", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  working(&mut app);
+  typed(&mut app, "queued", &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  let out = app.outbox();
+  let send = out.iter().find(|r| r.method == "turn/send").unwrap();
+  let chook_protocol::Id::Number(n) = send.id else {
+    unreachable!()
+  };
+  app.pump([
+    event(json!({"type": "message_queued", "id": 7, "position": 0,
+                 "text": "queued"})),
+    line(json!({"jsonrpc": "2.0", "id": n,
+                "result": {"queued": true, "id": 7, "position": 0}})),
+  ]);
+  app.outbox();
+  // Up on the empty composer: the queued message first.
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(methods(&app.outbox()), ["turn/withdraw"]);
+  assert!(!app.history.browsing());
+}
+
+#[test]
+fn the_list_of_commands_takes_up_and_down_before_the_history() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  app.history = History::from(&["/model", "hello"]);
+  typed(&mut app, "/", &mut clip);
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "/", "the list moved, not the history");
+  assert!(app.slash_selected > 0);
+  // A command from the history shows no list: Up goes on.
+  app.composer.clear();
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "hello");
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "/model");
+  assert!(!app.slash_open());
+}
+
+#[test]
+fn the_history_file_is_the_terminal_chats() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("history.txt");
+  // Written by the terminal chat: its header, line breaks as `\n`.
+  std::fs::write(&path, "#V2\nfrom the terminal\ntwo\\nlines\n").unwrap();
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = Some(COMPOSER_ID.into());
+  app.history = History::load(Some(path.clone()));
+  app.input(&key(Key::Up), &mut clip);
+  assert_eq!(app.composer, "two\nlines");
+  app.composer.clear();
+  app.history.reset();
+  app.send("from the app\nwith a break".into());
+  // Not kept: a leading space (as in the terminal), a repeat.
+  app.send(" secret".into());
+  app.send("from the app\nwith a break".into());
+  assert_eq!(
+    std::fs::read_to_string(&path).unwrap(),
+    "#V2\nfrom the terminal\ntwo\\nlines\nfrom the app\\nwith a break\n"
+  );
+  let again = History::load(Some(path));
+  assert_eq!(
+    again.entries().last().unwrap(),
+    "from the app\nwith a break"
+  );
+}

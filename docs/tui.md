@@ -107,7 +107,7 @@ Each tab is a list. Up and Down (or `j` and `k`, or the wheel), PgUp, PgDn, Home
 |---|---|---|
 | Agents (Alt+2) | the session's helpers: state, what they do or ask, their task, changed files, time | Enter or `w` watch (the helper's view), `m` message (typed below the list, sent as `helpers/send`), `a` answer its question, `c` cancel, `M` merge, `d` drop, `r` rename |
 | Memory (Alt+3) | the knowledge layers (the agent's notes, the workspace, the project, global, helpers' notes) with their facts; Enter lists a layer's facts, Enter on a fact shows it in full | Enter read, Tab and Shift+Tab the next and the previous layer, `/` search (by words, meaning or file name), `e` change the one-line description, `x` forget, `t` mark a reminder done or open again, `g` look again, Esc back a step |
-| Workspaces (Alt+4) | every helper workspace of the project, newest first: state, commits ahead and behind, changed files, its task | Enter or `w` watch (a helper at work), `M` merge, `u` resume with a new message, `r` rename, `d` drop, `g` look again |
+| Workspaces (Alt+4) | every helper workspace of the project, newest first: state (`stale` for a finished one never merged and unchanged for `stale_days`), size on disk (`…` while it is measured), age, commits ahead and behind, changed files, its task; the title has the total and how many are stale | Enter or `w` watch (a helper at work), `M` merge, `u` resume with a new message, `r` rename, `d` drop, `p` prune (delete the merged ones), `P` prune stale (delete the stale ones, unmerged work included), `g` look again; the last three ask first |
 | Tasks (Alt+5) | the model's task list | Enter or `w` watches the helper working on that step |
 | Board (Alt+6) | the team board, newest first | Enter reads an entry, `k` keeps it as a note in the project's memory, `g` look again |
 | Files (Alt+7) | the files each question changed, newest first | Enter shows the file's diff (against the last commit, by git), `u` undo (`/undo`), `r` rewind (`/rewind`), `g` look again |
@@ -173,8 +173,9 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | Key | What it does |
 |---|---|
 | Enter | send |
+| `/` at the start of the box | the list of commands (see [The list of commands](#the-list-of-commands)) |
 | Alt+Enter, Shift+Enter, Ctrl+J | new line (Shift+Enter where the terminal tells it from Enter) |
-| Tab, Shift+Tab | complete commands, model names and `@` paths; without completions, Shift+Tab switches the mode |
+| Tab, Shift+Tab | take the command or value chosen in the list; complete `@` paths and the path after `/attach`; without a list or completions, Shift+Tab switches the mode |
 | Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
 | Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Backspace in the empty box | remove the last attached file |
@@ -206,6 +207,37 @@ These keys work in xterm, kitty, GNOME Terminal, Konsole, WezTerm, Alacritty, tm
 
 The panel keys also work while the main agent is busy, for example while it waits for its helpers: you can watch a helper, talk to it, and come back without stopping the main agent. `c` works at once then; `m`, `d` and `r` are done as soon as the answer is complete.
 
+## The list of commands
+
+Type `/` at the start of the box and a list of the commands opens under it, each with its arguments and what it does. Typing filters it: commands whose name starts with what you typed come first, then names that contain it or have its letters in order, then commands whose description has a word starting with it (`/key` finds `/login`, which enters an API key). Your custom commands are in it too, with their descriptions.
+
+```
+ ╭──────────────────────────────────────────────────────────────────────────╮
+ │ > /mo                                                                    │
+ ╰──────────────────────────────────────────────────────────────────────────╯
+  › /model     [name] [effort]     switch the model and its effort (a list …
+    /models                        list the provider's models
+    /mode      [name] [--default]  what the model may do: chat, plan, ask, …
+    /memory    [search WORDS|rem…  what chook remembers: browse the layers, …
+    /remove-dir  NAME              leave a folder out: chook starts again …
+    ↑↓ choose · Tab complete · Enter run · Esc close · /help model for details
+```
+
+| Key | What it does |
+|---|---|
+| Up, Down (Ctrl+P, Ctrl+N; Shift+Tab goes up) | choose |
+| Tab | put the chosen command into the box, with a space when arguments follow; the list then shows the values of its argument |
+| Enter | run the chosen command; one that needs an argument (`/rename NAME`) is put in for it instead. A command name typed in full runs as typed |
+| Esc | close the list (it opens again when you type) |
+
+After the command's name the list turns to its argument: `/model` lists the provider's models with their tier (light, standard, frontier), price, context window and effort levels, and after a model its effort levels; `/mode` the modes with what each allows; `/theme` the themes; `/effort` the levels; `/resume` the saved conversations by title (Enter takes its ID); `/watch`, `/answer`, `/cancel`, `/nick`, `/merge` and `/drop` the helpers; `/login` and `/logout` the providers; `/help` the commands and topics; and commands with fixed words (`/memory search`, `/agent on`, `/sessions rm`, ...) those words. The one in use is marked `●`. `@path` and the path after `/attach` keep their own completion with Tab. Choosing a value with the arrows and pressing Enter runs the command with it (`/model gpt-oss`); `/model ` with Enter but nothing chosen opens the model picker as before.
+
+While chook works, commands that wait for the end of the turn say `(after this turn)` in the list. Up and Down bring back earlier input as before: a command from the history shows no list, so Up goes on through it.
+
+A message that should start with a slash is written with `//` (`//usr/bin is …` sends `/usr/bin is …`) or with a space first. A command chook does not know is never sent to the model: it says so, suggests the closest commands (`unknown command /usge. Did you mean /usage?`) and leaves the text in the box to be put right.
+
+`/help` lists the commands by group, `/help NAME` explains one (usage, arguments, examples, related commands), `/help all` lists every command with what it does, and `/help keys`, `/help modes`, `/help helpers`, `/help memory`, `/help commands` (the model's commands and their network), `/help limits` and `/help steering` explain those topics. The desktop app's list above its message field comes from the same list of commands.
+
 ## Typing while chook works
 
 The box keeps working while the model answers or runs tools: typing, editing, history (Up, Down, Ctrl+R), Tab completion, Ctrl+G, `@path` and `/attach`. The answer and the working line go on above it. Enter queues the message:
@@ -225,7 +257,7 @@ It goes to the model after the current round of tool calls, or starts the next t
 
 When chook asks for your yes while you type, the question waits until you pause typing, and your text stays in the box; the question then has the keys (`y`, `n`, ...) until you answer it, and the box has them again after.
 
-Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
+Commands: those that only show something or are safe mid-turn run at once (`/help`, `/output`, `/attach`, `/agents`, `/board`, `/context`, `/rename`, `/mode NAME`, Shift+Tab, ...); those that need the session idle (`/model`, `/compact`, `/clear`, `/resume`, `/undo`, `/rewind`, `/retry`, `/exit`, custom commands, ...) are listed with `(after this turn)` and run when the turn is over, in the order typed. The full list is in [agent.md](agent.md#adding-to-a-running-turn).
 
 On a window too short for the fixed box (under 10 rows) the box cannot stay up: keys typed while chook works wait for the next box, as before.
 
@@ -361,7 +393,8 @@ Ctrl+C while a command runs stops it, and the answer with it. A command the mode
 | `/board [KIND\|WORDS\|keep ID…]` | the team board: all, one kind, a search, or keep entries as project notes |
 | `/agents` | all helper workspaces of the project, also from earlier sessions |
 | `/orchestrate [on\|off]` | whether the model plans and hands the work to helpers (the orchestrator) or does most of it itself, for this session |
-| `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age; Enter on one to watch, merge, resume, rename, open, drop it; `prune` at the end (see [workspaces.md](workspaces.md)) |
+| `/workspaces` | the workspace manager: every workspace with state, repositories, branch, commits ahead and behind, changes, size and age, and the total in its title; Enter on one to watch, merge, resume, rename, open, drop it; `prune` and `prune stale` at the end (see [workspaces.md](workspaces.md)) |
+| `/prune [stale]` | delete the merged workspaces; `stale`: the stale ones (finished, never merged, unchanged for `stale_days`), listed first; asks once |
 
 Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the helper's last events instead, and `/helpers` lists this session's helpers as `/agents` does.
 

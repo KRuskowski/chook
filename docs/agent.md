@@ -281,7 +281,7 @@ Commands typed during a turn either run at once or wait for the end of the turn:
 
 | Runs at once | Waits for the end of the turn |
 | --- | --- |
-| `/help`, `/commands`, `/output`, `/stop`, `/attach`, `/detach`, `/agents`, `/helpers`, `/watch`, `/main`, `/cancel`, `/nick`, `/answer`, `/board`, `/folders`, `/skills`, `/hooks`, `/theme NAME`, `/mode NAME` (and Shift+Tab: the next tool call is decided in the new mode) | everything that needs the session idle: `/model`, `/effort`, `/compact`, `/clear`, `/resume`, `/retry`, `/undo`, `/rewind`, `/init`, `/context`, `/rename`, `/permissions`, `/memory`, `/login`, `/exit`, custom commands and skills, and the pickers of `/mode` and `/theme` without a name |
+| `/help`, `/commands`, `/output`, `/stop`, `/attach`, `/detach`, `/agents`, `/helpers`, `/watch`, `/main`, `/cancel`, `/nick`, `/answer`, `/board`, `/folders`, `/skills`, `/hooks`, `/context` (the numbers as of the turn's last step), `/rename`, `/theme NAME`, `/mode NAME` (and Shift+Tab: the next tool call is decided in the new mode) | everything that needs the session idle: `/model`, `/effort`, `/compact`, `/clear`, `/resume`, `/retry`, `/undo`, `/rewind`, `/init`, `/permissions`, `/memory`, `/login`, `/exit`, custom commands and skills, and the pickers of `/mode` and `/theme` without a name |
 
 A command that waits is listed with the queued messages, marked `(after this turn)`, and runs once the turn (and the turns of messages queued before it) is over. So that the order stays as you typed it, a message typed after such a command waits for the end of the turn too.
 

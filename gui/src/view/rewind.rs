@@ -103,6 +103,19 @@ pub fn rewind_dialog(app: &App, width: f32) -> Widget {
       ),
     }
   }
+  // The engine takes it back once the running turn is over.
+  if view.busy
+    && app
+      .model
+      .waits_for_turn(chook_protocol::method::SESSION_REWIND)
+  {
+    children.push(
+      Rich::new()
+        .spinner(theme.colors.info)
+        .add("Rewinds after this turn.", theme.colors.text_secondary)
+        .label(13.0),
+    );
+  }
   children.push(actions(view, theme));
   ui::column(8.0, children)
 }

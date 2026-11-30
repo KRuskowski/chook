@@ -38,6 +38,7 @@ pub mod editor;
 pub mod instructions;
 pub mod memory;
 pub mod rewind;
+pub mod sandbox;
 pub mod settings;
 pub mod sidebar;
 pub mod tasks;
@@ -1000,6 +1001,15 @@ fn workspace_header(app: &App, children: &mut Vec<Widget>) {
       Look::Danger,
     ));
   }
+  if !app.model.stale_workspaces().is_empty() {
+    children.push(header_button(
+      app,
+      Icon::Clock,
+      "",
+      "ws-prune-stale",
+      Look::Flat,
+    ));
+  }
   children.push(header_button(app, Icon::Eraser, "", "ws-prune", Look::Flat));
 }
 
@@ -1202,6 +1212,31 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       format!("At work: {}", s.helpers.join(", ")),
     ));
   }
+  if let Some(u) = s.workspaces.as_deref()
+    && (u.disk_bytes > WORKSPACES_BIG || !u.stale.is_empty())
+  {
+    let big = u.disk_bytes > WORKSPACES_BIG;
+    let mut rich = Rich::new().icon(Icon::Database, dim).add(
+      &format!("workspaces {}", bytes(u.disk_bytes)),
+      if big { c.warning } else { c.text_secondary },
+    );
+    let mut tip = format!(
+      "The helpers' {} workspace{} take {} on disk",
+      u.count,
+      if u.count == 1 { "" } else { "s" },
+      bytes(u.disk_bytes)
+    );
+    if !u.stale.is_empty() {
+      rich = rich.add(&format!(" · {} stale", u.stale.len()), c.warning);
+      tip.push_str(&format!(
+        "  ·  stale (finished, never merged, unchanged for {} days): {}",
+        u.stale_days,
+        u.stale.join(", ")
+      ));
+    }
+    tip.push_str("  ·  click for the workspaces");
+    out.push(piece(rich, "status:workspaces", tip));
+  }
   if let Some(mem) = s.memory.as_ref().filter(|m| m.enabled) {
     let n = mem.facts;
     let text = if n == 1 {
@@ -1215,24 +1250,8 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       "What chook remembers here  ·  click or <kbd>Ctrl+Shift+M</kbd>".into(),
     ));
   }
-  if let Some(server) = &m.server {
-    let sb = &server.sandbox;
-    let (text, color, icon) = if sb.locked {
-      ("sandboxed", p.green, Icon::Lock)
-    } else if sb.root.is_some() {
-      ("not sandboxed", p.coral, Icon::LockOpen)
-    } else {
-      ("chat only", c.text_secondary, Icon::MessageCircle)
-    };
-    let mut tip = sb.lock.clone();
-    if let Some(n) = &sb.network {
-      tip.push_str(&format!("  ·  {n}"));
-    }
-    out.push(piece(
-      Rich::new().icon(icon, color).add(text, color),
-      "status:sandbox",
-      tip,
-    ));
+  if let Some((rich, tip)) = sandbox::sandbox_chip(m, theme) {
+    out.push(piece(rich, "status:sandbox", tip));
   }
   out
 }
@@ -1273,10 +1292,14 @@ fn context_tip(c: &chook_protocol::ContextStatus) -> String {
   tip
 }
 
+/// From this size on the workspaces show in the status line.
+const WORKSPACES_BIG: u64 = 1_000_000_000;
+
 /// Status pieces in the order they give way when the line does not fit
 /// beside the sidebar: the model, its effort and the mode stay longest.
-const STATUS_DROP_ORDER: [&str; 7] = [
+const STATUS_DROP_ORDER: [&str; 8] = [
   "status:tokens",
+  "status:workspaces",
   "status:notes",
   "status:helpers",
   "status:cost",
@@ -1562,14 +1585,15 @@ fn indexing(m: &Model, theme: &Theme) -> Option<Widget> {
   )
 }
 
-/// Most custom commands the list above the composer shows.
+/// Most commands the list above the composer shows.
 const SLASH_ROWS: usize = 8;
 
-/// The custom commands that fit the `/name` being typed in the
-/// composer, with their argument hints and descriptions: a click (or
-/// Tab, ↑↓ to choose) puts one in the composer.
+/// The commands that fit the `/name` being typed in the composer (the
+/// built-in ones the app runs, and the custom ones), with their
+/// arguments and descriptions: a click (or Tab or Enter, ↑↓ to choose)
+/// runs a built-in one or puts a custom one in the composer.
 fn slash_list(app: &App) -> Option<Widget> {
-  if app.model.tab != Tab::Main {
+  if app.model.tab != Tab::Main || !app.slash_open() {
     return None;
   }
   let found = app.model.slash_matches(&app.composer);
@@ -1584,21 +1608,19 @@ fn slash_list(app: &App) -> Option<Widget> {
   let mut rows = vec![
     Rich::new()
       .icon(Icon::WandSparkles, pal().khaki)
-      .bold("Custom commands", c.text)
-      .add("   Tab puts it in · ↑↓ choose", c.text_disabled)
+      .bold("Commands", c.text)
+      .add(
+        "   Tab or Enter takes it · ↑↓ choose · Esc closes",
+        c.text_disabled,
+      )
       .label(12.0),
   ];
   let start = selected.saturating_sub(SLASH_ROWS - 1);
   for (i, cmd) in found.iter().enumerate().skip(start).take(SLASH_ROWS) {
     let name = format!("/{}", cmd.name);
-    let hint = cmd.argument_hint.clone().unwrap_or_default();
-    let what = cmd.description.clone().unwrap_or_default();
-    let origin = match cmd.origin.as_str() {
-      "user" => "yours",
-      "claude-user" => "yours (Claude Code)",
-      "claude-project" => "project (Claude Code)",
-      _ => "project",
-    };
+    let hint = cmd.hint.clone();
+    let what = cmd.about.clone();
+    let origin = cmd.origin;
     let name_w = width * 0.26;
     let hint_w = width * 0.16;
     let action = format!("slash:{}", cmd.name);
@@ -2031,7 +2053,7 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
     } => {
       // A bubble on the right, only as wide as its text (up to four
       // fifths of the transcript).
-      let mut body = ui::markdown(body_id, text, ui::markdown_style(theme));
+      let mut body = ui::markdown(body_id, text, ui::conversation_style(theme));
       if let Widget::Markdown {
         fit_width,
         max_width_fraction,
@@ -2116,7 +2138,8 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
           theme,
         ));
         if *show_reasoning {
-          let mut s = small_md(theme, c.text_secondary, 13.0);
+          let size = ui::text_sizes().conversation_px(13.0);
+          let mut s = small_md(theme, c.text_secondary, size);
           s.emphasis = Some(c.text_secondary);
           children.push(ui::markdown(
             Some(format!("e{id}-reasoning")),
@@ -2126,7 +2149,11 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         }
       }
       if !text.is_empty() || reasoning.is_empty() {
-        children.push(ui::markdown(body_id, text, ui::markdown_style(theme)));
+        children.push(ui::markdown(
+          body_id,
+          text,
+          ui::conversation_style(theme),
+        ));
       }
       card(BoxStyle::default(), children)
     }
@@ -4107,6 +4134,10 @@ pub fn popover(app: &App) -> Option<(Widget, f32, Placement)> {
       let w = (size.x - 32.0).clamp(320.0, 560.0);
       Some((folders_popover(app, w - 20.0), w, Placement::Below))
     }
+    Some(Dialog::Sandbox(_)) => {
+      let w = (size.x - 32.0).clamp(320.0, 500.0);
+      Some((sandbox::sandbox_popover(app, w - 20.0), w, Placement::Above))
+    }
     _ => None,
   }
 }
@@ -4127,12 +4158,16 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     theme,
   )];
   let Some(r) = &view.report else {
-    children.push(
-      Rich::new()
+    children.push(match &view.error {
+      Some(e) => Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(&format!("Could not count: {e}"), c.text_secondary)
+        .label(13.0),
+      None => Rich::new()
         .spinner(c.info)
         .add("counting…", c.text_secondary)
         .label(13.0),
-    );
+    });
     return ui::column(8.0, children);
   };
   let head = match r.window {
@@ -4157,6 +4192,12 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     head
   } else {
     head.add("  ·  estimated", c.text_disabled)
+  };
+  // Asked during a turn: the numbers of its last request.
+  let head = if r.during_turn {
+    head.add("  ·  as of the turn's last step", c.text_disabled)
+  } else {
+    head
   };
   children.push(head.label(13.0));
   // One row per part: its name, its tokens, a bar of its share.
@@ -4230,7 +4271,18 @@ pub fn context_popover(app: &App, inner: f32) -> Widget {
     &facts.join("  \n"),
     small_md(theme, c.text_disabled, 12.0),
   ));
-  let button = if view.compacting {
+  let button = if view.compacting
+    && app
+      .model
+      .waits_for_turn(chook_protocol::method::SESSION_COMPACT)
+  {
+    ui::button(
+      "Compacts after this turn",
+      "compact:busy",
+      Look::Normal,
+      theme,
+    )
+  } else if view.compacting {
     ui::button("Compacting…", "compact:busy", Look::Normal, theme)
   } else {
     ui::button("Compact now", "compact:now", Look::Primary, theme)
@@ -4807,6 +4859,7 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
     list,
     selected,
     query,
+    error,
     ..
   }) = &app.model.dialog
   else {
@@ -4845,6 +4898,18 @@ pub fn sessions_popover(app: &App, inner: f32) -> Widget {
   children.push(search);
   let rows = app.model.sessions_rows();
   match list {
+    None if error.is_some() => children.push(
+      Rich::new()
+        .icon(Icon::Info, c.warning)
+        .add(
+          &format!(
+            "Could not list the conversations: {}",
+            error.as_deref().unwrap_or_default()
+          ),
+          c.text_secondary,
+        )
+        .label(13.0),
+    ),
     None => children.push(
       Rich::new()
         .spinner(c.info)
@@ -5415,6 +5480,26 @@ pub fn workspace_page(app: &App) -> Widget {
       Icon::Eraser,
       "Prune",
     )),
+    WorkspaceStage::ConfirmPruneStale => {
+      let names: Vec<String> = app
+        .model
+        .stale_workspaces()
+        .iter()
+        .map(|w| format!("**{}**", w.display_name()))
+        .collect();
+      let days = list.and_then(|l| l.stale_days).unwrap_or(14);
+      Some((
+        format!(
+          "Prune the stale workspaces? {} {} deleted: finished helpers \
+           whose work was never merged and that did not change for {days} \
+           days. Their unmerged changes and memory notes are gone.",
+          names.join(", "),
+          if names.len() == 1 { "is" } else { "are" }
+        ),
+        Icon::Clock,
+        "Prune stale",
+      ))
+    }
     _ => None,
   };
   if let Some((text, icon, verb)) = ask {

@@ -625,6 +625,8 @@ pub fn workspace_info(
     finished: m.finished.as_ref().map(time),
     elapsed_secs: d.info.elapsed_secs,
     disk_bytes: d.disk_bytes,
+    disk_pending: d.disk_pending,
+    stale: false,
     path: Some(d.info.path.display().to_string()),
     multi: m.multi(),
     repos,

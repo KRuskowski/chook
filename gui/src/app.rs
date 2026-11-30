@@ -45,8 +45,8 @@ use gloomy_core::{
 };
 
 use crate::model::{
-  ApprovalStage, Dialog, FolderChange, Incoming, MODES, Model, Tab,
-  WorkspaceStage,
+  ApprovalStage, Dialog, FolderChange, Incoming, MODES, Model, Slash, Tab,
+  WorkspaceStage, app_action,
 };
 use crate::motion;
 use crate::projects::{self, Launch, SavedProject};
@@ -59,14 +59,17 @@ use crate::view::{
   MEM_BODY_ID, MEM_DESC_ID, MEM_NAME_ID, PATH_ID, PROJECT_NAME_ID, REASON_ID,
   RENAME_ID, SESSIONS_SEARCH_ID, STATUS_ID, WS_FIELD_ID,
 };
+use chook_protocol::history::History;
 
 mod attach;
 mod editor;
 mod instructions;
 mod memory;
 mod open;
+mod sandbox;
 mod sessions;
 mod settings;
+mod sizes;
 
 pub use attach::GlueRequest;
 pub use editor::EditorState;
@@ -103,10 +106,17 @@ struct ListCache {
   /// Entry id and revision of each card.
   keys: Vec<(u64, u64)>,
   state: VirtualListState,
+  /// The text sizes and theme the cards were built with: when they
+  /// change, every card is built again.
+  look: Option<(crate::sizes::TextSizes, String)>,
 }
 
 /// Revision that no entry has: the card is rebuilt at the next sync.
 const STALE: u64 = u64::MAX;
+
+/// Seconds between asking for the workspaces while their sizes are still
+/// being measured.
+const WS_POLL: f64 = 1.5;
 
 /// The app.
 pub struct App {
@@ -135,8 +145,14 @@ pub struct App {
   pub splash_keys: bool,
   /// The text fields' values.
   pub composer: String,
-  /// The custom command chosen in the list above the composer.
+  /// The command chosen in the list above the composer.
   pub slash_selected: usize,
+  /// What was sent, for Up and Down in the composer: the terminal
+  /// chat's history file, shared with it (set up by `main`; without a
+  /// file in tests).
+  pub history: History,
+  /// Esc closed the list of commands for this text of the composer.
+  pub slash_closed: Option<String>,
   pub reason: String,
   pub rename: String,
   /// The sessions popover's search field.
@@ -160,6 +176,9 @@ pub struct App {
   pub mem_body: String,
   /// The workspace panel's text field (a new name, a message).
   pub ws_text: String,
+  /// When to ask for the workspaces again, in the animator's time
+  /// (sizes still being measured).
+  ws_poll_at: Option<f64>,
   /// The text of the instruction file in the Instructions panel.
   pub instr_text: String,
   /// Seconds since 1970 to show ages against; the clock when `None`
@@ -271,6 +290,10 @@ pub struct App {
   pub config: ConfigState,
   /// The folder dialog is open, for this.
   pub picking: Option<FolderPurpose>,
+  /// The toast that shows the zoom, updated by the next zoom key.
+  zoom_toast: Option<u64>,
+  /// Ctrl and the wheel: movement not yet a zoom step.
+  wheel_zoom: crate::sizes::WheelZoom,
 }
 
 impl App {
@@ -357,6 +380,8 @@ impl App {
       splash_keys: false,
       composer: String::new(),
       slash_selected: 0,
+      history: History::default(),
+      slash_closed: None,
       reason: String::new(),
       rename: String::new(),
       sessions_query: String::new(),
@@ -375,6 +400,7 @@ impl App {
       mem_desc: String::new(),
       mem_body: String::new(),
       ws_text: String::new(),
+      ws_poll_at: None,
       instr_text: String::new(),
       now_override: None,
       tooltips: static_tooltips(),
@@ -421,6 +447,8 @@ impl App {
       settings_view: None,
       config: ConfigState::default(),
       picking: None,
+      zoom_toast: None,
+      wheel_zoom: Default::default(),
     }
   }
 
@@ -579,6 +607,10 @@ impl App {
       self.popover_anchor = None;
       self.restart_with_folders(change, changed.restart);
     }
+    if let Some(restart) = self.model.sandbox_restart.take() {
+      self.popover_anchor = None;
+      self.restart_for_sandbox(&restart);
+    }
     self.refill_files();
     self.instructions_fill();
     // The first helper of the session brings the sidebar out.
@@ -629,6 +661,7 @@ impl App {
       moving |= gloomy_core::tick(o, dt);
     }
     moving |= self.memory_frame();
+    self.poll_workspaces();
     self.rebuild();
     moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
   }
@@ -654,6 +687,34 @@ impl App {
     let anim = self.anim.borrow();
     renderer.set_animation_time(anim.now());
     renderer.set_reduced_motion(anim.reduced_motion());
+  }
+
+  /// Seconds until the workspaces are asked for again (sizes still
+  /// being measured).
+  pub fn next_poll(&self) -> Option<f32> {
+    let now = self.anim.borrow().now();
+    self.ws_poll_at.map(|t| (t - now).max(0.0) as f32)
+  }
+
+  /// While the workspaces are on show and some of their sizes are still
+  /// being measured (in the background, by chook), asks for them again
+  /// every [`WS_POLL`] seconds, so that the sizes fill in.
+  fn poll_workspaces(&mut self) {
+    let open =
+      self.sidebar_shown() || matches!(self.model.tab, Tab::Workspace(_));
+    if !(open && self.model.workspaces_measuring()) {
+      self.ws_poll_at = None;
+      return;
+    }
+    let now = self.anim.get_mut().now();
+    match self.ws_poll_at {
+      None => self.ws_poll_at = Some(now + WS_POLL),
+      Some(t) if now >= t => {
+        self.ws_poll_at = None;
+        self.model.open_workspaces();
+      }
+      Some(_) => {}
+    }
   }
 
   /// Seconds until a stepped animation (the chick) shows its next pose.
@@ -736,6 +797,8 @@ impl App {
 
   /// Rebuilds both trees from the state and lays them out.
   pub fn rebuild(&mut self) {
+    // The sizes the views build with (Settings › Appearance).
+    crate::ui::set_text_sizes(self.text_sizes());
     self.harvest();
     self.track_motion();
     self.memory_track();
@@ -976,6 +1039,14 @@ impl App {
       return view::workspace_page(self);
     }
     let mut cache = self.lists.remove(&tab).unwrap_or_default();
+    // Other text sizes or colours: every card afresh.
+    let look = Some((self.text_sizes(), self.theme.name.clone()));
+    if cache.look != look {
+      for k in &mut cache.keys {
+        k.1 = STALE;
+      }
+      cache.look = look;
+    }
     // The card that showed the approval before is built afresh, as an
     // answered line.
     let active = self.active_entry(&tab);
@@ -1233,6 +1304,7 @@ impl App {
         Some(Dialog::Effort) => "status:effort",
         Some(Dialog::Mode { .. }) => "status:mode",
         Some(Dialog::Context(_)) => "status:context",
+        Some(Dialog::Sandbox(_)) => "status:sandbox",
         _ => "status:model",
       };
       let anchor = self.popover_anchor.as_deref().unwrap_or(fallback);
@@ -1456,6 +1528,7 @@ impl App {
             | Dialog::Sessions { .. }
             | Dialog::Context(_)
             | Dialog::Folders
+            | Dialog::Sandbox(_)
         )
       )
   }
@@ -1496,6 +1569,10 @@ impl App {
   }
 
   fn route_input(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
+    // Ctrl+= / Ctrl+- / Ctrl+0 zoom on every screen, in every field.
+    if self.zoom_key(ev) {
+      return;
+    }
     let key = plain_key(ev);
     if let Some(id) = self.confirm_close {
       if key == Some(Key::Escape) {
@@ -1638,7 +1715,9 @@ impl App {
     if matches!(self.model.tab, Tab::Workspace(_))
       && matches!(
         self.model.workspaces.stage,
-        WorkspaceStage::ConfirmDrop(_) | WorkspaceStage::ConfirmPrune
+        WorkspaceStage::ConfirmDrop(_)
+          | WorkspaceStage::ConfirmPrune
+          | WorkspaceStage::ConfirmPruneStale
       )
     {
       match key {
@@ -1671,6 +1750,9 @@ impl App {
     {
       return;
     }
+    if self.history_key(ev) {
+      return;
+    }
     if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string) {
       self.shortcut(&action);
       return;
@@ -1695,19 +1777,23 @@ impl App {
     self.text_events();
   }
 
-  /// Keys of the list of custom commands above the composer, while a
-  /// `/name` is typed: ↑↓ choose, Tab puts the chosen one in. Returns
+  /// Keys of the list of commands above the composer, while a `/name`
+  /// is typed: ↑↓ (and Ctrl+P, Ctrl+N) choose, Tab or Enter take the
+  /// chosen one (Enter sends a name typed in full as it is). Global
+  /// shortcuts never see these keys while the list is open. Returns
   /// whether the key was used.
   fn slash_key(&mut self, ev: &InputEvent) -> bool {
-    if !self.focus_is(COMPOSER_ID) || self.model.tab != Tab::Main {
+    if !self.slash_open() {
       return false;
     }
-    let n = self.model.slash_matches(&self.composer).len();
+    let found = self.model.slash_matches(&self.composer);
+    let n = found.len();
     if n == 0 {
       self.slash_selected = 0;
       return false;
     }
-    match plain_key(ev) {
+    let chosen = found[self.slash_selected.min(n - 1)].name.clone();
+    match list_key(ev) {
       Some(Key::Down) => {
         self.slash_selected = (self.slash_selected.min(n - 1) + 1) % n;
         true
@@ -1717,22 +1803,108 @@ impl App {
         true
       }
       Some(Key::Tab) => {
-        let pick = self.model.slash_matches(&self.composer)
-          [self.slash_selected.min(n - 1)]
-        .name
-        .clone();
-        self.slash_pick(&pick);
+        self.slash_pick(&chosen);
+        true
+      }
+      // Closes the list (and never stops the turn meanwhile).
+      Some(Key::Escape) => {
+        self.slash_closed = Some(self.composer.clone());
+        true
+      }
+      Some(Key::Enter) => {
+        let typed = self.composer.trim_start_matches('/');
+        if found.iter().any(|c| c.name == typed) {
+          // `/model` typed in full: Enter as usual.
+          return false;
+        }
+        self.slash_pick(&chosen);
         true
       }
       _ => false,
     }
   }
 
-  /// Puts `/name ` in the composer, for its arguments.
+  /// Whether the list of commands above the composer can show: the
+  /// composer has the keys in the main tab, Up/Down are not going
+  /// through the history, and Esc did not close it for this text.
+  pub fn slash_open(&self) -> bool {
+    self.focus_is(COMPOSER_ID)
+      && self.model.tab == Tab::Main
+      && !self.history.browsing()
+      && self.slash_closed.as_deref() != Some(self.composer.as_str())
+  }
+
+  /// A command chosen in the list: a built-in one the app runs at once,
+  /// a custom one goes into the composer as `/name `, for its arguments.
   fn slash_pick(&mut self, name: &str) {
-    self.composer = format!("/{name} ");
     self.slash_selected = 0;
     self.interaction.focused_id = Some(COMPOSER_ID.into());
+    if let Some(action) = app_action(name) {
+      self.composer.clear();
+      self.app_command(action);
+      return;
+    }
+    self.composer = format!("/{name} ");
+  }
+
+  /// Runs a built-in command the app has a view for (see
+  /// `model::APP_COMMANDS`).
+  fn app_command(&mut self, action: &str) {
+    match action {
+      "effort" => self.open_popover("status:effort", |m| m.open_effort()),
+      "mode" => self.open_popover("status:mode", |m| m.open_mode()),
+      "context" => self.open_popover("status:context", |m| m.open_context()),
+      "folders" => self.open_popover("folders", |m| m.open_folders()),
+      "usage" => self.model.usage_note(),
+      // `/help`: the list of commands, as `/` shows it.
+      "help" => {
+        self.composer = "/".into();
+        self.interaction.focused_id = Some(COMPOSER_ID.into());
+      }
+      other => self.shortcut(other),
+    }
+  }
+
+  /// Up and Down in the composer go through what was sent before (the
+  /// history the terminal chat keeps too): Up with the caret on the
+  /// first line, Down on the last while going through it; the text that
+  /// was being typed comes back after the newest. Returns whether the
+  /// key was used.
+  fn history_key(&mut self, ev: &InputEvent) -> bool {
+    if !self.focus_is(COMPOSER_ID) {
+      return false;
+    }
+    let key = plain_key(ev);
+    let caret = self
+      .interaction
+      .text_edits
+      .get(COMPOSER_ID)
+      .map_or(self.composer.len(), |e| e.editor.cursor())
+      .min(self.composer.len());
+    let text = match key {
+      Some(Key::Up) if !self.composer[..caret].contains('\n') => {
+        let Some(entry) = self.history.prev(&self.composer) else {
+          return false;
+        };
+        entry.to_string()
+      }
+      Some(Key::Down)
+        if self.history.browsing()
+          && !self.composer[caret..].contains('\n') =>
+      {
+        let Some(entry) = self.history.next() else {
+          return false;
+        };
+        entry
+      }
+      _ => return false,
+    };
+    self.composer = text;
+    // The caret goes to the end of the text put in.
+    if let Some(e) = self.interaction.text_edits.get_mut(COMPOSER_ID) {
+      e.editor.set_text(self.composer.clone());
+    }
+    true
   }
 
   /// Keys of the approval card. Returns whether the key was used.
@@ -1806,7 +1978,8 @@ impl App {
 
   /// Keys of the open popover.
   fn popover_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
-    let key = plain_key(ev);
+    // Ctrl+N and Ctrl+P move in the lists, as ↓ and ↑.
+    let key = list_key(ev);
     if key == Some(Key::Escape) {
       self.close_popover();
       return;
@@ -1861,6 +2034,7 @@ impl App {
           _ => {}
         }
       }
+      Some(Dialog::Sandbox(_)) => self.sandbox_key(ev, clip),
       Some(Dialog::Folders) => {
         if let Some(o) = self.overlay.as_mut() {
           self.interaction.focused_id = Some(FOLDER_ID.into());
@@ -2160,6 +2334,8 @@ impl App {
             if text.starts_with('/') {
               self.model.want_custom();
             }
+            // Typing ends going through the history.
+            self.history.reset();
             self.composer = text;
           }
           REASON_ID => self.reason = text,
@@ -2180,6 +2356,7 @@ impl App {
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           FOLDER_ID => self.folder_input = text,
+          view::sandbox::SANDBOX_CMD_ID => self.model.sandbox_typed(text),
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
           | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
             self.settings_text(&id, text, false)
@@ -2229,6 +2406,15 @@ impl App {
   }
 
   fn send(&mut self, text: String) {
+    if let Err(e) = self.history.add(&text) {
+      log::warn!("cannot save the input history: {e}");
+    }
+    // A built-in command the app runs; never a message.
+    if let Slash::App(action) = self.model.slash(&text) {
+      self.composer.clear();
+      self.app_command(action);
+      return;
+    }
     self.send_with_files(text);
   }
 
@@ -2409,6 +2595,18 @@ impl App {
     self.open_request = Some(launch.restarted(&restart));
   }
 
+  /// Starts chook again for a change of the sandbox (`sandbox/set`
+  /// said `restart`), as for a change of the folders.
+  fn restart_for_sandbox(&mut self, restart: &str) {
+    let launch = self
+      .launch
+      .clone()
+      .or_else(|| self.dir.as_deref().map(Launch::folder));
+    if let Some(launch) = launch {
+      self.open_request = Some(launch.restarted(restart));
+    }
+  }
+
   /// A click on something that reported `action`. Returns whether it
   /// was used.
   pub fn click(&mut self, action: &str) -> bool {
@@ -2442,6 +2640,9 @@ impl App {
     if (verb == "settings" || verb.starts_with("cfg-"))
       && self.settings_click(verb, arg)
     {
+      return true;
+    }
+    if verb.starts_with("sandbox-") && self.sandbox_click(verb, arg) {
       return true;
     }
     match (verb, arg) {
@@ -2608,6 +2809,23 @@ impl App {
       ("ws-drop", _) | ("ws-rename", _) | ("ws-prune", _) => {
         self.workspace_ask(verb)
       }
+      ("ws-prune-stale", _) => {
+        // From the sidebar too: on a stale workspace's view, which asks.
+        let first = self
+          .model
+          .stale_workspaces()
+          .first()
+          .map(|w| w.name.clone());
+        if !matches!(self.model.tab, Tab::Workspace(_))
+          && let Some(name) = first
+        {
+          self.model.select_workspace(&name);
+        }
+        self.interaction.focused_id = None;
+        self
+          .model
+          .workspace_stage(WorkspaceStage::ConfirmPruneStale);
+      }
       ("ws-back", _) => self.model.workspace_stage(WorkspaceStage::List),
       ("ws-confirm", _) => {
         let text = self.ws_text.clone();
@@ -2639,7 +2857,9 @@ impl App {
         "effort" => self.open_popover(action, |m| m.open_effort()),
         "mode" => self.open_popover(action, |m| m.open_mode()),
         "context" => self.open_popover(action, |m| m.open_context()),
+        "sandbox" => self.open_popover(action, |m| m.open_sandbox()),
         "notes" => self.shortcut("memory"),
+        "workspaces" => self.shortcut("workspaces"),
         // The others only explain themselves in a tooltip.
         _ => {}
       },
@@ -3236,6 +3456,11 @@ fn static_tooltips_base() -> Tooltips {
     ("ws-rename", "Give the workspace another short name"),
     ("ws-drop", "Delete the workspace's folder (asks first)"),
     ("ws-prune", "Delete every merged workspace (asks first)"),
+    (
+      "ws-prune-stale",
+      "Delete the stale workspaces: finished, never merged, unchanged for \
+       a while (asks first)",
+    ),
     ("ws-confirm", "Go ahead <kbd>Enter</kbd>"),
     ("ws-back", "Keep it <kbd>Esc</kbd>"),
     ("mem-edit", "Change this note"),
@@ -3394,6 +3619,27 @@ fn replace_markdown(w: &mut Widget, old: &mut HashMap<String, Widget>) {
   }
 }
 
+/// The key of a press in a list: as [`plain_key`], with Ctrl+N as ↓ and
+/// Ctrl+P as ↑ (as in terminals).
+fn list_key(ev: &InputEvent) -> Option<Key> {
+  if let InputEvent::Key {
+    key: Key::Character(c),
+    mods,
+    ..
+  } = ev
+    && mods.ctrl
+    && !mods.alt
+    && !mods.shift
+  {
+    return match c.as_str() {
+      "n" | "N" => Some(Key::Down),
+      "p" | "P" => Some(Key::Up),
+      _ => None,
+    };
+  }
+  plain_key(ev)
+}
+
 /// The key of a press without modifiers.
 fn plain_key(ev: &InputEvent) -> Option<Key> {
   match ev {
@@ -3459,6 +3705,10 @@ mod tests;
 mod tests_attach;
 #[cfg(test)]
 mod tests_open;
+#[cfg(test)]
+mod tests_sandbox;
+#[cfg(test)]
+mod tests_sizes;
 
 /// The app menu's lines for the project's hooks that wait for approval.
 fn hook_menu_items(

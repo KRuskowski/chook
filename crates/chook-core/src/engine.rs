@@ -8,6 +8,14 @@
 //! runs, and do not queue: [`Engine::cancel`], [`Engine::answer_approval`],
 //! [`Engine::status`] and the helper commands.
 //!
+//! Reads never wait for a turn either. While a turn (or another long job:
+//! a compaction, a merge, a model switch) holds the session's task, they
+//! answer from a snapshot the task publishes at every step (see
+//! [`live`]): the saved conversations, the current conversation's
+//! history, its context report and checkpoints. Out of a turn they still
+//! go through the task, so they see every command sent before them.
+//! [`Engine::occupied`] tells a client that a command will wait.
+//!
 //! A message sent while a turn runs is the exception among the commands:
 //! it *steers* that turn. It waits in the session's queue of messages
 //! ([`Engine::send_with`]) until the turn reaches a safe point, after a
@@ -51,6 +59,12 @@ use crate::memory::session::SessionMemory;
 use crate::memory::{FactEdit, RegionKind, RegionSet, RememberInput};
 use crate::permissions::{Class, Mode, Policy, Rule, Subject};
 use crate::store::{CompactReason, Conversation, Entry, Store};
+
+mod live;
+
+use live::Live;
+mod sandbox;
+pub use sandbox::{command_sandbox, sandbox_status};
 
 /// How long `set_model` waits for the model list to check the name.
 const CHECK_WAIT: Duration = Duration::from_secs(3);
@@ -238,6 +252,38 @@ struct Shared {
   /// The agent's mode and the user's editor while a turn runs.
   outside: Option<agent::Outside>,
   sandbox: p::SandboxReport,
+  /// What reads answer from while a long job holds the session's task
+  /// (see [`live`]); replaced whole, never changed.
+  live: Mutex<Arc<Live>>,
+  /// Long jobs besides turns (a compaction, a merge, a model switch)
+  /// queued or running.
+  long: AtomicUsize,
+  /// The data folder with the saved conversations, if there is one.
+  store_root: Option<PathBuf>,
+  /// What waits to be written of the conversations.
+  saves: Option<crate::store::Saves>,
+  /// What the files were before each change, for `session/checkpoints`.
+  checkpoints: Option<Arc<crate::checkpoints::Recorder>>,
+  /// A name for the current conversation given while a long job ran; it
+  /// goes into the conversation at the job's next step.
+  rename: Mutex<Option<String>>,
+}
+
+/// Counts a long job from when it is queued until it is done (or
+/// dropped unrun).
+struct LongJob(Arc<Shared>);
+
+impl LongJob {
+  fn new(shared: &Arc<Shared>) -> LongJob {
+    shared.long.fetch_add(1, Ordering::SeqCst);
+    LongJob(Arc::clone(shared))
+  }
+}
+
+impl Drop for LongJob {
+  fn drop(&mut self) {
+    self.0.long.fetch_sub(1, Ordering::SeqCst);
+  }
 }
 
 impl Shared {
@@ -382,6 +428,16 @@ impl Engine {
       _ => None,
     };
     let history = open_history(&session, store.as_ref());
+    let saver = store.as_ref().map(crate::store::Saver::new);
+    let live = Live {
+      conv: conv.clone(),
+      context: live::ContextInputs {
+        model: session.model.clone(),
+        ..live::ContextInputs::default()
+      },
+      archive: None,
+      checkpoints_unavailable: None,
+    };
     let shared = Arc::new(Shared {
       sink: shared_sink.clone(),
       interrupt: Arc::clone(&interrupt),
@@ -418,6 +474,12 @@ impl Engine {
       stopping: AtomicBool::new(false),
       outside: session.agent.as_ref().map(|a| a.outside()),
       sandbox,
+      live: Mutex::new(Arc::new(live)),
+      long: AtomicUsize::new(0),
+      store_root: store.as_ref().map(|s| s.root().to_path_buf()),
+      saves: saver.as_ref().map(crate::store::Saver::view),
+      checkpoints: checkpoints.clone(),
+      rename: Mutex::new(None),
     });
     shared_sink.set(logging_sink(Arc::downgrade(&shared), sink));
     if let Some(agent) = &mut session.agent {
@@ -427,7 +489,6 @@ impl Engine {
         Arc::clone(&interrupt),
       );
     }
-    let saver = store.as_ref().map(crate::store::Saver::new);
     let mut st = State {
       session,
       conv,
@@ -464,12 +525,15 @@ impl Engine {
       });
     }
     st.publish_status();
+    st.publish_live();
     st.note_session();
     st.start_history();
     let task = tokio::spawn(async move {
       st.session_start_hooks("start");
+      st.publish_live();
       while let Some(job) = rx.recv().await {
         job(&mut st).await;
+        st.publish_live();
       }
       st.stop();
     });
@@ -505,6 +569,43 @@ impl Engine {
     f: impl FnOnce(&mut State) -> R + Send + 'static,
   ) -> impl Future<Output = Result<R>> + Send + 'static {
     self.call(move |st| Box::pin(async move { f(st) }))
+  }
+
+  /// [`Engine::call`] for a job that may take long (a compaction, a
+  /// merge waiting for the user, a model switch): reads answer from the
+  /// snapshot while it is queued or runs (see [`Engine::occupied`]).
+  fn call_long<R: Send + 'static>(
+    &self,
+    f: impl for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, R> + Send + 'static,
+  ) -> impl Future<Output = Result<R>> + Send + 'static {
+    let long = LongJob::new(&self.shared);
+    self.call(move |st| {
+      Box::pin(async move {
+        let _long = long;
+        f(st).await
+      })
+    })
+  }
+
+  /// Whether a turn or another long job (a compaction, a merge, a model
+  /// switch) runs or waits on the session's task. Commands sent now wait
+  /// for it (a client can say so); reads answer at once, from the state
+  /// as of its last step.
+  pub fn occupied(&self) -> bool {
+    self.shared.turns.load(Ordering::SeqCst) > 0
+      || self.shared.busy.load(Ordering::SeqCst)
+      || self.shared.long.load(Ordering::SeqCst) > 0
+  }
+
+  /// The snapshot reads answer from during a long job.
+  fn live(&self) -> Arc<Live> {
+    Arc::clone(&self.shared.live.lock().expect("live"))
+  }
+
+  /// The name given to the current conversation during a long job, not
+  /// in it yet.
+  fn pending_rename(&self) -> Option<String> {
+    self.shared.rename.lock().expect("rename").clone()
   }
 
   /// Waits until what the session does at its start (the `SessionStart`
@@ -880,12 +981,29 @@ impl Engine {
     async move { f.await? }
   }
 
-  /// The saved conversations, newest first.
+  /// The saved conversations, newest first. Never waits for a turn or
+  /// for the disk; out of a turn, after the commands sent before it.
   pub fn list_sessions(
     &self,
   ) -> impl Future<Output = Result<SessionList>> + Send + 'static {
-    let f = self.call_sync(|st| st.list_sessions());
-    async move { f.await? }
+    let before = (!self.occupied()).then(|| self.settled());
+    let shared = Arc::clone(&self.shared);
+    async move {
+      if let Some(before) = before {
+        before.await?;
+      }
+      let renamed = shared.rename.lock().expect("rename").clone();
+      let current = shared.live.lock().expect("live").conv.id.clone();
+      let renamed = current.zip(renamed);
+      tokio::task::spawn_blocking(move || {
+        live::list_saved(
+          shared.store_root.as_deref(),
+          shared.saves.as_ref(),
+          renamed,
+        )
+      })
+      .await?
+    }
   }
 
   /// Deletes the saved conversation `id` (not the current one) with its
@@ -894,8 +1012,25 @@ impl Engine {
     &self,
     id: String,
   ) -> impl Future<Output = Result<p::SessionDeleted>> + Send + 'static {
-    let f = self.call_sync(move |st| st.delete_session(&id));
-    async move { f.await? }
+    use futures_util::future::Either;
+    if !self.occupied() {
+      let f = self.call_sync(move |st| st.delete_session(&id));
+      return Either::Left(async move { f.await? });
+    }
+    // During a turn: another conversation's files, at once.
+    let shared = Arc::clone(&self.shared);
+    Either::Right(async move {
+      let current = shared.live.lock().expect("live").conv.id.clone();
+      tokio::task::spawn_blocking(move || {
+        live::delete_saved(
+          shared.store_root.as_deref(),
+          shared.saves.as_ref(),
+          current.as_deref(),
+          &id,
+        )
+      })
+      .await?
+    })
   }
 
   /// Searches the text of earlier conversations (`history/search`,
@@ -956,12 +1091,27 @@ impl Engine {
     })
   }
 
-  /// The messages of the current conversation.
+  /// The messages of the current conversation; during a turn, as of
+  /// its last step.
   pub fn history(
     &self,
   ) -> impl Future<Output = Result<chook_protocol::History>> + Send + 'static
   {
-    self.call_sync(|st| crate::proto::history(&st.conv))
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(
+        self.call_sync(|st| crate::proto::history(&st.conv)),
+      );
+    }
+    let live = self.live();
+    let renamed = self.pending_rename();
+    Either::Right(async move {
+      let mut h = crate::proto::history(&live.conv);
+      if renamed.is_some() {
+        h.title = renamed;
+      }
+      Ok(h)
+    })
   }
 
   /// Compacts the conversation now (`/compact`): old outputs become
@@ -971,15 +1121,31 @@ impl Engine {
     &self,
     focus: Option<String>,
   ) -> impl Future<Output = Result<p::Compacted>> + Send + 'static {
-    let f = self.call(move |st| Box::pin(st.compact_now(focus)));
+    let f = self.call_long(move |st| Box::pin(st.compact_now(focus)));
     async move { f.await? }
   }
 
-  /// What fills the model's context window (`/context`).
+  /// What fills the model's context window (`/context`). During a turn
+  /// the numbers are those of its last request (`during_turn`).
   pub fn context(
     &self,
   ) -> impl Future<Output = Result<p::ContextReport>> + Send + 'static {
-    self.call_sync(|st| st.context_report())
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(self.call_sync(|st| st.context_report()));
+    }
+    let live = self.live();
+    let history = self.shared.history.clone();
+    Either::Right(async move {
+      let mut r = live::report_of(
+        &live.context,
+        &live.conv,
+        live.archive.as_ref(),
+        history.as_deref(),
+      );
+      r.during_turn = true;
+      Ok(r)
+    })
   }
 
   /// The conversation's questions with what each turn changed
@@ -987,21 +1153,41 @@ impl Engine {
   pub fn checkpoints(
     &self,
   ) -> impl Future<Output = Result<p::CheckpointList>> + Send + 'static {
-    self
-      .call_sync(|st| st.checkpoint_list())
-      .map(|r| r.and_then(|x| x))
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(self.call_sync(|st| st.checkpoint_list()));
+    }
+    let live = self.live();
+    let rec = self.shared.checkpoints.clone();
+    Either::Right(async move {
+      let unavailable = live.checkpoints_unavailable.clone();
+      Ok(live::checkpoints_of(&live.conv, rec.as_ref(), unavailable))
+    })
   }
 
   /// Puts the files back as they were before a turn and/or takes the
   /// conversation back to before it (`/rewind`, `/undo`). Waits for a
-  /// running turn.
+  /// running turn; a dry run does not.
   pub fn rewind(
     &self,
     params: p::RewindParams,
   ) -> impl Future<Output = Result<p::Rewound>> + Send + 'static {
-    self
-      .call_sync(move |st| st.rewind(params))
-      .map(|r| r.and_then(|x| x))
+    use futures_util::future::Either;
+    if !(params.dry_run && self.occupied()) {
+      return Either::Left(
+        self
+          .call_sync(move |st| st.rewind(params))
+          .map(|r| r.and_then(|x| x)),
+      );
+    }
+    let live = self.live();
+    let rec = self.shared.checkpoints.clone();
+    Either::Right(async move {
+      tokio::task::spawn_blocking(move || {
+        live::rewind_preview(&live, rec.as_ref(), &params)
+      })
+      .await?
+    })
   }
 
   /// `/init`: a turn in which the model looks through the project and
@@ -1014,12 +1200,34 @@ impl Engine {
     Accepted::now(queued)
   }
 
-  /// Names the current conversation.
+  /// Names the current conversation. During a turn at once: the name
+  /// goes into the conversation (and its file) at the turn's next step.
   pub fn rename(
     &self,
     name: String,
   ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
-    self.call_sync(move |st| st.rename(&name))
+    use futures_util::future::{Either, ready};
+    if !self.occupied() {
+      return Either::Left(self.call_sync(move |st| st.rename(&name)));
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    *self.shared.rename.lock().expect("rename") = Some(name.clone());
+    let status = {
+      let mut stored = self.shared.status.lock().expect("status");
+      stored.title = Some(name.clone());
+      stored.clone()
+    };
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
+    let live = self.live();
+    Either::Right(ready(Ok(SessionInfo {
+      id: live.conv.id.clone(),
+      title: Some(name.clone()),
+      messages: live.conv.messages.len() as u64,
+      notes: vec![format!("renamed to “{name}”")],
+    })))
   }
 
   /// Plans a change of the session's folders: adds or leaves out one.
@@ -1067,7 +1275,7 @@ impl Engine {
     model: String,
     effort: Option<Effort>,
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
-    self.call(move |st| Box::pin(st.set_model(model, effort)))
+    self.call_long(move |st| Box::pin(st.set_model(model, effort)))
   }
 
   /// The effort for the current model, moved to a level it takes.
@@ -1119,6 +1327,12 @@ impl Engine {
       }
       None => Either::Right(self.call_sync(|st| st.cycle_mode())),
     }
+  }
+
+  /// Whether `mode/set` applies at once now: while a turn runs (with
+  /// file tools); otherwise it goes through the session's task.
+  pub fn mode_applies_now(&self) -> bool {
+    self.busy_outside().is_some()
   }
 
   /// The agent's handle while a turn runs (the session's task is busy
@@ -1680,38 +1894,54 @@ impl Engine {
   /// the memory. The client asks first.
   pub fn drop_helper(&self, name: &str) -> Result<Changed> {
     let h = self.helpers()?;
-    // Named before the folder goes, so that it matches the helper's.
-    let ws = self
-      .shared
-      .memory
-      .as_ref()
-      .filter(|m| m.is_on())
-      .map(|m| m.helper_workspace(&h.resolve(name), &h.workspaces_dir));
-    let workspace = h.drop_workspace(name)?;
-    let mut changed = Changed::note(format!("deleted workspace {workspace}"));
-    if let (Some(m), Some(ws)) = (&self.shared.memory, ws)
-      && let Some(mut mem) = m.lock()
-    {
-      match mem.drop_workspace(&ws) {
-        Ok(0) => {}
-        Ok(n) => {
-          changed = changed.and(
-            NoticeKind::Note,
-            format!(
-              "deleted the {n} memory note{} of {workspace}",
-              if n == 1 { "" } else { "s" }
-            ),
-          )
-        }
-        Err(e) => {
-          changed = changed.and(
-            NoticeKind::Warning,
-            format!("could not delete the memory notes of {workspace}: {e:#}"),
-          )
-        }
-      }
+    let d = crate::hygiene::drop(h, self.shared.memory.as_ref(), name)?;
+    let workspace = &d.workspace;
+    let mut changed = Changed::note(match d.freed {
+      Some(b) => format!(
+        "deleted workspace {workspace} (freed {})",
+        crate::workspace::human_size(b)
+      ),
+      None => format!("deleted workspace {workspace}"),
+    });
+    if d.notes > 0 {
+      changed = changed.and(
+        NoticeKind::Note,
+        format!(
+          "deleted the {} memory note{} of {workspace}",
+          d.notes,
+          plural(d.notes)
+        ),
+      );
     }
+    if let Some(e) = &d.notes_error {
+      changed = changed.and(
+        NoticeKind::Warning,
+        format!("could not delete the memory notes of {workspace}: {e}"),
+      );
+    }
+    self.refresh_workspace_usage();
     Ok(changed)
+  }
+
+  /// Updates the status's workspace numbers (see [`workspace_usage`])
+  /// without waiting for a busy supervisor, and reports a change.
+  pub fn refresh_workspace_usage(&self) {
+    let Some(h) = &self.shared.helpers else {
+      return;
+    };
+    let usage = h.usage_now().map(|all| Box::new(workspace_usage(h, &all)));
+    let status = {
+      let mut stored = self.shared.status.lock().expect("status");
+      if stored.workspaces == usage || usage.is_none() {
+        return;
+      }
+      stored.workspaces = usage;
+      stored.clone()
+    };
+    self
+      .shared
+      .sink
+      .emit(Event::StatusChanged(Box::new(status)));
   }
 
   /// Shows a finished helper's changes (an approval request) and merges
@@ -1720,12 +1950,18 @@ impl Engine {
     &self,
     name: String,
   ) -> impl Future<Output = Result<String>> + Send + 'static {
-    self.call_sync(move |st| match st.session.agent.as_mut() {
-      None => "helpers need the file tools (this chat was started with --chat)"
-        .to_string(),
-      Some(agent) => {
-        tokio::task::block_in_place(|| agent.merge_helper(&name, true)).0
-      }
+    self.call_long(move |st| {
+      Box::pin(async move {
+        match st.session.agent.as_mut() {
+          None => {
+            "helpers need the file tools (this chat was started with --chat)"
+              .to_string()
+          }
+          Some(agent) => {
+            tokio::task::block_in_place(|| agent.merge_helper(&name, true)).0
+          }
+        }
+      })
     })
   }
 
@@ -1752,19 +1988,28 @@ impl Engine {
     };
     h.report_finished();
     let mine = h.session_names();
-    let workspaces = h
+    let now = chrono::Local::now();
+    let workspaces: Vec<p::WorkspaceInfo> = h
       .inspect(None, false)?
       .iter()
       .map(|d| {
         let this = mine.contains(&d.info.meta.name);
-        crate::proto::workspace_info(d, this, false)
+        let mut w = crate::proto::workspace_info(d, this, false);
+        w.stale = crate::workspace::is_stale(&d.info.meta, h.stale_days, now);
+        w
       })
       .collect();
+    let (total, pending) = workspace_totals(&workspaces);
+    self.refresh_workspace_usage();
     Ok(p::WorkspaceList {
       workspaces,
       unavailable: None,
       workspaces_dir: Some(h.workspaces_dir.display().to_string()),
       repos: h.repos.clone(),
+      disk_bytes: Some(total),
+      disk_pending: pending,
+      stale_days: Some(h.stale_days),
+      keep_merged: h.keep_merged,
     })
   }
 
@@ -1780,7 +2025,13 @@ impl Engine {
       .next()
       .ok_or_else(|| anyhow!("there is no workspace named `{name}`"))?;
     let this = h.session_names().contains(&workspace);
-    Ok(crate::proto::workspace_info(&d, this, true))
+    let mut w = crate::proto::workspace_info(&d, this, true);
+    w.stale = crate::workspace::is_stale(
+      &d.info.meta,
+      h.stale_days,
+      chrono::Local::now(),
+    );
+    Ok(w)
   }
 
   /// [`Engine::merge_helper`] for any workspace of the project, also one
@@ -1822,10 +2073,15 @@ impl Engine {
   }
 
   /// Drops every merged workspace (folder and memory notes) and forgets
-  /// the dropped ones (`workspaces/prune`). The client asks first.
-  pub fn prune_workspaces(&self) -> Result<p::WorkspacePruned> {
+  /// the dropped ones (`workspaces/prune`); with `stale`, also the stale
+  /// ones, unmerged work included. The client asks first.
+  pub fn prune_workspaces(&self, stale: bool) -> Result<p::WorkspacePruned> {
     let h = self.helpers()?;
-    let (dropped, removed) = h.prune()?;
+    let crate::helpers::Pruned {
+      dropped,
+      removed,
+      freed,
+    } = h.prune(stale)?;
     let mut changed = Changed::default();
     let mut notes = 0;
     for name in &dropped {
@@ -1847,10 +2103,12 @@ impl Engine {
     let forgotten = removed.iter().filter(|n| !dropped.contains(n)).count();
     let mut text = match (dropped.len(), forgotten) {
       (0, 0) => "nothing to prune".to_string(),
+      (d, 0) if stale => format!("deleted {d} workspace{}", plural(d)),
       (d, 0) => format!("deleted {d} merged workspace{}", plural(d)),
       (0, f) => format!("forgot {f} dropped workspace{}", plural(f)),
       (d, f) => format!(
-        "deleted {d} merged workspace{} and forgot {f} dropped one{}",
+        "deleted {d} {}workspace{} and forgot {f} dropped one{}",
+        if stale { "" } else { "merged " },
         plural(d),
         plural(f)
       ),
@@ -1858,11 +2116,17 @@ impl Engine {
     if notes > 0 {
       text.push_str(&format!(" ({notes} memory note{})", plural(notes)));
     }
+    if freed > 0 {
+      text
+        .push_str(&format!(", freed {}", crate::workspace::human_size(freed)));
+    }
     let mut notices = Changed::note(text).notices;
     notices.extend(changed.notices);
+    self.refresh_workspace_usage();
     Ok(p::WorkspacePruned {
       dropped,
       removed,
+      freed_bytes: freed,
       notices,
     })
   }
@@ -2311,6 +2575,40 @@ fn publish_tasks(shared: &Shared, tasks: &[p::TaskItem]) {
   shared.sink.emit(Event::StatusChanged(Box::new(status)));
 }
 
+/// The status's numbers about the workspaces in `all`.
+fn workspace_usage(
+  h: &crate::helpers::Helpers,
+  all: &[crate::supervisor::Usage],
+) -> p::WorkspaceUsage {
+  let s = crate::helpers::summarize(all, h.stale_days, chrono::Local::now());
+  p::WorkspaceUsage {
+    count: s.count as u64,
+    disk_bytes: s.disk_bytes,
+    disk_pending: s.pending,
+    merged: s.merged.len() as u64,
+    stale: s.stale,
+    stale_days: s.stale_days,
+  }
+}
+
+/// What the workspaces of a list take together, and whether some sizes
+/// are still being measured.
+fn workspace_totals(list: &[p::WorkspaceInfo]) -> (u64, bool) {
+  let mut total = 0;
+  let mut pending = false;
+  for w in list {
+    if w.state == p::HelperState::Dropped {
+      continue;
+    }
+    match w.disk_bytes {
+      Some(b) => total += b,
+      None => pending = true,
+    }
+    pending |= w.disk_pending;
+  }
+  (total, pending)
+}
+
 fn plural(n: usize) -> &'static str {
   if n == 1 { "" } else { "s" }
 }
@@ -2520,6 +2818,8 @@ fn placeholder_status(session: &Session) -> Status {
     folders: Vec::new(),
     tasks: Vec::new(),
     orchestrate: None,
+    sandbox: None,
+    workspaces: None,
   }
 }
 
@@ -2733,6 +3033,9 @@ impl State {
 
   /// The status as the protocol shows it.
   fn status(&self) -> Status {
+    // A name given during a turn shows before it is in the conversation.
+    let renamed = self.shared.rename.lock().expect("rename").clone();
+    let title = renamed.or_else(|| self.conv.title.clone());
     let mode = match &self.session.agent {
       None => Mode::Chat,
       Some(a) => a.mode(),
@@ -2760,7 +3063,7 @@ impl State {
       last: self.last.clone(),
       turn: self.turn.clone(),
       conversation: self.conv.id.clone(),
-      title: self.conv.title.clone(),
+      title,
       memory: self.shared.memory.as_ref().map(|m| p::MemoryStatus {
         enabled: m.is_on(),
         facts: m.facts_loaded() as u64,
@@ -2789,6 +3092,14 @@ impl State {
         .as_ref()
         .filter(|a| a.helpers.is_ok())
         .map(|a| a.orchestrate()),
+      sandbox: self
+        .session
+        .agent
+        .as_ref()
+        .map(|a| Box::new(sandbox_status(a))),
+      workspaces: self.shared.helpers.as_ref().and_then(|h| {
+        h.usage_now().map(|all| Box::new(workspace_usage(h, &all)))
+      }),
     }
   }
 
@@ -2847,14 +3158,13 @@ impl State {
   /// tools, everything).
   fn estimate(&self) -> (u64, u64) {
     let tools = self.tools_now();
-    let model = &self.session.model;
-    let vision = crate::models::info(model).vision != Some(false);
-    let system = self
-      .system_text(tools.is_some())
-      .map(|t| ctx::estimate_message(&Message::new("system", t), model, vision))
-      .unwrap_or(0);
-    let fixed = system + ctx::estimate_tools(tools.as_ref());
-    (fixed, fixed + ctx::conversation_tokens(&self.conv, model))
+    let system = self.system_text(tools.is_some());
+    live::estimate_of(
+      &self.session.model,
+      tools.as_ref(),
+      system.as_deref(),
+      &self.conv,
+    )
   }
 
   /// Tokens the next request takes, and whether that rests on the
@@ -2862,28 +3172,74 @@ impl State {
   fn context_used(&self) -> (u64, bool) {
     let n = self.conv.compactions.len();
     let (_, estimate) = self.estimate();
-    let reported = self.reported.as_ref().is_some_and(|r| r.compactions == n);
-    (
-      ctx::calibrated(estimate, self.reported.as_ref(), n),
-      reported,
-    )
+    live::used_of(estimate, self.reported.as_ref(), n)
   }
 
   /// The system prompt of the next request: the agent's instructions (or
   /// only the instruction files without tools) in front of the user's.
   fn system_text(&self, with_tools: bool) -> Option<String> {
-    let front = self.session.agent.as_ref().and_then(|a| {
+    live::system_text_of(self.front(with_tools), self.conv.system.as_ref())
+  }
+
+  /// What goes in front of the conversation's system prompt: the agent's
+  /// instructions with tools, the instruction files without.
+  fn front(&self, with_tools: bool) -> Option<String> {
+    self.session.agent.as_ref().and_then(|a| {
       if with_tools {
         Some(a.system_prompt())
       } else {
         a.instructions_prompt()
       }
-    });
-    match (front, &self.conv.system) {
-      (Some(f), Some(own)) => Some(format!("{f}\n\n{own}")),
-      (Some(f), None) => Some(f),
-      (None, own) => own.clone(),
+    })
+  }
+
+  /// What the context report needs besides the conversation.
+  fn context_inputs(&self) -> live::ContextInputs {
+    let tools = self.tools_now();
+    let (instructions, memory) = match &self.session.agent {
+      Some(a) if tools.is_some() => a.prompt_parts(),
+      Some(a) => (a.instructions_prompt(), None),
+      None => (None, None),
+    };
+    live::ContextInputs {
+      model: self.session.model.clone(),
+      front: self.front(tools.is_some()),
+      tools,
+      instructions,
+      memory,
+      reported: self.reported,
     }
+  }
+
+  /// Puts a name given during a long job into the conversation; true
+  /// when there was one.
+  fn take_rename(&mut self) -> bool {
+    let Some(name) = self.shared.rename.lock().expect("rename").take() else {
+      return false;
+    };
+    self.conv.title = Some(name);
+    true
+  }
+
+  /// Publishes what reads see while a long job holds the session's task
+  /// (see [`live`]); a name given meanwhile goes in (and is saved) first.
+  fn publish_live(&mut self) {
+    if self.take_rename() && !self.conv.messages.is_empty() {
+      // Publishes once saved.
+      self.save();
+      return;
+    }
+    let archive = match (&self.archive, &self.conv.id) {
+      (Some((open, a)), Some(id)) if open == id => Some(Arc::clone(a)),
+      _ => None,
+    };
+    let live = Live {
+      conv: self.conv.clone(),
+      context: self.context_inputs(),
+      archive,
+      checkpoints_unavailable: self.checkpoints_unavailable(),
+    };
+    *self.shared.live.lock().expect("live") = Arc::new(live);
   }
 
   /// The archive of the current conversation, opened on first use; None
@@ -3118,84 +3474,33 @@ impl State {
 
   /// `/context`: what fills the window, part by part.
   fn context_report(&mut self) -> p::ContextReport {
-    let s = ctx::settings();
-    let tools = self.tools_now();
-    let model = self.session.model.clone();
-    let request = self.request(tools.is_some());
-    let (instructions, memory) = match &self.session.agent {
-      Some(a) if tools.is_some() => a.prompt_parts(),
-      Some(a) => (a.instructions_prompt(), None),
-      None => (None, None),
+    let inputs = self.context_inputs();
+    let archive = if self.conv.compaction().is_some() {
+      self.open_archive()
+    } else {
+      None
     };
-    let est =
-      |t: &Option<String>| t.as_deref().map(ctx::estimate_text).unwrap_or(0);
-    let summary = self.conv.compaction().and_then(|c| c.summary.clone());
-    let mut b = ctx::Breakdown::of(
-      &request,
-      tools.as_ref(),
-      &model,
-      est(&instructions),
-      est(&memory),
-      summary.as_deref(),
-    );
-    let recalled: u64 = self
-      .conv
-      .sent()
-      .iter()
-      .filter_map(|e| e.recalled.as_ref())
-      .map(|r| ctx::estimate_text(&r.text))
-      .sum();
-    b.recalled = recalled;
-    b.messages = b.messages.saturating_sub(recalled);
-    let part = |name: &str, tokens: u64| p::ContextPart {
-      name: name.to_string(),
-      tokens,
-    };
-    let parts = vec![
-      part("system prompt", b.system),
-      part("instructions", b.instructions),
-      part("memory index", b.memory),
-      part("tools", b.tools),
-      part("summary", b.summary),
-      part("messages", b.messages),
-      part("tool results", b.tool_results),
-      part("attachments", b.attachments),
-      part("recalled", b.recalled),
-    ];
-    let (used, reported) = self.context_used();
-    let compacted = self.conv.compaction().cloned();
-    let archive = compacted.as_ref().and_then(|_| self.open_archive());
-    let left_out = compacted
-      .as_ref()
-      .map(|c| c.upto + c.elided.iter().filter(|&&i| i >= c.upto).count())
-      .unwrap_or(0);
-    p::ContextReport {
-      model,
-      window: self.window(),
-      used,
-      reported,
-      parts,
-      compactions: self.conv.compactions.len() as u32,
-      summary: compacted.and_then(|c| c.summary),
-      archived_messages: left_out as u64,
-      archived_passages: archive.as_ref().map(|a| a.len() as u64).unwrap_or(0),
-      meaning: archive.as_ref().is_some_and(|a| a.meaning()),
-      auto_compact: s.auto_compact,
-      threshold: s.threshold,
-      auto_recall: s.auto_recall,
-      compact_model: s.compact_model,
-      history: self
-        .shared
-        .history
-        .as_ref()
-        .map_or("off", |h| h.mode().name())
-        .to_string(),
-      history_recall: self.shared.history.is_some() && s.history_recall,
-    }
+    live::report_of(
+      &inputs,
+      &self.conv,
+      archive.as_ref(),
+      self.shared.history.as_deref(),
+    )
   }
 
   /// Stores the status for [`Engine::status`] and reports a change.
   fn publish_status(&self) {
+    if let Some(status) = self.store_status() {
+      self
+        .shared
+        .sink
+        .emit(Event::StatusChanged(Box::new(status)));
+    }
+  }
+
+  /// Stores the status for [`Engine::status`]; the new one when that
+  /// changed it, to be reported.
+  fn store_status(&self) -> Option<Status> {
     self.shared.native_pdf.store(
       self.session.provider.protocol == config::Protocol::Anthropic,
       Ordering::SeqCst,
@@ -3216,12 +3521,7 @@ impl State {
       *stored = status.clone();
       changed
     };
-    if changed {
-      self
-        .shared
-        .sink
-        .emit(Event::StatusChanged(Box::new(status)));
-    }
+    changed.then_some(status)
   }
 
   /// What the session's own requests cost so far.
@@ -3317,57 +3617,33 @@ impl State {
   }
 
   fn save(&mut self) {
-    let Some(saver) = &mut self.saver else { return };
-    self.conv.model = self.session.model.clone();
-    let saved = saver.save(&mut self.conv);
-    if let Some(rec) = &self.checkpoints {
-      rec.set_conversation(self.conv.id.as_deref());
+    self.take_rename();
+    if let Some(saver) = &mut self.saver {
+      self.conv.model = self.session.model.clone();
+      let saved = saver.save(&mut self.conv);
+      if let Some(rec) = &self.checkpoints {
+        rec.set_conversation(self.conv.id.as_deref());
+      }
+      if let Err(e) = saved
+        && !self.save_warned
+      {
+        self.shared.sink.notice(
+          NoticeKind::Warning,
+          format!("cannot save the conversation: {e:#}"),
+        );
+        self.save_warned = true;
+      }
     }
-    if let Err(e) = saved
-      && !self.save_warned
-    {
-      self.shared.sink.notice(
-        NoticeKind::Warning,
-        format!("cannot save the conversation: {e:#}"),
-      );
-      self.save_warned = true;
-    }
+    // Reads during the turn see each step.
+    self.publish_live();
   }
 
   /// The request for the next round: with tools, the agent's instructions
   /// go in front of the system prompt; without, earlier tool calls are sent
   /// as plain text.
   fn request(&self, with_tools: bool) -> Vec<Message> {
-    if !with_tools {
-      let mut request = self.conv.request_without_tools();
-      // The instruction files apply in chat mode too.
-      if let Some(text) = self
-        .session
-        .agent
-        .as_ref()
-        .and_then(|a| a.instructions_prompt())
-      {
-        match request.first_mut() {
-          Some(first) if first.role == "system" => {
-            first.content = format!("{text}\n\n{}", first.content);
-          }
-          _ => request.insert(0, Message::new("system", text)),
-        }
-      }
-      return request;
-    }
-    let mut request = self.conv.request();
-    let prompt = match &self.session.agent {
-      Some(agent) => agent.system_prompt(),
-      None => return request,
-    };
-    match request.first_mut() {
-      Some(first) if first.role == "system" => {
-        first.content = format!("{prompt}\n\n{}", first.content);
-      }
-      _ => request.insert(0, Message::new("system", prompt)),
-    }
-    request
+    // The instruction files apply in chat mode too.
+    live::request_of(&self.conv, with_tools, self.front(with_tools).as_deref())
   }
 
   /// One turn: a new question (`Some`) or a retry of the last one;
@@ -3388,6 +3664,7 @@ impl State {
     let saved = custom.as_ref().map(|c| self.enter_command(c));
     self.turn = None;
     self.publish_status();
+    self.publish_live();
     let summary = match question {
       Some((text, files)) => {
         self.ask_question(text, files, custom.is_some()).await
@@ -3412,8 +3689,17 @@ impl State {
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
     self.turn = None;
+    // A `status` asked on `turn_finished` sees the turn's end (the
+    // conversation's id, the last answer's usage); the change is
+    // reported after it.
+    let status = self.store_status();
     self.shared.sink.emit(Event::TurnFinished(summary));
-    self.publish_status();
+    if let Some(status) = status {
+      self
+        .shared
+        .sink
+        .emit(Event::StatusChanged(Box::new(status)));
+    }
   }
 
   /// The job behind each queued message: once the turn it waited for is
@@ -3702,6 +3988,8 @@ impl State {
         Some(w) if w.no_tools => None,
         _ => self.tools_now(),
       };
+      // Reads during the turn see the conversation as sent.
+      self.publish_live();
       let request = self.request(tools.is_some());
       let opts = self.session.request_options();
       let estimated = self.estimate().1;
@@ -3841,9 +4129,17 @@ impl State {
         });
       }
       let calls = turn.tool_calls;
+      let invalid = turn.invalid;
+      // gpt-oss wants the reasoning behind its calls back while it works.
+      let reasoning = if crate::models::is_gpt_oss(&model) {
+        turn.reasoning
+      } else {
+        String::new()
+      };
       self.conv.messages.push(
         Entry::tool_calls(turn.content, &model, calls.clone())
-          .with_blocks(turn.blocks),
+          .with_blocks(turn.blocks)
+          .with_reasoning(reasoning),
       );
       // Asked to sum up, the model called tools: they do not run, and it
       // is asked once more without them.
@@ -3879,6 +4175,25 @@ impl State {
       } else {
         None
       };
+      // Calls the model wrote as text that do not fit the tools are not
+      // run; the model is told what is wrong instead.
+      for (id, error) in &invalid {
+        if let Some(c) = calls.iter().find(|c| &c.id == id) {
+          self.notice(
+            NoticeKind::Warning,
+            format!(
+              "{}: not run, {}",
+              c.name,
+              error.split(". ").next().unwrap_or(error)
+            ),
+          );
+        }
+      }
+      let runnable: Vec<crate::client::ToolCall> = calls
+        .iter()
+        .filter(|c| !invalid.iter().any(|(id, _)| id == &c.id))
+        .cloned()
+        .collect();
       let conv = &mut self.conv;
       let shared = &self.shared;
       let history = self.shared.history.clone();
@@ -3888,8 +4203,9 @@ impl State {
         .as_mut()
         .filter(|a| a.mode() != Mode::Chat)
       {
+        _ if runnable.is_empty() => agent::Ran::default(),
         Some(agent) => tokio::task::block_in_place(|| {
-          agent.run_calls_with(&calls, &mut |call| {
+          agent.run_calls_with(&runnable, &mut |call| {
             if crate::tasks::is_tool(&call.name) {
               let done = crate::tasks::run(&call.arguments, &mut conv.tasks);
               if !done.failed {
@@ -3907,7 +4223,7 @@ impl State {
           })
         }),
         None => agent::Ran {
-          results: calls
+          results: runnable
             .iter()
             .map(|c| {
               (
@@ -3924,11 +4240,21 @@ impl State {
       };
       let mut files: HashMap<String, Vec<crate::attach::Attachment>> =
         ran.attachments.into_iter().collect();
-      let mut results = ran.results;
-      let repeat =
-        self.watch_loops(&mut guard, &calls, &mut results, &ran.failed);
+      let mut failed = ran.failed;
+      let mut ran_results = ran.results;
+      let mut results = Vec::with_capacity(calls.len());
+      for c in &calls {
+        if let Some((_, error)) = invalid.iter().find(|(id, _)| id == &c.id) {
+          failed.push(c.id.clone());
+          results.push((c.id.clone(), format!("Not run: {error}")));
+        } else if let Some(i) = ran_results.iter().position(|r| r.0 == c.id) {
+          results.push(ran_results.remove(i));
+        }
+      }
+      results.append(&mut ran_results);
+      let repeat = self.watch_loops(&mut guard, &calls, &mut results, &failed);
       for (id, result) in results {
-        let failed = ran.failed.contains(&id);
+        let failed = failed.contains(&id);
         let given = files.remove(&id).unwrap_or_default();
         if !given.is_empty() {
           sink.emit(Event::ToolAttachments {
@@ -4560,50 +4886,20 @@ impl State {
   }
 
   /// Every question of the conversation, with what its turn changed.
-  fn checkpoint_list(&self) -> Result<p::CheckpointList> {
-    let records = self
-      .checkpoints
-      .as_ref()
-      .map(|r| r.turns())
-      .unwrap_or_default();
-    let mut turns = Vec::new();
-    for (i, e) in self.conv.messages.iter().enumerate() {
-      if e.role != "user" {
-        continue;
-      }
-      let number = turns.len() as u32 + 1;
-      let record = records.iter().find(|r| r.turn == i);
-      turns.push(crate::proto::checkpoint_turn(i, number, &e.content, record));
-    }
-    Ok(p::CheckpointList {
-      turns,
-      unavailable: self.checkpoints_unavailable(),
-      bytes: self.checkpoints.as_ref().map(|r| r.used()).unwrap_or(0),
-      limit: self.checkpoints.as_ref().map(|r| r.limit()).unwrap_or(0),
-    })
+  fn checkpoint_list(&self) -> p::CheckpointList {
+    live::checkpoints_of(
+      &self.conv,
+      self.checkpoints.as_ref(),
+      self.checkpoints_unavailable(),
+    )
   }
 
   /// `session/rewind`.
   fn rewind(&mut self, params: p::RewindParams) -> Result<p::Rewound> {
     use crate::checkpoints::OnConflict;
-    let turn = usize::try_from(params.turn).unwrap_or(usize::MAX);
-    if self
-      .conv
-      .messages
-      .get(turn)
-      .is_none_or(|e| e.role != "user")
-    {
-      bail!(
-        "there is no question {} in this conversation; session/checkpoints \
-         lists them",
-        params.turn
-      );
-    }
-    let files = params.scope != p::RewindScope::Conversation;
-    let conversation = params.scope != p::RewindScope::Files;
-    if files && let Some(why) = self.checkpoints_unavailable() {
-      bail!("file changes cannot be undone: {why}");
-    }
+    let unavailable = self.checkpoints_unavailable();
+    let (turn, files, conversation) =
+      live::rewind_target(&self.conv, &params, unavailable.as_deref())?;
     let mut out = p::Rewound {
       turn: params.turn,
       dry_run: params.dry_run,
@@ -4611,23 +4907,7 @@ impl State {
     };
     if files && let Some(rec) = &self.checkpoints {
       let report = if params.dry_run {
-        let plan = rec.plan(turn);
-        crate::checkpoints::Report {
-          applied: false,
-          steps: plan
-            .steps
-            .into_iter()
-            .map(|s| {
-              let o = match &s.conflict {
-                Some(why) => crate::checkpoints::Outcome::Conflict(why.clone()),
-                None => crate::checkpoints::Outcome::Done,
-              };
-              (s, o)
-            })
-            .collect(),
-          merges: plan.merges,
-          unrecorded: plan.unrecorded,
-        }
+        live::preview(rec, turn)
       } else {
         let on_conflict = match params.conflicts {
           p::RewindConflicts::Stop => OnConflict::Stop,
@@ -4669,53 +4949,7 @@ impl State {
       self.publish_status();
     }
     out.messages = self.conv.messages.len() as u64;
-    let note = |kind, text: String| p::NoticeLine { kind, text };
-    if stopped {
-      out.notices.push(note(
-        NoticeKind::Warning,
-        format!(
-          "nothing was changed: {} changed by something else since chook \
-           changed {}",
-          if out.conflicts == 1 {
-            "1 file was".to_string()
-          } else {
-            format!("{} files were", out.conflicts)
-          },
-          if out.conflicts == 1 { "it" } else { "them" }
-        ),
-      ));
-    }
-    for m in &out.merges {
-      out.notices.push(note(
-        NoticeKind::Note,
-        format!(
-          "the work of helper {} was merged as commit {}; chook does not \
-           undo merges, run `{}` to revert it",
-          m.helper,
-          m.commit.get(..10).unwrap_or(&m.commit),
-          m.revert
-        ),
-      ));
-    }
-    if !out.unrecorded.is_empty() {
-      out.notices.push(note(
-        NoticeKind::Warning,
-        format!(
-          "chook did not keep the earlier state of {}, so {} as {}",
-          out.unrecorded.join(", "),
-          if out.unrecorded.len() == 1 {
-            "it stays"
-          } else {
-            "they stay"
-          },
-          if out.unrecorded.len() == 1 {
-            "it is"
-          } else {
-            "they are"
-          }
-        ),
-      ));
-    }
+    live::rewind_notices(&mut out, stopped);
     if !params.dry_run && out.applied {
       self.shared.sink.emit(Event::Rewound(out.clone()));
     }
@@ -4915,39 +5149,12 @@ impl State {
   /// Deletes the saved conversation `id` with all that belongs to it;
   /// not the current one.
   fn delete_session(&mut self, id: &str) -> Result<p::SessionDeleted> {
-    self.flush();
-    let Some(store) = &self.store else {
-      bail!("this system has no data folder for conversations");
-    };
-    if self.conv.id.as_deref() == Some(id) {
-      bail!(
-        "`{id}` is the conversation of this session; start or resume \
-         another one first"
-      );
-    }
-    let d = store.delete(id)?;
-    Ok(p::SessionDeleted {
-      id: id.to_string(),
-      title: d.title,
-      archive: d.archive,
-      documents: d.documents,
-      history: d.history,
-      checkpoints: d.checkpoints,
-    })
-  }
-
-  fn list_sessions(&self) -> Result<SessionList> {
-    self.flush();
-    let Some(store) = &self.store else {
-      return Ok(SessionList::default());
-    };
-    Ok(SessionList {
-      sessions: store
-        .list()?
-        .iter()
-        .map(crate::proto::session_summary)
-        .collect(),
-    })
+    live::delete_saved(
+      self.store.as_ref().map(Store::root),
+      self.shared.saves.as_ref(),
+      self.conv.id.as_deref(),
+      id,
+    )
   }
 
   fn rename(&mut self, name: &str) -> SessionInfo {
@@ -5229,6 +5436,13 @@ impl State {
       FolderChange::Remove(name) => agent.folders.without(name)?,
     };
     let mode = agent.mode().name().to_string();
+    // What the session changed of its commands' sandbox stays too.
+    let run = agent
+      .run
+      .as_ref()
+      .ok()
+      .map(|t| t.session_run())
+      .filter(|r| !r.is_empty());
     if !self.conv.messages.is_empty() {
       self.save();
     }
@@ -5241,6 +5455,7 @@ impl State {
       resume: resume.clone(),
       folders: Some(folders.clone()),
       mode: Some(mode),
+      run,
     };
     Ok(p::FoldersChanged {
       project: folders.project.clone(),

@@ -282,7 +282,7 @@ impl Agent {
     stopped: &mut bool,
   ) -> String {
     let network = tools.network_for(run.line);
-    let mut used = network.clone().unwrap_or_else(|| tools.base());
+    let mut used = tools.wanted(run.line);
     let (mut text, mut id) = self.execute(tools, task, run, network, stopped);
     let mut before = String::new();
     loop {
@@ -357,7 +357,7 @@ impl Agent {
     used: &NetSetup,
     next: &NetSetup,
   ) -> NetAnswer {
-    let mut have = tools.settings.network_commands.clone();
+    let mut have = tools.live().listed().to_vec();
     if let Ok(g) = tools.grants.lock() {
       have.extend(
         g.iter()

@@ -1,10 +1,12 @@
 //! The chook engine protocol: JSON-RPC 2.0 messages between a client (the
 //! terminal UI, a desktop app, a script) and `chook serve --stdio`.
 //!
-//! This crate holds only the types: the JSON-RPC envelope, the method
-//! names with their parameters and results, and the events the engine
-//! sends while it works. A client depends on this crate alone; it never
-//! needs chook's engine.
+//! This crate holds the types: the JSON-RPC envelope, the method names
+//! with their parameters and results, and the events the engine sends
+//! while it works. A client depends on this crate alone; it never needs
+//! chook's engine. Two pieces the clients share with the terminal chat
+//! are here too: the catalogue of slash commands ([`commands`]) and the
+//! input history file ([`history`]).
 //!
 //! Framing: one JSON-RPC message per line (UTF-8, compact JSON, `\n` at
 //! the end). See `docs/protocol.md` for the method and event tables, an
@@ -79,6 +81,9 @@ pub struct RpcError {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub data: Option<Value>,
 }
+
+pub mod commands;
+pub mod history;
 
 /// The error codes chook uses: the JSON-RPC ones and two of its own.
 pub mod error_code {
@@ -320,8 +325,9 @@ pub mod method {
   /// A new short name for a workspace; params:
   /// [`crate::WorkspaceRenameParams`], result: [`crate::Changed`].
   pub const WORKSPACES_RENAME: &str = "workspaces/rename";
-  /// Drops every merged workspace and forgets the dropped ones; result:
-  /// [`crate::WorkspacePruned`].
+  /// Drops every merged workspace and forgets the dropped ones; with
+  /// [`crate::WorkspacePruneParams`] `stale`, also the stale ones (the
+  /// client asks first); result: [`crate::WorkspacePruned`].
   pub const WORKSPACES_PRUNE: &str = "workspaces/prune";
   /// A new turn of a finished helper in its workspace; params:
   /// [`crate::WorkspaceResumeParams`], result: [`crate::Changed`].
@@ -374,6 +380,12 @@ pub mod method {
   /// [`crate::FolderRemoveParams`] → [`crate::FoldersChanged`]: leaves a
   /// folder out of the session, with the same restart.
   pub const FOLDERS_REMOVE: &str = "folders/remove";
+  /// [`crate::SandboxSetParams`] → [`crate::SandboxChanged`]: changes the
+  /// commands' network, their `network_commands` or the protection of
+  /// `.git` for this session. The network applies to the next command
+  /// where each command gets its own (Linux); the rest needs chook to
+  /// start again, which the answer's `restart` says (as for folders).
+  pub const SANDBOX_SET: &str = "sandbox/set";
   /// No params → [`crate::CommandList`]: the commands the model ran in
   /// this session, the running ones first.
   pub const COMMANDS_LIST: &str = "commands/list";
@@ -401,7 +413,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 71] = [
+  pub const ALL: [&str; 72] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -466,6 +478,7 @@ pub mod method {
     MCP_PROMPT,
     FOLDERS_ADD,
     FOLDERS_REMOVE,
+    SANDBOX_SET,
     COMMANDS_LIST,
     COMMANDS_OUTPUT,
     COMMANDS_STOP,
@@ -734,6 +747,38 @@ pub struct Status {
   /// `helpers/orchestrate`); none in a session without helpers.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub orchestrate: Option<bool>,
+  /// What holds the session in now, and what `sandbox/set` can change;
+  /// none in a chat without file tools.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sandbox: Option<Box<SandboxStatus>>,
+  /// What the project's helper workspaces take on disk; none in a
+  /// session without helpers (or before it was looked at).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub workspaces: Option<Box<WorkspaceUsage>>,
+}
+
+/// The project's helper workspaces in a few numbers, for a status line
+/// or a sidebar: what they take, and the ones to clean up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspaceUsage {
+  /// Workspaces with a folder.
+  pub count: u64,
+  /// What their folders take, as far as measured.
+  pub disk_bytes: u64,
+  /// Some sizes are still being measured.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// Merged workspaces whose folder is still there.
+  #[serde(default)]
+  pub merged: u64,
+  /// Stale workspaces (finished, never merged, unchanged for
+  /// `stale_days`), by display name; `workspaces/prune` with `stale`
+  /// deletes them.
+  #[serde(default)]
+  pub stale: Vec<String>,
+  /// After how many days a finished, unmerged workspace is stale.
+  pub stale_days: u32,
 }
 
 /// How full the model's context window is, for the status line's meter.
@@ -860,6 +905,10 @@ pub struct ContextReport {
   /// Automatic recall also looks in the history.
   #[serde(default)]
   pub history_recall: bool,
+  /// Asked while a turn ran: the numbers are those of the conversation
+  /// as of the turn's last request, not of the finished turn.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub during_turn: bool,
 }
 
 fn history_off() -> String {
@@ -960,6 +1009,163 @@ pub struct FoldersChanged {
   pub conversation: Option<String>,
   /// The value for `CHOOK_RESTART`.
   pub restart: String,
+}
+
+/// The network of the model's commands, from none to all of it.
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Hash,
+  Serialize,
+  Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CommandNetwork {
+  /// No network for any command (`[run] network = "none"` with an empty
+  /// `network_commands`).
+  None,
+  /// No network, except HTTPS for the commands of `network_commands`.
+  Listed,
+  /// HTTPS and DNS for every command (`network = "provider"`).
+  Provider,
+  /// Not restricted (`network = "any"`).
+  Any,
+}
+
+/// Where a folder of [`SandboxStatus::folders`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxFolderKind {
+  /// A folder of the session (the project's).
+  Project,
+  /// `[sandbox] extra_read` or `extra_write`.
+  Extra,
+  /// `[run] read` or `write`: for commands only.
+  Commands,
+}
+
+/// A folder the sandbox opens, for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SandboxFolder {
+  pub path: String,
+  /// It may be changed; else only read.
+  pub writable: bool,
+  pub kind: SandboxFolderKind,
+}
+
+/// What holds the session in, as it is now ([`Status::sandbox`]): chook
+/// itself and the model's commands, in words for the user, with what
+/// `sandbox/set` can change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SandboxStatus {
+  /// The kernel confines chook itself (Landlock, an AppContainer).
+  pub locked: bool,
+  /// e.g. `Landlock fully enforced (ABI 7)`, or why it is off.
+  pub lock: String,
+  /// chook's own network, e.g. `network: TCP only to ports 443, 53`;
+  /// none when it is not restricted.
+  #[serde(default)]
+  pub network: Option<String>,
+  /// The folders the file tools and commands reach, the session's first.
+  #[serde(default)]
+  pub folders: Vec<SandboxFolder>,
+  /// The model's commands; none when the session has none.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub commands: Option<CommandSandbox>,
+  /// Why the session has no commands.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub commands_off: Option<String>,
+}
+
+/// The sandbox of the model's commands (see docs/commands.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CommandSandbox {
+  /// The kernel confines them; false: they run as the user, and each one
+  /// asks.
+  pub confined: bool,
+  /// e.g. `Landlock ABI 7`, `AppContainer chook.run.…`, or why there is
+  /// none.
+  pub mechanism: String,
+  /// What holds them, e.g. `Landlock ABI 7`, `seccomp filter`, `user
+  /// namespace` (Linux) or `AppContainer …`, `job object` (Windows).
+  #[serde(default)]
+  pub layers: Vec<String>,
+  /// Their network now.
+  pub network: CommandNetwork,
+  /// The runner's words for it, e.g. `network: TCP only to ports 443,
+  /// 53`.
+  pub network_text: String,
+  /// Commands that get HTTPS with the network off (`listed`).
+  #[serde(default)]
+  pub network_commands: Vec<String>,
+  /// A change of the network applies to the next command (each command
+  /// gets its own); false: it needs a restart.
+  pub network_live: bool,
+  /// The most network `sandbox/set` may give them: a project's
+  /// `.chook/config.toml` can only tighten. None: no limit.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network_max: Option<CommandNetwork>,
+  /// Why there is a limit (the file that sets it).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network_max_why: Option<String>,
+  /// The setting `protect_git` as the session has it.
+  pub protect_git: bool,
+  /// The hooks and settings of `.git` are read only for commands now.
+  pub git_protected: bool,
+  /// Why `protect_git` cannot be changed here (a project file sets it,
+  /// or the system cannot protect `.git`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protect_git_fixed: Option<String>,
+  /// The time limit of a command, and the most one may ask for.
+  pub timeout_secs: u64,
+  pub max_timeout_secs: u64,
+  /// What does not hold on this system, in a few words each (for
+  /// example `.git is not protected: ...`, `commands cannot open NUL`).
+  #[serde(default)]
+  pub gaps: Vec<String>,
+}
+
+/// Params of `sandbox/set`: what to change, the rest stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SandboxSetParams {
+  /// The commands' network.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network: Option<CommandNetwork>,
+  /// The commands that get HTTPS with the network off (globs like `run`
+  /// rules, e.g. `npm install*`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network_commands: Option<Vec<String>>,
+  /// Keep the hooks and settings of `.git` read only for commands.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protect_git: Option<bool>,
+}
+
+/// The answer to `sandbox/set`. Without `restart` the change holds from
+/// the next command on; with it nothing has changed yet, and the client
+/// starts `chook serve` again with `CHOOK_RESTART` set to it, as after
+/// `folders/add` ([`FoldersChanged`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SandboxChanged {
+  /// What to tell the user.
+  #[serde(default)]
+  pub notices: Vec<NoticeLine>,
+  /// The sandbox now (before the restart, when there is one).
+  pub sandbox: SandboxStatus,
+  /// The value for `CHOOK_RESTART`, when the change needs a restart.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub restart: Option<String>,
 }
 
 /// The memory of a session, for the status line.
@@ -1683,6 +1889,12 @@ pub enum Event {
   },
   /// Something to tell the user.
   Notice { kind: NoticeKind, text: String },
+  /// The request `id` (`method`) changes the session and waits for the
+  /// running turn (or compaction, or merge); its answer comes once that
+  /// is over. Sent at once, before anything else of that request, so a
+  /// client can show "after this turn" instead of a spinner. Reads never
+  /// wait and never get this.
+  RequestWaiting { id: Id, method: String },
   /// A newer chook release is published (the daily look, see
   /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
   /// one, and the release page. Sent at most once per new version and
@@ -3190,9 +3402,17 @@ pub struct WorkspaceInfo {
   pub finished: Option<String>,
   #[serde(default)]
   pub elapsed_secs: Option<i64>,
-  /// What its folder takes on disk.
+  /// What its folder takes on disk, as last measured.
   #[serde(default)]
   pub disk_bytes: Option<u64>,
+  /// Its size is being measured (in the background); `disk_bytes` is
+  /// older or missing. Ask again in a moment.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// Finished, never merged, and unchanged for the project's
+  /// `stale_days`.
+  #[serde(default)]
+  pub stale: bool,
   /// Its folder: the clone, or with several repositories the folder of
   /// the clones.
   #[serde(default)]
@@ -3240,6 +3460,29 @@ pub struct WorkspaceList {
   /// The project's repositories, in merge order.
   #[serde(default)]
   pub repos: Vec<String>,
+  /// What all workspace folders take together, as far as measured.
+  #[serde(default)]
+  pub disk_bytes: Option<u64>,
+  /// Some sizes are still being measured; ask again in a moment.
+  #[serde(default)]
+  pub disk_pending: bool,
+  /// After how many days a finished, unmerged workspace is stale.
+  #[serde(default)]
+  pub stale_days: Option<u32>,
+  /// Merged workspaces are kept (`[helpers] keep_merged`); otherwise
+  /// they are deleted right after the merge.
+  #[serde(default)]
+  pub keep_merged: bool,
+}
+
+/// `workspaces/prune`; no params is the plain prune.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkspacePruneParams {
+  /// Also delete the stale workspaces, unmerged changes included. The
+  /// client asks the user first.
+  #[serde(default)]
+  pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3276,6 +3519,9 @@ pub struct WorkspacePruned {
   pub dropped: Vec<String>,
   /// Records removed (the dropped ones, and those just dropped).
   pub removed: Vec<String>,
+  /// What the deleted folders took.
+  #[serde(default)]
+  pub freed_bytes: u64,
   /// What to tell the user.
   #[serde(default)]
   pub notices: Vec<NoticeLine>,
@@ -4426,6 +4672,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<WorkspaceResumeParams>(),
     ),
     ("workspace-pruned.json", one::<WorkspacePruned>()),
+    ("workspace-prune-params.json", one::<WorkspacePruneParams>()),
     ("instructions-list.json", one::<InstructionsList>()),
     (
       "instructions-file-params.json",
@@ -4449,6 +4696,8 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("folder-add-params.json", one::<FolderAddParams>()),
     ("folder-remove-params.json", one::<FolderRemoveParams>()),
     ("folders-changed.json", one::<FoldersChanged>()),
+    ("sandbox-set-params.json", one::<SandboxSetParams>()),
+    ("sandbox-changed.json", one::<SandboxChanged>()),
     ("checkpoint-list.json", one::<CheckpointList>()),
     ("rewind-params.json", one::<RewindParams>()),
     ("rewound.json", one::<Rewound>()),

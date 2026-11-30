@@ -197,6 +197,9 @@ struct Server {
   child: Child,
   stdin: Option<ChildStdin>,
   lines: Receiver<Value>,
+  /// What [`Server::call`] read on the way to its response, for the next
+  /// reads: an event the request caused may come before its response.
+  backlog: std::cell::RefCell<std::collections::VecDeque<Value>>,
   next_id: i64,
 }
 
@@ -224,6 +227,7 @@ impl Server {
       stdin: child.stdin.take(),
       child,
       lines: rx,
+      backlog: Default::default(),
       next_id: 1,
     }
   }
@@ -236,8 +240,9 @@ impl Server {
     let stdin = self.stdin.as_mut().unwrap();
     writeln!(stdin, "{msg}").unwrap();
     stdin.flush().unwrap();
+    let mut passed: Vec<Value> = self.backlog.get_mut().drain(..).collect();
     let deadline = Instant::now() + LIMIT;
-    loop {
+    let reply = loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = match self.lines.recv_timeout(LIMIT) {
         Ok(v) => v,
@@ -245,9 +250,12 @@ impl Server {
         Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
       };
       if msg["id"] == id {
-        return msg;
+        break msg;
       }
-    }
+      passed.push(msg);
+    };
+    self.backlog.get_mut().extend(passed);
+    reply
   }
 
   /// Sends a message and waits for the end of its turn.
@@ -257,7 +265,9 @@ impl Server {
     let deadline = Instant::now() + LIMIT;
     loop {
       assert!(Instant::now() < deadline, "no turn_finished");
-      let msg = self.lines.recv_timeout(LIMIT).expect("an event");
+      let queued = self.backlog.get_mut().pop_front();
+      let msg = queued
+        .unwrap_or_else(|| self.lines.recv_timeout(LIMIT).expect("an event"));
       if msg["params"]["type"] == "turn_finished" {
         assert!(msg["params"]["error"].is_null(), "{msg}");
         return;

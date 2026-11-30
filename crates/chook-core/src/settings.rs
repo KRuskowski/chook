@@ -87,7 +87,14 @@ pub struct HelperSettings {
   pub orchestrate: bool,
   /// Why it does not, when it does not.
   pub off: Option<String>,
+  /// Keep a helper's workspace after a merge (`[helpers] keep_merged`).
+  pub keep_merged: bool,
+  /// A finished, unmerged helper is stale after this many days.
+  pub stale_days: u32,
 }
+
+/// `[helpers] stale_days` when it is not set.
+pub const DEFAULT_STALE_DAYS: u32 = 14;
 
 /// Where web searches go, as the settings say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -289,6 +296,7 @@ struct ProjectRun {
 #[derive(Debug, Default, Deserialize)]
 struct ProjectHelpers {
   orchestrate: Option<bool>,
+  keep_merged: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -327,7 +335,7 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("permissions", &["mode", "ask", "deny"]),
   ("sandbox", &["landlock", "appcontainer", "exec", "network"]),
   ("memory", &["enabled", "instruction_files"]),
-  ("helpers", &["orchestrate"]),
+  ("helpers", &["orchestrate", "keep_merged"]),
   ("agent", &["max_rounds", "max_turn_cost"]),
   ("workspace", &["repos", "order"]),
   ("mcp", &["enabled"]),
@@ -364,6 +372,7 @@ struct Project {
   memory: Option<bool>,
   instruction_files: Option<Vec<String>>,
   orchestrate: Option<bool>,
+  keep_merged: Option<bool>,
   workspace: ProjectWorkspace,
   mcp: Option<bool>,
   run: ProjectRun,
@@ -513,6 +522,7 @@ fn parse_project(
     memory: typed.memory.enabled,
     instruction_files: typed.memory.instruction_files,
     orchestrate: typed.helpers.orchestrate,
+    keep_merged: typed.helpers.keep_merged,
     workspace: typed.workspace,
     mcp: typed.mcp.enabled,
     run: typed.run,
@@ -645,9 +655,15 @@ fn resolve_in(
     .as_ref()
     .and_then(|h| h.orchestrate)
     .unwrap_or(true);
+  let user_helpers = user.helpers.clone().unwrap_or_default();
   let mut helpers = HelperSettings {
     orchestrate,
     off: (!orchestrate).then(|| "[helpers] orchestrate = false".to_string()),
+    keep_merged: user_helpers.keep_merged.unwrap_or(false),
+    stale_days: user_helpers
+      .stale_days
+      .filter(|d| *d > 0)
+      .unwrap_or(DEFAULT_STALE_DAYS),
   };
   let web_config = user.web.clone().unwrap_or_default();
   let mut web = WebSettings {
@@ -841,6 +857,15 @@ fn resolve_in(
       }
       _ => {}
     }
+    // Keeping workspaces is the careful side; a project cannot make
+    // chook delete them.
+    match project.keep_merged {
+      Some(true) => helpers.keep_merged = true,
+      Some(false) if helpers.keep_merged => {
+        ignored.push("helpers.keep_merged = false".to_string())
+      }
+      _ => {}
+    }
   }
 
   // Flags: the user's own choice, so they may loosen.
@@ -1024,6 +1049,11 @@ fn tighten_run(
     } else if n > run.network {
       ignored.push(format!("run.network = \"{}\"", n.name()));
     }
+    // The most a session may give commands later (`sandbox/set`).
+    let stricter = run.limits.network.as_ref().is_none_or(|(m, _)| n < *m);
+    if n < crate::run::Network::Any && stricter {
+      run.limits.network = Some((n, file.to_path_buf()));
+    }
   }
   if let Some(t) = p.max_timeout.filter(|t| *t > 0) {
     let t = std::time::Duration::from_secs(t);
@@ -1050,7 +1080,13 @@ fn tighten_run(
     }
   }
   match p.protect_git {
-    Some(true) => run.protect_git = true,
+    Some(true) => {
+      run.protect_git = true;
+      run
+        .limits
+        .protect_git
+        .get_or_insert_with(|| file.to_path_buf());
+    }
     Some(false) if run.protect_git => {
       ignored.push("run.protect_git = false".into())
     }
@@ -1788,6 +1824,20 @@ mod tests {
     assert_eq!(s.ignored, ["helpers.orchestrate = true"]);
     let s = resolve_in(&d, "", Some("[helpers]\norchestrate = true\n"));
     assert!(s.helpers.orchestrate && s.ignored.is_empty());
+    // Merged workspaces go by default; a project may keep them, not
+    // delete them.
+    assert!(!s.helpers.keep_merged);
+    assert_eq!(s.helpers.stale_days, DEFAULT_STALE_DAYS);
+    let s = resolve_in(
+      &d,
+      "[helpers]\nkeep_merged = true\nstale_days = 3\n",
+      Some("[helpers]\nkeep_merged = false\n"),
+    );
+    assert!(s.helpers.keep_merged);
+    assert_eq!(s.helpers.stale_days, 3);
+    assert_eq!(s.ignored, ["helpers.keep_merged = false"]);
+    let s = resolve_in(&d, "", Some("[helpers]\nkeep_merged = true\n"));
+    assert!(s.helpers.keep_merged && s.ignored.is_empty());
     // Other keys there are ignored, as everywhere in a project file.
     let s = resolve_in(&d, "", Some("[helpers]\nmax_agents = 9\n"));
     assert_eq!(s.ignored, ["helpers.max_agents"]);

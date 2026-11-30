@@ -22,6 +22,136 @@
       },
       "type": "object"
     },
+    "CommandNetwork": {
+      "description": "The network of the model's commands, from none to all of it.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No network for any command (`[run] network = \"none\"` with an empty\n`network_commands`).",
+          "type": "string"
+        },
+        {
+          "const": "listed",
+          "description": "No network, except HTTPS for the commands of `network_commands`.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "HTTPS and DNS for every command (`network = \"provider\"`).",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "Not restricted (`network = \"any\"`).",
+          "type": "string"
+        }
+      ]
+    },
+    "CommandSandbox": {
+      "description": "The sandbox of the model's commands (see docs/commands.md).",
+      "properties": {
+        "confined": {
+          "description": "The kernel confines them; false: they run as the user, and each one\nasks.",
+          "type": "boolean"
+        },
+        "gaps": {
+          "default": [],
+          "description": "What does not hold on this system, in a few words each (for\nexample `.git is not protected: ...`, `commands cannot open NUL`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "git_protected": {
+          "description": "The hooks and settings of `.git` are read only for commands now.",
+          "type": "boolean"
+        },
+        "layers": {
+          "default": [],
+          "description": "What holds them, e.g. `Landlock ABI 7`, `seccomp filter`, `user\nnamespace` (Linux) or `AppContainer …`, `job object` (Windows).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mechanism": {
+          "description": "e.g. `Landlock ABI 7`, `AppContainer chook.run.…`, or why there is\nnone.",
+          "type": "string"
+        },
+        "network": {
+          "$ref": "#/$defs/CommandNetwork",
+          "description": "Their network now."
+        },
+        "network_commands": {
+          "default": [],
+          "description": "Commands that get HTTPS with the network off (`listed`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "network_live": {
+          "description": "A change of the network applies to the next command (each command\ngets its own); false: it needs a restart.",
+          "type": "boolean"
+        },
+        "network_max": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandNetwork"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The most network `sandbox/set` may give them: a project's\n`.chook/config.toml` can only tighten. None: no limit."
+        },
+        "network_max_why": {
+          "description": "Why there is a limit (the file that sets it).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network_text": {
+          "description": "The runner's words for it, e.g. `network: TCP only to ports 443,\n53`.",
+          "type": "string"
+        },
+        "protect_git": {
+          "description": "The setting `protect_git` as the session has it.",
+          "type": "boolean"
+        },
+        "protect_git_fixed": {
+          "description": "Why `protect_git` cannot be changed here (a project file sets it,\nor the system cannot protect `.git`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The time limit of a command, and the most one may ask for.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "confined",
+        "mechanism",
+        "network",
+        "network_text",
+        "network_live",
+        "protect_git",
+        "git_protected",
+        "timeout_secs",
+        "max_timeout_secs"
+      ],
+      "type": "object"
+    },
     "ContextStatus": {
       "description": "How full the model's context window is, for the status line's meter.",
       "properties": {
@@ -168,6 +298,99 @@
         }
       ]
     },
+    "SandboxFolder": {
+      "description": "A folder the sandbox opens, for the user.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/SandboxFolderKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "writable": {
+          "description": "It may be changed; else only read.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "writable",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "SandboxFolderKind": {
+      "description": "Where a folder of [`SandboxStatus::folders`] comes from.",
+      "oneOf": [
+        {
+          "const": "project",
+          "description": "A folder of the session (the project's).",
+          "type": "string"
+        },
+        {
+          "const": "extra",
+          "description": "`[sandbox] extra_read` or `extra_write`.",
+          "type": "string"
+        },
+        {
+          "const": "commands",
+          "description": "`[run] read` or `write`: for commands only.",
+          "type": "string"
+        }
+      ]
+    },
+    "SandboxStatus": {
+      "description": "What holds the session in, as it is now ([`Status::sandbox`]): chook\nitself and the model's commands, in words for the user, with what\n`sandbox/set` can change.",
+      "properties": {
+        "commands": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandSandbox"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model's commands; none when the session has none."
+        },
+        "commands_off": {
+          "description": "Why the session has no commands.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folders": {
+          "default": [],
+          "description": "The folders the file tools and commands reach, the session's first.",
+          "items": {
+            "$ref": "#/$defs/SandboxFolder"
+          },
+          "type": "array"
+        },
+        "lock": {
+          "description": "e.g. `Landlock fully enforced (ABI 7)`, or why it is off.",
+          "type": "string"
+        },
+        "locked": {
+          "description": "The kernel confines chook itself (Landlock, an AppContainer).",
+          "type": "boolean"
+        },
+        "network": {
+          "default": null,
+          "description": "chook's own network, e.g. `network: TCP only to ports 443, 53`;\nnone when it is not restricted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "locked",
+        "lock"
+      ],
+      "type": "object"
+    },
     "TaskItem": {
       "description": "One step of the model's task list (its tool `update_tasks`).",
       "properties": {
@@ -296,6 +519,55 @@
       },
       "required": [
         "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "WorkspaceUsage": {
+      "description": "The project's helper workspaces in a few numbers, for a status line\nor a sidebar: what they take, and the ones to clean up.",
+      "properties": {
+        "count": {
+          "description": "Workspaces with a folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_bytes": {
+          "description": "What their folders take, as far as measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_pending": {
+          "default": false,
+          "description": "Some sizes are still being measured.",
+          "type": "boolean"
+        },
+        "merged": {
+          "default": 0,
+          "description": "Merged workspaces whose folder is still there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale": {
+          "default": [],
+          "description": "Stale workspaces (finished, never merged, unchanged for\n`stale_days`), by display name; `workspaces/prune` with `stale`\ndeletes them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stale_days": {
+          "description": "After how many days a finished, unmerged workspace is stale.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count",
+        "disk_bytes",
+        "stale_days"
       ],
       "type": "object"
     }
@@ -430,6 +702,17 @@
     "provider": {
       "type": "string"
     },
+    "sandbox": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SandboxStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What holds the session in now, and what `sandbox/set` can change;\nnone in a chat without file tools."
+    },
     "session_cost": {
       "default": null,
       "description": "What this session's answers cost so far, when the provider says.",
@@ -467,6 +750,17 @@
         }
       ],
       "description": "The running turn so far: tokens, cost and time of its requests\ntogether, after each of them; none between turns."
+    },
+    "workspaces": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceUsage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the project's helper workspaces take on disk; none in a\nsession without helpers (or before it was looked at)."
     }
   },
   "required": [

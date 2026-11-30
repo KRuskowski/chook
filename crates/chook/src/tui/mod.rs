@@ -31,6 +31,7 @@ mod cells;
 pub mod focus;
 mod history;
 pub mod input;
+pub mod menu;
 pub mod panel;
 pub mod picker;
 pub mod status;
@@ -142,6 +143,9 @@ pub struct Hooks<'a> {
   pub status: &'a dyn Fn() -> Status,
   /// Tab completion (see `repl::complete_input`).
   pub complete: input::Complete<'a>,
+  /// The list under the box while a slash command is typed (see
+  /// `crate::slash::suggest`).
+  pub suggest: menu::Suggest<'a>,
   /// False while the text opens a `"""` block that is not closed yet.
   pub sendable: fn(&str) -> bool,
   /// Lines to print above the box (e.g. finished helpers), if any.
@@ -1141,7 +1145,13 @@ impl Tui {
           {
             Routed::Input => {
               typed = true;
-              input.key(key, &mut self.history, hooks.complete, hooks.sendable)
+              input.key(
+                key,
+                &mut self.history,
+                hooks.complete,
+                hooks.suggest,
+                hooks.sendable,
+              )
             }
             Routed::Done => Action::None,
             Routed::Hint(text) => {
@@ -1290,6 +1300,8 @@ impl Tui {
       Vec::new()
     };
     input.chips = chips.len();
+    // The list under the box follows the text (and values that arrive).
+    input.sync_menu(hooks.suggest);
     let mut view =
       view::input(&look, input, &self.history, line, to.as_deref(), &chips);
     view.lines.extend(panel);
@@ -1514,6 +1526,7 @@ impl Tui {
             key,
             &mut self.history,
             hooks.complete,
+            hooks.suggest,
             hooks.sendable,
           ) {
             Action::None => {}
@@ -1892,6 +1905,7 @@ impl Tui {
       let line = self.status_line(&look, &(hooks.status)(), hint);
       let chips = (hooks.chips)();
       input.chips = chips.len();
+      input.sync_menu(hooks.suggest);
       let mut view =
         view::input(&look, &mut input, &self.history, line, None, &chips);
       if view.lines.len() >= ui::rows() {
@@ -1906,9 +1920,13 @@ impl Tui {
         continue;
       };
       let action = match event {
-        Event::Key(key) => {
-          input.key(key, &mut self.history, hooks.complete, hooks.sendable)
-        }
+        Event::Key(key) => input.key(
+          key,
+          &mut self.history,
+          hooks.complete,
+          hooks.suggest,
+          hooks.sendable,
+        ),
         Event::Paste(text) => {
           input.paste(&text, &mut self.history);
           Action::None

@@ -22,6 +22,8 @@ mod documents;
 mod instructions;
 mod memory;
 mod rewind;
+mod sandbox;
+mod slash;
 
 pub use context::{ContextView, compacted_line, meter, short};
 pub use documents::{DocumentsView, Indexing, extent, scope_label};
@@ -30,6 +32,10 @@ pub use instructions::{
 };
 pub use memory::{MemoryEdit, MemoryMode, MemoryView, fact_ref};
 pub use rewind::{CheckpointsFor, RewindView};
+pub use sandbox::{
+  NETWORKS, SandboxRow, SandboxView, network_name, parse_network,
+};
+pub use slash::{APP_COMMANDS, Slash, SlashItem, app_action};
 
 /// What the reader threads deliver.
 #[derive(Debug, Clone, PartialEq)]
@@ -201,6 +207,23 @@ pub fn model_family(id: &str) -> String {
   }
 }
 
+/// What the user is told when a request waits for the running turn.
+fn waiting_text(method: &str) -> String {
+  let what = match method {
+    method::SESSION_NEW => "The new conversation starts",
+    method::SESSION_RESUME => "The conversation opens",
+    method::SESSION_COMPACT => "The conversation is compacted",
+    method::SESSION_REWIND => "The rewind happens",
+    method::MODEL_SET => "The model changes",
+    method::EFFORT_SET => "The effort changes",
+    method::MODE_SET => "The mode changes",
+    method::HELPERS_ORCHESTRATE => "Orchestration changes",
+    method::HELPERS_MERGE | method::WORKSPACES_MERGE => "The merge is shown",
+    other => return format!("{other} runs after this turn"),
+  };
+  format!("{what} after this turn.")
+}
+
 /// Models that make embeddings, not answers: not offered for chat.
 pub fn embedding_model(id: &str) -> bool {
   id.to_ascii_lowercase().contains("embed")
@@ -221,14 +244,16 @@ pub enum Dialog {
   Mode {
     selected: usize,
   },
-  /// Saved conversations; `None` while `session/list` is on its way.
-  /// `query` filters them by title and, with the conversation history
-  /// on, searches what was said in them (`found`).
+  /// Saved conversations; `None` while `session/list` is on its way
+  /// (`error`: why it failed). `query` filters them by title and, with
+  /// the conversation history on, searches what was said in them
+  /// (`found`).
   Sessions {
     list: Option<Vec<SessionSummary>>,
     selected: usize,
     query: String,
     found: Option<p::HistorySearchResult>,
+    error: Option<String>,
   },
   /// Ask before `helpers/drop`.
   ConfirmDrop(String),
@@ -258,6 +283,8 @@ pub enum Dialog {
   /// Going back to before a question: its files, the conversation or
   /// both (see `rewind.rs`).
   Rewind(Box<RewindView>),
+  /// What holds the session in, with its controls (see `sandbox.rs`).
+  Sandbox(Box<SandboxView>),
 }
 
 /// The session's team board, kept up to date by `board_posted`.
@@ -310,6 +337,9 @@ pub enum WorkspaceStage {
   List,
   ConfirmDrop(String),
   ConfirmPrune,
+  /// Delete the stale workspaces (finished, never merged, unchanged for
+  /// a while), their unmerged work included.
+  ConfirmPruneStale,
   /// A new short name for the workspace (the app's text field).
   Rename(String),
   /// The next message for a finished helper (the app's text field).
@@ -409,6 +439,8 @@ enum Pending {
   Checkpoints(CheckpointsFor),
   /// `session/rewind`; true for a dry run.
   Rewind(bool),
+  /// `sandbox/set`.
+  Sandbox,
   Plain,
 }
 
@@ -523,14 +555,22 @@ pub struct Model {
   pub hooks: Vec<p::HookInfo>,
   /// `custom_commands/list` was sent.
   custom_asked: bool,
+  /// Its answer came (or its error): an unknown `/name` is unknown.
+  custom_loaded: bool,
   /// The engine accepted a change of folders: the app starts it again
   /// with the restart (see docs/protocol.md#folders).
   pub restart: Option<(FolderChange, p::FoldersChanged)>,
   /// A change of folders is on its way.
   pub folders_busy: bool,
+  /// A change of the sandbox needs chook to start again: the value for
+  /// `CHOOK_RESTART`, for the app.
+  pub sandbox_restart: Option<String>,
   /// `session/new` or `session/resume` was sent: the next
   /// `session_started` replaces the transcript.
   switching: bool,
+  /// Requests the engine said wait for the running turn
+  /// (`request_waiting`), by id, with their method; until answered.
+  waiting: HashMap<i64, String>,
   /// The conversation whose history was asked for (see
   /// [`Model::check_history`]).
   history_for: Option<String>,
@@ -564,6 +604,7 @@ impl Model {
       composer_refill: None,
       restart: None,
       folders_busy: false,
+      sandbox_restart: None,
       files_refill: Vec::new(),
       last_files: Vec::new(),
       notices: Vec::new(),
@@ -582,8 +623,10 @@ impl Model {
       custom: Vec::new(),
       hooks: Vec::new(),
       custom_asked: false,
+      custom_loaded: false,
       switching: false,
       history_for: None,
+      waiting: HashMap::new(),
     };
     m.request(
       method::INITIALIZE,
@@ -632,6 +675,12 @@ impl Model {
 
   pub fn ready(&self) -> bool {
     self.phase == Phase::Ready
+  }
+
+  /// Whether a `method` request waits for the running turn (the engine
+  /// said so with `request_waiting`).
+  pub fn waits_for_turn(&self, method: &str) -> bool {
+    self.waiting.values().any(|m| m == method)
   }
 
   /// A turn of the main session is running.
@@ -737,6 +786,10 @@ impl Model {
     let Some(pending) = self.pending.remove(&id) else {
       return;
     };
+    self.waiting.remove(&id);
+    if matches!(pending, Pending::CustomCommands) {
+      self.custom_loaded = true;
+    }
     if let Some(e) = r.error {
       self.failed(pending, e.message);
       return;
@@ -795,10 +848,13 @@ impl Model {
         }
       }
       Pending::Sessions => {
-        if let (Ok(list), Some(Dialog::Sessions { list: l, .. })) =
-          (parse::<p::SessionList>(result), &mut self.dialog)
+        let list = parse::<p::SessionList>(result);
+        if let Some(Dialog::Sessions { list: l, error, .. }) = &mut self.dialog
         {
-          *l = Some(list.sessions);
+          match list {
+            Ok(list) => *l = Some(list.sessions),
+            Err(e) => *error = Some(e.to_string()),
+          }
         }
       }
       Pending::CustomCommands => {
@@ -993,6 +1049,7 @@ impl Model {
           Err(e) => self.notice(NoticeKind::Error, format!("folders: {e}")),
         }
       }
+      Pending::Sandbox => sandbox::answered(self, result),
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -1026,6 +1083,7 @@ impl Model {
         self.folders_busy = false;
         self.notice(NoticeKind::Warning, message);
       }
+      Pending::Sandbox => sandbox::failed(self, message),
       Pending::InstructionsList
       | Pending::InstructionsRead(_)
       | Pending::InstructionsWrite(..) => {
@@ -1044,6 +1102,10 @@ impl Model {
         self.switching = false;
         self.notice(NoticeKind::Error, message);
       }
+      Pending::Sessions => match &mut self.dialog {
+        Some(Dialog::Sessions { error, .. }) => *error = Some(message),
+        _ => self.notice(NoticeKind::Error, message),
+      },
       Pending::History => {
         self.main.loading_failed(&message);
         self.notice(NoticeKind::Error, message);
@@ -1086,23 +1148,6 @@ impl Model {
       Value::Null,
       Pending::CustomCommands,
     );
-  }
-
-  /// The custom commands whose name starts with what the composer holds
-  /// (`/re` lists `/review`), while the name is typed: none once a space
-  /// follows it, and none for `//`.
-  pub fn slash_matches(&self, composer: &str) -> Vec<&p::CustomCommandInfo> {
-    let Some(typed) = composer.strip_prefix('/') else {
-      return Vec::new();
-    };
-    if typed.starts_with('/') || typed.contains(char::is_whitespace) {
-      return Vec::new();
-    }
-    self
-      .custom
-      .iter()
-      .filter(|c| c.name.starts_with(typed))
-      .collect()
   }
 
   /// `/name arguments` of a custom command, when `text` is one.
@@ -1224,6 +1269,16 @@ impl Model {
         self.check_history();
       }
       Event::Notice { kind, text } => self.notice(kind, text),
+      Event::RequestWaiting {
+        id: Id::Number(id),
+        method,
+      } => {
+        // Only for a request still on its way (its answer may be in).
+        if self.pending.contains_key(&id) {
+          self.notice(NoticeKind::Note, waiting_text(&method));
+          self.waiting.insert(id, method);
+        }
+      }
       Event::UpdateAvailable {
         version,
         current,
@@ -1438,6 +1493,8 @@ impl Model {
       Event::BoardPosted { entry } => self.board.add(entry),
       // Only helper engines send it, to their orchestrator.
       Event::TeamCall { .. } => {}
+      // This window's ids are numbers.
+      Event::RequestWaiting { .. } => {}
       Event::Rewound(r) => self.rewound(&r),
       Event::McpServer(info) => self.mcp_server(info),
       other => {
@@ -1719,6 +1776,16 @@ impl Model {
     if (text.trim().is_empty() && files.is_empty()) || !self.ready() {
       return false;
     }
+    // A slash command is never sent as a message by mistake.
+    let text = match self.slash(&text) {
+      Slash::Send(text) => text,
+      // The app runs these before it gets here.
+      Slash::App(_) => return false,
+      Slash::Refuse(why) => {
+        self.refuse(why);
+        return false;
+      }
+    };
     if !files.is_empty() && self.tab != Tab::Main {
       self.notice(
         NoticeKind::Warning,
@@ -2396,6 +2463,7 @@ impl Model {
         selected: 0,
         query: String::new(),
         found: None,
+        error: None,
       });
       self.request(method::SESSION_LIST, Value::Null, Pending::Sessions);
       // Whether the history is on, so the field can say what it searches.
@@ -2674,6 +2742,28 @@ impl Model {
     true
   }
 
+  /// The stale workspaces of the list: finished, never merged, unchanged
+  /// for the project's `stale_days`.
+  pub fn stale_workspaces(&self) -> Vec<&WorkspaceInfo> {
+    let Some(list) = &self.workspaces.list else {
+      return Vec::new();
+    };
+    list
+      .workspaces
+      .iter()
+      .filter(|w| w.stale && !w.live)
+      .collect()
+  }
+
+  /// Some workspace sizes are still being measured.
+  pub fn workspaces_measuring(&self) -> bool {
+    self
+      .workspaces
+      .list
+      .as_ref()
+      .is_some_and(|l| l.disk_pending)
+  }
+
   /// Asks for the workspaces again (the sidebar lists them).
   pub fn open_workspaces(&mut self) {
     if self.ready() {
@@ -2794,6 +2884,11 @@ impl Model {
       WorkspaceStage::ConfirmPrune => self.request(
         method::WORKSPACES_PRUNE,
         Value::Null,
+        Pending::WorkspacePruned,
+      ),
+      WorkspaceStage::ConfirmPruneStale => self.request(
+        method::WORKSPACES_PRUNE,
+        json!({"stale": true}),
         Pending::WorkspacePruned,
       ),
       WorkspaceStage::Rename(name) => {
@@ -3337,6 +3432,33 @@ mod tests {
     assert_eq!(m.take_outbox()[0].params["name"], "release notes");
     m.new_session();
     assert_eq!(methods(&m.take_outbox()), ["session/new"]);
+  }
+
+  #[test]
+  fn a_failed_session_list_says_why_and_reopening_asks_again() {
+    let mut m = ready(false);
+    m.open_sessions();
+    m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 2,
+              "error": {"code": -32000, "message": "the session has ended"}})
+      .to_string(),
+    );
+    let Some(Dialog::Sessions { list, error, .. }) = &m.dialog else {
+      panic!("{:?}", m.dialog);
+    };
+    assert!(list.is_none());
+    assert_eq!(error.as_deref(), Some("the session has ended"));
+    m.dialog = None;
+    m.open_sessions();
+    assert_eq!(
+      methods(&m.take_outbox()),
+      ["session/list", "history/search"]
+    );
+    let Some(Dialog::Sessions { error, .. }) = &m.dialog else {
+      panic!();
+    };
+    assert_eq!(*error, None);
   }
 
   /// A conversation with a question and part of an answer, chook still
@@ -4246,7 +4368,8 @@ mod tests {
     let names = |c: &str| -> Vec<String> {
       m.slash_matches(c).iter().map(|c| c.name.clone()).collect()
     };
-    assert_eq!(names("/re"), ["review", "release-notes"]);
+    // The built-in ones the app runs come first, from the catalogue.
+    assert_eq!(names("/re"), ["resume", "review", "release-notes"]);
     assert_eq!(names("/rev"), ["review"]);
     assert!(names("/review src").is_empty(), "the name is typed");
     assert!(names("//re").is_empty());
@@ -4259,9 +4382,42 @@ mod tests {
       out[0].params["command"],
       json!({"name": "review", "arguments": "src/a.rs tests"})
     );
-    assert!(m.submit("/unknown thing"));
+    // An unknown command is never sent to the model.
+    assert!(!m.submit("/unknown thing"));
+    assert!(m.take_outbox().is_empty());
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("unknown command /unknown"), "{why}");
+    // A built-in one the app has no view for neither.
+    assert!(!m.submit("/compact"));
+    assert!(m.take_outbox().is_empty());
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("/compact works in the terminal chat"), "{why}");
+    // A typo is answered with the closest commands.
+    assert!(!m.submit("/usge"));
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("Did you mean /usage?"), "{why}");
+    // `//text` and a leading space send text that starts with a slash.
+    assert!(m.submit("//usage of the word"));
     let out = m.take_outbox();
-    assert!(out[0].params.get("command").is_none());
+    assert_eq!(out[0].params["text"], json!("/usage of the word"));
+    assert!(m.submit(" /usage"));
+    let out = m.take_outbox();
+    assert_eq!(out[0].params["text"], json!(" /usage"));
+  }
+
+  #[test]
+  fn slash_commands_wait_for_the_custom_list_before_refusing() {
+    let mut m = ready(false);
+    m.take_outbox();
+    assert!(!m.submit("/review a.rs"));
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), [method::CUSTOM_COMMANDS_LIST]);
+    let why = m.take_notices().pop().unwrap().1;
+    assert!(why.contains("press Enter again"), "{why}");
+    // Built-in commands are known without it.
+    assert_eq!(m.slash("/cost"), Slash::App("usage"));
+    assert_eq!(m.slash("/new"), Slash::App("new"));
+    assert_eq!(m.slash("hello"), Slash::Send("hello".into()));
   }
 
   #[test]
