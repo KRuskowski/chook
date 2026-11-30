@@ -256,10 +256,12 @@ impl Engine {
         Arc::clone(&interrupt),
       );
     }
+    let saver = store.as_ref().map(crate::store::Saver::new);
     let mut st = State {
       session,
       conv,
       store,
+      saver,
       save_warned: false,
       session_cost: None,
       budget: Budget::default(),
@@ -1562,7 +1564,7 @@ impl Engine {
     let Some(mem) = m.lock() else {
       return Ok(p::MemoryList {
         enabled: false,
-        off: m.off.clone(),
+        off: m.off_reason(),
         ..p::MemoryList::default()
       });
     };
@@ -2185,6 +2187,8 @@ struct State {
   session: Session,
   conv: Conversation,
   store: Option<Store>,
+  /// Writes the conversation in the background (see `store::Saver`).
+  saver: Option<crate::store::Saver>,
   save_warned: bool,
   /// What this session's answers cost, when the provider says.
   session_cost: Option<f64>,
@@ -2248,7 +2252,7 @@ impl State {
         intro.extend(agent.hooks.iter().flat_map(|h| h.startup_note()));
         intro.extend(
           memory
-            .and_then(|m| m.off.as_ref())
+            .and_then(|m| m.off_reason())
             .filter(|why| why.starts_with("cannot open"))
             .map(|why| format!("memory off: {why}")),
         );
@@ -2333,7 +2337,7 @@ impl State {
           Some(editor) => editor.live.shown(),
           None => m.instruction_files.clone(),
         },
-        off: m.off.clone(),
+        off: m.off_reason(),
       }),
       context: Some(self.context_status()),
       project: self
@@ -2497,6 +2501,7 @@ impl State {
       self.save();
     }
     let archive = self.open_archive();
+    self.wait_for_memory();
     let (fixed, _) = self.estimate();
     let model = self.session.model.clone();
     let summarizer = s.compact_model.clone().unwrap_or_else(|| model.clone());
@@ -2799,9 +2804,9 @@ impl State {
   }
 
   fn save(&mut self) {
-    let Some(store) = &self.store else { return };
+    let Some(saver) = &mut self.saver else { return };
     self.conv.model = self.session.model.clone();
-    let saved = store.save(&mut self.conv);
+    let saved = saver.save(&mut self.conv);
     if let Some(rec) = &self.checkpoints {
       rec.set_conversation(self.conv.id.as_deref());
     }
@@ -3056,6 +3061,7 @@ impl State {
     if let Some(agent) = &self.session.agent {
       tokio::task::block_in_place(|| agent.wait_for_mcp());
     }
+    self.wait_for_memory();
     let end = loop {
       if let Some(max) = self.max_cost
         && rounds == 0
@@ -3890,6 +3896,7 @@ impl State {
   /// Makes the saved conversation `id` (the latest without one) the
   /// current one; the current one stays saved.
   fn resume(&mut self, id: Option<String>) -> Result<SessionInfo> {
+    self.flush();
     let Some(store) = &self.store else {
       bail!("this system has no data folder for conversations");
     };
@@ -3981,6 +3988,7 @@ impl State {
   /// Deletes the saved conversation `id` with all that belongs to it;
   /// not the current one.
   fn delete_session(&mut self, id: &str) -> Result<p::SessionDeleted> {
+    self.flush();
     let Some(store) = &self.store else {
       bail!("this system has no data folder for conversations");
     };
@@ -4002,6 +4010,7 @@ impl State {
   }
 
   fn list_sessions(&self) -> Result<SessionList> {
+    self.flush();
     let Some(store) = &self.store else {
       return Ok(SessionList::default());
     };
@@ -4291,7 +4300,27 @@ impl State {
 
   /// Stops the helpers and the supervisor, and ends the memory's session
   /// (idempotent).
+  /// Waits until the memory is open: a new project's memory is opened
+  /// in the background (see `memory::session`), and the system prompt
+  /// and tools of a request need it.
+  fn wait_for_memory(&self) {
+    if let Some(m) = &self.shared.memory
+      && !m.ready()
+    {
+      tokio::task::block_in_place(|| m.wait_ready());
+    }
+  }
+
+  /// Waits until the saves handed over are on disk (before the saved
+  /// conversations are read).
+  fn flush(&self) {
+    if let Some(s) = &self.saver {
+      s.flush();
+    }
+  }
+
   fn stop(&mut self) {
+    self.flush();
     self.history_index(true);
     if let Some(h) = &self.shared.helpers {
       h.stop();

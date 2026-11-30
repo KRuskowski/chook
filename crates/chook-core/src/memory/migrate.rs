@@ -71,6 +71,14 @@ impl std::fmt::Display for Report {
 
 /// Converts `<dir>/memory.db` when it is there and the new memory is not.
 /// A read-only handle refuses a memory that still needs converting.
+/// Whether [`run`] would convert something in `dir` (an older memory, or
+/// a conversion that stopped half way).
+pub fn pending(dir: &Path) -> bool {
+  let staged = dir.join(STAGING).join(DONE).exists();
+  let has_new = dir.join("global").join(layers::LAYER_FILE).exists();
+  staged || (dir.join(DB_FILE).exists() && !has_new)
+}
+
 pub fn run(dir: &Path, read_only: bool) -> Result<Option<Report>> {
   let old = dir.join(DB_FILE);
   let staged = dir.join(STAGING).join(DONE).exists();

@@ -31,9 +31,19 @@
 //! ([`SessionMemory::start`]): the local model loads in the background,
 //! and a background thread gives every fact without a vector one,
 //! batch by batch, without holding the memory for long.
+//!
+//! Opening the memory usually writes nothing and takes milliseconds. The
+//! first session in a new project (or with a new data folder) creates
+//! layers, though, and each new layer flushes some twenty files: on a
+//! busy disk that took a minute, before the session could answer at all.
+//! The main session, which may write the whole memory folder under
+//! Landlock anyway, then opens it in the background after the lock
+//! ([`SessionMemory::start`]); whatever needs the memory first (the
+//! system prompt of the first question, `/memory`) waits for it. A helper
+//! opens its memory at once: its Landlock rules name the layer folders.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -44,6 +54,7 @@ use super::engine::{DIR_ENV, MAIN_AGENT, Memory, dir};
 use super::instructions::{self, Trust};
 use super::project::{canonical, origin_url};
 use super::reminders::{self, Event, Fired};
+use super::store::VectorModel;
 use super::tools;
 use super::types::{Context, MemoryAccess, ProjectRef, WorkspaceRef};
 use crate::settings::{Embeddings, MemorySettings};
@@ -63,9 +74,8 @@ const FILL_BATCH: usize = 64;
 
 /// The memory of a session; see the module docs.
 pub struct SessionMemory {
-  /// The database handle; `None` when the memory is off or could not be
-  /// opened.
-  memory: Option<Arc<Mutex<Memory>>>,
+  /// The database handle, opened at once or in the background.
+  memory: Arc<Lazy>,
   /// The memory folder, when the memory is open: out of the file tools'
   /// reach, and (for the main session) writable under Landlock.
   pub dir: Option<PathBuf>,
@@ -79,9 +89,6 @@ pub struct SessionMemory {
   /// The instruction files as shown to the user (`CHOOK.md`,
   /// `~/.config/chook/CHOOK.md`).
   pub instruction_files: Vec<String>,
-  /// The `## Memory index` part of the system prompt, as of the start
-  /// (or the last [`SessionMemory::refresh`]).
-  index: Mutex<String>,
   pub budget: usize,
   /// The session's project.
   pub project: Option<ProjectRef>,
@@ -91,14 +98,8 @@ pub struct SessionMemory {
   pub off: Option<String>,
   /// The agent's name (`main`, or the helper's).
   pub agent: String,
-  /// What converting an older memory did, said once in [`note`].
-  ///
-  /// [`note`]: SessionMemory::note
-  pub migrated: Option<String>,
   /// Which embeddings the settings ask for.
   embeddings: Embeddings,
-  /// The model for meaning search, once set.
-  embedder: Mutex<Option<Arc<dyn Embedder>>>,
   /// Wakes the thread that fills in missing vectors.
   wake: Arc<(Mutex<bool>, Condvar)>,
   /// Reminders that came up in this session already.
@@ -108,25 +109,119 @@ pub struct SessionMemory {
   fetching: Mutex<bool>,
 }
 
+/// What opening the memory needs, kept until it is opened.
+struct Plan {
+  folder: PathBuf,
+  ctx: Context,
+  access: MemoryAccess,
+  source: String,
+  vectors: Option<VectorModel>,
+}
+
+/// The memory of a session: opened once, at once or later by whoever
+/// needs it first (see the module docs).
+#[derive(Default)]
+struct Lazy {
+  /// Set once: the handle, or `None` when the memory is off or could
+  /// not be opened.
+  cell: OnceLock<Option<Arc<Mutex<Memory>>>>,
+  /// The opening still to do.
+  plan: Mutex<Option<Plan>>,
+  /// Why the opening failed.
+  failed: Mutex<Option<String>>,
+  /// The `## Memory index` part of the system prompt, as of the opening
+  /// (or the last [`SessionMemory::refresh`]).
+  index: Mutex<String>,
+  /// What converting an older memory did, said once in [`note`].
+  ///
+  /// [`note`]: SessionMemory::note
+  migrated: Mutex<Option<String>>,
+  /// The model for meaning search, once set.
+  embedder: Mutex<Option<Arc<dyn Embedder>>>,
+  budget: usize,
+}
+
+impl Lazy {
+  fn off() -> Lazy {
+    let lazy = Lazy::default();
+    let _ = lazy.cell.set(None);
+    lazy
+  }
+
+  /// The handle, opening it first when that is still to do (another
+  /// thread that opens it meanwhile is waited for).
+  fn get(&self) -> Option<&Arc<Mutex<Memory>>> {
+    let mut opened = false;
+    let memory = self.cell.get_or_init(|| {
+      opened = true;
+      self.open()
+    });
+    if opened && let Some(m) = memory {
+      // A model set while it was being opened.
+      let embedder = lock(&self.embedder).clone();
+      if embedder.is_some() {
+        lock(m).set_embedder(embedder);
+      }
+    }
+    memory.as_ref()
+  }
+
+  /// Opened (or failed) already: never waits.
+  fn ready(&self) -> bool {
+    self.cell.get().is_some()
+  }
+
+  /// Not off, and not failed so far.
+  fn is_on(&self) -> bool {
+    match self.cell.get() {
+      Some(m) => m.is_some(),
+      None => lock(&self.failed).is_none(),
+    }
+  }
+
+  fn open(&self) -> Option<Arc<Mutex<Memory>>> {
+    let plan = lock(&self.plan).take()?;
+    match Memory::open_with(
+      &plan.folder,
+      &plan.ctx,
+      plan.access,
+      &plan.source,
+      plan.vectors,
+    ) {
+      Ok(memory) => {
+        *lock(&self.index) = tools::index_section(&memory, self.budget);
+        *lock(&self.migrated) = memory.migrated().map(|r| r.to_string());
+        Some(Arc::new(Mutex::new(memory)))
+      }
+      Err(e) => {
+        *lock(&self.failed) = Some(format!("cannot open the memory: {e:#}"));
+        None
+      }
+    }
+  }
+}
+
+/// `m` locked, also after a thread panicked with it.
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+  m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl SessionMemory {
   /// A session without memory or instructions.
   pub fn none(why: &str) -> SessionMemory {
     SessionMemory {
-      memory: None,
+      memory: Arc::new(Lazy::off()),
       dir: None,
       instructions: String::new(),
       instruction_files: Vec::new(),
-      index: Mutex::new(String::new()),
       budget: 0,
       project: None,
       workspace: None,
       off: Some(why.to_string()),
       agent: String::new(),
-      migrated: None,
       write_dirs: Vec::new(),
       read_dirs: Vec::new(),
       embeddings: Embeddings::Off,
-      embedder: Mutex::new(None),
       wake: Arc::new((Mutex::new(false), Condvar::new())),
       fired: Fired::default(),
       fetching: Mutex::new(false),
@@ -199,20 +294,36 @@ impl SessionMemory {
       // A provider's vector length is known once it answered.
       _ => None,
     };
-    match Memory::open_with(&folder, &ctx, access, &source, vectors) {
-      Ok(memory) => {
-        *out.index.get_mut().unwrap_or_else(|e| e.into_inner()) =
-          tools::index_section(&memory, out.budget);
-        out.migrated = memory.migrated().map(|r| r.to_string());
-        let (write, read) = memory.layer_dirs();
-        out.write_dirs = write;
-        out.read_dirs = read;
-        out.read_dirs.push(embed::models_dir(&folder));
-        out.memory = Some(Arc::new(Mutex::new(memory)));
-        out.dir = Some(canonical(&folder));
-        out.off = None;
-      }
-      Err(e) => out.off = Some(format!("cannot open the memory: {e:#}")),
+    let plan = Plan {
+      folder: folder.clone(),
+      ctx: ctx.clone(),
+      access,
+      source,
+      vectors,
+    };
+    let lazy = Lazy {
+      plan: Mutex::new(Some(plan)),
+      budget: out.budget,
+      ..Lazy::default()
+    };
+    // Layers to create (see the module docs): later, unless a helper,
+    // whose Landlock rules need the layer folders now.
+    let later = !helper
+      && !Memory::opens_without_writing(&folder, &ctx)
+      && super::layers::create_private_dir(&folder).is_ok();
+    out.memory = Arc::new(lazy);
+    if later {
+      out.dir = Some(canonical(&folder));
+      out.off = None;
+    } else if let Some(memory) = out.memory.get() {
+      let (write, read) = lock(memory).layer_dirs();
+      out.write_dirs = write;
+      out.read_dirs = read;
+      out.read_dirs.push(embed::models_dir(&folder));
+      out.dir = Some(canonical(&folder));
+      out.off = None;
+    } else {
+      out.off = lock(&out.memory.failed).clone();
     }
     out.project = ctx.project.or_else(|| {
       ctx
@@ -224,9 +335,24 @@ impl SessionMemory {
     out
   }
 
-  /// True when the remembered facts are there to read and save.
+  /// True when the remembered facts are there to read and save (or
+  /// still being opened).
   pub fn is_on(&self) -> bool {
-    self.memory.is_some()
+    self.memory.is_on()
+  }
+
+  /// Why the memory is off: a setting, or an error opening it.
+  pub fn off_reason(&self) -> Option<String> {
+    self
+      .off
+      .clone()
+      .or_else(|| lock(&self.memory.failed).clone())
+  }
+
+  /// The memory is open (or failed to open): nothing that needs it
+  /// waits.
+  pub fn ready(&self) -> bool {
+    self.memory.ready()
   }
 
   /// Starts meaning search, after the Landlock lock (the threads it
@@ -250,9 +376,21 @@ impl SessionMemory {
     fetch: embed::Fetch,
     provider: Option<Arc<dyn Embedder>>,
   ) {
-    let (Some(memory), Some(dir)) = (&self.memory, &self.dir) else {
+    if !self.is_on() {
+      return;
+    }
+    let Some(dir) = &self.dir else {
       return;
     };
+    if !self.memory.ready() {
+      // Opened in the background, after the lock like every thread.
+      let lazy = Arc::clone(&self.memory);
+      let _ = std::thread::Builder::new()
+        .name("chook-memory".into())
+        .spawn(move || {
+          lazy.get();
+        });
+    }
     let embedder: Arc<dyn Embedder> = match (&self.embeddings, provider) {
       (Embeddings::Off, _) => return,
       (Embeddings::Provider { .. }, Some(p)) => p,
@@ -272,30 +410,31 @@ impl SessionMemory {
       }
     };
     self.set_embedder(Arc::clone(&embedder));
-    let memory = Arc::clone(memory);
+    let lazy = Arc::clone(&self.memory);
     let wake = Arc::clone(&self.wake);
     let _ = std::thread::Builder::new()
       .name("chook-vectors".into())
-      .spawn(move || fill_forever(&memory, &*embedder, &wake));
+      .spawn(move || {
+        if let Some(memory) = lazy.get() {
+          fill_forever(memory, &*embedder, &wake);
+        }
+      });
     self.vectors_changed();
   }
 
   /// Uses `embedder` for meaning search from now on.
   pub fn set_embedder(&self, embedder: Arc<dyn Embedder>) {
-    if let Some(mut m) = self.lock() {
-      m.set_embedder(Some(Arc::clone(&embedder)));
+    *lock(&self.memory.embedder) = Some(Arc::clone(&embedder));
+    // Still being opened: the opening sets it.
+    if let Some(Some(m)) = self.memory.cell.get() {
+      lock(m).set_embedder(Some(embedder));
     }
-    *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedder);
   }
 
   /// The model for meaning search, once set (for other stores of the
   /// session that search by meaning too, such as the team board).
   pub fn embedder(&self) -> Option<Arc<dyn Embedder>> {
-    self
-      .embedder
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .clone()
+    lock(&self.memory.embedder).clone()
   }
 
   /// The local embedding model, when meaning search uses it: the
@@ -310,10 +449,7 @@ impl SessionMemory {
 
   /// Embedding usage since the last call (provider embeddings only).
   pub fn take_embedding_usage(&self) -> embed::Usage {
-    self
-      .embedder
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
+    lock(&self.memory.embedder)
       .as_ref()
       .map(|e| e.take_usage())
       .unwrap_or_default()
@@ -323,10 +459,7 @@ impl SessionMemory {
   /// `provider`, `off`), whether the model answers now, and a note for
   /// people when it does not.
   pub fn meaning(&self) -> (&'static str, bool, Option<String>) {
-    let ready = self
-      .embedder
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
+    let ready = lock(&self.memory.embedder)
       .as_ref()
       .is_some_and(|e| e.ready());
     match &self.embeddings {
@@ -364,10 +497,23 @@ impl SessionMemory {
 
   /// The database, locked; `None` when the memory is off.
   pub fn lock(&self) -> Option<MutexGuard<'_, Memory>> {
-    self
-      .memory
-      .as_ref()
-      .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+    self.memory.get().map(|m| lock(m))
+  }
+
+  /// [`SessionMemory::lock`] once the memory is open; `None` while it is
+  /// still being opened, instead of waiting (see the module docs).
+  fn lock_if_ready(&self) -> Option<MutexGuard<'_, Memory>> {
+    if self.memory.ready() {
+      self.lock()
+    } else {
+      None
+    }
+  }
+
+  /// Waits until the memory is open (or failed to open): a turn does
+  /// before it sends anything, so its system prompt and tools have it.
+  pub fn wait_ready(&self) {
+    self.memory.get();
   }
 
   /// Like [`SessionMemory::lock`], with an error that says why there is
@@ -377,17 +523,17 @@ impl SessionMemory {
       anyhow::anyhow!(
         "the memory is off{}",
         self
-          .off
-          .as_deref()
+          .off_reason()
           .map(|w| format!(" ({w})"))
           .unwrap_or_default()
       )
     })
   }
 
-  /// What the handle may do.
+  /// What the handle may do; `None` while it is still being opened (see
+  /// [`SessionMemory::prompt`]).
   pub fn access(&self) -> Option<MemoryAccess> {
-    self.lock().map(|m| m.access())
+    self.lock_if_ready().map(|m| m.access())
   }
 
   /// The instruction files for the system prompt (empty without any).
@@ -398,9 +544,11 @@ impl SessionMemory {
   /// The memory part of the system prompt: how to use the memory, then
   /// the index. `write` is false when the session may not change the
   /// memory now (plan mode, a `memory:write` deny rule). Empty when the
-  /// memory is off.
+  /// memory is off. While the memory is still being opened, empty: the
+  /// status's estimate of the context does not wait for it, and a turn
+  /// waits ([`SessionMemory::wait_ready`]) before it asks for the prompt.
   pub fn prompt(&self, write: bool) -> String {
-    let Some(m) = self.lock() else {
+    let Some(m) = self.lock_if_ready() else {
       return String::new();
     };
     let access = if write {
@@ -409,13 +557,14 @@ impl SessionMemory {
       MemoryAccess::read_only()
     };
     let mut text = tools::guidance(&access, m.readable_regions());
-    text.push_str(&self.index.lock().unwrap_or_else(|e| e.into_inner()));
+    text.push_str(&lock(&self.memory.index));
     text
   }
 
-  /// The tool definitions; the write tools only with `write`.
+  /// The tool definitions; the write tools only with `write`. None while
+  /// the memory is still being opened (see [`SessionMemory::prompt`]).
   pub fn definitions(&self, write: bool) -> Vec<Value> {
-    let Some(m) = self.lock() else {
+    let Some(m) = self.lock_if_ready() else {
       return Vec::new();
     };
     if write {
@@ -443,16 +592,13 @@ impl SessionMemory {
   pub fn refresh(&self) {
     if let Some(m) = self.lock() {
       let index = tools::index_section(&m, self.budget);
-      *self.index.lock().unwrap_or_else(|e| e.into_inner()) = index;
+      *lock(&self.memory.index) = index;
     }
   }
 
   /// How many facts the index in the system prompt lists.
   pub fn facts_loaded(&self) -> usize {
-    self
-      .index
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
+    lock(&self.memory.index)
       .lines()
       .filter(|l| l.starts_with("- ["))
       .count()
@@ -462,8 +608,8 @@ impl SessionMemory {
   /// CHOOK.md`. `None` when there is nothing worth a line.
   pub fn note(&self) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(m) = &self.migrated {
-      parts.push(m.clone());
+    if let Some(m) = lock(&self.memory.migrated).clone() {
+      parts.push(m);
     }
     if self.is_on() {
       let n = self.facts_loaded();
@@ -473,7 +619,7 @@ impl SessionMemory {
           if n == 1 { "" } else { "s" }
         ));
       }
-    } else if let Some(why) = &self.off
+    } else if let Some(why) = self.off_reason()
       && why.starts_with("cannot open")
     {
       parts.push(format!("memory off: {why}"));
@@ -786,6 +932,36 @@ mod tests {
     assert!(m.prompt(true).is_empty() && m.definitions(true).is_empty());
     assert_eq!(m.off.as_deref(), Some("--no-memory"));
     assert_eq!(m.note(), None);
+  }
+
+  #[test]
+  fn a_memory_that_needs_new_layers_opens_when_first_needed() {
+    // Creating a layer flushes some twenty files; on a busy disk the
+    // first session of a project waited a minute before it could
+    // answer. Now nothing is created before the session is up.
+    let tmp = tempfile::tempdir().unwrap();
+    let base = canonical(tmp.path());
+    let root = base.join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let data = base.join("data");
+    let open =
+      || SessionMemory::open_in(&settings(), Some(&base), &root, &root, &data);
+    let global = data.join("memory").join("global").join("layer.json");
+    let m = open();
+    assert!(m.is_on() && !m.ready(), "{:?}", m.off_reason());
+    assert!(!global.exists(), "no layer created yet");
+    // Landlock is given the folder all the same.
+    assert_eq!(m.dir.as_deref(), Some(data.join("memory").as_path()));
+    assert!(data.join("memory").is_dir());
+    // Opened in the background after the lock; what needs it waits.
+    m.start_with(embed::Fetch::Never, None);
+    assert!(m.lock().is_some());
+    assert!(m.ready() && global.exists());
+    drop(m);
+    // Next time everything is there: opened at once, as before.
+    let m = open();
+    assert!(m.ready());
+    assert!(m.lock().is_some());
   }
 
   #[test]
