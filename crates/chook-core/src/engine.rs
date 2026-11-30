@@ -3400,6 +3400,17 @@ impl State {
 
   /// Stores the status for [`Engine::status`] and reports a change.
   fn publish_status(&self) {
+    if let Some(status) = self.store_status() {
+      self
+        .shared
+        .sink
+        .emit(Event::StatusChanged(Box::new(status)));
+    }
+  }
+
+  /// Stores the status for [`Engine::status`]; the new one when that
+  /// changed it, to be reported.
+  fn store_status(&self) -> Option<Status> {
     self.shared.native_pdf.store(
       self.session.provider.protocol == config::Protocol::Anthropic,
       Ordering::SeqCst,
@@ -3420,12 +3431,7 @@ impl State {
       *stored = status.clone();
       changed
     };
-    if changed {
-      self
-        .shared
-        .sink
-        .emit(Event::StatusChanged(Box::new(status)));
-    }
+    changed.then_some(status)
   }
 
   /// What the session's own requests cost so far.
@@ -3593,8 +3599,17 @@ impl State {
     self.shared.busy.store(false, Ordering::SeqCst);
     self.shared.turns.fetch_sub(1, Ordering::SeqCst);
     self.turn = None;
+    // A `status` asked on `turn_finished` sees the turn's end (the
+    // conversation's id, the last answer's usage); the change is
+    // reported after it.
+    let status = self.store_status();
     self.shared.sink.emit(Event::TurnFinished(summary));
-    self.publish_status();
+    if let Some(status) = status {
+      self
+        .shared
+        .sink
+        .emit(Event::StatusChanged(Box::new(status)));
+    }
   }
 
   /// The job behind each queued message: once the turn it waited for is

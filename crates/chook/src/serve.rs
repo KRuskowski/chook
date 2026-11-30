@@ -309,8 +309,52 @@ fn line(msg: &impl Serialize) -> Out {
   Out::Line(serde_json::to_string(msg).unwrap_or_default())
 }
 
-/// Writes everything, in order, one message per line. Events wait in the
-/// channel until the `initialize` answer is out.
+/// The session's events on their way to the writer. They are held back
+/// until the `initialize` answer is out, then go straight to the writer
+/// as they happen: an answer sent after an event is written after it
+/// (that of a command that waited for the turn after `turn_finished`,
+/// see docs/protocol.md, "During a turn").
+struct Events {
+  out: mpsc::UnboundedSender<Out>,
+  /// The events before the `initialize` answer; None once it is out.
+  held: std::sync::Mutex<Option<Vec<Out>>>,
+}
+
+impl Events {
+  fn new(out: mpsc::UnboundedSender<Out>) -> Events {
+    Events {
+      out,
+      held: std::sync::Mutex::new(Some(Vec::new())),
+    }
+  }
+
+  fn send(&self, event: &Event) {
+    if let Event::TurnFinished(s) = event
+      && let Some(e) = &s.error
+    {
+      eprintln!("error: {e}");
+    }
+    let text = line(&Notification::event(event));
+    // Under the lock, so that the held ones go first.
+    let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+    match held.as_mut() {
+      Some(waiting) => waiting.push(text),
+      None => {
+        let _ = self.out.send(text);
+      }
+    }
+  }
+
+  /// Sends what was held back; later events go out at once.
+  fn release(&self) {
+    let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+    for text in held.take().unwrap_or_default() {
+      let _ = self.out.send(text);
+    }
+  }
+}
+
+/// Writes everything, in order, one message per line.
 fn writer(mut rx: mpsc::UnboundedReceiver<Out>) -> std::thread::JoinHandle<()> {
   std::thread::spawn(move || {
     let stdout = std::io::stdout();
@@ -394,11 +438,12 @@ async fn serve(
     return Ok(ExitCode::FAILURE);
   }
 
-  // Events are queued behind the initialize answer.
-  let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
-  let sink: Sink = std::sync::Arc::new(move |event| {
-    let _ = event_tx.send(event);
-  });
+  // Events are held behind the initialize answer.
+  let events = std::sync::Arc::new(Events::new(out_tx.clone()));
+  let sink: Sink = {
+    let events = std::sync::Arc::clone(&events);
+    std::sync::Arc::new(move |event| events.send(&event))
+  };
   let (engine, task) = match Engine::start(session, opening, sink) {
     Ok(started) => started,
     Err(e) => {
@@ -451,19 +496,7 @@ async fn serve(
   if let Some(check) = update {
     chook_core::updates::spawn(check, engine.sink());
   }
-  let forward = {
-    let out_tx = out_tx.clone();
-    tokio::spawn(async move {
-      while let Some(event) = event_rx.recv().await {
-        if let Event::TurnFinished(s) = &event
-          && let Some(e) = &s.error
-        {
-          eprintln!("error: {e}");
-        }
-        let _ = out_tx.send(line(&Notification::event(&event)));
-      }
-    })
-  };
+  events.release();
 
   loop {
     let text = match lines.next_line().await {
@@ -524,7 +557,6 @@ async fn serve(
   let _ = engine.shutdown().await;
   drop(engine);
   let _ = task.await;
-  let _ = tokio::time::timeout(Duration::from_secs(2), forward).await;
   let _ = out_tx.send(Out::Close);
   let _ = tokio::task::spawn_blocking(move || writer.join()).await;
   Ok(ExitCode::SUCCESS)

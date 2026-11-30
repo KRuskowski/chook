@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- For programs that drive chook and the desktop app: a request that waits until chook has finished its answer (such as changing the model or the effort meanwhile) is now always answered after the notice that the answer is finished, as the protocol promises. Before, the reply could now and then overtake that notice. Asking for the status right when an answer has finished now also shows the conversation as saved; before, it could still show it as not saved yet for a moment.
+
 - gpt-oss no longer answers with strange text like `<|start|>assistant<|channel|>commentary to=functions.search<|message|>{...}<|call|>`. That was the model's way of asking chook to search or read a file, which the server sometimes failed to pass on properly. chook now recognizes it, does what the model asked for and never shows that text. chook also gives gpt-oss its own earlier reasoning back while it works through a task, so it keeps its plan from one step to the next instead of starting over.
 - The same for Llama models: when Llama writes a request like `search(path="include", pattern="VERSION")` as text instead of making it, chook now carries it out. Text that only mentions such a request in a sentence stays as it is. Llama sometimes also makes up what the search or file would show before chook has even looked; that invented part is no longer shown.
 - When such a written request asks for something that does not exist, or uses the wrong names for its details, chook does not guess: it tells the model what is wrong and what it may use, so the model can ask again correctly, and shows you a short warning.
