@@ -12,7 +12,9 @@
 //!   message afterwards;
 //! - when chook ends, also when its chat is killed, the terminal is as
 //!   before (no alternate screen, no mouse reports, line editing on),
-//!   with a line that says how to go on with the conversation.
+//!   with a line that says how to go on with the conversation;
+//! - a helper picked in the Agents tab while the main agent works is
+//!   watched at once, not after the turn.
 //!
 //! Skipped (with a note) where tmux is not installed.
 
@@ -22,6 +24,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -552,4 +556,197 @@ fn the_terminal_is_put_back_when_the_inline_chat_is_killed() {
 #[test]
 fn the_terminal_is_put_back_when_the_full_screens_chat_is_killed() {
   killed("killfull", "");
+}
+
+/// A provider for a session with one helper: the main agent starts the
+/// helper `docs` and waits for it; the helper's first request is held
+/// until `release` is set, so the main agent's turn lasts as long as the
+/// test wants.
+fn helper_provider(release: Arc<AtomicBool>) -> String {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      let release = Arc::clone(&release);
+      thread::spawn(move || answer_helper_session(stream, &release));
+    }
+  });
+  url
+}
+
+fn answer_helper_session(mut stream: TcpStream, release: &AtomicBool) {
+  let mut reader = BufReader::new(stream.try_clone().unwrap());
+  let mut first = String::new();
+  if reader.read_line(&mut first).is_err() {
+    return;
+  }
+  let mut len = 0;
+  loop {
+    let mut h = String::new();
+    if reader.read_line(&mut h).unwrap_or(0) == 0 {
+      return;
+    }
+    let h = h.trim_end();
+    if h.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = h.split_once(':')
+      && k.eq_ignore_ascii_case("content-length")
+    {
+      len = v.trim().parse().unwrap_or(0);
+    }
+  }
+  let mut body = vec![0; len];
+  if reader.read_exact(&mut body).is_err() {
+    return;
+  }
+  if first.starts_with("GET") {
+    let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
+    let _ = write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    );
+    return;
+  }
+  let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+  let tools: Vec<&str> = req["tools"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|t| t["function"]["name"].as_str())
+    .collect();
+  let results = req["messages"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter(|m| m["role"] == "tool")
+    .count();
+  let delta = if !tools.contains(&"spawn_agent") {
+    // The helper: at work until the test lets it finish.
+    let deadline = Instant::now() + LIMIT;
+    while !release.load(Ordering::SeqCst) && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(50));
+    }
+    json!({"content": "Helper done."})
+  } else {
+    let call = |name: &str, args: serde_json::Value| {
+      json!({"tool_calls": [{"index": 0, "id": format!("call_{name}"),
+        "function": {"name": name, "arguments": args.to_string()}}]})
+    };
+    match results {
+      0 => call(
+        "spawn_agent",
+        json!({"task": "Write the docs.", "short_name": "docs"}),
+      ),
+      1 => call("wait_agents", json!({"names": ["docs"]})),
+      _ => json!({"content": "All done."}),
+    }
+  };
+  let _ = write!(
+    stream,
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+     Connection: close\r\n\r\n"
+  );
+  let chunk = json!({"choices": [{"index": 0, "delta": delta}]});
+  let _ = write!(
+    stream,
+    "data: {chunk}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\
+     \"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
+  );
+}
+
+#[test]
+fn a_helper_picked_in_the_agents_tab_is_watched_while_the_lead_works() {
+  if !tmux_available() {
+    eprintln!("tmux is not installed; the terminal test is skipped");
+    return;
+  }
+  let home = scratch("watch");
+  let project = home.join("project");
+  // Helpers need a git repository with a commit.
+  std::fs::write(project.join("README.md"), "# demo\n").unwrap();
+  for args in [
+    &["init", "-q"][..],
+    &["add", "-A"],
+    &[
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-q",
+      "-m",
+      "start",
+    ],
+  ] {
+    let ok = Command::new("git")
+      .args(args)
+      .current_dir(&project)
+      .env("GIT_CONFIG_NOSYSTEM", "1")
+      .env("GIT_CONFIG_GLOBAL", "/dev/null")
+      .status()
+      .is_ok_and(|s| s.success());
+    assert!(ok, "git {args:?}");
+  }
+  let release = Arc::new(AtomicBool::new(false));
+  let url = helper_provider(Arc::clone(&release));
+  let tmux = Tmux {
+    socket: format!("chook-watch-test-{}", std::process::id()),
+  };
+  let cmd = shell_command_with(&home, &url, "--allow spawn");
+  let dir = project.display().to_string();
+  tmux.run(&[
+    "new-session",
+    "-d",
+    "-s",
+    "chat",
+    "-x",
+    "100",
+    "-y",
+    "30",
+    "-c",
+    &dir,
+    "sh",
+    "-c",
+    &cmd,
+  ]);
+  tmux.wait("the chat's box", |s| shows(s, "Ask anything"));
+  tmux.type_text("write the docs with a helper");
+  tmux.keys(&["Enter"]);
+  // Alt+2: the Agents tab lists the helper, which is still at work.
+  tmux.wait("the helper", |s| shows(s, "started helper"));
+  tmux.keys(&["M-2"]);
+  tmux.wait("the helper in the Agents tab", |s| {
+    shows(s, "Helper agents · 1") && shows(s, "docs")
+  });
+  // Enter watches it, while the main agent still waits for it.
+  tmux.keys(&["Enter"]);
+  let deadline = Instant::now() + Duration::from_secs(20);
+  loop {
+    let screen = tmux.screen();
+    if shows(&screen, "Message docs") {
+      break;
+    }
+    assert!(
+      Instant::now() < deadline,
+      "the helper's view did not open while the main agent worked:\n{}",
+      screen.join("\n")
+    );
+    thread::sleep(Duration::from_millis(100));
+  }
+  assert!(!shows(&tmux.screen(), "All done."));
+  // The helper finishes; Esc goes back to the main agent's answer.
+  release.store(true, Ordering::SeqCst);
+  tmux.wait("the helper's answer", |s| shows(s, "Helper done."));
+  tmux.keys(&["Escape"]);
+  tmux.wait("the main agent's answer", |s| shows(s, "All done."));
+  tmux.send(b"\x04");
+  let text = tmux.ended();
+  assert!(text.contains("ENDED 0"), "{text}");
+  drop(tmux);
+  let _ = std::fs::remove_dir_all(&home);
 }
