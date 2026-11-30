@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use chook_gui::app::App;
 use chook_gui::model::{Dialog, Incoming, Tab};
+use gloomy_core::input::{Key, Modifiers};
 use gloomy_core::{HeadlessConfig, HeadlessRenderer, Vec2};
 use gloomy_driver::diff::{DiffConfig, compare_images};
 use serde_json::{Value, json};
@@ -2369,4 +2370,96 @@ fn a_start_that_failed() {
     Incoming::Closed("chook serve ended: exit status: 1".into()),
   ]);
   check("start-failed", &mut app);
+}
+
+/// A project's CHOOK.md as people write them: a comment for the people
+/// who edit it, headings, a nested list, task boxes, a link, a quote, and
+/// code blocks.
+const PROJECT_INSTRUCTIONS: &str = concat!(
+  "# calc\n",
+  "\n",
+  "<!-- chook reads this file at the start of every session in this\n",
+  "     project. Keep it short: every line costs tokens. -->\n",
+  "\n",
+  "A small calculator library with a command line front end. Answer in \
+   English, keep it short, and say what you changed and why, without a \
+   summary at the end.\n",
+  "\n",
+  "## Build and test\n",
+  "\n",
+  "```sh\n",
+  "cargo build --release\n",
+  "cargo test --workspace   # all 42 tests, about 3 s\n",
+  "```\n",
+  "\n",
+  "## Style\n",
+  "\n",
+  "- 2-space indents, 80 columns, see [the style guide](https://google.\
+   github.io/styleguide/).\n",
+  "  - Comments above the code, never at the end of a line.\n",
+  "  - No `unwrap()` outside tests; `anyhow` in *src/main.rs*.\n",
+  "- [x] Keep `CHANGELOG.md` up to date (plain language).\n",
+  "- [ ] Ask before adding a dependency.\n",
+  "\n",
+  "> **Never** edit files in `generated/`: run `make gen` instead.\n",
+  "\n",
+  "```rust\n",
+  "/// Adds two numbers.\n",
+  "pub fn add(a: i64, b: i64) -> i64 {\n",
+  "    a + b\n",
+  "}\n",
+  "```\n",
+);
+
+/// Sends `key` with `mods` to the focused field.
+fn press(app: &mut App, key: gloomy_core::input::Key, mods: Modifiers) {
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  app.input(&gloomy_core::input::InputEvent::key(key, mods), &mut clip);
+}
+
+/// The Instructions panel's editor on a realistic CHOOK.md: Fira Code,
+/// Markdown colours (the code blocks in their language), line numbers,
+/// the line with the caret, indent guides of the nested list.
+#[test]
+fn an_instructions_file_in_the_editor() {
+  let mut app = instructions("CHOOK.md", PROJECT_INSTRUCTIONS);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // The caret in the long paragraph (line 6, six rows down: the
+  // comment above wraps), whose rows are all marked.
+  press(&mut app, Key::Home, Modifiers::CTRL);
+  for _ in 0..6 {
+    press(&mut app, Key::Down, Modifiers::NONE);
+  }
+  press(&mut app, Key::End, Modifiers::NONE);
+  check("instructions-editor", &mut app);
+}
+
+/// Ctrl+G with long lines not wrapped (the Wrap switch off): they run
+/// on and the field scrolls sideways; the line numbers stay.
+#[test]
+fn the_larger_editor_without_wrapping() {
+  let mut app = session(true);
+  app.composer = PROJECT_INSTRUCTIONS.to_string();
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  assert!(app.click("editor:open"));
+  assert!(app.click("editor-opt:wrap"));
+  assert!(!app.settings.editor_wrap);
+  assert!(app.settings_changed);
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  // To the end of the long line 6 and back: the field scrolls along.
+  press(&mut app, Key::Home, Modifiers::CTRL);
+  for _ in 0..5 {
+    press(&mut app, Key::Down, Modifiers::NONE);
+  }
+  press(&mut app, Key::End, Modifiers::NONE);
+  let scrolled = |app: &App| {
+    app
+      .interaction
+      .text_edit("message-editor")
+      .map_or(0.0, |s| s.scroll_x)
+  };
+  assert!(scrolled(&app) > 100.0, "{}", scrolled(&app));
+  press(&mut app, Key::Home, Modifiers::NONE);
+  assert_eq!(scrolled(&app), 0.0);
+  check("editor-long-lines", &mut app);
 }

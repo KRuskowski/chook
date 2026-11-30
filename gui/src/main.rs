@@ -435,12 +435,18 @@ fn run(args: Args) -> anyhow::Result<()> {
     })
     .on_scroll(move |_, delta, _| {
       let mut st = s7.borrow_mut();
-      let dy = match delta {
-        MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
-        MouseScrollDelta::PixelDelta(p) => -p.y as f32,
+      let (dx, dy) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
+        MouseScrollDelta::PixelDelta(p) => (-p.x as f32, -p.y as f32),
+      };
+      // Shift turns the wheel sideways (an editor with long lines).
+      let (dx, dy) = if st.mods.shift_key() && dx == 0.0 {
+        (dy, 0.0)
+      } else {
+        (dx, dy)
       };
       let pos = st.app.interaction.mouse_pos;
-      st.app.scroll(pos, dy);
+      st.app.scroll_by(pos, Vec2::new(dx, dy));
     })
     .run()
     .map_err(|e| {

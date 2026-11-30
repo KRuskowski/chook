@@ -1,9 +1,9 @@
 //! The Instructions panel beside the transcript: the user's standing
 //! instructions (`CHOOK.md`) for every session, the project's and the
 //! folders', and the files of other AI tools chook reads too
-//! (`AGENTS.md`, `CLAUDE.md`, ...), each in a monospace text field with a
-//! Markdown preview,
-//! saved with Ctrl+S. A save over a change made elsewhere is refused by
+//! (`AGENTS.md`, `CLAUDE.md`, ...), each in a Markdown editor (Fira
+//! Code, Markdown colours, line numbers) with a Markdown preview, saved
+//! with Ctrl+S. A save over a change made elsewhere is refused by
 //! chook; the panel then offers to reload the other version or to
 //! overwrite it.
 
@@ -220,6 +220,8 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
   if view.conflict.is_some() {
     room -= 112.0;
   }
+  // (The row of switches under the field is 6 px taller than text.)
+  room -= 6.0;
   let lines = (room / 19.0).clamp(4.0, 30.0) as usize;
   if view.preview {
     let text = app.instr_text.trim();
@@ -277,8 +279,9 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
       *submit = SubmitMode::Never;
       *monospace = true;
       *clear_on_submit = false;
-      *font_size = 13.0;
+      *font_size = 14.0;
     }
+    super::editor::markdown_field(app, &mut field);
     children.push(field);
   }
   children.push(footer(app, view, inner));
@@ -418,7 +421,13 @@ fn footer(app: &App, view: &InstructionsView, inner: f32) -> Widget {
     theme,
   )
   .label(12.0);
-  let info = ui::row(14.0, 18.0, vec![count, keys]);
+  let mut info = vec![count, keys];
+  if !view.preview {
+    // Line numbers and wrapping, small, at the end of the row.
+    info.push(ui::spacer());
+    info.extend(super::editor::switches(app, true));
+  }
+  let info = ui::row(14.0, 24.0, info);
   let dirty = view.dirty(&app.instr_text);
   let mut buttons = Vec::new();
   let (icon, text) = if view.preview {

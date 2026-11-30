@@ -288,6 +288,11 @@ impl App {
   }
 
   fn empty(size: Vec2) -> App {
+    // All code in the window, in answers as in the editors, in Fira
+    // Code (before any text is laid out).
+    gloomy_core::fonts::set_mono_family(
+      gloomy_core::fonts::MonoFamily::FiraCode,
+    );
     let mut shortcuts = Shortcuts::new();
     for (chord, action) in [
       ("escape", "escape"),
@@ -2265,6 +2270,7 @@ impl App {
       ("editor", "send") => self.close_editor(true, true),
       ("editor", "close") => self.close_editor(false, false),
       ("editor", "preview") => self.editor_preview(),
+      ("editor-opt", which) => self.editor_option(which),
       ("modal", "card") => {}
       _ if action == POPOVER_DISMISS_ACTION => self.close_popover(),
       _ if action == POPOVER_CARD_ACTION => {}
@@ -2843,9 +2849,33 @@ impl App {
 
   /// The wheel at `pos`; positive `dy` scrolls towards the end.
   pub fn scroll(&mut self, pos: Vec2, dy: f32) {
+    self.scroll_by(pos, Vec2::new(0.0, dy));
+  }
+
+  /// The wheel at `pos`, both ways: positive `delta.x` scrolls right
+  /// (an editor whose long lines do not wrap), positive `delta.y`
+  /// towards the end.
+  pub fn scroll_by(&mut self, pos: Vec2, delta: Vec2) {
     let mut interaction = std::mem::take(&mut self.interaction);
     if let Some(t) = self.pointer_tree() {
-      scroll_at(t, &mut interaction, pos, Vec2::new(0.0, dy));
+      // Sideways only in the editors: the rest of the window does not
+      // scroll sideways, and a touchpad's slightly diagonal swipe must
+      // not move it.
+      let in_editor = [view::instructions::INSTR_ID, view::editor::EDITOR_ID]
+        .iter()
+        .any(|id| {
+          gloomy_core::text_area::absolute_bounds(t, &interaction, id)
+            .is_some_and(|b| {
+              pos.x >= b.x
+                && pos.x <= b.x + b.width
+                && pos.y >= b.y
+                && pos.y <= b.y + b.height
+            })
+        });
+      let dx = if in_editor { delta.x } else { 0.0 };
+      if delta.y != 0.0 || dx != 0.0 {
+        scroll_at(t, &mut interaction, pos, Vec2::new(dx, delta.y));
+      }
     }
     self.interaction = interaction;
   }
@@ -2897,6 +2927,14 @@ fn static_tooltips_base() -> Tooltips {
       "Your standing instructions (CHOOK.md) <kbd>Ctrl+Shift+I</kbd>",
     ),
     ("instr-save", "Save the file <kbd>Ctrl+S</kbd>"),
+    (
+      "editor-opt:numbers",
+      "Line numbers on the left; a click on one selects the line",
+    ),
+    (
+      "editor-opt:wrap",
+      "Long lines wrap at the edge, or run on and scroll sideways",
+    ),
     ("instr-revert", "Back to the file as it is saved"),
     (
       "instr-preview",
