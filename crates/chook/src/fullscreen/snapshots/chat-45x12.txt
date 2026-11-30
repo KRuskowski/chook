@@ -1,0 +1,12 @@
+ (•> chook proj   C  A  M  W  T  B    ◧ side
+ ● answer line 53
+ › question 54
+ ● answer line 55
+ ● answer line 56
+ › question 57
+ ● answer line 58
+ ● answer line 59
+ ╭─────────────────────────────────────────╮
+ │ > Ask anything · /help for commands     │
+ ╰─────────────────────────────────────────╯
+  (•> gemini · auto-edit

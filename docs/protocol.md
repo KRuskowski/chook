@@ -61,7 +61,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `model/list` | `{refresh?, wait_secs?}` | `{models: [ModelInfo]}` |
 | `model/set` | `{model, effort?}` | Changed |
 | `effort/set` | `{effort}` | Changed; the level is moved to one the model takes |
-| `mode/set` | `{mode}` | Changed |
+| `mode/set` | `{mode, default?}` | Changed; with `default: true` also the mode new sessions start in (written to the user's config file) |
 | `helpers/list` | none | `{helpers: [HelperInfo], unavailable?, workspaces_dir?}` |
 | `helpers/send` | `{name, text}` | `{}`: a message for a running helper, answered in a turn of its own |
 | `helpers/cancel` | `{name}` | `{}`: stops a helper; what it changed so far is committed in its workspace |

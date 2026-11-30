@@ -239,6 +239,28 @@ impl TextBox {
     (row, col.min(width.max(2)))
   }
 
+  /// Puts the cursor at `col` of row `row` (of [`rows`](Self::rows) at
+  /// `width`), as near as the text there allows: a click into the box.
+  pub fn click(&mut self, width: usize, row: usize, col: usize) {
+    let rows = self.rows(width);
+    let Some(r) = rows.get(row.min(rows.len().saturating_sub(1))) else {
+      return;
+    };
+    let soft = rows.get(row + 1).is_some_and(|n| n.start == r.end);
+    let mut pos = r.start;
+    let mut used = 0;
+    for (i, c) in self.text[r.clone()].char_indices() {
+      let w = char_width(c);
+      if used + w > col || (soft && r.start + i + c.len_utf8() == r.end) {
+        break;
+      }
+      used += w;
+      pos = r.start + i + c.len_utf8();
+    }
+    self.cursor = pos;
+    self.goal = None;
+  }
+
   /// Moves one row up; false when already on the first.
   pub fn up(&mut self, width: usize) -> bool {
     self.vertical(width, -1)
@@ -297,6 +319,22 @@ mod tests {
     let mut b = TextBox::new(text);
     b.cursor = cursor;
     b
+  }
+
+  #[test]
+  fn a_click_puts_the_cursor_where_it_is() {
+    // Rows of 10: "hello " / "wonderful " / "wörld".
+    let mut b = TextBox::new("hello wonderful wörld");
+    b.click(10, 1, 3);
+    assert_eq!(&b.text()[..b.cursor()], "hello won");
+    // Past the end of a row: its end (before a soft break's space).
+    b.click(10, 0, 9);
+    assert_eq!(&b.text()[..b.cursor()], "hello");
+    b.click(10, 2, 2);
+    assert_eq!(&b.text()[..b.cursor()], "hello wonderful wö");
+    // Below the last row: the last row.
+    b.click(10, 7, 99);
+    assert_eq!(b.cursor(), b.text().len());
   }
 
   #[test]

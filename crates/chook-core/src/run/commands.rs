@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chook_protocol::Event;
 
 use super::capture::Capture;
-use super::wire::{Message, Report, Request, Setup};
+use super::wire::{Message, NetSetup, Report, Request, Setup};
 use crate::events::SharedSink;
 
 /// How often the output of running commands goes out as events.
@@ -87,6 +87,9 @@ pub struct StartOptions {
   pub split: bool,
   /// Not one of the model's commands: no events, not in [`Commands::list`].
   pub hidden: bool,
+  /// Its network, when it is not the runner's default (at most
+  /// [`Report::max_network`]).
+  pub network: Option<NetSetup>,
 }
 
 struct Entry {
@@ -469,6 +472,7 @@ impl Commands {
       input,
       split,
       hidden,
+      network,
     } = opts;
     self.threads();
     let id = {
@@ -517,6 +521,7 @@ impl Commands {
       timeout_ms: timeout.map(|t| t.as_millis() as u64),
       input,
       split,
+      network,
     });
     if let Err(e) = sent {
       let mut st = self.inner.state.lock().expect("state");

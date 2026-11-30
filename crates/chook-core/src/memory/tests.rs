@@ -1993,6 +1993,8 @@ fn the_guidance_names_the_layers_reminders_and_who_writes_what() {
       "recall first",
       "Never save what the repository shows, secrets of any kind, task \
        progress",
+      "saying you will is not enough",
+      "never guess what it holds",
       "Reminders: when the user asks you to remember to do something",
       "act on it or tell the user",
       "done: true",
@@ -2007,11 +2009,14 @@ fn the_guidance_names_the_layers_reminders_and_who_writes_what() {
   assert!(helper.contains("earlier runs under your name"));
   assert!(!helper.contains("You write agent, project"));
   assert!(ro.contains("can only read the memory") && !ro.contains("Layers"));
-  // It is in every request: it stays short.
+  // It is in every request: it stays short. Measured: main 1,707,
+  // helper 1,830, read-only 433 characters (1,508, 1,631 and 318 before
+  // saying to save preferences at once and to read a memory before
+  // relying on it).
   for (label, text, most) in [
     ("main", &main, 2300),
     ("helper", &helper, 2400),
-    ("read-only", &ro, 400),
+    ("read-only", &ro, 460),
   ] {
     let tools: usize = tools::definitions(
       &match label {

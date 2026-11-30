@@ -324,9 +324,10 @@ impl Spinner {
             let word = format!("{}…", s.verb);
             let len = word.chars().count() as isize;
             let word = if animate && colors {
-              // Sweep, then pause a little before the next sweep.
+              // Sweep at half the frame rate (a letter every 160 ms),
+              // then pause a little before the next sweep.
               let period = len + 8;
-              let pos = (frame as isize % period) - 2;
+              let pos = ((frame / 2) as isize % period) - 2;
               shimmer(&word, pos, base, bright)
             } else {
               format!("{base}{word}{Reset}")

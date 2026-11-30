@@ -217,7 +217,9 @@ fn chook_command(home: &Path, url: &str) -> Vec<String> {
     cmd.push(format!("{k}={v}"));
   }
   cmd.push(env!("CARGO_BIN_EXE_chook").to_string());
-  for a in ["--url", url, "-m", "m", "--mode", "auto-edit"] {
+  // The inline layout: the task list pinned above the box on the
+  // terminal itself (the full screen hosts the same layout in its pane).
+  for a in ["--url", url, "-m", "m", "--mode", "auto-edit", "--inline"] {
     cmd.push(a.to_string());
   }
   cmd

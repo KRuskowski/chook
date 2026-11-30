@@ -2454,6 +2454,10 @@ pub struct SetEffortParams {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SetModeParams {
   pub mode: Mode,
+  /// Also the mode new sessions start in (`[permissions] mode` of the
+  /// user's config file).
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub default: bool,
 }
 
 /// The result of a change: what to tell the user, and whether it was
@@ -4190,7 +4194,8 @@ pub struct KeyReport {
 pub struct SettingReport {
   /// Its key, dotted for a section: `effort`, `memory.enabled`.
   pub key: String,
-  /// `bool`, `choice`, `int`, `float` or `text`.
+  /// `bool`, `choice`, `int`, `float`, `text` or `list` (a TOML array of
+  /// strings, e.g. `["git clone*"]`).
   pub kind: String,
   /// The value the file sets, as text; none when it is not set.
   #[serde(default)]

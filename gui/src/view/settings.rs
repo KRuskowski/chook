@@ -6,7 +6,7 @@
 use super::*;
 use crate::app::{
   Control, LoginForm, Row, SET_KEY_ID, SET_LOGIN_MODEL_ID, SET_MODEL_ID,
-  SET_NAME_ID, SET_SEARCH_ID, SET_URL_ID, Section,
+  SET_NAME_ID, SET_NETCMD_ID, SET_SEARCH_ID, SET_URL_ID, Section,
 };
 use chook_protocol::ProviderReport;
 
@@ -141,6 +141,7 @@ fn control(app: &App, row: &Row) -> Widget {
       let now = match key {
         "app.theme" => app.settings.theme.name().to_string(),
         "app.tabs" => app.settings.tabs.name().to_string(),
+        "run.network" => app.network_choice(),
         _ if app.config_is_set(key) => app.config_value(key),
         // Unset: the "default" choice ("" when it has one).
         _ => {
@@ -159,16 +160,23 @@ fn control(app: &App, row: &Row) -> Widget {
     }
     (Control::Stepper, _) => {
       let now = app.config_value(key);
-      let shown = if key == "context.threshold" {
-        let v: f64 = now.parse().unwrap_or(0.8);
-        format!("{} %", (v * 100.0).round())
-      } else if key == "agent.max_rounds" && now == "0" {
-        "no limit".to_string()
-      } else if key == "agent.max_rounds" && now.is_empty() {
+      let shown = match key {
+        "context.threshold" => {
+          let v: f64 = now.parse().unwrap_or(0.8);
+          format!("{} %", (v * 100.0).round())
+        }
+        "run.timeout" | "run.max_timeout" => {
+          let s: u64 = now.parse().unwrap_or(0);
+          if s >= 60 && s.is_multiple_of(60) {
+            format!("{} min", s / 60)
+          } else {
+            format!("{s} s")
+          }
+        }
+        "agent.max_rounds" if now == "0" => "no limit".to_string(),
         // A chook that does not report it yet: its default.
-        "200".to_string()
-      } else {
-        now
+        "agent.max_rounds" if now.is_empty() => "200".to_string(),
+        _ => now,
       };
       let mut row = ui::row(
         4.0,
@@ -349,6 +357,9 @@ fn setting_row(app: &App, row: &Row, width: f32) -> Widget {
   );
   ui::set_flex(&mut line, 0.0);
   let mut children = vec![line];
+  if row.control == Control::List {
+    children.push(list_editor(app, width - 20.0));
+  }
   if let Some(e) = app
     .settings_view
     .as_ref()
@@ -376,6 +387,81 @@ fn setting_row(app: &App, row: &Row, width: f32) -> Widget {
     *ww = Some(width);
   }
   w
+}
+
+/// The commands of `run.network_commands`, each with a button that
+/// takes it out, and a field with a button that adds one.
+fn list_editor(app: &App, width: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let mut lines = Vec::new();
+  let list = app.network_commands();
+  if list.is_empty() {
+    lines.push(ui::label(
+      "None: with the network off, no command gets it.",
+      12.5,
+      c.text_disabled,
+    ));
+  }
+  for (i, entry) in list.iter().enumerate() {
+    let action = format!("cfg-list-del:{i}");
+    let mut del =
+      small_button(&ui::with_icon(Icon::X, ""), &action, Look::Flat, theme);
+    ui::ease_hover(&mut del, app.hover(&action));
+    let text = ui::fit(entry, FontFace::Mono, 13.0, width - 60.0);
+    lines.push(ui::row(
+      8.0,
+      28.0,
+      vec![
+        ui::label_in(&text, 13.0, c.text, Some("mono")),
+        ui::spacer(),
+        del,
+      ],
+    ));
+  }
+  let typed = app
+    .settings_view
+    .as_ref()
+    .map(|v| v.netcmd_text.clone())
+    .unwrap_or_default();
+  let mut add = ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 6.0,
+      align_items: Align::End,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![
+      field(SET_NETCMD_ID, &typed, "a command, e.g. npm install*", theme),
+      small_button(
+        &ui::with_icon(Icon::Plus, "Add"),
+        "cfg-list-add",
+        Look::Normal,
+        theme,
+      ),
+    ],
+  );
+  ui::set_flex(&mut add, 0.0);
+  lines.push(add);
+  let mut col = ui::container(
+    Layout {
+      direction: Direction::Column,
+      spacing: 4.0,
+      align_items: Align::Stretch,
+      ..Layout::default()
+    },
+    8.0,
+    BoxStyle::fill(c.surface)
+      .with_radius(8.0)
+      .with_border(c.border, 1.0),
+    lines,
+  );
+  if let Widget::Container { width: w, .. } = &mut col {
+    *w = Some(width);
+  }
+  col
 }
 
 /// Where a key comes from, in words, and its colour.

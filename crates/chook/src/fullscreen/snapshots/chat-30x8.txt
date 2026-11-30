@@ -1,0 +1,8 @@
+ ● answer line 56
+ › question 57
+ ● answer line 58
+ ● answer line 59
+ ╭──────────────────────────╮
+ │ > Ask anything · /help for
+ ╰──────────────────────────╯
+  (•> gemini · auto-edit

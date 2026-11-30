@@ -138,14 +138,18 @@ impl Mascot {
   }
 }
 
+/// Frames of one peck: the chick rests for half of it, dips and comes
+/// back up (at the spinner's 80 ms a frame, a peck every 0.8 s; every
+/// face is three columns wide, so nothing after it moves).
+pub const PECK_FRAMES: usize = 10;
+
 /// The spinner's chick, pecking while chook waits for the model.
 pub fn pecking(frame: usize, ascii: bool) -> String {
   let e = eye(ascii);
-  match frame / 2 % 4 {
-    0 => format!("({e}>"),
-    1 => format!("({e}v"),
-    2 => format!("({e}."),
-    _ => format!("({e}v"),
+  match frame % PECK_FRAMES {
+    5 | 8 => format!("({e}v"),
+    6 | 7 => format!("({e}."),
+    _ => format!("({e}>"),
   }
 }
 
@@ -510,10 +514,17 @@ mod tests {
       Mascot::new(t0).face(t0 + ASLEEP_AFTER, true, false),
       "(-> zZ"
     );
-    let frames: Vec<String> = (0..8).map(|f| pecking(f, true)).collect();
+    let frames: Vec<String> = (0..10).map(|f| pecking(f, true)).collect();
     assert_eq!(frames[0], "(o>");
-    assert_eq!(frames[2], "(ov");
-    assert_eq!(frames[4], "(o.");
+    assert_eq!(frames[5], "(ov");
+    assert_eq!(frames[6], "(o.");
+    // A calm peck: resting most of the time, at most four changes in a
+    // peck, and always three columns wide.
+    let rest = frames.iter().filter(|f| *f == "(o>").count();
+    assert!(rest >= PECK_FRAMES / 2, "{frames:?}");
+    let changes = frames.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(changes <= 4, "{frames:?}");
+    assert!(frames.iter().all(|f| f.chars().count() == 3));
   }
 
   #[test]

@@ -165,6 +165,34 @@ pub enum FooterMode {
   Never,
 }
 
+/// How the interactive chat uses the terminal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiMode {
+  /// The whole window: tabs, a pane with its own scrollback, the mouse.
+  #[default]
+  #[serde(alias = "full-screen", alias = "full")]
+  Fullscreen,
+  /// Below the shell's output: the conversation goes into the
+  /// terminal's own scrollback.
+  Inline,
+}
+
+/// `[tui]` of the config file: the chat's look on a terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuiConfig {
+  /// `"fullscreen"` (default) or `"inline"`.
+  pub mode: Option<TuiMode>,
+  /// The side pane with the helpers, the task list and the memory is
+  /// open at the start (default false).
+  pub side: Option<bool>,
+  /// The bar with the keys at the bottom (default true).
+  pub hints: Option<bool>,
+  /// Frames around the panes (default true).
+  pub frames: Option<bool>,
+}
+
 /// Which network connections a locked session may open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -420,8 +448,12 @@ pub struct SandboxConfig {
 pub struct RunConfig {
   /// Offer `run_command` (default true).
   pub enabled: Option<bool>,
-  /// "none" (default), "provider" or "any".
+  /// "none", "provider" (default) or "any".
   pub network: Option<crate::run::Network>,
+  /// Commands that get HTTPS whatever `network` says (globs like `run`
+  /// rules); default: git's clone, fetch, pull, ls-remote and submodule
+  /// update.
+  pub network_commands: Option<Vec<String>>,
   /// Seconds before a command is stopped (default 120).
   pub timeout: Option<u64>,
   /// The longest time limit the model may ask for (default 600).
@@ -443,8 +475,8 @@ pub struct RunConfig {
   /// "sh" (default on Unix), "bash", "cmd" (default on Windows),
   /// "powershell" or "pwsh".
   pub shell: Option<String>,
-  /// Keep the repositories' `.git` folders read only for commands
-  /// (default true; Linux).
+  /// Keep the hooks and settings of the repositories' `.git` read only
+  /// for commands (default true; Linux).
   pub protect_git: Option<bool>,
 }
 
@@ -571,6 +603,9 @@ pub struct FileConfig {
   /// `[custom_commands]`: custom slash commands and skills (see
   /// docs/custom-commands.md).
   pub custom_commands: Option<CustomCommandsConfig>,
+  /// `[tui]`: full screen or inline, and the full screen's parts (see
+  /// docs/tui.md).
+  pub tui: Option<TuiConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -1611,13 +1646,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # network = "provider"
 
 # The model's commands (docs/commands.md): builds, tests, git, in a
-# sandbox of their own (the project, your toolchains, no network by
+# sandbox of their own (the project, your toolchains, HTTPS and DNS by
 # default). Rules such as "run:cargo test*" in the allow list under
-# permissions let commands run without asking.
+# permissions let commands run without asking. network = "none" keeps
+# them offline, except the commands of network_commands (HTTPS; by
+# default git clone, fetch, pull, ls-remote and submodule update).
 #
 # [run]
 # enabled = true
-# network = "none"
+# network = "provider"
+# network_commands = ["git clone*", "git fetch*", "npm install*"]
 # timeout = 120
 # max_timeout = 600
 # background = 4
@@ -1748,6 +1786,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # claude = true
 # claude_user = false
 # skills = true
+
+# The chat on a terminal (docs/tui.md): "fullscreen" takes the whole
+# window, with tabs, a pane with its own scrollback and the mouse;
+# "inline" stays below your shell's output (also: chook --inline).
+#
+# [tui]
+# mode = "fullscreen"
+# side = false
+# hints = true
+# frames = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -1969,6 +2017,51 @@ pub fn add_rule_to_doc(
   }
   list.push(text);
   Ok(true)
+}
+
+/// Adds `glob` to `[run] network_commands` in `doc`, starting the list
+/// from the defaults when the file has none (an unset list means the
+/// defaults). False when it was there already.
+pub fn add_network_command_to_doc(
+  doc: &mut toml_edit::DocumentMut,
+  glob: &str,
+) -> Result<bool> {
+  crate::run::network_glob(glob).map_err(|e| anyhow!("{e}"))?;
+  let glob = crate::run::cmdline::normalize_glob(glob);
+  let root = doc.as_table_mut();
+  if !root.contains_key("run") {
+    root.insert("run", toml_edit::Item::Table(toml_edit::Table::new()));
+  }
+  let table = root["run"]
+    .as_table_like_mut()
+    .context("`run` in the config file is not a table")?;
+  if table.get("network_commands").is_none() {
+    let mut list = toml_edit::Array::new();
+    for d in crate::run::DEFAULT_NETWORK_COMMANDS {
+      list.push(*d);
+    }
+    table.insert("network_commands", toml_edit::value(list));
+  }
+  let list = table
+    .get_mut("network_commands")
+    .and_then(|i| i.as_array_mut())
+    .context("`run.network_commands` is not a list")?;
+  if list.iter().any(|v| v.as_str() == Some(glob.as_str())) {
+    return Ok(false);
+  }
+  list.push(glob);
+  Ok(true)
+}
+
+/// Adds `glob` to `[run] network_commands` of the config file at `path`,
+/// keeping its comments. False when it was there already.
+pub fn add_network_command_at(path: &Path, glob: &str) -> Result<bool> {
+  let mut added = false;
+  edit_config_at(path, |doc| {
+    added = add_network_command_to_doc(doc, glob)?;
+    Ok(())
+  })?;
+  Ok(added)
 }
 
 /// Appends `rule` to the config file at `path`, keeping its comments.

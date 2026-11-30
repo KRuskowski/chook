@@ -81,6 +81,27 @@ pub struct Plan {
 #[derive(Debug, Clone)]
 pub struct Unavailable(pub String);
 
+/// What makes a folder without helpers, in the words of
+/// [`workspace::repo_set`].
+const NOT_A_REPO: &str = "not the top of a git repository";
+
+impl Unavailable {
+  /// The part of the status line that tells the user why there are no
+  /// helpers and how to get them; none for a helper itself.
+  pub fn hint(&self) -> Option<String> {
+    if is_helper() {
+      return None;
+    }
+    Some(if self.0.contains(NOT_A_REPO) {
+      "no helpers: they need a git repository (run git init, or start \
+       chook in the repository's top folder)"
+        .to_string()
+    } else {
+      format!("no helpers: {}", self.0)
+    })
+  }
+}
+
 /// True when this process is itself a helper.
 pub fn is_helper() -> bool {
   std::env::var_os(HELPER_ENV).is_some_and(|v| !v.is_empty())
@@ -1731,7 +1752,16 @@ pub fn system_prompt(
       h.team().board_possible(),
     ),
     Err(Unavailable(why)) => {
-      format!(" Helper agents (spawn_agent) are not available here: {why}.")
+      let mut text =
+        format!(" Helper agents (spawn_agent) are not available here: {why}.");
+      if why.contains(NOT_A_REPO) {
+        text.push_str(
+          " If the user wants work done by helpers or in parallel, tell \
+           them: run git init, or start chook in the repository's top \
+           folder.",
+        );
+      }
+      text
     }
   }
 }
@@ -1749,29 +1779,32 @@ fn helper_text(
     format!(
       " You are the orchestrator: you plan the work and delegate it to \
        helper agents, which do most of it. A helper (spawn_agent) is \
-       another model session with the same tools, working in the \
-       background in its own git clone of the project on its own branch; \
-       up to {max_agents} run at once. It starts from the last commit \
+       another model session with your tools, working in the background \
+       in its own git clone of the project on its own branch; up to \
+       {max_agents} run at once. It starts from the last commit \
        (uncommitted changes are not in its copy) and cannot see this \
-       conversation. Read enough of the code to plan, then split the work \
-       into independent tasks and start them in parallel. Keep tightly \
-       coupled changes in one helper so that helpers do not conflict. Give \
-       each helper a stable short_name per area of work (docs, tests, api), \
-       under which it keeps what it learns for its later runs, and a \
-       self-contained task: goal, files and places, constraints, which \
-       tests to run, what done means. Track helpers with wait_agents and \
-       agent_status; these and your next tool result bring their \
-       questions and warnings, and wait_agents stops for them. Answer a \
-       question with message_agent (escalate: true passes it to the \
-       user), react to warnings by steering the helpers concerned, and \
-       send follow-up work to an existing helper with message_agent \
-       instead of starting a new one.{board} Review every result \
-       critically with agent_diff and its test results: when it is not \
-       right, send it back with concrete corrections; when it is, call \
-       request_merge, which merges it if the user approves. Do yourself \
-       only what is not worth delegating: answering questions, edits of a \
-       few lines, coordination, merge conflicts, the final integration. \
-       At the end, tell the user which helper did what.",
+       conversation. Delegate when a request has two or more independent \
+       parts that touch different files or areas (modules, code and its \
+       tests, docs), or is a review across many files: after a quick look \
+       at the layout, start one helper per part in the same round instead \
+       of reading and changing everything yourself; keep tightly coupled \
+       changes in one helper. Give each helper a stable short_name per \
+       area of work (docs, tests, api), under which it keeps what it \
+       learns, and a self-contained task: goal, files and places, \
+       constraints, which tests to run, what done means (for a review: \
+       findings in its summary, no changes). Track helpers with \
+       wait_agents and agent_status; these and your next tool result \
+       bring their questions and warnings, and wait_agents stops for \
+       them. Answer a question with message_agent (escalate: true passes \
+       it to the user), react to warnings by steering the helpers \
+       concerned, and send follow-up work to an existing helper with \
+       message_agent instead of starting a new one.{board} Review every \
+       result critically with agent_diff and its test results: when it is \
+       not right, send it back with concrete corrections; when it is, \
+       call request_merge, which merges it if the user approves. Do \
+       yourself only what is not worth delegating: questions, edits of a \
+       few lines in one place, coordination, merge conflicts, the final \
+       integration. At the end, tell the user which helper did what.",
       board = if board {
         " Put decisions and interfaces helpers share on the team board \
          (board_post); at the end keep the lasting ones with board_promote."
@@ -1934,8 +1967,12 @@ mod tests {
       "up to 3 run at once",
       "cannot see this conversation",
       "uncommitted changes",
-      "independent tasks",
-      "in parallel",
+      "two or more independent parts",
+      "touch different files or areas",
+      "review across many files",
+      "one helper per part in the same round",
+      "instead of reading and changing everything yourself",
+      "for a review: findings in its summary, no changes",
       "tightly coupled changes in one helper",
       "stable short_name per area of work",
       "keeps what it learns",
@@ -1960,9 +1997,9 @@ mod tests {
       assert!(text.contains(part), "{part}: {text}");
     }
     // It goes into every request: kept short. Measured with the board,
-    // questions and test results: 1,685 characters (1,557 without the
-    // board).
-    assert!(text.len() < 1_700, "{} characters", text.len());
+    // questions, test results and when to delegate: 1,877 characters
+    // (1,685 before saying when to delegate).
+    assert!(text.len() < 1_900, "{} characters", text.len());
     // Without a board, the board is not mentioned.
     let without = helper_text(3, &[], true, false);
     assert!(!without.contains("board"), "{without}");
