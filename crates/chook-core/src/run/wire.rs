@@ -43,6 +43,10 @@ pub struct Setup {
   /// The session's temporary folder, removed when the runner ends.
   #[serde(default)]
   pub temp: Option<PathBuf>,
+  /// No user namespaces even where the system allows them (Linux): the
+  /// fallback without them, for its tests.
+  #[serde(default)]
+  pub no_user_namespaces: bool,
 }
 
 /// The network of the commands.
@@ -74,6 +78,21 @@ pub struct Report {
   /// What does not hold on this system, in a few words each.
   #[serde(default)]
   pub gaps: Vec<String>,
+}
+
+/// How the gap starts that the repositories' `.git` are not read only.
+pub const GIT_GAP: &str = ".git is not protected";
+
+impl Report {
+  /// The gap that commands can change `.git`, which the startup line
+  /// shows.
+  pub fn git_gap(&self) -> Option<&str> {
+    self
+      .gaps
+      .iter()
+      .find(|g| g.starts_with(GIT_GAP))
+      .map(String::as_str)
+  }
 }
 
 /// From the engine.

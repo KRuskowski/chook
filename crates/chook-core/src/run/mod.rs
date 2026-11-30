@@ -57,13 +57,23 @@ pub struct RunTools {
 impl RunTools {
   /// For the status line: `commands: Landlock ABI 7, no network`.
   pub fn describe(&self) -> String {
-    let r = &self.commands.report;
-    if r.confined {
-      format!("commands: {}, {}", r.mechanism, r.network)
-    } else {
-      format!("commands: {} (each one asks)", r.mechanism)
-    }
+    describe(&self.commands.report)
   }
+}
+
+/// The runner's part of the status line: `commands: Landlock ABI 7, no
+/// network`, and that `.git` is not protected where it is not.
+pub fn describe(r: &wire::Report) -> String {
+  let mut line = if r.confined {
+    format!("commands: {}, {}", r.mechanism, r.network)
+  } else {
+    format!("commands: {} (each one asks)", r.mechanism)
+  };
+  if let Some(gap) = r.git_gap() {
+    line.push_str(", ");
+    line.push_str(gap);
+  }
+  line
 }
 
 impl Drop for RunTools {

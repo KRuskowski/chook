@@ -2,9 +2,12 @@
 #
 # Installs each Debian package in clean containers of the supported
 # distributions and checks it: the binary runs, the man page and the
-# completions are where the shells look for them, and `apt remove` takes
-# everything away again. arm64 packages run through QEMU user emulation
-# (binfmt_misc), which the host must have set up.
+# completions are where the shells look for them, the AppArmor profile is
+# installed where AppArmor 4 is (and parses) and left out elsewhere, and
+# `apt remove` takes everything away again. A container has no AppArmor
+# of its own, so the profile is only parsed there, not loaded. arm64
+# packages run through QEMU user emulation (binfmt_misc), which the host
+# must have set up.
 #
 # The desktop app's package (chook-gui_*.deb) is installed together with
 # the chook package of the same architecture from the same folder: the
@@ -40,7 +43,7 @@ if [ -n "$(dpkg-divert --list /usr/bin/man)" ]; then
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends man-db zsh fish \
-  desktop-file-utils > /dev/null
+  desktop-file-utils apparmor > /dev/null
 apt-get install -y -qq --no-install-recommends "${deb}" > /dev/null
 echo "installed: $(dpkg-query -W -f "\${Package} \${Version} \${Architecture}" \
   chook)"
@@ -75,6 +78,20 @@ done
 test -s "${icons}/scalable/apps/chook.svg"
 echo "app menu entry and icons: ok"
 
+profile=/etc/apparmor.d/chook
+if [ -e /etc/apparmor.d/abi/4.0 ]; then
+  grep -q "^profile chook /usr/bin/chook flags=(unconfined) {" "${profile}"
+  grep -qx "  userns," "${profile}"
+  apparmor_parser --skip-kernel-load --skip-cache "${profile}"
+  echo "AppArmor profile: installed, parses"
+elif [ -e "${profile}" ]; then
+  echo "${profile} installed, but there is no AppArmor 4 here" >&2
+  exit 1
+else
+  echo "AppArmor profile: not installed (AppArmor $(apparmor_parser \
+    --version | sed -n "s/.*version //p"))"
+fi
+
 files="$(dpkg -L chook | while read -r p; do [ -f "${p}" ] && echo "${p}"; \
   done)"
 apt-get remove -y -qq chook > /dev/null
@@ -88,6 +105,10 @@ for f in ${files}; do
     exit 1
   fi
 done
+if [ -e "${profile}" ]; then
+  echo "left behind after apt remove: ${profile}" >&2
+  exit 1
+fi
 if dpkg-query -W chook > /dev/null 2>&1; then
   echo "dpkg still knows chook: $(dpkg-query -W -f "\${Status}" chook)" >&2
   exit 1

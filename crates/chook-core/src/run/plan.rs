@@ -530,6 +530,7 @@ pub fn setup(inputs: &Inputs) -> Setup {
     confine: inputs.confine,
     forward_max: FORWARD_MAX,
     temp: Some(inputs.temp.clone()),
+    no_user_namespaces: false,
   }
 }
 
