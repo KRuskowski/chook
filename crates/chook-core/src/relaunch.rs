@@ -77,6 +77,23 @@ pub fn request(restart: &Restart) -> Result<()> {
 /// it asks for, and returns its exit code. `data_dir` is chook's data
 /// folder, where the restart file lies.
 pub fn run(data_dir: &Path) -> Result<i32> {
+  run_with(data_dir, &mut |cmd| {
+    let mut child = cmd.spawn().context("cannot start the session")?;
+    watch(child.id());
+    let status = child.wait().context("cannot wait for the session");
+    watch(0);
+    status
+  })
+}
+
+/// [`run`], with `start` starting the session from the command it is
+/// given and waiting for it to end (the full-screen terminal UI hosts it
+/// on a terminal of its own). `start` calls [`watch`] with the child's
+/// process id while it runs, so that signals for the launcher reach it.
+pub fn run_with(
+  data_dir: &Path,
+  start: &mut dyn FnMut(&mut Command) -> Result<std::process::ExitStatus>,
+) -> Result<i32> {
   std::fs::create_dir_all(data_dir)
     .with_context(|| format!("cannot create {}", data_dir.display()))?;
   let file = data_dir.join(format!("restart-{}.json", std::process::id()));
@@ -92,10 +109,7 @@ pub fn run(data_dir: &Path) -> Result<i32> {
       Some(text) => cmd.env(RESTART_ENV, text),
       None => cmd.env_remove(RESTART_ENV),
     };
-    let mut child = cmd.spawn().context("cannot start the session")?;
-    imp::watch(child.id());
-    let status = child.wait().context("cannot wait for the session")?;
-    imp::watch(0);
+    let status = start(&mut cmd)?;
     // What the session could not remove itself: its folder under the
     // lock, or all of it when it was killed (see crate::scratch).
     crate::scratch::sweep(data_dir);
@@ -111,6 +125,12 @@ pub fn run(data_dir: &Path) -> Result<i32> {
     let _ = std::fs::remove_file(&file);
     restart = Some(next(&text, restart.as_deref()));
   }
+}
+
+/// The session's process id, for passing on `SIGTERM` and `SIGHUP`; 0
+/// once it ended.
+pub fn watch(pid: u32) {
+  imp::watch(pid);
 }
 
 /// The restart to start with after a session asked for `asked`: as asked

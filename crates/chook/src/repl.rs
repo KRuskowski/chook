@@ -2439,6 +2439,8 @@ impl Repl {
     let history =
       chook_core::store::Store::open().map(|s| s.root().join("history.txt"));
     let mut tui = Tui::new(history, self.book.clone());
+    // In the full screen: its panels ask the engine over the link.
+    crate::fullscreen::guest::serve(self.engine.clone());
     // Helpers' approval requests come to this terminal.
     self.engine.set_helper_approvals(true);
     if pick {
@@ -2446,6 +2448,7 @@ impl Repl {
       match self.pick_conversation(true).await {
         Resumed::Cancelled => {
           self.tui = None;
+          crate::fullscreen::guest::stop();
           return Ok(());
         }
         Resumed::Empty => self
@@ -2458,6 +2461,7 @@ impl Repl {
           }
           Err(e) => {
             self.tui = None;
+            crate::fullscreen::guest::stop();
             return Err(e);
           }
         },
@@ -2524,6 +2528,8 @@ impl Repl {
       }
     }
     self.tui = None;
+    // The link holds the engine; it goes with the chat.
+    crate::fullscreen::guest::stop();
     Ok(())
   }
 
@@ -3770,7 +3776,13 @@ impl Repl {
     note(format!("a shell in {ws}; leave it with exit to come back"));
     let engine = self.engine.clone();
     let name = ws.to_string();
-    let done = tokio::task::block_in_place(|| engine.workspace_shell(&name));
+    // In the full screen, the shell gets the whole terminal.
+    let done = tokio::task::block_in_place(|| {
+      crate::fullscreen::guest::exclusive(true);
+      let done = engine.workspace_shell(&name);
+      crate::fullscreen::guest::exclusive(false);
+      done
+    });
     tui::reclaim_console();
     match done {
       Ok(path) => note(format!("back from {}", path.display())),
@@ -4534,7 +4546,15 @@ impl Repl {
         Policy::Allow => {}
       }
       if access.locked {
-        return match self.engine.run_editor(text.clone()).await {
+        // In the full screen, the editor gets the whole terminal.
+        tokio::task::block_in_place(|| {
+          crate::fullscreen::guest::exclusive(true)
+        });
+        let edited = self.engine.run_editor(text.clone()).await;
+        tokio::task::block_in_place(|| {
+          crate::fullscreen::guest::exclusive(false)
+        });
+        return match edited {
           Ok(Ok(new)) => new,
           Ok(Err(why)) => {
             note(why);
@@ -4547,8 +4567,12 @@ impl Repl {
         };
       }
     }
-    let edited =
-      tokio::task::block_in_place(|| editor::edit(&editor::editor(), &text));
+    let edited = tokio::task::block_in_place(|| {
+      crate::fullscreen::guest::exclusive(true);
+      let edited = editor::edit(&editor::editor(), &text);
+      crate::fullscreen::guest::exclusive(false);
+      edited
+    });
     match edited {
       Ok(Edited::Text(new)) => new,
       Ok(Edited::Kept(why)) => {
