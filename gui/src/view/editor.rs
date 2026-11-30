@@ -1,11 +1,80 @@
 //! Ctrl+G: the larger editor for the message, a dialog over the window
-//! with the Instructions panel's way of editing (a monospace field, a
+//! with the Instructions panel's way of editing (a Fira Code field with
+//! Markdown colours, line numbers and wrapping as the settings say, a
 //! Markdown preview, the keys as keycaps).
 
 use super::*;
+use crate::highlight;
+use gloomy_core::fonts;
 
 /// The editor's text field.
 pub const EDITOR_ID: &str = "message-editor";
+
+/// Makes text area `area` a Markdown editor, as in the Instructions
+/// panel and Ctrl+G: Fira Code, Markdown colours (code blocks in their
+/// language), the line with the caret marked, indent guides, and line
+/// numbers and wrapping as the settings say.
+pub fn markdown_field(app: &App, area: &mut Widget) {
+  if let Widget::TextArea {
+    font,
+    line_numbers,
+    wrap,
+    indent_guides,
+    highlighter,
+    style,
+    ..
+  } = area
+  {
+    *font = Some(fonts::FIRA_CODE.into());
+    *line_numbers = app.settings.editor_line_numbers;
+    *wrap = app.settings.editor_wrap;
+    *indent_guides = true;
+    *highlighter = highlight::markdown_editor(&app.theme.name);
+    let padding = style.padding;
+    *style = TextAreaStyle::editor(&app.theme);
+    style.padding = padding;
+    // Markdown nests lists by two spaces.
+    style.indent_width = 2;
+    // Rows as tall as the panels plan with (19 px at 14 px).
+    style.line_height = 1.35;
+  }
+}
+
+/// The editors' switches: line numbers, and wrapping long lines. A
+/// switch that is on looks selected. `compact`: icons alone, small,
+/// for a row of text (their tooltips say what they do).
+pub fn switches(app: &App, compact: bool) -> Vec<Widget> {
+  let theme = &app.theme;
+  let s = &app.settings;
+  [
+    (
+      Icon::List,
+      "Line numbers",
+      "editor-opt:numbers",
+      s.editor_line_numbers,
+    ),
+    (
+      Icon::CornerDownLeft,
+      "Wrap",
+      "editor-opt:wrap",
+      s.editor_wrap,
+    ),
+  ]
+  .into_iter()
+  .map(|(icon, text, action, on)| {
+    let look = if on { Look::Selected } else { Look::Flat };
+    let mut b = if compact {
+      ui::button_sized(&icon.text(), action, look, theme, 30.0, 24.0)
+    } else {
+      ui::icon_button(icon, text, action, look, theme)
+    };
+    if !on {
+      ui::ease_hover(&mut b, app.hover(action));
+    }
+    b
+  })
+  .collect()
+}
 
 /// The dialog's width for a window `size`.
 pub fn width(size: Vec2) -> f32 {
@@ -92,8 +161,9 @@ pub fn editor(app: &App) -> Widget {
       *submit = SubmitMode::Never;
       *monospace = true;
       *clear_on_submit = false;
-      *font_size = 13.5;
+      *font_size = 14.5;
     }
+    markdown_field(app, &mut area);
     area
   };
   let mut footer = Vec::new();
@@ -122,27 +192,30 @@ pub fn editor(app: &App) -> Widget {
   } else {
     (Icon::Eye, "Preview")
   };
-  let buttons = ui::row_end(
-    8.0,
-    34.0,
-    vec![
-      ui::icon_button(icon, text, "editor:preview", Look::Flat, theme),
-      ui::icon_button(
-        Icon::CornerDownLeft,
-        "Back to the message",
-        "editor:apply",
-        Look::Normal,
-        theme,
-      ),
-      ui::icon_button(
-        Icon::SendHorizontal,
-        "Send",
-        "editor:send",
-        Look::Primary,
-        theme,
-      ),
-    ],
-  );
+  let mut buttons = if state.preview {
+    Vec::new()
+  } else {
+    switches(app, false)
+  };
+  buttons.push(ui::spacer());
+  buttons.extend([
+    ui::icon_button(icon, text, "editor:preview", Look::Flat, theme),
+    ui::icon_button(
+      Icon::CornerDownLeft,
+      "Back to the message",
+      "editor:apply",
+      Look::Normal,
+      theme,
+    ),
+    ui::icon_button(
+      Icon::SendHorizontal,
+      "Send",
+      "editor:send",
+      Look::Primary,
+      theme,
+    ),
+  ]);
+  let buttons = ui::row(8.0, 34.0, buttons);
   let mut col = ui::column(
     10.0,
     vec![title, keys, field, ui::column(6.0, footer), buttons],

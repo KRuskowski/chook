@@ -283,6 +283,8 @@ pub const SIDEBAR_MAX: f32 = 520.0;
 /// sidebar_width = 300
 /// theme = "psychotropic"   # "psychotropic" | "dark" | "high-contrast"
 /// reduced_motion = false
+/// editor_line_numbers = true   # the editors (Instructions, Ctrl+G)
+/// editor_wrap = true
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -293,6 +295,10 @@ pub struct Settings {
   pub theme: ThemeChoice,
   /// No animations (`--reduced-motion` switches them off too).
   pub reduced_motion: bool,
+  /// The editors (Instructions, Ctrl+G) show line numbers.
+  pub editor_line_numbers: bool,
+  /// The editors wrap long lines (else they scroll sideways).
+  pub editor_wrap: bool,
 }
 
 impl Default for Settings {
@@ -303,7 +309,18 @@ impl Default for Settings {
       sidebar_width: SIDEBAR_WIDTH,
       theme: ThemeChoice::default(),
       reduced_motion: false,
+      editor_line_numbers: true,
+      editor_wrap: true,
     }
+  }
+}
+
+/// A `true` or `false` setting; anything else leaves `to` as it is.
+fn parse_bool(value: &str, to: &mut bool) {
+  match value {
+    "true" => *to = true,
+    "false" => *to = false,
+    _ => {}
   }
 }
 
@@ -339,11 +356,9 @@ impl Settings {
             s.theme = t;
           }
         }
-        "reduced_motion" => match value {
-          "true" => s.reduced_motion = true,
-          "false" => s.reduced_motion = false,
-          _ => {}
-        },
+        "reduced_motion" => parse_bool(value, &mut s.reduced_motion),
+        "editor_line_numbers" => parse_bool(value, &mut s.editor_line_numbers),
+        "editor_wrap" => parse_bool(value, &mut s.editor_wrap),
         _ => {}
       }
     }
@@ -361,12 +376,18 @@ impl Settings {
        sidebar_width = {}\n\
        # theme: \"psychotropic\", \"dark\" or \"high-contrast\"\n\
        theme = \"{}\"\n\
-       reduced_motion = {}\n",
+       reduced_motion = {}\n\
+       # the editors (Instructions, Ctrl+G): line numbers, long lines \
+       wrapped\n\
+       editor_line_numbers = {}\n\
+       editor_wrap = {}\n",
       self.tabs.name(),
       if self.sidebar { "shown" } else { "hidden" },
       self.sidebar_width.round(),
       self.theme.name(),
-      self.reduced_motion
+      self.reduced_motion,
+      self.editor_line_numbers,
+      self.editor_wrap
     )
   }
 }
@@ -403,6 +424,8 @@ mod tests {
       sidebar_width: 333.0,
       theme: ThemeChoice::HighContrast,
       reduced_motion: true,
+      editor_line_numbers: false,
+      editor_wrap: false,
     };
     assert_eq!(Settings::parse(&s.to_text()), s);
     let odd = "tabs = never\nsidebar = \"wide\"\nsidebar_width = 9999\n\
@@ -415,6 +438,11 @@ mod tests {
     let p = Settings::parse("theme = \"dark\"\nreduced_motion = yes\n");
     assert_eq!(p.theme, ThemeChoice::Dark);
     assert!(!p.reduced_motion);
+    // The editors: line numbers and wrapping on unless switched off.
+    assert!(p.editor_line_numbers && p.editor_wrap);
+    let p = Settings::parse("editor_wrap = false\neditor_line_numbers = 1\n");
+    assert!(!p.editor_wrap);
+    assert!(p.editor_line_numbers);
     assert_eq!(Settings::parse(""), Settings::default());
     let dir = std::env::temp_dir()
       .join(format!("chook-gui-settings-{}", std::process::id()));

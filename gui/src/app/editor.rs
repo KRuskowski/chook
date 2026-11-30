@@ -1,5 +1,5 @@
 //! Ctrl+G: chook's own editor for the message being written, larger
-//! than the composer, in a dialog: a monospace field, a Markdown preview
+//! than the composer, in a dialog: a Markdown editor, a Markdown preview
 //! (Ctrl+P), Ctrl+S puts the text back into the composer, Ctrl+Enter
 //! puts it back and sends it, Esc closes and keeps the text for the next
 //! Ctrl+G (as long as the composer was not changed meanwhile).
@@ -60,6 +60,18 @@ impl App {
       let text = self.composer.clone();
       self.send_with_files(text);
     }
+  }
+
+  /// The editors' switches (both editors share them): line numbers
+  /// (`numbers`) and wrapping (`wrap`), kept in the settings.
+  pub(super) fn editor_option(&mut self, which: &str) {
+    let s = &mut self.settings;
+    match which {
+      "numbers" => s.editor_line_numbers = !s.editor_line_numbers,
+      "wrap" => s.editor_wrap = !s.editor_wrap,
+      _ => return,
+    }
+    self.settings_changed = true;
   }
 
   pub(super) fn editor_preview(&mut self) {

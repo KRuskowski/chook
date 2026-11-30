@@ -230,7 +230,7 @@ The brain button at the top (or in the sidebar, the app's menu, Ctrl+Shift+M) op
 - **Search** as you type: the matching notes stay, best first, the words that matched are highlighted, and notes found because they say the same in other words are marked "similar meaning".
 - The **open reminders** are chips at the top, each with its moment and a button to mark it done.
 - **Graph** shows how the notes link to each other (`[[name]]` in their text, explicit links) and to the files, tools and topics they are about: notes as dots in the colour of their layer, bigger when more important, files as small squares, links as dotted lines. It settles into shape as it is drawn; click a dot to see the note. With many notes, the most connected and important ones are shown (up to 200) and the names of the less important ones only on demand.
-- A click on a card shows the note in a pane on the right, with its text, links and what it is about; **Edit** changes it right there, with the body in the same monospace field as the instructions editor.
+- A click on a card shows the note in a pane on the right, with its text, links and what it is about; **Edit** changes it right there, with the body in a monospace field.
 - On a narrow window the columns that do not fit fold into strips with their count; a click unfolds one, and a dragged card can be dropped on a strip too.
 - Esc steps back: out of the form, the note on show, the ticks, the search, then the view.
 

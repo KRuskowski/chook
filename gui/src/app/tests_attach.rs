@@ -406,6 +406,113 @@ fn ctrl_g_opens_the_larger_editor_and_puts_the_text_back() {
   assert!(app.composer.is_empty());
 }
 
+/// The editor's text field in the overlay.
+fn editor_field(app: &App) -> Widget {
+  let mut out = None;
+  walk(app.overlay.as_ref().unwrap(), &mut |w| {
+    if w.id() == Some(crate::view::editor::EDITOR_ID) {
+      out = Some(w.clone());
+    }
+  });
+  out.expect("the editor's field")
+}
+
+/// The middle of row `row` of the editor's field, `x` px from its left
+/// edge (the gutter is at the left).
+fn editor_point(app: &App, row: usize, x: f32) -> Vec2 {
+  let id = crate::view::editor::EDITOR_ID;
+  let b = gloomy_core::text_area::absolute_bounds(
+    app.overlay.as_ref().unwrap(),
+    &app.interaction,
+    id,
+  )
+  .unwrap();
+  let Widget::TextArea {
+    style, font_size, ..
+  } = editor_field(app)
+  else {
+    unreachable!()
+  };
+  let h = font_size * style.line_height;
+  Vec2::new(b.x + x, b.y + style.padding + h * (row as f32 + 0.5))
+}
+
+#[test]
+fn the_editor_has_fira_code_markdown_colours_and_a_line_gutter() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.composer = "# Plan\nfirst step\nsecond step".into();
+  app.input(&ctrl("g"), &mut clip);
+  app.frame(size(), 0.0);
+  let Widget::TextArea {
+    font,
+    line_numbers,
+    wrap,
+    highlighter,
+    ..
+  } = editor_field(&app)
+  else {
+    unreachable!()
+  };
+  assert_eq!(font.as_deref(), Some(gloomy_core::fonts::FIRA_CODE));
+  assert!(line_numbers && wrap, "both on by default");
+  assert_eq!(
+    highlighter,
+    crate::highlight::markdown_editor("Psychotropic")
+  );
+  // A click on the number of line 2 selects that line.
+  app.pointer_down(editor_point(&app, 1, 14.0), Modifiers::NONE, 10, &mut clip);
+  app.pointer_up(editor_point(&app, 1, 14.0));
+  let selected = |app: &App| {
+    app
+      .interaction
+      .text_edit(crate::view::editor::EDITOR_ID)
+      .and_then(|s| s.editor.selected_text().map(str::to_string))
+  };
+  assert_eq!(selected(&app).as_deref(), Some("first step\n"));
+  // Ctrl+C copies it, as any selection.
+  app.input(&ctrl("c"), &mut clip);
+  assert_eq!(clip.text.as_deref(), Some("first step\n"));
+}
+
+#[test]
+fn the_editor_switches_are_remembered_in_the_settings() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.composer = "one\ntwo".into();
+  app.input(&ctrl("g"), &mut clip);
+  app.frame(size(), 0.0);
+  assert!(app.click("editor-opt:numbers"));
+  assert!(app.click("editor-opt:wrap"));
+  assert!(app.settings_changed);
+  assert!(!app.settings.editor_line_numbers && !app.settings.editor_wrap);
+  let text = app.settings.to_text();
+  assert!(text.contains("editor_line_numbers = false"), "{text}");
+  assert!(text.contains("editor_wrap = false"), "{text}");
+  app.frame(size(), 0.0);
+  let Widget::TextArea {
+    line_numbers, wrap, ..
+  } = editor_field(&app)
+  else {
+    unreachable!()
+  };
+  assert!(!line_numbers && !wrap);
+  // Without numbers, a click at the left edge (where the numbers were)
+  // puts the caret at the start of the line; it selects nothing.
+  app.pointer_down(editor_point(&app, 1, 11.0), Modifiers::NONE, 10, &mut clip);
+  app.pointer_up(editor_point(&app, 1, 11.0));
+  let state = app
+    .interaction
+    .text_edit(crate::view::editor::EDITOR_ID)
+    .unwrap();
+  assert_eq!(state.editor.selection(), None);
+  assert_eq!(state.editor.cursor(), 4);
+  // Switched on again, in the Instructions panel's editor too (they
+  // share the settings).
+  assert!(app.click("editor-opt:numbers"));
+  assert!(app.settings.editor_line_numbers);
+}
+
 #[test]
 fn the_composer_has_the_paperclip_screenshot_and_editor_buttons() {
   let mut app = ready();

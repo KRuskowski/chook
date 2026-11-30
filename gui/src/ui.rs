@@ -389,6 +389,10 @@ pub fn markdown_style(theme: &Theme) -> MarkdownStyle {
   let mut s = MarkdownStyle::from_theme(theme);
   s.code_block_background = gloomy_core::srgb_hex("#121212");
   s.show_code_language = true;
+  // Fira Code's letters are smaller than Liberation Mono's at the same
+  // size; at the full size they match the 0.92 the default was made
+  // for.
+  s.code_scale = 1.0;
   s
 }
 
