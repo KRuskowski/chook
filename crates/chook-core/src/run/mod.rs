@@ -135,7 +135,7 @@ pub fn prepare(
     shell: settings.run.shell,
     protect_git: settings.run.protect_git,
     confine: settings.kernel_sandbox(),
-    home: dirs::home_dir().map(|h| canonical(&h)),
+    home: crate::paths::home_dir().map(|h| canonical(&h)),
     temp: PathBuf::new(),
   };
   if let Some(why) = plan::refusal(&inputs) {

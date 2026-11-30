@@ -306,6 +306,10 @@ impl Sandbox {
       .env("XDG_DATA_HOME", self.dir.join("xdg-data"))
       .env("CHOOK_CONFIG", self.dir.join("config.toml"))
       .env("NO_COLOR", "1");
+    // Windows finds its data folder through the shell, not APPDATA: name
+    // it, where the tests look for it elsewhere.
+    #[cfg(windows)]
+    cmd.env("CHOOK_DATA_DIR", self.dir.join("xdg-data").join("chook"));
     for (k, v) in env {
       cmd.env(k, v);
     }
@@ -335,6 +339,13 @@ impl Sandbox {
           Ok(())
         });
       }
+    }
+    // Windows: no console, which chook would ask on (CONIN$) and wait.
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      const DETACHED_PROCESS: u32 = 0x0000_0008;
+      cmd.creation_flags(DETACHED_PROCESS);
     }
     cmd.output().expect("run chook")
   }
@@ -904,6 +915,8 @@ fn helpers_inherit_the_native_provider() {
   git(&project, &["config", "user.name", "Test Person"]);
   git(&project, &["config", "user.email", "test@example.com"]);
   git(&project, &["config", "commit.gpgsign", "false"]);
+  // Line endings as written, whatever the system git config says.
+  git(&project, &["config", "core.autocrlf", "false"]);
   git(&project, &["add", "-A"]);
   git(&project, &["commit", "-q", "-m", "initial"]);
   let mock = MockServer::routed(|req| {

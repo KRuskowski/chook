@@ -7,6 +7,12 @@
 //! hooks run only once the user approved exactly their definition; time
 //! limits hold, and hooks run in their order. Events and `hooks/*`
 //! results are checked against their JSON Schemas.
+//!
+//! Not on Windows yet (each test says so when skipped): the hooks here are
+//! written for `/bin/sh`, while Windows runs them with `cmd.exe`, and a
+//! session whose provider is on this computer (the scripted one) gets no
+//! command sandbox there, so a project's hooks never run and the sandbox
+//! checks have nothing to check. The parsing test runs everywhere.
 
 mod common;
 
@@ -62,6 +68,7 @@ fn audit(home: &Path) -> Vec<Value> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn a_pre_tool_use_hook_refuses_with_its_reason() {
   let (home, project) = world(
     r#"
@@ -139,6 +146,7 @@ run = "echo '{\"decision\":\"allow\"}'"
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn a_post_tool_use_hook_runs_sandboxed_and_talks_to_the_model() {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
   let port = listener.local_addr().unwrap().port();
@@ -204,6 +212,7 @@ shell = "bash"
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn what_a_post_tool_use_hook_did_is_undone_with_the_change() {
   let config = r#"
 [[hooks]]
@@ -236,6 +245,7 @@ shell = "bash"
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn prompt_and_session_hooks_add_context_or_refuse() {
   let (home, project) = world(
     r#"
@@ -301,6 +311,7 @@ run = "cat > stop.json"
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn a_projects_hooks_run_only_once_approved() {
   let (home, project) = world("");
   std::fs::create_dir_all(project.join(".chook")).unwrap();
@@ -363,6 +374,7 @@ fn a_projects_hooks_run_only_once_approved() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn time_limits_hold_and_failing_closed_refuses() {
   let (home, project) = world(
     r#"
@@ -418,6 +430,7 @@ fail = "closed"
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "hooks written for /bin/sh (see the module docs)")]
 fn hooks_run_in_order_user_first_and_skip_what_does_not_match() {
   let (home, project) = world(
     r#"

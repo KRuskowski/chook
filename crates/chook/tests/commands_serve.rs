@@ -131,6 +131,31 @@ impl Server {
         cmd.env(var, v);
       }
     }
+    // What every Windows program has and the AppContainer needs to start
+    // (the profile folders are the test's own, below).
+    #[cfg(windows)]
+    for var in [
+      "SystemDrive",
+      "ComSpec",
+      "PATHEXT",
+      "OS",
+      "PROCESSOR_ARCHITECTURE",
+      "NUMBER_OF_PROCESSORS",
+      "LOCALAPPDATA",
+      "HOMEDRIVE",
+      "HOMEPATH",
+      "USERNAME",
+      "USERDOMAIN",
+      "COMPUTERNAME",
+      "ProgramData",
+      "ProgramFiles",
+      "ProgramFiles(x86)",
+      "CommonProgramFiles",
+    ] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
+    }
     cmd
       .env("HOME", home)
       .env("USERPROFILE", home)
@@ -361,7 +386,8 @@ fn error_code(reply: &Value) -> i64 {
   reply["error"]["code"].as_i64().unwrap_or(0)
 }
 
-/// The provider: a `run_command` call first, then an answer.
+/// The provider: a `run_command` call first, then an answer. No space
+/// before `&&`: cmd.exe would echo it.
 fn router(req: &Value) -> Vec<Value> {
   let answered = req["messages"]
     .as_array()
@@ -371,7 +397,7 @@ fn router(req: &Value) -> Vec<Value> {
   }
   vec![json!({"tool_calls": [{"index": 0, "id": "c1", "function": {
     "name": "run_command",
-    "arguments": "{\"command\":\"echo hi-from-serve && echo two\"}"}}]})]
+    "arguments": "{\"command\":\"echo hi-from-serve&& echo two\"}"}}]})]
 }
 
 #[test]
@@ -384,6 +410,7 @@ fn commands_are_reported_listed_and_read() {
     Server::start(home.path(), &project, &url, &["--allow", "run:echo*"]);
   server.ok("turn/send", json!({"text": "run it"}));
   let mut events = Vec::new();
+  let mut asked = 0;
   let deadline = Instant::now() + STEP;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
@@ -392,18 +419,31 @@ fn commands_are_reported_listed_and_read() {
       continue;
     }
     let event = msg["params"].clone();
+    // On Windows a provider on this computer keeps the session out of its
+    // AppContainer, and then commands are not confined either: each one
+    // asks, whatever the rules say.
+    if event["type"] == "approval_requested" {
+      assert!(cfg!(windows), "unexpected approval request {event}");
+      server.send(
+        "approval/answer",
+        json!({"id": event["id"], "decision": "yes"}),
+      );
+      asked += 1;
+      continue;
+    }
     let done = event["type"] == "turn_finished";
     events.push(event);
     if done {
       break;
     }
   }
+  assert_eq!(asked, usize::from(cfg!(windows)), "{events:#?}");
   let of = |t: &str| -> Vec<&Value> {
     events.iter().filter(|e| e["type"] == t).collect()
   };
   let started = of("command_started");
   assert_eq!(started.len(), 1, "{events:#?}");
-  assert_eq!(started[0]["command"], "echo hi-from-serve && echo two");
+  assert_eq!(started[0]["command"], "echo hi-from-serve&& echo two");
   assert_eq!(started[0]["cwd"], ".");
   assert!(started[0]["tool_id"].is_string(), "{:#}", started[0]);
   let output: String = of("command_output")
@@ -441,4 +481,40 @@ fn commands_are_reported_listed_and_read() {
   let reply =
     server.call("commands/output", json!({"id": "x"}), &mut Vec::new());
   assert_eq!(error_code(&reply), -32602, "{reply}");
+}
+
+/// Windows cannot keep a repository's `.git` read only for confined
+/// commands: the startup line (`commands/list`'s `sandbox`, the same text)
+/// says so, and only where there is a `.git`.
+#[cfg(windows)]
+#[test]
+fn windows_says_that_git_is_not_protected() {
+  let home = tempfile::tempdir().unwrap();
+  // Not on this computer, or the session (and with it the commands) would
+  // not be confined (see above). Never reached: this test sends no turn.
+  // 192.0.2.0/24 is for documentation only (RFC 5737).
+  let url = "http://192.0.2.1:9/v1";
+  // The line, and the session's status for the message when it fails.
+  let line = |project: &Path| -> (String, Value) {
+    let mut server = Server::start(home.path(), project, url, &[]);
+    let list = server.ok("commands/list", json!({}));
+    fits("command-list.json", &list);
+    let line = list["sandbox"].as_str().expect("commands are there");
+    (line.to_string(), server.ok("status", json!({})))
+  };
+  let plain = home.path().join("plain");
+  std::fs::create_dir_all(&plain).unwrap();
+  let (without, status) = line(&plain);
+  assert!(
+    without.starts_with("commands: AppContainer chook.run."),
+    "{without}\n{status:#}"
+  );
+  assert!(!without.contains(".git"), "{without}");
+  let repo = home.path().join("repo");
+  std::fs::create_dir_all(repo.join(".git")).unwrap();
+  let (with, status) = line(&repo);
+  assert!(
+    with.contains(".git is not protected: Windows cannot make it read only"),
+    "{with}\n{status:#}"
+  );
 }

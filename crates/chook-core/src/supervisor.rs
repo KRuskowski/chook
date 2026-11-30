@@ -2405,9 +2405,13 @@ fn add_rule(class: &str, glob: Option<&str>, policy: &str) -> Result<Reply> {
   {
     bail!("`..` is not allowed in a rule");
   }
-  let rule =
-    parse_rule(&text, policy, Source::Session, dirs::home_dir().as_deref())
-      .map_err(|e| anyhow!("{e}"))?;
+  let rule = parse_rule(
+    &text,
+    policy,
+    Source::Session,
+    crate::paths::home_dir().as_deref(),
+  )
+  .map_err(|e| anyhow!("{e}"))?;
   let path =
     crate::config::config_path().context("this system has no config folder")?;
   let already = !crate::config::add_rule_at(&path, &rule)?;

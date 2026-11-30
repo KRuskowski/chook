@@ -1,5 +1,5 @@
 # Formatting, lints and tests on Linux, for chook and the desktop app
-# (gui/), plus a Windows build check of both.
+# (gui/), plus chook's tests and a build check of both on Windows.
 name: CI
 
 on:
@@ -105,7 +105,7 @@ jobs:
       - run: cargo test --locked
 
   windows:
-    name: build (Windows)
+    name: build, tests (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,9 +116,22 @@ jobs:
           rustup toolchain install "$env:RUST_TOOLCHAIN" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN"
       - run: cargo build --locked --workspace --all-targets
-      # The AppContainer sandbox for real: a process in the sandbox reaches
-      # only its folders, starts no programs, and nothing is left behind.
-      - run: cargo test --locked -p chook-core --test appcontainer
+      # All tests with MSVC, the AppContainer sandbox for real among them: a
+      # process in the sandbox reaches only its folders, starts no
+      # programs, and nothing is left behind. Hermetic: no model download,
+      # chook's config and data folder in the runner's temporary folder,
+      # no global git config (the tests set up their repositories
+      # themselves). Where the runner has a desktop the user would see,
+      # the check that a screenshot without one is refused is left out (it
+      # would open the snipping overlay); the supervisor test says so. The
+      # hooks tests in tests/hooks_serve.rs are written for /bin/sh and
+      # show as ignored here (see that file).
+      - run: cargo test --workspace --locked
+        env:
+          CHOOK_NO_MODEL_DOWNLOAD: "1"
+          CHOOK_CONFIG: ${{ runner.temp }}\chook-home\config.toml
+          CHOOK_DATA_DIR: ${{ runner.temp }}\chook-home\data
+          GIT_CONFIG_GLOBAL: NUL
       # The desktop app with MSVC; d3dcompiler and rc.exe (for the icon)
       # come with the Windows SDK on the runner.
       - run: cargo build --locked --manifest-path gui/Cargo.toml

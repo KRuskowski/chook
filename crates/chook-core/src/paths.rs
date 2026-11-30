@@ -11,6 +11,21 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// The user's home folder, which `~` stands for. On Windows
+/// `USERPROFILE`, as Windows itself takes it for the AppData folders
+/// that chook's config and data live in (`dirs::home_dir` asks the
+/// registry instead, so with `USERPROFILE` set elsewhere `~` and the data
+/// folder were in two different homes); without it, and elsewhere,
+/// `dirs::home_dir` (`HOME` on Unix).
+pub fn home_dir() -> Option<PathBuf> {
+  #[cfg(windows)]
+  if let Some(home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty())
+  {
+    return Some(PathBuf::from(home));
+  }
+  dirs::home_dir()
+}
+
 /// `std::fs::canonicalize`, on Windows without the verbatim prefix where
 /// the path names the same file without it. Elsewhere exactly
 /// `std::fs::canonicalize`.

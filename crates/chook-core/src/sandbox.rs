@@ -1356,6 +1356,11 @@ fn split_existing(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
   let mut missing = Vec::new();
   loop {
     match fs::symlink_metadata(&current) {
+      // Windows says "not found" for a path through a file, where Unix
+      // says "not a directory" at once.
+      Ok(meta) if meta.is_file() && !missing.is_empty() => {
+        return Err(io::ErrorKind::NotADirectory.into());
+      }
       Ok(_) => return Ok((current, missing)),
       Err(e) if e.kind() == io::ErrorKind::NotFound => {
         match current.file_name() {

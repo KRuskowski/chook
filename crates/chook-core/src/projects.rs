@@ -286,7 +286,8 @@ impl Guard {
       .map(|p| canonical_or_parent(&p))
       .collect();
     Guard {
-      home: dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h)),
+      home: crate::paths::home_dir()
+        .map(|h| crate::paths::canonical(&h).unwrap_or(h)),
       own,
     }
   }
@@ -347,7 +348,7 @@ pub fn expand(path: &str) -> PathBuf {
 /// The home folder. In a Windows AppContainer the profile folder
 /// cannot be looked up, so the environment says it there.
 fn home_dir() -> Option<PathBuf> {
-  dirs::home_dir().or_else(|| {
+  crate::paths::home_dir().or_else(|| {
     ["USERPROFILE", "HOME"]
       .iter()
       .filter_map(std::env::var_os)
@@ -624,7 +625,7 @@ pub fn list(dir: &Path) -> Result<Vec<Project>> {
 /// A path as a project file keeps it: `~/...` below the home folder,
 /// with `/` separators, else as it is.
 fn stored_path(path: &Path) -> String {
-  if let Some(home) = dirs::home_dir() {
+  if let Some(home) = crate::paths::home_dir() {
     let home = crate::paths::canonical(&home).unwrap_or(home);
     if let Ok(rest) = path.strip_prefix(&home)
       && rest.components().next().is_some()

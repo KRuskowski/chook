@@ -558,6 +558,8 @@ fn scratch(extra: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
   tgit(&shop, &["config", "user.name", "Test Person"]);
   tgit(&shop, &["config", "user.email", "test@example.com"]);
   tgit(&shop, &["config", "commit.gpgsign", "false"]);
+  // Line endings as written, whatever the system git config says.
+  tgit(&shop, &["config", "core.autocrlf", "false"]);
   std::fs::write(shop.join("lib.rs"), "pub fn price() -> u32 { 1 }\n").unwrap();
   tgit(&shop, &["add", "-A"]);
   tgit(&shop, &["commit", "-q", "-m", "initial"]);

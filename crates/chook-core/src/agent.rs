@@ -295,7 +295,7 @@ impl Agent {
       supervisor,
       exec: settings.exec.clone(),
       user_file: settings.user_file.clone(),
-      home: dirs::home_dir(),
+      home: crate::paths::home_dir(),
       memory: None,
       instructions: None,
       documents: None,

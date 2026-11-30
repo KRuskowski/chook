@@ -838,11 +838,18 @@ fn chook_sessions_lists_and_deletes_saved_conversations() {
   std::fs::create_dir_all(&docs).unwrap();
   std::fs::write(docs.join("set.json"), "{}").unwrap();
   let chook = |args: &[&str]| {
-    Command::new(env!("CARGO_BIN_EXE_chook"))
-      .args(args)
-      .env_clear()
-      .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    cmd.args(args).env_clear();
+    // What a Windows program needs besides PATH.
+    for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+      if let Some(v) = std::env::var_os(var) {
+        cmd.env(var, v);
+      }
+    }
+    cmd
       .env("HOME", &dir)
+      .env("USERPROFILE", &dir)
+      .env("APPDATA", dir.join("appdata"))
       .env("CHOOK_DATA_DIR", dir.join("data"))
       .env("CHOOK_CONFIG", dir.join("config.toml"))
       .stdin(Stdio::null())

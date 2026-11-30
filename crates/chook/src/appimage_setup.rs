@@ -38,7 +38,7 @@ pub fn offer() {
   if known.is_some_and(|a| a.file == file) {
     return;
   }
-  let Some(home) = dirs::home_dir() else {
+  let Some(home) = chook_core::paths::home_dir() else {
     return;
   };
   eprint!(

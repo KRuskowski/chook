@@ -549,7 +549,7 @@ impl Core {
       root: self.setup.root.clone(),
       read: def.read.iter().map(|p| expand_home(p)).collect(),
       write: def.write.iter().map(|p| expand_home(p)).collect(),
-      home: dirs::home_dir(),
+      home: crate::paths::home_dir(),
       protected: self.setup.protected.clone(),
       temp: temp.clone(),
       folders: self.setup.folders.clone(),

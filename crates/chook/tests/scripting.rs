@@ -291,10 +291,15 @@ fn limits_stop_the_run_with_their_own_exit_code() {
 
 #[test]
 fn a_hook_that_refuses_the_question_and_a_custom_command() {
-  let (home, project) = world(
-    "[[hooks]]\nevent = \"UserPromptSubmit\"\n\
-     run = \"grep -q secret && { echo no >&2; exit 2; }; true\"\n",
-  );
+  // The hook runs in the commands' shell: cmd.exe on Windows.
+  let run = if cfg!(windows) {
+    "findstr /c:secret >nul && (echo no 1>&2 & exit 2) || exit /b 0"
+  } else {
+    "grep -q secret && { echo no >&2; exit 2; }; true"
+  };
+  let (home, project) = world(&format!(
+    "[[hooks]]\nevent = \"UserPromptSubmit\"\nrun = '{run}'\n"
+  ));
   std::fs::create_dir_all(project.join(".chook/commands")).unwrap();
   std::fs::write(project.join(".chook/commands/hi.md"), "Say hi to $1.")
     .unwrap();

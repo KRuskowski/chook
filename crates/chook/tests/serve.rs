@@ -592,6 +592,8 @@ fn helper_approvals_reach_the_client_that_asks_for_them() {
   tgit(&project, &["config", "user.name", "Test Person"]);
   tgit(&project, &["config", "user.email", "test@example.com"]);
   tgit(&project, &["config", "commit.gpgsign", "false"]);
+  // Line endings as written, whatever the system git config says.
+  tgit(&project, &["config", "core.autocrlf", "false"]);
   tgit(&project, &["add", "-A"]);
   tgit(&project, &["commit", "-q", "-m", "initial"]);
   // The helper runs with --yes, but an `ask` rule still asks.
@@ -710,6 +712,8 @@ fn without_helper_approvals_the_engine_answers_unavailable() {
   tgit(&project, &["config", "user.name", "Test Person"]);
   tgit(&project, &["config", "user.email", "test@example.com"]);
   tgit(&project, &["config", "commit.gpgsign", "false"]);
+  // Line endings as written, whatever the system git config says.
+  tgit(&project, &["config", "core.autocrlf", "false"]);
   tgit(&project, &["add", "-A"]);
   tgit(&project, &["commit", "-q", "-m", "initial"]);
   std::fs::write(

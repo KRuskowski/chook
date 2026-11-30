@@ -10,9 +10,9 @@ Every version on the [releases page](https://github.com/KRuskowski/chook/release
 | `chook-<version>-x86_64.msi` | Windows 10 and 11, installer |
 | `chook-<version>-x86_64-windows.zip` | Windows 10 and 11, without installing |
 | `chook-<version>-x86_64.AppImage` | any Linux distribution (x86_64): chook and the desktop app in one file that updates itself |
-| `chook-<version>-aarch64.AppImage` | any Linux distribution (ARM64): chook, without the desktop app |
+| `chook-<version>-aarch64.AppImage` | the same for ARM64 |
 | `chook-<version>-x86_64-linux.tar.gz`, `chook-<version>-aarch64-linux.tar.gz` | scripts and servers (fully static binary, no updates) |
-| `chook-gui_<version>-1_amd64.deb` | the desktop app for Debian 12, Ubuntu 22.04 and newer (x86_64) |
+| `chook-gui_<version>-1_amd64.deb`, `chook-gui_<version>-1_arm64.deb` | the desktop app for Debian 12, Ubuntu 22.04 and newer (x86_64, ARM64) |
 | `chook-gui-<version>-x86_64-windows.zip` | the desktop app for Windows, without installing (the `.msi` already includes it) |
 | `chook-gui-<version>-x86_64-linux.tar.gz` | the desktop app for other Linux distributions (x86_64, glibc 2.31 or newer), without updates; the AppImage has it too |
 | `SHA256SUMS`, `SHA256SUMS.minisig` | checksums of all of the above, and their signature |
@@ -63,7 +63,7 @@ sudo apt install chook          # and chook-gui for the desktop app
 
 The repository is signed with its own key, which apt checks; `signed-by` makes apt trust that key for this repository only. Without the repository, `chook update` downloads the newer package, checks its signature and prints the `sudo apt install ./…` line to install it.
 
-For the desktop app, install its package together with chook's (x86_64 only):
+For the desktop app, install its package together with chook's (on ARM64, the two `arm64` packages):
 
 ```sh
 sudo apt install ./chook_0.1.0-1_amd64.deb ./chook-gui_0.1.0-1_amd64.deb
@@ -125,7 +125,6 @@ The first time it runs in a terminal, chook offers to add itself to your app men
 - `chook.AppImage` in a terminal runs chook; `chook.AppImage --gui`, the `chook-gui` link, the menu entry, or a double click in the file manager start the desktop app.
 - **FUSE.** An AppImage mounts itself with FUSE, which desktop installations have. On a minimal system or in a container without it, it stops with `Cannot mount AppImage, please check your FUSE setup`; install `fuse3`, or set `APPIMAGE_EXTRACT_AND_RUN=1`, which unpacks it to `/tmp` at every start instead (a little slower). For servers, the Debian package or the archive below fit better.
 - **Updates** need the AppImage's folder to be yours (it is replaced there). chook keeps the old file until the new one has started once.
-- The ARM64 AppImage has chook only; the desktop app is not built for ARM64 yet.
 - **Ubuntu 23.10 and later**: AppArmor gives the AppImage no user namespaces, so the model's commands can change the repositories' `.git` (the startup line says `.git is not protected`); everything else in their sandbox holds. The Debian package or the tar.gz with an AppArmor profile protect `.git` too ([docs/commands.md](commands.md#ubuntu-and-apparmor)).
 
 ## Linux without a package (tar.gz)

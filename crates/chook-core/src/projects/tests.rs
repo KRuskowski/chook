@@ -47,9 +47,10 @@ fn a_project_file_names_its_folders() {
   let d = dirs();
   let api = d.base.join("home/dev/api");
   let notes = d.base.join("home/notes");
+  // Literal TOML strings ('...'): Windows paths have backslashes.
   let text = format!(
-    "folders = [\n  {{ path = \"{}\", name = \"backend\" }},\n  {{ path = \
-     \"{}\", access = \"read\" }},\n]\nmodel = \"m-1\"\nmode = \"ask\"\n\
+    "folders = [\n  {{ path = '{}', name = \"backend\" }},\n  {{ path = \
+     '{}', access = \"read\" }},\n]\nmodel = \"m-1\"\nmode = \"ask\"\n\
      order = [\"backend\"]\n",
     api.display(),
     notes.display()
@@ -68,15 +69,21 @@ fn a_project_file_names_its_folders() {
   assert_eq!(p.order, ["backend"]);
   assert_eq!(p.folders.summary(), "backend (rw) · notes (ro)");
   // Also as an array of tables.
-  let text = format!("[[folders]]\npath = \"{}\"\n", api.display());
+  let text = format!("[[folders]]\npath = '{}'\n", api.display());
   let p = parse("one", Path::new("one.toml"), &text).unwrap();
   assert_eq!(p.folders.list[0].name, "api");
 }
 
 #[test]
 fn bad_project_files_say_what_is_wrong() {
+  // The paths below are absolute on Unix; on Windows they need a drive.
   let e = |text: &str| {
-    parse("p", Path::new("p.toml"), text)
+    let text = if cfg!(windows) {
+      text.replace("\"/", "\"C:/")
+    } else {
+      text.to_string()
+    };
+    parse("p", Path::new("p.toml"), &text)
       .unwrap_err()
       .to_string()
   };

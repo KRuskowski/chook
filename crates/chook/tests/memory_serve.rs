@@ -502,6 +502,8 @@ fn scratch(name: &str, git: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
     tgit(&project, &["config", "user.name", "Test Person"]);
     tgit(&project, &["config", "user.email", "test@example.com"]);
     tgit(&project, &["config", "commit.gpgsign", "false"]);
+    // Line endings as written, whatever the system git config says.
+    tgit(&project, &["config", "core.autocrlf", "false"]);
     tgit(&project, &["add", "-A"]);
     tgit(&project, &["commit", "-q", "-m", "initial"]);
   }

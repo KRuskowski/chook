@@ -2187,8 +2187,9 @@ mod tests {
       .expect("git");
     assert!(
       out.status.success(),
-      "git {args:?}: {}",
-      String::from_utf8_lossy(&out.stderr)
+      "git {args:?}: {}{}",
+      String::from_utf8_lossy(&out.stderr),
+      String::from_utf8_lossy(&out.stdout)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
   }
@@ -2208,8 +2209,10 @@ mod tests {
     tgit(&root, &["config", "user.name", "Test Person"]);
     tgit(&root, &["config", "user.email", "test@example.com"]);
     // The merge runs with the user's configuration; this user does not
-    // sign.
+    // sign, and keeps line endings as they are (Git for Windows' own
+    // config turns on core.autocrlf, which would check out CRLF).
     tgit(&root, &["config", "commit.gpgsign", "false"]);
+    tgit(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("calc.py"), "def add(a, b):\n  return a - b\n")
       .unwrap();
     std::fs::write(root.join("README"), "hello\n").unwrap();
@@ -2543,8 +2546,9 @@ mod multi_tests {
       .expect("git");
     assert!(
       out.status.success(),
-      "git {args:?}: {}",
-      String::from_utf8_lossy(&out.stderr)
+      "git {args:?}: {}{}",
+      String::from_utf8_lossy(&out.stderr),
+      String::from_utf8_lossy(&out.stdout)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
   }
@@ -2555,6 +2559,8 @@ mod multi_tests {
     tgit(dir, &["config", "user.name", "Test Person"]);
     tgit(dir, &["config", "user.email", "test@example.com"]);
     tgit(dir, &["config", "commit.gpgsign", "false"]);
+    // Line endings as written (see `fixture` in the tests above).
+    tgit(dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(dir.join(file), text).unwrap();
     tgit(dir, &["add", "-A"]);
     tgit(dir, &["commit", "-q", "-m", "initial"]);
@@ -2639,11 +2645,10 @@ mod multi_tests {
     std::fs::create_dir_all(&empty).unwrap();
     let err = repo_set(&empty, &[], &[]).unwrap_err().to_string();
     assert!(err.contains("not the top of a git repository"), "{err}");
-    // Two folders that would get the same name.
-    repo(&shop.join("API"), "a", "a\n");
-    if crate::paths::canonical(shop.join("API")).unwrap()
-      != crate::paths::canonical(shop.join("api")).unwrap()
-    {
+    // Two folders that would get the same name, where the file system
+    // tells them apart (on Windows and macOS `API` is `api` already).
+    if !shop.join("API").exists() {
+      repo(&shop.join("API"), "a", "a\n");
       let err = repo_set(&shop, &[], &[]).unwrap_err().to_string();
       assert!(err.contains("both be called `api`"), "{err}");
     }

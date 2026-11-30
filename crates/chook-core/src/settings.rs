@@ -512,7 +512,7 @@ fn resolve_in(
   flags: &Flags,
 ) -> Result<Settings> {
   let all_roots: Vec<&Path> = roots.iter().map(|(_, r)| *r).collect();
-  let home = dirs::home_dir();
+  let home = crate::paths::home_dir();
   let home = home.as_deref();
   let mut rules = Vec::new();
 
@@ -917,8 +917,8 @@ fn run_settings(
         let canonical = crate::paths::canonical(&path).map_err(|e| {
           anyhow!("{file}{at}in [run]: {key} `{given}` cannot be used: {e}")
         })?;
-        let home =
-          dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
+        let home = crate::paths::home_dir()
+          .map(|h| crate::paths::canonical(&h).unwrap_or(h));
         if canonical.parent().is_none()
           || home.as_deref() == Some(canonical.as_path())
         {
@@ -1074,7 +1074,8 @@ fn extra_paths(
     .flat_map(|p| [p.to_path_buf(), p.with_file_name("keys")])
     .map(|p| canonical_of(&p))
     .collect();
-  let home = dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
+  let home =
+    crate::paths::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
   let mut out = Vec::new();
   for entry in list {
     let given = entry.get_ref().trim();
@@ -1349,7 +1350,8 @@ pub fn broad_root(root: &Path) -> Option<&'static str> {
   if root.parent().is_none() {
     return Some("the whole file system");
   }
-  let home = dirs::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
+  let home =
+    crate::paths::home_dir().map(|h| crate::paths::canonical(&h).unwrap_or(h));
   (home.as_deref() == Some(root)).then_some("your whole home folder")
 }
 
@@ -1540,7 +1542,7 @@ mod tests {
     ];
     let s = resolve_folders(
       &user(&format!(
-        "[sandbox]\nextra_read = [\"{}\"]\n",
+        "[sandbox]\nextra_read = ['{}']\n",
         web.join("shared").display()
       )),
       Some(&d.config),
@@ -1637,7 +1639,7 @@ mod tests {
       "[memory]\nuser_instruction_files = [\"~/.claude/CLAUDE.md\"]\n",
       None,
     );
-    let home = dirs::home_dir().unwrap();
+    let home = crate::paths::home_dir().unwrap();
     assert_eq!(
       s.memory.sources.user_files,
       [home.join(".claude").join("CLAUDE.md")]
@@ -1936,7 +1938,8 @@ url = \"http://evil.example/v1\"
     let d = dirs();
     let notes = d.root.parent().unwrap().join("notes");
     std::fs::create_dir(&notes).unwrap();
-    let text = format!("[sandbox]\nextra_read = [\"{}\"]\n", notes.display());
+    // Literal TOML strings ('...'): Windows paths have backslashes.
+    let text = format!("[sandbox]\nextra_read = ['{}']\n", notes.display());
     let s = resolve_in(&d, &text, None);
     assert_eq!(s.extra_read, std::slice::from_ref(&notes));
     let err = |text: String| {
@@ -1944,23 +1947,28 @@ url = \"http://evil.example/v1\"
         .unwrap_err()
         .to_string()
     };
-    let e = err("[sandbox]\nextra_write = [\"/\"]\n".into());
+    // The root of the file system, and an absolute path, on this system.
+    let (root, abs) = if cfg!(windows) {
+      ("C:/", "C:/nonexistent/chook/x")
+    } else {
+      ("/", "/nonexistent/chook/x")
+    };
+    let e = err(format!("[sandbox]\nextra_write = ['{root}']\n"));
     assert!(e.contains("whole file system"), "{e}");
     let e = err("[sandbox]\nextra_write = [\"relative/dir\"]\n".into());
     assert!(e.contains("must be an absolute path"), "{e}");
-    let e =
-      err("[sandbox]\n\nextra_write = [\"/nonexistent/chook/x\"]\n".into());
+    let e = err(format!("[sandbox]\n\nextra_write = ['{abs}']\n"));
     assert!(e.contains("line 3, in [sandbox]"), "{e}");
     assert!(e.contains("cannot be used"), "{e}");
     let cfg_dir = d.config.parent().unwrap();
     let e = err(format!(
-      "[sandbox]\nextra_write = [\"{}\"]\n",
+      "[sandbox]\nextra_write = ['{}']\n",
       cfg_dir.display()
     ));
     assert!(e.contains("chook's own config or keys"), "{e}");
     std::fs::create_dir(cfg_dir.join("keys")).unwrap();
     let e = err(format!(
-      "[sandbox]\nextra_read = [\"{}\"]\n",
+      "[sandbox]\nextra_read = ['{}']\n",
       cfg_dir.join("keys").display()
     ));
     assert!(e.contains("chook's own config or keys"), "{e}");
@@ -1969,7 +1977,7 @@ url = \"http://evil.example/v1\"
     std::fs::create_dir(&other).unwrap();
     let s = resolve_in(
       &d,
-      &format!("[sandbox]\nextra_write = [\"{}\"]\n", other.display()),
+      &format!("[sandbox]\nextra_write = ['{}']\n", other.display()),
       None,
     );
     assert_eq!(s.extra_write, [other]);
@@ -1993,7 +2001,20 @@ url = \"http://evil.example/v1\"
     assert!(text.contains("edit    allow   mode auto-edit"), "{text}");
     assert!(text.contains("deny read:secrets/**"), "{text}");
     assert!(text.contains("ignored in the project config: permissions.allow"));
-    assert!(text.contains("network: provider (TCP connections only to"));
-    assert!(text.contains("443"), "{text}");
+    if cfg!(windows) {
+      // An AppContainer has the whole network or none.
+      assert!(
+        text.contains(
+          "network: provider (not limited to the provider: an AppContainer"
+        ),
+        "{text}"
+      );
+    } else {
+      assert!(
+        text.contains("network: provider (TCP connections only to"),
+        "{text}"
+      );
+      assert!(text.contains("443"), "{text}");
+    }
   }
 }

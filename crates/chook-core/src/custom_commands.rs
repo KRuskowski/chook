@@ -162,7 +162,7 @@ impl Sources {
     Sources {
       user_dir: config_file.and_then(Path::parent).map(Path::to_path_buf),
       claude_user_dir: on(cfg.and_then(|c| c.claude_user), false)
-        .then(|| dirs::home_dir().map(|h| h.join(".claude")))
+        .then(|| crate::paths::home_dir().map(|h| h.join(".claude")))
         .flatten(),
       folders,
       claude: on(cfg.and_then(|c| c.claude), true),
