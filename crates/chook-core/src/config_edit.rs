@@ -1,0 +1,611 @@
+//! The user's settings one at a time, for `chook config` and the
+//! desktop app's Settings: which settings can be changed this way, what
+//! the config file sets for them, checking a new value before anything
+//! is written, and a report of the providers with where their keys come
+//! from (never the keys themselves).
+//!
+//! Changes go through [`config::edit_config_at`], which keeps the file's
+//! comments and layout, refuses to write a file that would not load, and
+//! replaces the file in one step.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chook_protocol::{ConfigReport, KeyReport, ProviderReport, SettingReport};
+
+use crate::config::{self, Auth, FileConfig, Overrides, Protocol};
+use crate::keystore;
+
+/// What values a setting takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+  Bool,
+  Choice(&'static [&'static str]),
+  Int { min: i64, max: i64 },
+  Float { min: f64, max: f64 },
+  Text,
+}
+
+impl Kind {
+  pub fn name(self) -> &'static str {
+    match self {
+      Kind::Bool => "bool",
+      Kind::Choice(_) => "choice",
+      Kind::Int { .. } => "int",
+      Kind::Float { .. } => "float",
+      Kind::Text => "text",
+    }
+  }
+}
+
+/// A setting `chook config set` changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Setting {
+  /// Dotted for a section: `memory.enabled`.
+  pub key: &'static str,
+  pub kind: Kind,
+  /// What applies when the file does not set it ("" when that depends).
+  pub default: &'static str,
+}
+
+const fn setting(
+  key: &'static str,
+  kind: Kind,
+  default: &'static str,
+) -> Setting {
+  Setting { key, kind, default }
+}
+
+/// The effort levels (see [`crate::effort`]).
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// The permission modes (see [`crate::permissions::Mode`]).
+pub const MODES: &[&str] = &["chat", "plan", "ask", "auto-edit", "yolo"];
+
+/// The settings that can be changed one at a time, besides the
+/// providers' (see [`find`]).
+pub const SETTINGS: &[Setting] = &[
+  setting("default", Kind::Text, ""),
+  setting("effort", Kind::Choice(EFFORTS), ""),
+  setting("permissions.mode", Kind::Choice(MODES), "auto-edit"),
+  setting("helpers.orchestrate", Kind::Bool, "true"),
+  setting("max_agents", Kind::Int { min: 1, max: 16 }, "3"),
+  setting("memory.enabled", Kind::Bool, "true"),
+  setting(
+    "memory.embeddings",
+    Kind::Choice(&["local", "off"]),
+    "local",
+  ),
+  setting("web.enabled", Kind::Bool, "true"),
+  setting(
+    "web.search",
+    Kind::Choice(&["provider", "searxng", "brave", "tavily", "off"]),
+    "",
+  ),
+  setting("web.searxng_url", Kind::Text, ""),
+  setting("context.auto_compact", Kind::Bool, "true"),
+  setting(
+    "context.threshold",
+    Kind::Float {
+      min: 0.5,
+      max: 0.95,
+    },
+    "0.8",
+  ),
+  setting(
+    "context.history",
+    Kind::Choice(&["off", "project", "all"]),
+    "off",
+  ),
+  setting("updates.check", Kind::Bool, "true"),
+  setting("updates.apply", Kind::Bool, "true"),
+];
+
+/// The setting `key` names: one of [`SETTINGS`], or a provider's
+/// `providers.NAME.model`, `.url` or `.auth` (`none` for a server
+/// without a key, `bearer` for the usual key).
+pub fn find(key: &str) -> Option<Setting> {
+  if let Some(s) = SETTINGS.iter().find(|s| s.key == key) {
+    return Some(*s);
+  }
+  let rest = key.strip_prefix("providers.")?;
+  let (name, field) = rest.rsplit_once('.')?;
+  keystore::check_name(name).ok()?;
+  let kind = match field {
+    "model" | "url" => Kind::Text,
+    "auth" => Kind::Choice(&["none", "bearer"]),
+    _ => return None,
+  };
+  let key = match field {
+    "model" => "providers.*.model",
+    "url" => "providers.*.url",
+    _ => "providers.*.auth",
+  };
+  Some(Setting {
+    key,
+    kind,
+    default: "",
+  })
+}
+
+/// Checks `value` for `key` and turns it into what goes into the file.
+pub fn parse_value(key: &str, value: &str) -> Result<toml_edit::Value> {
+  let Some(s) = find(key) else {
+    bail!("`{key}` is not a setting chook config can change");
+  };
+  let value = value.trim();
+  Ok(match s.kind {
+    Kind::Bool => match value {
+      "true" | "on" | "yes" => true.into(),
+      "false" | "off" | "no" => false.into(),
+      _ => bail!("{key} is true or false, not `{value}`"),
+    },
+    Kind::Choice(list) => {
+      if !list.contains(&value) {
+        bail!("{key} is one of {}, not `{value}`", list.join(", "));
+      }
+      value.into()
+    }
+    Kind::Int { min, max } => match value.parse::<i64>() {
+      Ok(n) if (min..=max).contains(&n) => n.into(),
+      _ => bail!("{key} is a whole number from {min} to {max}, not `{value}`"),
+    },
+    Kind::Float { min, max } => match value.parse::<f64>() {
+      Ok(n) if (min..=max).contains(&n) => n.into(),
+      _ => bail!("{key} is a number from {min} to {max}, not `{value}`"),
+    },
+    Kind::Text => {
+      if value.is_empty() {
+        bail!("{key} cannot be empty; unset it instead");
+      }
+      if (key.ends_with(".url") || key == "web.searxng_url")
+        && let Err(why) = crate::login::check_url(value)
+      {
+        bail!("{key}: {why}");
+      }
+      if key.ends_with(".url") || key == "web.searxng_url" {
+        return Ok(value.trim_end_matches('/').into());
+      }
+      value.into()
+    }
+  })
+}
+
+/// The key's path in the file: `["memory", "enabled"]`; a provider's
+/// name stays one piece even with dots elsewhere.
+fn path_of(key: &str) -> Vec<String> {
+  if let Some(rest) = key.strip_prefix("providers.")
+    && let Some((name, field)) = rest.rsplit_once('.')
+  {
+    return vec!["providers".into(), name.into(), field.into()];
+  }
+  key.split('.').map(str::to_string).collect()
+}
+
+/// Sets `key` to `value` in `doc` (checked with [`parse_value`]),
+/// creating its section when needed.
+pub fn set(
+  doc: &mut toml_edit::DocumentMut,
+  key: &str,
+  value: &str,
+) -> Result<()> {
+  let value = parse_value(key, value)?;
+  let path = path_of(key);
+  let (last, sections) = path.split_last().context("empty key")?;
+  if sections.is_empty() {
+    let first_setting = !doc.as_table().iter().any(|(_, item)| item.is_value());
+    let new = doc.get(last).is_none();
+    put(doc.as_table_mut(), last, value);
+    if first_setting && new {
+      config::keep_file_comment_on_top(doc, last);
+    }
+    return Ok(());
+  }
+  let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+  for (i, name) in sections.iter().enumerate() {
+    if table.get(name).is_none() {
+      let mut t = toml_edit::Table::new();
+      // `[providers.NAME]`, not an empty `[providers]` above it.
+      t.set_implicit(i == 0 && name == "providers");
+      table.insert(name, toml_edit::Item::Table(t));
+    }
+    let at = sections[..=i].join(".");
+    table = table
+      .get_mut(name)
+      .and_then(|item| item.as_table_like_mut())
+      .with_context(|| format!("`{at}` in the config file is not a table"))?;
+  }
+  put(table, last, value);
+  Ok(())
+}
+
+/// Puts `value` at `key` of `table`. A value that is there already is
+/// replaced in place: the comments above it and after it stay.
+fn put(
+  table: &mut dyn toml_edit::TableLike,
+  key: &str,
+  value: toml_edit::Value,
+) {
+  match table.get_mut(key) {
+    Some(toml_edit::Item::Value(old)) => {
+      let decor = old.decor().clone();
+      let mut value = value;
+      *value.decor_mut() = decor;
+      *old = value;
+    }
+    _ => {
+      table.insert(key, toml_edit::Item::Value(value));
+    }
+  }
+}
+
+/// Removes `key` from `doc`; false when the file did not set it. A
+/// section left empty goes too.
+pub fn unset(doc: &mut toml_edit::DocumentMut, key: &str) -> Result<bool> {
+  if find(key).is_none() {
+    bail!("`{key}` is not a setting chook config can change");
+  }
+  let path = path_of(key);
+  fn remove(table: &mut dyn toml_edit::TableLike, path: &[String]) -> bool {
+    match path {
+      [] => false,
+      [last] => table.remove(last).is_some(),
+      [first, rest @ ..] => {
+        let Some(inner) =
+          table.get_mut(first).and_then(|i| i.as_table_like_mut())
+        else {
+          return false;
+        };
+        let gone = remove(inner, rest);
+        if gone && inner.is_empty() {
+          table.remove(first);
+        }
+        gone
+      }
+    }
+  }
+  Ok(remove(doc.as_table_mut(), &path))
+}
+
+/// What `doc` sets for `key`, as text (a string without its quotes).
+pub fn get(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
+  let mut item = doc.as_item();
+  for name in path_of(key) {
+    item = item.as_table_like()?.get(&name)?;
+  }
+  let value = item.as_value()?;
+  Some(match value.as_str() {
+    Some(s) => s.to_string(),
+    None => {
+      // Without the comments around it.
+      let mut bare = value.clone();
+      bare.decor_mut().clear();
+      bare.to_string().trim().to_string()
+    }
+  })
+}
+
+/// Applies `changes` (key, value; `None` unsets) to the config file at
+/// `path` in one write. Nothing is written when one change is refused or
+/// the file would not load afterwards (a default provider chook does not
+/// know, say).
+pub fn apply(path: &Path, changes: &[(String, Option<String>)]) -> Result<()> {
+  config::edit_config_at(path, |doc| {
+    for (key, value) in changes {
+      match value {
+        Some(v) => set(doc, key, v)?,
+        None => {
+          unset(doc, key)?;
+        }
+      }
+    }
+    // The result is checked as a whole (an unknown default provider
+    // too) before it is written.
+    Ok(())
+  })
+}
+
+/// Sets up `provider` (the Claude API, `anthropic` by default) to sign
+/// in with Anthropic's `ant` CLI instead of an API key: its key comes
+/// from `ant auth print-credentials --access-token` (after `ant auth
+/// login`), as the config template shows.
+pub fn use_ant(path: &Path, provider: &str) -> Result<()> {
+  keystore::check_name(provider).map_err(|why| anyhow!(why))?;
+  config::edit_config_at(path, |doc| {
+    config::set_provider_fields(
+      doc,
+      provider,
+      &[
+        ("auth", "bearer"),
+        ("key_cmd", "ant auth print-credentials --access-token"),
+      ],
+    )?;
+    let section = doc["providers"][provider]
+      .as_table_like_mut()
+      .context("the provider's section is not a table")?;
+    let mut headers = toml_edit::InlineTable::new();
+    headers.insert("anthropic-beta", "oauth-2025-04-20".into());
+    section.insert("headers", toml_edit::value(headers));
+    Ok(())
+  })
+}
+
+/// The report of `chook config show`: the file at `path` (its text, or
+/// why it could not be read), the providers and the settings.
+pub fn report(path: Option<&Path>) -> ConfigReport {
+  let mut out = ConfigReport {
+    file: path.map(|p| p.display().to_string()),
+    exists: path.is_some_and(Path::is_file),
+    ..ConfigReport::default()
+  };
+  let text = match path {
+    Some(p) if out.exists => match std::fs::read_to_string(p) {
+      Ok(t) => t,
+      Err(e) => {
+        out.error = Some(format!("cannot read {}: {e}", p.display()));
+        String::new()
+      }
+    },
+    _ => String::new(),
+  };
+  let file = match config::parse_file_config(&text) {
+    Ok(f) => f,
+    Err(e) => {
+      out.error = Some(format!("{e:#}"));
+      FileConfig::default()
+    }
+  };
+  let doc: toml_edit::DocumentMut = text.parse().unwrap_or_default();
+  match config::choose_provider(&file, &Overrides::default()) {
+    Ok(sel) => out.selected = Some(sel.def.name),
+    Err(e) => out.selection_error = Some(format!("{e:#}")),
+  }
+  let builtin: Vec<String> = crate::presets::presets()
+    .into_iter()
+    .map(|d| d.name)
+    .collect();
+  for def in config::all_providers(&file) {
+    let needed = def.auth != Auth::None;
+    let status = def.key.status();
+    out.providers.push(ProviderReport {
+      builtin: builtin.contains(&def.name),
+      configured: file.providers.contains_key(&def.name),
+      default: file.default.as_deref() == Some(def.name.as_str()),
+      protocol: match def.protocol {
+        Protocol::OpenAi => "openai".into(),
+        Protocol::Anthropic => "anthropic".into(),
+      },
+      key: KeyReport {
+        needed,
+        available: !needed || status.available,
+        kind: if needed { def.key.kind() } else { "none" }.into(),
+        source: if needed {
+          status.source
+        } else {
+          "no key needed".into()
+        },
+        note: if needed {
+          status.note.map(str::to_string)
+        } else {
+          None
+        },
+      },
+      name: def.name,
+      url: def.url,
+      model: def.model,
+    });
+  }
+  for s in SETTINGS {
+    let (choices, min, max) = match s.kind {
+      Kind::Choice(list) => {
+        (list.iter().map(|c| c.to_string()).collect(), None, None)
+      }
+      Kind::Int { min, max } => {
+        (Vec::new(), Some(min as f64), Some(max as f64))
+      }
+      Kind::Float { min, max } => (Vec::new(), Some(min), Some(max)),
+      _ => (Vec::new(), None, None),
+    };
+    out.settings.push(SettingReport {
+      key: s.key.into(),
+      kind: s.kind.name().into(),
+      value: get(&doc, s.key),
+      default: s.default.into(),
+      choices,
+      min,
+      max,
+    });
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const FILE: &str = "\
+# My settings. Keep them short.
+
+# The provider I use.
+default = \"openai\"
+
+[memory]
+# Facts, yes.
+enabled = true   # trailing note
+
+[providers.work]
+url = \"https://llm.example.com/v1\"
+key_env = \"WORK_KEY\"
+# settings this command does not manage stay as they are
+system = \"Be brief.\"
+
+[models.\"my-model\"]
+tier = \"frontier\"   # mine
+";
+
+  fn edited(text: &str, changes: &[(&str, Option<&str>)]) -> Result<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    if !text.is_empty() {
+      std::fs::write(&path, text).unwrap();
+    }
+    let changes: Vec<(String, Option<String>)> = changes
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+      .collect();
+    apply(&path, &changes)?;
+    Ok(std::fs::read_to_string(&path).unwrap())
+  }
+
+  #[test]
+  fn changes_keep_comments_and_what_chook_does_not_know() {
+    let out = edited(
+      FILE,
+      &[
+        ("memory.enabled", Some("false")),
+        ("effort", Some("high")),
+        ("web.enabled", Some("off")),
+        ("context.threshold", Some("0.7")),
+        ("providers.work.model", Some("big-model")),
+      ],
+    )
+    .unwrap();
+    for kept in [
+      "# My settings. Keep them short.",
+      "# The provider I use.",
+      "# Facts, yes.",
+      "# settings this command does not manage stay as they are",
+      "system = \"Be brief.\"",
+      "tier = \"frontier\"   # mine",
+      "key_env = \"WORK_KEY\"",
+    ] {
+      assert!(out.contains(kept), "{kept} lost:\n{out}");
+    }
+    assert!(
+      out.contains("# Facts, yes.\nenabled = false   # trailing note"),
+      "{out}"
+    );
+    assert!(out.contains("effort = \"high\""), "{out}");
+    assert!(out.contains("[web]\nenabled = false"), "{out}");
+    assert!(out.contains("threshold = 0.7"), "{out}");
+    assert!(out.contains("model = \"big-model\""), "{out}");
+    // The file's heading stays at the top.
+    assert!(out.starts_with("# My settings."), "{out}");
+    let doc: toml_edit::DocumentMut = out.parse().unwrap();
+    assert_eq!(get(&doc, "memory.enabled").as_deref(), Some("false"));
+    assert_eq!(get(&doc, "effort").as_deref(), Some("high"));
+    assert_eq!(
+      get(&doc, "providers.work.model").as_deref(),
+      Some("big-model")
+    );
+    // Unsetting takes it out again, with a section left empty.
+    let back =
+      edited(&out, &[("web.enabled", None), ("effort", None)]).unwrap();
+    assert!(!back.contains("[web]"), "{back}");
+    assert!(!back.contains("effort ="), "{back}");
+    assert!(back.contains("# Facts, yes."), "{back}");
+  }
+
+  #[test]
+  fn bad_values_are_refused_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, FILE).unwrap();
+    for (key, value, why) in [
+      ("effort", "huge", "one of low, medium"),
+      ("memory.enabled", "maybe", "true or false"),
+      ("max_agents", "99", "from 1 to 16"),
+      ("context.threshold", "1.5", "from 0.5 to 0.95"),
+      ("providers.work.url", "ftp://x", "http:// or https://"),
+      ("default", "nobody", "unknown provider `nobody`"),
+      ("colour", "red", "not a setting"),
+      ("providers.work.key", "sk-1", "not a setting"),
+    ] {
+      let change = vec![(key.to_string(), Some(value.to_string()))];
+      let err = apply(&path, &change).unwrap_err();
+      assert!(format!("{err:#}").contains(why), "{key}: {err:#}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), FILE);
+    // A default the file itself adds is fine.
+    let out = edited(
+      FILE,
+      &[
+        ("providers.local.url", Some("http://localhost:8080/v1/")),
+        ("providers.local.auth", Some("none")),
+        ("default", Some("local")),
+      ],
+    )
+    .unwrap();
+    assert!(out.contains("[providers.local]"), "{out}");
+    assert!(out.contains("url = \"http://localhost:8080/v1\""), "{out}");
+    assert!(!out.contains("\n[providers]\n"), "{out}");
+  }
+
+  #[test]
+  fn a_new_file_starts_from_the_template() {
+    let out = edited("", &[("permissions.mode", Some("ask"))]).unwrap();
+    assert!(out.contains("# Any OpenAI-compatible server"), "{out}");
+    assert!(out.contains("[permissions]\nmode = \"ask\""), "{out}");
+  }
+
+  #[test]
+  fn the_ant_sign_in_is_written_as_the_template_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, FILE).unwrap();
+    use_ant(&path, "anthropic").unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let file = config::parse_file_config(&text).unwrap();
+    let p = &file.providers["anthropic"];
+    assert_eq!(
+      p.key_cmd.as_deref(),
+      Some("ant auth print-credentials --access-token")
+    );
+    assert_eq!(p.auth, Some(Auth::Bearer));
+    let headers = p.headers.as_ref().unwrap();
+    assert_eq!(headers["anthropic-beta"], "oauth-2025-04-20");
+    assert!(text.contains("# My settings."), "{text}");
+  }
+
+  #[test]
+  fn the_report_names_key_sources_but_never_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = "default = \"work\"\neffort = \"low\"\nkey_store = \"file\"\n\
+       [providers.work]\nurl = \"https://llm.example.com/v1\"\n\
+       key = \"sk-secret-in-file\"\nmodel = \"m1\"\n\
+       [providers.local]\nurl = \"http://localhost:8080/v1\"\n\
+       auth = \"none\"\n";
+    std::fs::write(&path, text).unwrap();
+    let r = report(Some(&path));
+    assert!(r.exists);
+    assert_eq!(r.error, None);
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(!json.contains("sk-secret"), "{json}");
+    let work = r.providers.iter().find(|p| p.name == "work").unwrap();
+    assert!(work.default && work.configured && !work.builtin);
+    assert_eq!(work.key.kind, "config");
+    assert!(work.key.available);
+    assert_eq!(work.model.as_deref(), Some("m1"));
+    let local = r.providers.iter().find(|p| p.name == "local").unwrap();
+    assert!(!local.key.needed && local.key.available);
+    let anthropic = r.providers.iter().find(|p| p.name == "anthropic");
+    let anthropic = anthropic.unwrap();
+    assert!(anthropic.builtin);
+    assert_eq!(anthropic.protocol, "anthropic");
+    let effort = r.settings.iter().find(|s| s.key == "effort").unwrap();
+    assert_eq!(effort.value.as_deref(), Some("low"));
+    assert_eq!(effort.kind, "choice");
+    let mode = r.settings.iter().find(|s| s.key == "permissions.mode");
+    let mode = mode.unwrap();
+    assert_eq!(
+      (mode.value.as_deref(), mode.default.as_str()),
+      (None, "auto-edit")
+    );
+    assert_eq!(r.selected.as_deref(), Some("work"));
+    // A broken file is reported, with the defaults.
+    std::fs::write(&path, "effort = [").unwrap();
+    let r = report(Some(&path));
+    assert!(r.error.is_some());
+    assert!(!r.providers.is_empty());
+  }
+}

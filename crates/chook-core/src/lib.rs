@@ -20,6 +20,7 @@ pub mod chat;
 pub mod checkpoints;
 pub mod client;
 pub mod config;
+pub mod config_edit;
 pub mod context;
 pub mod custom_commands;
 pub mod documents;

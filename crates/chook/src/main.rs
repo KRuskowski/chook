@@ -12,6 +12,7 @@ mod appimage_setup;
 mod approval;
 mod attachments;
 mod chat;
+mod config_cmd;
 mod documents_cmd;
 mod fun;
 mod headless;
@@ -74,7 +75,8 @@ Examples:
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
   chook memory search \"tabs\"         what chook remembers (memory --help)
-  chook --login                      enter an API key and keep it";
+  chook --login                      enter an API key and keep it
+  chook config set effort high       change a setting (config --help)";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -455,6 +457,10 @@ fn main() -> ExitCode {
   // `chook project ...`: the project definitions.
   if project_cmd::wanted(&args) {
     return project_cmd::main(args[2..].to_vec());
+  }
+  // `chook config ...`: the settings one at a time.
+  if config_cmd::wanted(&args) {
+    return config_cmd::main(args[2..].to_vec());
   }
   // `chook sessions ...`: the saved conversations.
   if sessions_cmd::wanted(&args) {

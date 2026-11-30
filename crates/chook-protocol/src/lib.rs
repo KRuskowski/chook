@@ -4037,6 +4037,103 @@ pub struct InstructionsWritten {
   pub note: Option<String>,
 }
 
+// The user's settings, outside a session: `chook config show --json`.
+
+/// What `chook config show --json` prints: the user's config file, the
+/// providers with where their keys come from, and the settings that can
+/// be changed one at a time (`chook config set`). Never a key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ConfigReport {
+  /// The config file; none when the system has no config folder.
+  #[serde(default)]
+  pub file: Option<String>,
+  /// The file exists (else everything is at its default).
+  #[serde(default)]
+  pub exists: bool,
+  /// Why the file could not be read; the rest then shows the defaults.
+  #[serde(default)]
+  pub error: Option<String>,
+  /// The provider a plain `chook` uses.
+  #[serde(default)]
+  pub selected: Option<String>,
+  /// Why no provider can be used, when none can.
+  #[serde(default)]
+  pub selection_error: Option<String>,
+  /// The built-in providers and those of the config file.
+  #[serde(default)]
+  pub providers: Vec<ProviderReport>,
+  /// The settings `chook config set` changes.
+  #[serde(default)]
+  pub settings: Vec<SettingReport>,
+}
+
+/// One provider in a [`ConfigReport`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ProviderReport {
+  pub name: String,
+  pub url: String,
+  /// `openai` or `anthropic`.
+  pub protocol: String,
+  /// chook knows it without a config file.
+  #[serde(default)]
+  pub builtin: bool,
+  /// The config file has a section for it.
+  #[serde(default)]
+  pub configured: bool,
+  /// Its default model.
+  #[serde(default)]
+  pub model: Option<String>,
+  /// It is the `default` of the config file.
+  #[serde(default)]
+  pub default: bool,
+  pub key: KeyReport,
+}
+
+/// Where a provider's key comes from, without the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct KeyReport {
+  /// The provider takes a key (false for local servers).
+  pub needed: bool,
+  /// A key can (probably) be had.
+  pub available: bool,
+  /// `config` (the key is in the file), `env`, `file`, `command`,
+  /// `keyring`, `stored-file` (saved by `--login`) or `none`.
+  pub kind: String,
+  /// Where, e.g. `$OPENAI_API_KEY` or a file's path.
+  pub source: String,
+  /// Why it is not available, or a caveat ("not run").
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
+/// One setting in a [`ConfigReport`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SettingReport {
+  /// Its key, dotted for a section: `effort`, `memory.enabled`.
+  pub key: String,
+  /// `bool`, `choice`, `int`, `float` or `text`.
+  pub kind: String,
+  /// The value the file sets, as text; none when it is not set.
+  #[serde(default)]
+  pub value: Option<String>,
+  /// What applies when it is not set ("" when that depends, e.g. on
+  /// the model).
+  #[serde(default)]
+  pub default: String,
+  /// The values a `choice` takes.
+  #[serde(default)]
+  pub choices: Vec<String>,
+  /// The range of an `int` or a `float`.
+  #[serde(default)]
+  pub min: Option<f64>,
+  #[serde(default)]
+  pub max: Option<f64>,
+}
+
 /// JSON Schemas of the protocol types, by file name, for `docs/protocol/`.
 #[cfg(feature = "schema")]
 pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
@@ -4150,6 +4247,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("custom-command-call.json", one::<CustomCommandCall>()),
     ("custom-command-text.json", one::<CustomCommandText>()),
     ("run-result.json", one::<RunResult>()),
+    ("config-report.json", one::<ConfigReport>()),
   ]
 }
 

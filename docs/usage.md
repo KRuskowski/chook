@@ -211,7 +211,39 @@ How to get it:
 - **Debian and Ubuntu:** install `chook-gui_<version>-1_amd64.deb` together with chook's package (see [Debian and Ubuntu](install.md#debian-and-ubuntu)) and open **chook** from the app menu, or run `chook-gui` in a project folder.
 - **Other Linux distributions:** unpack `chook-gui-<version>-x86_64-linux.tar.gz`; it has `chook` next to `chook-gui`. The app needs a Vulkan or OpenGL driver (Mesa's drivers do) and opens on Wayland and X11.
 
-`chook-gui ~/projects/app` opens a folder directly; without one, the app starts with a list of recent folders. The keys, screenshots and how it is built are in [gui/README.md](../gui/README.md).
+`chook-gui ~/projects/app` opens a folder directly. Without one, the app starts with its start screen: **Open folder…** (<kbd>Ctrl+O</kbd>) shows your system's folder dialog, **New project…** puts a project of several folders together, and below are your saved projects and the recent folders; a path can also be typed (<kbd>Tab</kbd> completes it). If your desktop has no folder dialog (no desktop portal on Linux, and no `zenity`), the start screen says so and the path field does the job. In a session, the app's menu (≡) has **Open folder…** (<kbd>Ctrl+Shift+O</kbd>), which opens the folder in a new tab.
+
+**Settings** (the gear on the start screen, the app's menu, <kbd>Ctrl+,</kbd>, also before a folder is open) is where you set up a provider and change the defaults, without editing the config file:
+
+- **Providers & keys**: every provider with where its key comes from (an environment variable, your keyring, a file, a command; never the key itself) and which one is the default. **Log in** takes an API key (pasted, shown only as dots), tries it and keeps it in your system's keyring or a file only you can read, as `chook --login` does. **Add a provider…** sets up any OpenAI-compatible server by name and address (a local one needs no key). Claude can use your sign-in with Anthropic's `ant` tool instead of a key. When no provider can answer yet, the start screen says so and leads here.
+- **Model defaults**: the default model, the effort and the mode.
+- **Appearance**: the app's theme, reduced motion, when the tab bar shows, the sidebar.
+- **Behaviour**: helpers (orchestration, how many at once), memory and finding notes by meaning, web lookup and where searches go, compacting long conversations, updates, searching earlier conversations.
+- **Instructions & tools**: the way to the Instructions panel and the app's menu with the MCP servers and hooks.
+
+Changes are saved at once and apply to new sessions; effort, mode and orchestration also to the session on show. The app's own settings (theme, motion, tabs, sidebar) are kept in the app's settings file; chook's settings go into chook's config file through `chook config` (below), which keeps your comments and checks every value first.
+
+While chook starts, the app shows how long it has been starting; when that takes more than a few seconds (a busy computer), it says so and offers to keep waiting or to cancel. It never gives up by itself. If chook stops or does not start, the window stays open and shows why, with chook's last messages, **Try again** and **Open log** (each start writes chook's messages to a log file in the app's data folder; the 20 newest are kept). A tab in the background whose chook stops says so in the tab and in a notification.
+
+The keys, screenshots and how it is built are in [gui/README.md](../gui/README.md).
+
+### Settings from the shell: `chook config`
+
+`chook config` changes the config file one setting at a time, keeping its comments and layout; a value that is not allowed is refused and nothing is written. The desktop app's Settings use it.
+
+```sh
+chook config show                    # the file, the providers and their keys, the settings
+chook config show --json             # the same for programs (docs/protocol/config-report.json)
+chook config set effort high memory.enabled false
+chook config unset effort            # back to the default
+chook config set default work        # the default provider
+chook config set providers.work.model big-model
+echo "$KEY" | chook config login work --url https://llm.example.com/v1 --default
+chook config logout work
+chook config use-ant                 # Claude through your `ant auth login`
+```
+
+`config login` reads the key from stdin (never from the command line), tries it like `chook --login` and keeps it only when the provider accepts it. The settings it changes: `default`, `effort`, `permissions.mode`, `helpers.orchestrate`, `max_agents`, `memory.enabled`, `memory.embeddings`, `web.enabled`, `web.search`, `web.searxng_url`, `context.auto_compact`, `context.threshold`, `context.history`, `updates.check`, `updates.apply`, and a provider's `model`, `url` and `auth`.
 
 ## Hooks, custom commands and skills
 

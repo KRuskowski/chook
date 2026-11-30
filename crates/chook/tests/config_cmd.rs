@@ -1,0 +1,210 @@
+//! `chook config ...` end to end, as the desktop app runs it: settings
+//! are changed one at a time with the file's comments kept, bad values
+//! are refused without writing, the report names where keys come from
+//! but never a key, and a key piped to `config login` is tried against a
+//! mock server and kept only when it works.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+const GOOD: &str = "sk-config-good";
+const BAD: &str = "sk-config-wrong";
+
+/// Answers `GET /v1/models`: two models for [`GOOD`], 401 otherwise.
+fn mock() -> String {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}/v1", listener.local_addr().unwrap());
+  std::thread::spawn(move || {
+    for mut stream in listener.incoming().flatten() {
+      let mut reader = BufReader::new(stream.try_clone().unwrap());
+      let mut auth = String::new();
+      loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+          break;
+        }
+        if line.to_lowercase().starts_with("authorization:") {
+          auth = line.trim().to_string();
+        }
+      }
+      let (status, body) = if auth.ends_with(&format!("Bearer {GOOD}")) {
+        ("200 OK", r#"{"data":[{"id":"mock-a"},{"id":"mock-b"}]}"#)
+      } else {
+        (
+          "401 Unauthorized",
+          r#"{"error":{"message":"Invalid API key"}}"#,
+        )
+      };
+      let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      );
+    }
+  });
+  url
+}
+
+struct Home {
+  dir: tempfile::TempDir,
+}
+
+impl Home {
+  fn new(config: &str) -> Home {
+    let home = Home {
+      dir: tempfile::tempdir().unwrap(),
+    };
+    std::fs::write(home.config(), config).unwrap();
+    home
+  }
+
+  fn config(&self) -> PathBuf {
+    self.dir.path().join("config.toml")
+  }
+
+  fn text(&self) -> String {
+    std::fs::read_to_string(self.config()).unwrap()
+  }
+
+  /// chook with nothing from the developer's environment: no API keys,
+  /// no session bus (so no system keyring), no real config folder.
+  fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
+    cmd
+      .args(args)
+      .env_clear()
+      .env("CHOOK_NO_MODEL_DOWNLOAD", "1");
+    if let Some(path) = std::env::var_os("PATH") {
+      cmd.env("PATH", path);
+    }
+    let d = self.dir.path();
+    cmd
+      .env("HOME", d)
+      .env("USERPROFILE", d)
+      .env("APPDATA", d.join("appdata"))
+      .env("LOCALAPPDATA", d.join("localappdata"))
+      .env("XDG_CONFIG_HOME", d.join("xdg-config"))
+      .env("XDG_DATA_HOME", d.join("xdg-data"))
+      .env("CHOOK_CONFIG", self.config())
+      .env("NO_COLOR", "1");
+    cmd
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("run chook");
+    let mut input = child.stdin.take().unwrap();
+    if let Some(text) = stdin {
+      input.write_all(text.as_bytes()).unwrap();
+    }
+    drop(input);
+    child.wait_with_output().unwrap()
+  }
+}
+
+fn out(o: &Output) -> String {
+  format!(
+    "{}{}",
+    String::from_utf8_lossy(&o.stdout),
+    String::from_utf8_lossy(&o.stderr)
+  )
+}
+
+const FILE: &str = "\
+# Test settings.
+key_store = \"file\"
+
+[memory]
+# Remember things.
+enabled = true
+";
+
+#[test]
+fn settings_change_one_at_a_time_and_keep_the_comments() {
+  let home = Home::new(FILE);
+  let o = home.run(
+    &["config", "set", "memory.enabled", "false", "effort", "high"],
+    None,
+  );
+  assert!(o.status.success(), "{}", out(&o));
+  let text = home.text();
+  assert!(text.starts_with("# Test settings."), "{text}");
+  assert!(
+    text.contains("# Remember things.\nenabled = false"),
+    "{text}"
+  );
+  assert!(text.contains("effort = \"high\""), "{text}");
+  // Refused: nothing written, the reason on stderr.
+  let o = home.run(&["config", "set", "effort", "huge"], None);
+  assert!(!o.status.success());
+  assert!(out(&o).contains("one of low, medium"), "{}", out(&o));
+  assert_eq!(home.text(), text);
+  let o = home.run(&["config", "unset", "effort"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  assert!(!home.text().contains("effort"));
+  // The report, as the desktop app reads it.
+  let o = home.run(&["config", "show", "--json"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  let r: chook_protocol::ConfigReport =
+    serde_json::from_slice(&o.stdout).expect("a config report");
+  assert!(r.exists && r.error.is_none());
+  let memory = r.settings.iter().find(|s| s.key == "memory.enabled");
+  assert_eq!(memory.unwrap().value.as_deref(), Some("false"));
+  // No key anywhere: nothing can be used yet.
+  assert!(r.selected.is_none() && r.selection_error.is_some());
+  assert!(
+    r.providers
+      .iter()
+      .all(|p| !p.key.available || !p.key.needed)
+  );
+}
+
+#[test]
+fn a_piped_key_is_tried_and_kept_only_when_it_works() {
+  let url = mock();
+  let home = Home::new(FILE);
+  let o = home.run(
+    &["config", "login", "work", "--url", &url, "--default"],
+    Some(&format!("{BAD}\n")),
+  );
+  assert!(!o.status.success());
+  assert!(out(&o).contains("did not accept"), "{}", out(&o));
+  assert!(!home.text().contains("[providers.work]"));
+  let o = home.run(
+    &[
+      "config",
+      "login",
+      "work",
+      "--url",
+      &url,
+      "--model",
+      "mock-a",
+      "--default",
+    ],
+    Some(&format!("{GOOD}\n")),
+  );
+  assert!(o.status.success(), "{}", out(&o));
+  assert!(!out(&o).contains(GOOD), "{}", out(&o));
+  let text = home.text();
+  assert!(text.contains("default = \"work\""), "{text}");
+  assert!(text.contains("model = \"mock-a\""), "{text}");
+  assert!(!text.contains(GOOD), "{text}");
+  let o = home.run(&["config", "show", "--json"], None);
+  let r: chook_protocol::ConfigReport =
+    serde_json::from_slice(&o.stdout).unwrap();
+  assert!(!String::from_utf8_lossy(&o.stdout).contains(GOOD));
+  let work = r.providers.iter().find(|p| p.name == "work").unwrap();
+  assert!(work.default && work.key.available, "{work:?}");
+  assert_eq!(work.key.kind, "stored-file");
+  assert_eq!(r.selected.as_deref(), Some("work"));
+  // And out again.
+  let o = home.run(&["config", "logout", "work"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  let o = home.run(&["config", "show", "--json"], None);
+  let r: chook_protocol::ConfigReport =
+    serde_json::from_slice(&o.stdout).unwrap();
+  let work = r.providers.iter().find(|p| p.name == "work").unwrap();
+  assert!(!work.key.available, "{work:?}");
+}

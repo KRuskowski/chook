@@ -757,6 +757,77 @@ pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
   }
 }
 
+/// Answers the login flow without asking anyone, from what was given
+/// up front: `chook config login` for the desktop app, whose own form
+/// asked already. The provider is named (a new one with its `url`), the
+/// key is tried once, and a key that does not work is not kept.
+#[derive(Default)]
+pub struct Scripted {
+  /// The base URL, for a provider chook does not know yet.
+  pub url: Option<String>,
+  pub key: Option<String>,
+  /// The default model, for a provider without one (none skips it).
+  pub model: Option<String>,
+  /// Make the provider the default.
+  pub make_default: bool,
+  /// What the flow said, in order.
+  pub said: Vec<String>,
+  /// What went wrong; the last one is why it stopped.
+  pub warned: Vec<String>,
+}
+
+impl std::fmt::Debug for Scripted {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Scripted")
+      .field("url", &self.url)
+      .field("model", &self.model)
+      .field("make_default", &self.make_default)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Prompter for Scripted {
+  fn pick(&mut self, _: &str, _: &[Choice]) -> Result<Option<usize>> {
+    Ok(None)
+  }
+
+  fn line(&mut self, prompt: &str) -> Result<Option<String>> {
+    Ok(if prompt.starts_with("Base URL") {
+      self.url.take()
+    } else if prompt.starts_with("Default model") {
+      Some(self.model.take().unwrap_or_default())
+    } else {
+      None
+    })
+  }
+
+  fn secret(&mut self, _: &str) -> Result<Option<String>> {
+    Ok(self.key.take())
+  }
+
+  fn confirm(&mut self, question: &str, _default: bool) -> Result<bool> {
+    Ok(if question.contains("Set it up as another") {
+      self.url.is_some()
+    } else if question.starts_with("Use it anyway") {
+      // The model the user typed, though the provider does not list it.
+      true
+    } else if question.starts_with("Use ") {
+      self.make_default
+    } else {
+      // "Enter it again?", "Save it anyway?": no one to ask, so no.
+      false
+    })
+  }
+
+  fn say(&mut self, text: &str) {
+    self.said.push(text.to_string());
+  }
+
+  fn warn(&mut self, text: &str) {
+    self.warned.push(text.to_string());
+  }
+}
+
 /// Asks on the terminal: prompts on stderr, answers from stdin (or from
 /// the terminal itself when stdin is not one), keys read with echo off.
 pub struct Terminal;
@@ -1446,6 +1517,58 @@ mod tests {
       !format!("{:?}", seen[0]).contains(GOOD),
       "Debug hides the key"
     );
+  }
+
+  #[tokio::test]
+  async fn a_scripted_login_keeps_a_working_key_and_refuses_a_bad_one() {
+    let url = mock(false);
+    let s = Setup::new("# Mine.\n", false);
+    // A new server with a model it lists, made the default.
+    let mut ui = Scripted {
+      url: Some(url.clone()),
+      key: Some(GOOD.into()),
+      model: Some("model-a".into()),
+      make_default: true,
+      ..Scripted::default()
+    };
+    let done = login(&s.file(), Some("work"), &mut ui, &s.env).await;
+    assert!(done.unwrap().is_some_and(|d| d.made_default));
+    assert_eq!(s.stored("work").as_deref(), Some(GOOD));
+    let cfg = s.file();
+    assert_eq!(cfg.default.as_deref(), Some("work"));
+    assert_eq!(cfg.providers["work"].url.as_deref(), Some(url.as_str()));
+    assert_eq!(cfg.providers["work"].model.as_deref(), Some("model-a"));
+    assert!(ui.said.iter().any(|l| l.contains("The key works")));
+    assert_no_key(&ui.said.join("\n"));
+    // A wrong key: tried once, not kept, and the reason is the last
+    // warning.
+    let mut ui = Scripted {
+      key: Some(BAD.into()),
+      ..Scripted::default()
+    };
+    let done = login(&s.file(), Some("work"), &mut ui, &s.env).await;
+    assert!(done.unwrap().is_none());
+    assert_eq!(s.stored("work").as_deref(), Some(GOOD));
+    assert!(ui.warned.last().unwrap().contains("did not accept"));
+    // An unknown name without a URL is not set up.
+    let mut ui = Scripted {
+      key: Some(GOOD.into()),
+      ..Scripted::default()
+    };
+    let done = login(&s.file(), Some("other"), &mut ui, &s.env).await;
+    assert!(done.unwrap().is_none());
+    assert_eq!(s.stored("other"), None);
+    // An unreachable server: the key is not kept without a yes.
+    let s = Setup::new("", false);
+    let mut ui = Scripted {
+      url: Some(dead_url()),
+      key: Some(GOOD.into()),
+      ..Scripted::default()
+    };
+    let done = login(&s.file(), Some("gone"), &mut ui, &s.env).await;
+    assert!(done.unwrap().is_none());
+    assert_eq!(s.stored("gone"), None);
+    assert!(ui.warned.last().unwrap().contains("Could not check"));
   }
 
   #[test]

@@ -1098,6 +1098,33 @@ impl KeySource {
     )
   }
 
+  /// The kind of source [`status`](Self::status) names, in the same
+  /// order: `config`, `env`, `file`, `command`, `keyring`, `stored-file`,
+  /// or `none` when no source delivers a key.
+  pub fn kind(&self) -> &'static str {
+    if self.key.is_some() {
+      return "config";
+    }
+    if let Some(var) = &self.key_env
+      && std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
+    {
+      return "env";
+    }
+    if let Some(file) = &self.key_file
+      && expand_tilde(file).is_file()
+    {
+      return "file";
+    }
+    if self.key_cmd.is_some() {
+      return "command";
+    }
+    match self.stored_place() {
+      Some(keystore::Place::Keyring) => "keyring",
+      Some(keystore::Place::File(_)) => "stored-file",
+      None => "none",
+    }
+  }
+
   /// Where the key saved by `chook --login` is, if there is one.
   pub fn stored_place(&self) -> Option<keystore::Place> {
     let stored = self.stored.as_ref()?;
@@ -1729,7 +1756,10 @@ pub fn set_default(doc: &mut toml_edit::DocumentMut, name: &str) {
 /// so above the comments in front of it. Comments separated from the
 /// section by a blank line (a heading for the whole file) move above the
 /// setting instead, so they stay at the top.
-fn keep_file_comment_on_top(doc: &mut toml_edit::DocumentMut, key: &str) {
+pub(crate) fn keep_file_comment_on_top(
+  doc: &mut toml_edit::DocumentMut,
+  key: &str,
+) {
   fn first_table(
     table: &mut toml_edit::Table,
   ) -> Option<&mut toml_edit::Table> {

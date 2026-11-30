@@ -523,6 +523,10 @@ The model's commands ([commands.md](commands.md)) are reported as they run: `com
 
 `chook --output stream-json` ([scripting.md](scripting.md)) prints these same events, one per line, without the JSON-RPC envelope, and a `RunResult` ([run-result.json](protocol/run-result.json)) as the last line; `--input stream-json` reads `SendParams` lines.
 
+## Settings outside a session
+
+A client's settings screen needs no session: `chook config show --json` prints the user's config file, the providers (built-in and configured) with where each key comes from (`env`, `keyring`, `stored-file`, `file`, `command`, `config` or `none`; never a key) and which one is the default, and the settings that `chook config set KEY VALUE ...` and `chook config unset KEY ...` change, each with the value the file sets and its default. Schema: [config-report.json](protocol/config-report.json) (`ConfigReport`). `chook config login PROVIDER [--url URL] [--model M] [--default]` keeps a key read from stdin after trying it, as `chook --login` does. All of them write through chook's own config editing (comments kept, the result checked, the file replaced in one step) and exit non-zero with the reason on stderr when a value is refused. The desktop app's Settings use them; changes to effort, mode and orchestration of a running session still go through `effort/set`, `mode/set` and `helpers/orchestrate`. See [usage.md](usage.md#settings-from-the-shell-chook-config).
+
 ## Example
 
 `>` is what the client sends, `<` what it reads (events shortened).

@@ -1,0 +1,203 @@
+{
+  "$defs": {
+    "KeyReport": {
+      "description": "Where a provider's key comes from, without the key.",
+      "properties": {
+        "available": {
+          "description": "A key can (probably) be had.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "`config` (the key is in the file), `env`, `file`, `command`,\n`keyring`, `stored-file` (saved by `--login`) or `none`.",
+          "type": "string"
+        },
+        "needed": {
+          "description": "The provider takes a key (false for local servers).",
+          "type": "boolean"
+        },
+        "note": {
+          "default": null,
+          "description": "Why it is not available, or a caveat (\"not run\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Where, e.g. `$OPENAI_API_KEY` or a file's path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "needed",
+        "available",
+        "kind",
+        "source"
+      ],
+      "type": "object"
+    },
+    "ProviderReport": {
+      "description": "One provider in a [`ConfigReport`].",
+      "properties": {
+        "builtin": {
+          "default": false,
+          "description": "chook knows it without a config file.",
+          "type": "boolean"
+        },
+        "configured": {
+          "default": false,
+          "description": "The config file has a section for it.",
+          "type": "boolean"
+        },
+        "default": {
+          "default": false,
+          "description": "It is the `default` of the config file.",
+          "type": "boolean"
+        },
+        "key": {
+          "$ref": "#/$defs/KeyReport"
+        },
+        "model": {
+          "default": null,
+          "description": "Its default model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "protocol": {
+          "description": "`openai` or `anthropic`.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "url",
+        "protocol",
+        "key"
+      ],
+      "type": "object"
+    },
+    "SettingReport": {
+      "description": "One setting in a [`ConfigReport`].",
+      "properties": {
+        "choices": {
+          "default": [],
+          "description": "The values a `choice` takes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "default": {
+          "default": "",
+          "description": "What applies when it is not set (\"\" when that depends, e.g. on\nthe model).",
+          "type": "string"
+        },
+        "key": {
+          "description": "Its key, dotted for a section: `effort`, `memory.enabled`.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`bool`, `choice`, `int`, `float` or `text`.",
+          "type": "string"
+        },
+        "max": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "default": null,
+          "description": "The range of an `int` or a `float`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "value": {
+          "default": null,
+          "description": "The value the file sets, as text; none when it is not set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "kind"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `chook config show --json` prints: the user's config file, the\nproviders with where their keys come from, and the settings that can\nbe changed one at a time (`chook config set`). Never a key.",
+  "properties": {
+    "error": {
+      "default": null,
+      "description": "Why the file could not be read; the rest then shows the defaults.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exists": {
+      "default": false,
+      "description": "The file exists (else everything is at its default).",
+      "type": "boolean"
+    },
+    "file": {
+      "default": null,
+      "description": "The config file; none when the system has no config folder.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "providers": {
+      "default": [],
+      "description": "The built-in providers and those of the config file.",
+      "items": {
+        "$ref": "#/$defs/ProviderReport"
+      },
+      "type": "array"
+    },
+    "selected": {
+      "default": null,
+      "description": "The provider a plain `chook` uses.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "selection_error": {
+      "default": null,
+      "description": "Why no provider can be used, when none can.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "settings": {
+      "default": [],
+      "description": "The settings `chook config set` changes.",
+      "items": {
+        "$ref": "#/$defs/SettingReport"
+      },
+      "type": "array"
+    }
+  },
+  "title": "ConfigReport",
+  "type": "object"
+}
