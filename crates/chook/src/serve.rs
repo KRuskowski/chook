@@ -292,6 +292,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
     quiet: true,
     max_rounds: None,
     max_cost: None,
+    hard_limits: false,
   };
   let reasoning = cli.reasoning;
   crate::runtime()?.block_on(serve(session, opening, reasoning, update))
@@ -423,11 +424,13 @@ async fn serve(
   let helper_approvals = params.helper_approvals && sandbox.helpers;
   let update = update.filter(|_| params.update_check);
   engine.set_helper_approvals(helper_approvals);
+  let continue_prompts = engine.set_continue_prompts(params.continue_prompts);
   let result = p::InitializeResult {
     protocol_version: PROTOCOL_VERSION,
     server_version: env!("CARGO_PKG_VERSION").to_string(),
     capabilities: p::Capabilities {
       attachments: true,
+      continue_prompts,
       approvals: true,
       helpers: sandbox.helpers,
       reasoning,
@@ -549,7 +552,7 @@ fn ready(r: Result<Value, RpcError>) -> Reply {
 
 /// Runs a method. The engine command is issued right here, before the
 /// returned future is polled, so commands keep the order they came in.
-fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
+pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
   macro_rules! with_params {
     ($t:ty, |$p:ident| $body:expr) => {
       match params::<$t>(raw) {
@@ -644,6 +647,14 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
           .map_err(failed),
       )
     }),
+    method::TURN_CONTINUE => with_params!(p::ContinueParams, |p| {
+      ready(
+        engine
+          .answer_continue(p.id, p.keep_going)
+          .map(|()| json!({}))
+          .map_err(failed),
+      )
+    }),
     method::MODEL_LIST => with_params!(p::ListModelsParams, |p| {
       let engine = engine.clone();
       let wait = p.wait_secs.map(Duration::from_secs).unwrap_or(LIST_WAIT);
@@ -658,7 +669,11 @@ fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       later!(engine.set_effort(p.effort.into()))
     }),
     method::MODE_SET => with_params!(p::SetModeParams, |p| {
-      later!(engine.set_mode(p.mode.into()))
+      if p.default {
+        later!(engine.set_default_mode(p.mode.into()))
+      } else {
+        later!(engine.set_mode(p.mode.into()))
+      }
     }),
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))

@@ -252,6 +252,60 @@ fn ask_keys(
   }
 }
 
+/// Reads the answer to "keep going?": Enter, `y` or `c` goes on; `n`,
+/// `q` or `s` stops. `None` for anything else.
+pub fn parse_continue(line: &str) -> Option<bool> {
+  match line.trim().to_lowercase().as_str() {
+    "" | "y" | "yes" | "c" | "continue" | "go" => Some(true),
+    "n" | "no" | "q" | "quit" | "s" | "stop" => Some(false),
+    _ => None,
+  }
+}
+
+/// The answer to "keep going?" on the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Continue {
+  Go,
+  /// Stop, and have the model sum up.
+  Stop,
+  /// Ctrl+C or the end of input: stop the turn at once.
+  Cancel,
+  /// There is no terminal to ask on.
+  NoTerminal,
+}
+
+/// Asks on the terminal device whether a question that reached a limit
+/// goes on (`more`: what that gives, e.g. `another 200 rounds`).
+pub fn ask_continue(text: &str, more: &str) -> Continue {
+  let Some(mut tty) = Terminal::open() else {
+    return Continue::NoTerminal;
+  };
+  let colors = colors_enabled();
+  let shown = if colors {
+    format!("{BOLD}{text}{Reset}")
+  } else {
+    text.to_string()
+  };
+  let block = wrap::block(&shown, INDENT, INDENT, ui::columns(), colors);
+  anim::suspend(|| {
+    let _ = write!(tty, "{block}");
+    let _ = tty.flush();
+  });
+  let prompt = format!("{INDENT}[Enter] {more} / [n] stop here ");
+  loop {
+    match tty.read_line(&prompt) {
+      Line::Text(t) => match parse_continue(&t) {
+        Some(true) => return Continue::Go,
+        Some(false) => return Continue::Stop,
+        None => tty.say(&format!(
+          "{INDENT}press Enter to go on, or n to stop and get a summary"
+        )),
+      },
+      Line::Interrupted | Line::Eof => return Continue::Cancel,
+    }
+  }
+}
+
 /// A short line from an approval (rule added, ...): on the terminal device
 /// under the prompt, else on stderr.
 pub fn say(text: &str) {
@@ -664,6 +718,17 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn keep_going_is_enter_and_stopping_is_n() {
+    for go in ["", " ", "y", "Yes", "c", "continue"] {
+      assert_eq!(parse_continue(go), Some(true), "{go:?}");
+    }
+    for stop in ["n", "No", "q", "stop"] {
+      assert_eq!(parse_continue(stop), Some(false), "{stop:?}");
+    }
+    assert_eq!(parse_continue("maybe"), None);
+  }
 
   fn with_choices(ids: &[&str]) -> ApprovalRequest {
     ApprovalRequest {

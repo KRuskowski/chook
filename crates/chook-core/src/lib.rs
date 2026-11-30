@@ -33,6 +33,7 @@ pub mod hooks;
 pub mod instruction_files;
 pub mod instruction_sources;
 pub mod keystore;
+pub mod limits;
 pub mod lockdown;
 pub mod login;
 pub mod mcp;

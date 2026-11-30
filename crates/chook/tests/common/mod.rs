@@ -122,6 +122,31 @@ impl Server {
     url: &str,
     extra: &[&str],
   ) -> Server {
+    Server::start_with(home, project, url, extra, &[], json!({}))
+  }
+
+  /// [`Server::start`] with more environment variables, and more fields
+  /// for `initialize`; returns the server with the initialize result.
+  pub fn start_with(
+    home: &Path,
+    project: &Path,
+    url: &str,
+    extra: &[&str],
+    env: &[(&str, &str)],
+    init: Value,
+  ) -> Server {
+    Server::launch(home, project, url, extra, env, init).0
+  }
+
+  /// [`Server::start_with`], also returning the initialize result.
+  pub fn launch(
+    home: &Path,
+    project: &Path,
+    url: &str,
+    extra: &[&str],
+    env: &[(&str, &str)],
+    init: Value,
+  ) -> (Server, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd
       .args(["serve", "--stdio", "--url", url, "-m", "m"])
@@ -147,6 +172,9 @@ impl Server {
       .env("CHOOK_DATA_DIR", home.join("data"))
       .env("CHOOK_CONFIG", home.join("config.toml"))
       .env("CHOOK_API_KEY", "sk-test");
+    for (k, v) in env {
+      cmd.env(k, v);
+    }
     let mut child = cmd.spawn().expect("start chook serve");
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = channel();
@@ -166,13 +194,14 @@ impl Server {
       lines: rx,
       next_id: 1,
     };
-    let init = server.call(
-      "initialize",
-      json!({"protocol_version": 1, "client_name": "commands test"}),
-      &mut Vec::new(),
-    );
+    let mut params = json!({"protocol_version": 1,
+                            "client_name": "commands test"});
+    if let (Some(p), Some(more)) = (params.as_object_mut(), init.as_object()) {
+      p.extend(more.clone());
+    }
+    let init = server.call("initialize", params, &mut Vec::new());
     assert!(init.get("result").is_some(), "{init}");
-    server
+    (server, init["result"].clone())
   }
 
   pub fn send(&mut self, method: &str, params: Value) -> i64 {

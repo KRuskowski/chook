@@ -158,6 +158,8 @@ fn report(keyed: bool) -> Value {
       {"key": "memory.enabled", "kind": "bool", "default": "true"},
       {"key": "max_agents", "kind": "int", "default": "3", "min": 1.0,
        "max": 16.0},
+      {"key": "agent.max_rounds", "kind": "int", "default": "200",
+       "min": 0.0, "max": 100000.0},
       {"key": "context.threshold", "kind": "float", "default": "0.8"}
     ]
   })
@@ -464,6 +466,14 @@ fn a_change_is_written_by_chook_and_a_refusal_is_shown() {
     ["config", "set", "context.threshold", "0.85"]
   );
   assert_eq!(rig.cli.changes().len(), before + 1);
+  // The rounds per question go in steps (from the default, 200).
+  assert!(all_text(&app).contains("Tool rounds per question"));
+  app.click("cfg-step:agent.max_rounds:up");
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "agent.max_rounds", "300"]
+  );
   // chook refuses: the reason stays under the row.
   rig
     .cli
@@ -644,4 +654,138 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
     ]
   );
   assert_eq!(stdin, None);
+}
+
+#[test]
+fn the_commands_settings_are_written_by_chook() {
+  let mut rig = Rig::new();
+  let list = r#"["git clone*", "git fetch*"]"#;
+  // What the file says about the commands, as `chook config show` would.
+  let file = |rig: &Rig, network: Option<&str>, commands: Option<&str>| {
+    let mut r = rig.cli.report.lock().unwrap();
+    let settings = r["settings"].as_array_mut().unwrap();
+    settings.retain(|s| !s["key"].as_str().unwrap().starts_with("run."));
+    settings.push(json!({"key": "run.network", "kind": "choice",
+      "value": network, "default": "provider",
+      "choices": ["none", "provider", "any"]}));
+    settings.push(json!({"key": "run.network_commands", "kind": "list",
+      "value": commands, "default": list}));
+    settings.push(json!({"key": "run.timeout", "kind": "int",
+      "default": "120"}));
+    settings.push(json!({"key": "run.background", "kind": "int",
+      "default": "4"}));
+  };
+  file(&rig, None, None);
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Commands);
+  rig.run(&mut app);
+  let text = all_text(&app);
+  assert!(text.contains("Commands with HTTPS"), "{text}");
+  assert!(text.contains("git fetch*"), "{text}");
+  assert_eq!(app.network_choice(), "provider");
+  // Network off for every command: the list goes too.
+  assert!(app.click("cfg-set:run.network:none"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    [
+      "config",
+      "set",
+      "run.network",
+      "none",
+      "run.network_commands",
+      "[]"
+    ]
+  );
+  // "Listed" brings the defaults back.
+  file(&rig, Some("none"), Some("[]"));
+  app.load_config();
+  rig.run(&mut app);
+  assert_eq!(app.network_choice(), "none");
+  assert!(app.click("cfg-set:run.network:listed"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    [
+      "config",
+      "set",
+      "run.network",
+      "none",
+      "run.network_commands",
+      list
+    ]
+  );
+  // An entry typed and added; one taken out.
+  file(&rig, Some("none"), Some(list));
+  app.load_config();
+  rig.run(&mut app);
+  assert_eq!(app.network_choice(), "listed");
+  app.settings_view.as_mut().unwrap().netcmd_text = "  npm   install* ".into();
+  assert!(app.click("cfg-list-add"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    [
+      "config",
+      "set",
+      "run.network_commands",
+      r#"["git clone*", "git fetch*", "npm install*"]"#
+    ]
+  );
+  assert!(app.click("cfg-list-del:0"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "run.network_commands", r#"["git fetch*"]"#]
+  );
+  // The time limit in steps of a minute; background commands one by one.
+  assert!(app.click("cfg-step:run.timeout:up"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "run.timeout", "180"]
+  );
+  assert!(app.click("cfg-step:run.background:down"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "run.background", "3"]
+  );
+}
+
+#[test]
+fn the_mode_becomes_the_default_of_new_sessions_on_request() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let mut app = ready(dir.path());
+  // The file sets no mode: new sessions start in auto-edit.
+  {
+    let mut r = rig.cli.report.lock().unwrap();
+    for s in r["settings"].as_array_mut().unwrap() {
+      if s["key"] == "permissions.mode" {
+        s["value"] = Value::Null;
+      }
+    }
+  }
+  app.load_config();
+  rig.run(&mut app);
+  // The session is in ask, new sessions start in auto-edit.
+  assert_eq!(app.model.default_mode, Some(Mode::AutoEdit));
+  let pieces = crate::view::status_pieces(&app.model, &app.theme);
+  let text: String = pieces.iter().map(|p| p.rich.text().to_string()).collect();
+  assert!(text.contains("ask · this session"), "{text}");
+  assert!(app.click("status:mode"));
+  app.frame(size(), 0.0);
+  assert!(all_text(&app).contains("Use ask for new sessions too"));
+  assert!(app.click("mode-default"));
+  // Shown at once, before chook confirms it.
+  assert_eq!(app.model.default_mode, Some(Mode::Ask));
+  let pieces = crate::view::status_pieces(&app.model, &app.theme);
+  let text: String = pieces.iter().map(|p| p.rich.text().to_string()).collect();
+  assert!(!text.contains("this session"), "{text}");
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    ["config", "set", "permissions.mode", "ask"]
+  );
 }

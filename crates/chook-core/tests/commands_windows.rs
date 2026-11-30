@@ -67,6 +67,7 @@ mod windows {
       ("cannot write outside the project", no_writes_outside),
       ("has no network when it is off", no_network),
       ("has no keys in its environment", no_keys_in_env),
+      ("says whether NUL can be opened", nul_as_reported),
       ("cannot end or open other programs", no_other_programs),
       ("a timeout kills the whole tree", timeout_kills_tree),
       ("stop kills the whole tree", stop_kills_tree),
@@ -294,9 +295,12 @@ mod windows {
     ensure!(code == Some(0) && out.contains('y'), "{code:?} {out}");
     ensure!(w.root.join("made.txt").exists(), "made.txt missing");
     let (code, out) = w.output(
-      "mkdir a\\b && echo x> a\\b\\f && move a\\b\\f a\\f >nul && echo MOVED",
+      "mkdir a\\b && echo x> a\\b\\f && move a\\b\\f a\\f && echo MOVED",
     )?;
     ensure!(out.contains("MOVED"), "{code:?} {out}");
+    // Without input, stdin is at its end: what reads it does not wait.
+    let (code, out) = w.output("findstr /r \"^\" & echo READ-ALL")?;
+    ensure!(out.contains("READ-ALL"), "stdin: {code:?} {out}");
     Ok(())
   }
 
@@ -314,7 +318,8 @@ mod windows {
     let (code, out) = w.output(&format!("dir \"{}\"", w.home.display()))?;
     ensure!(code != Some(0), "listed the home folder: {out}");
     let (code, out) = w.output(
-      "type C:\\Windows\\System32\\drivers\\etc\\hosts >nul && echo SYS",
+      "type C:\\Windows\\System32\\drivers\\etc\\hosts> \"%TEMP%\\h\" && \
+       echo SYS",
     )?;
     ensure!(
       code == Some(0) && out.contains("SYS"),
@@ -346,9 +351,9 @@ mod windows {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     // curl.exe comes with Windows 10 and 11.
     let (_, out) = w.output(&format!(
-      "curl.exe -s -m 5 http://127.0.0.1:{port}/ >nul 2>&1 && echo LOCAL-OK& \
-       curl.exe -s -m 5 -o nul https://1.1.1.1/ && echo NET-OK& echo \
-       CURL-RAN"
+      "curl.exe -s -m 5 -o \"%TEMP%\\l\" http://127.0.0.1:{port}/ && echo \
+       LOCAL-OK& curl.exe -s -m 5 -o \"%TEMP%\\n\" https://1.1.1.1/ && echo \
+       NET-OK& echo CURL-RAN"
     ))?;
     std::thread::sleep(Duration::from_millis(200));
     ensure!(!out.contains("LOCAL-OK"), "reached a local listener: {out}");
@@ -372,11 +377,28 @@ mod windows {
     Ok(())
   }
 
+  /// Stock Windows lets no AppContainer open the null device; where it is
+  /// opened to them, `>nul` works. The report (and so the model) says
+  /// which.
+  fn nul_as_reported(w: &World) -> Check {
+    let closed = w.commands.report.nul_closed();
+    let (_, out) = w.output("echo x>nul&& echo NUL-OK")?;
+    ensure!(
+      out.contains("NUL-OK") != closed,
+      "reported closed: {closed}, but: {out}"
+    );
+    println!(
+      "commands_windows: NUL is {}",
+      if closed { "closed" } else { "open" }
+    );
+    Ok(())
+  }
+
   fn no_other_programs(w: &World) -> Check {
     let me = std::process::id();
     let (_, out) = w.output(&format!(
-      "taskkill /F /PID {me} >nul 2>&1 && echo KILLED-ME& tasklist /FI \"PID eq \
-       {me}\" /NH"
+      "taskkill /F /PID {me} > \"%TEMP%\\k\" 2>&1 && echo KILLED-ME& tasklist \
+       /FI \"PID eq {me}\" /NH"
     ))?;
     ensure!(!out.contains("KILLED-ME"), "could end the test: {out}");
     Ok(())

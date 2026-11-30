@@ -165,6 +165,34 @@ pub enum FooterMode {
   Never,
 }
 
+/// How the interactive chat uses the terminal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiMode {
+  /// The whole window: tabs, a pane with its own scrollback, the mouse.
+  #[default]
+  #[serde(alias = "full-screen", alias = "full")]
+  Fullscreen,
+  /// Below the shell's output: the conversation goes into the
+  /// terminal's own scrollback.
+  Inline,
+}
+
+/// `[tui]` of the config file: the chat's look on a terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuiConfig {
+  /// `"fullscreen"` (default) or `"inline"`.
+  pub mode: Option<TuiMode>,
+  /// The side pane with the helpers, the task list and the memory is
+  /// open at the start (default false).
+  pub side: Option<bool>,
+  /// The bar with the keys at the bottom (default true).
+  pub hints: Option<bool>,
+  /// Frames around the panes (default true).
+  pub frames: Option<bool>,
+}
+
 /// Which network connections a locked session may open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -420,8 +448,12 @@ pub struct SandboxConfig {
 pub struct RunConfig {
   /// Offer `run_command` (default true).
   pub enabled: Option<bool>,
-  /// "none" (default), "provider" or "any".
+  /// "none", "provider" (default) or "any".
   pub network: Option<crate::run::Network>,
+  /// Commands that get HTTPS whatever `network` says (globs like `run`
+  /// rules); default: git's clone, fetch, pull, ls-remote and submodule
+  /// update.
+  pub network_commands: Option<Vec<String>>,
   /// Seconds before a command is stopped (default 120).
   pub timeout: Option<u64>,
   /// The longest time limit the model may ask for (default 600).
@@ -443,8 +475,8 @@ pub struct RunConfig {
   /// "sh" (default on Unix), "bash", "cmd" (default on Windows),
   /// "powershell" or "pwsh".
   pub shell: Option<String>,
-  /// Keep the repositories' `.git` folders read only for commands
-  /// (default true; Linux).
+  /// Keep the hooks and settings of the repositories' `.git` read only
+  /// for commands (default true; Linux).
   pub protect_git: Option<bool>,
 }
 
@@ -463,11 +495,59 @@ pub struct CustomCommandsConfig {
   pub skills: Option<bool>,
 }
 
+/// `[agent]`: the file tools and how long one question may keep them
+/// busy (see docs/agent.md). `agent = false` alone is short for
+/// `[agent] enabled = false`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+  /// File tools in every session (default), or a plain chat (`false`).
+  pub enabled: Option<bool>,
+  /// Rounds of tool calls for one question before chook asks whether to
+  /// go on (default [`crate::limits::DEFAULT_MAX_ROUNDS`]; 0: no limit).
+  pub max_rounds: Option<usize>,
+  /// Dollars one question may cost before chook asks whether to go on
+  /// (default: no limit).
+  pub max_turn_cost: Option<f64>,
+}
+
+/// `agent = true|false` or an `[agent]` table.
+fn agent_config<'de, D>(d: D) -> Result<Option<AgentConfig>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  struct Visit;
+  impl<'de> serde::de::Visitor<'de> for Visit {
+    type Value = Option<AgentConfig>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+      f.write_str("true, false or an [agent] table")
+    }
+    fn visit_bool<E: serde::de::Error>(
+      self,
+      v: bool,
+    ) -> Result<Self::Value, E> {
+      Ok(Some(AgentConfig {
+        enabled: Some(v),
+        ..AgentConfig::default()
+      }))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+      self,
+      map: A,
+    ) -> Result<Self::Value, A::Error> {
+      let d = serde::de::value::MapAccessDeserializer::new(map);
+      AgentConfig::deserialize(d).map(Some)
+    }
+  }
+  d.deserialize_any(Visit)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
-  /// File tools in every session (default), or a plain chat (`false`).
-  pub agent: Option<bool>,
+  /// `agent = false` (a plain chat) or the `[agent]` table.
+  #[serde(default, deserialize_with = "agent_config")]
+  pub agent: Option<AgentConfig>,
   /// Provider used when none is chosen explicitly.
   pub default: Option<String>,
   /// System prompt for every provider unless the provider sets its own.
@@ -523,6 +603,9 @@ pub struct FileConfig {
   /// `[custom_commands]`: custom slash commands and skills (see
   /// docs/custom-commands.md).
   pub custom_commands: Option<CustomCommandsConfig>,
+  /// `[tui]`: full screen or inline, and the full screen's parts (see
+  /// docs/tui.md).
+  pub tui: Option<TuiConfig>,
   /// The text the file was parsed from, for line numbers.
   #[serde(skip)]
   pub text: Option<std::sync::Arc<str>>,
@@ -541,6 +624,11 @@ pub struct Subagents {
 }
 
 impl FileConfig {
+  /// `agent = false` or `[agent] enabled = false`: no file tools.
+  pub fn agent_off(&self) -> bool {
+    self.agent.as_ref().and_then(|a| a.enabled) == Some(false)
+  }
+
   /// The 1-based line of byte offset `pos` in the parsed text.
   pub fn line_at(&self, pos: usize) -> Option<usize> {
     self.text.as_deref().map(|t| line_of(t, pos))
@@ -925,6 +1013,31 @@ fn validate(text: &str, file: &FileConfig) -> Result<()> {
       && !(1..=max).contains(&value)
     {
       bail!("{key} must be between 1 and {max} (got {value})");
+    }
+  }
+  if let Some(agent) = &file.agent {
+    let at = |key: &str| {
+      key_line(text, key, Some("[agent]"))
+        .map(|l| format!("line {l}, "))
+        .unwrap_or_default()
+    };
+    if let Some(n) = agent.max_rounds
+      && n > crate::limits::MAX_ROUNDS_SETTING
+    {
+      bail!(
+        "{}in [agent]: max_rounds must be between 0 (no limit) and {} \
+         (got {n})",
+        at("max_rounds"),
+        crate::limits::MAX_ROUNDS_SETTING
+      );
+    }
+    if let Some(c) = agent.max_turn_cost
+      && !(c.is_finite() && c >= 0.0)
+    {
+      bail!(
+        "{}in [agent]: max_turn_cost is in dollars, 0 or more (got {c})",
+        at("max_turn_cost")
+      );
     }
   }
   validate_permissions(text, file.permissions.as_ref())?;
@@ -1449,9 +1562,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # default = "openai"
 
 # The model can read and change the files of the folder chook starts in
-# (see [permissions] below). Set this to false for a plain chat without
-# file tools, like `chook --chat`.
-# agent = true
+# (see [permissions] below). agent = false here, or enabled = false in
+# the section [agent] below, makes it a plain chat without file tools,
+# like `chook --chat`.
 
 # System prompt for every provider (a provider's own `system` wins).
 # system = "Answer briefly. Use metric units."
@@ -1533,13 +1646,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # network = "provider"
 
 # The model's commands (docs/commands.md): builds, tests, git, in a
-# sandbox of their own (the project, your toolchains, no network by
+# sandbox of their own (the project, your toolchains, HTTPS and DNS by
 # default). Rules such as "run:cargo test*" in the allow list under
-# permissions let commands run without asking.
+# permissions let commands run without asking. network = "none" keeps
+# them offline, except the commands of network_commands (HTTPS; by
+# default git clone, fetch, pull, ls-remote and submodule update).
 #
 # [run]
 # enabled = true
-# network = "none"
+# network = "provider"
+# network_commands = ["git clone*", "git fetch*", "npm install*"]
 # timeout = 120
 # max_timeout = 600
 # background = 4
@@ -1576,6 +1692,18 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 #
 # [helpers]
 # orchestrate = true
+
+# How long one question may keep the tools busy (docs/agent.md). After
+# max_rounds rounds of tool calls chook asks whether to go on (scripts
+# stop there, helpers stop with a summary); 0 means no limit.
+# max_turn_cost asks the same once a question has cost that many dollars
+# (it needs a price for the model, see [models], or a provider that
+# reports costs). A project can only lower them.
+#
+# [agent]
+# enabled = true
+# max_rounds = 200
+# max_turn_cost = 2.0
 
 # New versions (docs/updates.md): once a day chook asks GitHub whether a
 # newer release is out and says so under the banner. It sends nothing
@@ -1658,6 +1786,16 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # claude = true
 # claude_user = false
 # skills = true
+
+# The chat on a terminal (docs/tui.md): "fullscreen" takes the whole
+# window, with tabs, a pane with its own scrollback and the mouse;
+# "inline" stays below your shell's output (also: chook --inline).
+#
+# [tui]
+# mode = "fullscreen"
+# side = false
+# hints = true
+# frames = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.
@@ -1881,6 +2019,51 @@ pub fn add_rule_to_doc(
   Ok(true)
 }
 
+/// Adds `glob` to `[run] network_commands` in `doc`, starting the list
+/// from the defaults when the file has none (an unset list means the
+/// defaults). False when it was there already.
+pub fn add_network_command_to_doc(
+  doc: &mut toml_edit::DocumentMut,
+  glob: &str,
+) -> Result<bool> {
+  crate::run::network_glob(glob).map_err(|e| anyhow!("{e}"))?;
+  let glob = crate::run::cmdline::normalize_glob(glob);
+  let root = doc.as_table_mut();
+  if !root.contains_key("run") {
+    root.insert("run", toml_edit::Item::Table(toml_edit::Table::new()));
+  }
+  let table = root["run"]
+    .as_table_like_mut()
+    .context("`run` in the config file is not a table")?;
+  if table.get("network_commands").is_none() {
+    let mut list = toml_edit::Array::new();
+    for d in crate::run::DEFAULT_NETWORK_COMMANDS {
+      list.push(*d);
+    }
+    table.insert("network_commands", toml_edit::value(list));
+  }
+  let list = table
+    .get_mut("network_commands")
+    .and_then(|i| i.as_array_mut())
+    .context("`run.network_commands` is not a list")?;
+  if list.iter().any(|v| v.as_str() == Some(glob.as_str())) {
+    return Ok(false);
+  }
+  list.push(glob);
+  Ok(true)
+}
+
+/// Adds `glob` to `[run] network_commands` of the config file at `path`,
+/// keeping its comments. False when it was there already.
+pub fn add_network_command_at(path: &Path, glob: &str) -> Result<bool> {
+  let mut added = false;
+  edit_config_at(path, |doc| {
+    added = add_network_command_to_doc(doc, glob)?;
+    Ok(())
+  })?;
+  Ok(added)
+}
+
 /// Appends `rule` to the config file at `path`, keeping its comments.
 /// False when it was there already.
 pub fn add_rule_at(
@@ -1954,6 +2137,9 @@ mod tests {
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
     assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
+    let agent = cfg.agent.as_ref().unwrap();
+    assert_eq!(agent.max_rounds, Some(200));
+    assert_eq!(agent.enabled, Some(true));
     assert_eq!(cfg.hooks.len(), 1);
     assert_eq!(
       cfg.custom_commands.as_ref().unwrap().claude_user,
@@ -2698,7 +2884,7 @@ auth = \"none\"
        [sandbox]\nlandlock = false\nexec = []\nnetwork = \"any\"\n",
     )
     .unwrap();
-    assert_eq!(ok.agent, Some(false));
+    assert!(ok.agent_off());
     let p = ok.permissions.unwrap();
     assert_eq!(p.mode, Some(crate::permissions::Mode::Plan));
     assert_eq!(p.ask[0].get_ref(), "write");

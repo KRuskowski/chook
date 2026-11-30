@@ -160,8 +160,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
   ),
   (
     "/mode",
-    "[name]",
-    "chat, plan, ask, auto-edit or yolo (a list without a name)",
+    "[name] [--default]",
+    "chat, plan, ask, auto-edit or yolo (a list without a name); \
+     --default: for new sessions too",
   ),
   (
     "/permissions",
@@ -379,6 +380,7 @@ pub async fn run(
     quiet: opts.quiet,
     max_rounds: limits.0,
     max_cost: limits.1,
+    hard_limits: false,
   };
   let (mut repl, task) = Repl::new(session, &opening, opts)?;
   set_custom(&repl.engine.custom_commands());
@@ -1255,10 +1257,10 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
     }
     other => {
       match &other {
-        Event::ApprovalRequested(_) => {
+        Event::ApprovalRequested(_) | Event::ContinueRequested(_) => {
           book.lock().expect("book").main_asking = true
         }
-        Event::ApprovalResolved { .. } => {
+        Event::ApprovalResolved { .. } | Event::ContinueResolved { .. } => {
           book.lock().expect("book").main_asking = false
         }
         _ => {}
@@ -1266,6 +1268,31 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
       let _ = tx.send(other);
     }
   })
+}
+
+/// What the chat says when a limit ended a turn.
+fn limit_note(s: &chook_protocol::TurnSummary) -> String {
+  let why = match s.limit.as_deref() {
+    Some("loop") => "the model kept making the same tool calls".to_string(),
+    Some("max_turn_cost") => {
+      "this question reached your cost limit ([agent] max_turn_cost)".into()
+    }
+    Some("max_rounds") => {
+      format!("{} rounds of tool calls (--max-turns)", s.max_rounds)
+    }
+    _ => format!("{} rounds of tool calls", s.max_rounds),
+  };
+  if s.summarized {
+    format!(
+      "stopped: {why}; the answer above sums up what was found so far (say \
+       \"continue\" to let the model go on)"
+    )
+  } else {
+    format!(
+      "stopped: {why}, without a final answer; say \"continue\" to let the \
+       model go on"
+    )
+  }
 }
 
 /// The line of a helper agent beside the conversation. While the helper
@@ -1525,6 +1552,8 @@ impl Repl {
       live_later: Vec::new(),
     };
     repl.drain();
+    // A question at a limit asks on the terminal (see `on_event`).
+    repl.engine.set_continue_prompts(true);
     // `@api/...` names a folder of a session with several.
     let folders = repl.engine.status().folders;
     if folders.len() > 1 {
@@ -1600,11 +1629,7 @@ impl Repl {
         "stopped at your request; the conversation so far is kept (/retry \
          asks again)",
       ),
-      TurnOutcome::Rounds => warn(format!(
-        "stopped after {} rounds of tool calls without a final answer; say \
-         \"continue\" to let the model go on",
-        s.max_rounds
-      )),
+      TurnOutcome::Rounds => warn(limit_note(s)),
       TurnOutcome::Error => {
         print_error_text(s.error.as_deref().unwrap_or("the request failed"))
       }
@@ -1852,6 +1877,7 @@ impl Repl {
           max_rounds: 0,
           error: Some("the session ended".into()),
           limit: None,
+          summarized: false,
         });
       };
       if let Event::MessageInjected { new_turn: true, .. } = &event {
@@ -2027,6 +2053,26 @@ impl Repl {
           .engine
           .answer_approval(request.id, decision, reason, choice)
       }
+      Event::ContinueRequested(request) => {
+        crate::anim::background_hide();
+        let go = tokio::task::block_in_place(|| {
+          crate::approval::ask_continue(&request.text, &request.more)
+        });
+        crate::anim::background_show();
+        use crate::approval::Continue;
+        match go {
+          Continue::Go => self.engine.answer_continue(request.id, true),
+          // Nobody to ask (no terminal): stop, with a summary.
+          Continue::Stop | Continue::NoTerminal => {
+            self.engine.answer_continue(request.id, false)
+          }
+          Continue::Cancel => {
+            self.engine.cancel();
+            Ok(())
+          }
+        }
+      }
+      Event::ContinueResolved { .. } => Ok(()),
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
         Ok(())
@@ -2441,6 +2487,10 @@ impl Repl {
     let asked = match s.outcome {
       TurnOutcome::Answer => Asked::Answer,
       TurnOutcome::Stopped if s.nothing => Asked::Nothing,
+      TurnOutcome::Stopped if s.limit.as_deref() == Some("max_turn_cost") => {
+        warn(limit_note(s));
+        Asked::Answer
+      }
       TurnOutcome::Stopped => {
         note(if self.one_shot {
           "answer stopped; what happened so far was saved (chook -c \
@@ -2459,11 +2509,7 @@ impl Repl {
         Asked::Partial
       }
       TurnOutcome::Rounds => {
-        warn(format!(
-          "stopped after {} rounds of tool calls without a final answer; \
-           say \"continue\" to let the model go on",
-          s.max_rounds
-        ));
+        warn(limit_note(s));
         Asked::Answer
       }
       TurnOutcome::Error => Asked::Error(anyhow::anyhow!(
@@ -2787,11 +2833,7 @@ impl Repl {
         "stopped at your request; the conversation so far is kept (/retry \
          asks again)",
       ),
-      TurnOutcome::Rounds => warn(format!(
-        "stopped after {} rounds of tool calls without a final answer; say \
-         \"continue\" to let the model go on",
-        s.max_rounds
-      )),
+      TurnOutcome::Rounds => warn(limit_note(&s)),
       TurnOutcome::Error => {
         print_error_text(s.error.as_deref().unwrap_or("the request failed"))
       }
@@ -2825,6 +2867,8 @@ impl Repl {
     let history =
       chook_core::store::Store::open().map(|s| s.root().join("history.txt"));
     let mut tui = Tui::new(history, self.book.clone());
+    // In the full screen: its panels ask the engine over the link.
+    crate::fullscreen::guest::serve(self.engine.clone());
     // Helpers' approval requests come to this terminal.
     self.engine.set_helper_approvals(true);
     if pick {
@@ -2832,6 +2876,7 @@ impl Repl {
       match self.pick_conversation(true).await {
         Resumed::Cancelled => {
           self.tui = None;
+          crate::fullscreen::guest::stop();
           return Ok(());
         }
         Resumed::Empty => self
@@ -2844,6 +2889,7 @@ impl Repl {
           }
           Err(e) => {
             self.tui = None;
+            crate::fullscreen::guest::stop();
             return Err(e);
           }
         },
@@ -2918,6 +2964,8 @@ impl Repl {
       }
     }
     self.tui = None;
+    // The link holds the engine; it goes with the chat.
+    crate::fullscreen::guest::stop();
     Ok(())
   }
 
@@ -3749,6 +3797,8 @@ impl Repl {
 
   /// `/mode` and `/mode NAME`.
   async fn mode(&mut self, name: Option<String>) {
+    // `--default`: new sessions start in it too.
+    let (name, default) = split_default_flag(name);
     let status = self.engine.status();
     let current = Mode::from(status.mode);
     if !status.tools {
@@ -3796,6 +3846,10 @@ impl Repl {
       }
     };
     match crate::settings::parse_mode(&name) {
+      Ok(mode) if default => match self.engine.set_default_mode(mode).await {
+        Ok(changed) => print_changed(&changed),
+        Err(e) => print_error(&e),
+      },
       Ok(mode) => match self.engine.set_mode(mode).await {
         Ok(changed) => print_changed(&changed),
         Err(e) => print_error(&e),
@@ -4164,7 +4218,13 @@ impl Repl {
     note(format!("a shell in {ws}; leave it with exit to come back"));
     let engine = self.engine.clone();
     let name = ws.to_string();
-    let done = tokio::task::block_in_place(|| engine.workspace_shell(&name));
+    // In the full screen, the shell gets the whole terminal.
+    let done = tokio::task::block_in_place(|| {
+      crate::fullscreen::guest::exclusive(true);
+      let done = engine.workspace_shell(&name);
+      crate::fullscreen::guest::exclusive(false);
+      done
+    });
     tui::reclaim_console();
     match done {
       Ok(path) => note(format!("back from {}", path.display())),
@@ -4928,7 +4988,15 @@ impl Repl {
         Policy::Allow => {}
       }
       if access.locked {
-        return match self.engine.run_editor(text.clone()).await {
+        // In the full screen, the editor gets the whole terminal.
+        tokio::task::block_in_place(|| {
+          crate::fullscreen::guest::exclusive(true)
+        });
+        let edited = self.engine.run_editor(text.clone()).await;
+        tokio::task::block_in_place(|| {
+          crate::fullscreen::guest::exclusive(false)
+        });
+        return match edited {
           Ok(Ok(new)) => new,
           Ok(Err(why)) => {
             note(why);
@@ -4941,8 +5009,12 @@ impl Repl {
         };
       }
     }
-    let edited =
-      tokio::task::block_in_place(|| editor::edit(&editor::editor(), &text));
+    let edited = tokio::task::block_in_place(|| {
+      crate::fullscreen::guest::exclusive(true);
+      let edited = editor::edit(&editor::editor(), &text);
+      crate::fullscreen::guest::exclusive(false);
+      edited
+    });
     match edited {
       Ok(Edited::Text(new)) => new,
       Ok(Edited::Kept(why)) => {
@@ -5321,8 +5393,19 @@ fn model_items(
   effort: Option<Effort>,
   wanted: Option<Effort>,
 ) -> Vec<Item> {
-  names
+  // By family, the family of the model in use first; models for
+  // embeddings are not for chat.
+  let mine = model_family(current);
+  let mut names: Vec<&String> = names
     .iter()
+    .filter(|n| !n.to_ascii_lowercase().contains("embed"))
+    .collect();
+  names.sort_by_key(|n| {
+    let f = model_family(n);
+    (f != mine, f.to_lowercase())
+  });
+  names
+    .into_iter()
     .map(|name| {
       let info = crate::models::info(name);
       let shown = if name == current {
@@ -5344,13 +5427,54 @@ fn model_items(
         .chain(context)
         .chain(vision.map(str::to_string))
         .collect();
-      Item::new(name, &about.join(" · ")).with_model(
-        info.tier,
-        info.levels,
-        shown,
-      )
+      Item::new(name, &about.join(" · "))
+        .with_search(&model_family(name))
+        .with_model(info.tier, info.levels, shown)
     })
     .collect()
+}
+
+/// `/mode`'s argument without `--default`, and whether it was there.
+fn split_default_flag(arg: Option<String>) -> (Option<String>, bool) {
+  let Some(arg) = arg else {
+    return (None, false);
+  };
+  let mut default = false;
+  let words: Vec<&str> = arg
+    .split_whitespace()
+    .filter(|w| {
+      let flag = matches!(*w, "--default" | "-d");
+      default |= flag;
+      !flag
+    })
+    .collect();
+  let name = (!words.is_empty()).then(|| words.join(" "));
+  (name, default)
+}
+
+/// The family of a model, for the order of `/model`'s list and its
+/// filter: `Gemini`, `Llama`, `gpt-oss`, `Mistral`, ... from its name.
+fn model_family(id: &str) -> String {
+  let name = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+  if name.starts_with("gpt-oss") {
+    return "gpt-oss".into();
+  }
+  let first = name
+    .split(['-', '_', '.', ':', ' '])
+    .next()
+    .unwrap_or("")
+    .trim_end_matches(|c: char| c.is_ascii_digit());
+  match first {
+    "gpt" | "chatgpt" | "o" => "OpenAI".into(),
+    "mistral" | "mixtral" | "codestral" | "ministral" | "magistral"
+    | "devstral" | "pixtral" => "Mistral".into(),
+    f => {
+      let mut c = f.chars();
+      c.next()
+        .map(|h| h.to_uppercase().chain(c).collect())
+        .unwrap_or_else(|| "Other".into())
+    }
+  }
 }
 
 /// Rows of the `/resume` list: title, then when, model, provider, number
@@ -6002,8 +6126,73 @@ mod tests {
     assert!(items[2].levels.is_empty());
     assert_eq!(items[3].tier, None);
     let items = model_items(&names, "llama", None, Some(Effort::Max));
-    assert_eq!(items[0].effort(), Some(Effort::High), "fitted to l·m·h");
-    assert_eq!(items[1].effort(), Some(Effort::Max));
+    let named = |n: &str| items.iter().find(|i| i.name == n).unwrap();
+    // The model in use comes first.
+    assert_eq!(items[0].name, "llama");
+    assert_eq!(
+      named("gemini-pro").effort(),
+      Some(Effort::High),
+      "fitted to l·m·h"
+    );
+    assert_eq!(named("claude-opus-5-5").effort(), Some(Effort::Max));
+  }
+
+  #[test]
+  fn the_model_list_of_a_gateway_goes_by_family_and_scrolls() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let names: Vec<String> = [
+      "gemini-2.5-flash",
+      "gemini-2.5-pro",
+      "gemini-embedding-001",
+      "gemma-3-27b",
+      "llama-3.3-70b",
+      "llama-4-maverick",
+      "gpt-oss-120b",
+      "gpt-oss-20b",
+      "mistral-small",
+      "mistral-medium",
+      "claude-sonnet",
+      "gemini-2.0-flash",
+      "gemini-2.0-flash-lite",
+      "gemma-3-12b",
+      "mistral-large",
+      "qwen3-coder",
+    ]
+    .map(String::from)
+    .to_vec();
+    let items = model_items(&names, "llama-4-maverick", None, None);
+    let order: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    // The family in use first, then by family; no embeddings.
+    assert_eq!(&order[..2], ["llama-3.3-70b", "llama-4-maverick"]);
+    assert_eq!(order[2], "claude-sonnet");
+    assert!(!order.iter().any(|n| n.contains("embedding")), "{order:?}");
+    assert_eq!(order.len(), 15);
+    // In a short terminal every model is reached with ↓, and typing a
+    // family finds its models.
+    let mut p = Picker::new("Select a model", "models", None);
+    p.set_items(items);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..15 {
+      let w = p.window(5);
+      assert!(w.contains(&p.selected()), "{w:?} {}", p.selected());
+      seen.insert(p.items()[p.matches()[p.selected()]].name.clone());
+      p.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(seen.len(), 15);
+    for c in "mistral".chars() {
+      p.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(p.matches().len(), 3);
+  }
+
+  #[test]
+  fn mode_default_flag_is_taken_off_the_name() {
+    let s = |t: &str| Some(t.to_string());
+    assert_eq!(split_default_flag(s("yolo --default")), (s("yolo"), true));
+    assert_eq!(split_default_flag(s("--default ask")), (s("ask"), true));
+    assert_eq!(split_default_flag(s("plan")), (s("plan"), false));
+    assert_eq!(split_default_flag(s("--default")), (None, true));
+    assert_eq!(split_default_flag(None), (None, false));
   }
 
   #[test]

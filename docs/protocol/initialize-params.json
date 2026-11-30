@@ -15,6 +15,11 @@
         "null"
       ]
     },
+    "continue_prompts": {
+      "default": false,
+      "description": "The client asks the user when a question reaches a limit\n(`continue_requested`, answered with `turn/continue`). Without it\nthe turn stops there and the model sums up what it found.",
+      "type": "boolean"
+    },
     "helper_approvals": {
       "default": false,
       "description": "The client shows the approval requests of helper agents (the\n`approval_requested` events inside `helper` events) and answers them\nwith `helpers/approve`. Without it the engine answers them\n`unavailable` itself.",

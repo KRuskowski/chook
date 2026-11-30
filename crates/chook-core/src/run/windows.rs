@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
-use super::wire::{GIT_GAP, NetSetup, Report, Setup};
+use super::wire::{GIT_GAP, NUL_GAP, NetSetup, Report, Setup};
 use crate::appcontainer;
 
 type Done = Box<dyn FnOnce(Option<i32>, Option<i32>) + Send>;
@@ -64,6 +64,11 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
   if let Some(gap) = git_gap(setup, inside) {
     gaps.push(gap);
   }
+  // The null device lets Everyone in, which does not take in
+  // AppContainers; some systems open it to them as well.
+  if inside && File::options().write(true).open("NUL").is_err() {
+    gaps.push(NUL_GAP.into());
+  }
   let mechanism = match (inside, profile) {
     (true, Some(p)) => format!("AppContainer {p}"),
     (true, None) => "AppContainer".to_string(),
@@ -80,6 +85,7 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
       network,
       tree: "job object".into(),
       gaps,
+      max_network: None,
     },
   ))
 }
@@ -136,13 +142,19 @@ impl Confined {
       bail!("no shell is set");
     };
     let (reader, writer) = std::io::pipe().context("cannot make a pipe")?;
-    // stdin: NUL, or a pipe a thread writes the input into.
+    // stdin: a pipe a thread writes the input into, or one that is at its
+    // end at once (its writing end is dropped here). Not NUL: the runner
+    // is in an AppContainer, and a stock Windows does not let one open the
+    // null device (Access is denied).
     let (stdin, feed) = match input {
       Some(bytes) => {
         let (r, w) = std::io::pipe().context("cannot make a pipe")?;
         (File::from(OwnedHandle::from(r)), Some((w, bytes.to_vec())))
       }
-      None => (File::open("NUL").context("cannot open NUL")?, None),
+      None => {
+        let (r, _) = std::io::pipe().context("cannot make a pipe")?;
+        (File::from(OwnedHandle::from(r)), None)
+      }
     };
     let (stdout_r, stdout_w) = if split {
       let (r, w) = std::io::pipe().context("cannot make a pipe")?;

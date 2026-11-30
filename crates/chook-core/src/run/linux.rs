@@ -57,6 +57,15 @@ type Done = Box<dyn FnOnce(Option<i32>, Option<i32>) + Send>;
 pub struct Confined {
   /// The nested domain each reaper enters (ABI 6 and later).
   nested: Option<OwnedFd>,
+  /// The most network a command may get: the runner's own.
+  ceiling: NetSetup,
+  /// What a command's own domain needs to know: the Landlock ABI and the
+  /// folders it may move files between.
+  abi: i32,
+  refer: Vec<std::path::PathBuf>,
+  /// The seccomp filter of a command without network, when the runner
+  /// itself has some; its program, which the reaper installs.
+  offline: Option<super::seccomp::Filter>,
   /// New pid namespaces work (the runner has its user namespace).
   pidns: AtomicBool,
   /// Reapers being waited for, and exits that came before the wait.
@@ -229,6 +238,10 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
     return Ok((
       Confined {
         nested: None,
+        ceiling: NetSetup::Any,
+        abi: 0,
+        refer: Vec::new(),
+        offline: None,
         pidns: AtomicBool::new(false),
         waits: start_reaper(),
       },
@@ -238,6 +251,7 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
         network: "network not restricted".into(),
         tree: "process group".into(),
         gaps,
+        max_network: None,
       },
     ));
   };
@@ -267,26 +281,26 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
   let scoped = abi_n >= 6;
   let mut ruleset = Ruleset::default().handle_access(all)?;
   let network = match &setup.network {
-    NetSetup::Any => "network not restricted".to_string(),
-    NetSetup::None => "no network".to_string(),
-    NetSetup::Ports(ports) if net => format!(
-      "network: TCP only to port{} {}",
-      if ports.len() == 1 { "" } else { "s" },
-      ports
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-    ),
-    NetSetup::Ports(_) => {
+    NetSetup::Ports(_) if !net => {
       gaps.push(format!(
         "TCP not limited to the provider's ports (Landlock ABI {abi_n} has \
          no network rules)"
       ));
       "network: not limited to the provider's ports".to_string()
     }
+    n => n.describe(),
   };
-  if net && setup.network != NetSetup::Any {
+  // Commands with more network than the rest (`network_commands`): the
+  // runner holds the most any command may get, and each command enters a
+  // domain of its own with its share (see `Confined::spawn`). That needs
+  // the seccomp filter, which holds a command without network.
+  let ceiling = match &setup.max_network {
+    Some(max) if super::seccomp::supported() && setup.network.within(max) => {
+      max.clone()
+    }
+    _ => setup.network.clone(),
+  };
+  if net && ceiling != NetSetup::Any {
     ruleset = ruleset.handle_access(AccessNet::from_all(ABI::V4))?;
   }
   if scoped {
@@ -298,7 +312,7 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
     ));
   }
   let mut ruleset = ruleset.create()?;
-  if let (true, NetSetup::Ports(ports)) = (net, &setup.network) {
+  if let (true, NetSetup::Ports(ports)) = (net, &ceiling) {
     for &port in ports {
       ruleset = ruleset.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
     }
@@ -351,7 +365,7 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
   } else {
     None
   };
-  let inet = setup.network != NetSetup::None;
+  let inet = ceiling != NetSetup::None;
   let seccomp = match super::seccomp::install(inet) {
     Ok(()) => true,
     Err(e) => {
@@ -371,6 +385,7 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
         .into(),
     );
   }
+  let per_command = seccomp && ceiling != setup.network;
   let report = Report {
     confined: true,
     mechanism: format!("Landlock ABI {}", abi_n.min(8)),
@@ -381,10 +396,23 @@ pub fn confine(setup: &Setup) -> Result<(Confined, Report)> {
       "process group".into()
     },
     gaps,
+    max_network: per_command.then(|| ceiling.clone()),
   };
+  let offline = (seccomp && ceiling != NetSetup::None)
+    .then(|| super::seccomp::Filter::new(false))
+    .flatten();
   Ok((
     Confined {
       nested,
+      ceiling,
+      abi: abi_n,
+      refer: setup
+        .read_write
+        .iter()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .collect(),
+      offline,
       pidns: AtomicBool::new(userns),
       waits: start_reaper(),
     },
@@ -455,6 +483,11 @@ struct Prepared {
   stdout_w: Option<OwnedFd>,
   err_w: OwnedFd,
   nested: RawFd,
+  /// The command's own domain, when its network is less than the
+  /// runner's (`nested` is its descriptor).
+  _domain: Option<OwnedFd>,
+  /// The seccomp program a command without network installs (null: none).
+  filter: *const super::seccomp::Fprog,
   pidns: bool,
   parent: libc::pid_t,
 }
@@ -552,6 +585,9 @@ unsafe fn reaper(p: &Prepared) -> ! {
     if p.nested >= 0
       && libc::syscall(libc::SYS_landlock_restrict_self, p.nested, 0) != 0
     {
+      fail(err_w, 1);
+    }
+    if !p.filter.is_null() && super::seccomp::apply(p.filter) != 0 {
       fail(err_w, 1);
     }
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
@@ -659,6 +695,25 @@ impl Confined {
       (None, None)
     };
     let (err_r, err_w) = pipe()?;
+    // The command's network: `setup.network` (the runner sets it per
+    // command), at most the runner's own.
+    let net = &setup.network;
+    if !net.within(&self.ceiling) {
+      bail!("this command cannot be given that network here");
+    }
+    let domain = if *net == self.ceiling {
+      None
+    } else {
+      Some(self.command_domain(net)?)
+    };
+    let filter = match (&self.offline, net) {
+      (Some(f), NetSetup::None) => f.fprog(),
+      _ => std::ptr::null(),
+    };
+    let nested = match &domain {
+      Some(d) => d.as_raw_fd(),
+      None => self.nested.as_ref().map_or(-1, |f| f.as_raw_fd()),
+    };
     let prepared = Prepared {
       shell: cstr(program.as_bytes(), "shell")?,
       _argv: argv,
@@ -670,7 +725,9 @@ impl Confined {
       out_w,
       stdout_w,
       err_w,
-      nested: self.nested.as_ref().map_or(-1, |f| f.as_raw_fd()),
+      nested,
+      _domain: domain,
+      filter,
       pidns: self.pidns.load(Ordering::Relaxed),
       // SAFETY: a plain system call.
       parent: unsafe { libc::getpid() },
@@ -702,6 +759,35 @@ impl Confined {
     self
       .after_clone(pid, prepared, out_r, err_r)
       .map(|(p, f)| (p, f, stdout_r))
+  }
+
+  /// The Landlock domain of a command with less network than the
+  /// runner: its TCP ports (none without network, from ABI 4), and what
+  /// every nested domain needs (moving files within the project, the
+  /// scoped signals and sockets from ABI 6).
+  fn command_domain(&self, net: &NetSetup) -> Result<OwnedFd> {
+    let mut ruleset = Ruleset::default().handle_access(AccessFs::Refer)?;
+    let tcp = self.abi >= crate::lockdown::NET_ABI;
+    if tcp {
+      ruleset = ruleset.handle_access(AccessNet::from_all(ABI::V4))?;
+    }
+    if self.abi >= 6 {
+      ruleset = ruleset.scope(Scope::Signal | Scope::AbstractUnixSocket)?;
+    }
+    let mut created = ruleset.create()?;
+    if let (true, NetSetup::Ports(ports)) = (tcp, net) {
+      for &port in ports {
+        created =
+          created.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
+      }
+    }
+    for path in &self.refer {
+      if let Ok(fd) = PathFd::new(path) {
+        created = created.add_rule(PathBeneath::new(fd, AccessFs::Refer))?;
+      }
+    }
+    Option::<OwnedFd>::from(created)
+      .ok_or_else(|| anyhow!("Landlock gave no domain for the command"))
   }
 
   fn after_clone(

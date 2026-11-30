@@ -269,7 +269,8 @@ fn start(name: &str, home: &Path, url: &str, mode: &str) -> Tmux {
     args.push(format!("{k}={v}"));
   }
   args.push(env!("CARGO_BIN_EXE_chook").to_string());
-  for a in ["--url", url, "-m", "m", "--mode", mode] {
+  // The inline layout (the full screen hosts this same box).
+  for a in ["--url", url, "-m", "m", "--mode", mode, "--inline"] {
     args.push(a.to_string());
   }
   let refs: Vec<&str> = args.iter().map(String::as_str).collect();

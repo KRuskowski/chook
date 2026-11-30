@@ -155,6 +155,30 @@ pub struct Hooks<'a> {
   pub detach: &'a dyn Fn() -> Option<String>,
 }
 
+/// A click at (`row`, `col`) of the footer, whose box shows its cursor at
+/// `at`: the cursor moves there when the click is on the box's text.
+fn click_box(input: &mut Input, at: (usize, usize), row: usize, col: usize) {
+  let w = input.width;
+  let (cur_row, cur_col) = input.text.cursor_pos(w);
+  let Some(target) = (cur_row + row).checked_sub(at.0) else {
+    return;
+  };
+  let rows = input.text.rows(w).len();
+  // Only the rows of the text (not the frame, the status line, ...).
+  if target >= rows || at.1 < cur_col.min(w) {
+    return;
+  }
+  let start = at.1 - cur_col.min(w);
+  let Some(c) = col.checked_sub(start) else {
+    return;
+  };
+  if c > w + 1 {
+    return;
+  }
+  input.text.click(w, target, c);
+  input.completion = None;
+}
+
 /// Writes `bytes` to the terminal in one go, with stdout and stderr held so
 /// that nothing else (the answer, the spinner) lands in the middle.
 fn emit(bytes: &str) -> io::Result<()> {
@@ -462,11 +486,29 @@ impl Region {
   }
 }
 
+/// Tells the full screen that a list is open (it then leaves PgUp and
+/// PgDn to the list) while it lives.
+struct ListOpen;
+
+impl ListOpen {
+  fn new() -> ListOpen {
+    crate::fullscreen::guest::picker(true);
+    ListOpen
+  }
+}
+
+impl Drop for ListOpen {
+  fn drop(&mut self) {
+    crate::fullscreen::guest::picker(false);
+  }
+}
+
 /// The terminal in raw mode with bracketed paste (and, on Unix, the
 /// keyboard protocol that tells Shift+Enter from Enter, where the terminal
 /// has it), until dropped.
 struct Raw {
   keyboard: bool,
+  mouse: bool,
 }
 
 /// Whether the terminal speaks the keyboard protocol; asked once (the
@@ -501,13 +543,26 @@ impl Raw {
       .is_ok();
     #[cfg(not(unix))]
     let keyboard = false;
-    Ok(Raw { keyboard })
+    // In the full screen, clicks into the box come to the chat.
+    let mouse = crate::fullscreen::guest::hosted();
+    if mouse {
+      let _ = out.write_all(MOUSE_ON.as_bytes());
+      let _ = out.flush();
+    }
+    Ok(Raw { keyboard, mouse })
   }
 }
+
+/// Mouse reports (presses and releases, SGR encoding), and off again.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
 
 impl Drop for Raw {
   fn drop(&mut self) {
     let mut out = io::stdout();
+    if self.mouse {
+      let _ = out.write_all(MOUSE_OFF.as_bytes());
+    }
     if self.keyboard {
       let _ = execute!(out, event::PopKeyboardEnhancementFlags);
     }
@@ -656,6 +711,9 @@ pub struct Tui {
   live: Option<Live>,
 }
 
+/// Where a box's cursor is drawn: footer row and column.
+type Cursor = Option<(usize, usize)>;
+
 /// What the live box asks of the chat (see [`Tui::live_poll`]).
 #[derive(Debug, PartialEq)]
 pub enum LiveRead {
@@ -686,6 +744,8 @@ struct Live {
   last_key: Option<Instant>,
   /// Messages listed above the box at the last frame.
   queued: usize,
+  /// Where the box's cursor was drawn, for clicks.
+  cursor: Cursor,
 }
 
 /// `first`, then `second` on a line of its own, either of them empty.
@@ -1004,7 +1064,21 @@ impl Tui {
     // costs exactly the key's cells; the panel catches up a moment later.
     let mut last_panel: Option<(usize, usize, Vec<String>)> = None;
     let mut typed = false;
+    // A line the full screen sent (a click on a button) is not typed
+    // input, so it stays out of the history.
+    let mut from_host = false;
     let read = loop {
+      match crate::fullscreen::guest::take_command() {
+        Some(crate::fullscreen::guest::Command::Line(line)) => {
+          from_host = true;
+          self.draft = Some(input.text.text().to_string());
+          break Read::Line(line);
+        }
+        Some(crate::fullscreen::guest::Command::Type(text)) => {
+          input.text.set(&text);
+        }
+        None => {}
+      }
       if self.view.is_none() && (hooks.pending)() {
         // Finished helpers: printed above the footer, at the cursor.
         drop(raw.take());
@@ -1021,9 +1095,11 @@ impl Tui {
         drop(raw.take());
         return self.read_inline(input.text.text(), hooks);
       }
-      let entries =
+      let (entries, live_cursor) =
         self.draw_input(&mut input, hooks, &mut last_panel, typed, &[])?;
       typed = false;
+      // Where the box's cursor is drawn (footer row, column), for clicks.
+      let shown_cursor = live_cursor;
       self.follow_view()?;
       // A helper's approval request: asked above the box, after the
       // view (if one is open) shows what led to it.
@@ -1095,6 +1171,19 @@ impl Tui {
           input.paste(&text, &mut self.history);
           Action::None
         }
+        Event::Mouse(m) => {
+          if let event::MouseEventKind::Down(event::MouseButton::Left) = m.kind
+            && let Some(at) = shown_cursor
+            && input.search.is_none()
+          {
+            let top = self.footer.lock().expect("footer").top();
+            let row = usize::from(m.row).checked_sub(top);
+            if let Some(row) = row {
+              click_box(&mut input, at, row, usize::from(m.column));
+            }
+          }
+          Action::None
+        }
         // The next frame notices the new size.
         _ => Action::None,
       };
@@ -1135,13 +1224,16 @@ impl Tui {
     self.footer.lock().expect("footer").input = false;
     emit("\x1b[?25h")?;
     drop(raw.take());
-    self.remember(&read);
+    if !from_host {
+      self.remember(&read);
+    }
     Ok(read)
   }
 
   /// Draws the box with `input` and what goes around it (the status
   /// line, the panel, the task list, the messages `queued` while the
-  /// model works); returns the panel's rows, which keys are routed by.
+  /// model works); returns the panel's rows, which keys are routed by,
+  /// and where the box's cursor is drawn (for clicks).
   /// After a typed key (`typed`) the panel stays as last drawn
   /// (`last_panel`), so the frame costs only the key's cells.
   fn draw_input(
@@ -1151,7 +1243,7 @@ impl Tui {
     last_panel: &mut Option<(usize, usize, Vec<String>)>,
     typed: bool,
     queued: &[(String, bool)],
-  ) -> io::Result<Vec<Entry>> {
+  ) -> io::Result<(Vec<Entry>, Cursor)> {
     let rows = ui::rows();
     let status = self.decorate((hooks.status)());
     let entries = self.entries(&status);
@@ -1207,7 +1299,7 @@ impl Tui {
     let list = self.task_rows(&status);
     with_tasks(&mut view, &full, &list);
     self.show(&view)?;
-    Ok(entries)
+    Ok((entries, view.cursor))
   }
 
   /// Makes the box live while the main agent works: keys go into it at
@@ -1245,6 +1337,7 @@ impl Tui {
       drawn: None,
       last_key: None,
       queued: 0,
+      cursor: None,
     });
     true
   }
@@ -1473,7 +1566,7 @@ impl Tui {
     }
     let stale = live.drawn.is_none_or(|t| t.elapsed() >= LIVE_FRAME);
     if (live.dirty || stale) && fixed_possible(ui::rows()) {
-      live.entries = self.draw_input(
+      (live.entries, live.cursor) = self.draw_input(
         &mut live.input,
         hooks,
         &mut live.last_panel,
@@ -1632,6 +1725,13 @@ impl Tui {
     if !on || !std::io::IsTerminal::is_terminal(&io::stdin()) {
       return None;
     }
+    // A helper clicked in the full screen: watched at once, as Alt+digit.
+    if let Some(name) = crate::fullscreen::guest::take_watch() {
+      let ws = self.book.lock().expect("book").resolve(&name);
+      if let Some(ws) = ws {
+        return Some(TurnKey::Switch(Target::Helper(ws)));
+      }
+    }
     if !self.turn_keys {
       set_canonical(false);
       self.turn_keys = true;
@@ -1721,6 +1821,7 @@ impl Tui {
       return self.pick_inline(picker, load, hooks);
     }
     let raw = Raw::enter()?;
+    let _open = ListOpen::new();
     self.footer.lock().expect("footer").input = true;
     emit("\x1b[?25l")?;
     let mut frame = 0;

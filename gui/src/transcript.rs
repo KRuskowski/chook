@@ -160,6 +160,15 @@ pub enum Entry {
     /// history_recall`).
     conversations: Vec<String>,
   },
+  /// The question reached a limit and chook asks whether to go on
+  /// (`continue_requested`); once answered, the answer.
+  Continue {
+    id: u64,
+    text: String,
+    /// What going on gives, e.g. `another 200 rounds`.
+    more: String,
+    answer: Option<bool>,
+  },
   /// A helper's question to its orchestrator (`ask_orchestrator`) and,
   /// once settled, who settled it and the answer.
   Question {
@@ -1036,6 +1045,27 @@ impl Transcript {
         return false;
       }
       Event::ApprovalRequested(req) => self.approval(req),
+      Event::ContinueRequested(req) => {
+        self.push(Entry::Continue {
+          id: req.id,
+          text: req.text.clone(),
+          more: req.more.clone(),
+          answer: None,
+        });
+      }
+      Event::ContinueResolved { id, keep_going } => {
+        let found = self.items.iter().rev().find_map(|i| match &i.entry {
+          Entry::Continue { id: c, .. } if c == id => Some(i.id),
+          _ => None,
+        });
+        if let Some(item) = found {
+          self.update(item, |e| {
+            if let Entry::Continue { answer, .. } = e {
+              *answer = Some(*keep_going);
+            }
+          });
+        }
+      }
       Event::ApprovalResolved { id, decision: d } => {
         let found = self.items.iter().rev().find_map(|i| match &i.entry {
           Entry::Approval { id: a, .. } if a == id => Some(i.id),
@@ -1191,6 +1221,7 @@ mod tests {
         Entry::Compacting => "compacting",
         Entry::Recalled { .. } => "recalled",
         Entry::Question { .. } => "question",
+        Entry::Continue { .. } => "continue",
       })
       .collect()
   }
@@ -1380,6 +1411,32 @@ mod tests {
       t.items()[0].entry,
       Entry::Approval {
         decision: Some(Decision::Session),
+        ..
+      }
+    ));
+  }
+
+  #[test]
+  fn a_question_at_a_limit_shows_and_records_its_answer() {
+    let mut t = Transcript::new();
+    assert!(t.apply(&ev(json!({"type": "continue_requested", "id": 7,
+      "reason": "rounds", "rounds": 200,
+      "text": "chook has used 200 rounds of tools on this question. Keep \
+               going?", "more": "another 200 rounds"}))));
+    assert!(matches!(
+      &t.items()[0].entry,
+      Entry::Continue {
+        id: 7,
+        answer: None,
+        ..
+      }
+    ));
+    t.apply(&ev(json!({"type": "continue_resolved", "id": 7,
+                       "keep_going": true})));
+    assert!(matches!(
+      t.items()[0].entry,
+      Entry::Continue {
+        answer: Some(true),
         ..
       }
     ));

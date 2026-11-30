@@ -32,6 +32,8 @@
 //! {"op":"save_login","provider":"...","url":null,"model":null,
 //!  "key":"...","make_default":false}
 //! {"op":"add_rule","class":"edit","glob":"src/main.rs","policy":"allow"}
+//! {"op":"add_network_command","glob":"git clone*"}
+//! {"op":"set_default_mode","mode":"yolo"}
 //! {"op":"read_instructions"}
 //! {"op":"write_instructions","text":"...","revision":"..."}
 //! {"op":"check_update","stage":true}
@@ -333,6 +335,15 @@ pub enum Request {
     #[serde(default)]
     glob: Option<String>,
     policy: String,
+  },
+  /// `p` after a command failed without the network: the command's rule
+  /// in `[run] network_commands` of the user config.
+  AddNetworkCommand {
+    glob: String,
+  },
+  /// `/mode NAME --default`: `[permissions] mode` of the user config.
+  SetDefaultMode {
+    mode: String,
   },
   /// The user's own instruction file (`CHOOK.md` next to the config
   /// file), for the instruction editor. A struct variant, so that an
@@ -1212,6 +1223,8 @@ impl Supervisor {
         glob,
         policy,
       } => add_rule(&class, glob.as_deref(), &policy),
+      Request::AddNetworkCommand { glob } => add_network_command(&glob),
+      Request::SetDefaultMode { mode } => set_default_mode(&mode),
       Request::ReadInstructions {} => read_instructions(),
       Request::WriteInstructions { text, revision } => {
         write_instructions(&text, &revision)
@@ -2441,6 +2454,36 @@ fn add_rule(class: &str, glob: Option<&str>, policy: &str) -> Result<Reply> {
   })
 }
 
+/// Adds a command's rule to `[run] network_commands` of the user config.
+fn add_network_command(glob: &str) -> Result<Reply> {
+  let path =
+    crate::config::config_path().context("this system has no config folder")?;
+  let already = !crate::config::add_network_command_at(&path, glob)?;
+  Ok(Reply::RuleAdded {
+    rule: format!(
+      "network_commands += \"{}\"",
+      crate::run::cmdline::normalize_glob(glob)
+    ),
+    file: path,
+    already,
+  })
+}
+
+/// Sets the mode new sessions start in.
+fn set_default_mode(mode: &str) -> Result<Reply> {
+  let path =
+    crate::config::config_path().context("this system has no config folder")?;
+  crate::config_edit::apply(
+    &path,
+    &[("permissions.mode".to_string(), Some(mode.to_string()))],
+  )?;
+  Ok(Reply::RuleAdded {
+    rule: format!("mode = \"{mode}\""),
+    file: path,
+    already: false,
+  })
+}
+
 /// The user's own instruction file, as the instruction editor reads it.
 fn read_instructions() -> Result<Reply> {
   let path = crate::instruction_files::global_path()
@@ -2929,6 +2972,34 @@ impl Client {
     }
   }
 
+  /// Adds `glob` to `[run] network_commands` of the user config: (what
+  /// was added, the file, whether it was there already).
+  pub fn add_network_command(
+    &mut self,
+    glob: &str,
+  ) -> Result<(String, PathBuf, bool)> {
+    match self.call(&Request::AddNetworkCommand {
+      glob: glob.to_string(),
+    })? {
+      Reply::RuleAdded {
+        rule,
+        file,
+        already,
+      } => Ok((rule, file, already)),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Sets `[permissions] mode` of the user config: the file.
+  pub fn set_default_mode(&mut self, mode: &str) -> Result<PathBuf> {
+    match self.call(&Request::SetDefaultMode {
+      mode: mode.to_string(),
+    })? {
+      Reply::RuleAdded { file, .. } => Ok(file),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Asks the supervisor to stop its helpers and exit, and waits a little
   /// for it.
   pub fn shutdown(&mut self) {
@@ -3047,6 +3118,12 @@ mod tests {
         class: "edit".into(),
         glob: Some("src/main.rs".into()),
         policy: "allow".into(),
+      },
+      Request::AddNetworkCommand {
+        glob: "git clone*".into(),
+      },
+      Request::SetDefaultMode {
+        mode: "yolo".into(),
       },
       Request::ReadInstructions {},
       Request::WriteInstructions {

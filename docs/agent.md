@@ -171,7 +171,36 @@ An approval shows what a change does. A delete shows the lines that go (the firs
      rename to src/helpers.rs
 ```
 
-A conversation is limited to 30 rounds of tool calls per question. After that chook stops and says so; reply "continue" to let the model go on. Ctrl+C stops the loop at any point; everything up to then stays in the conversation and is saved, so `chook -c` continues it.
+Ctrl+C stops the loop at any point; everything up to then stays in the conversation and is saved, so `chook -c` continues it. How long one question may go on is below.
+
+## Limits and loops
+
+A question can take many rounds of tool calls: a broad look through a project ("do you see room for improvement?") reads dozens of files, makes a task list and reads more. That is honest work, and a small fixed cap would stop it in the middle. So chook has no hard cap in the chat; it has points where it asks you, and it watches for a model that goes in circles.
+
+**Rounds.** After 200 rounds of tool calls on one question (`[agent] max_rounds`), chook pauses and asks:
+
+```
+   chook has used 200 rounds of tools on this question. Keep going?
+   [Enter] another 200 rounds / [n] stop here
+```
+
+Enter lets the model go on for as many rounds again (then chook asks again). `n` stops the tool calls, and the model gets one last request: to sum up what it found so far, what is done, what is still open and how to go on. Its answer ends the turn, so you get a useful answer instead of a cut-off one; say "continue" later to let it pick up from there. The desktop app shows the same question as a card in the conversation, with *Keep going* and *Stop and sum up*. Ctrl+C at the question stops the turn at once, without the summary.
+
+**Loops.** What really guards against a runaway model is loop detection. When the model makes the same call with the same arguments a third time within its last ten calls, or takes turns between the same two calls (A, B, A, B), with no successful change to a file in between, chook adds a note to that call's result: it already did this, the result was the same, change the approach or answer with what it has. A command (`run_command`) may change files, so only the very same command again and again counts; waiting for helpers (`wait_agents`, `agent_status`) and looking at a background command's output (`command_output`) never do. If the model goes on circling after the note, chook asks you as above ("The model seems to be going in circles: …"). The chat shows a line each time it tells the model.
+
+**Cost.** `[agent] max_turn_cost` asks the same once one question has cost that many dollars (the provider's figure, else the model's price, see [providers.md](providers.md); without either it cannot tell). Going on allows as much again.
+
+```toml
+[agent]
+max_rounds = 200       # rounds of tool calls before chook asks; 0: no limit (loops are still caught)
+max_turn_cost = 2.0    # dollars per question before chook asks (default: no limit)
+```
+
+The desktop app has *Tool rounds per question* under Settings › Behaviour; `chook config set agent.max_rounds 500` sets it from a script. A project's `.chook/config.toml` can only lower these limits, never raise them or switch them off. `chook --permissions` shows what applies.
+
+Where nobody can be asked, the limits end the question instead: scripts (`--output json`, see [scripting.md](scripting.md#limits)) stop at once with exit code 4, and [helpers](subagents.md#limits) stop with a summary and tell their orchestrator. A program that drives `chook serve` gets the question if it asks for it (`continue_prompts`, see [protocol.md](protocol.md#limits-of-a-question)); otherwise the model sums up.
+
+Why these numbers: other coding agents do the same in spirit. Claude Code has no small fixed limit in the chat (`--max-turns` exists for scripts) and stops on cost, time and loops; Gemini CLI has no turn limit by default and a loop detector for repeated identical calls. 200 rounds is far above what a normal question needs (the review that prompted this used 113 calls), yet a point where it is worth asking whether the work is still going somewhere.
 
 ## Undoing changes: checkpoints
 

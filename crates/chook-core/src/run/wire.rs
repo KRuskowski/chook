@@ -30,11 +30,26 @@ pub struct Setup {
   /// lock files of package caches).
   #[serde(default)]
   pub write_files: Vec<PathBuf>,
-  /// Folders inside `read_write` that stay read only (the repositories'
-  /// `.git`), where the system can do that (Linux, a mount namespace).
+  /// What inside `read_write` stays read only (the hooks and settings of
+  /// the repositories' `.git`, see `plan::git_protected`), where the
+  /// system can do that (Linux, a mount namespace).
   #[serde(default)]
   pub read_only_inside: Vec<PathBuf>,
+  /// The repositories' `.git` folders whose hooks and settings are read
+  /// only: the runner takes out a `commondir` a command creates there.
+  #[serde(default)]
+  pub git_dirs: Vec<PathBuf>,
+  /// The network a command gets unless its start asks for another.
   pub network: NetSetup,
+  /// The most network one command may be given (`network_commands`, or
+  /// the user's yes after a command failed without it), where the system
+  /// can give each command its own (Linux). `None`: [`Setup::network`].
+  #[serde(default)]
+  pub max_network: Option<NetSetup>,
+  /// The proxy variables, for commands with the network on (`env` has
+  /// them only when [`Setup::network`] is on).
+  #[serde(default)]
+  pub proxy_env: Vec<(String, String)>,
   /// Confine the commands with the kernel (false: `--no-lockdown`).
   pub confine: bool,
   /// Bytes of a command's output sent to the engine in full; beyond, only
@@ -62,6 +77,66 @@ pub enum NetSetup {
   Any,
 }
 
+impl NetSetup {
+  /// True when `self` gives a command nothing `other` does not.
+  pub fn within(&self, other: &NetSetup) -> bool {
+    match (self, other) {
+      (NetSetup::None, _) | (_, NetSetup::Any) => true,
+      (NetSetup::Ports(a), NetSetup::Ports(b)) => {
+        a.iter().all(|p| b.contains(p))
+      }
+      _ => false,
+    }
+  }
+
+  /// For the startup line and the prompt: `no network`, `network: TCP
+  /// only to ports 443, 53`, `network not restricted`.
+  pub fn describe(&self) -> String {
+    match self {
+      NetSetup::None => "no network".to_string(),
+      NetSetup::Any => "network not restricted".to_string(),
+      NetSetup::Ports(ports) => format!(
+        "network: TCP only to port{} {}",
+        if ports.len() == 1 { "" } else { "s" },
+        ports
+          .iter()
+          .map(u16::to_string)
+          .collect::<Vec<_>>()
+          .join(", ")
+      ),
+    }
+  }
+}
+
+/// The variable that keeps cargo from the network, set for commands
+/// without one.
+pub const CARGO_OFFLINE: &str = "CARGO_NET_OFFLINE";
+
+impl Setup {
+  /// The environment of a command with the network `net`: the setup's,
+  /// with the proxy variables when the network is on, and cargo told to
+  /// stay offline when it is off.
+  pub fn env_for(&self, net: &NetSetup) -> Vec<(String, String)> {
+    if *net == self.network {
+      return self.env.clone();
+    }
+    let proxy = |k: &str| self.proxy_env.iter().any(|(p, _)| p == k);
+    let mut env: Vec<(String, String)> = self
+      .env
+      .iter()
+      .filter(|(k, _)| !proxy(k) && k != CARGO_OFFLINE)
+      .cloned()
+      .collect();
+    if *net == NetSetup::None {
+      env.push((CARGO_OFFLINE.to_string(), "true".to_string()));
+    } else {
+      env.extend(self.proxy_env.iter().cloned());
+    }
+    env.sort();
+    env
+  }
+}
+
 /// What the runner reports about its confinement.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -78,10 +153,20 @@ pub struct Report {
   /// What does not hold on this system, in a few words each.
   #[serde(default)]
   pub gaps: Vec<String>,
+  /// The most network one command can be given on its own (Linux), e.g.
+  /// for the commands of `network_commands`; `None` where every command
+  /// gets [`Report::network`].
+  #[serde(default)]
+  pub max_network: Option<NetSetup>,
 }
 
 /// How the gap starts that the repositories' `.git` are not read only.
 pub const GIT_GAP: &str = ".git is not protected";
+
+/// The gap that commands cannot open the null device: Windows lets no
+/// AppContainer open `NUL` unless an administrator opened it to them, so
+/// `>nul` fails there with "Access is denied".
+pub const NUL_GAP: &str = "commands cannot open NUL";
 
 impl Report {
   /// The gap that commands can change `.git`, which the startup line
@@ -92,6 +177,11 @@ impl Report {
       .iter()
       .find(|g| g.starts_with(GIT_GAP))
       .map(String::as_str)
+  }
+
+  /// Whether commands cannot open the null device (see [`NUL_GAP`]).
+  pub fn nul_closed(&self) -> bool {
+    self.gaps.iter().any(|g| g.starts_with(NUL_GAP))
   }
 }
 
@@ -115,6 +205,10 @@ pub enum Request {
     /// [`Message::Exited`]. For hooks, which answer on stdout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     split: bool,
+    /// The network of this command, when it is not the setup's; at most
+    /// [`Report::max_network`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<NetSetup>,
   },
   /// Ends the command and everything it started.
   Stop { id: u64 },
@@ -186,6 +280,44 @@ mod tests {
   use super::*;
 
   #[test]
+  fn a_network_is_within_a_wider_one() {
+    let https = NetSetup::Ports(vec![443, 53]);
+    assert!(NetSetup::None.within(&https));
+    assert!(https.within(&NetSetup::Any));
+    assert!(https.within(&https));
+    assert!(NetSetup::Ports(vec![443]).within(&https));
+    assert!(!NetSetup::Ports(vec![22]).within(&https));
+    assert!(!https.within(&NetSetup::None));
+    assert!(!NetSetup::Any.within(&https));
+  }
+
+  #[test]
+  fn each_network_gets_its_environment() {
+    let proxy = ("HTTPS_PROXY".to_string(), "http://p:3128".to_string());
+    let path = ("PATH".to_string(), "/usr/bin".to_string());
+    let off = (CARGO_OFFLINE.to_string(), "true".to_string());
+    let setup = Setup {
+      env: vec![off.clone(), path.clone()],
+      network: NetSetup::None,
+      proxy_env: vec![proxy.clone()],
+      ..Setup::default()
+    };
+    assert_eq!(setup.env_for(&NetSetup::None), setup.env);
+    let on = setup.env_for(&NetSetup::Ports(vec![443]));
+    assert!(on.contains(&proxy) && on.contains(&path), "{on:?}");
+    assert!(!on.contains(&off), "{on:?}");
+    // From a runner that is online, an offline command.
+    let setup = Setup {
+      env: vec![proxy.clone(), path.clone()],
+      network: NetSetup::Ports(vec![443]),
+      proxy_env: vec![proxy.clone()],
+      ..Setup::default()
+    };
+    let none = setup.env_for(&NetSetup::None);
+    assert!(none.contains(&off) && !none.contains(&proxy), "{none:?}");
+  }
+
+  #[test]
   fn lines_round_trip() {
     let r = Request::Start {
       id: 3,
@@ -194,6 +326,7 @@ mod tests {
       timeout_ms: Some(120_000),
       input: None,
       split: false,
+      network: None,
     };
     let text = serde_json::to_string(&r).unwrap();
     assert!(text.starts_with(r#"{"op":"start","id":3"#), "{text}");

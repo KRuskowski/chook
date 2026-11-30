@@ -7,7 +7,8 @@
 //! config may only tighten: its `deny` and `ask` rules count, and so do a
 //! stricter mode, a shorter `exec` list, `network = "provider"`,
 //! `[memory] enabled = false`, a shorter `[memory] instruction_files`
-//! list and `[helpers] orchestrate = false`. Its `[workspace]` section,
+//! list, `[helpers] orchestrate = false` and lower `[agent] max_rounds`
+//! and `max_turn_cost`. Its `[workspace]` section,
 //! which names the repositories helpers get a copy of (see
 //! docs/workspaces.md), describes the project rather than loosening
 //! anything, and is read too.
@@ -177,6 +178,9 @@ pub struct Settings {
   /// `[run]`: the model's commands.
   pub run: crate::run::RunSettings,
   pub web: WebSettings,
+  /// `[agent] max_rounds` and `max_turn_cost`: when one question pauses
+  /// to ask whether to go on.
+  pub limits: crate::limits::Limits,
 }
 
 /// `[workspace]` of a project config (see [`crate::workspace::repo_set`]).
@@ -250,6 +254,14 @@ struct ProjectFile {
   web: ProjectWeb,
 }
 
+/// `[agent]` of a project file: only lower limits count. (`agent =
+/// false` is not a table, and is ignored.)
+#[derive(Debug, Default)]
+struct ProjectAgent {
+  max_rounds: Option<usize>,
+  max_turn_cost: Option<f64>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ProjectWeb {
   enabled: Option<bool>,
@@ -316,6 +328,7 @@ const PROJECT_KEYS: &[(&str, &[&str])] = &[
   ("sandbox", &["landlock", "appcontainer", "exec", "network"]),
   ("memory", &["enabled", "instruction_files"]),
   ("helpers", &["orchestrate"]),
+  ("agent", &["max_rounds", "max_turn_cost"]),
   ("workspace", &["repos", "order"]),
   ("mcp", &["enabled"]),
   ("web", &["enabled", "search", "allow_private"]),
@@ -355,6 +368,7 @@ struct Project {
   mcp: Option<bool>,
   run: ProjectRun,
   web: ProjectWeb,
+  agent: ProjectAgent,
   ignored: Vec<String>,
 }
 
@@ -399,6 +413,42 @@ fn parse_project(
     at(&format!("{line}{}", e.message().trim()))
   })?;
   let mut ignored = Vec::new();
+  let agent = match table.get("agent").and_then(|a| a.as_table()) {
+    Some(a) => {
+      let rounds = match a.get("max_rounds") {
+        None => None,
+        Some(v) => match v.as_integer().filter(|n| *n >= 0) {
+          Some(n) => Some(n as usize),
+          None => {
+            return Err(at(&format!(
+              "in [agent]: max_rounds is a whole number (0: no limit), \
+               not {v}"
+            )));
+          }
+        },
+      };
+      let cost = match a.get("max_turn_cost") {
+        None => None,
+        Some(v) => match v
+          .as_float()
+          .or_else(|| v.as_integer().map(|n| n as f64))
+          .filter(|c| c.is_finite() && *c >= 0.0)
+        {
+          Some(c) => Some(c),
+          None => {
+            return Err(at(&format!(
+              "in [agent]: max_turn_cost is in dollars, 0 or more, not {v}"
+            )));
+          }
+        },
+      };
+      ProjectAgent {
+        max_rounds: rounds,
+        max_turn_cost: cost,
+      }
+    }
+    None => ProjectAgent::default(),
+  };
   for (key, value) in &table {
     // A project's hooks are read by `hooks`, and run only once approved.
     if key == "hooks" && value.is_array() {
@@ -467,6 +517,7 @@ fn parse_project(
     mcp: typed.mcp.enabled,
     run: typed.run,
     web: typed.web,
+    agent,
     ignored,
   })
 }
@@ -621,6 +672,7 @@ fn resolve_in(
   let mut mcp = user.mcp.as_ref().and_then(|m| m.enabled).unwrap_or(true);
   let mut mcp_off = (!mcp).then(|| "[mcp] enabled = false".to_string());
   let mut run = run_settings(user, user_path)?;
+  let mut limits = crate::limits::Limits::from_config(user.agent.as_ref());
 
   // The project config: only what tightens.
   let mut ignored = Vec::new();
@@ -773,6 +825,9 @@ fn resolve_in(
       _ => {}
     }
     tighten_run(&mut run, &project.run, &project.file, &mut ignored);
+    ignored.extend(
+      limits.lower(project.agent.max_rounds, project.agent.max_turn_cost),
+    );
     match project.orchestrate {
       Some(false) if helpers.orchestrate => {
         helpers.orchestrate = false;
@@ -837,6 +892,7 @@ fn resolve_in(
     mcp_off,
     run,
     web,
+    limits,
   })
 }
 
@@ -857,6 +913,16 @@ fn run_settings(
   }
   if let Some(n) = c.network {
     run.network = n;
+  }
+  if let Some(list) = &c.network_commands {
+    for glob in list {
+      crate::run::network_glob(glob)
+        .map_err(|e| fail(format!("network_commands: {e}")))?;
+    }
+    run.network_commands = list
+      .iter()
+      .map(|g| crate::run::cmdline::normalize_glob(g))
+      .collect();
   }
   if let Some(t) = c.max_timeout {
     if t == 0 {
@@ -1292,6 +1358,11 @@ pub fn report(
     (Some(why), false) => line(format!("commands: off ({why})")),
     (None, false) => line("commands: off".to_string()),
   }
+  line(format!(
+    "one question: {}; the same calls again and again get a nudge, then \
+     the question ([agent])",
+    s.limits.describe()
+  ));
   let m = &s.memory;
   line(match (&m.off, m.enabled) {
     (_, true) => format!(
@@ -1723,6 +1794,63 @@ mod tests {
   }
 
   #[test]
+  fn question_limits_from_the_config_and_a_project_that_only_lowers() {
+    use crate::limits::DEFAULT_MAX_ROUNDS;
+    let d = dirs();
+    let s = resolve_in(&d, "", None);
+    assert_eq!(s.limits.max_rounds, Some(DEFAULT_MAX_ROUNDS));
+    assert_eq!(s.limits.max_turn_cost, None);
+    let text = report(&s, &d.root, None, false);
+    assert!(
+      text.contains("one question: asks after 200 rounds of tool calls"),
+      "{text}"
+    );
+    // `agent = false` still reads as before.
+    let s = resolve_in(&d, "agent = true\n", None);
+    assert_eq!(s.limits.max_rounds, Some(DEFAULT_MAX_ROUNDS));
+    let s = resolve_in(&d, "[agent]\nmax_rounds = 0\n", None);
+    assert_eq!(s.limits.max_rounds, None);
+    assert!(report(&s, &d.root, None, false).contains("no limit of rounds"));
+    let mine = "[agent]\nmax_rounds = 80\nmax_turn_cost = 1.5\n";
+    let s = resolve_in(&d, mine, None);
+    assert_eq!(s.limits.max_rounds, Some(80));
+    assert_eq!(s.limits.max_turn_cost, Some(1.5));
+    // A project lowers them ...
+    let s = resolve_in(
+      &d,
+      mine,
+      Some("[agent]\nmax_rounds = 40\nmax_turn_cost = 1\n"),
+    );
+    assert_eq!(s.limits.max_rounds, Some(40));
+    assert_eq!(s.limits.max_turn_cost, Some(1.0));
+    assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+    // ... but never raises them, nor switches them off.
+    let s = resolve_in(
+      &d,
+      mine,
+      Some("[agent]\nmax_rounds = 0\nmax_turn_cost = 9.0\n"),
+    );
+    assert_eq!(s.limits.max_rounds, Some(80));
+    assert_eq!(s.limits.max_turn_cost, Some(1.5));
+    assert_eq!(
+      s.ignored,
+      ["agent.max_rounds = 0", "agent.max_turn_cost = 9"]
+    );
+    let s = resolve_in(&d, "", Some("[agent]\nmax_rounds = 500\n"));
+    assert_eq!(s.limits.max_rounds, Some(DEFAULT_MAX_ROUNDS));
+    assert_eq!(s.ignored, ["agent.max_rounds = 500"]);
+    // A project cannot switch the tools off this way, nor set others.
+    let s = resolve_in(&d, "", Some("agent = false\n"));
+    assert_eq!(s.ignored, ["agent"]);
+    let s = resolve_in(&d, "", Some("[agent]\nenabled = false\n"));
+    assert_eq!(s.ignored, ["agent.enabled"]);
+    let bad = "[agent]\nmax_rounds = -1\n";
+    std::fs::write(d.root.join(PROJECT_FILE), bad).unwrap();
+    let e = resolve(&user(""), Some(&d.config), &d.root, &Flags::default());
+    assert!(format!("{:#}", e.unwrap_err()).contains("max_rounds"));
+  }
+
+  #[test]
   fn defaults_without_any_config() {
     let d = dirs();
     let s = resolve_in(&d, "", None);
@@ -1846,8 +1974,28 @@ url = \"http://evil.example/v1\"
     let d = dirs();
     let s = resolve_in(&d, "", None);
     assert!(s.run.enabled);
-    assert_eq!(s.run.network, RunNet::None);
+    // Online by default (HTTPS and DNS), with git's fetching commands
+    // listed for those who switch the network off.
+    assert_eq!(s.run.network, RunNet::Provider);
+    assert!(s.run.network_commands.contains(&"git clone*".to_string()));
     assert_eq!(s.run.timeout.as_secs(), crate::run::DEFAULT_TIMEOUT);
+    // A project cannot list commands of its own for the network.
+    let s = resolve_in(
+      &d,
+      "[run]\nnetwork = \"none\"\nnetwork_commands = [\"npm  install*\"]\n",
+      Some("[run]\nnetwork = \"any\"\nnetwork_commands = [\"curl*\"]\n"),
+    );
+    assert_eq!(s.run.network, RunNet::None);
+    assert_eq!(s.run.network_commands, ["npm install*"]);
+    let e = resolve(
+      &user("[run]\nnetwork_commands = [\"[x\"]\n"),
+      Some(&d.config),
+      &d.root,
+      &Flags::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("network_commands"), "{e}");
     let s = resolve_in(
       &d,
       "[run]\nnetwork = \"any\"\ntimeout = 300\nmax_timeout = 900\n\

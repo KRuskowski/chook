@@ -14,6 +14,7 @@ mod attachments;
 mod chat;
 mod config_cmd;
 mod documents_cmd;
+mod fullscreen;
 mod fun;
 mod headless;
 mod instructions_cmd;
@@ -120,6 +121,12 @@ pub struct Cli {
   /// Stay in interactive chat after answering the question.
   #[arg(short, long)]
   pub interactive: bool,
+
+  /// Keep the chat below your shell's output, in the terminal's own
+  /// scrollback, instead of the full-screen view (also `[tui] mode =
+  /// "inline"`).
+  #[arg(long)]
+  pub inline: bool,
 
   /// Print answers exactly as received, without Markdown styling.
   #[arg(long)]
@@ -352,7 +359,7 @@ impl Cli {
 
   /// No file tools at all: `--chat`, or `agent = false` without `-a`.
   fn chat_only(&self, file: &FileConfig) -> bool {
-    self.chat || (file.agent == Some(false) && !self.agent)
+    self.chat || (file.agent_off() && !self.agent)
   }
 
   fn settings_flags(&self) -> settings::Flags {
@@ -400,6 +407,9 @@ fn main() -> ExitCode {
     println!("{}", updates::apply::selftest_reply());
     return ExitCode::SUCCESS;
   }
+  // Hosted by the full screen: take the link it handed over, before any
+  // thread starts and before anything else is started (see fullscreen).
+  fullscreen::guest::adopt();
   // This process's temporary folder (chook_core::scratch) goes when main
   // returns, whichever way: the session, the supervisor, serve, the
   // memory commands.
@@ -757,7 +767,12 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if relaunch_wanted(&cli, &file_config)
     && let Some(data) = config::data_dir()
   {
-    let code = chook_core::relaunch::run(&data)?;
+    let tui = file_config.tui.as_ref();
+    let code = if fullscreen::wanted(cli.inline, tui) {
+      fullscreen::run(&data, tui)?
+    } else {
+      chook_core::relaunch::run(&data)?
+    };
     return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
   }
 
@@ -1166,6 +1181,10 @@ fn start_tools(
   let user_path = config::config_path();
   let mut flags = cli.settings_flags();
   flags.default_mode = session.project.as_ref().and_then(|p| p.mode);
+  // A restart keeps the mode the session was in, as `--mode` would.
+  if flags.mode.is_none() {
+    flags.mode = session.mode;
+  }
   let settings = settings::resolve_folders(
     file,
     user_path.as_deref(),

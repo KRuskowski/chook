@@ -41,7 +41,7 @@ Prints exactly one JSON object on stdout when the run is over, whatever happened
 
 | Field | |
 |-------|---|
-| `outcome` | `answer`, `refused` (a call needed a yes nobody could give, or a hook refused the question), `max_turns`, `max_cost`, `rounds` (the built-in limit of 30 rounds), `stopped`, `quit` or `error` |
+| `outcome` | `answer`, `refused` (a call needed a yes nobody could give, or a hook refused the question), `max_turns`, `max_cost`, `rounds` (`[agent] max_rounds`, 200 by default), `loop` (the model kept making the same calls), `max_turn_cost`, `stopped`, `quit` or `error` |
 | `exit_code` | what chook exits with (below) |
 | `answer` | the model's last answer, Markdown |
 | `session_id` | the saved conversation: `chook --resume ID "…"` or `-c` goes on with it |
@@ -95,10 +95,12 @@ Rules from your config and the project's `.chook/config.toml` count as always ([
 
 | Option | Stops |
 |--------|-------|
-| `--max-turns N` | after N rounds of tool calls for a question (the default is 30); `outcome` `max_turns`, exit code 4 |
+| `--max-turns N` | after N rounds of tool calls for a question; `outcome` `max_turns`, exit code 4 |
 | `--max-cost DOLLARS` | before the next request once the session's requests cost this much; `outcome` `max_cost`, exit code 4. The cost is the provider's, else the model's price times the tokens; chook refuses to start when it knows no price for the model (set one under `[models]`, see [providers.md](providers.md)). The check comes after each request, so the last one can go a little over. |
 
 Both also work for a plain one-shot question.
+
+The limits of the config file ([agent.md](agent.md#limits-and-loops)) apply too, and in a script they end the run instead of asking: `[agent] max_rounds` (200 rounds by default) with `outcome` `rounds`; a model that keeps making the same call after chook told it so with `outcome` `loop`; `[agent] max_turn_cost` with `outcome` `max_turn_cost`. All three exit with code 4, without a further request for a summary. `[agent] max_rounds = 0` and no `--max-turns` leave only the loop check.
 
 ## Exit codes
 
@@ -108,7 +110,7 @@ Both also work for a plain one-shot question.
 | 1 | an error: the provider, the network, the config, a bad stdin line |
 | 2 | a mistake on the command line |
 | 3 | refused: a call needed a yes nobody could give, or a hook refused the question |
-| 4 | a limit: `--max-turns`, `--max-cost` or the built-in 30 rounds |
+| 4 | a limit: `--max-turns`, `--max-cost`, or one of `[agent]`: `max_rounds`, a loop, `max_turn_cost` |
 | 130 | stopped (Ctrl+C) |
 
 ## In CI

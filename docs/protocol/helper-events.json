@@ -506,6 +506,70 @@
       ],
       "type": "object"
     },
+    "ContinueReason": {
+      "description": "Why a turn pauses to ask whether to go on.",
+      "oneOf": [
+        {
+          "const": "rounds",
+          "description": "`[agent] max_rounds` rounds of tool calls for this question.",
+          "type": "string"
+        },
+        {
+          "const": "loop",
+          "description": "The model made the same call again and again, after being told.",
+          "type": "string"
+        },
+        {
+          "const": "cost",
+          "description": "The question cost `[agent] max_turn_cost` dollars.",
+          "type": "string"
+        }
+      ]
+    },
+    "ContinueRequest": {
+      "description": "The engine asks whether a question should go on (see\n`continue_requested`).",
+      "properties": {
+        "cost": {
+          "description": "What the question cost so far, in dollars, when known.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "What `turn/continue` refers to.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "more": {
+          "description": "What going on gives, e.g. `another 200 rounds`.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ContinueReason"
+        },
+        "rounds": {
+          "description": "Rounds of tool calls of the question so far.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "description": "The question for the user, e.g. `chook has used 200 rounds of tools\non this question. Keep going?`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "reason",
+        "rounds",
+        "text",
+        "more"
+      ],
+      "type": "object"
+    },
     "Decision": {
       "description": "The answer to an approval request. The short forms are what the\nterminal UI's prompt takes and are accepted as well.",
       "oneOf": [
@@ -1184,6 +1248,43 @@
             "type",
             "id",
             "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ContinueRequest",
+          "description": "The question reached a limit (rounds, a loop, its cost) and the\nengine waits for `turn/continue`. Sent only to clients that asked\nfor it (`continue_prompts` in `initialize`).",
+          "properties": {
+            "type": {
+              "const": "continue_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "It was answered: go on (`keep_going`) or stop with a summary. A\ncancel ends the turn without either.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "keep_going": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "continue_resolved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "keep_going"
           ],
           "type": "object"
         },
@@ -2896,7 +2997,7 @@
           "type": "boolean"
         },
         "limit": {
-          "description": "A limit of the session stopped the turn: `max_cost` (the cost limit\nwas reached; outcome `stopped`) or `max_rounds` (outcome `rounds`,\nwith a limit set for the session rather than the built-in one).",
+          "description": "A limit stopped the turn: `max_cost` (the session's cost limit was\nreached; outcome `stopped`), `max_rounds` (outcome `rounds`, with a\nlimit set for the session, `--max-turns`), `loop` (outcome\n`rounds`: the model kept making the same calls) or `max_turn_cost`\n(outcome `stopped`: the question's cost limit). Without it, outcome\n`rounds` is the limit of `[agent] max_rounds`.",
           "type": [
             "string",
             "null"
@@ -2932,6 +3033,10 @@
             "string",
             "null"
           ]
+        },
+        "summarized": {
+          "description": "The turn stopped at a limit and the model was asked once more, for\na summary of what it found so far: the answer is that summary.",
+          "type": "boolean"
         },
         "usage": {
           "$ref": "#/$defs/Usage"

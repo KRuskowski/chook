@@ -21,15 +21,17 @@ pub enum Section {
   Model,
   Appearance,
   Behaviour,
+  Commands,
   More,
 }
 
 impl Section {
-  pub const ALL: [Section; 5] = [
+  pub const ALL: [Section; 6] = [
     Section::Providers,
     Section::Model,
     Section::Appearance,
     Section::Behaviour,
+    Section::Commands,
     Section::More,
   ];
 
@@ -39,6 +41,7 @@ impl Section {
       Section::Model => "model",
       Section::Appearance => "appearance",
       Section::Behaviour => "behaviour",
+      Section::Commands => "commands",
       Section::More => "more",
     }
   }
@@ -53,6 +56,7 @@ impl Section {
       Section::Model => "Model defaults",
       Section::Appearance => "Appearance",
       Section::Behaviour => "Behaviour",
+      Section::Commands => "Commands",
       Section::More => "Instructions & tools",
     }
   }
@@ -63,6 +67,7 @@ impl Section {
       Section::Model => ui_icon::Sparkles,
       Section::Appearance => ui_icon::Sun,
       Section::Behaviour => ui_icon::SlidersHorizontal,
+      Section::Commands => ui_icon::Terminal,
       Section::More => ui_icon::NotebookPen,
     }
   }
@@ -81,6 +86,9 @@ pub enum Control {
   Text,
   /// A button that leads elsewhere.
   Link,
+  /// A list of entries, each with a button that takes it out, and a
+  /// field that adds one.
+  List,
 }
 
 /// One row of the view.
@@ -198,6 +206,15 @@ pub const ROWS: &[Row] = &[
   ),
   row(
     Behaviour,
+    "agent.max_rounds",
+    "Tool rounds per question",
+    "After this many rounds of tool calls on one question chook asks \
+     whether to go on. Without a limit it still stops a model that goes \
+     in circles.",
+    Stepper,
+  ),
+  row(
+    Behaviour,
     "memory.enabled",
     "Memory",
     "chook remembers facts, preferences and decisions across \
@@ -267,6 +284,65 @@ pub const ROWS: &[Row] = &[
     Switch,
   ),
   row(
+    Commands,
+    "run.enabled",
+    "Commands",
+    "The model may run commands (builds, tests, git) to check its work, \
+     in a sandbox of their own: the project, your toolchains, nothing \
+     else of your home folder.",
+    Switch,
+  ),
+  row(
+    Commands,
+    "run.network",
+    "Network",
+    "What commands can reach. Off: nothing. Listed: only the commands \
+     below get HTTPS. HTTPS (the default): every command, the same as \
+     chook itself (port 443 and DNS). Everything: no limit. When a \
+     command fails for want of the network, chook asks.",
+    Choice,
+  ),
+  row(
+    Commands,
+    "run.network_commands",
+    "Commands with HTTPS",
+    "These commands get HTTPS even when the network is off; `*` matches \
+     anything. `git push` is not listed: what goes out is yours to send. \
+     SSH (`git@…` addresses) never works, use the https:// address.",
+    List,
+  ),
+  row(
+    Commands,
+    "run.protect_git",
+    "Protect git hooks and settings",
+    "Commands can commit, check out, stash and merge, but cannot change \
+     `.git/hooks` or `.git/config`, which git would run later outside the \
+     sandbox (Linux).",
+    Switch,
+  ),
+  row(
+    Commands,
+    "run.timeout",
+    "Time limit",
+    "How long a command may run before it is stopped, unless it asks for \
+     longer.",
+    Stepper,
+  ),
+  row(
+    Commands,
+    "run.max_timeout",
+    "Longest time limit",
+    "The most time a command may ask for.",
+    Stepper,
+  ),
+  row(
+    Commands,
+    "run.background",
+    "Background commands",
+    "How many commands (servers, watchers) may keep running at once.",
+    Stepper,
+  ),
+  row(
     More,
     "go.instructions",
     "Instructions",
@@ -333,8 +409,50 @@ pub fn choices(key: &str) -> Vec<(&'static str, &'static str)> {
       ("always", "always"),
       ("never", "never"),
     ],
+    "run.network" => vec![
+      ("none", "off"),
+      ("listed", "listed"),
+      ("provider", "HTTPS"),
+      ("any", "everything"),
+    ],
     _ => Vec::new(),
   }
+}
+
+/// The entries of a list setting as `chook config` shows it: a TOML
+/// array of strings (`["git clone*", 'x']`).
+pub fn parse_list(text: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut chars = text.trim().chars().peekable();
+  while let Some(c) = chars.next() {
+    let quote = match c {
+      '"' | '\'' => c,
+      _ => continue,
+    };
+    let mut entry = String::new();
+    while let Some(c) = chars.next() {
+      match c {
+        '\\' if quote == '"' => {
+          if let Some(n) = chars.next() {
+            entry.push(n);
+          }
+        }
+        c if c == quote => break,
+        c => entry.push(c),
+      }
+    }
+    out.push(entry);
+  }
+  out
+}
+
+/// `list` as a TOML array, for `chook config set`.
+pub fn list_text(list: &[String]) -> String {
+  let entries: Vec<String> = list
+    .iter()
+    .map(|e| format!("\"{}\"", e.replace('\\', "\\\\").replace('"', "\\\"")))
+    .collect();
+  format!("[{}]", entries.join(", "))
 }
 
 /// A `chook config` command for the glue to run.
@@ -489,6 +607,8 @@ pub struct SettingsView {
   pub saved: Option<String>,
   /// The section the view had before, for its slide.
   pub came_from: Section,
+  /// The command being typed for `run.network_commands`.
+  pub netcmd_text: String,
 }
 
 impl SettingsView {
@@ -502,6 +622,7 @@ impl SettingsView {
       pending: 0,
       saved: None,
       came_from: section,
+      netcmd_text: String::new(),
     }
   }
 }
@@ -513,6 +634,8 @@ pub const SET_KEY_ID: &str = "settings-key";
 pub const SET_NAME_ID: &str = "settings-name";
 pub const SET_URL_ID: &str = "settings-url";
 pub const SET_LOGIN_MODEL_ID: &str = "settings-login-model";
+/// The field that adds a command to `run.network_commands`.
+pub const SET_NETCMD_ID: &str = "settings-netcmd";
 
 /// The login form's fields in Tab order.
 fn form_fields(new: bool) -> Vec<&'static str> {
@@ -631,6 +754,21 @@ impl App {
       .collect()
   }
 
+  /// Makes `mode` the mode new sessions start in (`permissions.mode`).
+  pub(super) fn save_default_mode(&mut self, mode: &str) {
+    self.config_set(
+      "permissions.mode",
+      vec![("permissions.mode".to_string(), Some(mode.to_string()))],
+    );
+  }
+
+  /// The mode new sessions start in, as the config report says.
+  fn sync_default_mode(&mut self) {
+    let name = self.config_value("permissions.mode");
+    self.model.default_mode =
+      MODES.iter().copied().find(|m| view_mode(*m) == name);
+  }
+
   /// A `chook config` change.
   fn config_set(
     &mut self,
@@ -649,6 +787,7 @@ impl App {
         }
       }
     }
+    self.sync_default_mode();
     self.glue.push(GlueRequest::Config(ConfigJob::Set {
       changes,
       field: field.to_string(),
@@ -667,6 +806,7 @@ impl App {
         Ok(Ok(report)) => {
           self.config.report = Some(report);
           self.config.error = None;
+          self.sync_default_mode();
         }
         Ok(Err(e)) => {
           self.config.error =
@@ -770,6 +910,17 @@ impl App {
         }
       }
       "cfg-model" => self.save_default_model(),
+      "cfg-list-del" => {
+        if let Ok(i) = arg.parse::<usize>() {
+          let mut list = self.network_commands();
+          if i < list.len() {
+            list.remove(i);
+            self.save_network_commands(list);
+          }
+        }
+      }
+      "cfg-list-add" => self.add_network_command(),
+      "cfg-netcmd" => self.interaction.focused_id = Some(SET_NETCMD_ID.into()),
       "cfg-default" => {
         let changes = vec![("default".to_string(), Some(arg.to_string()))];
         self.config_set("providers", changes);
@@ -825,10 +976,86 @@ impl App {
     true
   }
 
+  /// The commands that get HTTPS whatever the network (the file's, or
+  /// the defaults).
+  pub fn network_commands(&self) -> Vec<String> {
+    parse_list(&self.config_value("run.network_commands"))
+  }
+
+  /// The network as the Commands section shows it: `none` (off for
+  /// every command), `listed` (off but for the listed commands),
+  /// `provider` or `any`.
+  pub fn network_choice(&self) -> String {
+    match self.config_value("run.network").as_str() {
+      "none" if self.network_commands().is_empty() => "none".into(),
+      "none" => "listed".into(),
+      "" => "provider".into(),
+      other => other.to_string(),
+    }
+  }
+
+  /// Writes `run.network_commands`.
+  fn save_network_commands(&mut self, list: Vec<String>) {
+    let changes =
+      vec![("run.network_commands".to_string(), Some(list_text(&list)))];
+    self.config_set("run.network_commands", changes);
+  }
+
+  /// Adds the command typed in the Commands section to the list.
+  fn add_network_command(&mut self) {
+    let Some(v) = &mut self.settings_view else {
+      return;
+    };
+    let typed = v.netcmd_text.split_whitespace().collect::<Vec<_>>();
+    let typed = typed.join(" ");
+    if typed.is_empty() {
+      v.errors.insert(
+        "run.network_commands".into(),
+        "type a command first, e.g. npm install*".into(),
+      );
+      return;
+    }
+    v.netcmd_text.clear();
+    let mut list = self.network_commands();
+    if !list.contains(&typed) {
+      list.push(typed);
+    }
+    self.save_network_commands(list);
+  }
+
   /// Sets a row to `value` ("" unsets chook's settings).
   fn settings_set(&mut self, key: &str, value: &str) {
     if let Some(app_key) = key.strip_prefix("app.") {
       self.set_app_setting(app_key, value);
+      return;
+    }
+    if key == "run.network" {
+      // Off for every command empties the list; "listed" brings the
+      // defaults back when the list is empty.
+      let mut changes = vec![(
+        key.to_string(),
+        Some(if value == "listed" { "none" } else { value }.to_string()),
+      )];
+      let list = self.network_commands();
+      match value {
+        "none" if !list.is_empty() => {
+          changes.push(("run.network_commands".into(), Some(list_text(&[]))))
+        }
+        "listed" if list.is_empty() => {
+          let defaults = self
+            .config
+            .report
+            .as_ref()
+            .and_then(|r| {
+              r.settings.iter().find(|s| s.key == "run.network_commands")
+            })
+            .map(|s| s.default.clone())
+            .unwrap_or_default();
+          changes.push(("run.network_commands".into(), Some(defaults)));
+        }
+        _ => {}
+      }
+      self.config_set(key, changes);
       return;
     }
     let change = (!value.is_empty()).then(|| value.to_string());
@@ -901,6 +1128,40 @@ impl App {
         let n: i64 = now.parse().unwrap_or(3);
         let n = if up { n + 1 } else { n - 1 };
         if !(1..=16).contains(&n) {
+          return;
+        }
+        n.to_string()
+      }
+      "agent.max_rounds" => {
+        // 0 is no limit, the step after the largest.
+        const STEPS: [i64; 8] = [25, 50, 100, 200, 300, 500, 1000, 0];
+        let rank = |v: i64| if v == 0 { i64::MAX } else { v };
+        let n = rank(now.parse().unwrap_or(200));
+        let next = if up {
+          STEPS.iter().find(|s| rank(**s) > n)
+        } else {
+          STEPS.iter().rev().find(|s| rank(**s) < n)
+        };
+        match next {
+          Some(s) => s.to_string(),
+          None => return,
+        }
+      }
+      "run.timeout" | "run.max_timeout" => {
+        // Seconds, in steps of a minute (30 s below two minutes).
+        let n: i64 = now.parse().unwrap_or(120);
+        let step = if n < 120 || (n == 120 && !up) { 30 } else { 60 };
+        let n = if up { n + step } else { n - step };
+        let n = (n / 30) * 30;
+        if !(30..=7200).contains(&n) {
+          return;
+        }
+        n.to_string()
+      }
+      "run.background" => {
+        let n: i64 = now.parse().unwrap_or(4);
+        let n = if up { n + 1 } else { n - 1 };
+        if !(0..=16).contains(&n) {
           return;
         }
         n.to_string()
@@ -1202,6 +1463,12 @@ impl App {
         self.save_default_model();
       }
       SET_MODEL_ID => v.model_text = Some(text),
+      SET_NETCMD_ID => {
+        v.netcmd_text = text;
+        if submitted {
+          self.add_network_command();
+        }
+      }
       SET_NAME_ID | SET_URL_ID | SET_LOGIN_MODEL_ID => {
         if let Some(f) = &mut v.login {
           match id {

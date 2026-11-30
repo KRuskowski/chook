@@ -218,7 +218,7 @@ How to get it:
 - **Providers & keys**: every provider with where its key comes from (an environment variable, your keyring, a file, a command; never the key itself) and which one is the default. **Log in** takes an API key (pasted, shown only as dots), tries it and keeps it in your system's keyring or a file only you can read, as `chook --login` does. **Add a provider…** sets up any OpenAI-compatible server by name and address (a local one needs no key). Claude can use your sign-in with Anthropic's `ant` tool instead of a key. When no provider can answer yet, the start screen says so and leads here.
 - **Model defaults**: the default model, the effort and the mode.
 - **Appearance**: the app's theme, reduced motion, when the tab bar shows, the sidebar.
-- **Behaviour**: helpers (orchestration, how many at once), memory and finding notes by meaning, web lookup and where searches go, compacting long conversations, updates, searching earlier conversations.
+- **Behaviour**: helpers (orchestration, how many at once), how many rounds of tool calls a question may take before chook asks (see [agent.md](agent.md#limits-and-loops)), memory and finding notes by meaning, web lookup and where searches go, compacting long conversations, updates, searching earlier conversations.
 - **Instructions & tools**: the way to the Instructions panel and the app's menu with the MCP servers and hooks.
 
 Changes are saved at once and apply to new sessions; effort, mode and orchestration also to the session on show. The app's own settings (theme, motion, tabs, sidebar) are kept in the app's settings file; chook's settings go into chook's config file through `chook config` (below), which keeps your comments and checks every value first.
@@ -243,7 +243,7 @@ chook config logout work
 chook config use-ant                 # Claude through your `ant auth login`
 ```
 
-`config login` reads the key from stdin (never from the command line), tries it like `chook --login` and keeps it only when the provider accepts it. The settings it changes: `default`, `effort`, `permissions.mode`, `helpers.orchestrate`, `max_agents`, `memory.enabled`, `memory.embeddings`, `web.enabled`, `web.search`, `web.searxng_url`, `context.auto_compact`, `context.threshold`, `context.history`, `updates.check`, `updates.apply`, and a provider's `model`, `url` and `auth`.
+`config login` reads the key from stdin (never from the command line), tries it like `chook --login` and keeps it only when the provider accepts it. The settings it changes: `default`, `effort`, `permissions.mode`, `helpers.orchestrate`, `max_agents`, `memory.enabled`, `memory.embeddings`, `web.enabled`, `web.search`, `web.searxng_url`, `context.auto_compact`, `context.threshold`, `context.history`, `updates.check`, `updates.apply`, the commands' `run.enabled`, `run.network`, `run.network_commands` (a list: `'["git clone*", "npm install*"]'`, or one entry per line), `run.protect_git`, `run.timeout`, `run.max_timeout` and `run.background`, and a provider's `model`, `url` and `auth`.
 
 ## Hooks, custom commands and skills
 

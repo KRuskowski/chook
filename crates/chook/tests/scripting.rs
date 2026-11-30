@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use common::{answered, fits, provider, text, tool_call};
+use common::{answered, fits, last_user, of, provider, text, tool_call};
 use serde_json::{Value, json};
 
 struct Out {
@@ -290,6 +290,59 @@ fn limits_stop_the_run_with_their_own_exit_code() {
 }
 
 #[test]
+fn limits_of_the_config_are_hard_in_scripts() {
+  // The limit of rounds: no question, no summary, exit code 4.
+  let (home, project) = world("[agent]\nmax_rounds = 2\n");
+  for i in 0..4 {
+    std::fs::write(project.join(format!("f{i}.txt")), "x\n").unwrap();
+  }
+  let (url, seen) = provider(|req| {
+    let n = common::tool_results(req).len();
+    tool_call(
+      &format!("c{n}"),
+      "read_file",
+      json!({"path": format!("f{n}.txt")}),
+    )
+  });
+  let out = chook(
+    home.path(),
+    &project,
+    &url,
+    &["--output", "json", "look around"],
+    None,
+  );
+  assert_eq!(out.code, 4, "{}", out.stderr);
+  let r = result(&out);
+  assert_eq!(r["outcome"], "rounds");
+  assert_eq!(r["requests"], 2);
+  assert_eq!(seen.lock().unwrap().len(), 2);
+  // The same call again and again: a nudge, then the end.
+  let (home, project) = world("");
+  std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+  let (url, seen) = provider(|req| {
+    let n = common::tool_results(req).len();
+    tool_call(&format!("c{n}"), "read_file", json!({"path": "a.txt"}))
+  });
+  let out = chook(
+    home.path(),
+    &project,
+    &url,
+    &["--output", "json", "look around"],
+    None,
+  );
+  assert_eq!(out.code, 4, "{}", out.stderr);
+  let r = result(&out);
+  assert_eq!(r["outcome"], "loop");
+  let seen = seen.lock().unwrap();
+  assert_eq!(seen.len(), 4);
+  let last = common::tool_results(&seen[3]);
+  assert!(
+    last[2].contains("You already made this exact call"),
+    "{last:?}"
+  );
+}
+
+#[test]
 fn a_hook_that_refuses_the_question_and_a_custom_command() {
   // The hook runs in the commands' shell: cmd.exe on Windows.
   let run = if cfg!(windows) {
@@ -325,4 +378,64 @@ fn a_hook_that_refuses_the_question_and_a_custom_command() {
   let (events, _) = stream(&out);
   let user = events.iter().find(|e| e["type"] == "user_message").unwrap();
   assert_eq!(user["text"], "Say hi to Ada.");
+}
+
+/// A question that states a preference gets chook's note to save it,
+/// after the question, and the saved note shows as `remembered: …`; a
+/// plain question gets no note, and neither does one without a memory.
+#[test]
+fn a_stated_preference_is_noted_and_the_saved_note_shown() {
+  let (home, project) = world("");
+  let (url, seen) = provider(|req| {
+    if answered(req) {
+      return text("Noted.");
+    }
+    if last_user(req).contains("[chook: memory]") {
+      return tool_call(
+        "c1",
+        "remember",
+        json!({
+          "name": "prefers-short-answers",
+          "description": "Prefers short answers",
+          "body": "Keep answers brief.",
+          "kind": "user",
+          "region": "global"
+        }),
+      );
+    }
+    text("Hello.")
+  });
+  let out = chook(
+    home.path(),
+    &project,
+    &url,
+    &[
+      "--output",
+      "stream-json",
+      "I prefer short answers from now on.",
+    ],
+    None,
+  );
+  assert_eq!(out.code, 0, "{}", out.stderr);
+  let (events, r) = stream(&out);
+  assert_eq!(r["answer"], "Noted.");
+  let done = of(&events, "tool_finished");
+  assert_eq!(done[0]["title"], "remembered: Prefers short answers");
+  let question = last_user(&seen.lock().unwrap()[0]);
+  assert!(
+    question.starts_with("I prefer short answers from now on.\n\n"),
+    "{question}"
+  );
+  assert!(question.contains("save it now with remember"), "{question}");
+  // A plain question, and the same without a memory: no note.
+  for args in [
+    &["--output", "json", "what is in this folder?"][..],
+    &["--output", "json", "--no-memory", "I prefer short answers."][..],
+  ] {
+    seen.lock().unwrap().clear();
+    let out = chook(home.path(), &project, &url, args, None);
+    assert_eq!(result(&out)["answer"], "Hello.", "{args:?}");
+    let question = last_user(&seen.lock().unwrap()[0]);
+    assert!(!question.contains("[chook:"), "{args:?}");
+  }
 }
