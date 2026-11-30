@@ -42,6 +42,8 @@ pub struct Status {
   /// How many folders the session has (`3 folders` when more than one
   /// and no project names them).
   pub folders: usize,
+  /// The model's task list, drawn above the box (not on this line).
+  pub tasks: Vec<chook_protocol::TaskItem>,
 }
 
 /// One part of the line: the order in which it is left out when the line

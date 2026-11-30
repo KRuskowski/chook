@@ -199,6 +199,7 @@ pub fn history(conv: &crate::store::Conversation) -> p::History {
         tokens_after: c.tokens_after,
       })
       .collect(),
+    tasks: conv.tasks.clone(),
   }
 }
 

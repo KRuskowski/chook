@@ -538,7 +538,7 @@ pub enum Reply {
   /// replies when the setup asked for `events`.
   HelperEvent {
     workspace: String,
-    event: p::Event,
+    event: Box<p::Event>,
   },
   /// The editor ended: the new text, or why the input stays as it was.
   Edited {
@@ -1733,6 +1733,11 @@ impl Supervisor {
         meta.state = State::Merged;
       }
       self.ws().save(&meta)?;
+      // A merged helper cannot continue: its short name is free for a
+      // new helper of this session.
+      if complete && let Some(s) = &meta.short_name {
+        self.short_names.lock().unwrap().remove(s);
+      }
       complete
     };
     Ok(Reply::Merged {
@@ -1830,7 +1835,7 @@ impl Supervisor {
         &out,
         &Reply::HelperEvent {
           workspace: workspace.clone(),
-          event,
+          event: Box::new(event),
         },
       );
     }))
@@ -2651,7 +2656,7 @@ impl Client {
           {
             let sink = sink.lock().unwrap().clone();
             if let Some(sink) = sink {
-              sink(workspace, event);
+              sink(workspace, *event);
             }
             continue;
           }

@@ -467,12 +467,7 @@ impl Helpers {
     workspace::validate_short_name(new)?;
     workspace::validate_name(workspace)?;
     let workspace = workspace.to_string();
-    {
-      let names = self.shared.short_names.lock().expect("short names");
-      if names.get(new).is_some_and(|w| *w != workspace) {
-        bail!("there is a helper named `{new}` in this session already");
-      }
-    }
+    self.claim_name(new, Some(&workspace))?;
     let Reply::Renamed { old, .. } = self.call(&Request::RenameHelper {
       workspace: workspace.clone(),
       short_name: new.to_string(),
@@ -514,6 +509,35 @@ impl Helpers {
       }
     }
     Ok((workspace, old))
+  }
+
+  /// Makes sure the short name `name` is free for `workspace` (a new
+  /// one: None). A name stays taken while its helper may still work or
+  /// continue; once that helper was merged or dropped (or its workspace
+  /// is gone), the name passes on, and with it the agent layer of the
+  /// memory kept under it.
+  fn claim_name(&self, name: &str, workspace: Option<&str>) -> Result<()> {
+    let holder = {
+      let names = self.shared.short_names.lock().expect("short names");
+      names.get(name).cloned()
+    };
+    let Some(holder) = holder.filter(|w| Some(w.as_str()) != workspace) else {
+      return Ok(());
+    };
+    let done = match self.list(Some(&holder)) {
+      Ok(found) => found
+        .first()
+        .is_none_or(|i| matches!(i.meta.state, State::Merged | State::Dropped)),
+      Err(_) => false,
+    };
+    if !done {
+      bail!("there is a helper named `{name}` in this session already");
+    }
+    let mut names = self.shared.short_names.lock().expect("short names");
+    if names.get(name) == Some(&holder) {
+      names.remove(name);
+    }
+    Ok(())
   }
 
   /// Workspaces started in this session.
@@ -690,15 +714,8 @@ impl Helpers {
     if let Some(s) = &short_name {
       workspace::validate_short_name(s)?;
     }
-    if let Some(s) = &short_name
-      && self
-        .shared
-        .short_names
-        .lock()
-        .expect("short names")
-        .contains_key(s)
-    {
-      bail!("there is a helper named `{s}` in this session already");
+    if let Some(s) = &short_name {
+      self.claim_name(s, None)?;
     }
     let session = self.session.lock().expect("session").clone();
     let created = self.call(&Request::CreateWorkspace {
@@ -1131,15 +1148,11 @@ impl Helpers {
       .ok_or_else(|| anyhow!("there is no workspace named `{workspace}`"))?;
     // Its short name comes along when this session has no other helper by
     // that name.
-    let short_name = info.meta.short_name.clone().filter(|s| {
-      self
-        .shared
-        .short_names
-        .lock()
-        .expect("short names")
-        .get(s)
-        .is_none_or(|w| *w == workspace)
-    });
+    let short_name = info
+      .meta
+      .short_name
+      .clone()
+      .filter(|s| self.claim_name(s, Some(&workspace)).is_ok());
     let Reply::Started { model, queued, .. } = self.call(&Request::Resume {
       workspace: workspace.clone(),
       text: text.to_string(),

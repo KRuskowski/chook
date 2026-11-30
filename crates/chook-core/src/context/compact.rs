@@ -261,6 +261,7 @@ pub async fn compact(
     tokens_before: before,
     tokens_after: before,
     archived: previous.as_ref().is_some_and(|c| c.archived),
+    tasks: conv.tasks.clone(),
   };
   next.elided.extend(&new_elided);
   next.elided.sort_unstable();

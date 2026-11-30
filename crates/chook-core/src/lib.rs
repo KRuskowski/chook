@@ -48,6 +48,7 @@ pub mod scratch;
 pub mod settings;
 pub mod store;
 pub mod supervisor;
+pub mod tasks;
 pub mod team;
 pub mod term;
 pub mod tools;

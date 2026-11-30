@@ -34,6 +34,7 @@ pub mod input;
 pub mod panel;
 pub mod picker;
 pub mod status;
+pub mod tasks;
 pub mod textbox;
 mod transcript;
 pub mod view;
@@ -190,6 +191,8 @@ struct Footer {
 #[derive(Debug, Clone)]
 struct Idle {
   status: Status,
+  /// The task list to draw above the box (see [`tasks::Shown`]).
+  tasks: Vec<chook_protocol::TaskItem>,
   face: Option<String>,
   to: Option<String>,
   entries: Vec<Entry>,
@@ -223,8 +226,26 @@ impl Idle {
     });
     let mut v = view::idle(&look, line, self.to.as_deref());
     v.lines.extend(panel);
+    with_tasks(&mut v, &full, &self.tasks);
     v
   }
+}
+
+/// Puts the task list on top of the footer `v`, as far as the terminal
+/// (`look.rows` high) has room for it; the cursor moves down with it.
+fn with_tasks(v: &mut View, look: &Look, list: &[chook_protocol::TaskItem]) {
+  if list.is_empty() {
+    return;
+  }
+  let (room, fold) = tasks::room(look.rows, v.lines.len());
+  let rows = tasks::lines(look, list, room, fold);
+  if rows.is_empty() {
+    return;
+  }
+  if let Some((row, _)) = &mut v.cursor {
+    *row += rows.len();
+  }
+  v.lines.splice(0..0, rows);
 }
 
 /// The panel's animation frame, from the clock: the same between two
@@ -620,6 +641,8 @@ pub struct Tui {
   turn_keys: bool,
   /// A note for the status line of the next box.
   next_hint: Option<String>,
+  /// The task list as last drawn, to hide one that is all done.
+  tasks: tasks::Shown,
 }
 
 /// An open helper view.
@@ -671,7 +694,17 @@ impl Tui {
       typeahead: VecDeque::new(),
       turn_keys: false,
       next_hint: None,
+      tasks: tasks::Shown::default(),
     }
+  }
+
+  /// The task list to draw now: the main agent's, not in a helper's
+  /// view, and none once it has been all done for a while.
+  fn task_rows(&mut self, status: &Status) -> Vec<chook_protocol::TaskItem> {
+    if self.view.is_some() {
+      return Vec::new();
+    }
+    self.tasks.visible(&status.tasks, Instant::now())
   }
 
   /// Says `text` in place of the status line of the next box, until a
@@ -825,6 +858,7 @@ impl Tui {
     let status = self.decorate(status);
     let colors = stdout_colors();
     let idle = Idle {
+      tasks: self.task_rows(&status),
       face: self.face(colors, &status),
       to: self.view_name(),
       entries: self.entries(&status),
@@ -979,6 +1013,8 @@ impl Tui {
         &chips,
       );
       view.lines.extend(panel);
+      let list = self.task_rows(&status);
+      with_tasks(&mut view, &full, &list);
       self.show(&view)?;
       self.follow_view()?;
       // A helper's approval request: asked above the box, after the
@@ -1620,6 +1656,7 @@ mod tests {
         mode: "ask".into(),
         ..Status::default()
       },
+      tasks: Vec::new(),
       face: None,
       to: None,
       entries: panel::entries(&b, None, panel::Main::default(), now),
@@ -1638,6 +1675,46 @@ mod tests {
     assert!(two.lines[3].contains("m · ask"), "{:?}", two.lines);
     assert!(two.lines[4].contains("1 ● login"), "{:?}", two.lines);
     assert!(two.lines[5].contains("2 ● docs"), "{:?}", two.lines);
+  }
+
+  #[test]
+  fn the_task_list_sits_above_the_box_and_folds_on_short_terminals() {
+    use chook_protocol::{TaskItem, TaskState};
+    let task = |title: &str, state| TaskItem {
+      id: title.into(),
+      title: title.into(),
+      state,
+      helper: None,
+      note: None,
+    };
+    let mut idle = idle_with(&["login"]);
+    idle.tasks = vec![
+      task("Read", TaskState::Done),
+      task("Fix", TaskState::InProgress),
+      task("Test", TaskState::Open),
+    ];
+    let v = idle.view(60, 30, false);
+    // The list, then the box, the status line and the panel as before.
+    assert_eq!(v.lines.len(), 4 + 5, "{:?}", v.lines);
+    assert!(v.lines[0].contains("Tasks · 1/3 done"), "{:?}", v.lines);
+    assert!(v.lines[2].contains("▸ Fix"), "{:?}", v.lines);
+    assert!(v.lines[4].starts_with(" ╭"), "{:?}", v.lines);
+    assert!(v.lines[6].starts_with(" ╰"), "{:?}", v.lines);
+    assert!(v.lines[8].contains("1 ● login"), "{:?}", v.lines);
+    // A short window: one line, and the box keeps its place under it.
+    let v = idle.view(60, 16, false);
+    assert!(
+      v.lines[0].contains("▸ 1/3 done · current: Fix"),
+      "{:?}",
+      v.lines
+    );
+    assert!(v.lines[1].starts_with(" ╭"), "{:?}", v.lines);
+    assert!(v.lines.len() + MIN_OUTPUT_ROWS <= 16);
+    // The smallest fixed footer still has the line, and the
+    // conversation its rows.
+    let v = idle.view(60, 10, false);
+    assert!(v.lines[0].contains("1/3 done"), "{:?}", v.lines);
+    assert!(v.lines.len() + MIN_OUTPUT_ROWS <= 10);
   }
 
   #[test]

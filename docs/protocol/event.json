@@ -1256,6 +1256,13 @@
         "model": {
           "type": "string"
         },
+        "orchestrate": {
+          "description": "Whether the model is to be the orchestrator of its helpers (see\n`helpers/orchestrate`); none in a session without helpers.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "project": {
           "default": null,
           "description": "The named project the session belongs to (`chook -P NAME`).",
@@ -1275,6 +1282,13 @@
             "number",
             "null"
           ]
+        },
+        "tasks": {
+          "description": "The model's task list (`update_tasks`); empty while it has none.",
+          "items": {
+            "$ref": "#/$defs/TaskItem"
+          },
+          "type": "array"
         },
         "title": {
           "default": null,
@@ -1296,6 +1310,67 @@
         "busy"
       ],
       "type": "object"
+    },
+    "TaskItem": {
+      "description": "One step of the model's task list (its tool `update_tasks`).",
+      "properties": {
+        "helper": {
+          "description": "The short name of the helper working on it (orchestrator only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable while the list changes: the model's, else its position\n(`1`, `2`, ...) when it first came.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A word on it: why it is blocked, what came of it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "state"
+      ],
+      "type": "object"
+    },
+    "TaskState": {
+      "description": "Where a step of the model's task list stands.",
+      "oneOf": [
+        {
+          "enum": [
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "open",
+          "description": "Not started.",
+          "type": "string"
+        },
+        {
+          "const": "in_progress",
+          "description": "Being worked on (by the model, or by the helper it names).",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "Cannot go on for now (the note says why).",
+          "type": "string"
+        }
+      ]
     },
     "TurnOutcome": {
       "description": "How a turn ended.",
@@ -1854,6 +1929,26 @@
       },
       "required": [
         "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The model's task list changed (`update_tasks`, a new or resumed\nconversation): the whole list, empty when there is none.",
+      "properties": {
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskItem"
+          },
+          "type": "array"
+        },
+        "type": {
+          "const": "tasks_updated",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "tasks"
       ],
       "type": "object"
     },

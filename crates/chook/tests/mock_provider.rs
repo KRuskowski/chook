@@ -984,12 +984,19 @@ fn read_only_agent_offers_no_write_tools() {
   );
   assert_ok(&out);
   // Plan mode (no status line with -q): only the reading tools, the
-  // memory's included.
+  // memory's included, and the task list, which changes no file.
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 2);
   assert_eq!(
     tool_names(&reqs[0]),
-    ["list_files", "read_file", "search", "recall", "memory_get"]
+    [
+      "list_files",
+      "read_file",
+      "search",
+      "update_tasks",
+      "recall",
+      "memory_get"
+    ]
   );
   let result = tool_result(&reqs[1], "call_e1");
   assert!(result.contains("read-only"), "{result}");
@@ -1078,6 +1085,7 @@ fn file_tools_are_the_default_and_chat_has_none() {
       "search",
       "write_file",
       "edit_file",
+      "update_tasks",
       "run_command",
       "command_output",
       "stop_command",

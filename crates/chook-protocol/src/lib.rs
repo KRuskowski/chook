@@ -229,6 +229,10 @@ pub mod method {
   /// [`crate::HelperAnswerParams`] → `{}`: the user answers a helper's
   /// question (`helper_question`) directly.
   pub const HELPERS_ANSWER: &str = "helpers/answer";
+  /// [`crate::OrchestrateParams`] → [`crate::Changed`]: whether the
+  /// model is the orchestrator of its helpers, for the rest of the
+  /// session (`/orchestrate on|off`).
+  pub const HELPERS_ORCHESTRATE: &str = "helpers/orchestrate";
   /// [`crate::BoardListParams`] → [`crate::BoardList`]: the entries of
   /// the session's team board.
   pub const BOARD_LIST: &str = "board/list";
@@ -354,7 +358,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 61] = [
+  pub const ALL: [&str; 62] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -382,6 +386,7 @@ pub mod method {
     HELPERS_APPROVE,
     HELPERS_RENAME,
     HELPERS_ANSWER,
+    HELPERS_ORCHESTRATE,
     BOARD_LIST,
     BOARD_PROMOTE,
     TEAM_REPLY,
@@ -661,6 +666,13 @@ pub struct Status {
   /// chat without file tools.
   #[serde(default)]
   pub folders: Vec<FolderInfo>,
+  /// The model's task list (`update_tasks`); empty while it has none.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tasks: Vec<TaskItem>,
+  /// Whether the model is to be the orchestrator of its helpers (see
+  /// `helpers/orchestrate`); none in a session without helpers.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub orchestrate: Option<bool>,
 }
 
 /// How full the model's context window is, for the status line's meter.
@@ -1071,6 +1083,55 @@ impl BoardKind {
   }
 }
 
+/// Where a step of the model's task list stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+  /// Not started.
+  Open,
+  /// Being worked on (by the model, or by the helper it names).
+  InProgress,
+  Done,
+  /// Cannot go on for now (the note says why).
+  Blocked,
+}
+
+impl TaskState {
+  pub const ALL: [TaskState; 4] = [
+    TaskState::Open,
+    TaskState::InProgress,
+    TaskState::Done,
+    TaskState::Blocked,
+  ];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      TaskState::Open => "open",
+      TaskState::InProgress => "in_progress",
+      TaskState::Done => "done",
+      TaskState::Blocked => "blocked",
+    }
+  }
+}
+
+/// One step of the model's task list (its tool `update_tasks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct TaskItem {
+  /// Stable while the list changes: the model's, else its position
+  /// (`1`, `2`, ...) when it first came.
+  pub id: String,
+  pub title: String,
+  pub state: TaskState,
+  /// The short name of the helper working on it (orchestrator only).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub helper: Option<String>,
+  /// A word on it: why it is blocked, what came of it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+}
+
 /// One entry of the team board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1283,6 +1344,9 @@ pub enum Event {
   TurnFinished(TurnSummary),
   /// Model, effort, mode, budget, cost or helpers changed.
   StatusChanged(Status),
+  /// The model's task list changed (`update_tasks`, a new or resumed
+  /// conversation): the whole list, empty when there is none.
+  TasksUpdated { tasks: Vec<TaskItem> },
   /// A helper's line changed: queued, running, or finished with `text`.
   HelperUpdate {
     name: String,
@@ -1693,6 +1757,9 @@ pub struct History {
   /// Oldest first; the last one is in force.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub compactions: Vec<HistoryCompaction>,
+  /// The model's task list as it is now.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tasks: Vec<TaskItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2148,6 +2215,14 @@ pub struct HelperRenameParams {
   /// Lower-case letters, digits and dashes, starting with a letter, at
   /// most 24 characters; not used by another helper of the session.
   pub new_name: String,
+}
+
+/// Whether the model orchestrates its helpers, for the rest of the
+/// session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct OrchestrateParams {
+  pub on: bool,
 }
 
 /// The user's answer to a helper's question.
@@ -3334,6 +3409,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("helper-approval-params.json", one::<HelperApprovalParams>()),
     ("helper-rename-params.json", one::<HelperRenameParams>()),
     ("helper-answer-params.json", one::<HelperAnswerParams>()),
+    ("orchestrate-params.json", one::<OrchestrateParams>()),
     ("board-list-params.json", one::<BoardListParams>()),
     ("board-list.json", one::<BoardList>()),
     ("board-promote-params.json", one::<BoardPromoteParams>()),

@@ -1015,3 +1015,311 @@ fn two_helpers_share_the_board_and_overlapping_claims_are_reported() {
   assert_eq!(found["entries"].as_array().unwrap().len(), 2, "{found:#}");
   assert!(marks.has("web-claimed"));
 }
+
+/// The last user message of a request (the question of the turn).
+fn last_user(req: &Value) -> String {
+  messages(req)
+    .iter()
+    .rev()
+    .find(|m| m["role"] == "user")
+    .and_then(|m| m["content"].as_str())
+    .unwrap_or("")
+    .to_string()
+}
+
+/// The last event of `kind` among `seen`, else the next one to come.
+fn event_of(server: &mut Server, seen: Vec<Value>, kind: &str) -> Value {
+  if let Some(e) = seen.into_iter().rev().find(|e| e["type"] == kind) {
+    return e;
+  }
+  let deadline = Instant::now() + LIMIT;
+  loop {
+    assert!(Instant::now() < deadline, "no {kind}");
+    let msg = server.next();
+    if msg["method"] == "event" && msg["params"]["type"] == kind {
+      return msg["params"].clone();
+    }
+  }
+}
+
+const PLAN_TASK: &str = "HELPER: make price() return cents";
+
+#[test]
+fn the_task_list_names_its_helpers_and_comes_back_on_resume() {
+  let (_tmp, home, shop) = scratch("");
+  let plan = json!({"tasks": [
+    {"title": "Read lib.rs", "state": "done"},
+    {"title": "Change price()", "state": "in_progress", "helper": "price"},
+    {"title": "Review the change", "state": "open"}
+  ]});
+  let reviewed = json!({"tasks": [
+    {"title": "Read lib.rs", "state": "done"},
+    {"title": "Change price()", "state": "done", "helper": "price"},
+    {"title": "Review the change", "state": "in_progress",
+     "note": "agent_diff next"}
+  ]});
+  let (url, seen) = provider(move |req: &Value| {
+    if is_helper(req) {
+      return text("Changed it.");
+    }
+    match position(req).1 {
+      0 => calls(&[
+        ("p_plan", "update_tasks", plan.clone()),
+        (
+          "p_spawn",
+          "spawn_agent",
+          json!({"task": PLAN_TASK, "short_name": "price"}),
+        ),
+      ]),
+      2 => call("p_wait", "wait_agents", json!({})),
+      3 => call("p_review", "update_tasks", reviewed.clone()),
+      _ => text("Planned and delegated."),
+    }
+  });
+  let mut server = Server::start(&home, &shop, &url, &FLAGS);
+  let events = server.turn("make prices cents", &mut |_, _| {});
+  let reqs = seen.lock().unwrap().clone();
+
+  // The orchestrator was told to keep a list, naming helpers on it.
+  let main = reqs.iter().find(|r| !is_helper(r)).unwrap();
+  assert!(tool_names(main).contains(&"update_tasks".to_string()));
+  let prompt = system(main);
+  assert!(
+    prompt.contains("Plan and track your work with update_tasks"),
+    "{prompt}"
+  );
+  assert!(prompt.contains("(`helper`: its short name)"), "{prompt}");
+  // A helper keeps a list of its own, without the helpers' part.
+  let helper = reqs.iter().find(|r| is_helper(r)).unwrap();
+  assert!(tool_names(helper).contains(&"update_tasks".to_string()));
+  assert!(!system(helper).contains("(`helper`: its short name)"));
+  assert!(
+    tool_result(&reqs, "p_plan").starts_with("Task list saved (1/3 done)")
+  );
+
+  // The client heard of each list at once, with the helper on its task.
+  let updates = of_type(&events, "tasks_updated");
+  assert_eq!(updates.len(), 2, "{events:#?}");
+  for u in &updates {
+    fits("event.json", u);
+  }
+  assert_eq!(updates[0]["tasks"][1]["helper"], "price");
+  assert_eq!(updates[0]["tasks"][1]["state"], "in_progress");
+  assert_eq!(updates[0]["tasks"][1]["id"], "2");
+  assert_eq!(updates[1]["tasks"][2]["note"], "agent_diff next");
+  // The list came before the helper's round was over.
+  let first = events
+    .iter()
+    .position(|e| e["type"] == "tasks_updated")
+    .unwrap();
+  let spawned = events
+    .iter()
+    .position(|e| e["type"] == "helper_update")
+    .unwrap();
+  assert!(first < spawned, "{events:#?}");
+  let line = events
+    .iter()
+    .find(|e| e["type"] == "tool_finished" && e["title"] == "update tasks")
+    .unwrap();
+  assert_eq!(line["detail"], "1/3 done · now: Change price()");
+
+  // Status and history carry it.
+  let status = server.ok("status", json!({}));
+  fits("status.json", &status);
+  assert_eq!(status["tasks"], updates[1]["tasks"], "{status}");
+  assert_eq!(status["orchestrate"], true);
+  let history = server.ok("session/history", json!({}));
+  fits("history.json", &history);
+  assert_eq!(history["tasks"], updates[1]["tasks"]);
+  let id = history["id"].as_str().unwrap().to_string();
+
+  // A new conversation has none; resuming brings the list back.
+  let mut on_the_way = Vec::new();
+  server.call("session/new", json!({}), &mut on_the_way);
+  let cleared = event_of(&mut server, on_the_way, "tasks_updated");
+  assert_eq!(cleared["tasks"], json!([]), "{cleared}");
+  assert!(server.ok("status", json!({})).get("tasks").is_none());
+  let mut on_the_way = Vec::new();
+  server.call("session/resume", json!({"id": id}), &mut on_the_way);
+  let back = event_of(&mut server, on_the_way, "tasks_updated");
+  assert_eq!(back["tasks"], updates[1]["tasks"]);
+  drop(server);
+
+  // So does a new process that continues the conversation.
+  let mut flags = FLAGS.to_vec();
+  flags.push("-c");
+  let mut server = Server::start(&home, &shop, &url, &flags);
+  let status = server.ok("status", json!({}));
+  assert_eq!(status["tasks"], updates[1]["tasks"], "{status}");
+}
+
+#[test]
+fn orchestration_is_switched_for_the_session_through_the_protocol() {
+  let (_tmp, home, shop) = scratch("");
+  let (url, seen) = provider(|_: &Value| text("ok"));
+  let mut server = Server::start(&home, &shop, &url, &FLAGS);
+  let orchestrator = "You are the orchestrator";
+  assert_eq!(server.ok("status", json!({}))["orchestrate"], true);
+  server.turn("one", &mut |_, _| {});
+  assert!(system(seen.lock().unwrap().last().unwrap()).contains(orchestrator));
+
+  let params = json!({"on": false});
+  fits("orchestrate-params.json", &params);
+  let mut events = Vec::new();
+  let off = server.call("helpers/orchestrate", params, &mut events);
+  fits("changed.json", &off["result"]);
+  assert!(
+    off["result"]["notices"][0]["text"]
+      .as_str()
+      .unwrap()
+      .starts_with("no orchestrator"),
+    "{off}"
+  );
+  let status = server.ok("status", json!({}));
+  assert_eq!(status["orchestrate"], false, "{status}");
+  server.turn("two", &mut |_, _| {});
+  let prompt = system(seen.lock().unwrap().last().unwrap());
+  assert!(!prompt.contains(orchestrator), "{prompt}");
+  assert!(prompt.contains("do small or tightly coupled changes yourself"));
+
+  let on = server.ok("helpers/orchestrate", json!({"on": true}));
+  assert!(
+    on["notices"][0]["text"]
+      .as_str()
+      .unwrap()
+      .starts_with("orch")
+  );
+  assert_eq!(server.ok("status", json!({}))["orchestrate"], true);
+  server.turn("three", &mut |_, _| {});
+  assert!(system(seen.lock().unwrap().last().unwrap()).contains(orchestrator));
+  // A bad value is the client's mistake.
+  let bad =
+    server.call("helpers/orchestrate", json!({"on": "yes"}), &mut vec![]);
+  assert_eq!(bad["error"]["code"], -32602, "{bad}");
+}
+
+/// Merges helper `name` through the protocol, saying yes to every
+/// question on the way.
+fn merge(server: &mut Server, name: &str) -> Value {
+  let id = server.send("helpers/merge", json!({"name": name}));
+  let deadline = Instant::now() + LIMIT;
+  loop {
+    assert!(Instant::now() < deadline, "the merge never finished");
+    let msg = server.next();
+    if msg["id"] == id {
+      assert!(msg["error"].is_null(), "{msg}");
+      return msg["result"].clone();
+    }
+    if msg["params"]["type"] == "approval_requested" {
+      let ask = msg["params"]["id"].clone();
+      server.send("approval/answer", json!({"id": ask, "decision": "yes"}));
+    }
+  }
+}
+
+const NOTE: &str = "price-tests-live-in-tests-price";
+
+#[test]
+fn a_short_name_passes_on_after_a_merge_or_a_drop_with_its_agent_layer() {
+  let (_tmp, home, shop) = scratch("");
+  let (url, seen) = provider(|req: &Value| {
+    let (first, results) = position(req);
+    if is_helper(req) {
+      return match (first.contains("first run"), results) {
+        // The first helper learns something for its later runs, and
+        // changes a file to merge.
+        (true, 0) => calls(&[
+          (
+            "h_learn",
+            "remember",
+            json!({"name": NOTE, "region": "agent",
+                   "description": "The price tests live in tests/price.rs",
+                   "body": "Found while writing them."}),
+          ),
+          (
+            "h_edit",
+            "edit_file",
+            json!({"path": "lib.rs", "old_text": "{ 1 }",
+                   "new_text": "{ 100 }"}),
+          ),
+        ]),
+        _ => text("Done."),
+      };
+    }
+    let run = last_user(req);
+    match results {
+      0 => call(
+        "p_spawn",
+        "spawn_agent",
+        json!({"task": format!("HELPER: {run}"), "short_name": "tests"}),
+      ),
+      1 => call("p_wait", "wait_agents", json!({})),
+      _ => text("ok"),
+    }
+  });
+  let mut server = Server::start(&home, &shop, &url, &FLAGS);
+  server.turn("first run", &mut |_, _| {});
+  let facts = all_facts(&home);
+  assert!(
+    facts
+      .iter()
+      .any(|(r, name, _)| *r == RegionKind::Agent && name == NOTE),
+    "{facts:?}"
+  );
+  let first = server.ok("helpers/list", json!({}))["helpers"][0]["workspace"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let merged = merge(&mut server, "tests");
+  assert!(merged["notices"].to_string().contains("Merged"), "{merged}");
+
+  // A new helper of the session takes the name of the merged one ...
+  server.turn("second run", &mut |_, _| {});
+  let reqs = seen.lock().unwrap().clone();
+  let spawned = tool_result(&reqs, "p_spawn");
+  let started: Vec<&Value> = reqs
+    .iter()
+    .filter(|r| is_helper(r) && position(r).0.contains("second run"))
+    .collect();
+  assert!(
+    !started.is_empty(),
+    "the second helper never asked: {reqs:#?}"
+  );
+  // ... and finds what the first one learned under it.
+  let prompt = system(started[0]);
+  assert!(prompt.contains(NOTE), "{prompt}");
+  let list = server.ok("helpers/list", json!({}));
+  let second = list["helpers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|h| h["workspace"] != first.as_str())
+    .unwrap_or_else(|| panic!("{spawned}\n{list:#}"));
+  assert_eq!(second["short_name"], "tests", "{list:#}");
+  let second = second["workspace"].as_str().unwrap().to_string();
+  assert_ne!(first, second);
+
+  // Dropped, the name passes on again.
+  let dropped = server.ok("helpers/drop", json!({"name": "tests"}));
+  assert!(
+    dropped["notices"].to_string().contains(&second),
+    "{dropped}"
+  );
+  server.turn("third run", &mut |_, _| {});
+  let reqs = seen.lock().unwrap().clone();
+  let third: Vec<&Value> = reqs
+    .iter()
+    .filter(|r| is_helper(r) && position(r).0.contains("third run"))
+    .collect();
+  assert!(!third.is_empty(), "the third helper never asked");
+  assert!(system(third[0]).contains(NOTE));
+  let names: Vec<String> = server.ok("helpers/list", json!({}))["helpers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|h| h["short_name"] == "tests")
+    .map(|h| h["workspace"].as_str().unwrap().to_string())
+    .collect();
+  assert_eq!(names.len(), 1, "one helper goes by the name: {names:?}");
+  assert!(names[0] != first && names[0] != second, "{names:?}");
+}
