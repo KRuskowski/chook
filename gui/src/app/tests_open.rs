@@ -789,3 +789,58 @@ fn the_mode_becomes_the_default_of_new_sessions_on_request() {
     ["config", "set", "permissions.mode", "ask"]
   );
 }
+
+#[test]
+fn the_sandbox_popover_makes_its_settings_the_default_for_new_sessions() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  {
+    let mut r = rig.cli.report.lock().unwrap();
+    let settings = r["settings"].as_array_mut().unwrap();
+    settings.push(json!({"key": "run.network", "kind": "choice",
+      "default": "provider", "choices": ["none", "provider", "any"]}));
+    settings.push(json!({"key": "run.network_commands", "kind": "list",
+      "default": "[\"git clone*\"]"}));
+    settings.push(json!({"key": "run.protect_git", "kind": "bool",
+      "default": "true"}));
+  }
+  let mut app = ready(dir.path());
+  app.load_config();
+  rig.run(&mut app);
+  // This session: the network off but for one command.
+  let sandbox = json!({
+    "locked": true, "lock": "Landlock fully enforced (ABI 7)",
+    "folders": [], "commands": {
+      "confined": true, "mechanism": "Landlock ABI 7",
+      "layers": ["Landlock ABI 7"], "network": "listed",
+      "network_text": "no network", "network_commands": ["npm ci"],
+      "network_live": true, "protect_git": true, "git_protected": true,
+      "timeout_secs": 120, "max_timeout_secs": 600}});
+  app.model.status.as_mut().unwrap().sandbox =
+    Some(serde_json::from_value(sandbox).unwrap());
+  assert_eq!(app.sandbox_is_default(), Some(false));
+  assert!(app.click("status:sandbox"));
+  app.frame(size(), 0.0);
+  assert!(all_text(&app).contains("Use for new sessions"));
+  assert!(app.click("sandbox-default"));
+  // Shown at once, before chook confirms it.
+  assert_eq!(app.sandbox_is_default(), Some(true));
+  app.frame(size(), 0.0);
+  assert!(all_text(&app).contains("New sessions start with this too"));
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes().last().unwrap().0,
+    [
+      "config",
+      "set",
+      "run.network",
+      "none",
+      "run.network_commands",
+      "[\"npm ci\"]",
+      "run.protect_git",
+      "true"
+    ]
+  );
+  // Nothing went to the session: it has this already.
+  assert!(!app.outbox().iter().any(|r| r.method == "sandbox/set"));
+}

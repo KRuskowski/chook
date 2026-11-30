@@ -678,6 +678,9 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::HELPERS_LIST => {
       ready(engine.list_helpers().map_err(failed).and_then(value))
     }
+    method::SANDBOX_SET => {
+      with_params!(p::SandboxSetParams, |p| { later!(engine.set_sandbox(p)) })
+    }
     method::COMMANDS_LIST => ready(value(engine.list_commands())),
     method::COMMANDS_OUTPUT => with_params!(p::CommandOutputParams, |p| {
       ready(

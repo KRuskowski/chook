@@ -1185,12 +1185,18 @@ fn start_tools(
   if flags.mode.is_none() {
     flags.mode = session.mode;
   }
-  let settings = settings::resolve_folders(
+  let mut settings = settings::resolve_folders(
     file,
     user_path.as_deref(),
     &folders.list,
     &flags,
   )?;
+  // A restart keeps what the session changed of its commands' sandbox.
+  if let Some(run) = &session.run {
+    for why in settings.run.apply_session(run) {
+      dim_note(&format!("not kept from before the restart: {why}"));
+    }
+  }
   // Windows: this process is about to start the sandboxed copy of
   // itself, which says all of this itself (see the lock below).
   let warden = settings.kernel_sandbox() && starts_confined_copy();

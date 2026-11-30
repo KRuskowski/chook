@@ -1106,7 +1106,11 @@ impl Agent {
     if self.run_offered()
       && let Ok(r) = &self.run
     {
-      text.push_str(&crate::run::prompt(&r.settings, &r.commands.report));
+      text.push_str(&crate::run::prompt(
+        &r.settings,
+        &r.live(),
+        &r.commands.report,
+      ));
       if let Some(first) = self.sandbox.members().first() {
         text.push_str(&format!(
           " Commands start in the first folder (`{}`); give `cwd` with a \

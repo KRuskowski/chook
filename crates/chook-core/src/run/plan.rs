@@ -34,7 +34,15 @@ pub const FORWARD_MAX: u64 = 8 * 1024 * 1024;
 
 /// `[run] network`.
 #[derive(
-  Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, PartialOrd,
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Default,
+  serde::Deserialize,
+  serde::Serialize,
+  PartialOrd,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
@@ -545,8 +553,10 @@ pub fn setup(inputs: &Inputs) -> Setup {
   cwd_roots.extend(inputs.extra_read.iter().cloned());
   cwd_roots.extend(inputs.run_write.iter().cloned());
   let network = net_setup(inputs.network, &inputs.provider_ports);
-  let max_network = (inputs.per_command && inputs.network != Network::Any)
-    .then_some(NetSetup::Any);
+  // Each command gets its own network where the system can do that, so
+  // that the session can change it while it runs (`sandbox/set`): the
+  // runner holds every port, a command what it is given.
+  let max_network = inputs.per_command.then_some(NetSetup::Any);
   Setup {
     read_only_inside,
     git_dirs,
@@ -899,6 +909,9 @@ mod tests {
     i.network = Network::None;
     assert_eq!(setup(&i).max_network, Some(NetSetup::Any));
     assert_eq!(setup(&i).network, NetSetup::None);
+    // Also when they start with every port: the session may take it away.
+    i.network = Network::Any;
+    assert_eq!(setup(&i).max_network, Some(NetSetup::Any));
   }
 
   #[test]

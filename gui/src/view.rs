@@ -38,6 +38,7 @@ pub mod editor;
 pub mod instructions;
 pub mod memory;
 pub mod rewind;
+pub mod sandbox;
 pub mod settings;
 pub mod sidebar;
 pub mod tasks;
@@ -1185,24 +1186,8 @@ pub fn status_pieces(m: &Model, theme: &Theme) -> Vec<StatusPiece> {
       "What chook remembers here  ·  click or <kbd>Ctrl+Shift+M</kbd>".into(),
     ));
   }
-  if let Some(server) = &m.server {
-    let sb = &server.sandbox;
-    let (text, color, icon) = if sb.locked {
-      ("sandboxed", p.green, Icon::Lock)
-    } else if sb.root.is_some() {
-      ("not sandboxed", p.coral, Icon::LockOpen)
-    } else {
-      ("chat only", c.text_secondary, Icon::MessageCircle)
-    };
-    let mut tip = sb.lock.clone();
-    if let Some(n) = &sb.network {
-      tip.push_str(&format!("  ·  {n}"));
-    }
-    out.push(piece(
-      Rich::new().icon(icon, color).add(text, color),
-      "status:sandbox",
-      tip,
-    ));
+  if let Some((rich, tip)) = sandbox::sandbox_chip(m, theme) {
+    out.push(piece(rich, "status:sandbox", tip));
   }
   out
 }
@@ -4071,6 +4056,10 @@ pub fn popover(app: &App) -> Option<(Widget, f32, Placement)> {
     Some(Dialog::Folders) => {
       let w = (size.x - 32.0).clamp(320.0, 560.0);
       Some((folders_popover(app, w - 20.0), w, Placement::Below))
+    }
+    Some(Dialog::Sandbox(_)) => {
+      let w = (size.x - 32.0).clamp(320.0, 500.0);
+      Some((sandbox::sandbox_popover(app, w - 20.0), w, Placement::Above))
     }
     _ => None,
   }

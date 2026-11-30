@@ -31,7 +31,7 @@ Empty lines are ignored. A line that is not a JSON-RPC message gets an error res
 3. The client sends requests; the server answers each (in any order: match them by id) and sends `event` notifications as the session works.
 4. `shutdown` stops running helpers (their workspaces stay), ends the supervisor and the process. Closing stdin does the same.
 
-Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. Two exceptions: a `turn/send` with text during a turn steers that turn (see [Sending during a turn](#sending-during-a-turn)), and `mode/set` during a turn applies at once, from the turn's next tool call on. `turn/cancel`, `turn/withdraw`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods and `history/search` are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
+Commands that change the session (`turn/send`, `turn/retry`, `session/*`, `model/set`, `effort/set`, `mode/set`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`) run one after the other on the engine, in the order they arrived; one sent while a turn runs waits for the turn. Two exceptions: a `turn/send` with text during a turn steers that turn (see [Sending during a turn](#sending-during-a-turn)), and `mode/set` during a turn applies at once, from the turn's next tool call on (as does a `sandbox/set` that needs no restart, from the next command on). `turn/cancel`, `turn/withdraw`, `approval/answer`, `status`, the other `helpers/*` methods (including `helpers/approve` and `helpers/rename`), the other `workspaces/*` methods, the `memory/*`, `instructions/*`, `hooks/*` and `custom_commands/*` methods and `history/search` are answered at once, also during a turn; `instructions/init` starts a turn and queues like `turn/send`.
 
 ## Methods
 
@@ -109,6 +109,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `mcp/prompt` | `{server, prompt, arguments?}` | `{text}`: a server's prompt with its arguments (`{name: value}`), as the text of a message to send; waits for the server |
 | `folders/add` | `{path, read_only?, name?}` | `FoldersChanged`: the folders after a restart with one more (see [Folders](#folders)) |
 | `folders/remove` | `{name}` | `FoldersChanged`: the folders after a restart without that one |
+| `sandbox/set` | `{network?, network_commands?, protect_git?}` | `SandboxChanged`: changes the commands' network or the protection of `.git` for this session (see [The sandbox](#the-sandbox)); answered at once, also during a turn |
 | `commands/list` | none | `CommandList`: the model's commands of this session, running ones first (see [Commands](#commands)) |
 | `commands/output` | `{id, since?}` | `CommandOutput`: what command `id` printed from byte `since` (default 0) |
 | `commands/stop` | `{id}` | `{}`: stops a running command and everything it started |
@@ -123,7 +124,7 @@ Values: `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `mode` is `chat`,
 
 `ModelInfo` is `{id, tier?, levels, default_level?, start_level?, price?: {input, output}, vision?, context?, current}`; tiers are `light`, `standard`, `frontier`, prices are dollars per million tokens, `vision` says whether the model sees images (absent when chook does not know), `context` is its context window in tokens (absent when chook does not know it).
 
-`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers).
+`Status` is `{model, effort?, effort_wanted?, provider, mode, tools, busy, helpers: [name], budget: {spend?, max?}, session_cost?, last?: Usage, conversation?, title?, memory?: {enabled, facts, instructions: [path], off?}, context?: ContextStatus, project?, folders: [FolderInfo]}`. `context` is the meter of the status line, see [Long conversations](#long-conversations). `project` is the saved project the session opened (`-P`); `folders` are its folders, the first being the one it started in (empty without file tools); `FolderInfo` is `{name, path, writable}`. `memory` is absent in a chat without file tools; `facts` is how many facts the index in the system prompt lists, `instructions` the instruction files it got (`CHOOK.md` and those of other tools, as shown to the user), `off` why the memory is off. `tasks` is the model's task list (`[TaskItem]`, absent while there is none, see [The task list](#the-task-list)); `orchestrate` whether the model is to be the orchestrator of its helpers (absent without helpers). `sandbox` is what holds the session in now (`SandboxStatus`, absent in a chat without file tools, see [The sandbox](#the-sandbox)).
 
 `SandboxReport` is `{root?, locked, lock, network?, status_line?, helpers, helpers_note?, project?, folders: [FolderInfo]}`; `root` is the first folder.
 
@@ -456,6 +457,36 @@ The JSON Schemas are `folder-add-params.json`, `folder-remove-params.json` and `
 ```text
 > {"jsonrpc":"2.0","id":8,"method":"folders/add","params":{"path":"/home/me/notes","read_only":true}}
 < {"jsonrpc":"2.0","id":8,"result":{"project":null,"folders":[{"name":"api","path":"/home/me/api","writable":true},{"name":"notes","path":"/home/me/notes","writable":false}],"conversation":"2026-11-29-1412-3f9a","restart":"{...}"}}
+```
+
+## The sandbox
+
+`status.sandbox` (`SandboxStatus`) says in words for the user what holds the session in now, and what `sandbox/set` can change:
+
+| Type | Fields |
+| --- | --- |
+| `SandboxStatus` | `locked` (the kernel confines chook itself), `lock` (`Landlock fully enforced (ABI 7)`, or why it is off), `network?` (chook's own network, absent when it is not restricted), `folders: [SandboxFolder]`, `commands?: CommandSandbox`, `commands_off?` (why the session has no commands) |
+| `SandboxFolder` | `path`, `writable`, `kind`: `project` (a folder of the session), `extra` (`[sandbox] extra_read`/`extra_write`) or `commands` (`[run] read`/`write`) |
+| `CommandSandbox` | `confined` (false: commands run as the user and each one asks), `mechanism`, `layers` (`["Landlock ABI 7", "seccomp filter", "user namespace"]`; on Windows `["AppContainer …", "job object"]`), `network`, `network_text` (`network: TCP only to ports 443, 53`), `network_commands`, `network_live` (a change of the network holds from the next command on; false: it needs a restart), `network_max?` and `network_max_why?` (the most a project's file allows, and the file), `protect_git`, `git_protected` (in force now), `protect_git_fixed?` (why it cannot be switched here), `timeout_secs`, `max_timeout_secs`, `gaps` (what does not hold on this system, for warnings: `.git is not protected: …`, `commands cannot open NUL`, `no user namespaces here: …`) |
+
+`network` (`CommandNetwork`) is one of `none` (no network for any command), `listed` (none, except HTTPS for the commands of `network_commands`), `provider` (HTTPS and DNS) and `any`: `[run] network` and `network_commands` of [commands.md](commands.md#settings) as one choice.
+
+`sandbox/set` changes them for the rest of the session (`SandboxSetParams`: any of `network`, `network_commands`, `protect_git`); the config file stays as it is (a client writes it with `chook config set run.network …`, see [Settings outside a session](#settings-outside-a-session)). What it takes:
+
+- **The network** is decided for each command. Where the runner gives each command its own (Linux with the seccomp filter: `network_live`), a change holds from the next command on, also while a turn runs, and the model's system prompt says so from its next request. Elsewhere (Windows: one AppContainer has the network or not) it needs a restart. `listed` with an empty list takes git's defaults.
+- **`protect_git`** is a mount namespace of the runner's, set up when it starts: a change always needs a restart. On Windows, where `.git` cannot be protected, it is refused.
+- **A project's `.chook/config.toml` can only tighten**: more network than its `[run] network` allows (`network_max`), or `protect_git = false` when it sets `true`, is refused with error `-32000` and the file in the message. Less is always fine. Commands that are not confined (no Landlock, `--no-lockdown`) have no network to change; that is refused too.
+
+The answer is `SandboxChanged`: `{notices, sandbox, restart?}`. Without `restart` the change holds now and `sandbox` shows it (a `status_changed` event follows). With `restart` nothing has changed yet: as after `folders/add` (see [Folders](#folders)) the client starts `chook serve` again with `CHOOK_RESTART` set to it, and the new engine has the change, its folders, its mode and the conversation. A restart is refused while a turn runs or helpers work. Changes made with `sandbox/set` also carry over a restart for other reasons (a folder added), within what the project's file allows; helpers keep the settings of the config file.
+
+The JSON Schemas are `sandbox-set-params.json` and `sandbox-changed.json` in [protocol/](protocol/), and `status.json` for `SandboxStatus`.
+
+```text
+> {"jsonrpc":"2.0","id":9,"method":"sandbox/set","params":{"network":"none"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"status_changed",...,"sandbox":{...,"commands":{...,"network":"none","network_text":"no network",...}}}}
+< {"jsonrpc":"2.0","id":9,"result":{"notices":[{"kind":"note","text":"commands have no network from the next command on"}],"sandbox":{...}}}
+> {"jsonrpc":"2.0","id":10,"method":"sandbox/set","params":{"protect_git":false}}
+< {"jsonrpc":"2.0","id":10,"result":{"notices":[...],"sandbox":{...},"restart":"{...}"}}
 ```
 
 ## Events

@@ -67,6 +67,10 @@ The reader thread calls a `Wake` callback after every line, which `main.rs` wire
 
 **The model popover** (<kbd>Ctrl+M</kbd>, or a click on the model in the status line) has a search field that has the keys when it opens: typing narrows the list to models whose name, family or tier has every word. The models are grouped by family (Gemini, Gemma, Llama, gpt-oss, Mistral, Claude, ...) under small headings, the family of the model in use first; models for embeddings are left out (a line under the list says how many). The list takes the height the window has and scrolls with the wheel, ↑↓ and PgUp/PgDn (the highlighted model is kept in view); a line says how many more are below.
 
+**The sandbox popover** (a click on `sandboxed` in the status line) says in plain words what holds the session in: how the commands are confined and how strongly (Landlock with its ABI, the seccomp filter and the user namespace on Linux; the AppContainer and job object on Windows; "Not sandboxed: chook asks before each command" where there is none), chook's own lock and network, the folders that can be changed and those only read, the commands' time limits, and what does not hold on this system (`.git` not protected, no user namespaces, `NUL` closed on Windows) as warnings. Its controls change the running session: the network for commands (off, the listed commands only, HTTPS, everything) as a list of choices, the commands that get HTTPS with the network off (add one in its field, × takes one off), protecting git's hooks and settings, and "Add a folder…" (the folders popover). On Linux a network change holds from the next command on; the `.git` switch, and on Windows the network too, start chook again (`sandbox/set` answers with `CHOOK_RESTART`, as for folders; the conversation goes on). Everything and git unprotected show a short warning; what a project's `.chook/config.toml` forbids is greyed out with the file that says so. "Use for new sessions" writes `run.network`, `run.network_commands` and `run.protect_git` with `chook config set`. ↑↓ move through its choices, <kbd>Enter</kbd> takes one (or adds the command typed), <kbd>Esc</kbd> closes it. The status line shows the state in short: `sandboxed · HTTPS`, `sandboxed · offline`, `sandboxed · listed only`, `sandboxed · open network` (khaki), or `no sandbox` in the warning colour. See [docs/commands.md](../docs/commands.md#for-the-running-session).
+
+<p align="center"><img src="docs/sandbox.png" alt="The sandbox popover above the status line: Landlock, seccomp and user namespace; the folders; the network for commands with the listed commands; protecting git; Use for new sessions" width="720"></p>
+
 **The mode popover** offers "Use … for new sessions too" (it writes `permissions.mode` with `chook config set`; for yolo it warns that new sessions would ask nothing), and the status line says `· this session` when the session's mode is not the one new sessions start in. "Try again" after chook stopped starts it in the mode the session was in.
 
 ## Building and running
@@ -172,6 +176,7 @@ How the binaries are built (`scripts/lib.sh`):
 | <kbd>1</kbd> to <kbd>9</kbd> | Approval with several ways to say yes (keeping a helper's notes for the project or everywhere): pick one |
 | <kbd>Ctrl+M</kbd> | Model popover on the status line: type to narrow it, ↑↓ (PgUp/PgDn) model, the wheel scrolls, ←→ effort, Enter applies; a click on a model takes it |
 | Click on effort, mode | The effort meter (click, drag or ←→; each change applies at once) or the modes (↑↓ Enter, or a click) open above the status line |
+| Click on `sandboxed` | The sandbox popover: ↑↓ through its choices, Enter takes one or adds the command typed, Esc closes it |
 | <kbd>Shift+Tab</kbd> | Next mode (chat, plan, ask, auto-edit, yolo) |
 | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Tab</kbd> after `/` | Choose a custom command in the list above the message field, put it in the field |
 | <kbd>Tab</kbd> on the start page | Completes the folder typed in the path field |
@@ -191,7 +196,7 @@ How the binaries are built (`scripts/lib.sh`):
 
 A command card's **Show all** unfolds its whole output (what chook keeps of it: the last 256 KB in the card) and **Stop** ends a running command and everything it started; <kbd>Esc</kbd> stops a command that runs in the foreground together with the answer. A helper's commands are shown in its view and end with the helper.
 
-Hovering a button or a piece of the status line shows what it does, with its keys (the header's and the sidebar's buttons are icons only); the model, effort, mode and notes in the status line also open their popover or panel when clicked. A helper's merge asked for from its view is reviewed on a card there; a question waiting in another view shows a bar above the message field that leads there, and one waiting in another tab a notification with a Show button.
+Hovering a button or a piece of the status line shows what it does, with its keys (the header's and the sidebar's buttons are icons only); the model, effort, mode, sandbox and notes in the status line also open their popover or panel when clicked. A helper's merge asked for from its view is reviewed on a card there; a question waiting in another view shows a bar above the message field that leads there, and one waiting in another tab a notification with a Show button.
 
 ## Tests
 
@@ -223,6 +228,7 @@ No test opens a window.
 | ![A helper's question passed on to you; markers and the board in the sidebar](docs/question.png) | ![The team board in the side panel](docs/board.png) |
 | ![The model popover](docs/models.png) | ![The effort meter](docs/effort.png) |
 | ![The modes](docs/modes.png) | ![Memory: a search, a note found by meaning on show](docs/memory.png) |
+| ![The sandbox popover](docs/sandbox.png) | ![The sandbox where a project's file limits the network and Windows cannot protect .git](docs/sandbox-limits.png) |
 | ![Memory: a card dragged to global, another one ticked](docs/memory-drag.png) | ![Memory: how the notes link](docs/memory-graph.png) |
 | ![Keeping a helper's notes](docs/approval-choices.png) | ![Start screen](docs/start.png) |
 | ![A resumed conversation](docs/resumed.png) | ![Right-click menu on a code block](docs/menu.png) |
