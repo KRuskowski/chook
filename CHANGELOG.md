@@ -115,6 +115,7 @@
 - On Windows, `~` in chook's settings and project files now means the same home folder that Windows uses for your programs' settings (`%USERPROFILE%`). On almost every computer that is the folder it was before; where `USERPROFILE` points somewhere else, chook used to look for your files in two different places.
 - On Windows, asking for a screenshot from a remote shell (such as ssh) now says right away that there is no desktop to take it from, instead of waiting three minutes for a snipping tool nobody can see.
 - On Windows, a path that goes through a file as if it were a folder (`notes.txt/more`) now gets the message that a part of the path is a file, as on Linux, instead of "does not exist".
+- chook's own tests now also run on Windows with every change, so problems that show only on Windows are caught before a release.
 
 ## 0.1.0
 
