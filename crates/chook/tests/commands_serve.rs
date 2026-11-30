@@ -113,6 +113,9 @@ struct Server {
   child: Child,
   stdin: Option<ChildStdin>,
   lines: Receiver<Value>,
+  /// What [`Server::ok`] read on the way to its response, for the next
+  /// reads: an event the request caused may come before its response.
+  backlog: std::cell::RefCell<std::collections::VecDeque<Value>>,
   /// What chook wrote to stderr, for the message when it stops.
   stderr: Arc<Mutex<String>>,
   next_id: i64,
@@ -214,6 +217,7 @@ impl Server {
       stdin: child.stdin.take(),
       child,
       lines: rx,
+      backlog: Default::default(),
       stderr,
       next_id: 1,
     };
@@ -238,6 +242,9 @@ impl Server {
   }
 
   fn next(&mut self) -> Value {
+    if let Some(v) = self.backlog.borrow_mut().pop_front() {
+      return v;
+    }
     match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
       Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
@@ -282,9 +289,21 @@ impl Server {
     }
   }
 
-  /// [`Server::call`], expecting a result.
+  /// Sends a request and reads until its response, expecting a result.
+  /// What comes on the way is read again by the next reads.
   fn ok(&mut self, method: &str, params: Value) -> Value {
-    let reply = self.call(method, params, &mut Vec::new());
+    let mut passed: Vec<Value> = self.backlog.get_mut().drain(..).collect();
+    let id = self.send(method, params);
+    let deadline = Instant::now() + LIMIT;
+    let reply = loop {
+      assert!(Instant::now() < deadline, "no response to {method}");
+      let msg = self.next();
+      if msg["id"] == id {
+        break msg;
+      }
+      passed.push(msg);
+    };
+    self.backlog.get_mut().extend(passed);
     assert!(reply["error"].is_null(), "{method}: {reply}");
     reply["result"].clone()
   }

@@ -165,6 +165,9 @@ struct Server {
   child: Child,
   stdin: Option<ChildStdin>,
   lines: Receiver<Value>,
+  /// What [`Server::call`] read on the way to its response, for the next
+  /// reads: an event the request caused may come before its response.
+  backlog: std::cell::RefCell<std::collections::VecDeque<Value>>,
   next_id: i64,
 }
 
@@ -217,6 +220,7 @@ impl Server {
       stdin: child.stdin.take(),
       child,
       lines: rx,
+      backlog: Default::default(),
       next_id: 1,
     };
     let init = s.call("initialize", json!({"protocol_version": 1}));
@@ -236,6 +240,9 @@ impl Server {
   }
 
   fn next(&self) -> Value {
+    if let Some(v) = self.backlog.borrow_mut().pop_front() {
+      return v;
+    }
     match self.lines.recv_timeout(LIMIT) {
       Ok(v) => v,
       Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
@@ -245,15 +252,19 @@ impl Server {
 
   /// A request and its response; events on the way are dropped.
   fn call(&mut self, method: &str, params: Value) -> Value {
+    let mut passed: Vec<Value> = self.backlog.get_mut().drain(..).collect();
     let id = self.send(method, params);
     let deadline = Instant::now() + LIMIT;
-    loop {
+    let reply = loop {
       assert!(Instant::now() < deadline, "no response to {method}");
       let msg = self.next();
       if msg["id"] == id {
-        return msg;
+        break msg;
       }
-    }
+      passed.push(msg);
+    };
+    self.backlog.get_mut().extend(passed);
+    reply
   }
 
   /// Sends a message and returns the events of its turn, up to and with
