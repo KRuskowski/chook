@@ -24,7 +24,7 @@ A session can also have several folders, a *project*: saved once with `chook pro
 | `plan` | Read-only: list, read and search. No commands. |
 | `ask` | Reads are free; every change and every command asks you first. |
 | `auto-edit` | **Default.** Changes inside the folder apply without asking, and you see each diff. Commands your rules allow run; other commands, helper agents and merges ask. |
-| `yolo` | Nothing asks. Deny rules and the sandbox still apply. |
+| `yolo` | Nothing asks, merges and network retries included, except your own `ask` rules, the cost limit per question and five times the round limit ([what asks in which mode](permissions.md#what-asks-in-which-mode)). Deny rules and the sandbox still apply. |
 
 Switch with **Shift+Tab** in the chat (the status line under the input box shows the mode), `/mode NAME`, `--mode NAME`, or `mode = "..."` in the config. `--read-only` is `--mode plan` and `--yes` is `--mode yolo`. Rules in your config (for example `deny = ["edit:Cargo.lock"]`) win over the mode; see [permissions.md](permissions.md#rules).
 

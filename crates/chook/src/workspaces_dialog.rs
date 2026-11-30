@@ -554,6 +554,7 @@ fn print_plain(list: &WorkspaceList) {
     note(&format!("/prune stale: {about}"));
   }
   if let Some(dir) = &list.workspaces_dir {
+    let dir = chook_core::config::tilde(std::path::Path::new(dir));
     note(&format!("workspaces in {dir}"));
   }
 }

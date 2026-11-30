@@ -6,6 +6,7 @@
 //! a note) or by running the chat's own command (`/merge NAME`), so that
 //! its questions and its output stay in the conversation.
 
+use chook_core::config::tilde;
 use chook_protocol as p;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -688,7 +689,7 @@ impl Panels {
             list
               .workspaces_dir
               .as_deref()
-              .map(|d| format!("  {d}"))
+              .map(|d| format!("  {}", tilde(std::path::Path::new(d))))
               .unwrap_or_default(),
             Role::Dim,
           ),

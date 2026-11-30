@@ -16,6 +16,8 @@
 #   LOSSY=n       let gifsicle drop detail to shrink further (--lossy=n;
 #                 default 0: lossless, as even 30 speckles the dark
 #                 background)
+#   CHOOK_DEMO_DIR where the demo world is built (default /tmp/chook-demo)
+#   MOCK_LOG=FILE the mock server writes one line per request there
 
 set -euo pipefail
 
@@ -48,7 +50,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 -I "$here/mock_server.py" --port-file "$work/port" &
+mock_args=(--port-file "$work/port")
+if [[ -n ${MOCK_LOG:-} ]]; then
+  mock_args+=(--log "$MOCK_LOG")
+fi
+python3 -I "$here/mock_server.py" "${mock_args[@]}" &
 mock_pid=$!
 for _ in $(seq 50); do
   [[ -s $work/port ]] && break
@@ -61,8 +67,11 @@ for tape in "${tapes[@]}"; do
   name=$(basename "$tape" .tape)
   # A fresh world per tape: no history, no eggs, no helper workspaces.
   "$here/setup.sh" "$CHOOK_BIN" "$port"
-  # The tape writes $name.gif into the current folder.
-  (cd "$work" && vhs -q "$tape")
+  # The tape writes $name.gif into the current folder. It starts the
+  # demo shell as /tmp/chook-demo/shell; another CHOOK_DEMO_DIR goes into
+  # a copy of it.
+  sed "s|/tmp/chook-demo|$demo|g" "$tape" > "$work/$name.tape"
+  (cd "$work" && vhs -q "$name.tape")
   if [[ -n ${KEEP_RAW:-} ]]; then
     mkdir -p "$KEEP_RAW"
     cp "$work/$name.gif" "$KEEP_RAW/"

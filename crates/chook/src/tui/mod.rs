@@ -1493,6 +1493,15 @@ impl Tui {
       live.queued = queued.len();
       live.dirty = true;
     }
+    // A helper picked in the full screen (the Agents tab, the side pane):
+    // watched at once, as Alt+digit, not after the turn.
+    if let Some(name) = crate::fullscreen::guest::take_watch() {
+      let ws = self.book.lock().expect("book").resolve(&name);
+      if let Some(ws) = ws {
+        got.push(LiveRead::Turn(TurnKey::Switch(Target::Helper(ws))));
+        return Ok(got);
+      }
+    }
     for _ in 0..LIVE_KEYS {
       let event = match self.typeahead.pop_front() {
         Some(e) => Some(e),

@@ -99,7 +99,7 @@ A chook built without the release key (a build of your own) cannot check updates
 
 ## Setting up the keys (for the maintainer)
 
-Nothing of this has been done yet; no key exists. The tests make throwaway keys at test time. Releases need the first two keys: a tag build without the release key fails, it never publishes unsigned files.
+The release signing key exists: its public half is `packaging/chook-release.pub`, its secret half is only in the GitHub secrets. The apt repository key and the winget token are not set up yet (see the end of this section for what happens without them). The tests make throwaway keys at test time. A tag build without the release key fails; it never publishes unsigned files.
 
 ### 1. The release signing key (minisign)
 
@@ -159,7 +159,7 @@ The publish workflow writes the winget manifests for every release and keeps the
 gh secret set WINGET_TOKEN --repo KRuskowski/chook
 ```
 
-Without the token the step only says so. The first submission of a new package is reviewed by the winget maintainers by hand; the token is used for later versions as well.
+Without the token the submission is skipped with a notice on the run, and the manifests are only kept as the artefact. The first submission of a new package is reviewed by the winget maintainers by hand; the token is used for later versions as well.
 
 ### Secrets at a glance
 
@@ -172,6 +172,8 @@ Without the token the step only says so. The first submission of a new package i
 | `WINGET_TOKEN` | classic token with `public_repo` (optional) | publish.yml, submits to winget-pkgs |
 
 And one file in the repository: `packaging/chook-release.pub`.
+
+Only the release key is required: a tag build without `CHOOK_SIGNING_KEY` fails, so nothing is ever published unsigned. The apt repository and winget can be set up later: until `CHOOK_APT_KEY` is set, publish.yml skips the apt repository (and GitHub Pages) with a notice, and until `WINGET_TOKEN` is set it skips the winget submission the same way.
 
 ## Why not Velopack (the evaluation, November 2026)
 

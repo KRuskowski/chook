@@ -10,7 +10,12 @@
 #            when the secret WINGET_TOKEN is set, submits them to
 #            microsoft/winget-pkgs as a pull request.
 #
-# Pre-releases are left out of both. The one-time setup (keys, secrets,
+# The release signature is mandatory: without a valid SHA256SUMS.minisig
+# nothing is published. The apt repository and the winget submission are
+# optional until their secrets exist: without CHOOK_APT_KEY the apt job is
+# skipped, without WINGET_TOKEN the submission is (the manifests are still
+# written), each with a notice on the run. Pre-releases are left out of
+# both. The one-time setup (keys, secrets,
 # Pages) is in docs/updates.md, "Setting up the keys".
 name: Publish
 
@@ -32,7 +37,33 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      apt: ${{ steps.secrets.outputs.apt }}
+      winget: ${{ steps.secrets.outputs.winget }}
     steps:
+      # Jobs cannot test secrets in their `if`, so this step tells the
+      # others which of the optional ones are set.
+      - name: Which optional secrets are set
+        id: secrets
+        env:
+          CHOOK_APT_KEY: ${{ secrets.CHOOK_APT_KEY }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [[ -n "${CHOOK_APT_KEY}" ]]; then
+            echo "apt=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "apt=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=apt repository skipped::CHOOK_APT_KEY" \
+              "is not set, so the apt repository is not updated. See" \
+              "'Setting up the keys' in docs/updates.md."
+          fi
+          if [[ -n "${WINGET_TOKEN}" ]]; then
+            echo "winget=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "winget=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=winget submission skipped::WINGET_TOKEN" \
+              "is not set: the manifests are in the 'winget' artefact;" \
+              "submit them by hand (docs/updates.md)."
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -63,6 +94,7 @@ jobs:
   apt:
     name: apt repository on GitHub Pages
     needs: check
+    if: ${{ needs.check.outputs.apt == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -125,6 +157,7 @@ jobs:
   winget-submit:
     name: submit to winget-pkgs
     needs: [check, winget]
+    if: ${{ needs.check.outputs.winget == 'true' }}
     runs-on: windows-latest
     permissions: {}
     steps:
@@ -146,8 +179,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "winget validate failed" }
           }
           if (-not $env:WINGET_TOKEN) {
-            Write-Output "::notice::WINGET_TOKEN is not set: the manifests are in the 'winget' artefact; submit them by hand (docs/updates.md)."
-            exit 0
+            throw "WINGET_TOKEN is empty although the check job saw it"
           }
           # wingetcreate 1.28.1.0, checked against its published SHA-256.
           $exe = "$env:RUNNER_TEMP\wingetcreate.exe"
