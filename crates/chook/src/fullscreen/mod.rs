@@ -86,7 +86,6 @@ pub fn run(
   let prefs = ui::Prefs {
     side: config.and_then(|c| c.side).unwrap_or(defaults.side),
     hints: config.and_then(|c| c.hints).unwrap_or(defaults.hints),
-    frames: config.and_then(|c| c.frames).unwrap_or(defaults.frames),
   };
   host::run(data_dir, prefs, crate::chat::stdout_colors())
 }

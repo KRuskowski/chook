@@ -189,8 +189,6 @@ pub struct TuiConfig {
   pub side: Option<bool>,
   /// The bar with the keys at the bottom (default true).
   pub hints: Option<bool>,
-  /// Frames around the panes (default true).
-  pub frames: Option<bool>,
 }
 
 /// Which network connections a locked session may open.
@@ -1795,7 +1793,6 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # mode = "fullscreen"
 # side = false
 # hints = true
-# frames = true
 
 # Keys: `chook --login` asks for one and stores it. Or give one of key_env,
 # key_file, key_cmd or key; these win over a stored key.

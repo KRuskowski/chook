@@ -1,16 +1,16 @@
- (•> chook proj   C  A  M  W  T  B  F                ◧ side
-╭─ Chat · Fix the login ───────────────────────────────────╮
-│ ● answer line 52                                         │
-│ ● answer line 53                                         │
-│ › question 54                                            │
-│ ● answer line 55                                         │
-│ ● answer line 56                                         │
-│ › question 57                                            │
-│ ● answer line 58                                         │
-│ ● answer line 59                                         │
-│ ╭──────────────────────────────────────────────────────╮ │
-│ │ > Ask anything · /help for commands                  │ │
-│ ╰──────────────────────────────────────────────────────╯ │
-│  (•> gemini · auto-edit                                  │
-╰──────────────────────────────────────────────────────────╯
- Ctrl+T tabs   PgUp scroll   drag copies                  ×
+ (•> chook proj   Cha  Age  Mem  Wor  Tas  Boa  Fil  ◧ side
+ ● answer line 50
+ › question 51
+ ● answer line 52
+ ● answer line 53
+ › question 54
+ ● answer line 55
+ ● answer line 56
+ › question 57
+ ● answer line 58
+ ● answer line 59
+ ╭────────────────────────────────────────────────────────╮
+ │ > Ask anything · /help for commands                    │
+ ╰────────────────────────────────────────────────────────╯
+  (•> gemini · auto-edit
+ Alt+1…7 tabs  PgUp scroll  Alt+S side pane  drag copies  ×

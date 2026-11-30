@@ -337,7 +337,8 @@ const KEYS: &[(&str, &str)] = &[
   (
     "Alt+1 … Alt+9",
     "watch helper 1 to 9; Alt+0, Esc on an empty box or /main go back to \
-     the main agent",
+     the main agent (in the full screen, Alt+1 … Alt+7 pick its tabs: \
+     watch helpers from the Agents tab, Alt+2)",
   ),
   ("Ctrl+C", "clear the box, or stop an answer"),
   (
@@ -1032,6 +1033,16 @@ pub(crate) fn note_line(text: &str) {
 /// [`warn`], for the dialogs.
 pub(crate) fn warn_line(text: &str) {
   warn(text);
+}
+
+/// The keys that watch a helper: Alt+1 to Alt+9 inline; in the full
+/// screen, which has Alt+1 to Alt+7 for its tabs, the Agents tab.
+fn watch_keys() -> &'static str {
+  if crate::fullscreen::guest::hosted() {
+    "the Agents tab (Alt+2)"
+  } else {
+    "Alt+1 … Alt+9"
+  }
 }
 
 fn note(text: impl Display) {
@@ -4588,10 +4599,13 @@ impl Repl {
       }
       Input::Command(Command::Help) => say(
         &mut self.tui,
-        "in a helper's view: type to message it · /main, Esc or Alt+0 go \
-         back · /watch NAME, Alt+1 … Alt+9 switch · /helpers · /cancel NAME \
-         · /nick NAME NEW · /merge NAME · /drop NAME · Alt+Down selects in \
-         the panel",
+        &format!(
+          "in a helper's view: type to message it · /main, Esc or Alt+0 go \
+           back · /watch NAME, {} switch · /helpers · /cancel NAME · /nick \
+           NAME NEW · /merge NAME · /drop NAME · Alt+Down selects in the \
+           panel",
+          watch_keys()
+        ),
       ),
       Input::Command(_) => say(
         &mut self.tui,
@@ -4867,9 +4881,10 @@ impl Repl {
     for line in lines {
       ui::print_text(&line, "");
     }
-    note(
-      "Alt+Down selects one in the panel, Alt+1 … Alt+9 or /watch NAME watch it",
-    );
+    note(format!(
+      "Alt+Down selects one in the panel, {} or /watch NAME watch it",
+      watch_keys()
+    ));
   }
 
   /// `/answer NAME TEXT`: the open question of a helper, answered by the

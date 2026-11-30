@@ -6,7 +6,7 @@ How chook's interactive chat uses the terminal (the whole window, or inline belo
 
 chook's chat uses the terminal in one of two ways:
 
-- **Full screen** (the default): chook takes the whole window, like zellij or a full-screen program. A tab bar on top, the conversation in a pane with a scrollback of chook's own, an optional side pane, and a bar with the keys of the moment at the bottom. The mouse works everywhere.
+- **Full screen** (the default): chook takes the whole window, like zellij or a full-screen program. A tab bar on top, the conversation below it with a scrollback of chook's own, an optional side pane, and a bar with the keys of the moment at the bottom. No frames: the content has the whole width. Everything works by keyboard alone, and the mouse works everywhere too.
 - **Inline**: chook stays below your shell's output. The conversation goes into the terminal's own scrollback, and you scroll back with your terminal as usual. `chook --inline`, or in the config file:
 
   ```toml
@@ -18,40 +18,52 @@ chook is inline by itself when the output is not a terminal (then there is no bo
 
 ## Layout
 
-The full screen:
+The full screen (the current tab in the accent colour and underlined):
 
 ```
- (•> chook proj   Chat  Agents 1  Memory  Workspaces  Tasks 1/3  Board  Files   ● working  ◧ side
-╭─ Chat · Review the login ─────────────────────────────────── ↑ 40 of 212 lines back ─╮
-│ › hatch a helper that reviews the login                                              │
-│                                                                                      │
-│ ● hatched proj-login                                                                 │
-│ ● login is on it, in its own copy of the project.                                    │
-│ ◝ Pecking… (gemini) 12s                                            ↓ new output      │
-│   Tasks · 1/3 done                                                                   │
-│   ✓ Read the login code                                                              │
-│   ▸ Review the session handling · login                                              │
-│ ╭──────────────────────────────────────────────────────────────────────────────────╮ │
-│ │ > Ask anything · /help for commands                                              │ │
-│ ╰──────────────────────────────────────────────────────────────────────────────────╯ │
-│  (•> gemini · ▂▄▆ high · work · auto-edit · chicks: 1 · session $0.0021              │
-│   1 ● login  (•> Pecking · reading src/auth.rs     4.1k tok $0.0031  41s             │
-╰──────────────────────────────────────────────────────────────────────────────────────╯
- Ctrl+T tabs   PgUp scroll   drag copies   Shift+drag terminal's selection   Ctrl+Z suspend  ×
+ (•> chook proj  Chat  Agents 1  Memory  Workspaces  Tasks 1/3  Board  Files   Review the login  ● working  ◨ side
+ › hatch a helper that reviews the login                                          │ Agents · 1
+                                                                                  │ ● login              41s
+ ● hatched proj-login                                                             │
+ ● login is on it, in its own copy of the project.                                │ Tasks · 1/3
+ ◝ Pecking… (gemini) 12s                                                          │ ✓ Read the login code
+   Tasks · 1/3 done                                                               │ ▸ Review the session han
+   ✓ Read the login code                                                          │ ○ Write the summary
+   ▸ Review the session handling · login                                          │
+ ╭──────────────────────────────────────────────────────────────────────────────╮ │ Memory
+ │ > Ask anything · /help for commands                                          │ │ 14 facts in the index
+ ╰──────────────────────────────────────────────────────────────────────────────╯ │
+  (•> gemini · ▂▄▆ high · work · auto-edit · chicks: 1 · session $0.0021          │ session $0.0021
+   1 ● login  (•> Pecking · reading src/auth.rs     4.1k tok $0.0031  41s         │
+ Alt+1…7 tabs  PgUp scroll  Alt+W into the side pane  drag copies  Ctrl+Z suspend                              ×
 ```
 
-- **The tab bar** has the mascot (with the poultry on), the folder chook works in, a tab for the chat and one for each panel: the helper agents (with how many run), the memory, the workspaces, the task list (with how far it is), the team board and the files the conversation changed. Click a tab, or press Ctrl+T and then the tab's letter. On the right: `● working` while the model works, and the button for the side pane.
-- **The conversation pane** is the chat as you know it from the inline look: the conversation scrolls above the input box, the task list, the status line and the helper panel (described below). The pane has a scrollback of its own (the last 10,000 lines): see [Scrolling, searching and copying](#scrolling-searching-and-copying). Its frame says what the conversation is about and, while you look further up, how far back you are.
-- **The side pane** (Ctrl+T then `s`, or `◧ side` on the top right; on windows at least 80 columns wide) keeps an overview next to the conversation: the helpers with their state (click one to watch it), the task list, the memory (how many facts the model's index lists, and the instruction files in use), how full the context window is and what the session cost. Click a heading to open its tab.
-- **The hint bar** shows the keys of the moment: other ones in scroll mode, in a tab, or while a question waits. Notes such as `copied 42 characters` appear on its right for a few seconds. `×` (or Ctrl+T then `?`) hides it; `? keys` in the tab bar brings it back.
+A tab (here Memory, by Alt+3) shows its list over the conversation; the chat's box and status line stay below it, and the tab's keys are in the hint bar:
 
-The panes have frames from 16 rows and 50 columns on, the hint bar from 14 rows; on smaller windows they are left out, and below 40 columns or 10 rows the chat gets the whole window. `[tui]` in the config file sets what you see at the start:
+```
+ (•> chook proj  Chat  Agents 1  Memory  Workspaces  Tasks 1/3  Board  Files                        ◧ side
+ Memory · project proj
+   short-answers        ★★  Prefers short answers
+ ! call-mum             ★★  Call mum on Sunday
+
+ ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ > Ask anything · /help for commands                                                          │
+ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+  (•> gemini · auto-edit
+ Enter read  / search  e describe  x forget  t done/open  Tab next layer  Esc back  ↑↓ move           ×
+```
+
+- **The tab bar** has the mascot (with the poultry on), the folder chook works in, a tab for the chat and one for each panel: the helper agents (with how many run), the memory, the workspaces, the task list (with how far it is), the team board and the files the conversation changed. The current tab is underlined in the accent colour. Alt+1 to Alt+7 (or F1 to F7) open a tab, Ctrl+PgUp and Ctrl+PgDn go to the one before or after, or click one. On the right: the conversation's title (where it fits), how far back you are while you read further up (`↑ 40 of 212 lines back`, or `↑ 40/212` on a narrower window), `● working` while the model works, and the button for the side pane.
+- **The conversation** is the chat as you know it from the inline look: the conversation scrolls above the input box, the task list, the status line and the helper panel (described below). It has a scrollback of its own (the last 10,000 lines): see [Scrolling, searching and copying](#scrolling-searching-and-copying).
+- **The side pane** (Alt+S, or `◧ side` on the top right; on windows at least 80 columns wide) keeps an overview next to the conversation, set off by a thin line: the helpers with their state, the task list, the memory (how many facts the model's index lists, and the instruction files in use), how full the context window is and what the session cost. Alt+W (or Right in a tab) puts the keys there: Up and Down move, Enter on a helper watches it, Enter on a heading opens its tab, Esc (or Left, or Alt+W again) goes back. Clicks work there too.
+- **The hint bar** shows the keys of the moment: those of the chat, of the tab (its actions, which can be clicked), of the side pane, of scroll mode, or of a question that waits. Notes such as `copied 42 characters` appear on its right for a few seconds. `×` (or Ctrl+T then `?`) hides it; `? keys` in the tab bar brings it back. When a tab's keys do not all fit, the rest is shown under the tab's list.
+
+The hint bar is there from 14 rows on; below 40 columns or 10 rows the chat gets the whole window. `[tui]` in the config file sets what you see at the start:
 
 ```toml
 [tui]
 side = false    # the side pane is open
 hints = true    # the hint bar
-frames = true   # frames around the panes
 ```
 
 ### The chat's own parts
@@ -89,25 +101,45 @@ The colours come from the active theme (`/theme`): psychotropic by default, or o
 
 ## The tabs
 
-Each tab is a list. Up and Down (or `j` and `k`, or the wheel) move the selection, a click selects a row, Enter or a double click does what the first button says. The buttons under the list show their keys; click them or press the key. Tab and Shift+Tab go to the next and the previous tab, Esc back to the chat. Typing anything else goes to the chat's input box, and the chat comes to the front.
+Each tab is a list. Up and Down (or `j` and `k`, or the wheel), PgUp, PgDn, Home and End move the selection, which is always highlighted; a click selects a row, Enter or a double click does what the tab is mostly for. The other keys are letters, shown in the hint bar (click them there, or press them). Esc goes back a step (from a fact to its layer, from a diff to the list) and, at the top, back to the chat. Typing anything else goes to the chat's input box, and the chat comes to the front.
 
-| Tab | Rows | Buttons |
+| Tab | Rows | Keys |
 |---|---|---|
-| Agents | the session's helpers: state, what they do or ask, their task, changed files, time | Enter watch (the helper's view, as Alt+1), `s` message (typed below the list, sent as `helpers/send`), `a` answer its question, `c` cancel, `m` merge, `d` drop, `r` rename |
-| Workspaces | every helper workspace of the project, newest first: state, commits ahead and behind, changed files, its task | `w` watch (a helper at work), `m` merge, `u` resume with a new message, `r` rename, `d` drop, `g` look again |
-| Memory | the knowledge layers (the agent's notes, the workspace, the project, global, helpers' notes) with their facts; Enter lists a layer's facts, Enter on a fact shows it in full | `/` search (by words, meaning or file name), `f` forget, `e` change the one-line description, `x` mark a reminder done or open again, Esc back a step |
-| Tasks | the model's task list | Enter watches the helper working on that step |
-| Board | the team board, newest first | Enter reads an entry, `k` keeps it as a note in the project's memory |
-| Files | the files each question changed, newest first | Enter shows the file's diff (against the last commit, by git), `u` undo (`/undo`), `r` rewind (`/rewind`) |
+| Agents (Alt+2) | the session's helpers: state, what they do or ask, their task, changed files, time | Enter or `w` watch (the helper's view), `m` message (typed below the list, sent as `helpers/send`), `a` answer its question, `c` cancel, `M` merge, `d` drop, `r` rename |
+| Memory (Alt+3) | the knowledge layers (the agent's notes, the workspace, the project, global, helpers' notes) with their facts; Enter lists a layer's facts, Enter on a fact shows it in full | Enter read, Tab and Shift+Tab the next and the previous layer, `/` search (by words, meaning or file name), `e` change the one-line description, `x` forget, `t` mark a reminder done or open again, `g` look again, Esc back a step |
+| Workspaces (Alt+4) | every helper workspace of the project, newest first: state, commits ahead and behind, changed files, its task | Enter or `w` watch (a helper at work), `M` merge, `u` resume with a new message, `r` rename, `d` drop, `g` look again |
+| Tasks (Alt+5) | the model's task list | Enter or `w` watches the helper working on that step |
+| Board (Alt+6) | the team board, newest first | Enter reads an entry, `k` keeps it as a note in the project's memory, `g` look again |
+| Files (Alt+7) | the files each question changed, newest first | Enter shows the file's diff (against the last commit, by git), `u` undo (`/undo`), `r` rewind (`/rewind`), `g` look again |
 
 Merge and drop of a helper, watch, undo and rewind run the chat's own commands (`/merge NAME` and so on), so their questions and their output are in the conversation, as if you had typed them; while the model works they wait for its answer, except watch, which opens at once. The others ask chook's engine directly; what asks before it acts (forget, drop a workspace, merge a workspace, keep a board entry) asks in the line under the list: `y` or Enter for yes, `n` or Esc for no.
+
+### The full screen's keys
+
+These work everywhere in the full screen (except while you type a search):
+
+| Key | What it does |
+|---|---|
+| Alt+1 … Alt+7, F1 … F7 | Chat, Agents, Memory, Workspaces, Tasks, Board, Files |
+| Ctrl+PgUp, Ctrl+PgDn | the tab before, the tab after |
+| Alt+Left, Alt+Right | the same, in a tab or the side pane (in the chat they move the box's cursor by words) |
+| Esc | in a tab: back a step, then to the chat |
+| Alt+S | open or close the side pane |
+| Alt+W | into the side pane and back (Right from a tab's list goes there too) |
+| PgUp, Shift+PgUp, Ctrl+S | in the chat: scroll mode (see below) |
+| Ctrl+T, then a letter or 1 … 7 | a tab (`c a m w t b f`); `s` the side pane, `?` the hint bar |
+| Ctrl+Z | suspend |
+
+In the Chat tab the input box keeps the keys: typing, editing, history and Tab completion work as inline, also while chook works. The full screen takes only the keys above; Alt+8, Alt+9 and Alt+0 stay the chat's (watch helper 8 or 9, back to the main agent). Helpers are watched from the Agents tab (Alt+2, then Enter), from the chat's helper panel (Alt+Down or Ctrl+Down, then Enter or the helper's number), or with `/watch NAME`.
+
+**Inside tmux and zellij.** tmux passes all of these keys on (Alt+digit, F1 to F7, Ctrl+PgUp and Ctrl+PgDn, Alt+S, Alt+W; tested). zellij takes some keys for itself in its default setup (going by its default key bindings; not tested here): Alt+Left and Alt+Right (and Alt+Up and Alt+Down, which the chat's helper panel uses), Ctrl+T (zellij's tab mode) and Ctrl+S (its scroll mode). There, use Alt+1 … Alt+7 or F1 … F7 and Ctrl+PgUp/Ctrl+PgDn for the tabs, PgUp or Shift+PgUp to scroll, and Ctrl+Down and Ctrl+Up for the helper panel; or lock zellij (Ctrl+G) while you work in chook. On macOS, Terminal and iTerm2 need the Option key set to send Meta (Esc+) for the Alt keys; F1 … F7 work without (with the fn key on a laptop keyboard).
 
 ## Scrolling, searching and copying
 
 | Key or mouse | What it does |
 |---|---|
 | wheel | scrolls the conversation by 3 lines (over a tab's list: moves the selection) |
-| PgUp, Shift+PgUp, Ctrl+S | scroll mode (PgUp scrolls a page up at once) |
+| PgUp, Shift+PgUp, Ctrl+S | scroll mode (PgUp scrolls a page up at once); the tab bar says how far back you are |
 | any key while scrolled back | goes to the chat, and the pane follows the end again |
 | `↓ new output` | the end of the conversation; it shows while output came below what you look at |
 
@@ -152,7 +184,7 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
 | **Alt+Down**, Ctrl+Down | into the helper panel, then down a row |
 | **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
-| **Alt+1** … **Alt+9** | watch helper 1 to 9 |
+| **Alt+1** … **Alt+9** | watch helper 1 to 9 (in the full screen, Alt+1 … Alt+7 pick its tabs; there the Agents tab, Alt+2, watches helpers) |
 | **Alt+0** | back to the main agent |
 | Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent; while chook works, in the empty box: the last queued message back, or (nothing queued) stop the answer |
 | Up in the empty box while chook works | the last queued message back into the box |
@@ -258,7 +290,7 @@ A site no rule names asks first, with the address and the site: `y` once, `s` fo
 
 ## Watching a helper
 
-Alt+1 (or Enter on its row, or `/watch login`) opens a helper's *view*. It takes over the window like a full-screen program does (the terminal's alternate screen) and shows:
+Alt+1 (or Enter on its row, or `/watch login`; in the full screen Enter on it in the Agents tab) opens a helper's *view*. It takes over the window like a full-screen program does (the terminal's alternate screen) and shows:
 
 - a first line with the helper's name, workspace and model,
 - everything the helper did so far: its task, its answers, the files it read and changed, each of its turns with tokens, cost and time,
@@ -274,7 +306,7 @@ In a helper's view these commands work: `/main`, `/watch NAME`, `/helpers`, `/an
 
 ## Helpers that ask
 
-A helper works with `--yes`, so it asks only where an `ask` rule in your settings says so (for example `ask = ["edit:Cargo.toml"]`, see [permissions.md](permissions.md)). Such a question now comes to you: its row in the panel shows `◆ asks: apply? edit_file Cargo.toml`, and the status line `login asks · Alt+1`.
+A helper works with `--yes`, so it asks only where an `ask` rule in your settings says so (for example `ask = ["edit:Cargo.toml"]`, see [permissions.md](permissions.md)). Such a question now comes to you: its row in the panel shows `◆ asks: apply? edit_file Cargo.toml`, and the status line `login asks · Alt+1` (in the full screen `login asks · Agents tab, Alt+2`).
 
 - While you are at the box (in the main conversation or in any helper's view), chook asks right away, in the usual way, with the helper's name in front of the change: `● login · edit_file Cargo.toml`, the diff, and `apply? [y/s/p/n/d/q]`.
 - While the main agent works, the question waits until you open the helper's view (Alt+1), or until the answer is complete.
@@ -451,7 +483,8 @@ For people working on chook: `crates/chook/src/fullscreen/` (the full screen) an
 - What the user types goes to the chat byte for byte (in the terminal's own encoding, the kitty keyboard protocol included), except the full screen's own keys and the mouse over its parts (`keys.rs`). Mouse reports in the pane's footer go on to the chat when it asked for them (the chat asks while its box is up, for clicks into the box).
 - `ui.rs` makes each frame as a grid of cells (`grid.rs`: a character, its width and its style as data) from the emulated screen and the full screen's parts; only the cells that changed since the last frame are written, inside a synchronized update, at most 60 frames a second. A resize, the side pane and the hint bar change the pane's size: the pseudo terminal gets the new size and the chat redraws.
 - The panels (`panels.rs`) ask the chat's engine over a socket (`link.rs`, descriptor 3 in the chat, JSON-RPC one message per line) with the methods the desktop app uses with `chook serve` (`status`, `helpers/list`, `memory/*`, `workspaces/*`, `board/*`, `session/checkpoints`), answered by `serve`'s own dispatch. Four methods are the host's: `host/command` runs a line in the chat when its box is next up (a click on "merge" runs `/merge NAME`), `host/type` puts text into the box, `host/exclusive` gives the terminal to the editor or a shell and takes it back, and `host/picker` says that a list takes PgUp and PgDn.
-- Ctrl+Z, a panic and the end undo everything on the real terminal: raw mode, the alternate screen, the mouse and paste modes, and the keyboard flags the chat pushed; on `fg` they are set again and the whole frame is drawn.
+- Ctrl+Z, a panic and the end undo everything on the real terminal: raw mode, the alternate screen, the mouse and paste modes, and the keyboard flags the chat pushed; on `fg` they are set again and the whole frame is drawn. The same happens when the chat itself is killed: the host notices that it ended.
+- Keys: `ui.rs` turns the full screen's own keys into effects (the tabs, the side pane and its focus, scroll mode); a tab's keys are `panels.rs`'s, whose buttons (key, word, action) feed both the hint bar and, when it has no room, the row under the list. With the kitty keyboard protocol, Shift with a letter arrives as the letter and a Shift flag; it is taken as the capital (`M`), as without the protocol.
 
 ### The inline look
 
@@ -461,3 +494,4 @@ For people working on chook: `crates/chook/src/fullscreen/` (the full screen) an
 - A helper's view is the alternate screen (`ESC [?1049h`) with a footer of its own. Leaving it (`ESC [?1049l`) brings back the main screen as the terminal kept it; chook then puts the cursor back where the main output ended and sets the scroll region again, because terminals differ in whether they restore the cursor themselves. While the view is open, the main conversation's spinners are paused (they keep ticking without drawing) and its events wait in their queue.
 - While the main agent works and there are helpers, the terminal's line buffering is off (echo stays off and Ctrl+C still stops the answer), so the panel keys arrive at once; other keys typed meanwhile are kept and land in the box afterwards, as before.
 - A terminal resize redraws the footer at once, also while chook prints and in a helper's view.
+- The launcher keeps the terminal's settings from its start and puts them back whenever the chat ends; when a signal ended the chat (killed, so it could not clean up itself), it also switches off bracketed paste, the mouse reports and the keyboard protocol, resets the scroll region and shows the cursor. Only in the foreground: a launcher in the background leaves the terminal alone.
