@@ -708,7 +708,7 @@ pub fn tilde(path: &Path) -> String {
 fn tilde_in(path: &Path, home: Option<&Path>) -> String {
   // A home folder of `/` would turn every path into `~/...`.
   let home = home.filter(|h| h.parent().is_some());
-  match home.and_then(|h| path.strip_prefix(h).ok()) {
+  match home.and_then(|h| crate::paths::below(path, h)) {
     Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
     Some(rest) => {
       format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
@@ -2184,6 +2184,50 @@ mod tests {
       "/srv/x"
     );
     assert_eq!(tilde_in(Path::new("/srv/x"), None), "/srv/x");
+  }
+
+  /// On GitHub's Windows runner `TEMP` is `C:\Users\RUNNER~1\...`: a
+  /// home folder given in one form holds the paths given in the other,
+  /// files that do not exist yet included.
+  #[cfg(windows)]
+  #[test]
+  fn tilde_knows_the_home_folder_by_its_abbreviated_name_too() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let made = tmp.path().join("a home with a long name");
+    std::fs::create_dir_all(made.join("projects")).unwrap();
+    let long = crate::paths::canonical(&made).unwrap();
+    let wide: Vec<u16> =
+      long.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input; the buffer holds `buf.len()` units.
+    let n = unsafe {
+      windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+        wide.as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+      )
+    };
+    assert!(n != 0 && (n as usize) < buf.len());
+    let short =
+      PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+    if short == long {
+      eprintln!("no abbreviated names on this volume: nothing to check");
+      return;
+    }
+    let file = Path::new("projects").join("CHOOK.md");
+    assert_eq!(
+      tilde_in(&short.join(&file), Some(&long)),
+      r"~\projects\CHOOK.md"
+    );
+    assert_eq!(
+      tilde_in(&long.join(&file), Some(&short)),
+      r"~\projects\CHOOK.md"
+    );
+    assert_eq!(tilde_in(&short, Some(&long)), "~");
+    // Windows ignores case in names.
+    let upper = PathBuf::from(long.to_string_lossy().to_uppercase());
+    assert_eq!(tilde_in(&upper.join("x"), Some(&long)), r"~\x");
   }
 
   fn err(text: &str) -> String {

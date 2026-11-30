@@ -215,6 +215,14 @@ impl Sandbox {
     self.dir.join("config.toml")
   }
 
+  /// The config file as chook names it: on Windows with abbreviated
+  /// parts spelled out (`TEMP` may be `C:\Users\RUNNER~1\...`).
+  fn shown_config(&self) -> String {
+    chook_core::paths::long(&self.config())
+      .display()
+      .to_string()
+  }
+
   fn write_config(&self, text: &str) {
     std::fs::write(self.config(), text).unwrap();
   }
@@ -603,10 +611,10 @@ fn providers_marks_the_choice_and_why() {
   );
   assert!(text.contains("* work is used (default in the config file)"));
   assert!(text.contains(&mock.url));
-  assert!(text.contains(&sb.config().display().to_string()));
+  assert!(text.contains(&sb.shown_config()), "{text}");
   // The width chook chose, not that of the test's temporary folder: a
   // path is printed whole, however long it is.
-  let sandbox = sb.dir.display().to_string();
+  let sandbox = chook_core::paths::long(&sb.dir).display().to_string();
   for line in text.lines() {
     let line = line.replace(&sandbox, "/tmp/sb");
     assert!(line.chars().count() <= 80, "too wide: {line:?}");
@@ -656,7 +664,7 @@ fn config_errors_point_at_file_line_and_section() {
   let out = sb.run(&["--providers"], &[]);
   assert!(!out.status.success());
   let err = stderr(&out);
-  assert!(err.contains(&sb.config().display().to_string()), "{err}");
+  assert!(err.contains(&sb.shown_config()), "{err}");
   assert!(
     err.contains("line 3, in [providers.work]: unknown field `modle`"),
     "{err}"
@@ -1194,7 +1202,7 @@ fn deny_rule_blocks_a_read_even_in_yolo() {
   assert_eq!(line["outcome"], "denied");
   assert_eq!(line["decision"], "deny");
   assert_eq!(line["rule"], "deny read:private");
-  assert_eq!(line["source"], format!("user {}:2", sb.config().display()));
+  assert_eq!(line["source"], format!("user {}:2", sb.shown_config()));
   // Listing and searching keep it hidden too.
   let mock = MockServer::scripted(vec![
     tool_call_reply(

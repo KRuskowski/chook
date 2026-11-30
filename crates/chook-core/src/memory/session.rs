@@ -657,7 +657,7 @@ fn shown_path(path: &Path, trust: Trust, root: &Path) -> String {
     return rel.display().to_string();
   }
   if let Some(home) = crate::paths::home_dir()
-    && let Ok(rel) = path.strip_prefix(&home)
+    && let Some(rel) = crate::paths::below(path, &home)
   {
     return format!("~/{}", rel.display());
   }
