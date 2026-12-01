@@ -407,3 +407,38 @@ fn anthropic_request_with_attachments() {
   assert_eq!(results[0]["content"][1]["type"], "image");
   assert_eq!(results[1]["content"], "# Readme");
 }
+
+#[test]
+fn office_files_are_attached_as_their_text() {
+  let a = from_bytes("report.docx", &crate::office::fixtures::docx()).unwrap();
+  let Content::Text {
+    ref text,
+    truncated,
+  } = a.content
+  else {
+    panic!("not text: {a:?}")
+  };
+  assert!(!truncated);
+  assert!(
+    text.starts_with("[report.docx: a Word document (.docx), converted"),
+    "{text}"
+  );
+  assert!(text.contains("# Introduction"), "{text}");
+  assert_eq!(a.kind(), chook_protocol::AttachmentKind::Text);
+  assert_eq!(
+    a.note.as_deref(),
+    Some("converted from a Word document (.docx) to text")
+  );
+  // The model sees the text in the file's name.
+  assert!(
+    a.as_text()
+      .starts_with("<file name=\"report.docx\">\n[report")
+  );
+  // A password: said plainly.
+  let enc = crate::office::fixtures::cfb_of(&[
+    ("EncryptionInfo", vec![4, 0, 4, 0]),
+    ("EncryptedPackage", vec![0; 64]),
+  ]);
+  let e = from_bytes("secret.docx", &enc).unwrap_err().to_string();
+  assert!(e.contains("protected with a password"), "{e}");
+}

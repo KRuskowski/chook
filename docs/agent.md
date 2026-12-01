@@ -39,7 +39,7 @@ The model gets these file tools, all working inside the folder (the *root*):
 | Tool | What it does | Permission class |
 |------|--------------|------------------|
 | `list_files` | List files and folders, optionally recursive or filtered by a glob. Honors `.gitignore`; skips `.git`, `target`, `node_modules`. | `read` |
-| `read_file` | Read a text file (up to 256 KiB per call, or a range of lines). An image (PNG, JPEG, WebP, GIF) comes back as an image the model looks at, a PDF as its text; other binary files are refused. | `read` |
+| `read_file` | Read a text file (up to 256 KiB per call, or a range of lines). An image (PNG, JPEG, WebP, GIF) comes back as an image the model looks at, a PDF as its text, an Office document (Word, Excel, PowerPoint, OpenDocument) converted to Markdown as last saved, with a first line that says so; for a spreadsheet `sheet` and `range` (`Sales!A1:F200`) read cells, and a large one comes back as its sheets first (see [documents.md](documents.md#office-documents)); other binary files are refused. | `read` |
 | `search` | Search file contents with a regular expression. | `read` |
 | `write_file` | Create a file or replace its whole content. Missing folders are created. | `write` |
 | `edit_file` | Replace one exact piece of text in a file; with `replace_all`, every occurrence of it (a rename throughout the file). | `edit` |
@@ -111,6 +111,7 @@ You can give the model files along with a question, and it can look at the pictu
 |------|---------------------|
 | Images: PNG, JPEG, WebP, GIF | The picture, turned upright, scaled down to at most 1568 pixels on its long edge and about 1.2 megapixels, as PNG (drawings, screenshots) or JPEG (photos). Of an animated GIF the first frame. |
 | Text files (UTF-8): code, logs, CSV, Markdown | The text with the file's name, up to about 20,000 tokens (some 80 KB). A longer one is indexed: the model gets an outline and searches it (see [Large documents](#large-documents)). |
+| Office documents | Word, Excel and PowerPoint files and their OpenDocument counterparts are converted to text (Markdown, with headings, tables, the cells' references, notes and comments) and then go as text files do: small ones whole, large ones indexed. See [documents.md](documents.md#office-documents). |
 | PDFs | For Claude (`protocol = "anthropic"`), the PDF itself, up to 100 pages: Claude reads the pages, pictures and tables included. For the other providers, its text only, up to about 20,000 tokens, with a note that the layout and pictures are lost. A longer one is indexed. |
 | Anything else | Refused, with a message saying what can be attached. |
 
@@ -306,7 +307,7 @@ Messages that helpers get from their orchestrator take the same way: a running h
 | `--no-lockdown` | Skip the Landlock lock (path checks, modes and rules still apply). |
 | `--workspaces` | List the workspaces of helper agents and exit (see [subagents.md](subagents.md)). |
 | `--no-memory` | No memory and no instruction files for this run (see [memory.md](memory.md)). |
-| `-a FILE`, `--attach FILE` | Attach a file to the question (repeatable): an image, a PDF or a text file. |
+| `-a FILE`, `--attach FILE` | Attach a file to the question (repeatable): an image, a PDF, a text file or an Office document. |
 | `--agent` | Accepted for compatibility; the tools are on by default. (`-a` attached nothing before and meant this; it now attaches a file.) |
 
 With `--chat`, the options that need the tools are refused.

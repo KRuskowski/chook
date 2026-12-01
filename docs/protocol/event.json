@@ -762,6 +762,21 @@
           "const": "text",
           "description": "Cut by paragraph.",
           "type": "string"
+        },
+        {
+          "const": "word",
+          "description": "A Word or OpenDocument text, converted to text: cut by heading.",
+          "type": "string"
+        },
+        {
+          "const": "spreadsheet",
+          "description": "A workbook (Excel, OpenDocument), converted: cut by sheet and\nblock of rows, read by cell range.",
+          "type": "string"
+        },
+        {
+          "const": "presentation",
+          "description": "A presentation (PowerPoint, OpenDocument), converted: cut by\nslide.",
+          "type": "string"
         }
       ]
     },

@@ -42,6 +42,7 @@ pub mod login;
 pub mod mcp;
 pub mod memory;
 pub mod models;
+pub mod office;
 pub mod paths;
 pub mod permissions;
 pub mod presets;

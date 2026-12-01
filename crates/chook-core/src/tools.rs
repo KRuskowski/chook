@@ -400,7 +400,12 @@ pub fn definitions(access: Access) -> Value {
       "Read a file from the project folder. Text comes back as text, at \
        most 256 KiB; use start_line and end_line to read large files in \
        parts. Images (PNG, JPEG, WebP, GIF) come back as an image you can \
-       look at, PDFs as their text. Other binary files are refused.",
+       look at, PDFs as their text. Office documents (Word, Excel, \
+       PowerPoint, OpenDocument: .docx, .xlsx, .xls, .pptx, .odt, .ods, \
+       .odp) come back converted to Markdown, as last saved; for a \
+       spreadsheet give sheet and range to read cells (a large one \
+       comes back as an outline of its sheets first). Other binary files \
+       are refused.",
       json!({
         "path": {
           "type": "string",
@@ -415,6 +420,16 @@ pub fn definitions(access: Access) -> Value {
           "type": "integer",
           "minimum": 1,
           "description": "Last line to return (inclusive)."
+        },
+        "sheet": {
+          "type": "string",
+          "description": "Spreadsheets only: the sheet to read."
+        },
+        "range": {
+          "type": "string",
+          "description": "Spreadsheets only: cells to read, e.g. \
+                          `Sales!A1:F200`, `A1:F200` (with sheet), `A:C` \
+                          or `5:10`."
         }
       }),
       &["path"],
@@ -620,6 +635,12 @@ struct ReadArgs {
   path: String,
   start_line: Option<u64>,
   end_line: Option<u64>,
+  /// A spreadsheet's sheet.
+  #[serde(default)]
+  sheet: Option<String>,
+  /// A spreadsheet's cell range (`Sales!A1:F200`).
+  #[serde(default)]
+  range: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -853,6 +874,11 @@ fn walk_from(
     }
     let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
     let name = entry.file_name().to_string_lossy();
+    // The lock files Office keeps beside an open document are not
+    // documents.
+    if !is_dir && crate::office::is_lock_file(&name) {
+      return false;
+    }
     !(is_dir && SKIP_DIRS.contains(&name.as_ref()))
   });
   let mut entries = Vec::new();
@@ -978,6 +1004,9 @@ fn list_files(
 
 /// Opens a file for reading without following a link in the last path
 /// component, and without blocking on a FIFO swapped in after the checks.
+/// On Windows it lets others go on reading, writing and deleting the
+/// file, so a document open in Word or Excel (which keep it open for
+/// writing) can be read, as last saved, without disturbing them.
 pub(crate) fn open_for_read(path: &Path) -> io::Result<File> {
   let mut options = OpenOptions::new();
   options.read(true);
@@ -985,6 +1014,14 @@ pub(crate) fn open_for_read(path: &Path) -> io::Result<File> {
   {
     use std::os::unix::fs::OpenOptionsExt;
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+      FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
   }
   let file = options.open(path)?;
   if !file.metadata()?.is_file() {
@@ -1048,7 +1085,15 @@ fn read_file(
     crate::attach::Sniffed::Pdf => {
       return read_pdf(&rel, reader, start, args.end_line);
     }
+    _ if crate::office::maybe(head) => {
+      return read_office(&rel, reader, &args);
+    }
     _ => {}
+  }
+  if args.range.is_some() || args.sheet.is_some() {
+    return Err(ToolError::new(format!(
+      "range and sheet are for spreadsheets; `{rel}` is not one."
+    )));
   }
   if looks_binary(head) {
     return Err(ToolError::new(format!(
@@ -1172,6 +1217,105 @@ fn read_image(
   );
   sb.stash_attachment(a);
   Ok((rel.to_string(), text))
+}
+
+/// Converted text of a spreadsheet larger than this comes back as an
+/// outline when no lines or range are asked for (about 12,000 tokens).
+const SHEET_OUTLINE_BYTES: usize = 48 * 1024;
+
+/// `read_file` of what may be an Office document (a ZIP or an OLE file):
+/// its text converted to Markdown, by lines like a text file; a range
+/// of a spreadsheet; a large spreadsheet's outline. Anything else is a
+/// binary file.
+fn read_office(
+  rel: &str,
+  reader: impl Read,
+  args: &ReadArgs,
+) -> Result<(String, String), ToolError> {
+  let bytes = read_all(rel, reader)?;
+  if crate::office::detect(rel, &bytes).is_none() {
+    return Err(ToolError::new(format!(
+      "`{rel}` looks like a binary file; read_file returns text, images \
+       (PNG, JPEG, WebP, GIF), the text of PDFs and Office documents."
+    )));
+  }
+  let c = crate::office::convert(rel, &bytes)
+    .map_err(|e| ToolError::new(format!("{e:#}")))?;
+  let banner = c.banner(rel);
+  let spreadsheet = c.format.kind() == crate::office::Kind::Spreadsheet;
+  if args.range.is_some() || args.sheet.is_some() {
+    if !spreadsheet {
+      return Err(ToolError::new(format!(
+        "range and sheet are for spreadsheets; `{rel}` is {}.",
+        c.format.label()
+      )));
+    }
+    let table = crate::office::sheet::read_range(
+      &c.text,
+      args.sheet.as_deref(),
+      args.range.as_deref(),
+      READ_LIMIT,
+    )
+    .map_err(|e| ToolError::new(format!("{e:#}")))?;
+    return Ok((rel.to_string(), format!("{banner}\n{table}\n")));
+  }
+  let start = args.start_line.unwrap_or(1);
+  if spreadsheet
+    && args.start_line.is_none()
+    && args.end_line.is_none()
+    && c.text.len() > SHEET_OUTLINE_BYTES
+  {
+    let sheets: Vec<String> =
+      c.sheets.iter().map(|s| format!("- {}", s.line())).collect();
+    let first = c
+      .sheets
+      .iter()
+      .find(|s| s.range.is_some() && !s.chart)
+      .map(|s| crate::office::sheet::sheet_ref(&s.name))
+      .unwrap_or_else(|| "Sheet1".into());
+    let lines = c.text.lines().count();
+    let text = format!(
+      "{banner}\n[It is large (about {} tokens as text, {lines} lines), so \
+       here are its sheets; read cells with range (e.g. \
+       range=\"{first}!A1:F100\") or the text with start_line and \
+       end_line.]\nSheets:\n{}\n",
+      c.text.len().div_ceil(4),
+      sheets.join("\n")
+    );
+    return Ok((rel.to_string(), text));
+  }
+  let lines: Vec<&str> = c.text.lines().collect();
+  let total = lines.len() as u64;
+  if start > total.max(1) {
+    return Err(ToolError::new(format!(
+      "start_line {start} is past the end of the text of `{rel}`, which \
+       has {total} lines."
+    )));
+  }
+  let last = args.end_line.unwrap_or(total).min(total);
+  let mut out = format!("{banner}\n");
+  if start > 1 || last < total {
+    out.push_str(&format!("[lines {start}-{last} of {total} of the text]\n"));
+  }
+  let mut shown = start.saturating_sub(1);
+  for line in lines
+    .iter()
+    .take(last as usize)
+    .skip(start.saturating_sub(1) as usize)
+  {
+    if out.len() + line.len() + 1 > READ_LIMIT {
+      out.push_str(&format!(
+        "[Truncated: read_file returns at most 256 KiB at a time. Continue \
+         with start_line={}.]",
+        shown + 1
+      ));
+      return Ok((rel.to_string(), out));
+    }
+    out.push_str(line);
+    out.push('\n');
+    shown += 1;
+  }
+  Ok((rel.to_string(), out))
 }
 
 /// `read_file` of a PDF: its text, by lines like a text file.

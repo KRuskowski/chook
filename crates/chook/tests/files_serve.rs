@@ -577,3 +577,67 @@ fn deny_rules_secrets_and_the_outside_are_obeyed_but_not_the_mode() {
   );
   assert_eq!(saved["saved"], true, "{saved}");
 }
+
+/// A small Word document, made here: one heading, one paragraph.
+fn docx() -> Vec<u8> {
+  use std::io::Write;
+  let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+  let opts = zip::write::SimpleFileOptions::default();
+  let w_ns = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/\
+              2006/main\"";
+  let parts = [
+    (
+      "_rels/.rels",
+      "<Relationships><Relationship Id=\"r1\" Type=\"http://x/\
+       officeDocument\" Target=\"word/document.xml\"/></Relationships>"
+        .to_string(),
+    ),
+    (
+      "word/document.xml",
+      format!(
+        "<w:document {w_ns}><w:body><w:p><w:pPr><w:outlineLvl w:val=\"0\"/>\
+         </w:pPr><w:r><w:t>Minutes</w:t></w:r></w:p><w:p><w:r><w:t>We \
+         agreed on the plan.</w:t></w:r></w:p></w:body></w:document>"
+      ),
+    ),
+  ];
+  for (name, text) in parts {
+    w.start_file(name, opts).unwrap();
+    w.write_all(text.as_bytes()).unwrap();
+  }
+  w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn an_office_document_opens_converted_and_read_only() {
+  let home = tempfile::tempdir().unwrap();
+  let project = project(home.path());
+  let bytes = docx();
+  std::fs::write(project.join("minutes.docx"), &bytes).unwrap();
+  let (url, _seen) = provider(|_| text("Hi."));
+  let mut server = Server::start(home.path(), &project, &url, &[]);
+
+  let read = server.ok("files/read", json!({"path": "minutes.docx"}));
+  fits("file-text.json", &read);
+  let t = read["text"].as_str().unwrap();
+  assert!(t.contains("# Minutes\n\nWe agreed on the plan."), "{t}");
+  assert!(
+    t.starts_with("[minutes.docx: a Word document (.docx)"),
+    "{t}"
+  );
+  assert_eq!(read["editable"], false);
+  let not = read["not_editable"].as_str().unwrap();
+  assert!(
+    not.starts_with("converted from .docx — edit the original in Word"),
+    "{not}"
+  );
+  // A save would put text over the document: refused.
+  let why = error(
+    &mut server,
+    "files/write",
+    json!({"path": "minutes.docx", "text": "# Mine\n",
+           "revision": read["revision"]}),
+  );
+  assert!(why.contains("edit the original in Word"), "{why}");
+  assert_eq!(std::fs::read(project.join("minutes.docx")).unwrap(), bytes);
+}

@@ -192,7 +192,9 @@ fn chip(app: &App, i: usize, d: &Draft, model: &str) -> Widget {
     }
     None => {
       let icon = match d.kind {
-        attach::Kind::Pdf { .. } => Icon::FileText,
+        attach::Kind::Pdf { .. } | attach::Kind::Office { .. } => {
+          Icon::FileText
+        }
         _ => Icon::File,
       };
       children.push(ui::icon(icon, 18.0, c.text_secondary));

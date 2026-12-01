@@ -52,6 +52,14 @@ pub enum Format {
   Code,
   #[default]
   Text,
+  /// A Word or OpenDocument text, converted to Markdown
+  /// ([`crate::office`]): cut by heading like Markdown.
+  Word,
+  /// A workbook, converted: cut by sheet and block of rows (each block
+  /// its own heading, `Sales!A1:F40`).
+  Spreadsheet,
+  /// A presentation, converted: cut by slide.
+  Presentation,
 }
 
 impl Format {
@@ -65,6 +73,13 @@ impl Format {
       .unwrap_or_default();
     if matches!(ext.as_str(), "md" | "markdown" | "mdx" | "mkd") {
       return Format::Markdown;
+    }
+    if let Some(f) = crate::office::Format::of_name(name) {
+      return match f.kind() {
+        crate::office::Kind::Word => Format::Word,
+        crate::office::Kind::Spreadsheet => Format::Spreadsheet,
+        crate::office::Kind::Presentation => Format::Presentation,
+      };
     }
     if CODE_EXTENSIONS.contains(&ext.as_str()) {
       return Format::Code;
@@ -82,6 +97,9 @@ impl Format {
       Format::Markdown => "Markdown",
       Format::Code => "code",
       Format::Text => "text",
+      Format::Word => "Word document",
+      Format::Spreadsheet => "spreadsheet",
+      Format::Presentation => "presentation",
     }
   }
 }
@@ -136,7 +154,10 @@ pub type Bookmark = (u8, String, u32);
 pub fn cut_text(format: Format, text: &str) -> Cut {
   let lines: Vec<&str> = text.lines().collect();
   let (units, headings) = match format {
-    Format::Markdown => markdown_units(&lines),
+    Format::Markdown
+    | Format::Word
+    | Format::Spreadsheet
+    | Format::Presentation => markdown_units(&lines),
     Format::Code => code_units(&lines),
     Format::Text | Format::Pdf => text_units(&lines),
   };

@@ -380,6 +380,33 @@ fn a_file_the_rules_keep_from_changing_opens_read_only() {
 }
 
 #[test]
+fn an_office_document_opens_as_its_converted_text_read_only() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  let key = app.open_in_editor(EditorDoc::file("docs/minutes.docx"));
+  let id = id_of(&app.outbox(), "files/read");
+  let text =
+    "[minutes.docx: a Word document (.docx), converted]\n\n# Minutes\n";
+  answer(
+    &mut app,
+    id,
+    json!({"path": "docs/minutes.docx", "text": text, "revision": "r1",
+           "size": 9000, "crlf": false, "editable": false,
+           "not_editable": "converted from .docx — edit the original in \
+                            Word; this shows the file as last saved"}),
+  );
+  assert_eq!(tab(&app).key, key);
+  let why = tab(&app).read_only.clone().expect("read-only");
+  assert!(why.starts_with("converted from .docx"), "{why}");
+  // Its text is Markdown: coloured so, with the preview.
+  assert!(tab(&app).markdown());
+  typed(&mut app, "x", &mut clip);
+  assert_eq!(tab(&app).text, text, "nothing typed in");
+  app.input(&ctrl("s"), &mut clip);
+  assert!(app.outbox().is_empty(), "no save asked for");
+}
+
+#[test]
 fn notes_and_instructions_save_where_they_belong() {
   let mut app = ready();
   let mut clip = MemoryClipboard::new();

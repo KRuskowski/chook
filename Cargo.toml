@@ -71,6 +71,16 @@ libc = "0.2.191"
 # Attachments: the text of PDFs for providers without PDF input. Pure
 # Rust (lopdf).
 pdf-extract = "0.12.1"
+# Office documents (chook-core/src/office): Excel (.xlsx, .xlsm, .xlsb,
+# .xls) and LibreOffice Calc (.ods) workbooks read by calamine; Word,
+# PowerPoint and LibreOffice text and slides read from their ZIP and XML
+# with zip and quick-xml (the versions calamine uses); cfb opens the
+# older binary files to tell password-protected and pre-2007 ones. All
+# pure Rust.
+calamine = "0.39.0"
+zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
+quick-xml = "0.42.0"
+cfb = "0.16.0"
 # Asks the session bus whether a Secret Service is running, without
 # starting one (see keystore.rs). Same libdbus as keyring's.
 dbus = { version = "0.9.12", features = ["vendored"] }

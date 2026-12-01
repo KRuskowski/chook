@@ -270,6 +270,19 @@ pub fn is_markdown(path: &str) -> bool {
   [".md", ".markdown", ".mdx", ".mkd"]
     .iter()
     .any(|e| lower.ends_with(e))
+    || is_office(path)
+}
+
+/// An Office document, which chook opens as its text converted to
+/// Markdown (read-only).
+pub fn is_office(path: &str) -> bool {
+  let lower = path.to_ascii_lowercase();
+  [
+    ".docx", ".docm", ".dotx", ".odt", ".xlsx", ".xlsm", ".xlsb", ".xls",
+    ".ods", ".pptx", ".pptm", ".odp",
+  ]
+  .iter()
+  .any(|e| lower.ends_with(e))
 }
 
 /// The name of the file's language for the status bar: `Rust`,

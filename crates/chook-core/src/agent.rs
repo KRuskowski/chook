@@ -4449,6 +4449,26 @@ pub fn result_summary(tool: &str, result: &str) -> Option<String> {
           .unwrap_or("");
         return Some(format!("image {size}").trim_end().to_string());
       }
+      // [report.docx: a Word document (.docx), converted to text ...
+      if let Some(what) = office_kind(first) {
+        let second = result.lines().nth(1).unwrap_or("");
+        if second.starts_with("[It is large") {
+          let n = result.lines().filter(|l| l.starts_with("- ")).count();
+          return Some(format!("{what}, {}", plural(n, "sheet", "sheets")));
+        }
+        if let Some((_, rows)) = second.split_once(": rows ") {
+          let rows = rows.split(',').next().unwrap_or("");
+          return Some(format!("{what}, rows {rows}"));
+        }
+        if let Some(range) = second
+          .strip_prefix("[lines ")
+          .and_then(|l| l.split(" of ").next())
+        {
+          return Some(format!("{what} as text, lines {range}"));
+        }
+        let n = result.lines().skip(1).count();
+        return Some(format!("{what} as text, {}", plural(n, "line", "lines")));
+      }
       if let Some(rest) = first.split_once(": the text of a PDF of ") {
         let pages = rest.1.split(',').next().unwrap_or("");
         return Some(format!("text of a PDF, {pages}"));
@@ -4490,6 +4510,20 @@ pub fn result_summary(tool: &str, result: &str) -> Option<String> {
     }
     _ => (!first.is_empty()).then(|| clip(first, 120)),
   }
+}
+
+/// `Word document` of the first line of an Office document `read_file`
+/// converted (`[report.docx: a Word document (.docx), converted ...`).
+fn office_kind(first: &str) -> Option<String> {
+  if !first.contains("), converted to text by chook.") {
+    return None;
+  }
+  let (_, rest) = first.split_once(": ")?;
+  let rest = rest
+    .strip_prefix("a ")
+    .or_else(|| rest.strip_prefix("an "))?;
+  let (what, _) = rest.split_once(" (.")?;
+  Some(what.trim_end_matches(" with macros (not run)").to_string())
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

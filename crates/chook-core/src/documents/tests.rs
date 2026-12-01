@@ -1213,3 +1213,94 @@ fn documents_stored_before_still_work() {
   let found = docs.search("automobile", None, 1).unwrap();
   assert!(found.meaning && found.hits[0].passage.text.contains("car needs"));
 }
+
+#[test]
+fn a_large_workbook_is_indexed_by_sheet_and_read_by_range() {
+  let data = data_dir();
+  let docs = Documents::open(data.path(), None);
+  let a = from_bytes("orders.xlsx", &crate::office::fixtures::xlsx_large(4000))
+    .unwrap();
+  assert_eq!(plan(&a, true), Plan::Index);
+  let indexed = docs.index("c1", &a, &|_, _, _| {}).unwrap();
+  let Content::Document {
+    format,
+    ref outline,
+    ..
+  } = indexed.content
+  else {
+    panic!("{indexed:?}")
+  };
+  assert_eq!(format, chook_protocol::DocumentFormat::Spreadsheet);
+  // The outline names the sheets with their ranges and header rows.
+  assert!(outline.starts_with("spreadsheet, "), "{outline}");
+  assert!(
+    outline.contains("Sheet \"Sales\" (A1:C4000; header row 1: Region,"),
+    "{outline}"
+  );
+  // Search finds a cell by its value, in its block of rows.
+  let found = docs.search("39990", None, 3).unwrap();
+  let top = &found.hits[0];
+  assert!(top.passage.text.contains("| 3999 | South | 39990 |"));
+  assert!(top.passage.heading[0].starts_with("Sheet \"Sales\""));
+  assert!(top.passage.heading[1].starts_with("Sales!A"));
+  // A range, through the tool.
+  let text = tools::call(
+    &docs,
+    "read_document",
+    r#"{"document": "orders.xlsx", "range": "Sales!B2000:C2001"}"#,
+  );
+  assert!(
+    text.contains("Sales!B2000:C2001: rows 2000-2001, columns B-C"),
+    "{text}"
+  );
+  assert!(
+    text.contains("| 2001 | 20010 | =B2001*2 → 40020 |"),
+    "{text}"
+  );
+  assert!(!text.contains("North"), "{text}");
+  assert_eq!(
+    tools::title("read_document", r#"{"document": "o", "range": "A1:B2"}"#),
+    "read_document o A1:B2"
+  );
+  // A section is a sheet or a block.
+  let text = tools::call(
+    &docs,
+    "read_document",
+    r#"{"document": "orders.xlsx", "section": "Sales!A1:"}"#,
+  );
+  assert!(text.contains("| 2 | North | 20 |"), "{text}");
+}
+
+#[test]
+fn a_large_word_document_is_indexed_by_heading() {
+  let data = data_dir();
+  let docs = Documents::open(data.path(), None);
+  let mut body = String::new();
+  for (i, topic) in ["Engines", "Brakes", "Tyres"].iter().enumerate() {
+    body.push_str(&format!(
+      "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>{topic}\
+       </w:t></w:r></w:p>"
+    ));
+    for p in 0..400 {
+      body.push_str(&format!(
+        "<w:p><w:r><w:t>Paragraph {p} of section {i}: the {} need care \
+         every {p} km, checked by the crew.</w:t></w:r></w:p>",
+        topic.to_lowercase()
+      ));
+    }
+  }
+  let a = from_bytes(
+    "manual.docx",
+    &crate::office::fixtures::docx_with_body(&body),
+  )
+  .unwrap();
+  assert_eq!(plan(&a, true), Plan::Index);
+  let indexed = docs.index("c1", &a, &|_, _, _| {}).unwrap();
+  let Content::Document { ref outline, .. } = indexed.content else {
+    panic!()
+  };
+  assert!(outline.starts_with("Word document, "), "{outline}");
+  assert!(outline.contains("- Brakes (line"), "{outline}");
+  let found = docs.search("brakes care", None, 3).unwrap();
+  assert_eq!(found.hits[0].passage.heading, ["Brakes"]);
+}

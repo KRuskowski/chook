@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+chook can now read Word, Excel and PowerPoint files.
+
+- **Office documents are read as text.** Word documents (.docx, also .docm), Excel workbooks (.xlsx, .xlsm, .xls) and PowerPoint presentations (.pptx), as well as LibreOffice's files (.odt, .ods, .odp), can be attached to a question in the terminal and the desktop app, and the assistant can read them in your project folder. Before, they were refused as files chook cannot read.
+- Word documents keep their structure: headings, lists, tables, footnotes, comments (with who wrote them and what they are about), links, and the header and footer. If a document has tracked changes, the assistant reads it with the changes accepted and is told that there are changes not yet accepted.
+- Spreadsheets come with every value's cell (for example B7), the column headings, formulas next to their results (=SUM(B2:B9) → 3400), dates as dates, percentages and amounts as the cells show them, merged cells, and hidden sheets marked. For a large workbook the assistant first sees its sheets and then reads just the cells it needs (for example Sales!A1:F200) instead of everything.
+- Presentations come slide by slide with titles, text, tables and the speaker notes.
+- Large Office files are indexed like large PDFs: the assistant searches them and reads the parts it needs, by heading, by slide or by range of cells.
+- In the desktop app's editor, an Office file opens as its text, read-only, with a note to edit the original in Word, Excel or PowerPoint.
+- **Files that are open in Office can be read.** chook reads a document while it is open in Word or Excel without getting in the way. It sees the file as it was last saved: changes you have not saved yet are not visible to it, and it says so. The small lock files Office creates next to an open document (named like ~$report.docx) are no longer listed or searched.
+- Damaged or hostile files are handled safely: files that would unpack to huge sizes, oversized sheets and tricks hidden in the file's structure are stopped with a clear message. Password-protected files are not read; chook says so and asks for a copy without the password. Macros in Office files are never run.
+
 ## 0.2.3 — 2026-12-01
 
 You can now always see which version of chook you are using, and the desktop app has a quick way back to the conversation.

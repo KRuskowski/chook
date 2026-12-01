@@ -4290,6 +4290,14 @@ pub enum DocumentFormat {
   Code,
   /// Cut by paragraph.
   Text,
+  /// A Word or OpenDocument text, converted to text: cut by heading.
+  Word,
+  /// A workbook (Excel, OpenDocument), converted: cut by sheet and
+  /// block of rows, read by cell range.
+  Spreadsheet,
+  /// A presentation (PowerPoint, OpenDocument), converted: cut by
+  /// slide.
+  Presentation,
 }
 
 /// An indexed document.

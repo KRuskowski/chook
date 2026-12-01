@@ -43,6 +43,7 @@ minisign.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 
 # Restricts its own process with Landlock, so it runs without the test
 # harness as a single-threaded binary.

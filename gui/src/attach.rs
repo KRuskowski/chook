@@ -34,6 +34,12 @@ pub enum Kind {
   Pdf {
     pages: u32,
   },
+  /// An Office document (`Word document`, `Excel workbook`), which
+  /// chook converts to text: told by its name and its container (a ZIP,
+  /// an OLE file), as the app does not read it.
+  Office {
+    what: &'static str,
+  },
 }
 
 /// A file waiting for the next message.
@@ -53,6 +59,33 @@ fn is_image(b: &[u8]) -> bool {
     || b.starts_with(b"GIF87a")
     || b.starts_with(b"GIF89a")
     || (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP")
+}
+
+/// What an Office document called `name` is, by its extension, when its
+/// bytes are a ZIP or an OLE compound file.
+fn office(name: &str, b: &[u8]) -> Option<&'static str> {
+  let container = b.starts_with(b"PK\x03\x04")
+    || b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+  if !container {
+    return None;
+  }
+  let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+  Some(match ext.as_str() {
+    "docx" | "docm" | "dotx" | "dotm" => "Word document",
+    "xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb" | "xls" | "xlt" => {
+      "Excel workbook"
+    }
+    "pptx" | "pptm" | "potx" | "ppsx" | "ppsm" => "PowerPoint presentation",
+    "odt" | "ott" => "OpenDocument text",
+    "ods" | "ots" => "OpenDocument spreadsheet",
+    "odp" | "otp" => "OpenDocument presentation",
+    _ => return None,
+  })
+}
+
+/// Office's lock file beside an open document (`~$budget.xlsx`).
+fn is_lock_file(name: &str) -> bool {
+  name.starts_with("~$") || (name.starts_with(".~lock.") && name.ends_with('#'))
 }
 
 fn is_pdf(b: &[u8]) -> bool {
@@ -110,7 +143,15 @@ pub fn draft(name: &str, bytes: Vec<u8>) -> Result<Draft, String> {
       attach::size_label(attach::MAX_FILE_BYTES as u64)
     ));
   }
-  let kind = if is_image(&bytes) {
+  if is_lock_file(&name) {
+    return Err(format!(
+      "{name} is the lock file Office keeps while a document is open, not \
+       a document; attach the document itself"
+    ));
+  }
+  let kind = if let Some(what) = office(&name, &bytes) {
+    Kind::Office { what }
+  } else if is_image(&bytes) {
     let img = image::load_from_memory(&bytes)
       .map_err(|e| format!("cannot read the image {name}: {e}"))?;
     Kind::Image {
@@ -130,8 +171,9 @@ pub fn draft(name: &str, bytes: Vec<u8>) -> Result<Draft, String> {
       },
       _ => {
         return Err(format!(
-          "{name} cannot be attached: images (PNG, JPEG, WebP, GIF), PDFs \
-           and text files can"
+          "{name} cannot be attached: images (PNG, JPEG, WebP, GIF), PDFs, \
+           text files and Office documents (Word, Excel, PowerPoint, \
+           OpenDocument) can"
         ));
       }
     }
@@ -219,6 +261,22 @@ impl Draft {
         // Text of a page: about 500 tokens.
         attach::pdf_tokens(model, pages, "") + pages as u64 * 500
       }
+      Kind::Office { .. } => {
+        (self.office_text_bytes().min(200 * 1024)).div_ceil(4) + 60
+      }
+    }
+  }
+
+  /// About how many bytes of text an Office document converts to, by
+  /// its size (an estimate: the file is compressed XML, pictures
+  /// included): a workbook grows, a presentation is mostly pictures.
+  fn office_text_bytes(&self) -> u64 {
+    let size = self.bytes.len() as u64;
+    match self.kind {
+      Kind::Office { what } if what.ends_with("workbook") => size * 2,
+      Kind::Office { what } if what.ends_with("spreadsheet") => size * 2,
+      Kind::Office { what } if what.ends_with("presentation") => size / 20,
+      _ => size / 2,
     }
   }
 
@@ -244,6 +302,7 @@ impl Draft {
         pages as u64 * 2000,
         model.to_lowercase().contains("claude"),
       ),
+      Kind::Office { .. } => attach::indexes_text(self.office_text_bytes()),
     }
   }
 
@@ -254,6 +313,7 @@ impl Draft {
       Kind::Image { width, height } => format!("{width}×{height}"),
       Kind::Text { lines, .. } => format!("{lines} line{}", s(lines as u64)),
       Kind::Pdf { pages } => format!("PDF, {pages} page{}", s(pages as u64)),
+      Kind::Office { what } => what.to_string(),
     }
   }
 
@@ -448,6 +508,42 @@ mod tests {
     let input = text.input();
     assert_eq!(input.name.as_deref(), Some("notes.md"));
     assert_eq!(draft_of_input(&input).unwrap().bytes, b"a\nb\n");
+  }
+
+  #[test]
+  fn office_documents_can_be_attached() {
+    // The engine converts them; the app tells them by their name and
+    // container (a ZIP, an OLE file).
+    let zip = b"PK\x03\x04\x14\x00\x00\x00 the rest of a workbook".to_vec();
+    let d = draft("C:\\Users\\me\\budget.xlsx", zip.clone()).unwrap();
+    assert_eq!(d.name, "budget.xlsx");
+    assert_eq!(
+      d.kind,
+      Kind::Office {
+        what: "Excel workbook"
+      }
+    );
+    assert_eq!(d.what(), "Excel workbook");
+    assert!(d.tokens("claude-opus-5-5", None) > 0);
+    let ole = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 old".to_vec();
+    let d = draft("old.xls", ole).unwrap();
+    assert_eq!(
+      d.kind,
+      Kind::Office {
+        what: "Excel workbook"
+      }
+    );
+    let d = draft("notes.odt", zip.clone()).unwrap();
+    assert_eq!(d.what(), "OpenDocument text");
+    let d = draft("deck.pptx", zip.clone()).unwrap();
+    assert_eq!(d.what(), "PowerPoint presentation");
+    // A ZIP that is not named as an Office document is not one.
+    let e = draft("bundle.zip", zip).unwrap_err();
+    assert!(e.contains("cannot be attached"), "{e}");
+    assert!(e.contains("Office documents"), "{e}");
+    // Office keeps a lock file beside an open document: not a document.
+    let e = draft("~$budget.xlsx", b"owner".to_vec()).unwrap_err();
+    assert!(e.contains("lock file"), "{e}");
   }
 
   #[test]

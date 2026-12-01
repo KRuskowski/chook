@@ -1693,3 +1693,122 @@ fn a_full_checkpoint_store_says_so_and_the_change_still_happens() {
   rec.end_turn();
   assert_eq!(rec.plan(0).unrecorded, ["big.txt"]);
 }
+
+#[test]
+fn office_documents_come_back_converted() {
+  let f = fixture(Access::ReadOnly);
+  fs::write(f.root.join("report.docx"), crate::office::fixtures::docx())
+    .unwrap();
+  let out = read(&f.sb, "report.docx").unwrap();
+  assert!(
+    out.starts_with(
+      "[report.docx: a Word document (.docx), converted to text by chook."
+    ),
+    "{out}"
+  );
+  assert!(out.contains("as last saved"), "{out}");
+  assert!(out.contains("tracked changes"), "{out}");
+  assert!(out.contains("\n# Introduction\n"), "{out}");
+  assert!(out.contains("| North | 2,500 |"), "{out}");
+  assert_eq!(
+    crate::agent::result_summary("read_file", &out).as_deref(),
+    Some("Word document as text, 36 lines")
+  );
+  // Lines of the converted text.
+  let part = run(
+    &f.sb,
+    "read_file",
+    json!({"path": "report.docx", "start_line": 3, "end_line": 4}),
+  )
+  .unwrap();
+  assert!(part.contains("[lines 3-4 of 36 of the text]"), "{part}");
+  assert!(part.contains("# Quarterly Report"), "{part}");
+}
+
+#[test]
+fn spreadsheets_by_range_and_large_ones_as_an_outline() {
+  let f = fixture(Access::ReadOnly);
+  fs::write(f.root.join("sales.xlsx"), crate::office::fixtures::xlsx())
+    .unwrap();
+  let out = read(&f.sb, "sales.xlsx").unwrap();
+  assert!(out.contains("an Excel workbook (.xlsx)"), "{out}");
+  assert!(out.contains("=SUM(B2:C2) → 300.5"), "{out}");
+  let range = run(
+    &f.sb,
+    "read_file",
+    json!({"path": "sales.xlsx", "range": "Sales!A3:D3"}),
+  )
+  .unwrap();
+  assert!(range.contains("| 3 | South | 50 | 25 |"), "{range}");
+  assert!(!range.contains("North"), "{range}");
+  // A range of a Word document makes no sense.
+  fs::write(f.root.join("r.docx"), crate::office::fixtures::docx()).unwrap();
+  let err = run(&f.sb, "read_file", json!({"path": "r.docx", "range": "A1"}))
+    .unwrap_err();
+  assert!(err.contains("spreadsheets"), "{err}");
+  // A large workbook: its sheets and how to read a range, not 4,000
+  // rows.
+  fs::write(
+    f.root.join("orders.xlsx"),
+    crate::office::fixtures::xlsx_large(4000),
+  )
+  .unwrap();
+  let out = read(&f.sb, "orders.xlsx").unwrap();
+  assert!(out.len() < 20_000, "{}", out.len());
+  assert!(
+    out.contains("\"Sales\": A1:C4000, 4000 rows × 3 columns, header row 1"),
+    "{out}"
+  );
+  assert!(out.contains("range"), "{out}");
+  assert!(!out.contains("| 3999 |"), "{out}");
+  let range = run(
+    &f.sb,
+    "read_file",
+    json!({"path": "orders.xlsx", "sheet": "Sales", "range": "A3999:C4000"}),
+  )
+  .unwrap();
+  assert!(range.contains("| 3999 | South | 39990 |"), "{range}");
+}
+
+#[test]
+fn office_lock_files_are_not_listed_or_searched() {
+  let f = fixture(Access::ReadOnly);
+  fs::write(f.root.join("plan.docx"), crate::office::fixtures::docx()).unwrap();
+  fs::write(f.root.join("~$plan.docx"), b"Someone      lock").unwrap();
+  fs::write(f.root.join(".~lock.plan.odt#"), b"lock owner").unwrap();
+  let out = run(&f.sb, "list_files", json!({})).unwrap();
+  assert!(out.contains("plan.docx"), "{out}");
+  assert!(!out.contains("~$"), "{out}");
+  assert!(!out.contains(".~lock"), "{out}");
+  let out = run(&f.sb, "search", json!({"pattern": "lock"})).unwrap();
+  assert!(!out.contains("~$"), "{out}");
+}
+
+#[test]
+fn other_zips_are_still_binary() {
+  let f = fixture(Access::ReadOnly);
+  let zip = crate::office::fixtures::zip_of(&[("a.txt", "hello")]);
+  fs::write(f.root.join("bundle.zip"), zip).unwrap();
+  let err = read(&f.sb, "bundle.zip").unwrap_err();
+  assert!(err.contains("binary"), "{err}");
+}
+
+/// A file Office has open (read and write, others may only read) can
+/// still be read: chook opens it sharing reading, writing and deleting.
+#[cfg(windows)]
+#[test]
+fn a_document_open_in_office_can_be_read() {
+  use std::os::windows::fs::OpenOptionsExt;
+  let f = fixture(Access::ReadOnly);
+  let path = f.root.join("open.xlsx");
+  fs::write(&path, crate::office::fixtures::xlsx()).unwrap();
+  // FILE_SHARE_READ only, as Excel holds a workbook it has open.
+  let _held = fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .share_mode(0x1)
+    .open(&path)
+    .unwrap();
+  let out = read(&f.sb, "open.xlsx").unwrap();
+  assert!(out.contains("| 2 | North |"), "{out}");
+}

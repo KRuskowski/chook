@@ -1,6 +1,10 @@
 //! Files the user opens and saves in a client's editor (the desktop
 //! app's editor): `files/read` and `files/write`.
 //!
+//! An Office document (Word, Excel, PowerPoint, OpenDocument) opens as
+//! its text converted to Markdown, read-only: the note says to edit the
+//! original in its program ([`crate::office`]).
+//!
 //! They go through the sandbox the model's file tools use, so a path
 //! leads where the tools' would (the project's folders, the extra
 //! folders of `[sandbox]`), files that look like secrets and chook's own
@@ -99,6 +103,22 @@ pub fn read(agent: &Agent, path: &str) -> Result<p::FileText> {
   }
   let bytes = std::fs::read(&target.abs)
     .map_err(|e| anyhow!("cannot read `{}`: {e}", located.shown))?;
+  // An Office document: its text, to read, not to save.
+  if crate::office::maybe(&bytes)
+    && let Some(format) = crate::office::detect(&located.shown, &bytes)
+  {
+    let name = crate::attach::clean_name(&located.shown);
+    let c = crate::office::convert(&name, &bytes)?;
+    return Ok(p::FileText {
+      path: located.shown,
+      text: c.with_banner(&name),
+      revision: revision(&bytes),
+      size: bytes.len() as u64,
+      crlf: false,
+      editable: false,
+      not_editable: Some(crate::office::edit_note(format)),
+    });
+  }
   let text =
     text_of(&bytes).map_err(|e| anyhow!("`{}`: {e}", located.shown))?;
   let not_editable = not_editable(agent, &located.shown);
@@ -151,6 +171,18 @@ pub fn write(
     ),
     None => None,
   };
+  // An Office document is shown converted; its text is not the file.
+  if let Some(b) = now.as_deref()
+    && crate::office::maybe(b)
+    && let Some(format) = crate::office::detect(&shown, b)
+  {
+    bail!(
+      "not saved: `{shown}` is {} that chook shows converted to text; \
+       edit the original in {}",
+      format.label(),
+      format.app()
+    );
+  }
   let now_rev = revision(now.as_deref().unwrap_or_default());
   if now_rev != params.revision {
     let current = now.as_deref().map(|b| {

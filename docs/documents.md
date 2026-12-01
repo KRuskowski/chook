@@ -1,6 +1,6 @@
 # Large documents
 
-A small file you attach goes to the model whole: a text file of up to about 20,000 tokens (some 80 KB), and for Claude a PDF of up to 100 pages as the PDF itself, pictures and tables included (see [agent.md](agent.md#images-pdfs-and-files)). A larger text file or PDF is too much to send with every question, and used to be cut off. chook now **indexes** it instead: it cuts the text into passages, keeps them on your computer, and gives the model an outline of the document and two tools to search it and read the parts it needs.
+A small file you attach goes to the model whole: a text file of up to about 20,000 tokens (some 80 KB), and for Claude a PDF of up to 100 pages as the PDF itself, pictures and tables included (see [agent.md](agent.md#images-pdfs-and-files)). Word, Excel and PowerPoint files (and their OpenDocument counterparts) are converted to text first, see [Office documents](#office-documents). A larger text file or PDF is too much to send with every question, and used to be cut off. chook now **indexes** it instead: it cuts the text into passages, keeps them on your computer, and gives the model an outline of the document and two tools to search it and read the parts it needs.
 
 ```
  ● indexed NIST.SP.800-53r5.pdf
@@ -28,7 +28,7 @@ And two tools:
 | Tool | What it does |
 |------|--------------|
 | `search_document` | Finds the passages that best match a question or some words, in one document or all of them. Each comes with its place (file, page or lines, section, passage number), a score, and why it was found: the words it shares with the question, or that it is similar in meaning. |
-| `read_document` | Reads a page, a section (by heading) or a passage (by number), with the passages around it, up to about 3,000 tokens at a time. |
+| `read_document` | Reads a page, a section (by heading) or a passage (by number), with the passages around it, up to about 3,000 tokens at a time; in a spreadsheet, cells by sheet and range (`Sales!A1:F200`). |
 
 They are offered only while there are documents to search.
 
@@ -42,8 +42,31 @@ The passages follow the document's structure, so that a passage is about one thi
 | Markdown | heading, then paragraph; a code block stays whole | its heading path (`Install › Linux`) and lines |
 | Code | top-level item (a function, a class, with the comments above it); long ones in windows of lines | the item and its lines |
 | Other text | paragraph; lines that look like headings start a section | its section and lines |
+| Word, OpenDocument text | heading (the document's Heading styles), then paragraph; a table stays whole as long as it fits | its heading path and lines |
+| Excel, OpenDocument spreadsheet | sheet, then block of rows (`Sales!A41:F80`, about one passage each, the column labels repeated) | its sheet and cell range |
+| PowerPoint, OpenDocument presentation | slide | its slide (`Slide 4: Pricing`) |
 
 A passage is about 500 to 1,000 tokens. Where one ends in the middle of a section, the next repeats its last short paragraph, so a sentence at the border is found whole; passages never overlap across a heading or a page. Short pages share a passage, which marks where each page starts (`[p. 12]`), so the model can still cite the page. Running headers and footers of a PDF (the same line at the top or bottom of most pages) and page numbers are left out. The same file is always cut the same way, and a file attached again is not indexed a second time.
+
+## Office documents
+
+Word, Excel and PowerPoint files, and the OpenDocument files of LibreOffice, are read as text: chook converts them to Markdown on your computer, keeping their structure. This works everywhere a file can go: a file you attach (in the terminal and the desktop app), a file the model reads with `read_file`, a large file indexed as a document, and a file you open in the desktop app's editor.
+
+| Format | Files | What the model gets |
+|--------|-------|---------------------|
+| Word | `.docx`, `.docm`, `.dotx`, `.odt` | Headings (from the Heading styles) as `#` headings, lists, tables as tables, footnotes and endnotes (`[^1]`, listed at the end), comments (marked `[comment 1]` in the text, listed at the end with their author, date and the text they are on), links with their address, text boxes, headers and footers once at the top. Tracked changes are shown accepted (inserted text in, deleted text out), and the first line says that there are some and how many. |
+| Excel | `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | Every sheet as a table with the row numbers and column letters, so each value has its cell reference; the header row named when there is one (`B: Q1`); values as last saved, formulas next to their value (`=SUM(B2:B9) → 3400`); dates as dates (`2024-03-15`), percentages, decimals, thousands and currencies as the cell's format shows them; merged cells marked; hidden sheets included and marked; chart sheets listed. Only rows and columns with values are written. |
+| PowerPoint | `.pptx`, `.pptm`, `.odp` | Each slide with its title, its text (bullet points by level), tables and pictures' descriptions, then its speaker notes; hidden slides marked. |
+
+A converted file starts with a line saying what it was, for example `[budget.xlsx: an Excel workbook (.xlsx), converted to text by chook. This is the file as last saved: changes not yet saved in Excel are not in it. ...]`.
+
+**Large spreadsheets.** A workbook too large to send whole is indexed like any large document: its outline lists the sheets with their used range and header row, and every block of rows is a passage, so search finds the rows with a value and the model reads cells with `read_document` by sheet and range (`{"document": "orders.xlsx", "range": "Sales!A1:F200"}`), instead of going through everything. `read_file` on a large workbook in the project folder answers with the sheets first; the model then reads `range="Sales!A1:F200"` (or `sheet` and a range) or lines of the text. A range comes back as a table with the row numbers and column labels, and says where to go on when it was cut. At most 1,000,000 cells are read from a workbook; a larger one is read up to there and says so.
+
+**Documents open in Office.** A document that is open in Word, Excel or PowerPoint can be read at the same time: chook opens it so that it does not get in the way of the program (on Windows it lets others go on reading, writing and deleting the file) and does not talk to the running program. It reads the file as it was last saved: changes not saved yet are not in it, and the first line of the text says so. Save in Office to let chook see them. The lock files Office keeps beside an open document (`~$budget.xlsx`, LibreOffice's `.~lock.budget.ods#`) are not documents: `list_files` and `search` leave them out, and the desktop app does not attach them.
+
+**Safety.** Office files are ZIP archives of XML (or, for `.xls`, an older binary format), and a file someone sent you could be made to harm the program that opens it. chook unpacks them within limits (how many parts, how much one part and all of them may unpack to), counting the bytes as they come out, so a "zip bomb" that unpacks to gigabytes stops at the limit with a message; reads the XML without its document type declaration (no external files or addresses are loaded, no entities expanded); refuses XML nested too deeply; and checks a sheet's size before reading it whole. Macros are never run: a `.docm` or `.xlsm` is read like any other file. A password-protected file is not read; chook says so and asks you to save a copy without the password. Old binary Word and PowerPoint files (`.doc`, `.ppt`) are not read either: save them as `.docx` or `.pptx`.
+
+The conversion is in `chook_core::office`; Excel and Calc files are read with [calamine](https://crates.io/crates/calamine), the others from their XML with [quick-xml](https://crates.io/crates/quick-xml) and [zip](https://crates.io/crates/zip). Its tests make their own small Office files (`crates/chook-core/src/office/fixtures.rs`).
 
 ## Finding passages
 

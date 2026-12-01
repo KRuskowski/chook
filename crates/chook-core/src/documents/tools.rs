@@ -54,7 +54,7 @@ pub fn definitions() -> Vec<Value> {
         "name": READ,
         "description": "Read part of a document: a page, a section (by \
           heading) or a passage (by number), with neighbouring passages \
-          for context.",
+          for context; or cells of a spreadsheet by sheet and range.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -70,6 +70,15 @@ pub fn definitions() -> Vec<Value> {
             "chunk": {
               "type": "integer",
               "description": "A passage number from search_document."
+            },
+            "sheet": {
+              "type": "string",
+              "description": "Spreadsheets: the sheet to read."
+            },
+            "range": {
+              "type": "string",
+              "description": "Spreadsheets: the cells, e.g. \
+                `Sales!A1:F200`, `A1:F200` with sheet, `A:C` or `5:10`."
             },
             "around": {
               "type": "integer",
@@ -104,6 +113,10 @@ struct ReadArgs {
   chunk: Option<u32>,
   #[serde(default)]
   around: Option<u32>,
+  #[serde(default)]
+  sheet: Option<String>,
+  #[serde(default)]
+  range: Option<String>,
 }
 
 /// Runs a document tool; the text for the model (`Error: ...` when it
@@ -125,6 +138,13 @@ pub fn call(docs: &Documents, name: &str, arguments: &str) -> String {
     READ => serde_json::from_str::<ReadArgs>(args)
       .map_err(|e| anyhow::anyhow!("invalid arguments for {READ}: {e}"))
       .and_then(|a| {
+        if a.range.is_some() || a.sheet.is_some() {
+          return docs.read_range(
+            &a.document,
+            a.sheet.as_deref(),
+            a.range.as_deref(),
+          );
+        }
         let (at, default_around) = match (a.chunk, a.page, &a.section) {
           (Some(n), _, _) => (At::Chunk(n), 1),
           (None, Some(p), _) => (At::Page(p), 0),
@@ -253,7 +273,11 @@ pub fn title(name: &str, arguments: &str) -> String {
     }
     READ => {
       let doc = s("document").unwrap_or_default();
-      let at = if let Some(n) = v.get("chunk").and_then(Value::as_u64) {
+      let at = if let Some(r) = s("range") {
+        format!(" {r}")
+      } else if let Some(sheet) = s("sheet") {
+        format!(" sheet {sheet}")
+      } else if let Some(n) = v.get("chunk").and_then(Value::as_u64) {
         format!(" passage {n}")
       } else if let Some(p) = v.get("page").and_then(Value::as_u64) {
         format!(" p. {p}")

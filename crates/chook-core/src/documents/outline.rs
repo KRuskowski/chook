@@ -105,6 +105,8 @@ pub fn outline(f: &Facts) -> String {
   if !shown.is_empty() {
     let label = match f.format {
       Format::Code => "Items",
+      Format::Spreadsheet => "Sheets and blocks of rows",
+      Format::Presentation => "Slides",
       _ => "Contents",
     };
     out.push_str(&format!("{label}:\n"));

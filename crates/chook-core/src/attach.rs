@@ -16,6 +16,10 @@
 //! - **PDFs** keep the file (a document block for the Claude Messages
 //!   API) and its text (for the others, which then lose the layout and
 //!   the pictures).
+//! - **Office documents** (Word, Excel, PowerPoint, OpenDocument) are
+//!   converted to Markdown text ([`crate::office`]) and go on as text
+//!   files do, with a first line that says what they were and that the
+//!   text is the file as last saved.
 //! - A text or PDF too large to send whole becomes a **document**
 //!   ([`Content::Document`]) when the session can index it: the model
 //!   gets an outline and searches the text with tools (see
@@ -193,15 +197,52 @@ pub fn from_bytes(name: &str, bytes: &[u8]) -> Result<Attachment> {
       size_label(MAX_FILE_BYTES as u64)
     );
   }
+  if crate::office::maybe(bytes)
+    && crate::office::detect(&name, bytes).is_some()
+  {
+    return office(&name, bytes);
+  }
   match sniff(bytes) {
     Sniffed::Image(format) => image(&name, bytes, format),
     Sniffed::Pdf => pdf(&name, bytes),
     Sniffed::Text => Ok(text(&name, bytes)),
     Sniffed::Other => bail!(
       "`{name}` is not a file chook can attach: images (PNG, JPEG, WebP, \
-       GIF), PDFs and text files (UTF-8) can be attached"
+       GIF), PDFs, text files (UTF-8) and Office documents (Word, Excel, \
+       PowerPoint, OpenDocument) can be attached"
     ),
   }
+}
+
+/// An Office document as its text, with the line that says what it was
+/// ([`crate::office::Converted::banner`]); large ones are indexed like
+/// any large text.
+fn office(name: &str, bytes: &[u8]) -> Result<Attachment> {
+  let c = crate::office::convert(name, bytes)?;
+  let all = c.with_banner(name);
+  let (text, truncated) = cut(&all, TEXT_LIMIT);
+  let mut note = format!(
+    "converted from {} (.{}) to text",
+    c.format.label(),
+    c.format.ext()
+  );
+  if truncated {
+    note.push_str(&format!(
+      "; only the first {} of {} of text are sent",
+      size_label(text.len() as u64),
+      size_label(all.len() as u64)
+    ));
+  }
+  Ok(Attachment {
+    name: name.to_string(),
+    size: bytes.len() as u64,
+    content: Content::Text {
+      text: text.to_string(),
+      truncated,
+    },
+    note: Some(note),
+    full: Some(std::sync::Arc::new(Full::Text(all))),
+  })
 }
 
 /// The base name of a path or URL, without control characters, at most

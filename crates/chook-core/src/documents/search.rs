@@ -206,6 +206,36 @@ impl Documents {
     Ok(Found { hits, meaning })
   }
 
+  /// Cells of a spreadsheet `document`: a range of a sheet, read back
+  /// from its passages ([`crate::office::sheet::read_range`]), up to
+  /// [`READ_BYTES`]; the text for the model.
+  pub fn read_range(
+    &self,
+    document: &str,
+    sheet: Option<&str>,
+    range: Option<&str>,
+  ) -> Result<String> {
+    let Listed { dir, doc, .. } = self.find(document)?;
+    if doc.format != super::chunk::Format::Spreadsheet {
+      bail!(
+        "{} is not a spreadsheet; read it by page, section or passage",
+        doc.name
+      );
+    }
+    let open = store::open(&dir, false)?
+      .with_context(|| format!("{} is gone", doc.name))?;
+    let all = open.passages(&doc)?;
+    drop(open);
+    let text = all
+      .iter()
+      .map(|s| s.text.as_str())
+      .collect::<Vec<_>>()
+      .join("\n\n");
+    let table =
+      crate::office::sheet::read_range(&text, sheet, range, READ_BYTES)?;
+    Ok(format!("{}, {table}", doc.name))
+  }
+
   /// A passage, page or section of `document` with `around` neighbouring
   /// passages on each side (0 to 3), up to [`READ_BYTES`].
   pub fn read(&self, document: &str, at: At, around: u32) -> Result<Read> {
