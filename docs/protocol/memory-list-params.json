@@ -1,5 +1,40 @@
 {
   "$defs": {
+    "MemoryKind": {
+      "description": "What a fact is.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Who the user is: role, preferences, habits.",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "A correction or guidance from the user.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A decision or constraint not visible in the code.",
+          "type": "string"
+        },
+        {
+          "const": "reference",
+          "description": "Where something lives.",
+          "type": "string"
+        },
+        {
+          "const": "note",
+          "description": "Anything else.",
+          "type": "string"
+        },
+        {
+          "const": "reminder",
+          "description": "Something to do later; see [`MemoryFact::reminder`].",
+          "type": "string"
+        }
+      ]
+    },
     "MemoryRegionKind": {
       "description": "The knowledge layer a fact lives in, which decides who sees it.",
       "oneOf": [
@@ -24,13 +59,147 @@
           "type": "string"
         }
       ]
+    },
+    "MemoryReminderFilter": {
+      "description": "Which reminders `memory/list` keeps.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Reminders not done yet.",
+          "type": "string"
+        },
+        {
+          "const": "due",
+          "description": "Open reminders that come up now: their day has come, or they come\nup at the start of a session.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Reminders marked done.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemorySort": {
+      "description": "How `memory/list` orders the facts.",
+      "oneOf": [
+        {
+          "enum": [
+            "name",
+            "kind",
+            "importance",
+            "created"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "layer",
+          "description": "By layer (agent, workspace, projects, global, helpers' agents),\nthen name: the order without `sort`.",
+          "type": "string"
+        },
+        {
+          "const": "updated",
+          "description": "When it last changed.",
+          "type": "string"
+        },
+        {
+          "const": "used",
+          "description": "How often it was recalled or read.",
+          "type": "string"
+        },
+        {
+          "const": "links",
+          "description": "How many links it has.",
+          "type": "string"
+        },
+        {
+          "const": "rank",
+          "description": "How well it matches `query`, best first (the order with a query).",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "about": {
+      "description": "Only facts about this file, tool or topic (`topic:build`,\n`file:src/agent.rs`, as in [`MemoryFactDetails::about`]).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changed_days": {
+      "description": "Only facts changed in the last this many days.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "cursor": {
+      "description": "[`MemoryList::next_cursor`] of the page before: the next page.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "desc": {
+      "default": false,
+      "description": "Reverses the order.",
+      "type": "boolean"
+    },
+    "facets": {
+      "default": false,
+      "description": "Also count the facts by layer, kind, importance, reminders, age and\nwhat they are about ([`MemoryList::facets`]).",
+      "type": "boolean"
+    },
+    "kinds": {
+      "description": "Only facts of these kinds (empty: every kind).",
+      "items": {
+        "$ref": "#/$defs/MemoryKind"
+      },
+      "type": "array"
+    },
     "layer": {
       "default": null,
       "description": "Only this layer (its [`MemoryRegion::id`]).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "limit": {
+      "description": "Pages: at most this many facts (1 to 500) from `offset` (or from\n`cursor`), with [`MemoryList::total`]. Without it every fact comes\nat once, with the open reminders.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_importance": {
+      "description": "Only facts at least this important (0 to 3).",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "offset": {
+      "description": "Where the page starts in the ordered, filtered facts.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "query": {
+      "description": "Words, a question or a file: only the facts recall finds for it\n(words and meaning, the links of the best), ranked, each with why\nin [`MemoryList::found`]. Helpers' layers are not searched.",
       "type": [
         "string",
         "null"
@@ -47,6 +216,28 @@
       ],
       "default": null,
       "description": "Only this region."
+    },
+    "reminders": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryReminderFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only these reminders."
+    },
+    "sort": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemorySort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The order; default `layer`, or `rank` with a query."
     },
     "superseded": {
       "default": false,

@@ -710,30 +710,32 @@ fn the_conversation_stays_put_when_chook_stops_working() {
   assert_eq!(n(&mut app), idle);
 }
 
-/// The memory view with a note in the agent layer and two in the
-/// project, one of them an open reminder.
-fn memory_app() -> (App, MemoryClipboard) {
-  let mut app = ready();
-  let clip = MemoryClipboard::new();
-  app.click("memory");
-  let out = app.outbox();
-  assert_eq!(methods(&out), ["memory/list", "memory/layers"]);
-  let id = |m: &str| {
-    serde_json::to_value(&out.iter().find(|r| r.method == m).unwrap().id)
-      .unwrap()
-  };
-  let fact = |name: &str, layer: &str, region: &str| {
-    json!({"name": name, "kind": "note", "region": region,
-           "region_label": format!("{region} p"), "layer": layer,
-           "description": format!("about {name}"), "importance": 1,
-           "source": "main", "created": "2026-11-28T09:00:00Z",
-           "updated": "2026-11-28T09:00:00Z", "use_count": 0,
-           "superseded": false})
-  };
-  app.pump([line(json!({"jsonrpc": "2.0", "id": id("memory/list"),
-    "result": {
-      "facts": [fact("tabs", "a", "agent"), fact("short", "p", "project"),
-                fact("bench", "p", "project")],
+/// A note as `memory/list` lists it.
+fn mem_fact(name: &str, layer: &str, region: &str) -> Value {
+  json!({"name": name, "kind": "note", "region": region,
+         "region_label": format!("{region} p"), "layer": layer,
+         "description": format!("about {name}"), "importance": 1,
+         "source": "main", "created": "2026-11-28T09:00:00Z",
+         "updated": "2026-11-28T09:00:00Z", "use_count": 0,
+         "superseded": false, "links": 0})
+}
+
+/// Answers the app's `memory/list` requests from `all`, as the engine
+/// pages them; returns the other requests.
+fn mem_serve(app: &mut App, all: &[Value]) -> Vec<Request> {
+  let mut rest = Vec::new();
+  for r in app.outbox() {
+    if r.method != "memory/list" {
+      rest.push(r);
+      continue;
+    }
+    let offset = r.params["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = r.params["limit"].as_u64().unwrap_or(500) as usize;
+    let page: Vec<Value> =
+      all.iter().skip(offset).take(limit).cloned().collect();
+    let id = serde_json::to_value(&r.id).unwrap();
+    app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+      "facts": page, "total": all.len(), "offset": offset,
       "regions": [
         {"kind": "agent", "label": "agent main", "facts": 1,
          "writable": true, "id": "a"},
@@ -742,22 +744,56 @@ fn memory_app() -> (App, MemoryClipboard) {
         {"kind": "global", "label": "global", "facts": 0,
          "writable": true, "id": "g"}],
       "enabled": true}}))]);
+  }
+  rest
+}
+
+/// Three notes: `tabs` (agent), `short` and `bench` (project).
+fn three_notes() -> Vec<Value> {
+  vec![
+    mem_fact("tabs", "a", "agent"),
+    mem_fact("short", "p", "project"),
+    mem_fact("bench", "p", "project"),
+  ]
+}
+
+/// The memory view open on `all`.
+fn memory_app_with(all: &[Value]) -> (App, MemoryClipboard) {
+  let mut app = ready();
+  let clip = MemoryClipboard::new();
+  app.click("memory");
+  let rest = mem_serve(&mut app, all);
+  assert_eq!(methods(&rest), ["memory/layers"]);
+  app.frame(size(), 0.0);
+  mem_serve(&mut app, all);
   app.frame(size(), 0.0);
   (app, clip)
+}
+
+fn memory_app() -> (App, MemoryClipboard) {
+  memory_app_with(&three_notes())
 }
 
 #[test]
 fn the_memory_view_takes_the_conversations_place() {
   let (mut app, mut clip) = memory_app();
-  // No composer while it is open; the search box has the keys.
   assert!(app.model.memory().is_some());
+  // The search box has the keys; it searches once typing pauses.
   typed(&mut app, "tabs", &mut clip);
+  assert!(app.outbox().is_empty(), "not while typing");
+  assert!(app.next_poll().is_some(), "the window wakes for it");
+  app.frame(size(), 0.1);
+  assert!(app.outbox().is_empty());
+  app.frame(size(), 0.2);
   let out = app.outbox();
-  assert_eq!(methods(&out).last().unwrap(), "memory/recall");
-  assert_eq!(out.last().unwrap().params["query"], "tabs");
-  // Esc steps back: the search first, then the view.
+  assert_eq!(methods(&out), ["memory/list"]);
+  assert_eq!(out[0].params["query"], "tabs");
+  // Esc steps back: the search first (everything listed again), then
+  // the view.
   app.input(&key(Key::Escape), &mut clip);
   assert!(app.mem_search.is_empty());
+  let out = app.outbox();
+  assert!(out[0].params.get("query").is_none(), "{:?}", out[0].params);
   assert!(app.model.memory().is_some());
   app.input(&key(Key::Escape), &mut clip);
   assert!(app.model.memory().is_none());
@@ -769,50 +805,145 @@ fn the_memory_view_takes_the_conversations_place() {
   assert!(app.model.memory().is_some());
 }
 
+/// The rows of the memory list on show in the last layout.
+fn mem_visible(app: &mut App) -> std::ops::Range<usize> {
+  match find_list_mut(&mut app.ui, crate::view::memory::MEM_LIST_ID) {
+    Some(Widget::VirtualList { state, .. }) => state.visible_range(),
+    _ => 0..0,
+  }
+}
+
 #[test]
-fn memory_cards_click_tick_and_move_in_bulk() {
+fn the_memory_list_works_with_the_keyboard() {
+  let all: Vec<Value> = (0..300)
+    .map(|i| mem_fact(&format!("note-{i:03}"), "p", "project"))
+    .collect();
+  let (mut app, mut clip) = memory_app_with(&all);
+  // Down from the search box: the first note, selected and shown.
+  app.input(&key(Key::Down), &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/get"]);
+  assert_eq!(out[0].params["name"], "@p/note-000");
+  let v = |app: &App| app.model.memory().unwrap().clone();
+  assert_eq!(v(&app).cursor, Some(0));
+  app.input(&key(Key::Down), &mut clip);
+  app.input(&InputEvent::key(Key::Down, Modifiers::SHIFT), &mut clip);
+  app.input(&InputEvent::key(Key::Down, Modifiers::SHIFT), &mut clip);
+  assert_eq!(v(&app).selected.len(), 3);
+  assert_eq!(v(&app).cursor, Some(3));
+  // A page down moves by what fits, and the list follows the cursor.
+  app.frame(size(), 0.0);
+  app.input(&key(Key::PageDown), &mut clip);
+  let at = v(&app).cursor.unwrap();
+  assert!(at > 8, "a page moves far: {at}");
+  app.frame(size(), 0.0);
+  let shown = mem_visible(&mut app);
+  assert!(shown.contains(&at), "{at} not in {shown:?}");
+  // End: the last note, its page asked for, shown when it comes.
+  app.input(&key(Key::End), &mut clip);
+  app.frame(size(), 0.0);
+  mem_serve(&mut app, &all);
+  app.frame(size(), 0.0);
+  assert_eq!(v(&app).cursor, Some(299));
+  assert_eq!(v(&app).shown.as_deref(), Some("@p/note-299"));
+  let shown = mem_visible(&mut app);
+  assert!(shown.contains(&299), "{shown:?}");
+  // Home, then letters jump to a name.
+  app.input(&key(Key::Home), &mut clip);
+  assert_eq!(v(&app).cursor, Some(0));
+  typed(&mut app, "note-02", &mut clip);
+  assert_eq!(v(&app).cursor, Some(20));
+  // Ctrl+A selects every note; Esc drops the selection, then the note.
+  app.input(
+    &InputEvent::key(Key::Character("a".into()), Modifiers::CTRL),
+    &mut clip,
+  );
+  assert_eq!(v(&app).selected.len(), 300);
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(v(&app).selected.len() <= 1);
+  // Ctrl+F (or /) goes back to the search box.
+  app.input(
+    &InputEvent::key(Key::Character("f".into()), Modifiers::CTRL),
+    &mut clip,
+  );
+  assert!(app.focus_is(crate::view::memory::MEM_SEARCH_ID));
+}
+
+#[test]
+fn rows_are_selected_with_the_mouse_and_forgotten_after_one_question() {
   let (mut app, mut clip) = memory_app();
   // A press without a move is a click: the note in full.
-  let pos = center(&app, "memcard:@p/short");
+  let pos = center(&app, "memrow:1");
   app.pointer_down(pos, Modifiers::default(), 0, &mut clip);
   app.pointer_up(pos);
   let out = app.outbox();
   assert_eq!(methods(&out), ["memory/get"]);
-  assert_eq!(
-    app.model.memory().unwrap().selected.as_deref(),
-    Some("@p/short")
-  );
-  // Shift-click ticks a range in the order on show; Ctrl one.
+  let v = |app: &App| app.model.memory().unwrap().clone();
+  assert_eq!(v(&app).shown.as_deref(), Some("@p/short"));
+  // Ctrl adds one; Shift selects the range from the last click.
   app.frame(size(), 0.0);
-  app.pointer_down(
-    center(&app, "memcard:@a/tabs"),
-    Modifiers::CTRL,
-    0,
-    &mut clip,
-  );
-  app.pointer_up(center(&app, "memcard:@a/tabs"));
+  let p0 = center(&app, "memrow:0");
+  app.pointer_down(p0, Modifiers::CTRL, 0, &mut clip);
+  app.pointer_up(p0);
   app.frame(size(), 0.0);
-  app.pointer_down(
-    center(&app, "memcard:@p/bench"),
-    Modifiers::SHIFT,
-    0,
-    &mut clip,
-  );
-  app.pointer_up(center(&app, "memcard:@p/bench"));
-  assert_eq!(app.model.memory().unwrap().checked.len(), 3);
+  let p2 = center(&app, "memrow:2");
+  app.pointer_down(p2, Modifiers::SHIFT, 0, &mut clip);
+  app.pointer_up(p2);
+  assert_eq!(v(&app).selected.len(), 3);
+  // Del asks once for all of them; Enter says yes: one request.
   app.frame(size(), 0.0);
-  // The bulk bar moves them to global.
-  assert!(app.click("mem-move:g"));
+  app.input(&key(Key::Delete), &mut clip);
+  assert!(v(&app).confirm_forget);
+  assert!(app.outbox().is_empty());
+  app.frame(size(), 0.0);
+  assert!(find_action(&app.ui, "mem-forget-yes"), "the question shows");
+  app.input(&key(Key::Enter), &mut clip);
   let out = app.outbox();
-  assert_eq!(methods(&out), ["memory/move"]);
-  assert_eq!(out[0].params["layer"], "g");
-  assert_eq!(out[0].params["names"].as_array().unwrap().len(), 3);
+  assert_eq!(methods(&out), ["memory/forget_many"]);
+  assert_eq!(
+    out[0].params,
+    json!({"names": ["@a/tabs", "@p/bench", "@p/short"]})
+  );
+  assert!(!v(&app).confirm_forget);
+}
+
+/// Whether a button reports `action` in `w`.
+fn find_action(w: &Widget, action: &str) -> bool {
+  match w {
+    Widget::Button { action: a, .. } => a == action,
+    Widget::Container { children, .. } => {
+      children.iter().any(|c| find_action(c, action))
+    }
+    Widget::VirtualList { items, .. } => {
+      items.iter().any(|c| find_action(c, action))
+    }
+    _ => false,
+  }
 }
 
 #[test]
-fn a_dragged_card_lands_in_another_column_and_slides_in() {
+fn selected_rows_move_in_bulk_and_a_dragged_row_lands_on_a_layer() {
   let (mut app, mut clip) = memory_app();
-  let from = center(&app, "memcard:@a/tabs");
+  app.click("memrow:1");
+  app.frame(size(), 0.0);
+  let p2 = center(&app, "memrow:2");
+  app.pointer_down(p2, Modifiers::CTRL, 0, &mut clip);
+  app.pointer_up(p2);
+  app.outbox();
+  // Wider: both project notes to global.
+  assert!(app.click("mem-promote"));
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["memory/move"]);
+  assert_eq!(
+    out[0].params,
+    json!({"names": ["@p/bench", "@p/short"], "to": "global"})
+  );
+  // A row dragged onto a layer on the left (the note closed: a narrow
+  // window shows the layers beside the list only).
+  app.model.memory_unselect();
+  app.model.memory_show(None);
+  app.frame(size(), 0.0);
+  let from = center(&app, "memrow:0");
   let to = center(&app, "memcol:p");
   app.pointer_move(from);
   app.pointer_down(from, Modifiers::default(), 0, &mut clip);
@@ -824,29 +955,41 @@ fn a_dragged_card_lands_in_another_column_and_slides_in() {
   let d = app.mem_drag().unwrap();
   assert_eq!((d.from.as_str(), d.over.as_deref()), ("a", Some("p")));
   assert!(app.overlay.is_some(), "the ghost follows the pointer");
-  // Dropped back on its own column: nothing moves.
-  let own = center(&app, "memcol:a");
-  app.pointer_move(own);
-  app.pointer_up(own);
-  assert!(app.outbox().is_empty());
-  // Onto the project's column: it moves there.
-  app.frame(size(), 0.0);
-  app.pointer_move(from);
-  app.pointer_down(from, Modifiers::default(), 0, &mut clip);
-  app.pointer_move(to);
   app.pointer_up(to);
   let out = app.outbox();
   assert_eq!(methods(&out), ["memory/move"]);
   assert_eq!(out[0].params, json!({"names": ["@a/tabs"], "layer": "p"}));
-  let id = serde_json::to_value(&out[0].id).unwrap();
-  let moved = json!({"name": "tabs", "kind": "note", "region": "project",
-    "region_label": "project p", "layer": "p", "description": "d",
-    "importance": 1, "source": "main", "created": "2026-11-28T09:00:00Z",
-    "updated": "2026-11-28T09:00:00Z", "use_count": 0, "superseded": false});
-  app.pump([line(json!({"jsonrpc": "2.0", "id": id,
-    "result": {"done": [moved], "failed": []}}))]);
+  // Dropped on its own layer: nothing moves.
   app.frame(size(), 0.0);
-  assert!(app.mem_arriving("@p/tabs"), "it slides into its new column");
+  let own = center(&app, "memcol:a");
+  app.pointer_down(from, Modifiers::default(), 0, &mut clip);
+  app.pointer_move(own);
+  app.pointer_up(own);
+  assert!(app.outbox().is_empty());
+}
+
+#[test]
+fn filters_and_columns_ask_for_a_new_list() {
+  let (mut app, _clip) = memory_app();
+  app.outbox();
+  assert!(app.click("memfilter:layer:p"));
+  assert!(app.click("memfilter:kind:reminder"));
+  assert!(app.click("memfilter:rem:due"));
+  assert!(app.click("memsort:updated"));
+  let out = app.outbox();
+  let last = &out.last().unwrap().params;
+  assert_eq!(last["layer"], "p");
+  assert_eq!(last["kinds"], json!(["reminder"]));
+  assert_eq!(last["reminders"], "due");
+  assert_eq!(last["sort"], "updated");
+  assert_eq!(last["desc"], true);
+  // The same filter again widens the list.
+  assert!(app.click("memfilter:kind:reminder"));
+  let out = app.outbox();
+  assert!(out[0].params.get("kinds").is_none());
+  assert!(app.click("memfilter:clear"));
+  let out = app.outbox();
+  assert!(out[0].params.get("layer").is_none());
 }
 
 #[test]
@@ -880,25 +1023,20 @@ fn the_note_form_works_with_the_keyboard() {
 }
 
 #[test]
-fn narrow_windows_fold_the_columns_that_do_not_fit() {
+fn a_narrow_window_gives_the_note_the_room_of_the_filters() {
   let (mut app, _clip) = memory_app();
-  app.frame(Vec2::new(620.0, 700.0), 0.0);
-  let width = |id: &str| {
+  let width = |app: &App, id: &str| {
     gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
       .map(|b| b.width)
       .unwrap_or(0.0)
   };
-  assert!(width("memcol:a") >= crate::view::memory::COL_MIN - 1.0);
-  assert_eq!(width("memcol:g"), crate::view::memory::STRIP_W);
-  // A click on a strip unfolds it.
-  assert!(app.click("mem-focus:g"));
-  app.frame(Vec2::new(620.0, 700.0), 0.0);
-  let width = |id: &str| {
-    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
-      .map(|b| b.width)
-      .unwrap_or(0.0)
-  };
-  assert!(width("memcol:g") >= crate::view::memory::COL_MIN - 1.0);
+  app.frame(Vec2::new(860.0, 700.0), 0.0);
+  assert!(width(&app, "mem-left") > 0.0);
+  assert!(app.click("memrow:0"));
+  app.frame(Vec2::new(860.0, 700.0), 0.0);
+  assert_eq!(width(&app, "mem-left"), 0.0);
+  assert!(width(&app, "mem-pane") >= 280.0);
+  assert!(width(&app, "mem-center") >= 240.0);
 }
 
 /// The middle of the widget `id` on screen.

@@ -1247,3 +1247,292 @@ fn chook_memory_from_the_shell() {
   assert!(ok);
   assert_eq!(out, "forgot [uses-tabs] (project project)\n");
 }
+
+/// Fills the memory a session in `project` sees with `n` notes over the
+/// agent, project and global layers, as the model and the user would
+/// have saved them over time: every kind, importance 0 to 3, a reminder
+/// every 50th (due: its day has come), topics, links and dates.
+fn many_notes(home: &Path, project: &Path, n: usize) {
+  use chook_core::memory::{Kind, MemoryAccess, RememberInput, Trigger};
+  let ctx = chook_core::memory::session::context_for(project);
+  let mut m = Memory::open(
+    &home.join("data/memory"),
+    &ctx,
+    MemoryAccess::main(),
+    "main",
+  )
+  .unwrap();
+  let kinds = [Kind::User, Kind::Feedback, Kind::Project, Kind::Note];
+  let regions = [RegionKind::Project, RegionKind::Global, RegionKind::Agent];
+  let words = ["zebra", "lantern", "harbour", "quartz", "meadow"];
+  // 2026-11-01 and the days before it.
+  let start = 1_793_491_200_i64;
+  m.batch(|m| {
+    for i in 0..n {
+      let reminder = i % 50 == 0;
+      let body = if i % 10 == 0 && i > 0 {
+        format!("Follows [[note-{:04}]].", i - 1)
+      } else {
+        String::new()
+      };
+      m.remember(RememberInput {
+        name: format!("note-{i:04}"),
+        description: format!(
+          "Note {i} about the {} in topic {}",
+          words[i % words.len()],
+          i % 5
+        ),
+        body,
+        kind: Some(if reminder {
+          Kind::Reminder
+        } else {
+          kinds[i % kinds.len()]
+        }),
+        importance: Some((i % 4) as u8),
+        region: Some(regions[i % regions.len()]),
+        about: Some(vec![format!("topic:t{}", i % 5)]),
+        created_at: Some(start - (i as i64) * 3600),
+        updated_at: Some(start - (i as i64) * 3600),
+        trigger: reminder.then_some(Trigger::Date(start - 86_400)),
+        ..RememberInput::default()
+      })?;
+    }
+    Ok(())
+  })
+  .unwrap();
+}
+
+fn names_of(list: &Value) -> Vec<String> {
+  list["facts"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|f| f["name"].as_str().unwrap().to_string())
+    .collect()
+}
+
+#[test]
+fn memory_list_pages_sorts_filters_and_searches_thousands() {
+  const N: usize = 1500;
+  let (url, _seen) = provider(|_| text("hi"));
+  let (_tmp, home, project) = scratch("pages", false);
+  let project = std::fs::canonicalize(&project).unwrap();
+  many_notes(&home, &project, N);
+  let mut server = Server::start(&home, &project, &url, &[]);
+
+  // The first page with the facets: a page, not the whole memory.
+  let params = json!({"limit": 100, "facets": true});
+  fits("memory-list-params.json", &params);
+  let started = Instant::now();
+  let first = server.ok("memory/list", params);
+  let took = started.elapsed();
+  fits("memory-list.json", &first);
+  assert_eq!(first["total"], N, "{}", first["total"]);
+  assert_eq!(first["facts"].as_array().unwrap().len(), 100);
+  assert_eq!(first["offset"], 0);
+  assert_eq!(first["next_cursor"], "100");
+  assert_eq!(first["reminders"], json!([]), "a page lists no reminders");
+  assert!(first["facts"][0]["links"].is_u64(), "{}", first["facts"][0]);
+  let size = first.to_string().len();
+  eprintln!("first page of {N}: {size} bytes in {took:?}");
+  assert!(size < 120_000, "the first page is {size} bytes");
+  let facets = &first["facets"];
+  assert_eq!(facets["total"], N);
+  let per_layer: u64 = facets["layers"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|l| l["count"].as_u64().unwrap())
+    .sum();
+  assert_eq!(per_layer, N as u64);
+  assert_eq!(facets["importance"], json!([375, 375, 375, 375]));
+  assert_eq!(facets["open_reminders"], N / 50);
+  assert_eq!(facets["due_reminders"], N / 50);
+  let t1 = facets["about"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|a| a["key"] == "topic:t1")
+    .unwrap_or_else(|| panic!("{facets}"));
+  assert_eq!(t1["count"], N / 5);
+  assert_eq!(t1["label"], "t1");
+
+  // Following the cursor gives every fact once, in the order of the
+  // list without pages.
+  let whole = server.ok("memory/list", json!({}));
+  let mut paged = names_of(&first);
+  let mut cursor = first["next_cursor"].as_str().map(str::to_string);
+  while let Some(c) = cursor {
+    let page = server.ok("memory/list", json!({"limit": 500, "cursor": c}));
+    paged.extend(names_of(&page));
+    cursor = page["next_cursor"].as_str().map(str::to_string);
+  }
+  assert_eq!(paged, names_of(&whole));
+  // Any page at once: the scrollbar dragged to the end.
+  let last = server.ok("memory/list", json!({"limit": 100, "offset": 1450}));
+  assert_eq!(last["facts"].as_array().unwrap().len(), 50);
+  assert!(last["next_cursor"].is_null(), "{}", last["next_cursor"]);
+
+  // Sorted by a column, either way.
+  let by_imp = server.ok(
+    "memory/list",
+    json!({"limit": 50, "sort": "importance", "desc": true}),
+  );
+  assert!(
+    by_imp["facts"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .all(|f| f["importance"] == 3)
+  );
+  let by_name = server.ok("memory/list", json!({"limit": 3, "sort": "name"}));
+  assert_eq!(names_of(&by_name), ["note-0000", "note-0001", "note-0002"]);
+  let newest = server.ok(
+    "memory/list",
+    json!({"limit": 1, "sort": "updated", "desc": true}),
+  );
+  assert_eq!(names_of(&newest), ["note-0000"]);
+  let linked = server.ok(
+    "memory/list",
+    json!({"limit": 1, "sort": "links", "desc": true}),
+  );
+  assert!(
+    linked["facts"][0]["links"].as_u64().unwrap() >= 1,
+    "{linked}"
+  );
+
+  // Filters, alone and together, with their totals.
+  let due = server.ok(
+    "memory/list",
+    json!({"limit": 10, "reminders": "due", "kinds": ["reminder"]}),
+  );
+  fits("memory-list.json", &due);
+  assert_eq!(due["total"], N / 50);
+  let essential =
+    server.ok("memory/list", json!({"limit": 10, "min_importance": 3}));
+  assert_eq!(essential["total"], N / 4);
+  let topic = server.ok(
+    "memory/list",
+    json!({"limit": 10, "about": "topic:t1", "kinds": ["user"]}),
+  );
+  assert!(topic["total"].as_u64().unwrap() > 0);
+  assert!(
+    topic["facts"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .all(|f| f["kind"] == "user")
+  );
+  let project_id = whole["regions"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|r| r["kind"] == "project")
+    .unwrap()["id"]
+    .clone();
+  let layer =
+    server.ok("memory/list", json!({"limit": 5, "layer": project_id}));
+  assert_eq!(layer["total"], N / 3);
+  let recent = server.ok("memory/list", json!({"limit": 5, "changed_days": 3}));
+  assert_eq!(recent["total"], 0, "the notes are a month old");
+
+  // A search: ranked, each with why, paged like the rest.
+  let found = server.ok("memory/list", json!({"query": "zebra", "limit": 20}));
+  fits("memory-list.json", &found);
+  let hits = found["facts"].as_array().unwrap();
+  assert_eq!(hits.len(), 20);
+  assert_eq!(found["found"].as_array().unwrap().len(), 20);
+  assert!(found["total"].as_u64().unwrap() >= 20);
+  assert!(
+    hits
+      .iter()
+      .all(|f| f["description"].as_str().unwrap().contains("zebra")),
+    "{found}"
+  );
+  assert_eq!(found["found"][0]["via"], "text");
+  assert_eq!(found["found"][0]["matched"], json!(["zebra"]));
+  assert!(
+    found["found"][0]["reasons"][0]
+      .as_str()
+      .unwrap()
+      .starts_with("matches"),
+    "{found}"
+  );
+  let scores: Vec<f64> = found["found"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|f| f["score"].as_f64().unwrap())
+    .collect();
+  assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+  let bad = server.call(
+    "memory/list",
+    json!({"limit": 5, "cursor": "nope"}),
+    &mut Vec::new(),
+  );
+  assert_eq!(bad["error"]["code"], -32000, "{bad}");
+}
+
+#[test]
+fn changes_to_the_memory_are_announced() {
+  // The model saves a note in its turn; the user forgets it.
+  let (url, _seen) = provider(|req| match position(req).1 {
+    0 => calls(&[(
+      "r1",
+      "remember",
+      json!({"name": "uses-tabs", "description": "The project uses tabs"}),
+    )]),
+    _ => text("noted"),
+  });
+  let (_tmp, home, project) = scratch("announced", false);
+  let mut server = Server::start(&home, &project, &url, &["--mode", "yolo"]);
+  server.ok("turn/send", json!({"text": "remember tabs"}));
+  let deadline = Instant::now() + LIMIT;
+  let mut seen = Vec::new();
+  loop {
+    assert!(Instant::now() < deadline, "the turn never finished");
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let kind = msg["params"]["type"].as_str().unwrap_or("").to_string();
+    if kind == "memory_changed" {
+      seen.push(msg["params"].clone());
+    }
+    if kind == "turn_finished" {
+      break;
+    }
+  }
+  assert_eq!(
+    seen,
+    [json!({"type": "memory_changed", "change": "saved",
+            "names": ["uses-tabs"], "by": "model"})]
+  );
+  let mut events = Vec::new();
+  let forgot = server.call(
+    "memory/forget_many",
+    json!({"names": ["uses-tabs"]}),
+    &mut events,
+  );
+  assert!(forgot["error"].is_null(), "{forgot}");
+  // The event may come after the response.
+  while !events.iter().any(|e| e["type"] == "memory_changed") {
+    let msg = server.next();
+    if msg["method"] == "event" {
+      events.push(msg["params"].clone());
+    }
+  }
+  let changed = events
+    .iter()
+    .find(|e| e["type"] == "memory_changed")
+    .unwrap();
+  assert_eq!(changed["change"], "forgot");
+  assert_eq!(changed["by"], "user");
+  assert!(
+    changed["names"][0]
+      .as_str()
+      .unwrap()
+      .ends_with("/uses-tabs"),
+    "{changed}"
+  );
+}

@@ -34,6 +34,15 @@
           "description": "The id of its layer (see [`MemoryRegion::id`]); `@<layer>/<name>`\nnames this fact exactly, wherever a name is taken.",
           "type": "string"
         },
+        "links": {
+          "description": "How many links it has to and from other facts; given by a paged\n`memory/list` (with `limit`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "name": {
           "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
           "type": "string"

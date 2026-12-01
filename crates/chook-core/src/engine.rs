@@ -2260,28 +2260,49 @@ impl Engine {
         ..p::MemoryList::default()
       });
     };
-    let filter = match params.region {
-      Some(kind) => RegionSet::of(&[kind.into()]),
-      None => RegionSet::ALL,
+    let browse = memory_browse(&params)?;
+    let paged = browse.limit.is_some();
+    let page = mem.browse(&browse)?;
+    let reminders = match paged {
+      true => Vec::new(),
+      false => mem.open_reminders()?,
     };
-    let mut facts = mem.list(filter, params.superseded)?;
-    if let Some(id) = &params.layer {
-      let id = crate::proto::parse_layer_id(id)?;
-      facts.retain(|f| f.row.region == id);
-    }
-    let reminders = mem.open_reminders()?;
-    let regions = mem
-      .layers()?
+    let regions = page
+      .layers
       .iter()
       .map(crate::proto::memory_region)
       .collect();
+    let next = browse.offset + page.facts.len();
+    let found = match browse.query.is_some() {
+      true => page
+        .facts
+        .iter()
+        .map(|b| crate::proto::memory_found(b.found.as_ref()))
+        .collect(),
+      false => Vec::new(),
+    };
     Ok(p::MemoryList {
-      facts: facts.iter().map(crate::proto::memory_fact).collect(),
+      facts: page
+        .facts
+        .iter()
+        .map(|b| {
+          let mut f = crate::proto::memory_fact(&b.fact);
+          if paged {
+            f.links = Some(u32::try_from(b.links).unwrap_or(u32::MAX));
+          }
+          f
+        })
+        .collect(),
       reminders: reminders.iter().map(crate::proto::memory_fact).collect(),
       regions,
       enabled: true,
       off: None,
       path: mem.path().map(|p| p.display().to_string()),
+      total: paged.then_some(page.total as u64),
+      offset: browse.offset as u64,
+      next_cursor: (paged && next < page.total).then(|| next.to_string()),
+      found,
+      facets: page.facets.as_ref().map(crate::proto::memory_facets),
     })
   }
 
@@ -2335,6 +2356,7 @@ impl Engine {
     })?;
     drop(mem);
     self.memory()?.vectors_changed();
+    self.memory_changed("saved", vec![done.fact.reference()]);
     Ok(crate::proto::memory_remembered(&done))
   }
 
@@ -2342,6 +2364,8 @@ impl Engine {
   pub fn memory_forget(&self, name: &str) -> Result<p::MemoryFactResult> {
     let mut mem = self.memory()?.get()?;
     let fact = mem.forget(name)?;
+    drop(mem);
+    self.memory_changed("forgot", vec![fact.reference()]);
     Ok(p::MemoryFactResult {
       fact: crate::proto::memory_fact(&fact),
     })
@@ -2355,6 +2379,8 @@ impl Engine {
   ) -> Result<p::MemoryFactResult> {
     let mut mem = self.memory()?.get()?;
     let fact = mem.move_to(name, RegionKind::from(to))?;
+    drop(mem);
+    self.memory_changed("moved", vec![fact.reference()]);
     Ok(p::MemoryFactResult {
       fact: crate::proto::memory_fact(&fact),
     })
@@ -2380,6 +2406,8 @@ impl Engine {
         trigger: None,
       },
     )?;
+    drop(mem);
+    self.memory_changed("updated", vec![fact.reference()]);
     Ok(p::MemoryFactResult {
       fact: crate::proto::memory_fact(&fact),
     })
@@ -2421,6 +2449,12 @@ impl Engine {
     let done = mem.move_many(&params.names, target);
     drop(mem);
     self.memory()?.vectors_changed();
+    if !done.done.is_empty() {
+      self.memory_changed(
+        "moved",
+        done.done.iter().map(|f| f.reference()).collect(),
+      );
+    }
     Ok(crate::proto::memory_bulk(&done))
   }
 
@@ -2430,7 +2464,24 @@ impl Engine {
     params: p::MemoryNamesParams,
   ) -> Result<p::MemoryBulkResult> {
     let mut mem = self.memory()?.get()?;
-    Ok(crate::proto::memory_bulk(&mem.forget_many(&params.names)))
+    let done = mem.forget_many(&params.names);
+    drop(mem);
+    if !done.done.is_empty() {
+      self.memory_changed(
+        "forgot",
+        done.done.iter().map(|f| f.reference()).collect(),
+      );
+    }
+    Ok(crate::proto::memory_bulk(&done))
+  }
+
+  /// Tells the client the user changed the memory (`memory_changed`).
+  fn memory_changed(&self, change: &str, names: Vec<String>) {
+    self.shared.sink.emit(Event::MemoryChanged {
+      change: change.to_string(),
+      names,
+      by: "user".to_string(),
+    });
   }
 
   /// The link graph of the facts (`memory/graph`).
@@ -6081,6 +6132,60 @@ fn command_info(i: &crate::run::Info) -> p::CommandInfo {
     output_lines: i.output.lines(),
   }
 }
+
+/// What `memory/list` asks for, for [`crate::memory::Memory::browse`].
+fn memory_browse(
+  params: &p::MemoryListParams,
+) -> Result<crate::memory::Browse> {
+  use crate::memory::{BrowseSort, ReminderFilter};
+  let layer = match &params.layer {
+    Some(id) => Some(crate::proto::parse_layer_id(id)?),
+    None => None,
+  };
+  let offset = match &params.cursor {
+    Some(c) => c
+      .trim()
+      .parse::<usize>()
+      .map_err(|_| anyhow!("`{c}` is not a cursor of memory/list"))?,
+    None => params.offset.unwrap_or(0) as usize,
+  };
+  if params.min_importance.is_some_and(|i| i > 3) {
+    bail!("importance goes from 0 to 3");
+  }
+  Ok(crate::memory::Browse {
+    regions: params.region.map(|k| RegionSet::of(&[k.into()])),
+    layer,
+    superseded: params.superseded,
+    kinds: params.kinds.iter().map(|k| (*k).into()).collect(),
+    min_importance: params.min_importance,
+    reminders: params.reminders.map(|r| match r {
+      p::MemoryReminderFilter::Open => ReminderFilter::Open,
+      p::MemoryReminderFilter::Due => ReminderFilter::Due,
+      p::MemoryReminderFilter::Done => ReminderFilter::Done,
+    }),
+    changed_days: params.changed_days,
+    about: params.about.clone().filter(|a| !a.trim().is_empty()),
+    query: params.query.clone().filter(|q| !q.trim().is_empty()),
+    sort: params.sort.map(|s| match s {
+      p::MemorySort::Layer => BrowseSort::Layer,
+      p::MemorySort::Name => BrowseSort::Name,
+      p::MemorySort::Kind => BrowseSort::Kind,
+      p::MemorySort::Importance => BrowseSort::Importance,
+      p::MemorySort::Updated => BrowseSort::Updated,
+      p::MemorySort::Created => BrowseSort::Created,
+      p::MemorySort::Used => BrowseSort::Used,
+      p::MemorySort::Links => BrowseSort::Links,
+      p::MemorySort::Rank => BrowseSort::Rank,
+    }),
+    desc: params.desc,
+    offset,
+    limit: params.limit.map(|l| l.clamp(1, MEMORY_PAGE_MAX) as usize),
+    facets: params.facets,
+  })
+}
+
+/// The largest page of `memory/list`.
+const MEMORY_PAGE_MAX: u32 = 500;
 
 #[cfg(test)]
 mod tests {

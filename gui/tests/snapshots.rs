@@ -757,13 +757,22 @@ fn note(
          "use_count": 3, "superseded": false})
 }
 
-/// A memory with the main agent's layer, the project (and a helper's
-/// notes under it), global and an open reminder; its view open.
-fn memory_view() -> App {
-  let mut app = session(true);
-  app.now_override = Some(1_795_856_400);
-  app.model.open_memory();
-  let out = app.outbox();
+/// The layers of the memory snapshots: the main agent's, the project,
+/// global and a helper's.
+fn memory_regions() -> Value {
+  json!([
+    {"kind": "agent", "label": "agent main", "facts": 1,
+     "writable": true, "id": "a"},
+    {"kind": "project", "label": "project calc", "facts": 3,
+     "writable": true, "id": "p"},
+    {"kind": "global", "label": "global", "facts": 2, "writable": true,
+     "id": "g"},
+    {"kind": "agent", "label": "agent docs", "facts": 1,
+     "writable": false, "id": "d", "helper": true}])
+}
+
+/// The seven notes of the small memory, an open reminder among them.
+fn small_memory() -> Vec<Value> {
   let mut reminder = note(
     "update-screenshots",
     "reminder",
@@ -775,7 +784,7 @@ fn memory_view() -> App {
     "2026-11-27T09:00:00Z",
   );
   reminder["reminder"] = json!({"trigger": "session", "when": "next session"});
-  let facts = vec![
+  vec![
     note(
       "run-tests-first",
       "feedback",
@@ -786,7 +795,7 @@ fn memory_view() -> App {
       "Run the tests before saying something works",
       "2026-11-26T09:00:00Z",
     ),
-    reminder.clone(),
+    reminder,
     note(
       "uses-tokio",
       "project",
@@ -808,16 +817,6 @@ fn memory_view() -> App {
       "2026-10-01T09:00:00Z",
     ),
     note(
-      "docs-style",
-      "feedback",
-      "agent",
-      "agent docs",
-      "d",
-      1,
-      "Doc comments say what a function does, not how",
-      "2026-11-27T09:00:00Z",
-    ),
-    note(
       "short-answers",
       "user",
       "global",
@@ -837,73 +836,217 @@ fn memory_view() -> App {
       "Never reboot the shared workstation",
       "2026-11-25T09:00:00Z",
     ),
+    note(
+      "docs-style",
+      "feedback",
+      "agent",
+      "agent docs",
+      "d",
+      1,
+      "Doc comments say what a function does, not how",
+      "2026-11-27T09:00:00Z",
+    ),
+  ]
+}
+
+/// A memory of thousands of notes, as a busy project collects them.
+fn large_memory(n: usize) -> Vec<Value> {
+  let topics = [
+    "build",
+    "tests",
+    "release",
+    "sandbox",
+    "memory",
+    "providers",
+    "gui",
+    "docs",
+    "windows",
+    "network",
   ];
-  answer(
-    &mut app,
-    &out,
-    "memory/list",
-    json!({
-    "facts": facts, "reminders": [reminder],
-    "regions": [
-      {"kind": "agent", "label": "agent main", "facts": 1,
-       "writable": true, "id": "a"},
-      {"kind": "project", "label": "project calc", "facts": 3,
-       "writable": true, "id": "p"},
-      {"kind": "global", "label": "global", "facts": 2, "writable": true,
-       "id": "g"},
-      {"kind": "agent", "label": "agent docs", "facts": 1,
-       "writable": false, "id": "d", "helper": true}],
-    "enabled": true}),
-  );
-  let layer = |id: &str, kind: &str, label: &str, facts: u64, bytes: u64| {
-    json!({"id": id, "kind": kind, "label": label, "facts": facts,
-           "bytes": bytes, "newest": "2026-11-27T09:00:00Z",
-           "vectors": facts, "missing_vectors": 0, "writable": id != "d",
-           "helper": id == "d"})
+  let verbs = ["run", "check", "keep", "avoid", "prefer", "watch", "use"];
+  let kinds = ["feedback", "project", "reference", "note", "user"];
+  let layers = [
+    ("p", "project", "project calc"),
+    ("p", "project", "project calc"),
+    ("g", "global", "global"),
+    ("a", "agent", "agent main"),
+  ];
+  (0..n)
+    .map(|i| {
+      let t = topics[i % topics.len()];
+      let v = verbs[(i / 3) % verbs.len()];
+      let (id, region, label) = layers[(i / 7) % layers.len()];
+      let mut f = note(
+        &format!("{t}-{v}-{i:04}"),
+        kinds[(i / 2) % kinds.len()],
+        region,
+        label,
+        id,
+        ((i * 7) % 4) as u8,
+        &format!("{} the {t} rules when touching src/{t}.rs", {
+          let mut c = v.chars();
+          c.next().unwrap().to_uppercase().collect::<String>() + c.as_str()
+        }),
+        &format!("2026-{:02}-{:02}T09:00:00Z", 11 - (i % 9), 1 + (i % 27)),
+      );
+      f["links"] = json!((i * 13) % 6);
+      if i % 37 == 0 {
+        f["kind"] = json!("reminder");
+        f["reminder"] = json!({"trigger": "session", "when": "next session"});
+      }
+      f
+    })
+    .collect()
+}
+
+/// The numbers of the left column for `all`.
+fn facets_of(all: &[Value]) -> Value {
+  let count =
+    |pred: &dyn Fn(&Value) -> bool| all.iter().filter(|f| pred(f)).count();
+  let layer = |id: &str, label: &str| {
+    json!({"key": id, "label": label,
+           "count": count(&|f| f["layer"] == id)})
   };
-  answer(
-    &mut app,
-    &out,
-    "memory/layers",
-    json!({
-    "layers": [layer("a", "agent", "agent main", 1, 9216),
-               layer("p", "project", "project calc", 3, 41_984),
-               layer("g", "global", "global", 2, 23_552),
-               layer("d", "agent", "agent docs", 1, 8192)],
-    "meaning": {"mode": "local", "ready": true}}),
-  );
+  let kinds: Vec<Value> = [
+    "user",
+    "feedback",
+    "project",
+    "reference",
+    "note",
+    "reminder",
+  ]
+  .iter()
+  .map(|k| json!({"key": k, "label": k, "count": count(&|f| f["kind"] == *k)}))
+  .collect();
+  let imp: Vec<usize> =
+    (0..4).map(|i| count(&|f| f["importance"] == i)).collect();
+  let reminders = count(&|f| f["kind"] == "reminder");
+  json!({"total": all.len(),
+         "layers": [layer("a", "agent main"), layer("p", "project calc"),
+                    layer("g", "global"), layer("d", "agent docs")],
+         "kinds": kinds, "importance": imp,
+         "open_reminders": reminders, "due_reminders": reminders,
+         "changed_week": all.len() / 9,
+         "about": [
+           {"key": "topic:build", "label": "build", "count": all.len() / 10},
+           {"key": "file:src/tests.rs", "label": "src/tests.rs",
+            "count": all.len() / 12},
+           {"key": "topic:release", "label": "release",
+            "count": all.len() / 14},
+           {"key": "tool:cargo", "label": "cargo", "count": all.len() / 20}]})
+}
+
+/// Answers the app's `memory/*` requests from `all`, paging as the
+/// engine does; `found` marks a search's hits by name.
+fn serve_memory(app: &mut App, all: &[Value], found: &[(&str, Value)]) {
+  for _ in 0..6 {
+    let out = app.outbox();
+    if out.is_empty() {
+      return;
+    }
+    for r in out {
+      let id = serde_json::to_value(&r.id).unwrap();
+      let result = match r.method.as_str() {
+        "memory/list" => {
+          let q = r.params["query"].as_str().unwrap_or("");
+          let hits: Vec<Value> = if q.is_empty() {
+            all.to_vec()
+          } else {
+            found
+              .iter()
+              .filter_map(|(n, _)| all.iter().find(|f| f["name"] == *n))
+              .cloned()
+              .collect()
+          };
+          let offset = r.params["offset"].as_u64().unwrap_or(0) as usize;
+          let limit = r.params["limit"].as_u64().unwrap_or(500) as usize;
+          let page: Vec<Value> =
+            hits.iter().skip(offset).take(limit).cloned().collect();
+          let why: Vec<Value> = if q.is_empty() {
+            Vec::new()
+          } else {
+            found.iter().map(|(_, w)| w.clone()).collect()
+          };
+          let mut res = json!({"facts": page, "regions": memory_regions(),
+                               "enabled": true, "total": hits.len(),
+                               "offset": offset});
+          if !why.is_empty() {
+            res["found"] = json!(why);
+          }
+          if r.params["facets"] == true {
+            res["facets"] = facets_of(all);
+          }
+          res
+        }
+        "memory/layers" => {
+          let layer = |id: &str, kind: &str, label: &str, bytes: u64| {
+            json!({"id": id, "kind": kind, "label": label, "facts": 1,
+                   "bytes": bytes, "newest": "2026-11-27T09:00:00Z",
+                   "vectors": 1, "missing_vectors": 0,
+                   "writable": id != "d", "helper": id == "d"})
+          };
+          json!({
+          "layers": [layer("a", "agent", "agent main", 9216 * 40),
+                     layer("p", "project", "project calc", 41_984 * 40),
+                     layer("g", "global", "global", 23_552 * 40),
+                     layer("d", "agent", "agent docs", 8192)],
+          "meaning": {"mode": "local", "ready": true}})
+        }
+        _ => continue,
+      };
+      app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": result}))]);
+    }
+    app.frame(app.size, 0.0);
+  }
+}
+
+/// The memory view open in a window of `size` on `all`.
+fn memory_view_of(size: Vec2, all: &[Value]) -> App {
+  let mut app = session_at(size, true);
+  app.now_override = Some(1_795_856_400);
+  app.model.open_memory();
+  app.interaction.focused_id =
+    Some(chook_gui::view::memory::MEM_SEARCH_ID.into());
+  serve_memory(&mut app, all, &[]);
+  app.frame(size, 0.0);
+  serve_memory(&mut app, all, &[]);
   app
+}
+
+/// The small memory in the snapshots' usual window.
+fn memory_view() -> App {
+  memory_view_of(Vec2::new(W as f32, H as f32), &small_memory())
 }
 
 #[test]
 fn memory() {
-  let mut app = memory_view();
-  app.frame(Vec2::new(W as f32, H as f32), 0.0);
-  // A search: hits highlighted, one found by meaning.
+  // 1100 × 700: a search, its hits with why they were found, one of
+  // them on show.
+  let size = Vec2::new(1100.0, 700.0);
+  let all = small_memory();
+  let mut app = memory_view_of(size, &all);
   let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
   for c in "restart machine".chars() {
     app.input(&gloomy_core::input::InputEvent::typed(c), &mut clip);
   }
-  let out = app.outbox();
-  let hit = |f: Value, via: &str, matched: Value, why: &str| {
-    json!({"fact": f, "score": 1.0, "via": via, "reasons": [why],
+  app.frame(size, 0.5);
+  let why = |via: &str, matched: Value, why: &str| {
+    json!({"score": 1.0, "via": via, "reasons": [why],
            "matched": matched})
   };
-  answer(
-    &mut app,
-    &out,
-    "memory/recall",
-    json!({"results": [
-      hit(note("never-reboot", "feedback", "global", "global", "g", 3,
-               "Never reboot the shared workstation", "2026-11-25T09:00:00Z"),
-          "meaning", json!([]), "similar in meaning"),
-      hit(note("run-tests-first", "feedback", "agent", "agent main", "a", 2,
-               "Run the tests before saying something works",
-               "2026-11-26T09:00:00Z"),
-          "text", json!(["works"]), "matches \"works\" in description"),
-    ]}),
-  );
-  assert!(app.click("memcard:@g/never-reboot"));
+  let found = [
+    (
+      "never-reboot",
+      why("meaning", json!([]), "similar in meaning"),
+    ),
+    (
+      "run-tests-first",
+      why("text", json!(["works"]), "matches \"works\" in description"),
+    ),
+  ];
+  serve_memory(&mut app, &all, &found);
+  assert_eq!(app.model.memory().unwrap().total, Some(2));
+  assert!(app.click("memrow:0"));
   let out = app.outbox();
   answer(
     &mut app,
@@ -915,9 +1058,65 @@ fn memory() {
                  "2026-11-25T09:00:00Z"),
     "body": "Other agents run VMs and builds on it; a reboot kills their \
              work. **Ask** instead.",
-    "about": ["topic:workstation"]}),
+    "about": ["topic:workstation"],
+    "links_in": [{"rel": "relates", "name": "run-tests-first"}]}),
   );
   check("memory", &mut app);
+}
+
+#[test]
+fn memory_with_thousands_of_notes() {
+  // 1600 × 1000: 2,400 notes, scrolled into the middle, several
+  // selected, one on show.
+  let size = Vec2::new(1600.0, 1000.0);
+  let all = large_memory(2400);
+  let mut app = memory_view_of(size, &all);
+  app.scroll(Vec2::new(800.0, 500.0), 30.0 * 1200.0);
+  // The wheel eases: a few long frames get there.
+  for _ in 0..4 {
+    app.frame(size, 1.0);
+    serve_memory(&mut app, &all, &[]);
+  }
+  let shown = app.model.memory().unwrap().total;
+  assert_eq!(shown, Some(2400));
+  let first = {
+    let b = |i: usize| {
+      gloomy_core::text_area::absolute_bounds(
+        &app.ui,
+        &app.interaction,
+        &format!("memrow:{i}"),
+      )
+    };
+    (1100..1300)
+      .find(|i| b(*i).is_some_and(|b| b.y > 150.0))
+      .unwrap()
+  };
+  assert!(app.click(&format!("memrow:{}", first + 2)));
+  let out = app.outbox();
+  let shown = all[first + 2].clone();
+  answer(
+    &mut app,
+    &out,
+    "memory/get",
+    json!({"fact": shown, "body":
+      "## Why\n\nThe **build** breaks in odd ways when this is skipped:\n\n\
+       - `cargo build --locked`\n- then `cargo test`\n\n\
+       See [[build-run-0010]] for the release side.",
+      "links_out": [{"rel": "relates", "name": "build-run-0010"}],
+      "links_in": [{"rel": "part_of", "name": "release-check-0012"}],
+      "about": ["topic:build", "file:src/build.rs"]}),
+  );
+  app.frame(size, 0.0);
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  for _ in 0..3 {
+    app.input(
+      &gloomy_core::input::InputEvent::key(Key::Down, Modifiers::SHIFT),
+      &mut clip,
+    );
+  }
+  app.outbox();
+  assert_eq!(app.model.memory().unwrap().selected.len(), 4);
+  check("memory-large", &mut app);
 }
 
 #[test]
@@ -925,11 +1124,13 @@ fn memory_layers_and_a_drag() {
   let mut app = memory_view();
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
   app.settle();
-  // Tick one, then drag another: both go.
-  assert!(app.click("memcheck:@p/bench-folder"));
+  // Select one, then drag another: it goes alone (it was not selected).
+  assert!(app.click("memrow:3"));
+  app.model.memory_show(None);
+  app.outbox();
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
   app.settle();
-  let from = card_center(&app, "memcard:@p/uses-tokio");
+  let from = card_center(&app, "memrow:2");
   let to = card_center(&app, "memcol:g");
   let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
   app.pointer_move(from);
@@ -945,7 +1146,7 @@ fn memory_layers_and_a_drag() {
   assert_eq!(
     mv.params,
     json!({"names": ["@p/uses-tokio"], "layer": "g"}),
-    "the dragged card was not ticked: it goes alone"
+    "the dragged row was not selected: it goes alone"
   );
 }
 
@@ -1013,7 +1214,7 @@ fn memory_graph() {
 #[test]
 fn a_note_being_edited() {
   let mut app = memory_view();
-  assert!(app.click("memcard:@p/uses-tokio"));
+  assert!(app.click("memrow:2"));
   let out = app.outbox();
   answer(
     &mut app,

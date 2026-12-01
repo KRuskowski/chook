@@ -262,6 +262,18 @@ pub trait MemoryStore: Send {
     origin: Origin,
   ) -> Result<()>;
   fn about(&self, fact: FactId) -> Result<Vec<(Entity, Origin)>>;
+  /// What each of `facts` is about, in one read (a list of thousands).
+  fn about_many(
+    &self,
+    facts: &[FactId],
+  ) -> Result<std::collections::HashMap<FactId, Vec<Entity>>> {
+    let mut out = std::collections::HashMap::new();
+    for id in facts {
+      let about = self.about(*id)?.into_iter().map(|(e, _)| e).collect();
+      out.insert(*id, about);
+    }
+    Ok(out)
+  }
   /// Facts about a file whose key is `path`, ends with `/path`, or is a
   /// suffix of `path` at a `/` boundary.
   fn facts_about_file(&self, path: &str) -> Result<Vec<(FactId, Entity)>>;

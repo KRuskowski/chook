@@ -32,7 +32,9 @@ pub use editor::{EditorPending, EditorReply};
 pub use instructions::{
   InstructionsConflict, InstructionsDoc, InstructionsView,
 };
-pub use memory::{MemoryEdit, MemoryMode, MemoryView, fact_ref};
+pub use memory::{
+  MemoryEdit, MemoryFilter, MemoryMode, MemoryRow, MemoryView, fact_ref,
+};
 pub use rewind::{CheckpointsFor, RewindView};
 pub use sandbox::{
   NETWORKS, SandboxRow, SandboxView, network_name, parse_network,
@@ -1510,6 +1512,7 @@ impl Model {
         report,
       } => self.helper_report(&name, &workspace, report),
       Event::BoardPosted { entry } => self.board.add(entry),
+      Event::MemoryChanged { .. } => self.memory_changed(),
       // Only helper engines send it, to their orchestrator.
       Event::TeamCall { .. } => {}
       // This window's ids are numbers.

@@ -162,10 +162,17 @@ pub struct App {
   pub path_input: String,
   /// The memory view's search box.
   pub mem_search: String,
-  /// A card pressed in the memory view: its note, where, with which
+  /// When the words typed into it are searched (typing paused), in the
+  /// animator's time.
+  mem_search_due: Option<f64>,
+  /// Letters typed on the memory list (type-ahead), and when.
+  mem_typed: (String, f64),
+  /// The memory list's scroll state, kept between frames.
+  mem_list: VirtualListState,
+  /// A row pressed in the memory view: its action, where, with which
   /// modifiers (a click or the start of a drag).
   mem_press: Option<(String, Vec2, Modifiers)>,
-  /// A card being dragged to another layer.
+  /// Rows being dragged to another layer.
   mem_drag: Option<MemDrag>,
   /// The memory graph's layout, settling.
   mem_layout: Option<crate::memgraph::Layout>,
@@ -393,6 +400,9 @@ impl App {
       path_input: String::new(),
       open_request: None,
       mem_search: String::new(),
+      mem_search_due: None,
+      mem_typed: (String::new(), f64::MIN),
+      mem_list: VirtualListState::default(),
       mem_press: None,
       mem_drag: None,
       mem_layout: None,
@@ -697,7 +707,12 @@ impl App {
   /// being measured).
   pub fn next_poll(&self) -> Option<f32> {
     let now = self.anim.borrow().now();
-    self.ws_poll_at.map(|t| (t - now).max(0.0) as f32)
+    let ws = self.ws_poll_at.map(|t| (t - now).max(0.0) as f32);
+    // The memory view's search, once typing paused.
+    match (ws, self.memory_next_search()) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (a, b) => a.or(b),
+    }
   }
 
   /// While the workspaces are on show and some of their sizes are still

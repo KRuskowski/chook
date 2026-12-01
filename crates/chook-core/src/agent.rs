@@ -2627,6 +2627,13 @@ impl Agent {
     let task = Task::start(&self.events, &call.name, &memory_label(call));
     let result = mem.call(&call.name, &call.arguments);
     let failed = result.starts_with("Error:");
+    if !failed && crate::memory::tools::is_write_tool(&call.name) {
+      self.events.emit(Event::MemoryChanged {
+        change: memory_change(&call.name).to_string(),
+        names: memory_names(call),
+        by: "model".to_string(),
+      });
+    }
     self.sandbox.record(
       &call.name,
       paths,
@@ -4306,6 +4313,17 @@ fn saved_title(call: &ToolCall, result: &str) -> Option<String> {
     _ => args["name"].as_str().unwrap_or("").trim().replace('-', " "),
   };
   Some(format!("{verb}: {}", clip(&about, 80)))
+}
+
+/// What a memory write tool did, for `memory_changed`.
+fn memory_change(tool: &str) -> &'static str {
+  match tool {
+    "remember" => "saved",
+    "link_memories" => "linked",
+    "forget_memory" => "forgot",
+    "supersede_memory" => "superseded",
+    _ => "updated",
+  }
 }
 
 /// What a memory call's line says while it runs.

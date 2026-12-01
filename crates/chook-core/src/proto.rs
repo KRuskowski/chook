@@ -442,6 +442,58 @@ pub fn memory_fact(f: &crate::memory::Fact) -> p::MemoryFact {
       when: r.trigger.as_ref().map(|t| t.describe()),
       done: r.done_at.map(rfc3339),
     }),
+    links: None,
+  }
+}
+
+/// Why `memory/list` found a fact for its query.
+pub fn memory_found(f: Option<&crate::memory::Found>) -> p::MemoryFound {
+  match f {
+    Some(f) => p::MemoryFound {
+      score: f.score,
+      via: f.via.into(),
+      reasons: f.reasons.clone(),
+      matched: f.matched.clone(),
+    },
+    None => p::MemoryFound {
+      score: 0.0,
+      via: p::MemoryVia::Text,
+      reasons: Vec::new(),
+      matched: Vec::new(),
+    },
+  }
+}
+
+pub fn memory_facets(f: &crate::memory::Facets) -> p::MemoryFacets {
+  let count = |key: String, label: String, n: usize| p::MemoryCount {
+    key,
+    label,
+    count: n as u64,
+  };
+  p::MemoryFacets {
+    total: f.total as u64,
+    layers: f
+      .layers
+      .iter()
+      .map(|(id, label, n)| count(format!("{id:x}"), label.clone(), *n))
+      .collect(),
+    kinds: f
+      .kinds
+      .iter()
+      .map(|(k, n)| count(k.as_str().into(), k.as_str().into(), *n))
+      .collect(),
+    importance: f.importance.iter().map(|n| *n as u64).collect(),
+    open_reminders: f.open_reminders as u64,
+    due_reminders: f.due_reminders as u64,
+    changed_week: f.changed_week as u64,
+    about: f
+      .about
+      .iter()
+      .map(|(e, n)| {
+        let label = e.split_once(':').map_or(e.as_str(), |(_, k)| k);
+        count(e.clone(), label.to_string(), *n)
+      })
+      .collect(),
   }
 }
 
