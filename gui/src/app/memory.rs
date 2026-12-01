@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::memgraph;
-use crate::model::{MemoryMode, MemoryRow};
+use crate::model::{MemoryMode, MemoryRow, fact_ref};
 use crate::view::memory::{MEM_LIST_ID, MEM_SEARCH_ID};
 use chook_protocol::{MemoryKind, MemoryReminderFilter};
 use serde_json::json;
