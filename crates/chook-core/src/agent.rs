@@ -1292,6 +1292,21 @@ impl Agent {
         ));
         continue;
       }
+      // Stop for everything came during this round: nothing more runs
+      // (a call after wait_agents would start the helpers again).
+      if self.helpers.as_ref().is_ok_and(|h| h.halted()) {
+        self.skipped(
+          &call.name,
+          &format!("{}: not run, stopped", describe(call, None)),
+        );
+        ran.results.push((
+          call.id.clone(),
+          "Not run: the user stopped all work (you and your helpers) \
+           before this call."
+            .to_string(),
+        ));
+        continue;
+      }
       if self.mode() != Mode::Chat
         && let Some(done) = self.run_local(call, local)
       {

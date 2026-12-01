@@ -177,7 +177,7 @@ How the binaries are built (`scripts/lib.sh`):
 | Keys | Action |
 | --- | --- |
 | <kbd>Enter</kbd> / <kbd>Shift+Enter</kbd> | Send / new line |
-| <kbd>Esc</kbd> | Stop the running answer (a waiting approval is answered "stop"); the button next to the message field is a square Stop icon while a turn runs |
+| <kbd>Esc</kbd> | Stop: the running answer (a waiting approval is answered "stop") and every helper of the session that is queued or running; a note says what was stopped (`stopped: main agent + 2 helpers (api, docs); …`), and the helpers' work so far stays in their workspaces. The button next to the message field is a square Stop icon while a turn runs and does the same. In a helper's view, Stop stops only that helper. `[helpers] stop_with_main = false` in chook's config makes Stop stop only the main agent ([docs/subagents.md](../docs/subagents.md#stopping-everything)) |
 | <kbd>Y</kbd> <kbd>S</kbd> <kbd>P</kbd> <kbd>N</kbd> <kbd>D</kbd> | Approval card: yes, yes for the session, always (asks to confirm the rule, in the card), no, deny with a reason (typed in the card). The card's buttons show these keys as keycaps; the card has the keys when it arrives, and after clicking into the message field a click on the card's "answer with the keys" line gives them back |
 | <kbd>Y</kbd> <kbd>S</kbd>/<kbd>P</kbd> <kbd>N</kbd> <kbd>D</kbd> for a helper | A helper's question (its entry in the sidebar is marked): p is yes for the helper's session, since a helper cannot add a permanent rule |
 | <kbd>1</kbd> to <kbd>9</kbd> | Approval with several ways to say yes (keeping a helper's notes for the project or everywhere): pick one |

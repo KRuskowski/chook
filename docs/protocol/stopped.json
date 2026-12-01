@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The result of `turn/cancel`: what was stopped.",
+  "properties": {
+    "helpers": {
+      "default": [],
+      "description": "The helpers that were stopped, by the name the session uses (the\nshort name, else the workspace), in order.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "turn": {
+      "default": false,
+      "description": "A turn of the main agent was running (or waiting to start) and is\nstopped.",
+      "type": "boolean"
+    }
+  },
+  "title": "Stopped",
+  "type": "object"
+}

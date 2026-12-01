@@ -920,6 +920,62 @@ impl Engine {
     self.shared.continues.lock().expect("continues").clear();
   }
 
+  /// Stop as the user means it (`turn/cancel`, Esc and Ctrl+C in the
+  /// terminal): the running turn ([`Engine::cancel`]) and, unless
+  /// `helpers` is false (default: `[helpers] stop_with_main`), every
+  /// queued or running helper of the session ([`Helpers::stop_all`]).
+  /// Says what it stopped.
+  pub fn stop(&self, helpers: Option<bool>) -> p::Stopped {
+    let (turn, with_helpers) = self.stop_turn(helpers);
+    p::Stopped {
+      turn,
+      helpers: if with_helpers {
+        self.stop_helpers()
+      } else {
+        Vec::new()
+      },
+    }
+  }
+
+  /// The instant part of [`Engine::stop`]: cancels the turn, and with
+  /// the helpers keeps the model from starting or continuing any until
+  /// the next turn. Whether a turn ran, and whether the helpers are to
+  /// be stopped ([`Engine::stop_helpers`], which may wait for the
+  /// supervisor).
+  pub fn stop_turn(&self, helpers: Option<bool>) -> (bool, bool) {
+    let turn = self.shared.busy.load(Ordering::SeqCst)
+      || self.shared.turns.load(Ordering::SeqCst) > 0;
+    let with_helpers = match &self.shared.helpers {
+      Some(h) if helpers.unwrap_or(h.stop_with_main) => {
+        // Before the cancel: the wait it ends tells the model so.
+        h.halt();
+        true
+      }
+      _ => false,
+    };
+    self.cancel();
+    (turn, with_helpers)
+  }
+
+  /// Stops every queued or running helper of the session (see
+  /// [`Helpers::stop_all`]); the names of those stopped. A failure is a
+  /// warning.
+  pub fn stop_helpers(&self) -> Vec<String> {
+    let Some(h) = &self.shared.helpers else {
+      return Vec::new();
+    };
+    match h.stop_all() {
+      Ok(names) => names,
+      Err(e) => {
+        self.shared.sink.notice(
+          NoticeKind::Warning,
+          format!("could not stop the helpers: {e:#}"),
+        );
+        Vec::new()
+      }
+    }
+  }
+
   /// Whether the client asks the user when a question reaches a limit
   /// (`continue_requested`, answered with [`Engine::answer_continue`]).
   /// Off (the default), and always for a helper, the question stops
@@ -3736,6 +3792,10 @@ impl State {
     self.shared.busy.store(true, Ordering::SeqCst);
     self.shared.stopping.store(false, Ordering::SeqCst);
     self.shared.interrupt.reset();
+    // A stop of everything held only until the user's next message.
+    if let Some(h) = &self.shared.helpers {
+      h.resume_work();
+    }
     // Instruction files written since the last turn apply from now on.
     if let Some(editor) = &self.shared.instructions {
       editor.live.begin_turn();
@@ -4354,6 +4414,11 @@ impl State {
         );
       }
       self.save();
+      // Stop for everything: the turn ends here, also when the stop
+      // only ended a wait_agents (the model would go on otherwise).
+      if self.shared.helpers.as_ref().is_some_and(|h| h.halted()) {
+        break Ok(End::Stopped);
+      }
       if ran.stopped {
         break Ok(End::Quit);
       }

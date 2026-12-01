@@ -379,6 +379,9 @@ pub struct HelpersConfig {
   /// Days after which a finished helper whose work was never merged is
   /// listed as stale (default 14).
   pub stale_days: Option<u32>,
+  /// Stop (Esc, Ctrl+C, the app's Stop button) stops the session's
+  /// helpers too (default true); false stops only the main agent's turn.
+  pub stop_with_main: Option<bool>,
 }
 
 /// `[checkpoints]`: what chook keeps of the files before it changes them,
@@ -1699,11 +1702,15 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # project's history); true keeps it until you drop it. Finished helpers
 # whose work was never merged count as stale after stale_days days:
 # chook lists them, and /prune stale deletes them after asking.
+# stop_with_main = true (the default): Stop (Esc, Ctrl+C, the app's Stop
+# button) stops the helpers too, keeping what they changed so far in
+# their workspaces; false stops only the main agent's answer.
 #
 # [helpers]
 # orchestrate = true
 # keep_merged = false
 # stale_days = 14
+# stop_with_main = true
 
 # How long one question may keep the tools busy (docs/agent.md). After
 # max_rounds rounds of tool calls chook asks whether to go on (scripts

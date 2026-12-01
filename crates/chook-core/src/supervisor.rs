@@ -295,6 +295,11 @@ pub enum Request {
   CancelHelper {
     workspace: String,
   },
+  /// Stops those of `workspaces` that are queued or running, all at
+  /// once: a queued one never takes the slot of one stopped before it.
+  CancelHelpers {
+    workspaces: Vec<String>,
+  },
   /// The orchestrator's answer to a helper's team call (`team/reply`).
   HelperReply {
     workspace: String,
@@ -417,6 +422,7 @@ impl Request {
         | Request::Delete { .. }
         | Request::HelperMessage { .. }
         | Request::CancelHelper { .. }
+        | Request::CancelHelpers { .. }
         | Request::HelperReply { .. }
         | Request::HelperNotice { .. }
         | Request::HelperApproval { .. }
@@ -626,6 +632,11 @@ pub enum Reply {
   /// The helper is being stopped.
   Cancelled {
     workspace: String,
+  },
+  /// These helpers (of the ones asked for) were queued or running and
+  /// are being stopped.
+  CancelledHelpers {
+    workspaces: Vec<String>,
   },
   /// The approval answer went to the helper.
   Answered {
@@ -1237,6 +1248,7 @@ impl Supervisor {
         self.message(&workspace, &text)
       }
       Request::CancelHelper { workspace } => self.cancel(&workspace),
+      Request::CancelHelpers { workspaces } => self.cancel_many(&workspaces),
       Request::HelperReply {
         workspace,
         id,
@@ -1555,6 +1567,31 @@ impl Supervisor {
     self.wake.notify_all();
     Ok(Reply::Cancelled {
       workspace: name.to_string(),
+    })
+  }
+
+  /// Stops those of `names` that are queued or running, under one lock:
+  /// a queued one sees that it is stopped before a slot frees up.
+  fn cancel_many(&self, names: &[String]) -> Result<Reply> {
+    for name in names {
+      workspace::validate_name(name)?;
+    }
+    let mut stopped = Vec::new();
+    {
+      let mut sched = self.sched.lock().unwrap();
+      for name in names {
+        if let Some(run) = sched.runs.get_mut(name)
+          && !run.stop
+        {
+          run.stop = true;
+          run.cancelled = true;
+          stopped.push(name.clone());
+        }
+      }
+    }
+    self.wake.notify_all();
+    Ok(Reply::CancelledHelpers {
+      workspaces: stopped,
     })
   }
 
@@ -3247,6 +3284,9 @@ mod tests {
       },
       Request::CancelHelper {
         workspace: "p-fix".into(),
+      },
+      Request::CancelHelpers {
+        workspaces: vec!["p-fix".into(), "p-docs".into()],
       },
       Request::HelperReply {
         workspace: "p-fix".into(),

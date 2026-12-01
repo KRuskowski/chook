@@ -179,7 +179,7 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
 | Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Backspace in the empty box | remove the last attached file |
-| Ctrl+C | empty the box, or stop an answer (while chook works: the box first, if there is text in it) |
+| Ctrl+C | empty the box, or stop (while chook works: the box first, if there is text in it): the answer and the session's helpers (see [subagents.md](subagents.md#stopping-everything)) |
 | Ctrl+L | clear the screen |
 | Ctrl+O | the whole output of the last command the model ran (`/output`) |
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
@@ -187,7 +187,7 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
 | **Alt+1** … **Alt+9** | watch helper 1 to 9 (in the full screen, Alt+1 … Alt+7 pick its tabs; there the Agents tab, Alt+2, watches helpers) |
 | **Alt+0** | back to the main agent |
-| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent; while chook works, in the empty box: the last queued message back, or (nothing queued) stop the answer |
+| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent; while chook works, in the empty box: the last queued message back, or (nothing queued) stop, as Ctrl+C does |
 | Up in the empty box while chook works | the last queued message back into the box |
 
 While a row of the panel is highlighted:
@@ -253,7 +253,7 @@ The box keeps working while the model answers or runs tools: typing, editing, hi
  ╰──────────────────────────────────────────────────────────╯
 ```
 
-It goes to the model after the current round of tool calls, or starts the next turn when the answer ends first; then it appears in the conversation like a question (`› also check the tests`). Up or Esc in the empty box takes the last queued message back for editing. Esc in the empty box with nothing queued stops the answer, as Ctrl+C does; Ctrl+C with text in the box empties the box first. Whatever was still queued when the answer stopped comes back into the box. Ctrl+D leaves only once the answer is done.
+It goes to the model after the current round of tool calls, or starts the next turn when the answer ends first; then it appears in the conversation like a question (`› also check the tests`). Up or Esc in the empty box takes the last queued message back for editing. Esc in the empty box with nothing queued stops the answer, as Ctrl+C does; Ctrl+C with text in the box empties the box first. Both stop the session's helpers too, unless `[helpers] stop_with_main = false`: a line says which (`stopped: main agent + 2 helpers (api, docs); …`), and the helpers' work so far stays in their workspaces (see [subagents.md](subagents.md#stopping-everything)). `/cancel NAME`, or `c` on a helper's row, stops one helper only. Whatever was still queued when the answer stopped comes back into the box. Ctrl+D leaves only once the answer is done.
 
 When chook asks for your yes while you type, the question waits until you pause typing, and your text stays in the box; the question then has the keys (`y`, `n`, ...) until you answer it, and the box has them again after.
 

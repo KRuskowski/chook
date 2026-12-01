@@ -700,10 +700,23 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       };
       ready(value(withdrawn))
     }),
-    method::TURN_CANCEL => {
-      engine.cancel();
-      ready(Ok(json!({})))
-    }
+    method::TURN_CANCEL => with_params!(p::CancelParams, |p| {
+      // The turn stops at once; the helpers may wait for the supervisor,
+      // off the reader's way.
+      let (turn, with_helpers) = engine.stop_turn(p.helpers);
+      if !with_helpers {
+        return ready(value(p::Stopped {
+          turn,
+          helpers: Vec::new(),
+        }));
+      }
+      off_thread(engine, move |e| {
+        Ok(p::Stopped {
+          turn,
+          helpers: e.stop_helpers(),
+        })
+      })
+    }),
     method::APPROVAL_ANSWER => with_params!(p::AnswerParams, |p| {
       ready(
         engine

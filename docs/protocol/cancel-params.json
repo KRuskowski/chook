@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`turn/cancel`: stops the running turn, and by default the session's\nhelpers too.",
+  "properties": {
+    "helpers": {
+      "description": "Also stop every queued or running helper of the session (their\nwork so far stays in their workspaces; queued ones never start).\nDefault: the user's `[helpers] stop_with_main` (true unless set);\nfalse stops only the main agent's turn.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "title": "CancelParams",
+  "type": "object"
+}

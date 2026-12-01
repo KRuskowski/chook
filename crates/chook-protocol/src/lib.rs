@@ -215,8 +215,11 @@ pub mod method {
   pub const TURN_SEND: &str = "turn/send";
   /// No params → [`crate::Accepted`]: asks the last question again.
   pub const TURN_RETRY: &str = "turn/retry";
-  /// No params → `{}`. Stops what the running turn waits for; queued
-  /// messages are taken back (`queued_message_withdrawn`).
+  /// [`crate::CancelParams`] → [`crate::Stopped`]. Stops what the
+  /// running turn waits for; queued messages are taken back
+  /// (`queued_message_withdrawn`). By default (`[helpers]
+  /// stop_with_main`) it also stops every queued or running helper of
+  /// the session; their work so far stays in their workspaces.
   pub const TURN_CANCEL: &str = "turn/cancel";
   /// [`crate::WithdrawParams`] → [`crate::Withdrawn`]: takes back a
   /// message that waits for the running turn (see `turn/send`).
@@ -2716,6 +2719,58 @@ impl Accepted {
   }
 }
 
+/// `turn/cancel`: stops the running turn, and by default the session's
+/// helpers too.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct CancelParams {
+  /// Also stop every queued or running helper of the session (their
+  /// work so far stays in their workspaces; queued ones never start).
+  /// Default: the user's `[helpers] stop_with_main` (true unless set);
+  /// false stops only the main agent's turn.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub helpers: Option<bool>,
+}
+
+/// The result of `turn/cancel`: what was stopped.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct Stopped {
+  /// A turn of the main agent was running (or waiting to start) and is
+  /// stopped.
+  #[serde(default)]
+  pub turn: bool,
+  /// The helpers that were stopped, by the name the session uses (the
+  /// short name, else the workspace), in order.
+  #[serde(default)]
+  pub helpers: Vec<String>,
+}
+
+impl Stopped {
+  /// One line for the user: `stopped: main agent + 2 helpers (api,
+  /// docs)`, or `nothing to stop`.
+  pub fn summary(&self) -> String {
+    let n = self.helpers.len();
+    let helpers = match n {
+      0 => String::new(),
+      1 => format!("1 helper ({})", self.helpers[0]),
+      _ => format!("{n} helpers ({})", self.helpers.join(", ")),
+    };
+    let what = match (self.turn, n) {
+      (false, 0) => return "nothing to stop".to_string(),
+      (true, 0) => "main agent".to_string(),
+      (false, _) => helpers,
+      (true, _) => format!("main agent + {helpers}"),
+    };
+    let kept = if n > 0 {
+      "; what the helpers changed so far stays in their workspaces"
+    } else {
+      ""
+    };
+    format!("stopped: {what}{kept}")
+  }
+}
+
 /// `turn/withdraw`: takes a queued message back.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -4619,6 +4674,8 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("send-params.json", one::<SendParams>()),
     ("attachment.json", one::<Attachment>()),
     ("accepted.json", one::<Accepted>()),
+    ("cancel-params.json", one::<CancelParams>()),
+    ("stopped.json", one::<Stopped>()),
     ("withdraw-params.json", one::<WithdrawParams>()),
     ("withdrawn.json", one::<Withdrawn>()),
     ("answer-params.json", one::<AnswerParams>()),
@@ -4797,6 +4854,30 @@ mod tests {
         .unwrap_or_else(|e| panic!("docs/protocol/{name}: {e}"));
       assert_eq!(have, want, "docs/protocol/{name} is out of date");
     }
+  }
+
+  #[test]
+  fn a_stop_says_what_it_stopped() {
+    let stopped = |turn: bool, helpers: &[&str]| Stopped {
+      turn,
+      helpers: helpers.iter().map(|h| h.to_string()).collect(),
+    };
+    assert_eq!(stopped(false, &[]).summary(), "nothing to stop");
+    assert_eq!(stopped(true, &[]).summary(), "stopped: main agent");
+    let kept = "; what the helpers changed so far stays in their workspaces";
+    assert_eq!(
+      stopped(true, &["api", "docs", "ui"]).summary(),
+      format!("stopped: main agent + 3 helpers (api, docs, ui){kept}")
+    );
+    assert_eq!(
+      stopped(false, &["api"]).summary(),
+      format!("stopped: 1 helper (api){kept}")
+    );
+    // Old servers answered `{}`.
+    let old: Stopped = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(old, Stopped::default());
+    let none: CancelParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(none.helpers, None);
   }
 
   #[test]

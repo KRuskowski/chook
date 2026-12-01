@@ -1438,7 +1438,7 @@ impl Repl {
         }
       }
       LiveRead::Withdraw => self.withdraw_last(),
-      LiveRead::Stop => self.engine.cancel(),
+      LiveRead::Stop => self.stop(),
       LiveRead::ShowOutput => self.show_output(None),
       LiveRead::Turn(TurnKey::Switch(Target::Helper(ws))) => {
         self.live_finish();
@@ -1572,7 +1572,7 @@ impl Repl {
           // Text in the box goes first, as Ctrl+C does in the idle box.
           let cleared = self.tui.as_mut().is_some_and(Tui::live_clear);
           if !cleared {
-            self.engine.cancel();
+            self.stop();
           }
           continue;
         }
@@ -1792,7 +1792,7 @@ impl Repl {
             self.engine.answer_continue(request.id, false)
           }
           Continue::Cancel => {
-            self.engine.cancel();
+            self.stop();
             Ok(())
           }
         }
@@ -4440,6 +4440,17 @@ impl Repl {
         let name = self.helper_name(&workspace);
         self.prefill = format!("/nick {name} ");
       }
+    }
+  }
+
+  /// Esc or Ctrl+C while the main agent works: stops its turn and, by
+  /// default (`[helpers] stop_with_main`), every helper of the session;
+  /// says which helpers it stopped.
+  fn stop(&mut self) {
+    let engine = self.engine.clone();
+    let stopped = tokio::task::block_in_place(|| engine.stop(None));
+    if !stopped.helpers.is_empty() {
+      note(stopped.summary());
     }
   }
 

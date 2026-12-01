@@ -441,6 +441,8 @@ enum Pending {
   Rewind(bool),
   /// `sandbox/set`.
   Sandbox,
+  /// `turn/cancel`: says which helpers it stopped too.
+  Stopped,
   Plain,
 }
 
@@ -1050,6 +1052,14 @@ impl Model {
         }
       }
       Pending::Sandbox => sandbox::answered(self, result),
+      Pending::Stopped => {
+        // The turn's own end says that it stopped; the helpers do not.
+        if let Ok(stopped) = parse::<p::Stopped>(result)
+          && !stopped.helpers.is_empty()
+        {
+          self.notice(NoticeKind::Note, stopped.summary());
+        }
+      }
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -1892,14 +1902,25 @@ impl Model {
     });
   }
 
-  /// Stops what the running turn waits for. Returns false when no turn
-  /// runs.
+  /// Stop: the running turn and, as the user's `[helpers]
+  /// stop_with_main` says (by default), every helper of the session.
+  /// Returns false when no turn runs.
   pub fn cancel_turn(&mut self) -> bool {
     if !self.ready() || !self.busy() {
       return false;
     }
-    self.request(method::TURN_CANCEL, Value::Null, Pending::Plain);
+    self.request(method::TURN_CANCEL, json!({}), Pending::Stopped);
     true
+  }
+
+  /// Stops only the main agent's turn, not its helpers (when the window
+  /// leaves the conversation).
+  fn cancel_main_turn(&mut self) {
+    self.request(
+      method::TURN_CANCEL,
+      json!({"helpers": false}),
+      Pending::Plain,
+    );
   }
 
   /// The approval request on show.
@@ -2362,7 +2383,10 @@ impl Model {
     let Some(Dialog::ConfirmSwitch(to)) = self.dialog.take() else {
       return;
     };
-    self.cancel_turn();
+    // Its helpers go on in their workspaces, as before.
+    if self.ready() && self.busy() {
+      self.cancel_main_turn();
+    }
     self.tab = Tab::Main;
     self.switching = true;
     match to {
@@ -3260,7 +3284,41 @@ mod tests {
     assert!(!m.cancel_turn());
     m.line(&event(json!({"type": "user_message", "text": "q"})));
     assert!(m.cancel_turn());
-    assert_eq!(methods(&m.take_outbox()), ["turn/cancel"]);
+    let out = m.take_outbox();
+    assert_eq!(methods(&out), ["turn/cancel"]);
+    // The helpers as the user's config says (by default: them too).
+    assert_eq!(out[0].params, json!({}));
+  }
+
+  #[test]
+  fn stop_says_which_helpers_it_stopped() {
+    let mut m = ready(false);
+    m.line(&event(json!({"type": "user_message", "text": "q"})));
+    assert!(m.cancel_turn());
+    let out = m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+        "turn": true, "helpers": ["api", "docs", "ui"]}})
+      .to_string(),
+    );
+    let said: Vec<&str> = m.notices.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(
+      said,
+      [
+        "stopped: main agent + 3 helpers (api, docs, ui); what the helpers \
+        changed so far stays in their workspaces"
+      ]
+    );
+    // Only the main agent: its turn's end says so, nothing more.
+    m.notices.clear();
+    assert!(m.cancel_turn());
+    let out = m.take_outbox();
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+        "turn": true, "helpers": []}})
+      .to_string(),
+    );
+    assert!(m.notices.is_empty(), "{:?}", m.notices);
   }
 
   #[test]
@@ -3504,6 +3562,8 @@ mod tests {
     m.switch_confirmed();
     let out = m.take_outbox();
     assert_eq!(methods(&out), ["turn/cancel", "session/new"]);
+    // The conversation's helpers go on.
+    assert_eq!(out[0].params, json!({"helpers": false}));
     // The answer may come before the event (they travel apart).
     m.line(
       &json!({"jsonrpc": "2.0", "id": out[1].id, "result": {

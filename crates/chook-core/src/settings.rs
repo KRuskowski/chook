@@ -91,6 +91,9 @@ pub struct HelperSettings {
   pub keep_merged: bool,
   /// A finished, unmerged helper is stale after this many days.
   pub stale_days: u32,
+  /// Stop stops the helpers too (`[helpers] stop_with_main`; only the
+  /// user's config sets it).
+  pub stop_with_main: bool,
 }
 
 /// `[helpers] stale_days` when it is not set.
@@ -664,6 +667,7 @@ fn resolve_in(
       .stale_days
       .filter(|d| *d > 0)
       .unwrap_or(DEFAULT_STALE_DAYS),
+    stop_with_main: user_helpers.stop_with_main.unwrap_or(true),
   };
   let web_config = user.web.clone().unwrap_or_default();
   let mut web = WebSettings {

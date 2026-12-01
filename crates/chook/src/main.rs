@@ -1292,10 +1292,9 @@ fn start_tools(
     (Err(u), _, _) => Err(u.clone()),
     (Ok(_), _, Some(why)) => Err(helpers::Unavailable(why)),
     (Ok(hs), Some((client, confinement)), None) => Ok(Arc::new(
-      helpers::connect(Arc::clone(client), hs, *confinement).with_hygiene(
-        settings.helpers.keep_merged,
-        settings.helpers.stale_days,
-      ),
+      helpers::connect(Arc::clone(client), hs, *confinement)
+        .with_hygiene(settings.helpers.keep_merged, settings.helpers.stale_days)
+        .with_stop_with_main(settings.helpers.stop_with_main),
     )),
     (Ok(_), None, None) => {
       Err(helpers::Unavailable("the supervisor is not running".into()))

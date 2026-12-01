@@ -214,6 +214,9 @@ struct Shared {
   stop: AtomicBool,
   /// Stopped already (see [`Helpers::stop`]).
   stopped: AtomicBool,
+  /// The user stopped all work (see [`Helpers::stop_all`]): the model
+  /// starts and continues no helper until the next turn.
+  halted: AtomicBool,
   events: Mutex<SharedSink>,
   interrupt: Mutex<Arc<Interrupt>>,
   /// Questions, reports, news and the board (see [`crate::team`]).
@@ -286,6 +289,9 @@ pub struct Helpers {
   /// The workspaces as [`Helpers::usage`] last saw them, for the status
   /// while the supervisor is busy.
   usage: Mutex<Option<Vec<Usage>>>,
+  /// Stop (`turn/cancel`, Esc) stops the helpers too, unless the client
+  /// says otherwise (`[helpers] stop_with_main`, default true).
+  pub stop_with_main: bool,
 }
 
 /// What a prune did.
@@ -334,6 +340,7 @@ impl Helpers {
       started: Mutex::new(Vec::new()),
       stop: AtomicBool::new(false),
       stopped: AtomicBool::new(false),
+      halted: AtomicBool::new(false),
       events: Mutex::new(SharedSink::default()),
       interrupt: Mutex::new(Arc::new(Interrupt::default())),
     });
@@ -349,7 +356,14 @@ impl Helpers {
       keep_merged: false,
       stale_days: crate::settings::DEFAULT_STALE_DAYS,
       usage: Mutex::new(None),
+      stop_with_main: true,
     }
+  }
+
+  /// Whether Stop stops the helpers too (`[helpers] stop_with_main`).
+  pub fn with_stop_with_main(mut self, on: bool) -> Self {
+    self.stop_with_main = on;
+    self
   }
 
   /// The `[helpers]` settings for workspaces: whether merged ones stay,
@@ -659,6 +673,58 @@ impl Helpers {
     }
   }
 
+  /// Stop for everything (`turn/cancel`, Esc in the clients): stops
+  /// every queued or running helper of this session, all at once (their
+  /// work so far is committed in their workspaces; queued ones never
+  /// start), and the model starts or continues none until the next turn
+  /// ([`Helpers::resume_work`]). Returns the names of those stopped (the
+  /// short name where there is one), in order.
+  pub fn stop_all(&self) -> Result<Vec<String>> {
+    self.halt();
+    let workspaces: Vec<String> =
+      self.busy_workspaces().into_iter().map(|(w, _)| w).collect();
+    if workspaces.is_empty() {
+      return Ok(Vec::new());
+    }
+    let Reply::CancelledHelpers { workspaces } =
+      self.call(&Request::CancelHelpers { workspaces })?
+    else {
+      bail!("unexpected answer from the supervisor");
+    };
+    Ok(
+      workspaces
+        .iter()
+        .map(|w| self.shared.display_name(w))
+        .collect(),
+    )
+  }
+
+  /// The first, instant part of [`Helpers::stop_all`]: from now on the
+  /// model starts and continues no helper until the next turn.
+  pub fn halt(&self) {
+    self.shared.halted.store(true, Ordering::SeqCst);
+  }
+
+  /// The user stopped all work in this turn (see [`Helpers::stop_all`]).
+  pub fn halted(&self) -> bool {
+    self.shared.halted.load(Ordering::SeqCst)
+  }
+
+  /// A new turn: the model may start and continue helpers again.
+  pub fn resume_work(&self) {
+    self.shared.halted.store(false, Ordering::SeqCst);
+  }
+
+  /// A helper the model started or continued while the user stopped all
+  /// work (the stop came while the call ran): it is stopped at once.
+  fn stop_if_halted(&self, workspace: &str) {
+    if self.halted() {
+      let _ = self.call(&Request::CancelHelper {
+        workspace: workspace.to_string(),
+      });
+    }
+  }
+
   /// Deletes the workspace of a helper that is not running; the
   /// workspace's name and what its folder took.
   pub fn drop_workspace(&self, name: &str) -> Result<(String, Option<u64>)> {
@@ -894,6 +960,7 @@ impl Helpers {
       .push(workspace.clone());
     self.shared.update(&workspace, &model, state, None);
     self.start_poller();
+    self.stop_if_halted(&workspace);
     let base = match &base_branch {
       Some(b) => format!("`{b}` at {}", short(&base_commit)),
       None => format!("commit {}", short(&base_commit)),
@@ -1000,6 +1067,7 @@ impl Helpers {
       );
     }
     let workspace = self.resume(&workspace, text, None)?;
+    self.stop_if_halted(&workspace);
     Ok(format!(
       "`{workspace}` continues its work with your message, in its own \
        workspace on top of its earlier changes. Call wait_agents to wait \
@@ -1127,6 +1195,10 @@ impl Helpers {
     let head = match waited {
       Waited::Done => "All of them have finished.",
       Waited::Timeout => "Stopped waiting (timeout); some are still busy.",
+      Waited::Interrupted if self.halted() => {
+        "The user stopped all work: the helpers were stopped too; what \
+         they changed so far stays in their workspaces."
+      }
       Waited::Interrupted => {
         "The user stopped the wait (Ctrl+C); the helpers keep running."
       }

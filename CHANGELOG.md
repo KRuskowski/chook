@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Stop now stops everything that works for you.** Pressing Stop (the Stop button or Esc in the desktop app, Esc or Ctrl+C in the terminal) used to stop only the main assistant: helpers kept working in their own copies of the project, and the assistant could even send them on again. Now Stop ends the assistant's answer and stops all of its helpers at once, including ones still waiting for their turn. A line says what was stopped, for example "stopped: main agent + 3 helpers (api, docs, ui)".
+- Nothing is lost: what each helper changed until then stays in its copy of the project, where you can look at it, merge it, or let the helper go on later. A helper in the middle of a long-running command has that command stopped as well. Helpers that had not started yet never start, and nothing starts again by itself until you send your next message.
+- You can still stop a single helper (its Stop button in the desktop app, `/cancel NAME` in the terminal). If you prefer Stop to halt only the main assistant and let the helpers carry on, set `stop_with_main = false` under `[helpers]` in your settings.
+
 ## 0.2.1 — 2026-12-01
 
 A small release right after 0.2.0: `yolo` mode now really works without questions.

@@ -80,6 +80,7 @@ pub const SETTINGS: &[Setting] = &[
   setting("helpers.orchestrate", Kind::Bool, "true"),
   setting("helpers.keep_merged", Kind::Bool, "false"),
   setting("helpers.stale_days", Kind::Int { min: 1, max: 3650 }, "14"),
+  setting("helpers.stop_with_main", Kind::Bool, "true"),
   setting("max_agents", Kind::Int { min: 1, max: 16 }, "3"),
   setting(
     "agent.max_rounds",
