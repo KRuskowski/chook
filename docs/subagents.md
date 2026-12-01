@@ -73,6 +73,8 @@ The orchestrator needs helpers: in a folder that is not a git repository, in `pl
 
 The short name is what the model calls the helper, for example `login` or `docs`: lower-case letters, digits and dashes, starting with a letter, at most 24 characters, and not used by another helper of the same session that may still work or continue. Once that helper was merged or dropped, a new helper of the session can take the name: it goes on under it (the tools, the panel and the app's sidebar mean the new one from then on; the old workspace keeps its workspace name there) and finds the agent layer of the memory kept under the name, so what earlier `tests` helpers learned reaches the new `tests` helper too. The other helper tools accept it in place of the workspace name, the helper's line shows it (`login · my-project-fix-login (gemini) working…`), and programs that drive chook (see [protocol.md](protocol.md)) use it to watch the helper and send it messages. The workspace keeps its `<project>-<words>` name.
 
+Models do not always use the name they should. The helper tools (`message_agent`, `wait_agents`, `agent_status`, `agent_diff`, `request_merge`, `drop_agent`) also find a helper by its workspace name without the project in front, by the words given to `spawn_agent` as its `name` (`update-docs` for `my-project-update-docs`), ignoring upper and lower case, and by the unique start of any of these names (at least three letters). chook does not guess beyond that: for a name that fits no helper, or several, the model gets the list of the helpers' names, short and workspace names with their state, and picks one.
+
 Helpers cannot start helpers of their own.
 
 ## Questions, reports and the team board

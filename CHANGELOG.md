@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Llama models (for example Llama 4 Maverick through a company gateway) now work with chook's task list and helpers. The model often sent the right content in a slightly wrong form, for example the task list as a piece of text instead of a list, and chook refused it ("tasks must be a list"), so the model tried again and again. chook now puts such calls into the right form itself and carries on; a dim line says when it did. This works for every tool and every provider, and changes nothing for models that send the right form.
+- When a call is really wrong, for example a missing or misspelled detail, chook does not guess. The assistant gets a clear message with the exact details the tool expects and a small example, so it can correct itself on the next try instead of giving up.
+- The assistant can now address a helper by the names it naturally uses: the words it gave when starting the helper, the helper's name in any upper or lower case, or the start of the name. If no helper fits, it gets the list of helpers instead of a bare "there is no workspace named ...".
+- Llama 4 sometimes writes its actions in brackets, like `(update_tasks(...))`. chook now recognizes these and carries them out instead of showing them as text.
+
 ## 0.2.1 — 2026-12-01
 
 A small release right after 0.2.0: `yolo` mode now really works without questions.

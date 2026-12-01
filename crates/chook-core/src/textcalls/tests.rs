@@ -483,3 +483,56 @@ fn llama_answer_behind_its_own_header_is_kept() {
     run_split("<|header_start|>ipython<|header_end|>\n\n{\"result\": 1}");
   assert_eq!(seen.text, "");
 }
+
+/// As Llama 4 Maverick answered through a gateway: the call in
+/// parentheses, then a made-up message that repeats it.
+#[test]
+fn llama_call_in_parentheses() {
+  let seen = run_split(concat!(
+    "(multi_edit(path=\"a\", edits=[{\"old_text\": \"x\", ",
+    "\"new_text\": \"y\"}]))<|header_start|>assistant<|header_end|>\n\n",
+    "multi_edit(path=\"a\", edits=[])",
+  ));
+  assert_eq!(
+    seen.calls,
+    vec![(
+      "multi_edit".into(),
+      json!({"path": "a", "edits": [{"old_text": "x", "new_text": "y"}]})
+    )]
+  );
+  assert_eq!(seen.text, "");
+  let seen = run_split("( read_file(path=\"a\") )\n(search(query=\"b\"))");
+  assert_eq!(seen.calls.len(), 2, "{seen:?}");
+  // Prose in parentheses stays prose.
+  for text in ["(see read_file(path=\"a\"))", "(read_file(path=\"a\") x)"] {
+    let seen = run_split(text);
+    assert!(seen.calls.is_empty(), "{text}: {seen:?}");
+    assert_eq!(seen.text, text);
+  }
+}
+
+/// Llama 4 sends a list as the text of a Python list; the call runs with
+/// the list (see crate::arguments).
+#[test]
+fn llama_list_sent_as_text_is_repaired() {
+  let seen = run_split(concat!(
+    "multi_edit(path=\"a\", ",
+    "edits=\"[{'old_text': 'x', 'new_text': 'y'}]\")",
+  ));
+  assert!(seen.invalid.is_empty(), "{seen:?}");
+  assert_eq!(
+    seen.calls,
+    vec![(
+      "multi_edit".into(),
+      json!({"path": "a", "edits": [{"old_text": "x", "new_text": "y"}]})
+    )]
+  );
+  let seen = run_split(concat!(
+    "<|channel|>commentary to=functions.read_file<|message|>",
+    "{\"path\": \"a\", \"line_start\": \"10\"}<|call|>",
+  ));
+  assert_eq!(
+    seen.calls,
+    vec![("read_file".into(), json!({"path": "a", "line_start": 10}))]
+  );
+}
