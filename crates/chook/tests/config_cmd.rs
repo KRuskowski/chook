@@ -165,6 +165,38 @@ fn settings_change_one_at_a_time_and_keep_the_comments() {
   );
 }
 
+/// Claude through `ant` from a folder of its own, the header's key
+/// quoted, as written by hand.
+const ANT_FILE: &str = "\
+# Test settings.
+key_store = \"file\"
+default = \"work\"
+
+[providers.work]
+url = \"https://llm.example.com/v1\"
+model = \"big\"
+
+[providers.anthropic]
+auth = \"bearer\"
+key_cmd = \"~/opt/anthropic-cli/ant auth print-credentials --access-token\"
+headers = { \"anthropic-beta\" = \"oauth-2025-04-20\" }
+";
+
+#[test]
+fn a_new_default_provider_leaves_how_its_key_is_got_alone() {
+  let home = Home::new(ANT_FILE);
+  let o = home.run(&["config", "set", "default", "anthropic"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  let changed =
+    ANT_FILE.replace("default = \"work\"", "default = \"anthropic\"");
+  assert_eq!(home.text(), changed);
+  // Asking for the ant sign-in again keeps the command that has it.
+  let o = home.run(&["config", "use-ant"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  assert_eq!(home.text(), changed);
+  assert!(out(&o).contains("signs in with ant already"), "{}", out(&o));
+}
+
 #[test]
 fn a_piped_key_is_tried_and_kept_only_when_it_works() {
   let url = mock();

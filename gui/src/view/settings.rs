@@ -908,13 +908,25 @@ fn providers(app: &App, width: f32) -> Vec<Widget> {
       .icon(Icon::Sparkles, pal().lavender)
       .bold("Claude without an API key", c.text)
       .label(13.5),
-    ui::markdown(
+  ];
+  let claude = report.providers.iter().find(|p| p.name == "anthropic");
+  if claude.is_some_and(crate::app::signs_in_with_ant) {
+    // The command it has stays as written: no button that would write
+    // another one.
+    ant.push(
+      Rich::new()
+        .icon(Icon::CircleCheck, c.success)
+        .add("anthropic signs in with your ant sign-in", c.text_secondary)
+        .label(12.5),
+    );
+  } else {
+    ant.push(ui::markdown(
       None,
       "Signed in with Anthropic's `ant` tool (`ant auth login`)? chook \
        can use that sign-in for the Claude API.",
       small_md(theme, c.text_secondary, 12.5),
-    ),
-    ui::row(
+    ));
+    ant.push(ui::row(
       8.0,
       32.0,
       vec![ui::icon_button(
@@ -924,8 +936,8 @@ fn providers(app: &App, width: f32) -> Vec<Widget> {
         Look::Normal,
         theme,
       )],
-    ),
-  ];
+    ));
+  }
   if let Some(e) = app.settings_view.as_ref().and_then(|v| v.errors.get("ant"))
   {
     ant.push(Rich::new().add(e, c.error).label(12.5));

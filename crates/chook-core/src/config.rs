@@ -1896,6 +1896,10 @@ pub fn edit_config_at(
   parse_file_config(&new).map_err(|e| {
     anyhow!("the changed config file would be invalid ({e:#}); not written")
   })?;
+  // Nothing changed: the file stays as it is, not even written again.
+  if new == text && path.is_file() {
+    return Ok(());
+  }
   if let Some(dir) = path.parent() {
     std::fs::create_dir_all(dir)
       .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -1912,7 +1916,7 @@ pub fn edit_config_at(
 /// Sets `default = "<name>"` at the top level.
 pub fn set_default(doc: &mut toml_edit::DocumentMut, name: &str) {
   let first_setting = !doc.as_table().iter().any(|(_, item)| item.is_value());
-  doc["default"] = toml_edit::value(name);
+  put_value(doc.as_table_mut(), "default", name.into());
   if first_setting {
     keep_file_comment_on_top(doc, "default");
   }
@@ -2000,9 +2004,41 @@ pub fn set_provider_fields(
     .and_then(|s| s.as_table_like_mut())
     .with_context(|| format!("[providers.{name}] is not a table"))?;
   for (key, value) in fields {
-    section.insert(key, toml_edit::value(*value));
+    put_value(section, key, (*value).into());
   }
   Ok(())
+}
+
+/// Puts `value` at `key` of `table`, changing nothing else: a value that
+/// is there already keeps its key as written and the comments around it,
+/// and an equal one stays as it is (its quotes too).
+pub(crate) fn put_value(
+  table: &mut dyn toml_edit::TableLike,
+  key: &str,
+  value: toml_edit::Value,
+) {
+  match table.get_mut(key) {
+    Some(toml_edit::Item::Value(old)) => {
+      let same = match (old.as_str(), value.as_str()) {
+        (Some(a), Some(b)) => a == b,
+        _ => {
+          let mut bare = old.clone();
+          bare.decor_mut().clear();
+          bare.to_string() == value.to_string()
+        }
+      };
+      if same {
+        return;
+      }
+      let decor = old.decor().clone();
+      let mut value = value;
+      *value.decor_mut() = decor;
+      *old = value;
+    }
+    _ => {
+      table.insert(key, toml_edit::Item::Value(value));
+    }
+  }
 }
 
 /// Adds `rule` to its list in `[permissions]` (creating both if needed).
@@ -2828,6 +2864,40 @@ auth = \"none\"
     let cfg = parse_file_config(&text).unwrap();
     assert_eq!(cfg.default.as_deref(), Some("work"));
     assert_eq!(cfg.providers["work"].url.as_deref(), Some("http://h/v1"));
+  }
+
+  #[test]
+  fn a_login_changes_only_the_values_it_sets() {
+    let text = "default = 'work'   # mine\n\n[providers.work]\n\
+       url = 'http://h/v1'   # the office\n\"model\" = \"m-1\"\n\
+       key_cmd = \"~/bin/key work\"\n";
+    let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+    // The same values: nothing changes, quotes included.
+    set_provider_fields(&mut doc, "work", &[("url", "http://h/v1")]).unwrap();
+    set_default(&mut doc, "work");
+    assert_eq!(doc.to_string(), text);
+    // New ones replace the value only.
+    set_provider_fields(&mut doc, "work", &[("model", "m-2")]).unwrap();
+    set_default(&mut doc, "other");
+    assert_eq!(
+      doc.to_string(),
+      text
+        .replace("'work'   # mine", "\"other\"   # mine")
+        .replace("\"m-1\"", "\"m-2\"")
+    );
+  }
+
+  #[test]
+  fn an_edit_that_changes_nothing_does_not_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, EXISTING).unwrap();
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    edit_config_at(&path, |_| Ok(())).unwrap();
+    let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(before, after);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
   }
 
   #[test]
