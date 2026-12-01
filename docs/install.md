@@ -38,7 +38,7 @@ minisign -Vm SHA256SUMS -p chook-release.pub
 In PowerShell on Windows (prints `True` if the file is intact):
 
 ```powershell
-$file = 'chook-0.2.2-x86_64.msi'
+$file = 'chook-0.2.3-x86_64.msi'
 $line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -First 1
 (Get-FileHash $file -Algorithm SHA256).Hash -eq $line.Line.Split(' ')[0]
 ```
@@ -46,7 +46,7 @@ $line = Select-String -Path SHA256SUMS -SimpleMatch "  $file" | Select-Object -F
 ## Debian and Ubuntu
 
 ```sh
-sudo apt install ./chook_0.2.2-1_amd64.deb
+sudo apt install ./chook_0.2.3-1_amd64.deb
 ```
 
 The `./` tells apt to install the file instead of looking the name up online. The package puts `chook` into `/usr/bin`, installs the man page (`man chook`) and tab completion for bash, zsh and fish, adds chook to your desktop's app menu (it opens in a terminal), and works on every Debian and Ubuntu release, old or new, because the program inside is a static binary. On Ubuntu 23.10 and later (and other systems with AppArmor 4) it also installs and loads a small AppArmor profile, `/etc/apparmor.d/chook`, that lets chook use user namespaces, which its sandbox for commands needs to keep the repositories' `.git` read only ([docs/commands.md](commands.md#ubuntu-and-apparmor)); it gives chook no other rights. To remove chook: `sudo apt remove chook` (the profile goes with it).
@@ -66,7 +66,7 @@ The repository is signed with its own key, which apt checks; `signed-by` makes a
 For the desktop app, install its package together with chook's (on ARM64, the two `arm64` packages):
 
 ```sh
-sudo apt install ./chook_0.2.2-1_amd64.deb ./chook-gui_0.2.2-1_amd64.deb
+sudo apt install ./chook_0.2.3-1_amd64.deb ./chook-gui_0.2.3-1_amd64.deb
 ```
 
 It adds chook-gui to the app menu, with the graphics and keyboard libraries it needs. `sudo apt remove chook-gui` removes it again.
@@ -76,15 +76,15 @@ It adds chook-gui to the app menu, with the graphics and keyboard libraries it n
 Double-click the `.msi`, or run it from a terminal:
 
 ```powershell
-msiexec /i chook-0.2.2-x86_64.msi
+msiexec /i chook-0.2.3-x86_64.msi
 ```
 
 - **Just for you (default):** no administrator rights needed. chook goes into `%LOCALAPPDATA%\Programs\chook` and that folder is added to your own `PATH`. Open a new terminal afterwards and run `chook --version`.
 - **Start menu:** the installer adds a **chook** entry. It opens a terminal window in your profile folder with chook running; the window stays open after chook ends, so you can read its messages or start it again. A second entry, **chook desktop**, opens the [desktop app](../README.md#the-desktop-app).
-- **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.2.2-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
-- **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.2.2-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
+- **For everyone on the computer:** from an administrator terminal, `msiexec /i chook-0.2.3-x86_64.msi ALLUSERS=1`. chook goes into `C:\Program Files\chook` and onto the system `PATH`.
+- **Silent install** (scripts, Intune, SCCM and other deployment tools): `msiexec /i chook-0.2.3-x86_64.msi /qn`, plus `ALLUSERS=1` for a per-machine install. Deployment tools that run as SYSTEM need `ALLUSERS=1`, otherwise chook is installed for the SYSTEM account only.
 - **Updates:** installed just for you, chook updates itself (see [updates.md](updates.md)): it downloads the new MSI in the background, checks its signature and installs it silently the next time it starts while no other chook runs, or right away with `chook update`. Installed for everyone, chook only says that a new version is out; the administrator installs it. Installing a newer `.msi` by hand replaces the older version in the same scope as well; there is no need to uninstall first.
-- **Uninstall:** *Settings → Apps → Installed apps → chook*, or `msiexec /x chook-0.2.2-x86_64.msi /qn`. This also takes the folder off the `PATH` again.
+- **Uninstall:** *Settings → Apps → Installed apps → chook*, or `msiexec /x chook-0.2.3-x86_64.msi /qn`. This also takes the folder off the `PATH` again.
 - **PowerShell tab completion:** the installer puts the completion script next to `chook.exe`. To enable it, add this line to your PowerShell profile (`notepad $PROFILE`):
 
   ```powershell

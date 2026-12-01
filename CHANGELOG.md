@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-01
 
 You can now always see which version of chook you are using, and the desktop app has a quick way back to the conversation.
 
@@ -9,9 +9,10 @@ You can now always see which version of chook you are using, and the desktop app
 - "Check for updates" in the About section looks for a new version right away instead of waiting for the daily check, and says what happens next for your kind of installation.
 - The version is also shown quietly at the bottom of the start screen (a click opens About), and when you rest the pointer on the menu button in a session.
 - **Back to the conversation in one click.** In the desktop app, the project's name at the top left is now a button that brings you back to the main conversation from wherever you are: the memory, a helper's or a workspace's view, a side panel, Settings, or the editor taking the conversation's place. Whenever the conversation is out of view, a speech-bubble button on the right of the header does the same, and Esc does too in a helper's or a workspace's view when nothing is running. Each view keeps what you had there for next time.
-- **In the terminal**, `/version` (or `/about`) prints the version, the exact build, how chook was installed, whether a newer version is known, and where chook keeps its settings and data. `chook --version` now also names the exact build (for example `chook 0.2.2 (abc1234)`), and `chook version` prints the same details as `/version`. The full-screen view shows the version at the bottom of its side panel and in the line it leaves behind when you quit.
+- **In the terminal**, `/version` (or `/about`) prints the version, the exact build, how chook was installed, whether a newer version is known, and where chook keeps its settings and data. `chook --version` now also names the exact build (for example `chook 0.2.3 (abc1234)`), and `chook version` prints the same details as `/version`. The full-screen view shows the version at the bottom of its side panel and in the line it leaves behind when you quit.
 - Custom commands can no longer be named `/version` or `/about`; chook points out such a file so you can rename it.
 - For programs that talk to chook: the answer to `initialize` now includes how chook was built (`build`), and `chook version --json` reports the version, installation and update status (see docs/protocol.md).
+- The animation of the desktop app at the top of the project page shows the app as it is now: a file opened from the conversation in the editor beside it, the memory view with thousands of notes, the way back to the conversation, and About.
 
 ## 0.2.2 — 2026-12-01
 

@@ -4,7 +4,7 @@
 
 An AI assistant that works on your files: it reads and changes your project, runs your builds and tests, and hands bigger jobs to a team of helper agents. In the terminal or in a desktop app, with any OpenAI-compatible API and with Claude, locked into your project folder by the operating system.
 
-<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui: the start screen, a project opened, a fix with its task list, a change approved on a card and the tests running in a command card, the model picker searched for Llama, the sandbox popover, and the larger editor with Markdown in colour" width="840"></p>
+<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui: a fix with its task list, a change approved on a card and the tests running in a command card; the changed file opened from a line of work in the editor beside the conversation, with a search marking every match; the memory view with 2,412 notes, filtered by layer, sorted by date, one note open on the right and four selected; back to the conversation with the speech-bubble button; the sandbox popover; and Settings › About with the versions" width="840"></p>
 
 <p align="center"><img src="docs/assets/demo.gif" alt="chook in the terminal, full screen: a question typed with the slash menu open, an answer that reads files and runs the tests, the task list ticking off its steps, a helper agent at work in the Agents tab, and the side pane with helpers, tasks and memory next to the conversation" width="840"></p>
 
@@ -15,7 +15,7 @@ Download from the [releases page](https://github.com/KRuskowski/chook/releases):
 | System | Download |
 |---|---|
 | Windows | `chook-<version>-x86_64.msi`: no administrator rights needed, adds **chook** (terminal) and **chook desktop** to the Start menu, keeps itself up to date |
-| Debian, Ubuntu | chook's apt repository, so `apt upgrade` updates it ([four setup lines](docs/install.md#debian-and-ubuntu)), or the packages: `sudo apt install ./chook_0.2.0-1_amd64.deb ./chook-gui_0.2.0-1_amd64.deb` |
+| Debian, Ubuntu | chook's apt repository, so `apt upgrade` updates it ([four setup lines](docs/install.md#debian-and-ubuntu)), or the packages: `sudo apt install ./chook_0.2.3-1_amd64.deb ./chook-gui_0.2.3-1_amd64.deb` |
 | Any Linux | `chook-<version>-x86_64.AppImage`: chook and the desktop app in one file that updates itself (`aarch64` for ARM64); `chook-<version>-x86_64-linux.tar.gz`: one static binary for scripts and servers |
 | From source (also macOS) | `cargo install --git https://github.com/KRuskowski/chook chook` with Rust 1.91 or newer; the desktop app: `cd gui && cargo build --release` |
 
@@ -35,19 +35,19 @@ In the chat, type `/` for the list of commands, Shift+Tab to switch the mode, an
 
 ## Two ways to use it
 
-**The terminal app** takes the whole window: tabs for the chat, the helper agents, the memory, the workspaces, the task list, the team board and the changed files; a scrollback with search; a side pane that keeps helpers, tasks and memory in view. Everything works with the keyboard alone (Alt+1…7, `j`/`k`, single-letter actions) and with the mouse. `chook --inline` keeps the chat below your shell's output instead. See [docs/tui.md](docs/tui.md).
+**The terminal app** takes the whole window: tabs for the chat, the helper agents, the memory, the workspaces, the task list, the team board and the changed files; a scrollback with search; a side pane that keeps helpers, tasks and memory in view. Everything works with the keyboard alone (Alt+1…7, `j`/`k`, single-letter actions) and with the mouse; `/version` says which build you run. `chook --inline` keeps the chat below your shell's output instead. See [docs/tui.md](docs/tui.md).
 
-**The desktop app** (`chook-gui`) shows the same sessions in a window: several projects in tabs, helpers in a sidebar, changes approved on cards in the conversation, a Settings screen, editors in Fira Code, zoom, and a memory view. It talks to chook in the background, so chook keeps all of its protection. See [gui/README.md](gui/README.md).
+**The desktop app** (`chook-gui`) shows the same sessions in a window: several projects in tabs, helpers in a sidebar, changes approved on cards in the conversation, a Settings screen and zoom. An editor beside the conversation opens your message, your instruction files, memory notes and any project file (a file named on a line of work is a link), in tabs, with find and replace, a status bar and Markdown's preview side by side. The memory view is built for thousands of notes: layers and filters on the left, a sortable table, the chosen note on the right, several selected at once. The project's name, or the speech bubble, leads back to the conversation from any view; Settings › About (also in the ☰ menu) shows the versions. It talks to chook in the background, so chook keeps all of its protection. See [gui/README.md](gui/README.md).
 
 ## What it does
 
-**Any provider.** OpenAI, Mistral, Gemini, DeepSeek, Groq, xAI, OpenRouter, Ollama, a LiteLLM gateway or your own server, and Claude through Anthropic's own API with your API key (prompt caching and web search included). `/model` picks the model and effort, with prices and context sizes; the cost and context meter update after every step. Model quirks (gpt-oss, Llama, Mistral) are handled for you. [docs/providers.md](docs/providers.md)
+**Any provider.** OpenAI, Mistral, Gemini, DeepSeek, Groq, xAI, OpenRouter, Ollama, a LiteLLM gateway or your own server, and Claude through Anthropic's own API with your API key (prompt caching and web search included). `/model` picks the model and effort, with prices and context sizes; the cost and context meter update after every step. Model quirks (gpt-oss, Llama, Mistral) are handled for you, and a tool call sent in a slightly wrong form is put right instead of refused. [docs/providers.md](docs/providers.md)
 
-**Works on your files, safely.** chook reads, searches, edits, moves and deletes files in your project and shows every diff. Five modes, from read-only `plan` to `yolo`, plus rules per path, decide what needs your yes. `/undo` and `/rewind` take changes back in any folder, git or not. Projects can span several folders. [docs/agent.md](docs/agent.md), [docs/permissions.md](docs/permissions.md), [docs/projects.md](docs/projects.md)
+**Works on your files, safely.** chook reads, searches, edits, moves and deletes files in your project and shows every diff. Five modes, from read-only `plan` to `yolo` (which asks nothing it does not have to), plus rules per path, decide what needs your yes. `/undo` and `/rewind` take changes back in any folder, git or not. Projects can span several folders. [docs/agent.md](docs/agent.md), [docs/permissions.md](docs/permissions.md), [docs/projects.md](docs/projects.md)
 
 **Runs your builds and tests in a sandbox.** Commands can change the project and use your toolchains, but not your keys or personal files; they get secure web connections (HTTPS) only, or none if you say so. Landlock on Linux, an AppContainer on Windows. [docs/commands.md](docs/commands.md)
 
-**Helper agents and workspaces.** In a git project chook leads a team: it plans, hands parts of the work to helpers that each work in their own copy of the project, answers their questions, keeps a shared board of decisions, reviews their work and merges it with your yes. Watch them live, talk to them, and see what their copies take on disk; merged copies are cleaned up. [docs/subagents.md](docs/subagents.md), [docs/workspaces.md](docs/workspaces.md)
+**Helper agents and workspaces.** In a git project chook leads a team: it plans, hands parts of the work to helpers that each work in their own copy of the project, answers their questions, keeps a shared board of decisions, reviews their work and merges it with your yes. Stop halts the assistant and its helpers at once; what they changed stays in their copies. Watch them live, talk to them, and see what their copies take on disk; merged copies are cleaned up. [docs/subagents.md](docs/subagents.md), [docs/workspaces.md](docs/workspaces.md)
 
 **A task list.** For a job of several steps chook writes a short plan and ticks it off as it goes.
 
