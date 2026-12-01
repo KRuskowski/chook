@@ -22,6 +22,35 @@
       },
       "type": "object"
     },
+    "BuildInfo": {
+      "description": "How a chook program was built: the commit of its source and the\nplatform. The commit is unknown for builds outside a git checkout\n(from crates.io or a source archive) unless the builder named it\n(`CHOOK_BUILD_COMMIT`).",
+      "properties": {
+        "commit": {
+          "default": null,
+          "description": "The commit's short hash (`abc1234`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "date": {
+          "default": null,
+          "description": "The commit's date (`2026-12-01`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "The platform it was built for (`x86_64-unknown-linux-gnu`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
     "Capabilities": {
       "properties": {
         "approvals": {
@@ -1011,6 +1040,18 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "build": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "How this chook was built; none from chook before 0.2.3."
+    },
     "capabilities": {
       "$ref": "#/$defs/Capabilities"
     },

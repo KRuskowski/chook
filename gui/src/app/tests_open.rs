@@ -844,3 +844,273 @@ fn the_sandbox_popover_makes_its_settings_the_default_for_new_sessions() {
   // Nothing went to the session: it has this already.
   assert!(!app.outbox().iter().any(|r| r.method == "sandbox/set"));
 }
+
+/// [`all_text`] without the colour markup of rich labels.
+fn plain_text(app: &App) -> String {
+  let mut out = String::new();
+  let mut in_tag = false;
+  for ch in all_text(app).chars() {
+    match ch {
+      '<' => in_tag = true,
+      '>' if in_tag => in_tag = false,
+      _ if !in_tag => out.push(ch),
+      _ => {}
+    }
+  }
+  out
+}
+
+/// An app build that does not change with every release or commit.
+fn fixed_build(app: &mut App) {
+  app.gui_build = crate::about::GuiBuild {
+    version: "0.2.2".into(),
+    commit: Some("abc1234".into()),
+    date: Some("2026-11-30".into()),
+    target: "x86_64-unknown-linux-gnu".into(),
+    gloomy: Some("0.3.3".into()),
+  };
+}
+
+/// What `chook version --json` prints: chook `version`, installed as
+/// `kind`, and `latest` when a newer release is known.
+fn version_report(version: &str, kind: &str, latest: Option<&str>) -> String {
+  let mut update = json!({"check": true,
+                          "checked_at": "2026-12-01T08:00:00+00:00"});
+  if let Some(v) = latest {
+    update["latest"] = json!(v);
+    update["url"] = json!(format!(
+      "https://github.com/KRuskowski/chook/releases/tag/v{v}"
+    ));
+    update["note"] = json!(
+      "It is downloaded and will be installed the next \
+                            time you start chook."
+    );
+  }
+  json!({
+    "version": version,
+    "build": {"commit": "abc1234", "date": "2026-11-30",
+              "target": "x86_64-unknown-linux-gnu"},
+    "protocol_version": 1,
+    "install": {"kind": kind, "label": "the AppImage", "automatic": true},
+    "update": update,
+    "data_dir": "/home/me/.local/share/chook",
+    "config_file": "/home/me/.config/chook/config.toml"
+  })
+  .to_string()
+}
+
+/// The calls of `chook version`.
+fn version_calls(cli: &ScriptedCli) -> Vec<Vec<String>> {
+  cli
+    .calls
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|(a, _)| a[0] == "version")
+    .map(|(a, _)| a.clone())
+    .collect()
+}
+
+#[test]
+fn about_shows_both_versions_the_build_and_how_chook_was_installed() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  fixed_build(&mut app);
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(Ok(version_report("0.2.2", "appimage", None)));
+  app.frame(size(), 0.0);
+  // The start screen's footer: the version, a click away from About.
+  let text = plain_text(&app);
+  assert!(text.contains("chook 0.2.2  ·  abc1234"), "{text}");
+  assert!(has_action(&app.ui, "settings:about"));
+  app.click("settings:about");
+  assert_eq!(
+    app.settings_view.as_ref().map(|v| v.section),
+    Some(Section::About)
+  );
+  rig.run(&mut app);
+  assert_eq!(version_calls(&rig.cli), [vec!["version", "--json"]]);
+  let text = plain_text(&app);
+  for want in [
+    "About chook",
+    "Desktop app",
+    "abc1234, 2026-11-30",
+    "chook (engine)",
+    "version 1",
+    "the toolkit the app draws with",
+    "x86_64-unknown-linux-gnu",
+    "AppImage",
+    "MIT",
+    "You have the newest version",
+    "installs a new version at the next start",
+    "What's new in 0.2.2",
+    "/home/me/.config/chook/config.toml",
+  ] {
+    assert!(text.contains(want), "{want} missing in:\n{text}");
+  }
+  assert!(!text.contains("different versions"), "{text}");
+  assert!(has_action(&app.ui, "about-check"));
+  assert!(has_action(&app.ui, "about-copy"));
+  // The links open this version's pages in the browser.
+  app.click("about-link:changelog");
+  app.click("about-link:github");
+  assert_eq!(
+    app.glue,
+    [
+      GlueRequest::OpenUrl(
+        "https://github.com/KRuskowski/chook/blob/v0.2.2/CHANGELOG.md".into()
+      ),
+      GlueRequest::OpenUrl("https://github.com/KRuskowski/chook".into()),
+    ]
+  );
+  // Details for a bug report.
+  let mut clip = MemoryClipboard::new();
+  app.copy_about(&mut clip);
+  let copied = clip.get_text().unwrap();
+  assert!(
+    copied.starts_with(
+      "chook-gui 0.2.2 (abc1234, 2026-11-30)\n\
+       chook 0.2.2 (abc1234, 2026-11-30)\nprotocol 1\ngloomy 0.3.3\n"
+    ),
+    "{copied}"
+  );
+  assert!(copied.contains("installed as AppImage"), "{copied}");
+}
+
+#[test]
+fn a_chook_of_another_version_is_warned_about() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  fixed_build(&mut app);
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(Ok(version_report("0.2.1", "deb", None)));
+  app.click("settings:about");
+  rig.run(&mut app);
+  assert!(app.version_mismatch().unwrap().contains("0.2.1"));
+  let text = plain_text(&app);
+  assert!(
+    text.contains("The app and chook are different versions"),
+    "{text}"
+  );
+  assert!(text.contains("This app is version 0.2.2, but the chook"));
+  assert!(text.contains("Debian package"));
+  // The start screen's footer says so too.
+  app.close_settings();
+  app.frame(size(), 0.0);
+  assert!(plain_text(&app).contains("chook is another version"));
+  // In a session the session's chook counts (its `initialize` answer).
+  let dir = tempfile::tempdir().unwrap();
+  let mut app = ready(dir.path());
+  fixed_build(&mut app);
+  let warning = app.version_mismatch().unwrap();
+  assert!(warning.contains("talks to is 0.1.0"), "{warning}");
+  app.click("app-menu");
+  let menu = app.menu.clone().expect("the app's menu");
+  let about = menu
+    .items
+    .iter()
+    .find(|i| i.action == "settings:about")
+    .expect("About in the menu");
+  assert!(about.label.contains("About chook 0.2.2"), "{}", about.label);
+  assert!(about.label.contains(&ui_icon::TriangleAlert.to_string()));
+  // The same version: no mark, no warning.
+  app.gui_build.version = "0.1.0".into();
+  assert_eq!(app.version_mismatch(), None);
+  app.click("app-menu");
+  let menu = app.menu.clone().unwrap();
+  let about = menu.items.iter().find(|i| i.action == "settings:about");
+  assert!(
+    !about
+      .unwrap()
+      .label
+      .contains(&ui_icon::TriangleAlert.to_string())
+  );
+}
+
+#[test]
+fn check_for_updates_asks_chook_and_shows_the_new_release() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  fixed_build(&mut app);
+  {
+    let mut answers = rig.cli.answers.lock().unwrap();
+    answers.push_back(Ok(version_report("0.2.2", "appimage", None)));
+    answers.push_back(Ok(version_report("0.2.2", "appimage", Some("0.2.3"))));
+  }
+  app.click("settings:about");
+  rig.run(&mut app);
+  assert!(!plain_text(&app).contains("Release page"));
+  app.click("about-check");
+  assert!(app.about.checking);
+  app.frame(size(), 0.0);
+  assert!(plain_text(&app).contains("Looking for a new version"));
+  // A second click while it asks does not ask twice.
+  app.click("about-check");
+  rig.run(&mut app);
+  assert_eq!(
+    version_calls(&rig.cli),
+    [
+      vec!["version", "--json"],
+      vec!["version", "--json", "--check"]
+    ]
+  );
+  assert!(!app.about.checking && app.about.checked);
+  let text = plain_text(&app);
+  assert!(text.contains("chook 0.2.3 is out"), "{text}");
+  assert!(text.contains("will be installed the next time"), "{text}");
+  assert!(has_action(&app.ui, "about-release"));
+  app.glue.clear();
+  app.click("about-release");
+  assert_eq!(
+    app.glue,
+    [GlueRequest::OpenUrl(
+      "https://github.com/KRuskowski/chook/releases/tag/v0.2.3".into()
+    )]
+  );
+}
+
+#[test]
+fn a_chook_that_cannot_report_its_version_is_said() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  fixed_build(&mut app);
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(Ok("chook answered a question instead".into()));
+  app.click("settings:about");
+  rig.run(&mut app);
+  let text = plain_text(&app);
+  assert!(text.contains("chook could not be asked"), "{text}");
+  assert!(text.contains("older than the app"), "{text}");
+  // The app's own facts are there all the same.
+  assert!(text.contains("abc1234, 2026-11-30"));
+  assert!(app.version_mismatch().is_none());
+}
+
+#[test]
+fn the_search_finds_about() {
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Behaviour);
+  app.settings_view.as_mut().unwrap().query = "version".into();
+  let rows = app.settings_rows();
+  assert!(rows.iter().any(|r| r.key == "about"), "no About row");
+  app.frame(size(), 0.0);
+  assert!(has_action(&app.ui, "cfg-go:about"));
+  app.click("cfg-go:about");
+  assert_eq!(
+    app.settings_view.as_ref().map(|v| v.section),
+    Some(Section::About)
+  );
+  assert!(app.about.loading);
+}

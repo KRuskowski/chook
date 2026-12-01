@@ -1,9 +1,10 @@
 //! The jobs the window glue does for the app that take a while or need
 //! the desktop: the folder and file dialogs, `chook config` commands
-//! (reading and changing the settings, keeping a key) and `chook
-//! project` commands (listing and changing the saved projects). Each runs
-//! off the window's thread and reports back through a channel; the
-//! window is woken when one finishes. The window's thread never waits
+//! (reading and changing the settings, keeping a key), `chook version`
+//! (Settings › About) and `chook project` commands (listing and
+//! changing the saved projects). Each runs off the window's thread and
+//! reports back through a channel; the window is woken when one
+//! finishes. The window's thread never waits
 //! for chook: on a busy computer starting chook can take many seconds,
 //! and a window that stops answering for long is closed by the desktop.
 //!
@@ -104,6 +105,8 @@ enum Done {
   },
   Files(Picked<Vec<PathBuf>>),
   Config(ConfigJob, Result<String, String>),
+  /// `chook version --json [--check]`: whether it checked, its answer.
+  Version(bool, Result<String, String>),
   Project {
     session: u64,
     then: Option<Launch>,
@@ -115,6 +118,8 @@ enum Done {
 /// A command of the `chook` program, run in order with the others.
 enum CliJob {
   Config(ConfigJob),
+  /// `chook version --json`, with `--check` when true.
+  Version(bool),
   /// `chook project ARGS`, for session `session`; what to open after.
   Project {
     session: u64,
@@ -152,6 +157,13 @@ impl Jobs {
           CliJob::Config(job) => {
             let (args, stdin) = job.command();
             Done::Config(job, cli.run(&args, stdin.as_deref()))
+          }
+          CliJob::Version(check) => {
+            let mut args = vec!["version".to_string(), "--json".into()];
+            if check {
+              args.push("--check".into());
+            }
+            Done::Version(check, cli.run(&args, None))
           }
           CliJob::Project {
             session,
@@ -229,6 +241,9 @@ impl Jobs {
         GlueRequest::Config(job) => {
           let _ = self.cli_tx.send(CliJob::Config(job));
         }
+        GlueRequest::Version(check) => {
+          let _ = self.cli_tx.send(CliJob::Version(check));
+        }
         other => rest.push(other),
       }
     }
@@ -269,6 +284,7 @@ fn deliver(app: &mut App, done: Done) {
     Done::Files(Picked::Cancelled) => {}
     Done::Files(Picked::Unavailable(why)) => app.glue_failed(&why),
     Done::Config(job, result) => app.config_done(job, result),
+    Done::Version(check, result) => app.version_done(check, result),
     Done::Project {
       session,
       then,

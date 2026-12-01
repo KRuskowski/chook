@@ -754,6 +754,22 @@ pub const COMMANDS: &[Command] = &[
   )
   .values(Values::Themes)
   .now_with_argument(),
+  cmd(
+    "/version",
+    Group::Display,
+    "",
+    "chook's version, build, installation, updates and folders (also \
+     /about)",
+  )
+  .alias(&["/about"])
+  .now()
+  .help(
+    "The version and the commit it was built from, the protocol, how \
+     chook was installed, whether a newer release is known, and where the \
+     config file and the data folder are. The same as `chook version` in \
+     a shell; `chook version --check` asks GitHub right away.",
+  )
+  .see("chook version, chook update"),
   cmd("/cluck", Group::Display, "", "a chicken fact").now(),
   cmd("/egg", Group::Display, "", "a surprise").hidden().now(),
 ];
@@ -1062,6 +1078,17 @@ mod tests {
     assert_eq!(find("/?").unwrap().name, "/help");
     assert!(find("/nope").is_none());
     assert!(topic("Keys").is_some());
+  }
+
+  #[test]
+  fn version_and_its_alias_about_are_in_the_catalogue() {
+    let c = find("/about").expect("/about");
+    assert_eq!(c.name, "/version");
+    assert_eq!(c.group, Group::Display);
+    // Only shows something: at once, also during a turn.
+    assert_eq!(c.busy, Busy::Now);
+    assert!(!c.required() && !c.hidden);
+    assert!(c.help.contains("chook version"), "{}", c.help);
   }
 
   #[test]

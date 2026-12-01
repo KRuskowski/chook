@@ -27,6 +27,7 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
   ("/folders", "folders"),
   ("/workspaces", "workspaces"),
   ("/help", "help"),
+  ("/version", "about"),
 ];
 
 /// The app's action for the built-in command `name` (or an alias).

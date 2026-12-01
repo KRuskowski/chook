@@ -185,7 +185,8 @@ impl State {
         // The jobs took these.
         GlueRequest::PickFiles
         | GlueRequest::PickFolder { .. }
-        | GlueRequest::Config(_) => {}
+        | GlueRequest::Config(_)
+        | GlueRequest::Version(_) => {}
       }
     }
     while let Ok(done) = self.done_rx.try_recv() {

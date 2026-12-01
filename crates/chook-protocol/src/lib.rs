@@ -2224,6 +2224,26 @@ pub struct InitializeResult {
   /// (`fun = false` in the config, `CHOOK_ANIMATIONS=off`).
   #[serde(default)]
   pub fact: Option<String>,
+  /// How this chook was built; none from chook before 0.2.3.
+  #[serde(default)]
+  pub build: Option<BuildInfo>,
+}
+
+/// How a chook program was built: the commit of its source and the
+/// platform. The commit is unknown for builds outside a git checkout
+/// (from crates.io or a source archive) unless the builder named it
+/// (`CHOOK_BUILD_COMMIT`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildInfo {
+  /// The commit's short hash (`abc1234`).
+  #[serde(default)]
+  pub commit: Option<String>,
+  /// The commit's date (`2026-12-01`).
+  #[serde(default)]
+  pub date: Option<String>,
+  /// The platform it was built for (`x86_64-unknown-linux-gnu`).
+  pub target: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -4800,6 +4820,71 @@ pub struct FileWritten {
   pub note: Option<String>,
 }
 
+// The program itself: `chook version --json`.
+
+/// What `chook version --json` prints: the version, the build, how chook
+/// was installed, what it knows about newer releases and its folders.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct VersionReport {
+  /// chook's version (`0.2.2`).
+  pub version: String,
+  pub build: BuildInfo,
+  /// The version of this protocol it speaks ([`PROTOCOL_VERSION`]).
+  pub protocol_version: u32,
+  pub install: InstallInfo,
+  pub update: UpdateReport,
+  /// chook's data folder (conversations, memory, the update cache).
+  #[serde(default)]
+  pub data_dir: Option<String>,
+  /// The config file (it may not exist yet).
+  #[serde(default)]
+  pub config_file: Option<String>,
+}
+
+/// How chook was installed, which decides how it is updated.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct InstallInfo {
+  /// `appimage`, `deb`, `msi-user`, `msi-machine`, `zip` or `other` (an
+  /// archive, `cargo install`, a build of one's own).
+  pub kind: String,
+  /// The same in words: "the AppImage", "the Debian package".
+  pub label: String,
+  /// chook puts a new version in place by itself (at the next start, or
+  /// with `chook update`).
+  #[serde(default)]
+  pub automatic: bool,
+}
+
+/// What chook knows about newer releases (see docs/updates.md).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct UpdateReport {
+  /// The daily look for a new version is on (`[updates] check`,
+  /// `CHOOK_NO_UPDATE_CHECK`).
+  #[serde(default)]
+  pub check: bool,
+  /// Why the daily look is off, when it is.
+  #[serde(default)]
+  pub off_because: Option<String>,
+  /// When chook last asked (RFC 3339); none when it never did.
+  #[serde(default)]
+  pub checked_at: Option<String>,
+  /// The newest release, when it is newer than this chook.
+  #[serde(default)]
+  pub latest: Option<String>,
+  /// Its release page.
+  #[serde(default)]
+  pub url: Option<String>,
+  /// What happens next, or what to do for this installation.
+  #[serde(default)]
+  pub note: Option<String>,
+  /// Why asking just now failed (`chook version --check`).
+  #[serde(default)]
+  pub error: Option<String>,
+}
+
 // The user's settings, outside a session: `chook config show --json`.
 
 /// What `chook config show --json` prints: the user's config file, the
@@ -5025,6 +5110,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("custom-command-text.json", one::<CustomCommandText>()),
     ("run-result.json", one::<RunResult>()),
     ("config-report.json", one::<ConfigReport>()),
+    ("version-report.json", one::<VersionReport>()),
   ]
 }
 

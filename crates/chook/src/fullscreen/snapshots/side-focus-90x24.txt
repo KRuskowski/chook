@@ -20,5 +20,5 @@
  ╭───────────────────────────────────────────────────────────╮  │
  │ > Ask anything · /help for commands                       │  │
  ╰───────────────────────────────────────────────────────────╯  │
-  (•> gemini · auto-edit                                        │
+  (•> gemini · auto-edit                                        │ chook 0.0.0 (abc1234)
  ↑↓ move  Enter watch  Esc back  Alt+S close  Alt+1…7 tabs                              ×

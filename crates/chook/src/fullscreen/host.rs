@@ -733,7 +733,7 @@ impl Host {
     let Some(st) = &self.ui.panels.data.status else {
       return s;
     };
-    let mut first = String::from("chook");
+    let mut first = format!("chook {}", crate::version_cmd::VERSION_TEXT);
     if let Some(t) = st.title.as_deref().filter(|t| !t.is_empty()) {
       first.push_str(&format!(" · \"{t}\""));
     }

@@ -267,6 +267,13 @@ fn control(app: &App, row: &Row) -> Widget {
       }
       b
     }
+    (Control::Link, "about") => ui::icon_button(
+      Icon::Info,
+      "About chook",
+      "cfg-go:about",
+      Look::Normal,
+      theme,
+    ),
     (Control::Link, "providers") => ui::icon_button(
       Icon::ArrowRight,
       "Providers & keys",
@@ -1094,7 +1101,9 @@ pub fn page(app: &App) -> Widget {
         .label(18.0),
     );
   }
-  if let Some(e) = &app.config.error {
+  // About asks chook in its own way and says so itself.
+  let about_page = !searching && v.section == Section::About;
+  if !about_page && let Some(e) = &app.config.error {
     content.push(callout(
       app,
       Icon::OctagonAlert,
@@ -1113,7 +1122,7 @@ pub fn page(app: &App) -> Widget {
         )],
       )],
     ));
-  } else if app.config.report.is_none() {
+  } else if !about_page && app.config.report.is_none() {
     content.push(ui::label("Reading your settings…", 13.0, c.text_secondary));
   }
   let rows = app.settings_rows();
@@ -1129,8 +1138,14 @@ pub fn page(app: &App) -> Widget {
       );
       last = Some(r.section);
     }
-    let needs_config = !r.key.starts_with("app.") && !r.key.starts_with("go.");
+    let needs_config = !r.key.starts_with("app.")
+      && !r.key.starts_with("go.")
+      && r.key != "about";
     if needs_config && app.config.report.is_none() {
+      continue;
+    }
+    if r.key == "about" && !searching {
+      content.extend(about::section(app, width));
       continue;
     }
     if r.key == "providers" && !searching {

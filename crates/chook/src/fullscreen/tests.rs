@@ -115,6 +115,8 @@ fn helpers() -> Vec<p::HelperInfo> {
 fn setup(cols: usize, rows: usize, prefs: Prefs) -> (Ui, Term) {
   let mut ui = Ui::new(cols, rows, prefs, false);
   ui.place = "proj".into();
+  // The same in every snapshot, whatever the release.
+  ui.version = "chook 0.0.0 (abc1234)".into();
   let (w, h) = ui.inner_size();
   (ui, chat(w, h, 60))
 }

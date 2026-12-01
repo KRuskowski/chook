@@ -102,6 +102,28 @@ impl Install {
     }
   }
 
+  /// A short name for programs: `appimage`, `deb`, `msi-user`,
+  /// `msi-machine`, `zip` or `other`.
+  pub fn kind(&self) -> &'static str {
+    match self {
+      Install::AppImage { .. } => "appimage",
+      Install::Deb { .. } => "deb",
+      Install::MsiUser { .. } => "msi-user",
+      Install::MsiMachine => "msi-machine",
+      Install::Zip { .. } => "zip",
+      Install::Other => "other",
+    }
+  }
+
+  /// The installation as the protocol reports it.
+  pub fn info(&self) -> chook_protocol::InstallInfo {
+    chook_protocol::InstallInfo {
+      kind: self.kind().into(),
+      label: self.describe().into(),
+      automatic: self.automatic(),
+    }
+  }
+
   /// A few words for messages: "the AppImage", "the Debian package".
   pub fn describe(&self) -> &'static str {
     match self {

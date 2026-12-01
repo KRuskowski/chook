@@ -345,6 +345,14 @@ fn a_whole_turn_over_json_rpc() {
   // A chicken fact for the client's start screen.
   let fact = result["fact"].as_str().unwrap_or_default();
   assert!(fact.len() > 10, "{init}");
+  // chook's version and the build: the commit when build.rs knew it.
+  assert_eq!(result["server_version"], env!("CARGO_PKG_VERSION"));
+  let build = &result["build"];
+  assert!(
+    build["target"].as_str().is_some_and(|t| !t.is_empty()),
+    "{init}"
+  );
+  assert_eq!(build["commit"].as_str(), option_env!("CHOOK_BUILD_COMMIT"));
   assert!(events.is_empty(), "no events before the answer: {events:?}");
 
   let send = server.send("turn/send", json!({"text": "write the notes"}));

@@ -33,6 +33,7 @@ mod tui;
 mod ui;
 mod update_cmd;
 mod verbs;
+mod version_cmd;
 mod workspaces_dialog;
 mod wrap;
 
@@ -83,7 +84,7 @@ Examples:
 #[derive(Debug, Parser)]
 #[command(
   name = "chook",
-  version,
+  version = version_cmd::VERSION_TEXT,
   about = "Talk to LLMs from the terminal through OpenAI-compatible APIs and \
            the Claude API",
   after_help = EXAMPLES
@@ -462,6 +463,10 @@ fn main() -> ExitCode {
   if update_cmd::wanted(&args) {
     return update_cmd::main(args[2..].to_vec());
   }
+  // `chook version`, `chook --version --verbose` (see `version_cmd`).
+  if version_cmd::wanted(&args) {
+    return version_cmd::main(args[1..].to_vec());
+  }
   // `chook memory ...`: the memory from the shell (see `memory_cli`).
   if memory_cli::wanted(&args) {
     return memory_cli::main(args[2..].to_vec());
@@ -487,6 +492,8 @@ fn main() -> ExitCode {
   }
   let cli = Cli::parse();
   trace::init();
+  // What `/version` tells, found before a session locks itself in.
+  version_cmd::prepare();
   if !in_sandbox() {
     // A downloaded update is put in place before anything else runs (and
     // before the lock), and the new chook runs instead of this one.

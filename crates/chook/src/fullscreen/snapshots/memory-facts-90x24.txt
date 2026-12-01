@@ -20,5 +20,5 @@
  ╭───────────────────────────────────────────────────────────╮  │
  │ > Ask anything · /help for commands                       │  │
  ╰───────────────────────────────────────────────────────────╯  │
-  (•> gemini · auto-edit                                        │
+  (•> gemini · auto-edit                                        │ chook 0.0.0 (abc1234)
  Enter read  / search  e describe  x forget  t done/open  Tab next layer  Esc back      ×

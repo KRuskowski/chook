@@ -100,6 +100,7 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/watch <name>` | watch a helper live and talk to it; `/main` goes back |
 | `/help [name]` | the commands by group; `/help model` explains one command, `/help keys` (or `modes`, `helpers`, `memory`, `commands`, `limits`, `steering`) a topic, `/help all` lists every command |
 | `/usage` (also `/cost`) | what the key has spent and its limit |
+| `/version` (also `/about`) | chook's version and commit, the protocol, how chook was installed, whether a newer release is known, and the config file and data folder (see [Which version you have](#which-version-you-have)) |
 
 Type `/` and a list of the commands opens under the box: typing filters it, Up and Down (or Ctrl+P and Ctrl+N) choose, Tab completes, Enter runs, Esc closes; after a command's name it lists the values of its argument (models, modes, themes, conversations, helpers). See [tui.md](tui.md#the-list-of-commands). A mistyped command is never sent to the model; to send a message that starts with `/`, write `//` or a space first.
 
@@ -268,6 +269,23 @@ Completion scripts ship in the release archives (`completions/`), or generate th
 | zsh | `chook --completions zsh > ~/.zfunc/_chook`, and in `~/.zshrc` before `compinit`: `fpath+=~/.zfunc` |
 | fish | `chook --completions fish > ~/.config/fish/completions/chook.fish` |
 | PowerShell | add `chook --completions powershell \| Out-String \| Invoke-Expression` to your `$PROFILE` |
+
+## Which version you have
+
+`chook --version` prints the version and, when chook was built from a git checkout (as the releases are), the commit it was built from: `chook 0.2.2 (abc1234)`. `chook version` (or `chook --version --verbose`) adds the details:
+
+```
+chook 0.2.2 (abc1234, 2026-11-30)
+  built for    x86_64-unknown-linux-gnu
+  protocol     version 1
+  installed as the AppImage
+  updates      up to date (last looked 2026-12-01 09:30)
+               chook looks once a day
+  config file  /home/me/.config/chook/config.toml
+  data folder  /home/me/.local/share/chook
+```
+
+`chook version --check` asks GitHub for the newest release first (as `chook update --check` does), `chook version --json` prints the same as JSON ([version-report.json](protocol/version-report.json)). A chook built from crates.io or a source archive has no commit and says so; builders can name it with `CHOOK_BUILD_COMMIT` (and `CHOOK_BUILD_DATE`) at build time. In a chat, `/version` (or `/about`) prints the same details; the start line begins with the version, the full screen's side pane shows it in its last row, and the line chook prints when you leave the full screen starts with it. The desktop app has it in Settings › About ([gui/README.md](../gui/README.md)).
 
 ## Updating chook
 

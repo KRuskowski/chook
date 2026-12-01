@@ -14,6 +14,8 @@
 //! - [`view`], [`ui`], [`highlight`]: the gloomy widgets.
 //! - [`editing`]: what the editor works out from a text (search,
 //!   lines, brackets).
+//! - [`about`]: the app's version and build, chook's, and the links of
+//!   Settings › About.
 //! - [`motion`]: the chick, the shimmer and the animations' timings.
 //! - [`sizes`]: the window's zoom and the sizes of code and text.
 //! - [`rpc`]: the child process and its reader threads.
@@ -23,6 +25,7 @@
 //! - [`projects`]: how a session's chook starts, saved projects of
 //!   several folders, path completion.
 
+pub mod about;
 pub mod app;
 pub mod attach;
 pub mod editing;

@@ -55,7 +55,7 @@ A tab (here Memory, by Alt+3) shows its list over the conversation; the chat's b
 
 - **The tab bar** has the mascot (with the poultry on), the folder chook works in, a tab for the chat and one for each panel: the helper agents (with how many run), the memory, the workspaces, the task list (with how far it is), the team board and the files the conversation changed. The current tab is underlined in the accent colour. Alt+1 to Alt+7 (or F1 to F7) open a tab, Ctrl+PgUp and Ctrl+PgDn go to the one before or after, or click one. On the right: the conversation's title (where it fits), how far back you are while you read further up (`↑ 40 of 212 lines back`, or `↑ 40/212` on a narrower window), `● working` while the model works, and the button for the side pane.
 - **The conversation** is the chat as you know it from the inline look: the conversation scrolls above the input box, the task list, the status line and the helper panel (described below). It has a scrollback of its own (the last 10,000 lines): see [Scrolling, searching and copying](#scrolling-searching-and-copying).
-- **The side pane** (Alt+S, or `◧ side` on the top right; on windows at least 80 columns wide) keeps an overview next to the conversation, set off by a thin line: the helpers with their state, the task list, the memory (how many facts the model's index lists, and the instruction files in use), how full the context window is and what the session cost. Alt+W (or Right in a tab) puts the keys there: Up and Down move, Enter on a helper watches it, Enter on a heading opens its tab, Esc (or Left, or Alt+W again) goes back. Clicks work there too.
+- **The side pane** (Alt+S, or `◧ side` on the top right; on windows at least 80 columns wide) keeps an overview next to the conversation, set off by a thin line: the helpers with their state, the task list, the memory (how many facts the model's index lists, and the instruction files in use), how full the context window is and what the session cost; its last row has chook's version (and commit), dim. Alt+W (or Right in a tab) puts the keys there: Up and Down move, Enter on a helper watches it, Enter on a heading opens its tab, Esc (or Left, or Alt+W again) goes back. Clicks work there too.
 - **The hint bar** shows the keys of the moment: those of the chat, of the tab (its actions, which can be clicked), of the side pane, of scroll mode, or of a question that waits. Notes such as `copied 42 characters` appear on its right for a few seconds. `×` (or Ctrl+T then `?`) hides it; `? keys` in the tab bar brings it back. When a tab's keys do not all fit, the rest is shown under the tab's list.
 
 The hint bar is there from 14 rows on; below 40 columns or 10 rows the chat gets the whole window. `[tui]` in the config file sets what you see at the start:
@@ -158,7 +158,7 @@ Drag over the conversation to select it; when you let go, chook copies it with O
 Ctrl+Z gives the terminal back to your shell and stops chook (the model's answer goes on and waits); `fg` brings the full screen back as it was. Ctrl+D (in the empty box) leaves. The terminal is then exactly as before, and since the full screen's view goes with it, chook says how to go on:
 
 ```
-chook · "Review the login" · $0.0123 · 1 helpers
+chook 0.2.2 (abc1234) · "Review the login" · $0.0123 · 1 helpers
 conversation saved: chook --resume 20261130-142233-7f3a
 ```
 

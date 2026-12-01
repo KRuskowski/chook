@@ -2989,3 +2989,151 @@ fn the_history_file_is_the_terminal_chats() {
     "from the app\nwith a break"
   );
 }
+
+/// Whether a button of the tree reports `action`.
+fn shows(app: &App, action: &str) -> bool {
+  let mut found = false;
+  walk(&app.ui, &mut |w| {
+    if let Widget::Button { action: a, .. } = w
+      && a == action
+    {
+      found = true;
+    }
+  });
+  found
+}
+
+/// The main conversation is on show, with the composer's keys.
+fn on_chat(app: &App) -> bool {
+  app.model.tab == Tab::Main
+    && app.model.memory().is_none()
+    && app.settings_view.is_none()
+    && !app.panel_open()
+    && app.focus_is(COMPOSER_ID)
+}
+
+#[test]
+fn the_project_name_leads_back_to_the_conversation_from_every_view() {
+  let mut clip = MemoryClipboard::new();
+  // From the memory view, found where the name is drawn; the search
+  // typed there stays for the next time.
+  let (mut app, _) = memory_app();
+  typed(&mut app, "tabs", &mut clip);
+  settled(&mut app);
+  click_at(&mut app, crate::view::GO_CHAT, &mut clip);
+  assert!(on_chat(&app));
+  assert_eq!(app.mem_search, "tabs");
+  // From a workspace's view.
+  let mut app = ready();
+  app.model.select(Tab::Workspace("p-x".into()));
+  app.model.tab = Tab::Workspace("p-x".into());
+  settled(&mut app);
+  assert!(app.click(crate::view::GO_CHAT));
+  assert!(on_chat(&app));
+  // From Settings opened over the session, and from a side panel.
+  let mut app = ready();
+  app.open_settings(Section::About);
+  assert!(app.click(crate::view::GO_CHAT));
+  assert!(app.settings_view.is_none() && on_chat(&app));
+  app.model.open_documents(None);
+  assert!(app.panel_open());
+  assert!(app.click(crate::view::GO_CHAT));
+  assert!(on_chat(&app));
+  // From a helper's tab: its name follows the project's, which leads
+  // back.
+  let mut app = ready_with_helpers();
+  app.pump([helper_update("docs", "running")]);
+  app.select_target(Tab::Helper("docs".into()));
+  settled(&mut app);
+  click_at(&mut app, crate::view::GO_CHAT, &mut clip);
+  assert!(on_chat(&app));
+  assert!(app.model.helper("docs").is_some(), "the helper stays");
+}
+
+#[test]
+fn the_back_button_shows_only_off_the_conversation_and_leads_back() {
+  let mut clip = MemoryClipboard::new();
+  let mut app = ready_with_helpers();
+  app.pump([helper_update("docs", "running")]);
+  settled(&mut app);
+  assert!(!app.chat_hidden());
+  assert!(
+    !shows(&app, crate::view::BACK_CHAT),
+    "not on the conversation"
+  );
+  app.select_target(Tab::Helper("docs".into()));
+  settled(&mut app);
+  assert!(app.chat_hidden());
+  // First of the icons on the right of the header.
+  let back = spot(&app, crate::view::BACK_CHAT).expect("the back button");
+  let rename = spot(&app, "helper:rename").expect("rename");
+  assert!(back.x < rename.x, "{back:?} {rename:?}");
+  click_at(&mut app, crate::view::BACK_CHAT, &mut clip);
+  assert!(on_chat(&app));
+  settled(&mut app);
+  assert!(!shows(&app, crate::view::BACK_CHAT));
+  // The memory view has it too.
+  let (mut app, _) = memory_app();
+  settled(&mut app);
+  assert!(shows(&app, crate::view::BACK_CHAT));
+  assert!(app.click(crate::view::BACK_CHAT));
+  assert!(on_chat(&app));
+  // A side panel leaves the conversation on show: no button.
+  let mut app = ready();
+  app.model.open_documents(None);
+  settled(&mut app);
+  assert!(!shows(&app, crate::view::BACK_CHAT));
+}
+
+#[test]
+fn esc_leads_back_where_it_meant_nothing_and_keeps_its_old_meanings() {
+  let mut clip = MemoryClipboard::new();
+  // A helper's tab with nothing to stop: Esc leads back.
+  let mut app = ready_with_helpers();
+  app.pump([helper_update("docs", "done")]);
+  app.select_target(Tab::Helper("docs".into()));
+  settled(&mut app);
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(on_chat(&app));
+  // On the conversation it still stops a running turn, and nothing else.
+  let mut app = ready();
+  busy(&mut app);
+  app.input(&key(Key::Escape), &mut clip);
+  assert_eq!(methods(&app.outbox()), ["turn/cancel"]);
+  assert!(on_chat(&app));
+  // In the memory view it clears the search first, then closes.
+  let (mut app, _) = memory_app();
+  typed(&mut app, "tabs", &mut clip);
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.mem_search.is_empty());
+  assert!(app.model.memory().is_some());
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.model.memory().is_none());
+  // In a workspace's name field it only ends the renaming.
+  let mut app = ready();
+  app.model.tab = Tab::Workspace("p-x".into());
+  app
+    .model
+    .workspace_stage(WorkspaceStage::Rename("p-x".into()));
+  app.interaction.focused_id = Some(WS_FIELD_ID.into());
+  app.input(&key(Key::Escape), &mut clip);
+  assert_eq!(app.model.tab, Tab::Workspace("p-x".into()));
+  assert_eq!(app.model.workspaces.stage, WorkspaceStage::List);
+}
+
+#[test]
+fn slash_version_opens_settings_about() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  typed(&mut app, "/about", &mut clip);
+  app.input(&key(Key::Escape), &mut clip);
+  app.input(&key(Key::Enter), &mut clip);
+  assert_eq!(
+    app.settings_view.as_ref().map(|v| v.section),
+    Some(Section::About)
+  );
+  assert!(app.composer.is_empty());
+  let sent = methods(&app.outbox());
+  assert!(!sent.iter().any(|m| m == "turn/send"), "{sent:?}");
+  assert!(app.glue.contains(&GlueRequest::Version(false)));
+}

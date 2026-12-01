@@ -263,6 +263,8 @@ enum Command {
   AddDir(String, bool),
   /// `/remove-dir NAME`.
   RemoveDir(String),
+  /// `/version` (`/about`).
+  Version,
   Cluck,
   Egg,
   Exit,
@@ -563,6 +565,7 @@ fn parse_command(text: &str) -> Input {
         ),
       }
     }
+    "/version" | "/about" => plain(Command::Version),
     "/cluck" => plain(Command::Cluck),
     // Not in the list on purpose.
     "/egg" => plain(Command::Egg),
@@ -3276,6 +3279,10 @@ impl Repl {
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
+      Command::Version => {
+        let r = crate::version_cmd::report_async(false).await;
+        ui::print_text(crate::version_cmd::text(&r).trim_end(), "");
+      }
       Command::Cluck => {
         let t = theme::current();
         let colors = stdout_colors();
@@ -5954,6 +5961,12 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn version_and_about_print_the_details() {
+    assert_eq!(parse_input("/version"), Input::Command(Command::Version));
+    assert_eq!(parse_input("/about"), Input::Command(Command::Version));
   }
 
   #[test]

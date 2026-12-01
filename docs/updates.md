@@ -47,7 +47,7 @@ GitHub's `releases/latest` never names a draft or a pre-release, so you hear abo
 | Windows installer for all users (`ALLUSERS=1`) | says: installed for all users, ask your administrator or run the new MSI as administrator | nothing: chook never asks for administrator rights |
 | `tar.gz` archive, `cargo install`, a build of your own | says where to download it | nothing |
 
-`chook update --check` only says what is out and what `chook update` would do.
+`chook update --check` only says what is out and what `chook update` would do. `chook version --check` asks the same way and shows the answer with the rest of the version details; the desktop app's **Check for updates** button (Settings › About) runs it.
 
 **At the next start.** When the daily look finds a new version, chook downloads it in the background and checks it. The next time you start chook in a terminal (or open the desktop app), it installs it first, says so in one line, and then runs the new version with what you asked for. This happens:
 

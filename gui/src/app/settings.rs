@@ -23,16 +23,18 @@ pub enum Section {
   Behaviour,
   Commands,
   More,
+  About,
 }
 
 impl Section {
-  pub const ALL: [Section; 6] = [
+  pub const ALL: [Section; 7] = [
     Section::Providers,
     Section::Model,
     Section::Appearance,
     Section::Behaviour,
     Section::Commands,
     Section::More,
+    Section::About,
   ];
 
   pub fn name(self) -> &'static str {
@@ -43,6 +45,7 @@ impl Section {
       Section::Behaviour => "behaviour",
       Section::Commands => "commands",
       Section::More => "more",
+      Section::About => "about",
     }
   }
 
@@ -58,6 +61,7 @@ impl Section {
       Section::Behaviour => "Behaviour",
       Section::Commands => "Commands",
       Section::More => "Instructions & tools",
+      Section::About => "About chook",
     }
   }
 
@@ -69,6 +73,7 @@ impl Section {
       Section::Behaviour => ui_icon::SlidersHorizontal,
       Section::Commands => ui_icon::Terminal,
       Section::More => ui_icon::NotebookPen,
+      Section::About => ui_icon::Info,
     }
   }
 }
@@ -391,6 +396,14 @@ pub const ROWS: &[Row] = &[
      each setting. Changes made here keep your comments.",
     Link,
   ),
+  row(
+    About,
+    "about",
+    "About chook",
+    "The version of the app and of chook, the build, how chook was \
+     installed, updates, the licence and links.",
+    Link,
+  ),
 ];
 
 /// The choices of a choice row: (value, label). An empty value unsets
@@ -689,6 +702,15 @@ impl App {
     self.settings_view = Some(v);
     self.interaction.focused_id = None;
     self.load_config();
+    if section == Section::About {
+      self.open_about();
+    }
+  }
+
+  /// Settings › About came up: what chook reports, asked again.
+  fn open_about(&mut self) {
+    self.about.checked = false;
+    self.load_version(false);
   }
 
   /// Back to the start screen or the session.
@@ -906,7 +928,9 @@ impl App {
   pub(super) fn settings_click(&mut self, verb: &str, arg: &str) -> bool {
     match verb {
       "settings" => {
-        if self.settings_view.is_some() && arg != "providers" {
+        // Settings toggles; a named place opens (or stays) there.
+        if self.settings_view.is_some() && !matches!(arg, "providers" | "about")
+        {
           self.close_settings();
         } else {
           let section = Section::parse(arg).unwrap_or(Section::Providers);
@@ -923,6 +947,9 @@ impl App {
           v.query.clear();
           self.anim.get_mut().remove("settings-in");
           self.interaction.focused_id = None;
+          if s == Section::About {
+            self.open_about();
+          }
         }
       }
       "cfg-search" => self.interaction.focused_id = Some(SET_SEARCH_ID.into()),
@@ -985,6 +1012,14 @@ impl App {
         self.glue.push(GlueRequest::Config(job));
       }
       "cfg-go" => match arg {
+        "about" => {
+          if let Some(v) = &mut self.settings_view {
+            v.query.clear();
+            v.came_from = v.section;
+            v.section = Section::About;
+          }
+          self.open_about();
+        }
         "instructions" if self.screen == Screen::Session => {
           self.close_settings();
           self.open_instructions();

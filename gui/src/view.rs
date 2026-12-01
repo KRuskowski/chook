@@ -32,6 +32,7 @@ use crate::motion;
 use crate::transcript::{Entry, Item, ToolState, Web};
 use crate::ui::{self, Icon, Look, Rich, Sign};
 
+pub mod about;
 pub mod attach;
 pub mod documents;
 pub mod editor;
@@ -691,36 +692,106 @@ pub fn header_button(
   holder
 }
 
-fn header(app: &App) -> Widget {
+/// The action of the project's name at the left of the header: back to
+/// the main conversation.
+pub const GO_CHAT: &str = "go-chat";
+/// The action of the header's button back to the main conversation.
+pub const BACK_CHAT: &str = "back-chat";
+
+/// The project's (or the folder's) name at the left of the header,
+/// with its icon: a click leads back to the main conversation from any
+/// view.
+fn chat_title(app: &App, compact: bool) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let m = &app.model;
-  let mut children = Vec::new();
-  match &m.tab {
-    Tab::Main => {
-      let folder = app
+  let (icon, name) = match m.project() {
+    Some(project) => (Icon::Layers, project.to_string()),
+    None => (
+      Icon::FolderOpen,
+      app
         .dir
         .as_ref()
         .and_then(|d| d.file_name())
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "chook".into());
+        .unwrap_or_else(|| "chook".into()),
+    ),
+  };
+  let mut pieces = vec![(7.0, ui::icon(icon, 16.0, pal().khaki))];
+  let mut width = 30.0;
+  if !compact {
+    let name = ui::fit(&name, FontFace::SansBold, 15.0, 280.0);
+    let label = ui::label_in(&name, 15.0, c.text, Some("bold"));
+    if let Widget::Label { width: w, .. } = &label {
+      width += *w + 10.0;
+    }
+    pieces.push((31.0, label));
+  }
+  let mut row = ui::clickable_row(width, 30.0, pieces, GO_CHAT, false, theme);
+  ui::ease_hover_row(&mut row, app.hover(GO_CHAT));
+  ui::set_flex(&mut row, 0.0);
+  row
+}
+
+/// Whether `w` is the flexible space between a header's left and right.
+fn is_spacer(w: &Widget) -> bool {
+  matches!(
+    w,
+    Widget::Container { flex, children, id: None, .. }
+      if *flex > 0.0 && children.is_empty()
+  )
+}
+
+/// The width a header's `children` take side by side, `spacing` apart.
+fn row_width(children: &[Widget], spacing: f32) -> f32 {
+  let each = |w: &Widget| match w {
+    Widget::Label { width, .. } => *width,
+    Widget::Container { width: Some(w), .. }
+    | Widget::Button { width: Some(w), .. }
+    | Widget::TextArea { width: Some(w), .. } => *w,
+    _ => 0.0,
+  };
+  let sum: f32 = children.iter().map(each).sum();
+  sum + spacing * children.len().saturating_sub(1) as f32
+}
+
+/// The header of the view on show, as much of it as fits: what it
+/// tells gives way first (the folder's path, a helper's model), then the
+/// project's name before a helper's (its icon stays), never a button.
+fn header(app: &App) -> Widget {
+  let room = main_width(app) - 28.0;
+  for level in 0..3 {
+    let children = header_at(app, level);
+    if row_width(&children, 8.0) <= room {
+      return ui::row(8.0, 40.0, children);
+    }
+  }
+  ui::row(8.0, 40.0, header_at(app, 3))
+}
+
+/// The header's pieces at `level` 0 (all) to 3 (the least).
+fn header_at(app: &App, level: u8) -> Vec<Widget> {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let mut children = Vec::new();
+  if m.tab != Tab::Main {
+    // Where the helper or workspace belongs, a click away.
+    children.push(chat_title(app, level >= 1));
+    children.push(ui::label("›", 15.0, c.text_disabled));
+  }
+  match &m.tab {
+    Tab::Main => {
       let folders = m.folders();
-      match m.project() {
-        Some(project) => {
-          children.push(ui::icon(Icon::Layers, 16.0, pal().khaki));
-          children.push(ui::label_in(project, 15.0, c.text, Some("bold")));
-        }
-        None => {
-          children.push(ui::icon(Icon::FolderOpen, 16.0, pal().khaki));
-          children.push(ui::label_in(&folder, 15.0, c.text, Some("bold")));
-        }
-      }
-      if folders.len() > 1 {
+      children.push(chat_title(app, false));
+      if level < 2 && folders.len() > 1 {
         let names: Vec<&str> =
           folders.iter().map(|f| f.name.as_str()).collect();
         let text = ui::fit(&names.join(" · "), FontFace::Sans, 12.0, 360.0);
         children.push(ui::label(&text, 12.0, c.text_disabled));
-      } else if let Some(d) = &app.dir {
+      } else if level < 2
+        && let Some(d) = &app.dir
+      {
         let path = ui::fit(&d.to_string_lossy(), FontFace::Sans, 12.0, 360.0);
         children.push(ui::label(&path, 12.0, c.text_disabled));
       }
@@ -785,7 +856,7 @@ fn header(app: &App) -> Widget {
     }
     Tab::Helper(name) => {
       let Some(h) = m.helper(name) else {
-        return ui::row(8.0, 40.0, children);
+        return children;
       };
       children.push(ui::icon(Icon::Bot, 17.0, pal().lavender));
       let renaming =
@@ -836,13 +907,13 @@ fn header(app: &App) -> Widget {
         .add("·  ", c.text_disabled)
         .icon(state_icon(h.state), state_color(h.state, theme))
         .add(state_name(h.state), state_color(h.state, theme));
-      if let Some(model) = &h.model {
+      if let Some(model) = h.model.as_ref().filter(|_| level < 2) {
         line = line
           .add("  ·  ", c.text_disabled)
           .icon(Icon::Cpu, c.text_secondary)
           .add(model, c.text);
       }
-      if let Some(files) = h.files_changed {
+      if let Some(files) = h.files_changed.filter(|_| level < 3) {
         line = line
           .add("  ·  ", c.text_disabled)
           .icon(Icon::Files, c.text_secondary)
@@ -887,7 +958,19 @@ fn header(app: &App) -> Widget {
         ));
       }
     }
-    Tab::Workspace(_) => workspace_header(app, &mut children),
+    Tab::Workspace(_) => workspace_header(app, level, &mut children),
+  }
+  if app.chat_hidden() {
+    // Back to the conversation: first of the icons on the right.
+    let back =
+      header_button(app, Icon::MessageSquare, "", BACK_CHAT, Look::Flat);
+    match children.iter().position(is_spacer) {
+      Some(i) => children.insert(i + 1, back),
+      None => {
+        children.push(ui::spacer());
+        children.push(back);
+      }
+    }
   }
   if app.screen == Screen::Session {
     // On the right of every view: the sidebar and the app's menu.
@@ -899,13 +982,13 @@ fn header(app: &App) -> Widget {
     children.push(header_button(app, side, "", "sidebar:toggle", Look::Flat));
     children.push(header_button(app, Icon::Menu, "", "app-menu", Look::Flat));
   }
-  ui::row(8.0, 40.0, children)
+  children
 }
 
 /// The header of a workspace's view: its name, state and model, and its
 /// actions (merge, rename, drop, prune). A new name is typed in place
 /// of the old one.
-fn workspace_header(app: &App, children: &mut Vec<Widget>) {
+fn workspace_header(app: &App, level: u8, children: &mut Vec<Widget>) {
   use chook_protocol::HelperState as S;
   let theme = &app.theme;
   let c = &theme.colors;
@@ -951,13 +1034,13 @@ fn workspace_header(app: &App, children: &mut Vec<Widget>) {
     .add("·  ", c.text_disabled)
     .icon(state_icon(w.state), state_color(w.state, theme))
     .add(state_name(w.state), state_color(w.state, theme));
-  if let Some(model) = &w.model {
+  if let Some(model) = w.model.as_ref().filter(|_| level < 2) {
     line = line
       .add("  ·  ", c.text_disabled)
       .icon(Icon::Cpu, c.text_secondary)
       .add(model, c.text);
   }
-  if !w.this_session {
+  if !w.this_session && level < 3 {
     line = line
       .add("  ·  ", c.text_disabled)
       .add("an earlier session", c.text_disabled);
@@ -3560,7 +3643,11 @@ pub fn chooser(app: &App) -> Widget {
     BoxStyle::fill(c.background),
     session_tabs(app)
       .into_iter()
-      .chain([scrolling(centered(children, width), "start-page")])
+      .chain([
+        scrolling(centered(children, width), "start-page"),
+        // The version, dim, at the foot of the window.
+        about::footer(app),
+      ])
       .collect(),
   );
   size_root(&mut root, app.size);

@@ -416,6 +416,9 @@ fn the_full_screen_scrolls_opens_tabs_with_the_mouse_and_cleans_up() {
     text.contains("conversation saved: chook --resume"),
     "{text}"
   );
+  // The summary line names the version.
+  let version = format!("chook {}", env!("CARGO_PKG_VERSION"));
+  assert!(text.contains(&version), "{text}");
   tmux.assert_restored(&text);
   drop(tmux);
   let _ = std::fs::remove_dir_all(&home);

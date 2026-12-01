@@ -243,6 +243,8 @@ pub const RESERVED: &[&str] = &[
   "folders",
   "add-dir",
   "remove-dir",
+  "version",
+  "about",
   "cluck",
   "egg",
   "exit",

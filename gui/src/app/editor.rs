@@ -484,7 +484,7 @@ impl App {
 
   /// The editor takes the conversation's place (maximized, or a window
   /// too narrow for both).
-  fn editor_covers(&self) -> bool {
+  pub(super) fn editor_covers(&self) -> bool {
     let room = self.size.x - view::sidebar_width(self);
     view::editor::takes_row(self, room)
   }

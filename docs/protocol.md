@@ -60,7 +60,7 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?, continue_prompts?}` | `{protocol_version, server_version, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check, documents, continue_prompts}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
+| `initialize` | `{protocol_version, client_name?, client_version?, list_models?, helper_approvals?, update_check?, continue_prompts?}` | `{protocol_version, server_version, build?: {commit?, date?, target}, capabilities: {approvals, helpers, reasoning, helper_approvals, update_check, documents, continue_prompts}, models: [ModelInfo], models_error?, status: Status, sandbox: SandboxReport, fact?}`; `server_version` is chook's version (`0.2.2`), `build` how it was built (`commit`: the short hash of the source's commit and `date` its date, both absent for a build outside a git checkout; `target`: the platform, `x86_64-unknown-linux-gnu`; `build` itself is absent before chook 0.2.3), so a client can show them and warn when they differ from its own; `fact` is a chicken fact for a start screen (none with `fun = false` or `CHOOK_ANIMATIONS=off`); with `update_check: true` the engine looks for a newer chook release once a day and reports it with an `update_available` event, unless the user switched that off, which `capabilities.update_check: false` says ([updates.md](updates.md)) |
 | `shutdown` | none | `{}`; the process exits after it |
 | `status` | none | `Status` |
 | `session/new` | none | `SessionInfo`: a new, empty conversation (the old one stays saved) |
@@ -667,6 +667,10 @@ The model's commands ([commands.md](commands.md)) are reported as they run: `com
 ## Scripting
 
 `chook --output stream-json` ([scripting.md](scripting.md)) prints these same events, one per line, without the JSON-RPC envelope, and a `RunResult` ([run-result.json](protocol/run-result.json)) as the last line; `--input stream-json` reads `SendParams` lines.
+
+## The version outside a session
+
+`chook version --json` prints chook's version, its build (`commit?`, `date?`, `target`, as in `initialize`), the protocol version, how it was installed (`install: {kind, label, automatic}`, `kind` one of `appimage`, `deb`, `msi-user`, `msi-machine`, `zip`, `other`; `automatic` when chook puts new versions in place itself), what it knows about newer releases (`update: {check, off_because?, checked_at?, latest?, url?, note?, error?}`: whether the daily look is on and why not, when it last asked, a newer release with its page and what happens next, and why asking failed) and its `config_file` and `data_dir`. Schema: [version-report.json](protocol/version-report.json) (`VersionReport`). With `--check` it asks GitHub first, whatever the daily look said, and keeps the answer as the daily look does ([updates.md](updates.md)). The desktop app's Settings › About reads it, and its "Check for updates" runs it with `--check`.
 
 ## Settings outside a session
 

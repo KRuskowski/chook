@@ -554,6 +554,52 @@ pub fn spawn(check: Check, sink: SharedSink) -> tokio::task::JoinHandle<()> {
   })
 }
 
+/// What chook knows about newer releases, for `chook version` and the
+/// desktop app's About: what the cache in `data_dir` says, and with
+/// `ask_now` what GitHub says right now (whatever the daily look said,
+/// as `chook update --check` does). `setting` is `[updates] check`.
+/// Never fails: a question that does not work is in `error`.
+pub async fn report(
+  data_dir: Option<&Path>,
+  setting: Option<bool>,
+  install: &Install,
+  ask_now: bool,
+) -> chook_protocol::UpdateReport {
+  let off = switched_off(setting, |name| std::env::var(name).ok());
+  let mut out = chook_protocol::UpdateReport {
+    check: off.is_none(),
+    off_because: off.map(str::to_string),
+    ..Default::default()
+  };
+  let Some(data) = data_dir else {
+    if ask_now {
+      out.error = Some("this system has no data folder for chook".into());
+    }
+    return out;
+  };
+  let current = current_version();
+  let url = Source::from_env().latest_url();
+  if ask_now {
+    let mut cache = Cache::load(data);
+    cache.checked_at = None;
+    let _ = cache.save(data);
+    if let Err(e) = refresh(data, current, &url, Utc::now()).await {
+      out.error = Some(format!("{e:#}"));
+    }
+  }
+  let cache = Cache::load(data);
+  out.checked_at = cache.checked_at.map(|t| t.to_rfc3339());
+  let release = cache
+    .newer_than(current)
+    .filter(|_| cache.source.as_deref().is_none_or(|s| s == url));
+  if let Some(release) = release {
+    out.latest = Some(release.version.clone());
+    out.url = Some(release.url.clone());
+    out.note = Some(note(install, data, release));
+  }
+  out
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

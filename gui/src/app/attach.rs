@@ -23,6 +23,9 @@ pub enum GlueRequest {
   },
   /// A `chook config` command (settings, keys).
   Config(super::ConfigJob),
+  /// `chook version --json`, with `--check` when true (Settings ›
+  /// About).
+  Version(bool),
   /// A file of the app's own (a log) for the system to open.
   OpenFile(PathBuf),
   /// A screenshot (`area`: the user picks a part of the screen).

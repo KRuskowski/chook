@@ -28,5 +28,5 @@
  ╭─────────────────────────────────────────────────────────────────────────────────────╮  │
  │ > Ask anything · /help for commands                                                 │  │
  ╰─────────────────────────────────────────────────────────────────────────────────────╯  │
-  (•> gemini · auto-edit                                                                  │
+  (•> gemini · auto-edit                                                                  │ chook 0.0.0 (abc1234)
  Alt+1…7 tabs  PgUp scroll  Alt+W into the side pane  drag copies  Ctrl+Z suspend  Shift+drag terminal's selection    ×

@@ -238,6 +238,8 @@ fn render_counted(
       return None;
     }
   };
+  // The same version and build whatever the release or commit.
+  fixed_build(app);
   app.frame(app.size, 0.0);
   // Everything that slides or fades in has arrived.
   app.settle();
@@ -252,6 +254,18 @@ fn render_counted(
     )
     .expect("render");
   Some((image, r.renderer_mut().spinners_drawn()))
+}
+
+/// The app's version and build in every snapshot: the version of the
+/// scripted chook (0.1.0), so that nothing warns about a mismatch.
+fn fixed_build(app: &mut App) {
+  app.gui_build = chook_gui::about::GuiBuild {
+    version: "0.1.0".into(),
+    commit: Some("abc1234".into()),
+    date: Some("2026-11-30".into()),
+    target: "x86_64-unknown-linux-gnu".into(),
+    gloomy: Some("0.3.3".into()),
+  };
 }
 
 /// Compares with the golden `name`, writing it when missing.
@@ -1716,6 +1730,7 @@ fn the_app_menu_and_a_sidebar_entry() {
   let entry = find(&app, "side:1").expect("the helper's entry");
   app.pointer_move(entry);
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  fixed_build(&mut app);
   assert!(app.click("app-menu"));
   check("app-menu", &mut app);
 }
@@ -2255,6 +2270,7 @@ fn with_mcp() -> App {
 fn mcp_servers_in_the_app_menu() {
   let mut app = with_mcp();
   assert_eq!(app.model.mcp.len(), 3);
+  fixed_build(&mut app);
   assert!(app.click("app-menu"));
   check("mcp-menu", &mut app);
 }
@@ -2469,6 +2485,7 @@ fn approving_a_projects_hook() {
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
   app.settle();
   // The app menu offers it; a click on the entry closes the menu.
+  fixed_build(&mut app);
   assert!(app.click("app-menu"));
   let menu = app.menu.take().expect("the menu");
   assert!(
@@ -2499,6 +2516,7 @@ fn a_folded_task_list_and_orchestration_in_the_menu() {
   app.tasks_collapsed = true;
   app.frame(Vec2::new(W as f32, H as f32), 0.0);
   app.settle();
+  fixed_build(&mut app);
   assert!(app.click("app-menu"));
   check("tasks-menu", &mut app);
 }
@@ -2699,6 +2717,33 @@ fn settings_commands() {
 fn the_splash_in_a_low_window() {
   let mut app = crowded_session(1512.0, 611.0);
   check("splash-low", &mut app);
+}
+
+/// Settings › About as `chook version --json` filled it in: the app and
+/// chook of the same release, the AppImage, a newer release found.
+#[test]
+fn settings_about() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::About, true);
+  fixed_build(&mut app);
+  app.about.loading = false;
+  let report = json!({
+    "version": "0.1.0",
+    "build": {"commit": "abc1234", "date": "2026-11-30",
+              "target": "x86_64-unknown-linux-gnu"},
+    "protocol_version": 1,
+    "install": {"kind": "appimage", "label": "the AppImage",
+                "automatic": true},
+    "update": {"check": true, "checked_at": "2026-12-01T08:00:00+00:00",
+               "latest": "0.2.0",
+               "url": "https://github.com/KRuskowski/chook/releases/tag/v0.2.0",
+               "note": "It is downloaded and will be installed the next \
+                        time you start chook (or now with `chook update`)."},
+    "data_dir": "/home/me/.local/share/chook",
+    "config_file": "/home/me/.config/chook/config.toml"
+  });
+  app.version_done(false, Ok(report.to_string()));
+  check("settings-about", &mut app);
 }
 
 #[test]

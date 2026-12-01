@@ -72,6 +72,11 @@ pub struct ServerInfo {
   pub sandbox: SandboxReport,
   pub fact: Option<String>,
   pub models_error: Option<String>,
+  /// How chook was built; none from chook before 0.2.3.
+  pub build: Option<p::BuildInfo>,
+  /// The newer release the engine told of (`update_available`):
+  /// version, release page, what happens next.
+  pub update: Option<(String, String, Option<String>)>,
 }
 
 /// A helper agent and its tab.
@@ -1150,6 +1155,8 @@ impl Model {
       sandbox: init.sandbox,
       fact: init.fact,
       models_error: init.models_error,
+      build: init.build,
+      update: None,
     });
     if helpers {
       self.request(method::HELPERS_LIST, Value::Null, Pending::Helpers);
@@ -1308,9 +1315,12 @@ impl Model {
       } => {
         let mut text =
           format!("chook {version} is out (you have {current}): {url}");
-        if let Some(note) = note {
+        if let Some(note) = &note {
           text.push(' ');
-          text.push_str(&note);
+          text.push_str(note);
+        }
+        if let Some(s) = &mut self.server {
+          s.update = Some((version, url, note));
         }
         self.notice(NoticeKind::Note, text)
       }
@@ -3112,6 +3122,31 @@ mod tests {
   }
 
   #[test]
+  fn the_engines_version_build_and_newer_release_are_kept() {
+    let m = ready(false);
+    let s = m.server.as_ref().unwrap();
+    assert_eq!(s.version, "0.1.0");
+    // From chook before 0.2.3: no build.
+    assert_eq!(s.build, None);
+    let mut init: Value = serde_json::from_str(&init_line(false)).unwrap();
+    init["result"]["build"] = json!({"commit": "abc1234",
+      "date": "2026-11-30", "target": "x86_64-unknown-linux-gnu"});
+    let mut m = Model::new();
+    m.line(&init.to_string());
+    let build = m.server.as_ref().unwrap().build.clone().unwrap();
+    assert_eq!(build.commit.as_deref(), Some("abc1234"));
+    assert_eq!(build.target, "x86_64-unknown-linux-gnu");
+    m.line(&event(
+      json!({"type": "update_available", "version": "0.2.0",
+      "current": "0.1.0", "url": "https://x", "note": "Soon."}),
+    ));
+    assert_eq!(
+      m.server.as_ref().unwrap().update,
+      Some(("0.2.0".into(), "https://x".into(), Some("Soon.".into())))
+    );
+  }
+
+  #[test]
   fn a_refused_initialize_is_a_failure_with_the_reason() {
     let mut m = Model::new();
     m.line(
@@ -4479,6 +4514,9 @@ mod tests {
     assert!(m.take_outbox().is_empty());
     let why = m.take_notices().pop().unwrap().1;
     assert!(why.contains("/compact works in the terminal chat"), "{why}");
+    // `/version` and `/about` open Settings › About.
+    assert_eq!(m.slash("/version"), Slash::App("about"));
+    assert_eq!(m.slash("/about"), Slash::App("about"));
     // A typo is answered with the closest commands.
     assert!(!m.submit("/usge"));
     let why = m.take_notices().pop().unwrap().1;

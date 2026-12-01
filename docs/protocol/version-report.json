@@ -1,0 +1,163 @@
+{
+  "$defs": {
+    "BuildInfo": {
+      "description": "How a chook program was built: the commit of its source and the\nplatform. The commit is unknown for builds outside a git checkout\n(from crates.io or a source archive) unless the builder named it\n(`CHOOK_BUILD_COMMIT`).",
+      "properties": {
+        "commit": {
+          "default": null,
+          "description": "The commit's short hash (`abc1234`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "date": {
+          "default": null,
+          "description": "The commit's date (`2026-12-01`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "The platform it was built for (`x86_64-unknown-linux-gnu`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "InstallInfo": {
+      "description": "How chook was installed, which decides how it is updated.",
+      "properties": {
+        "automatic": {
+          "default": false,
+          "description": "chook puts a new version in place by itself (at the next start, or\nwith `chook update`).",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "`appimage`, `deb`, `msi-user`, `msi-machine`, `zip` or `other` (an\narchive, `cargo install`, a build of one's own).",
+          "type": "string"
+        },
+        "label": {
+          "description": "The same in words: \"the AppImage\", \"the Debian package\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "UpdateReport": {
+      "description": "What chook knows about newer releases (see docs/updates.md).",
+      "properties": {
+        "check": {
+          "default": false,
+          "description": "The daily look for a new version is on (`[updates] check`,\n`CHOOK_NO_UPDATE_CHECK`).",
+          "type": "boolean"
+        },
+        "checked_at": {
+          "default": null,
+          "description": "When chook last asked (RFC 3339); none when it never did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "default": null,
+          "description": "Why asking just now failed (`chook version --check`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latest": {
+          "default": null,
+          "description": "The newest release, when it is newer than this chook.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "default": null,
+          "description": "What happens next, or what to do for this installation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "off_because": {
+          "default": null,
+          "description": "Why the daily look is off, when it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "default": null,
+          "description": "Its release page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `chook version --json` prints: the version, the build, how chook\nwas installed, what it knows about newer releases and its folders.",
+  "properties": {
+    "build": {
+      "$ref": "#/$defs/BuildInfo"
+    },
+    "config_file": {
+      "default": null,
+      "description": "The config file (it may not exist yet).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "data_dir": {
+      "default": null,
+      "description": "chook's data folder (conversations, memory, the update cache).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "install": {
+      "$ref": "#/$defs/InstallInfo"
+    },
+    "protocol_version": {
+      "description": "The version of this protocol it speaks ([`PROTOCOL_VERSION`]).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "update": {
+      "$ref": "#/$defs/UpdateReport"
+    },
+    "version": {
+      "description": "chook's version (`0.2.2`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "version",
+    "build",
+    "protocol_version",
+    "install",
+    "update"
+  ],
+  "title": "VersionReport",
+  "type": "object"
+}

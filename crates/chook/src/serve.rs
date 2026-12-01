@@ -488,6 +488,7 @@ async fn serve(
     status: engine.status(),
     sandbox,
     fact: crate::fun::enabled().then(|| crate::fun::cluck().to_string()),
+    build: Some(crate::version_cmd::build()),
   };
   let _ = out_tx.send(line(&Response::ok(
     init.id,

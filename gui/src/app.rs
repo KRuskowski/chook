@@ -62,6 +62,7 @@ use crate::view::{
 };
 use chook_protocol::history::History;
 
+mod about;
 mod attach;
 mod editor;
 mod instructions;
@@ -297,6 +298,10 @@ pub struct App {
   pub settings_view: Option<SettingsView>,
   /// chook's settings, as `chook config show` reported them.
   pub config: ConfigState,
+  /// This app's version and build (tests set their own).
+  pub gui_build: crate::about::GuiBuild,
+  /// Settings › About: what `chook version` reported.
+  pub about: crate::about::AboutState,
   /// The folder dialog is open, for this.
   pub picking: Option<FolderPurpose>,
   /// The toast that shows the zoom, updated by the next zoom key.
@@ -460,6 +465,8 @@ impl App {
       confirm_blind: false,
       settings_view: None,
       config: ConfigState::default(),
+      gui_build: crate::about::GuiBuild::current(),
+      about: Default::default(),
       picking: None,
       zoom_toast: None,
       wheel_zoom: Default::default(),
@@ -829,6 +836,14 @@ impl App {
       }
     }
     self.tooltips.set("cancel", self.stop_tip());
+    // The menu's button tells the version, so it is a hover away.
+    self.tooltips.set(
+      "app-menu",
+      format!(
+        "Tabs, the sidebar and your instructions  ·  chook {}",
+        self.gui_build.version
+      ),
+    );
     if self.sidebar_shown() {
       // The entries' buttons and keys.
       for i in 0..self.model.targets().len() {
@@ -1465,6 +1480,21 @@ impl App {
         format!("set-tabs:{}", mode.name()),
       ));
     }
+    // Last: About, with the version, and a mark when chook is another
+    // version than the app.
+    let mark = if self.version_mismatch().is_some() {
+      format!("  {}", ui_icon::TriangleAlert)
+    } else {
+      String::new()
+    };
+    items.push(MenuItem::new(
+      format!(
+        "{}  About chook {}{mark}",
+        ui_icon::Info,
+        self.gui_build.version
+      ),
+      "settings:about",
+    ));
     self.tooltips.dismiss();
     self.menu = Some(ContextMenu::new(pos, items));
   }
@@ -1879,6 +1909,8 @@ impl App {
       "context" => self.open_popover("status:context", |m| m.open_context()),
       "folders" => self.open_popover("folders", |m| m.open_folders()),
       "usage" => self.model.usage_note(),
+      // `/version`, `/about`: Settings › About.
+      "about" => self.open_settings(Section::About),
       // `/help`: the list of commands, as `/` shows it.
       "help" => {
         self.composer = "/".into();
@@ -2151,6 +2183,11 @@ impl App {
         if !self.model.cancel_turn() {
           self.interaction.text_selections.clear();
           self.interaction.focused_id = Some(COMPOSER_ID.into());
+          // Nothing to stop in a helper's or a workspace's view: back
+          // to the conversation.
+          if self.chat_hidden() {
+            self.back_to_chat();
+          }
         }
       }
       "models" => self.open_popover("status:model", |m| m.open_models()),
@@ -2223,6 +2260,53 @@ impl App {
     self.model.select(tab);
     if self.popover_open() {
       self.close_popover();
+    }
+    self.interaction.focused_id = Some(COMPOSER_ID.into());
+  }
+
+  /// The main conversation is not on show: the memory, a helper's or a
+  /// workspace's view, or the editor in its place. The header then has
+  /// a button back to it.
+  pub fn chat_hidden(&self) -> bool {
+    self.screen == Screen::Session
+      && self.settings_view.is_none()
+      && (self.model.memory().is_some()
+        || self.model.tab != Tab::Main
+        || (self.editor_shown() && self.editor_covers()))
+  }
+
+  /// Back to the main conversation from any view: Settings, the memory,
+  /// a side panel, a helper's or a workspace's view, the editor in the
+  /// conversation's place (beside it again when there is room, else out
+  /// of the way). What each view holds stays for the next time.
+  pub fn back_to_chat(&mut self) {
+    if self.screen != Screen::Session {
+      return;
+    }
+    if self.settings_view.is_some() {
+      self.close_settings();
+    }
+    if self.popover_open() {
+      self.close_popover();
+    }
+    self.menu = None;
+    if self.model.memory().is_some() {
+      self.close_memory();
+    } else if self.panel_open() {
+      self.model.close_dialog();
+    }
+    if self.model.tab != Tab::Main {
+      self.select_target(Tab::Main);
+    }
+    if self.editor_shown() && self.editor_covers() {
+      if let Some(p) = &mut self.editor {
+        p.maximized = false;
+      }
+      if self.editor_covers()
+        && let Some(p) = &mut self.editor
+      {
+        p.shown = false;
+      }
     }
     self.interaction.focused_id = Some(COMPOSER_ID.into());
   }
@@ -2713,6 +2797,9 @@ impl App {
     if verb.starts_with("sandbox-") && self.sandbox_click(verb, arg) {
       return true;
     }
+    if verb.starts_with("about-") && self.about_click(verb, arg) {
+      return true;
+    }
     match (verb, arg) {
       ("splash", "details") => self.splash_details = !self.splash_details,
       ("splash", "keys") => self.splash_keys = !self.splash_keys,
@@ -2856,6 +2943,7 @@ impl App {
           self.open(&d);
         }
       }
+      (view::GO_CHAT, _) | (view::BACK_CHAT, _) => self.back_to_chat(),
       ("panel", "close") => {
         self.model.close_dialog();
         self.interaction.focused_id = Some(COMPOSER_ID.into());
@@ -3328,6 +3416,10 @@ impl App {
         0.18,
         Easing::OutQuad,
       );
+      if action == "about-copy" {
+        self.copy_about(clip);
+        return;
+      }
       if self.click(&action) {
         return;
       }
@@ -3554,6 +3646,8 @@ fn static_tooltips_base() -> Tooltips {
       "Drag to make the sidebar wider or narrower",
     ),
     ("app-menu", "Tabs, the sidebar and your instructions"),
+    (view::GO_CHAT, "Back to the conversation"),
+    (view::BACK_CHAT, "Back to the conversation <kbd>Esc</kbd>"),
     (
       "tab:new",
       "A new tab: another folder or conversation <kbd>Ctrl+T</kbd>",

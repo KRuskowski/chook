@@ -4,7 +4,8 @@
 //! opens the list with `/model` first and the hint for its help, Tab puts
 //! `/model ` in and the list turns to the provider's models, Esc closes
 //! it; while the model works the list still opens, and `/model` says it
-//! waits for the end of the turn.
+//! waits for the end of the turn. First the start line names the
+//! version, and `/version` prints the details.
 //!
 //! Skipped (with a note) where tmux is not installed.
 
@@ -254,6 +255,17 @@ fn the_list(name: &str, inline: bool) {
   let go = Arc::new(AtomicBool::new(false));
   let url = provider(Arc::clone(&go));
   let tmux = start(name, &home, &url, inline);
+
+  // The start line begins with the version.
+  let version = format!("chook {} ·", env!("CARGO_PKG_VERSION"));
+  tmux.wait("the version on the start line", |s| has(s, &version));
+  // `/version`: the details, at once.
+  tmux.type_text("/version");
+  tmux.keys(&["Enter"]);
+  let screen = tmux.wait("the version's details", |s| {
+    has(s, "installed as") && has(s, "protocol     version 1")
+  });
+  assert!(has(&screen, "data folder"), "{}", screen.join("\n"));
 
   // `/mo`: the list, `/model` chosen, its arguments and the help hint.
   tmux.type_text("/mo");

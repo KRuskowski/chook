@@ -228,6 +228,8 @@ pub struct Ui {
   pub focus: Focus,
   /// The selected row of the side pane (see [`side_items`]).
   pub side_sel: usize,
+  /// chook's version (and commit), dim at the foot of the side pane.
+  pub version: String,
   pal: Palette,
   hits: Vec<(Rect, Target)>,
   drag: Option<Pos>,
@@ -250,6 +252,7 @@ impl Ui {
       picker: false,
       focus: Focus::Main,
       side_sel: 0,
+      version: format!("chook {}", crate::version_cmd::VERSION_TEXT),
       pal: Palette::new(colors),
       hits: Vec::new(),
       drag: None,
@@ -865,7 +868,12 @@ impl Ui {
         && y < end
       {
         g.text(x, y, &format!("session ${cost:.4}"), pal.dim, w);
+        y += 1;
       }
+    }
+    // The version on the last row, when it is free.
+    if y < end.saturating_sub(1) && end > r.y {
+      g.text(x, end - 1, &self.version, pal.dim, w);
     }
   }
 
