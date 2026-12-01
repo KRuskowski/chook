@@ -188,6 +188,9 @@ pub struct BrowsePage {
   /// The facts that match, on every page.
   pub total: usize,
   pub facets: Option<Facets>,
+  /// Every layer the handle sees with its numbers, without what needs
+  /// the disk (`bytes`, vectors).
+  pub layers: Vec<LayerStats>,
 }
 
 /// Entities listed in [`Facets::about`].
@@ -221,7 +224,24 @@ impl Memory {
     let order: HashMap<RegionId, usize> =
       regions.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     let all_ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
-    let all = self.store.facts_in(&all_ids, b.superseded)?;
+    // One read for everything: the layers' numbers count superseded
+    // facts too.
+    let every = self.store.facts_in(&all_ids, true)?;
+    let mut per_layer: HashMap<RegionId, Vec<&FactRow>> = HashMap::new();
+    for f in &every {
+      per_layer.entry(f.region).or_default().push(f);
+    }
+    let layers = regions
+      .iter()
+      .map(|r| {
+        let rows = per_layer.get(&r.id).map_or(&[][..], |v| v.as_slice());
+        self.layer_stats(r, rows, false)
+      })
+      .collect::<Result<Vec<_>>>()?;
+    let all: Vec<&FactRow> = every
+      .iter()
+      .filter(|f| b.superseded || f.superseded_by.is_none())
+      .collect();
     let in_layer = |f: &FactRow| b.layer.is_none_or(|l| f.region == l);
     let facets = b.facets.then(|| {
       let mut per_layer: HashMap<RegionId, usize> = HashMap::new();
@@ -241,33 +261,32 @@ impl Memory {
     });
     // The candidates in their first order: recall's, or the layers'.
     let mut found: HashMap<super::store::FactId, Found> = HashMap::new();
-    let mut rows: Vec<FactRow> = match b.query.as_deref().map(str::trim) {
-      Some(q) if !q.is_empty() => {
-        let hits = self.recall_wide(
-          q,
-          b.regions.unwrap_or(RegionSet::ALL),
-          super::recall::WIDE_LIMIT,
-        )?;
-        hits
-          .into_iter()
-          .map(|h| {
-            found.insert(
-              h.fact.id,
-              Found {
-                score: h.score,
-                via: h.via,
-                reasons: h.reasons,
-                matched: h.matched,
-              },
-            );
-            h.fact.row
-          })
-          .filter(|f| in_layer(f))
-          .collect()
+    let mut hit_rows: Vec<FactRow> = Vec::new();
+    let searching = b.query.as_deref().is_some_and(|q| !q.trim().is_empty());
+    if let Some(q) = b.query.as_deref().filter(|_| searching) {
+      let hits = self.recall_wide(
+        q.trim(),
+        b.regions.unwrap_or(RegionSet::ALL),
+        super::recall::WIDE_LIMIT,
+      )?;
+      for h in hits {
+        found.insert(
+          h.fact.id,
+          Found {
+            score: h.score,
+            via: h.via,
+            reasons: h.reasons,
+            matched: h.matched,
+          },
+        );
+        hit_rows.push(h.fact.row);
       }
-      _ => all.iter().filter(|f| in_layer(f)).cloned().collect(),
+    }
+    let mut rows: Vec<&FactRow> = match searching {
+      true => hit_rows.iter().filter(|f| in_layer(f)).collect(),
+      false => all.iter().copied().filter(|f| in_layer(f)).collect(),
     };
-    let ranked = !found.is_empty() || b.query.is_some();
+    let ranked = searching;
     let base_ids: Vec<_> =
       all.iter().filter(|f| in_layer(f)).map(|f| f.id).collect();
     let need_about = b.about.is_some() || b.facets;
@@ -277,7 +296,8 @@ impl Memory {
       HashMap::new()
     };
     let facets = facets.map(|mut fc| {
-      let base: Vec<&FactRow> = all.iter().filter(|f| in_layer(f)).collect();
+      let base: Vec<&FactRow> =
+        all.iter().copied().filter(|f| in_layer(f)).collect();
       fc.total = base.len();
       let mut kinds: HashMap<Kind, usize> = HashMap::new();
       let mut entities: HashMap<String, usize> = HashMap::new();
@@ -360,73 +380,74 @@ impl Memory {
     };
     let start = b.offset.min(end);
     let mut facts = Vec::with_capacity(end - start);
-    for row in rows.drain(start..end) {
-      let links = n_links(&row);
-      let found = found.remove(&row.id);
+    for row in &rows[start..end] {
       facts.push(Browsed {
-        fact: self.to_fact(row)?,
-        links,
-        found,
+        fact: self.to_fact((*row).clone())?,
+        links: n_links(row),
+        found: found.remove(&row.id),
       });
     }
     Ok(BrowsePage {
       facts,
       total,
       facets,
+      layers,
     })
   }
 
   /// Every layer this handle sees, in priority order (agent, workspace,
   /// projects, global, then the helpers' agent layers), with its numbers.
   pub fn layers(&self) -> Result<Vec<LayerStats>> {
-    self.layer_stats(true)
-  }
-
-  /// [`Memory::layers`] without what takes a look at the disk or the
-  /// vectors (`bytes`, `vectors`, `missing_vectors` stay 0): for every
-  /// page of a list.
-  pub fn layers_counted(&self) -> Result<Vec<LayerStats>> {
-    self.layer_stats(false)
-  }
-
-  fn layer_stats(&self, full: bool) -> Result<Vec<LayerStats>> {
     let _held = self.held()?;
     let mut out = Vec::new();
     for r in self.readable(RegionSet::ALL) {
       let all = self.store.facts_in(&[r.id], true)?;
-      let current: Vec<_> =
-        all.iter().filter(|f| f.superseded_by.is_none()).collect();
-      let (vectors, missing_vectors) = match full {
-        true => self.store.vector_state(r.id)?,
-        false => (0, 0),
-      };
-      let dir = self.store.layer_dir(r.id);
-      let helper = self.is_helper_layer(r.id);
-      out.push(LayerStats {
-        id: r.id,
-        kind: r.kind,
-        label: Memory::label(&r),
-        path: r.path.clone(),
-        facts: current.len(),
-        superseded: all.len() - current.len(),
-        open_reminders: current.iter().filter(|f| is_open_reminder(f)).count(),
-        bytes: dir
-          .as_deref()
-          .filter(|_| full)
-          .map(super::muninn_store::dir_size)
-          .unwrap_or(0),
-        oldest: all.iter().map(|f| f.created_at).min(),
-        newest: all.iter().map(|f| f.updated_at).max(),
-        vectors,
-        missing_vectors,
-        writable: self.can_write_region(&r)
-          && !self.store.is_read_only()
-          && !helper,
-        helper,
-        dir,
-      });
+      let all: Vec<&super::store::FactRow> = all.iter().collect();
+      out.push(self.layer_stats(&r, &all, true)?);
     }
     Ok(out)
+  }
+
+  /// The numbers of layer `r` from its facts `all` (superseded ones
+  /// included); with `full` also its size on disk and its vectors, which
+  /// take a look at the disk.
+  fn layer_stats(
+    &self,
+    r: &RegionRow,
+    all: &[&super::store::FactRow],
+    full: bool,
+  ) -> Result<LayerStats> {
+    let current: Vec<_> =
+      all.iter().filter(|f| f.superseded_by.is_none()).collect();
+    let (vectors, missing_vectors) = match full {
+      true => self.store.vector_state(r.id)?,
+      false => (0, 0),
+    };
+    let dir = self.store.layer_dir(r.id);
+    let helper = self.is_helper_layer(r.id);
+    Ok(LayerStats {
+      id: r.id,
+      kind: r.kind,
+      label: Memory::label(r),
+      path: r.path.clone(),
+      facts: current.len(),
+      superseded: all.len() - current.len(),
+      open_reminders: current.iter().filter(|f| is_open_reminder(f)).count(),
+      bytes: dir
+        .as_deref()
+        .filter(|_| full)
+        .map(super::muninn_store::dir_size)
+        .unwrap_or(0),
+      oldest: all.iter().map(|f| f.created_at).min(),
+      newest: all.iter().map(|f| f.updated_at).max(),
+      vectors,
+      missing_vectors,
+      writable: self.can_write_region(r)
+        && !self.store.is_read_only()
+        && !helper,
+      helper,
+      dir,
+    })
   }
 
   /// The layer of id `id` among those this handle sees.

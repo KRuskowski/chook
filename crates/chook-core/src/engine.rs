@@ -2189,8 +2189,11 @@ impl Engine {
       true => Vec::new(),
       false => mem.open_reminders()?,
     };
-    let layers = mem.layers_counted()?;
-    let regions = layers.iter().map(crate::proto::memory_region).collect();
+    let regions = page
+      .layers
+      .iter()
+      .map(crate::proto::memory_region)
+      .collect();
     let next = browse.offset + page.facts.len();
     let found = match browse.query.is_some() {
       true => page
