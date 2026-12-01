@@ -3442,6 +3442,7 @@ fn static_tooltips_base() -> Tooltips {
       "A new conversation; this one stays saved <kbd>Ctrl+N</kbd>",
     ),
     ("memory", "What chook remembers <kbd>Ctrl+Shift+M</kbd>"),
+    ("mem-editor", "Open the note in the editor"),
     ("splash:keys", view::KEYS_HINT),
     (
       "splash:details",

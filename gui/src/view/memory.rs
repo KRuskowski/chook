@@ -1572,7 +1572,7 @@ fn shown_note(
       // The whole note in the editor pane, beside the conversation.
       buttons.push(ui::icon_button(
         Icon::Maximize2,
-        "Open in the editor",
+        "",
         "mem-editor",
         Look::Normal,
         theme,
