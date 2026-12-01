@@ -22,7 +22,11 @@ use common::{LIMIT, Server, fits, text};
 use serde_json::{Value, json};
 
 /// The command helper `alpha` is in when the user stops everything.
+#[cfg(not(windows))]
 const LONG: &str = "sleep 2718.281";
+/// `ping` is in every Windows; `sleep` only comes with some tools.
+#[cfg(windows)]
+const LONG: &str = "ping -n 2718 127.0.0.1";
 /// How long nothing may start again after a stop.
 const QUIET: Duration = Duration::from_secs(5);
 const FLAGS: [&str; 4] = ["--mode", "auto-edit", "--allow", "spawn"];
@@ -189,6 +193,28 @@ fn running(cmd: &str) -> Vec<u32> {
     .collect()
 }
 
+/// Processes running `cmd` (Windows: by their command line, from
+/// PowerShell; the text goes in through the environment, so that the
+/// query does not find itself).
+#[cfg(windows)]
+fn running(cmd: &str) -> Vec<u32> {
+  let query = "Get-CimInstance Win32_Process | Where-Object { \
+               $_.CommandLine -and \
+               $_.CommandLine.Contains($env:CHOOK_TEST_RUNNING) } | \
+               ForEach-Object { $_.ProcessId }";
+  let Ok(out) = Command::new("powershell")
+    .args(["-NoProfile", "-NonInteractive", "-Command", query])
+    .env("CHOOK_TEST_RUNNING", cmd)
+    .output()
+  else {
+    return Vec::new();
+  };
+  String::from_utf8_lossy(&out.stdout)
+    .split_whitespace()
+    .filter_map(|p| p.parse().ok())
+    .collect()
+}
+
 /// The first top-level event in `seen` that fits `ok`, else reads until
 /// one comes; every event read goes to `seen`.
 fn until(
@@ -342,7 +368,18 @@ fn stop_ends_the_turn_and_every_helper_and_nothing_starts_again() {
       _ => text("I would go on here."),
     }
   });
-  let mut server = Server::start(&home, &shop, &url, &FLAGS);
+  // The client answers helpers' questions, as the desktop app does: where
+  // commands are not confined (Windows with the provider on this
+  // computer), each one asks, also alpha's; without an answer it would
+  // not run and alpha would end at once.
+  let mut server = Server::start_with(
+    &home,
+    &shop,
+    &url,
+    &FLAGS,
+    &[],
+    json!({"helper_approvals": true}),
+  );
   let mut seen = Vec::new();
   server.send("turn/send", json!({"text": "do the three tasks"}));
   // The second round, whose first call is the wait (which has no line
@@ -350,20 +387,46 @@ fn stop_ends_the_turn_and_every_helper_and_nothing_starts_again() {
   until(&server, &mut seen, "the wait for the helpers", |e| {
     e["type"] == "tools_started" && e["count"] == 2
   });
+  let alpha_ended = |e: &Value| {
+    e["type"] == "helper_update"
+      && e["name"] == "alpha"
+      && e["state"] != "queued"
+      && e["state"] != "running"
+  };
+  assert!(
+    !seen.iter().any(alpha_ended),
+    "alpha ended before the stop: {seen:#?}"
+  );
   let queued = |e: &Value| {
     e["type"] == "helper_update"
       && e["name"] == "gamma"
       && e["state"] == "queued"
   };
   assert!(seen.iter().any(queued), "gamma is not queued: {seen:#?}");
-  // alpha is in its long command, beta waits for the model.
-  until(&server, &mut seen, "alpha's command", |e| {
-    e["type"] == "helper"
-      && e["name"] == "alpha"
-      && e["event"]["type"] == "command_started"
-  });
+  // alpha is in its long command (the user lets it run where it asks),
+  // beta waits for the model.
+  let mut answered = Vec::new();
+  loop {
+    let e = until(&server, &mut seen, "alpha's command", |e| {
+      e["type"] == "helper"
+        && e["name"] == "alpha"
+        && (e["event"]["type"] == "command_started"
+          || (e["event"]["type"] == "approval_requested"
+            && !answered.contains(&e["event"]["id"])))
+    });
+    if e["event"]["type"] == "command_started" {
+      break;
+    }
+    assert_eq!(e["event"]["diff"], LONG, "{e}");
+    let id = e["event"]["id"].clone();
+    server.ok(
+      "helpers/approve",
+      json!({"name": "alpha", "id": id, "decision": "yes"}),
+    );
+    answered.push(id);
+  }
   script.wait_for("beta");
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   {
     let deadline = Instant::now() + LIMIT;
     while running(LONG).is_empty() {
@@ -420,8 +483,8 @@ fn stop_ends_the_turn_and_every_helper_and_nothing_starts_again() {
     "alpha's work is not committed: {log}"
   );
   assert_eq!(script.count("gamma"), 0, "the queued helper started");
-  // The command alpha was in ended with it.
-  #[cfg(target_os = "linux")]
+  // The command alpha was in ended with it (on Windows: its job).
+  #[cfg(any(target_os = "linux", windows))]
   {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !running(LONG).is_empty() {
