@@ -1958,7 +1958,7 @@ fn helpers_are_absent_outside_a_git_repository() {
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_stops_waiting_but_not_the_session() {
+fn ctrl_c_stops_the_wait_and_the_helpers() {
   let sb = Sandbox::new("helpers-ctrlc");
   let project = sb.git_project("calc.py", CALC_BEFORE);
   let mock = MockServer::routed(|req| {
@@ -1978,7 +1978,7 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
         serde_json::json!({"task": "HELPER: slow", "name": "slow"}),
       ),
       1 => tool_call_reply("p_wait", "wait_agents", serde_json::json!({})),
-      _ => text_reply("Stopped waiting."),
+      _ => text_reply("I went on after Ctrl+C."),
     })
   });
   let mut cmd = sb.command(
@@ -2025,6 +2025,7 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
   unsafe { libc::kill(pid, libc::SIGINT) };
   // The helper never answers: only Ctrl+C ends the wait, so chook ending
   // at all shows that it worked. If it does not, the test fails here.
+  // Ctrl+C is Stop: the answer ends there, and the helper with it.
   if !child.ends_within(Duration::from_secs(120)) {
     let out = child.stop();
     panic!(
@@ -2034,19 +2035,25 @@ fn ctrl_c_stops_waiting_but_not_the_session() {
     );
   }
   let out = child.stop();
-  assert_ok(&out);
-  assert_eq!(stdout(&out), "Stopped waiting.\n", "{}", stderr(&out));
-  let parent: Vec<Request> = mock
+  // Stopped, as Ctrl+C on a one-shot question always ends.
+  assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+  assert!(
+    !stdout(&out).contains("I went on"),
+    "the model went on after Ctrl+C: {}",
+    stdout(&out)
+  );
+  let parent = mock
     .requests()
     .into_iter()
     .filter(|r| !is_helper_request(r))
-    .collect();
-  let waited = tool_result(&parent[2], "p_wait");
-  assert!(waited.contains("The user stopped the wait"), "{waited}");
-  assert!(waited.contains("`project-slow`: running"), "{waited}");
-  // The session ended with the helper still running: it was stopped and
-  // its workspace kept.
-  assert!(stderr(&out).contains("stopping helpers that still run"));
+    .count();
+  assert_eq!(parent, 2, "the model was asked again after Ctrl+C");
+  assert!(
+    stderr(&out).contains("stopped: main agent + 1 helper (project-slow)"),
+    "{}",
+    stderr(&out)
+  );
+  // The helper was stopped, its workspace kept.
   let meta: serde_json::Value = serde_json::from_str(
     &std::fs::read_to_string(
       sb.workspaces().join("project-slow").join("workspace.json"),

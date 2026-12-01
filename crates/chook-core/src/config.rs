@@ -1702,9 +1702,9 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # project's history); true keeps it until you drop it. Finished helpers
 # whose work was never merged count as stale after stale_days days:
 # chook lists them, and /prune stale deletes them after asking.
-# stop_with_main = true (the default): Stop (Esc, Ctrl+C, the app's Stop
-# button) stops the helpers too, keeping what they changed so far in
-# their workspaces; false stops only the main agent's answer.
+# Stop (Esc, Ctrl+C, the app's Stop button) stops the helpers too,
+# keeping what they changed so far in their workspaces; with the
+# setting stop_with_main = false it stops only the main agent's answer.
 #
 # [helpers]
 # orchestrate = true
@@ -2155,6 +2155,7 @@ mod tests {
     assert_eq!(cfg.max_agents, Some(3));
     assert_eq!(cfg.subagent_model.as_deref(), Some("mistral-small"));
     assert_eq!(cfg.helpers.as_ref().unwrap().orchestrate, Some(true));
+    assert_eq!(cfg.helpers.as_ref().unwrap().stop_with_main, Some(true));
     let agent = cfg.agent.as_ref().unwrap();
     assert_eq!(agent.max_rounds, Some(200));
     assert_eq!(agent.enabled, Some(true));
