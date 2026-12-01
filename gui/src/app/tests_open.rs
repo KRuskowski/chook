@@ -602,6 +602,62 @@ fn a_key_is_typed_pasted_and_sent_to_chook_but_never_shown() {
   assert_eq!(app.provider_missing(), None);
 }
 
+/// [`report`] with `anthropic`, its key from `key_cmd`.
+fn report_with_claude(key_cmd: &str) -> Value {
+  let mut r = report(true);
+  r["providers"].as_array_mut().unwrap().push(json!({
+    "name": "anthropic", "url": "https://api.anthropic.com/v1",
+    "protocol": "anthropic", "builtin": true, "configured": true,
+    "model": "claude-x",
+    "key": {"needed": true, "available": true, "kind": "command",
+            "source": format!("`{key_cmd}`"), "note": "not run"}}));
+  r
+}
+
+#[test]
+fn making_a_provider_the_default_sends_that_change_only() {
+  let ant = "~/opt/anthropic-cli/ant auth print-credentials --access-token";
+  let mut rig = Rig::new();
+  *rig.cli.report.lock().unwrap() = report_with_claude(ant);
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  assert!(has_action(&app.ui, "cfg-default:anthropic"));
+  app.click("cfg-default:anthropic");
+  rig.run(&mut app);
+  assert_eq!(
+    rig.cli.changes(),
+    [(
+      ["config", "set", "default", "anthropic"]
+        .map(String::from)
+        .to_vec(),
+      None
+    )]
+  );
+}
+
+#[test]
+fn an_ant_sign_in_that_is_set_up_is_not_offered_again() {
+  let ant = "~/opt/anthropic-cli/ant auth print-credentials --access-token";
+  let mut rig = Rig::new();
+  *rig.cli.report.lock().unwrap() = report_with_claude(ant);
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  // The command it has stays: no button that would write another.
+  assert!(!has_action(&app.ui, "cfg-ant:anthropic"));
+  assert!(
+    plain_text(&app).contains("anthropic signs in with your ant sign-in"),
+    "{}",
+    plain_text(&app)
+  );
+  // A key from another command: the button is there.
+  *rig.cli.report.lock().unwrap() = report_with_claude("pass show claude");
+  app.load_config();
+  rig.run(&mut app);
+  assert!(has_action(&app.ui, "cfg-ant:anthropic"));
+}
+
 #[test]
 fn a_new_provider_is_checked_before_chook_is_asked() {
   let mut rig = Rig::new();

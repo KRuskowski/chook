@@ -190,10 +190,15 @@ fn run(command: ConfigCommand) -> Result<String> {
     }
     ConfigCommand::UseAnt { provider } => {
       let path = path()?;
-      config_edit::use_ant(&path, &provider)?;
+      if !config_edit::use_ant(&path, &provider)? {
+        return Ok(format!(
+          "{provider} signs in with ant already; {} is unchanged\n",
+          path.display()
+        ));
+      }
       Ok(format!(
-        "updated {}: {provider} now signs in with `ant auth \
-         print-credentials --access-token` (run `ant auth login` first)\n",
+        "updated {}: {provider} now signs in with ant (run `ant auth \
+         login` first if you have not)\n",
         path.display()
       ))
     }

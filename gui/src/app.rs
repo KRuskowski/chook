@@ -82,7 +82,7 @@ pub use settings::{
   ConfigJob, ConfigState, Control, LoginForm, ROWS, Row, SET_KEY_ID,
   SET_LOGIN_MODEL_ID, SET_MODEL_ID, SET_NAME_ID, SET_NETCMD_ID, SET_SEARCH_ID,
   SET_URL_ID, Section, SettingsView, choices as settings_choices, list_text,
-  parse_list,
+  parse_list, signs_in_with_ant,
 };
 
 /// Which screen is up.

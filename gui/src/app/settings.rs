@@ -492,6 +492,30 @@ pub fn list_text(list: &[String]) -> String {
   format!("[{}]", entries.join(", "))
 }
 
+/// Whether `p` gets its key from an `ant` sign-in (`ant auth
+/// print-credentials ...`, wherever that `ant` is): the report names
+/// the command as `` `cmd` ``. As chook's `config_edit::is_ant_command`.
+pub fn signs_in_with_ant(p: &ProviderReport) -> bool {
+  if p.key.kind != "command" {
+    return false;
+  }
+  let cmd = p.key.source.trim().trim_matches('`').trim();
+  let (program, rest) = match cmd.chars().next() {
+    Some(q @ ('"' | '\'')) => cmd[1..].split_once(q).unwrap_or((&cmd[1..], "")),
+    _ => cmd.split_once(char::is_whitespace).unwrap_or((cmd, "")),
+  };
+  let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+  let name = name.to_ascii_lowercase();
+  let name = name
+    .strip_suffix(".exe")
+    .or_else(|| name.strip_suffix(".cmd"))
+    .unwrap_or(&name);
+  let mut words = rest.split_whitespace();
+  name == "ant"
+    && words.next() == Some("auth")
+    && words.next() == Some("print-credentials")
+}
+
 /// A `chook config` command for the glue to run.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConfigJob {

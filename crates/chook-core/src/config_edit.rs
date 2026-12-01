@@ -276,7 +276,7 @@ pub fn set(
   if sections.is_empty() {
     let first_setting = !doc.as_table().iter().any(|(_, item)| item.is_value());
     let new = doc.get(last).is_none();
-    put(doc.as_table_mut(), last, value);
+    config::put_value(doc.as_table_mut(), last, value);
     if first_setting && new {
       config::keep_file_comment_on_top(doc, last);
     }
@@ -304,28 +304,8 @@ pub fn set(
       .and_then(|item| item.as_table_like_mut())
       .with_context(|| format!("`{at}` in the config file is not a table"))?;
   }
-  put(table, last, value);
+  config::put_value(table, last, value);
   Ok(())
-}
-
-/// Puts `value` at `key` of `table`. A value that is there already is
-/// replaced in place: the comments above it and after it stay.
-fn put(
-  table: &mut dyn toml_edit::TableLike,
-  key: &str,
-  value: toml_edit::Value,
-) {
-  match table.get_mut(key) {
-    Some(toml_edit::Item::Value(old)) => {
-      let decor = old.decor().clone();
-      let mut value = value;
-      *value.decor_mut() = decor;
-      *old = value;
-    }
-    _ => {
-      table.insert(key, toml_edit::Item::Value(value));
-    }
-  }
 }
 
 /// Removes `key` from `doc`; false when the file did not set it. A
@@ -394,29 +374,97 @@ pub fn apply(path: &Path, changes: &[(String, Option<String>)]) -> Result<()> {
   })
 }
 
+/// The command that gives the key of an `ant auth login` sign-in.
+pub const ANT_KEY_CMD: &str = "ant auth print-credentials --access-token";
+
+/// The header the Claude API needs for such a key.
+const ANT_BETA: (&str, &str) = ("anthropic-beta", "oauth-2025-04-20");
+
+/// Whether `cmd` (a `key_cmd`) takes the key from an `ant` sign-in:
+/// `ant auth print-credentials ...`, wherever that `ant` is
+/// (`~/opt/anthropic-cli/ant`, `C:\Tools\ant.exe`).
+pub fn is_ant_command(cmd: &str) -> bool {
+  let cmd = cmd.trim();
+  let (program, rest) = match cmd.chars().next() {
+    Some(q @ ('"' | '\'')) => cmd[1..].split_once(q).unwrap_or((&cmd[1..], "")),
+    _ => cmd.split_once(char::is_whitespace).unwrap_or((cmd, "")),
+  };
+  let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+  let name = name.to_ascii_lowercase();
+  let name = name
+    .strip_suffix(".exe")
+    .or_else(|| name.strip_suffix(".cmd"))
+    .unwrap_or(&name);
+  let mut words = rest.split_whitespace();
+  name == "ant"
+    && words.next() == Some("auth")
+    && words.next() == Some("print-credentials")
+}
+
 /// Sets up `provider` (the Claude API, `anthropic` by default) to sign
 /// in with Anthropic's `ant` CLI instead of an API key: its key comes
 /// from `ant auth print-credentials --access-token` (after `ant auth
-/// login`), as the config template shows.
-pub fn use_ant(path: &Path, provider: &str) -> Result<()> {
+/// login`), as the config template shows. Only what is missing is
+/// added: a `key_cmd` that runs an `ant` of its own already stays as it
+/// is, and other headers stay. False when the file had all of it (and
+/// is left untouched).
+pub fn use_ant(path: &Path, provider: &str) -> Result<bool> {
   keystore::check_name(provider).map_err(|why| anyhow!(why))?;
+  let mut changed = false;
   config::edit_config_at(path, |doc| {
-    config::set_provider_fields(
-      doc,
-      provider,
-      &[
-        ("auth", "bearer"),
-        ("key_cmd", "ant auth print-credentials --access-token"),
-      ],
-    )?;
-    let section = doc["providers"][provider]
-      .as_table_like_mut()
-      .context("the provider's section is not a table")?;
-    let mut headers = toml_edit::InlineTable::new();
-    headers.insert("anthropic-beta", "oauth-2025-04-20".into());
-    section.insert("headers", toml_edit::value(headers));
+    let before = doc.to_string();
+    use_ant_in(doc, provider)?;
+    changed = doc.to_string() != before;
     Ok(())
-  })
+  })?;
+  Ok(changed)
+}
+
+/// [`use_ant`] in `doc`.
+fn use_ant_in(doc: &mut toml_edit::DocumentMut, provider: &str) -> Result<()> {
+  config::set_provider_fields(doc, provider, &[("auth", "bearer")])?;
+  let section = doc["providers"][provider]
+    .as_table_like_mut()
+    .context("the provider's section is not a table")?;
+  let has_ant = section
+    .get("key_cmd")
+    .and_then(|i| i.as_str())
+    .is_some_and(is_ant_command);
+  if !has_ant {
+    config::put_value(section, "key_cmd", ANT_KEY_CMD.into());
+  }
+  let (name, beta) = ANT_BETA;
+  let Some(item) = section.get_mut("headers") else {
+    let mut headers = toml_edit::InlineTable::new();
+    headers.insert(name, beta.into());
+    section.insert("headers", toml_edit::value(headers));
+    return Ok(());
+  };
+  let headers = item
+    .as_table_like_mut()
+    .context("the provider's `headers` is not a table")?;
+  // Header names are the same in any case.
+  let key = headers
+    .iter()
+    .map(|(k, _)| k.to_string())
+    .find(|k| k.eq_ignore_ascii_case(name));
+  let Some(key) = key else {
+    headers.insert(name, toml_edit::value(beta));
+    return Ok(());
+  };
+  let now = headers
+    .get(&key)
+    .and_then(|i| i.as_str())
+    .with_context(|| format!("the provider's `{key}` header is not text"))?;
+  if now.split(',').any(|b| b.trim() == beta) {
+    return Ok(());
+  }
+  let joined = match now.trim() {
+    "" => beta.to_string(),
+    _ => format!("{now},{beta}"),
+  };
+  config::put_value(headers, &key, joined.into());
+  Ok(())
 }
 
 /// The report of `chook config show`: the file at `path` (its text, or
@@ -724,12 +772,178 @@ tier = \"frontier\"   # mine
     assert!(out.contains("[permissions]\nmode = \"ask\""), "{out}");
   }
 
+  /// A file that signs in to Claude with `ant` from a folder of its own,
+  /// with the header's key quoted: as a person writes it by hand.
+  const ANT_FILE: &str = "\
+# My settings.
+
+default = \"work\"
+
+[providers.work]
+url = \"https://llm.example.com/v1\"
+model = \"big\"
+
+[providers.anthropic]
+auth = \"bearer\"
+key_cmd = \"~/opt/anthropic-cli/ant auth print-credentials --access-token\"
+headers = { \"anthropic-beta\" = \"oauth-2025-04-20\" }
+";
+
+  /// The `[providers.anthropic]` section of `text`, as written (without
+  /// the blank lines before the next section).
+  fn anthropic_section(text: &str) -> String {
+    let start = text.find("[providers.anthropic]").unwrap();
+    let rest = &text[start..];
+    let end = rest[1..].find("\n[").map_or(rest.len(), |i| i + 2);
+    format!("{}\n", rest[..end].trim_end())
+  }
+
+  #[test]
+  fn setting_the_default_provider_changes_that_line_only() {
+    let out = edited(ANT_FILE, &[("default", Some("anthropic"))]).unwrap();
+    assert_eq!(
+      out,
+      ANT_FILE.replace("default = \"work\"", "default = \"anthropic\"")
+    );
+  }
+
+  #[test]
+  fn no_setting_rewrites_how_a_provider_gets_its_key() {
+    // Each change the desktop app's Settings and popovers send.
+    let changes: &[&[(&str, Option<&str>)]] = &[
+      &[("default", Some("anthropic"))],
+      &[("effort", Some("high"))],
+      &[("effort", None)],
+      &[("permissions.mode", Some("ask"))],
+      &[("memory.enabled", Some("false"))],
+      &[("max_agents", Some("4"))],
+      &[("context.threshold", Some("0.85"))],
+      &[("helpers.orchestrate", Some("false"))],
+      &[
+        ("run.network", Some("none")),
+        ("run.network_commands", Some("[\"npm ci\"]")),
+        ("run.protect_git", Some("true")),
+      ],
+      &[("providers.work.model", Some("bigger"))],
+      &[
+        ("providers.local.url", Some("http://localhost:8080/v1")),
+        ("providers.local.auth", Some("none")),
+        ("default", Some("local")),
+      ],
+    ];
+    let before = anthropic_section(ANT_FILE);
+    for change in changes {
+      let out = edited(ANT_FILE, change).unwrap();
+      assert_eq!(anthropic_section(&out), before, "{change:?}:\n{out}");
+    }
+    // Its own model is added below what is there.
+    let out =
+      edited(ANT_FILE, &[("providers.anthropic.model", Some("claude-x"))])
+        .unwrap();
+    assert_eq!(
+      anthropic_section(&out),
+      format!("{before}model = \"claude-x\"\n")
+    );
+  }
+
+  #[test]
+  fn the_ant_sign_in_keeps_a_command_that_signs_in_with_ant_already() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, ANT_FILE).unwrap();
+    assert!(!use_ant(&path, "anthropic").unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ANT_FILE);
+    // The same with ant on the PATH, a .exe, or the header's key bare.
+    for (key_cmd, headers) in [
+      (
+        "ant auth print-credentials --access-token",
+        "{ anthropic-beta = \"oauth-2025-04-20\" }",
+      ),
+      (
+        "C:\\\\Tools\\\\ant.exe auth print-credentials --access-token",
+        "{ \"anthropic-beta\" = \"beta-1, oauth-2025-04-20\" }",
+      ),
+    ] {
+      let text = format!(
+        "[providers.anthropic]\nauth = \"bearer\"  # mine\n\
+         key_cmd = \"{key_cmd}\"\nheaders = {headers}\n"
+      );
+      std::fs::write(&path, &text).unwrap();
+      assert!(!use_ant(&path, "anthropic").unwrap(), "{text}");
+      assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+  }
+
+  #[test]
+  fn the_ant_sign_in_adds_to_what_the_section_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = r#"[providers.anthropic]
+auth = "bearer"   # always
+# from my password store
+key_cmd = "pass show claude"   # old
+headers = { "x-t" = "blue", "anthropic-beta" = "beta-1" }
+model = "claude-x"
+"#;
+    std::fs::write(&path, text).unwrap();
+    assert!(use_ant(&path, "anthropic").unwrap());
+    let out = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+      out,
+      r#"[providers.anthropic]
+auth = "bearer"   # always
+# from my password store
+key_cmd = "ant auth print-credentials --access-token"   # old
+headers = { "x-t" = "blue", "anthropic-beta" = "beta-1,oauth-2025-04-20" }
+model = "claude-x"
+"#
+    );
+    let file = config::parse_file_config(&out).unwrap();
+    let headers = file.providers["anthropic"].headers.clone().unwrap();
+    assert_eq!(headers["x-t"], "blue");
+    // A headers section of its own takes the entry too.
+    let text = "[providers.anthropic]\nauth = \"none\"\n\
+       [providers.anthropic.headers]\n\"x-team\" = \"blue\"\n";
+    std::fs::write(&path, text).unwrap();
+    assert!(use_ant(&path, "anthropic").unwrap());
+    let out = std::fs::read_to_string(&path).unwrap();
+    assert!(out.contains("auth = \"bearer\""), "{out}");
+    assert!(
+      out.ends_with(
+        "[providers.anthropic.headers]\n\"x-team\" = \"blue\"\n\
+         anthropic-beta = \"oauth-2025-04-20\"\n"
+      ),
+      "{out}"
+    );
+  }
+
+  #[test]
+  fn an_ant_sign_in_is_known_wherever_its_ant_is() {
+    for cmd in [
+      "ant auth print-credentials --access-token",
+      "~/opt/anthropic-cli/ant auth print-credentials --access-token",
+      "C:\\Tools\\ANT.EXE auth print-credentials",
+      "\"C:\\Program Files\\ant.exe\" auth print-credentials",
+    ] {
+      assert!(is_ant_command(cmd), "{cmd}");
+    }
+    for cmd in [
+      "pass show claude",
+      "ant -version",
+      "antx auth print-credentials",
+      "/usr/bin/ant auth login",
+      "",
+    ] {
+      assert!(!is_ant_command(cmd), "{cmd}");
+    }
+  }
+
   #[test]
   fn the_ant_sign_in_is_written_as_the_template_shows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, FILE).unwrap();
-    use_ant(&path, "anthropic").unwrap();
+    assert!(use_ant(&path, "anthropic").unwrap());
     let text = std::fs::read_to_string(&path).unwrap();
     let file = config::parse_file_config(&text).unwrap();
     let p = &file.providers["anthropic"];
