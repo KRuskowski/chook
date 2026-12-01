@@ -584,6 +584,19 @@ impl Decision {
       Decision::Unavailable => "-",
     }
   }
+
+  /// The name on the wire, e.g. `permanent`.
+  pub fn name(self) -> &'static str {
+    match self {
+      Decision::Yes => "yes",
+      Decision::Session => "session",
+      Decision::Permanent => "permanent",
+      Decision::No => "no",
+      Decision::Decline => "decline",
+      Decision::Quit => "quit",
+      Decision::Unavailable => "unavailable",
+    }
+  }
 }
 
 /// How a piece of work ended.
@@ -1530,6 +1543,40 @@ pub struct ApprovalRequest {
   /// `yes` answer names one in `choice`; without one, the first applies.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub choices: Vec<Choice>,
+  /// A command that runs without the sandbox (absent otherwise): chook
+  /// asks for every such command whatever the mode and the rules, so
+  /// `answers` has no `session` and no `permanent`. Say so to the user.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub unconfined: bool,
+}
+
+impl ApprovalRequest {
+  /// Why `decision` is refused as an answer to this request: `session`
+  /// and `permanent` where `answers` does not offer them. None when it is
+  /// fine.
+  pub fn refusal(&self, decision: Decision) -> Option<String> {
+    if !matches!(decision, Decision::Session | Decision::Permanent)
+      || self.answers.contains(&decision)
+    {
+      return None;
+    }
+    let what = match decision {
+      Decision::Session => "allowed for the session",
+      _ => "allowed permanently",
+    };
+    if self.unconfined {
+      return Some(format!(
+        "this command runs without the sandbox: chook asks for every such \
+         command, so it cannot be {what}; answer yes to run it this once, \
+         or no"
+      ));
+    }
+    let offered: Vec<&str> = self.answers.iter().map(|d| d.name()).collect();
+    Some(format!(
+      "this question cannot be {what}; it takes {}",
+      offered.join(", ")
+    ))
+  }
 }
 
 /// Why a turn pauses to ask whether to go on.
@@ -5179,6 +5226,68 @@ mod tests {
     let long: Decision = serde_json::from_value(json!("decline")).unwrap();
     assert_eq!(long, Decision::Decline);
     assert_eq!(serde_json::to_value(Decision::Yes).unwrap(), json!("yes"));
+    for d in [
+      Decision::Yes,
+      Decision::Session,
+      Decision::Permanent,
+      Decision::No,
+      Decision::Decline,
+      Decision::Quit,
+      Decision::Unavailable,
+    ] {
+      assert_eq!(serde_json::to_value(d).unwrap(), json!(d.name()));
+    }
+  }
+
+  /// `session` and `permanent` are refused where a request does not
+  /// offer them; an unconfined command's request says why.
+  #[test]
+  fn answers_a_request_does_not_offer_are_refused() {
+    let mut r = ApprovalRequest {
+      id: 1,
+      title: "run `ls`".into(),
+      summary: String::new(),
+      diff: "ls".into(),
+      verb: "run?".into(),
+      class: "run".into(),
+      target: "run of this exact command".into(),
+      answers: vec![
+        Decision::Yes,
+        Decision::No,
+        Decision::Decline,
+        Decision::Quit,
+      ],
+      session_rule: None,
+      permanent_rule: None,
+      permanent_file: None,
+      choices: Vec::new(),
+      unconfined: true,
+    };
+    for ok in [Decision::Yes, Decision::No, Decision::Quit] {
+      assert_eq!(r.refusal(ok), None);
+    }
+    let why = r.refusal(Decision::Permanent).unwrap();
+    assert!(why.contains("runs without the sandbox"), "{why}");
+    assert!(why.contains("cannot be allowed permanently"), "{why}");
+    let why = r.refusal(Decision::Session).unwrap();
+    assert!(why.contains("cannot be allowed for the session"), "{why}");
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v["unconfined"], true);
+    r.unconfined = false;
+    assert!(
+      serde_json::to_value(&r)
+        .unwrap()
+        .get("unconfined")
+        .is_none()
+    );
+    let why = r.refusal(Decision::Permanent).unwrap();
+    assert_eq!(
+      why,
+      "this question cannot be allowed permanently; it takes yes, no, \
+       decline, quit"
+    );
+    r.answers.push(Decision::Permanent);
+    assert_eq!(r.refusal(Decision::Permanent), None);
   }
 
   #[test]

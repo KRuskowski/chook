@@ -553,6 +553,95 @@ fn commands_are_reported_listed_and_read() {
   assert_eq!(error_code(&reply), -32602, "{reply}");
 }
 
+/// Without the sandbox (`--no-lockdown` here; on Windows also a provider on
+/// this computer) every command asks, whatever the mode and the rules. The
+/// question says so and offers only what can hold: no `session`, no
+/// `permanent`. A client that sends one anyway is refused, the question
+/// keeps waiting, and nothing is written to the config.
+#[test]
+fn an_unconfined_command_offers_only_yes_this_once() {
+  let home = tempfile::tempdir().unwrap();
+  let project = home.path().join("app");
+  std::fs::create_dir_all(&project).unwrap();
+  let (url, _seen) = provider(router);
+  let flags = ["--no-lockdown", "--yes", "--allow", "run:echo*"];
+  let mut server = Server::start(home.path(), &project, &url, &flags);
+  server.ok("turn/send", json!({"text": "run it"}));
+  let mut events = Vec::new();
+  let asked = loop {
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    assert_ne!(event["type"], "turn_finished", "{events:#?}");
+    if event["type"] == "approval_requested" {
+      break event;
+    }
+    events.push(event);
+  };
+  // The event's variant refers to `ApprovalRequest` next to its `type`,
+  // which `check` does not combine: the request on its own.
+  let mut request = asked.clone();
+  request.as_object_mut().unwrap().remove("type");
+  let s = schema("event.json");
+  if let Err(e) = check(&s["$defs"]["ApprovalRequest"], &s, &request, "$") {
+    panic!("ApprovalRequest: {e}\nvalue: {request:#}");
+  }
+  assert_eq!(asked["class"], "run", "{asked:#}");
+  assert_eq!(asked["unconfined"], true, "{asked:#}");
+  assert_eq!(
+    asked["answers"],
+    json!(["yes", "no", "decline", "quit"]),
+    "{asked:#}"
+  );
+  assert!(asked["permanent_rule"].is_null(), "{asked:#}");
+  assert!(asked["session_rule"].is_null(), "{asked:#}");
+  let summary = asked["summary"].as_str().unwrap();
+  assert!(
+    summary.contains("runs without the sandbox: chook asks for every such"),
+    "{summary}"
+  );
+  let id = asked["id"].clone();
+  for decision in ["permanent", "p", "session"] {
+    let reply = server.call(
+      "approval/answer",
+      json!({"id": id, "decision": decision}),
+      &mut events,
+    );
+    assert_eq!(error_code(&reply), -32000, "{decision}: {reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+      message.contains("runs without the sandbox"),
+      "{decision}: {message}"
+    );
+  }
+  // Still waiting: a yes runs it.
+  server.ok("approval/answer", json!({"id": id, "decision": "yes"}));
+  loop {
+    let msg = server.next();
+    if msg["method"] != "event" {
+      continue;
+    }
+    let event = msg["params"].clone();
+    assert_ne!(event["type"], "approval_requested", "{event:#}");
+    let done = event["type"] == "turn_finished";
+    events.push(event);
+    if done {
+      break;
+    }
+  }
+  let finished: Vec<&Value> = events
+    .iter()
+    .filter(|e| e["type"] == "command_finished")
+    .collect();
+  assert_eq!(finished.len(), 1, "{events:#?}");
+  assert_eq!(finished[0]["exit_code"], 0, "{:#}", finished[0]);
+  let config = std::fs::read_to_string(home.path().join("config.toml"))
+    .unwrap_or_default();
+  assert!(!config.contains("run:"), "{config}");
+}
+
 /// Windows cannot keep a repository's `.git` read only for confined
 /// commands: the startup line (`commands/list`'s `sandbox`, the same text)
 /// says so, and only where there is a `.git`.

@@ -5,6 +5,13 @@
 //! `instructions/read` and `instructions/write`, a memory note through
 //! `memory/update`. What came back waits in [`Model::take_editor_replies`]
 //! for the app, which owns the documents.
+//!
+//! Opening a file never waits for a running turn: chook answers
+//! `files/read` at once, with the file as the turn left it so far. A
+//! save waits for the turn ([`Model::editor_save_waits`]). While a file
+//! is open, the events of the turn that may have changed files
+//! ([`Model::take_files_touched`]) have the app read it again
+//! ([`Model::editor_check_file`]), to offer the new text.
 
 use chook_protocol::{
   FileText, FileWritten, InstructionsText, InstructionsWritten, MemoryKind,
@@ -19,6 +26,8 @@ use super::{Model, Pending, parse};
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditorPending {
   FileRead(u64),
+  /// Reading an open file again, to see whether it changed.
+  FileCheck(u64),
   FileWrite(u64, String),
   InstructionsRead(u64),
   InstructionsWrite(u64, String),
@@ -39,6 +48,12 @@ pub enum EditorReply {
   },
   /// It could not be read.
   LoadFailed { key: u64, why: String },
+  /// An open file read again: its text and revision now.
+  Checked {
+    key: u64,
+    text: String,
+    revision: String,
+  },
   /// `text` was saved; the next save goes over `revision`.
   Saved {
     key: u64,
@@ -68,6 +83,35 @@ impl Model {
       json!({"path": path}),
       EditorPending::FileRead(key),
     );
+  }
+
+  /// Reads open project file `path` of document `key` again, to see
+  /// whether something (the model, say) changed it.
+  pub fn editor_check_file(&mut self, key: u64, path: &str) {
+    self.editor_request(
+      method::FILES_READ,
+      json!({"path": path}),
+      EditorPending::FileCheck(key),
+    );
+  }
+
+  /// The save of document `key` waits for the running turn (chook said
+  /// so with `request_waiting`).
+  pub fn editor_save_waits(&self, key: u64) -> bool {
+    self.waiting.keys().any(|id| {
+      matches!(
+        self.pending.get(id),
+        Some(Pending::Editor(
+          EditorPending::FileWrite(k, _) | EditorPending::InstructionsWrite(k, _)
+        )) if *k == key
+      )
+    })
+  }
+
+  /// Whether events since the last take may have changed files (a
+  /// change applied, a command, a rewind, the end of a turn).
+  pub fn take_files_touched(&mut self) -> bool {
+    std::mem::take(&mut self.files_touched)
   }
 
   /// Saves `text` to project file `path` over `revision`.
@@ -154,6 +198,15 @@ pub(super) fn answered(m: &mut Model, pending: EditorPending, result: Value) {
         why: format!("{e}"),
       },
     },
+    EditorPending::FileCheck(key) => match parse::<FileText>(result) {
+      Ok(t) => EditorReply::Checked {
+        key,
+        text: t.text,
+        revision: t.revision,
+      },
+      // Not readable any more: the save says why, if it comes to one.
+      Err(_) => return,
+    },
     EditorPending::FileWrite(key, text) => match parse::<FileWritten>(result) {
       Ok(w) if w.saved => EditorReply::Saved {
         key,
@@ -226,6 +279,8 @@ pub(super) fn answered(m: &mut Model, pending: EditorPending, result: Value) {
 /// Routes an error.
 pub(super) fn failed(m: &mut Model, pending: EditorPending, why: String) {
   let reply = match pending {
+    // Gone or closed meanwhile: a save says so, if it comes to one.
+    EditorPending::FileCheck(_) => return,
     EditorPending::FileRead(key) | EditorPending::InstructionsRead(key) => {
       EditorReply::LoadFailed { key, why }
     }

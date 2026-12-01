@@ -37,6 +37,11 @@ enum NetAnswer {
   Quit,
 }
 
+/// What the question about a command says when it runs without the
+/// sandbox.
+pub const UNCONFINED_ASKS: &str =
+  "runs without the sandbox: chook asks for every such command";
+
 /// Longest command line taken.
 const COMMAND_MAX: usize = 16 * 1024;
 /// How long a background command is watched before its call returns,
@@ -47,6 +52,14 @@ impl Agent {
   /// The command tools, when commands can run in this session.
   pub fn run_tools(&self) -> Option<&Arc<RunTools>> {
     self.run.as_ref().ok()
+  }
+
+  /// Whether the model's commands run without the sandbox, so that each
+  /// one asks whatever the mode and the rules.
+  pub fn unconfined_commands(&self) -> bool {
+    self
+      .run_tools()
+      .is_some_and(|r| r.settings.enabled && !r.commands.report.confined)
   }
 
   /// Decides a command line in the current mode (`plan` and `chat` run
@@ -186,8 +199,9 @@ impl Agent {
         if let Some(why) = line.opaque {
           summary.push_str(&format!(" (no rule can cover it: {why})"));
         }
-        if !tools.commands.report.confined {
-          summary.push_str(" · NOT sandboxed on this system");
+        let unconfined = !tools.commands.report.confined;
+        if unconfined {
+          summary.push_str(&format!(" · {UNCONFINED_ASKS}"));
         }
         let pending = Pending {
           title: &title,
@@ -199,6 +213,7 @@ impl Agent {
           glob: Some(&exact),
           permanent_glob: Some(&prefix),
           more: Vec::new(),
+          unconfined,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -462,6 +477,7 @@ impl Agent {
         .then(|| format!("[run]\nnetwork_commands = [..., {listed}]")),
       permanent_file: https.then(|| file.display().to_string()),
       choices: Vec::new(),
+      unconfined: false,
     };
     let answer = (self.approver)(request);
     match answer.decision {
@@ -924,6 +940,7 @@ mod tests {
       permanent_rule: None,
       permanent_file: None,
       choices: Vec::new(),
+      unconfined: false,
     }
   }
 

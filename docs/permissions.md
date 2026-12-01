@@ -161,11 +161,23 @@ When a call needs your yes, chook shows what it would do (for a change, the diff
 | Key | What it does |
 |-----|--------------|
 | `y` | Yes, this once. |
-| `s` | Yes, and to this kind of call on this file for the rest of the session (for helpers and merges: to all of them; for a command: to exactly this command line). Adds a session rule such as `allow edit:src/parse.rs`. |
-| `p` | Yes, and always: shows the exact rule, for example `allow = ["edit:~/src/app/src/parse.rs"]`, and adds it to your config file after you confirm. Comments and layout of the file are kept. The rule names the file by its full path, because your config applies to every project. For a command it names the program and its subcommand (`allow = ["run:cargo test*"]`), or the whole line when it runs several commands. |
+| `s` | Yes, and to this kind of call on this file for the rest of the session (for helpers and merges: to all of them; for a command: to exactly this command line). Adds a session rule such as `allow edit:src/parse.rs`. Not offered for a command that runs without the sandbox (see below). |
+| `p` | Yes, and always: shows the exact rule, for example `allow = ["edit:~/src/app/src/parse.rs"]`, and adds it to your config file after you confirm. Comments and layout of the file are kept. The rule names the file by its full path, because your config applies to every project. For a command it names the program and its subcommand (`allow = ["run:cargo test*"]`), or the whole line when it runs several commands. Not offered for a command that runs without the sandbox. |
 | `n` | No. The model is told that you declined. `n: use the other file` gives a reason right away. |
 | `d` | No, and asks for a reason, which the model gets to see. |
 | `q` | No, and stop the whole answer. Ctrl+C does the same. |
+
+**Commands without the sandbox.** Where commands run without the sandbox (see [commands.md](commands.md#macos-and-without-the-sandbox)), chook asks before every command, in every mode and whatever your rules say, because nothing would hold such a command in. A rule could never let one through there, so the question does not offer `s` or `p`: it says `runs without the sandbox: chook asks for every such command` and takes `y` (run it this once), `n`, `d` and `q`:
+
+```
+ ● run `cargo test`
+   ⎿ Run in . · runs without the sandbox: chook asks for every such command
+     cargo test
+   y yes, run it this once · n no · d no, and tell the model why · q stop this answer
+   run? [y/n/d/q]
+```
+
+There is deliberately no "yes for the rest of the session" either: an allowed command line such as `cargo test` or `./build.sh` runs whatever the project's files say, and the model can change those files, so allowing it once more would be allowing anything, with your rights. The desktop app shows only the Yes, No and Deny buttons then.
 
 The question is asked on the terminal itself (`/dev/tty`, `CONIN$` on Windows), so it works with piped input too. Without a terminal (a script, cron, CI), a call that needs a yes is refused and the model is told to have you rerun chook in a mode that allows it.
 
@@ -186,6 +198,7 @@ Besides the classes above, chook asks a few questions of its own. This is every 
 | "Keep going?" when the model goes in circles after chook told it | – | asks | asks | asks | no: chook stops it and it sums up; send a message to go on |
 | "Keep going?" at `[agent] max_turn_cost` | – | asks | asks | asks | asks |
 | A question of the model or a helper (`ask_orchestrator` with `escalate`, the [team's](subagents.md) questions) | – | asks | asks | asks | asks: they are real questions, not approvals |
+| A command, where commands run without the sandbox (macOS, `--no-lockdown`, Linux without Landlock, Windows with the provider on this computer) | – | – | asks | asks | asks: every command, whatever the rules say; the only yes is `y`, for this one run |
 
 `yolo` never decides past your own rules: an `ask` rule (`ask = ["merge"]`, `ask = ["helpers:discard"]`, `ask = ["memory:write"]` for the notes) asks there too, and a `deny` rule refuses. A merge you started yourself is never refused by a deny rule, which is about the model: it asks instead. `p` at the network question is the only answer that writes to your config file; `yolo` never changes it.
 
@@ -193,7 +206,7 @@ Scripts and clients that cannot ask (`--output json`, `chook -q` without a termi
 
 Some confirmations are about what **you** do, not the model, and come in every mode: deleting a conversation, a document or a workspace yourself (`/drop`, `/prune`), putting files back with `/rewind` when they changed since, overwriting an instruction file that was changed elsewhere, attaching a file from outside the project, sending images to a model that cannot see them, and approving a project's own hooks and MCP servers, which run programs from the project ([hooks.md](hooks.md#a-projects-hooks), [mcp.md](mcp.md#a-projects-servers-mcpjson)). `/init` always shows the file it would write first.
 
-The status line at the start says this in short for `yolo`, for example `yolo (no questions for changes, commands, helpers, merges and network retries; asks after 1000 rounds and for your ask rules)`.
+The status line at the start says this in short for `yolo`, for example `yolo (no questions for changes, commands, helpers, merges and network retries; asks after 1000 rounds and for your ask rules)`. Where commands run without the sandbox it says so: `yolo (no questions for changes, helpers, merges and network retries; asks for every command, since commands run without the sandbox here, after 1000 rounds and for your ask rules)`, and switching to `yolo` or `auto-edit` says that commands still ask there (`mode yolo: everything without asking but commands, which run without the sandbox here, so each one asks`).
 
 ## `/permissions`
 

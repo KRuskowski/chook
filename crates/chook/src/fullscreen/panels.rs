@@ -248,6 +248,21 @@ pub struct Data {
   pub checkpoints: Option<Result<p::CheckpointList, String>>,
   /// A file's diff for the Files tab.
   pub diff: Option<(String, Vec<String>)>,
+  /// The file of the diff on show changed while it was shown.
+  pub diff_changed: bool,
+}
+
+impl Data {
+  /// Shows `lines` as the diff of `path`; when it was on show already
+  /// with other lines, the file changed meanwhile, which the heading
+  /// says.
+  pub fn show_diff(&mut self, path: String, lines: Vec<String>) {
+    let same_file = self.diff.as_ref().is_some_and(|(p, _)| *p == path);
+    let changed =
+      same_file && self.diff.as_ref().is_some_and(|(_, old)| *old != lines);
+    self.diff_changed = changed || (same_file && self.diff_changed);
+    self.diff = Some((path, lines));
+  }
 }
 
 /// The selections and places of the tabs.
@@ -505,7 +520,13 @@ impl Panels {
       Want::Workspaces => d.workspaces = Some(decode(result)),
       Want::Board => d.board = Some(decode(result)),
       Want::Layers => d.layers = Some(decode(result)),
-      Want::Checkpoints => d.checkpoints = Some(decode(result)),
+      Want::Checkpoints => {
+        d.checkpoints = Some(decode(result));
+        // The diff on show follows the file: the turn may change it.
+        if let Some((path, _)) = &d.diff {
+          return vec![Effect::Diff(path.clone())];
+        }
+      }
       Want::Facts { layer, .. } => {
         if let MemView::Facts {
           layer: l, facts, ..
@@ -1116,6 +1137,10 @@ impl Panels {
     if let Some((path, lines)) = &self.data.diff {
       s.selected = None;
       s.heading = vec![(format!("Diff · {path}"), Role::Bold)];
+      if self.data.diff_changed {
+        s.heading
+          .push((" · changed while open".into(), Role::Accent));
+      }
       for l in lines {
         let role = if l.starts_with('+') && !l.starts_with("+++") {
           Role::Good
@@ -1403,6 +1428,7 @@ impl Panels {
         }
         Tab::Files if self.data.diff.is_some() => {
           self.data.diff = None;
+          self.data.diff_changed = false;
           return Vec::new();
         }
         _ => return vec![Effect::Show(Tab::Chat)],

@@ -84,7 +84,7 @@ appcontainer = false
 
 A project's `.chook/config.toml` cannot switch it off. Without the sandbox, chook's own checks still apply: every path a tool uses is resolved (links included) and must lie inside the project folder or an extra folder of your settings; chook's own settings, keys and data stay out of reach; modes, rules, approvals and the audit log work exactly as on Linux.
 
-Without the sandbox (`appcontainer = false`, `--no-lockdown`, or when it cannot be set up), the model's commands run as you, and so each one asks first, whatever the mode and the rules say.
+Without the sandbox (`appcontainer = false`, `--no-lockdown`, or when it cannot be set up), the model's commands run as you, and so each one asks first, whatever the mode and the rules say. The question says `runs without the sandbox: chook asks for every such command` and offers only `y` (this once), `n`, `d` and `q`, since no rule could let such a command through ([permissions.md](permissions.md#approving-a-call)).
 
 ## Files
 

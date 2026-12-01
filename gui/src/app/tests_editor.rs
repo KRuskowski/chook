@@ -838,3 +838,173 @@ fn the_instructions_panel_hands_its_file_to_the_editor() {
     json!({"file": "global", "text": "Answer in Dutch.\n", "revision": "g1"})
   );
 }
+
+fn event(app: &mut App, params: Value) {
+  app.pump([line(json!({"jsonrpc": "2.0", "method": "event",
+                        "params": params}))]);
+  app.frame(size(), 0.0);
+}
+
+/// Every text on show.
+fn all_text(app: &App) -> String {
+  fn texts(w: &Widget, out: &mut String) {
+    match w {
+      Widget::Label { text, .. } | Widget::Button { text, .. } => {
+        out.push_str(text);
+        out.push('\n');
+      }
+      Widget::Container { children, .. } => {
+        for c in children {
+          texts(c, out);
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut s = String::new();
+  texts(&app.ui, &mut s);
+  s
+}
+
+fn toasts(app: &App) -> Vec<String> {
+  app.toasts.toasts().iter().map(|t| t.text.clone()).collect()
+}
+
+/// A turn runs: chook said so.
+fn busy(app: &mut App) {
+  event(
+    app,
+    json!({"type": "status_changed", "model": "m", "provider": "p",
+           "mode": "ask", "tools": true, "busy": true, "helpers": []}),
+  );
+  assert!(app.model.busy());
+}
+
+#[test]
+fn during_a_turn_a_file_opens_at_once_and_a_save_says_it_waits() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  busy(&mut app);
+  // The read goes out at once and its answer opens the tab: no
+  // "Opening…" and nothing about the turn.
+  open_file(&mut app, "src/lib.rs", "fn a() {}\n", true);
+  let t = tab(&app);
+  assert!(!t.loading && t.read_only.is_none(), "{t:?}");
+  let shown = all_text(&app);
+  assert!(!shown.contains("Opening"), "{shown}");
+  assert!(!shown.contains("after this turn"), "{shown}");
+  assert!(
+    !toasts(&app).iter().any(|t| t.contains("after this turn")),
+    "{:?}",
+    toasts(&app)
+  );
+
+  // A save waits for the turn, and the tab says so.
+  app.input(&InputEvent::key(Key::End, Modifiers::CTRL), &mut clip);
+  typed(&mut app, "// x", &mut clip);
+  app.input(&ctrl("s"), &mut clip);
+  let id = id_of(&app.outbox(), "files/write");
+  event(
+    &mut app,
+    json!({"type": "request_waiting", "id": id, "method": "files/write"}),
+  );
+  assert!(app.model.editor_save_waits(tab(&app).key));
+  let shown = all_text(&app);
+  assert!(shown.contains("Saves after this turn"), "{shown}");
+  assert!(!shown.contains("Saving…"), "{shown}");
+  assert!(
+    toasts(&app)
+      .iter()
+      .any(|t| t.contains("Your file is saved after this turn.")),
+    "{:?}",
+    toasts(&app)
+  );
+  answer(
+    &mut app,
+    id,
+    json!({"saved": true, "path": "src/lib.rs", "revision": "r2"}),
+  );
+  assert!(!tab(&app).saving && !tab(&app).dirty());
+  assert!(!all_text(&app).contains("Saves after this turn"));
+}
+
+#[test]
+fn a_file_changed_while_open_offers_the_new_text() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  open_file(&mut app, "src/lib.rs", "fn a() {}\n", true);
+  assert!(app.outbox().is_empty());
+
+  // The model changes files: the open one is read again.
+  event(
+    &mut app,
+    json!({"type": "change_shown", "title": "write_file src/lib.rs",
+           "summary": "Write src/lib.rs", "diff": ""}),
+  );
+  let out = app.outbox();
+  assert_eq!(out.last().unwrap().params, json!({"path": "src/lib.rs"}));
+  let id = id_of(&out, "files/read");
+  answer(
+    &mut app,
+    id,
+    json!({"path": "src/lib.rs", "text": "fn model() {}\n",
+           "revision": "r2", "size": 14, "crlf": false, "editable": true}),
+  );
+  // Offered, not put over the text.
+  assert_eq!(tab(&app).text, "fn a() {}\n");
+  assert!(tab(&app).changed.is_some());
+  assert!(all_text(&app).contains("Changed on disk while open."));
+  assert!(app.click("editor:reload-changed"));
+  app.frame(size(), 0.0);
+  let t = tab(&app);
+  assert_eq!(t.text, "fn model() {}\n");
+  assert_eq!(t.revision.as_deref(), Some("r2"));
+  assert!(t.changed.is_none() && !t.dirty());
+
+  // Read again as it is: nothing to say.
+  event(
+    &mut app,
+    json!({"type": "checkpoint_recorded", "turn": 1,
+                          "files": ["src/lib.rs"]}),
+  );
+  let id = id_of(&app.outbox(), "files/read");
+  answer(
+    &mut app,
+    id,
+    json!({"path": "src/lib.rs", "text": "fn model() {}\n",
+           "revision": "r2", "size": 14, "crlf": false, "editable": true}),
+  );
+  assert!(tab(&app).changed.is_none());
+  assert!(!all_text(&app).contains("Changed on disk"));
+
+  // With edits of the user's: they stay; kept, the same change is not
+  // offered again (a save then shows the conflict).
+  typed(&mut app, "// mine", &mut clip);
+  event(
+    &mut app,
+    json!({"type": "checkpoint_recorded", "turn": 1,
+                          "files": ["src/lib.rs"]}),
+  );
+  let id = id_of(&app.outbox(), "files/read");
+  let other = json!({"path": "src/lib.rs", "text": "fn other() {}\n",
+                     "revision": "r3", "size": 14, "crlf": false,
+                     "editable": true});
+  answer(&mut app, id, other.clone());
+  assert!(tab(&app).dirty());
+  assert!(all_text(&app).contains("your edits are not saved yet"));
+  assert!(app.click("editor:keep-changed"));
+  app.frame(size(), 0.0);
+  assert!(tab(&app).changed.is_none() && tab(&app).dirty());
+  event(
+    &mut app,
+    json!({"type": "checkpoint_recorded", "turn": 1,
+                          "files": ["src/lib.rs"]}),
+  );
+  let id = id_of(&app.outbox(), "files/read");
+  answer(&mut app, id, other);
+  assert!(tab(&app).changed.is_none(), "not offered again");
+
+  // Events that change nothing read nothing.
+  event(&mut app, json!({"type": "request_started", "model": "m"}));
+  assert!(app.outbox().is_empty());
+}
