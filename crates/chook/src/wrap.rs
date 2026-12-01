@@ -591,7 +591,7 @@ pub fn truncate_title(text: &str, max: usize) -> String {
     let name = path.trim_end_matches('/');
     let name = name.rfind('/').map_or(name, |i| &name[i..]);
     let pw = width(path);
-    if pw >= over + width(name) + 1 {
+    if pw > over + width(name) {
       let cut = truncate_middle(path, pw - over);
       return text.replacen(path, &cut, 1);
     }
