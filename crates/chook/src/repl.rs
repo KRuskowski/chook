@@ -2682,6 +2682,20 @@ impl Repl {
           self.answer_helper(&ws);
           continue;
         }
+        // Esc or Ctrl+C while only the helpers work.
+        Read::Stop => {
+          let engine = self.engine.clone();
+          let stopped = tokio::task::block_in_place(|| engine.stop(None));
+          if !stopped.helpers.is_empty() {
+            note(stopped.summary());
+          } else if !self.engine.status().helpers.is_empty() {
+            note(
+              "the helpers go on ([helpers] stop_with_main = false); \
+               /cancel NAME stops one, Ctrl+D leaves",
+            );
+          }
+          continue;
+        }
       };
       let input = parse_input(&line);
       if let Input::Invalid(msg) = &input {
@@ -4308,6 +4322,8 @@ impl Repl {
           break;
         }
         Read::Ask(w) => self.answer_helper(&w),
+        // Not in a view (Esc goes back to the main agent there).
+        Read::Stop => {}
       }
     }
     if let Some(tui) = &mut self.tui {
@@ -4443,9 +4459,9 @@ impl Repl {
     }
   }
 
-  /// Esc or Ctrl+C while the main agent works: stops its turn and, by
-  /// default (`[helpers] stop_with_main`), every helper of the session;
-  /// says which helpers it stopped.
+  /// Esc or Ctrl+C while the main agent works, or while only its helpers
+  /// do: stops the turn and, by default (`[helpers] stop_with_main`),
+  /// every helper of the session; says which helpers it stopped.
   fn stop(&mut self) {
     let engine = self.engine.clone();
     let stopped = tokio::task::block_in_place(|| engine.stop(None));

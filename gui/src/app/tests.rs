@@ -94,6 +94,55 @@ fn escape_stops_a_running_turn() {
 }
 
 #[test]
+fn stop_on_the_main_view_stops_helpers_that_work_after_the_answer() {
+  let mut app = ready_with_helpers();
+  let mut clip = MemoryClipboard::new();
+  assert_eq!(app.send_or_stop(), "send");
+  // The answer is done; two helpers still work.
+  app.pump([
+    helper_update("api", "running"),
+    helper_update("docs", "queued"),
+  ]);
+  app.frame(size(), 0.0);
+  assert_eq!(app.send_or_stop(), "cancel");
+  assert_eq!(app.stop_tip(), "Stop the helpers (2) <kbd>Esc</kbd>");
+  assert!(!app.verb_shown(), "the main agent itself does not work");
+  app.outbox();
+  // The button: turn/cancel, and a note says what it stopped.
+  click_at(&mut app, "cancel", &mut clip);
+  let out = app.outbox();
+  assert_eq!(methods(&out), ["turn/cancel"]);
+  let before = app.toasts.toasts().len();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": out[0].id, "result": {
+    "turn": false, "helpers": ["api", "docs"]}}))]);
+  let toasts = app.toasts.toasts();
+  assert_eq!(toasts.len(), before + 1);
+  assert!(
+    toasts
+      .last()
+      .unwrap()
+      .text
+      .contains("stopped: 2 helpers (api, docs)"),
+    "{:?}",
+    toasts.last().unwrap().text
+  );
+  // Esc on the main view does the same.
+  app.input(&key(Key::Escape), &mut clip);
+  assert_eq!(methods(&app.outbox()), ["turn/cancel"]);
+  // Stopped: Send again, and Esc has nothing to stop.
+  app.pump([
+    helper_update("api", "interrupted"),
+    helper_update("docs", "interrupted"),
+  ]);
+  app.frame(size(), 0.0);
+  app.outbox();
+  assert_eq!(app.send_or_stop(), "send");
+  assert_eq!(app.stop_tip(), "Stop (<kbd>Esc</kbd>)");
+  app.input(&key(Key::Escape), &mut clip);
+  assert!(app.outbox().is_empty());
+}
+
+#[test]
 fn approval_keys_answer_and_p_and_d_ask_first() {
   let mut app = ready();
   let mut clip = MemoryClipboard::new();

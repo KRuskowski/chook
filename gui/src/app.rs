@@ -808,6 +808,7 @@ impl App {
         self.tooltips.set(action, tip);
       }
     }
+    self.tooltips.set("cancel", self.stop_tip());
     if self.sidebar_shown() {
       // The entries' buttons and keys.
       for i in 0..self.model.targets().len() {
@@ -2418,10 +2419,28 @@ impl App {
     self.send_with_files(text);
   }
 
+  /// The tooltip of the Stop button: on the main view with only the
+  /// helpers at work, that it stops them.
+  pub fn stop_tip(&self) -> String {
+    let n = self.model.helpers_working();
+    if matches!(self.model.tab, Tab::Main) && !self.model.busy() && n > 0 {
+      format!("Stop the helpers ({n}) <kbd>Esc</kbd>")
+    } else {
+      "Stop (<kbd>Esc</kbd>)".to_string()
+    }
+  }
+
   /// What the button of the input row does now: `send`, or `cancel`
-  /// while the tab on show is at work.
+  /// while the tab on show is at work; on the main view also while only
+  /// the session's helpers work, after its answer.
   pub fn send_or_stop(&self) -> &'static str {
-    if self.shown_busy() { "cancel" } else { "send" }
+    let helpers =
+      matches!(self.model.tab, Tab::Main) && self.model.helpers_working() > 0;
+    if self.shown_busy() || helpers {
+      "cancel"
+    } else {
+      "send"
+    }
   }
 
   /// Stops what the tab on show is doing: the turn, or the helper.

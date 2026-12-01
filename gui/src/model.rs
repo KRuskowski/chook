@@ -1902,11 +1902,26 @@ impl Model {
     });
   }
 
+  /// Helpers of the session that are queued or running.
+  pub fn helpers_working(&self) -> usize {
+    self.helpers.iter().filter(|h| h.active()).count()
+  }
+
+  /// Whether the main view's Stop has something to stop: the turn, or
+  /// (the answer done) the helpers that still work.
+  pub fn main_stoppable(&self) -> bool {
+    self.busy() || self.helpers_working() > 0
+  }
+
   /// Stop: the running turn and, as the user's `[helpers]
-  /// stop_with_main` says (by default), every helper of the session.
-  /// Returns false when no turn runs.
+  /// stop_with_main` says (by default), every helper of the session;
+  /// on the main view also when only the helpers work. Returns false
+  /// when there is nothing to stop.
   pub fn cancel_turn(&mut self) -> bool {
-    if !self.ready() || !self.busy() {
+    let helpers_only = matches!(self.tab, Tab::Main)
+      && !self.busy()
+      && self.helpers_working() > 0;
+    if !self.ready() || !(self.busy() || helpers_only) {
       return false;
     }
     self.request(method::TURN_CANCEL, json!({}), Pending::Stopped);

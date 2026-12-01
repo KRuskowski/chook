@@ -1,6 +1,7 @@
 //! Esc on a real terminal while the main agent waits for its helpers:
 //! the answer and the helper both stop, a line says so, and the model is
-//! not asked again. In the inline layout and in the full screen (which
+//! not asked again. Esc and Ctrl+C on the empty box after the answer,
+//! while only the helper works, stop the helper. In the inline layout and in the full screen (which
 //! hosts the same chat). chook runs in a tmux server of the test's own
 //! (`tmux -L`) against a scripted provider whose helper never answers.
 //!
@@ -158,9 +159,10 @@ fn call(id: &str, name: &str, args: Value) -> Vec<Value> {
   ]
 }
 
-/// The main agent starts helper `alpha` and waits for it; the helper's
-/// model never answers while the test runs.
-fn provider(script: &Arc<Script>) -> String {
+/// The main agent starts helper `alpha` and waits for it (`wait`), or
+/// ends its answer with alpha at work; the helper's model never answers
+/// while the test runs.
+fn provider(script: &Arc<Script>, wait: bool) -> String {
   let s = Arc::clone(script);
   let (url, _) = common::provider(move |req| {
     let system = req["messages"][0]["content"].as_str().unwrap_or("");
@@ -179,7 +181,8 @@ fn provider(script: &Arc<Script>) -> String {
         "spawn_agent",
         json!({"task": "task alpha", "short_name": "alpha"}),
       ),
-      1 => call("w1", "wait_agents", json!({})),
+      1 if wait => call("w1", "wait_agents", json!({})),
+      1 => common::text("Alpha is at work."),
       _ => common::text("I went on after the stop."),
     }
   });
@@ -258,7 +261,7 @@ fn esc_stops_the_answer_and_the_helper(name: &str, inline: bool) {
   }
   let home = scratch(name);
   let script = Arc::new(Script::default());
-  let url = provider(&script);
+  let url = provider(&script, true);
   let tmux = start(name, &home, &url, inline);
   tmux.run(&["send-keys", "-t", "chat", "-l", "start a helper"]);
   tmux.run(&["send-keys", "-t", "chat", "Enter"]);
@@ -302,4 +305,72 @@ fn esc_stops_the_answer_and_the_helper_inline() {
 #[test]
 fn esc_stops_the_answer_and_the_helper_in_the_full_screen() {
   esc_stops_the_answer_and_the_helper("full", false);
+}
+
+/// The state of helper `alpha`'s workspace.
+fn alpha_state(home: &Path) -> String {
+  let meta = home.join("ws/project-task-alpha/workspace.json");
+  std::fs::read_to_string(meta)
+    .ok()
+    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    .and_then(|m| m["state"].as_str().map(str::to_string))
+    .unwrap_or_default()
+}
+
+/// The answer is done and only the helper works: `key` on the empty
+/// box stops it.
+fn key_stops_the_helpers_after_the_answer(name: &str, inline: bool, key: &str) {
+  if !tmux_available() {
+    eprintln!("tmux is not installed; the terminal test is skipped");
+    return;
+  }
+  let home = scratch(name);
+  let script = Arc::new(Script::default());
+  let url = provider(&script, false);
+  let tmux = start(name, &home, &url, inline);
+  tmux.run(&["send-keys", "-t", "chat", "-l", "start a helper"]);
+  tmux.run(&["send-keys", "-t", "chat", "Enter"]);
+  tmux.wait("the answer", |s| shows(s, "Alpha is at work."));
+  script.wait_for("alpha", 1);
+  assert_eq!(alpha_state(&home), "running");
+  tmux.wait("the idle box", |s| shows(s, "Ask anything"));
+
+  tmux.run(&["send-keys", "-t", "chat", key]);
+  let screen = tmux.wait("what was stopped", |s| {
+    shows(s, "stopped: 1 helper (alpha)")
+  });
+  assert!(
+    !shows(&screen, "main agent"),
+    "the main agent did not work: {}",
+    screen.join("\n")
+  );
+  let deadline = Instant::now() + LIMIT;
+  while alpha_state(&home) != "interrupted" {
+    assert!(
+      Instant::now() < deadline,
+      "alpha still works: {}",
+      alpha_state(&home)
+    );
+    thread::sleep(Duration::from_millis(100));
+  }
+  // Nothing starts again; the chat stays open.
+  thread::sleep(Duration::from_secs(3));
+  assert_eq!(script.count("alpha"), 1, "alpha started again");
+  assert_eq!(script.count("main"), 2, "the model was asked again");
+  let screen = tmux.screen();
+  assert!(shows(&screen, "Ask anything"), "{}", screen.join("\n"));
+  script.release.store(true, Ordering::SeqCst);
+  tmux.run(&["send-keys", "-t", "chat", "C-d"]);
+  drop(tmux);
+  let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn esc_stops_the_helpers_after_the_answer_inline() {
+  key_stops_the_helpers_after_the_answer("idle-inline", true, "Escape");
+}
+
+#[test]
+fn ctrl_c_stops_the_helpers_after_the_answer_in_the_full_screen() {
+  key_stops_the_helpers_after_the_answer("idle-full", false, "C-c");
 }

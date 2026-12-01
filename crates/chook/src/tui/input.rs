@@ -73,6 +73,10 @@ pub struct Input {
   pub busy: bool,
   /// Messages queued while the model works.
   pub queued: usize,
+  /// Helpers of the session at work while the main agent is idle (on
+  /// the main view): Esc and Ctrl+C on the empty box stop them
+  /// ([`Action::Stop`]).
+  pub helpers: usize,
   /// The list of commands or values under the box while a slash
   /// command is typed (see [`super::menu`]).
   pub menu: Option<Menu>,
@@ -292,6 +296,9 @@ impl Input {
     if let Some(action) = self.busy_key(key) {
       return action;
     }
+    if let Some(action) = self.helpers_key(key) {
+      return action;
+    }
     let t = &mut self.text;
     let edits = !matches!(
       key.code,
@@ -368,6 +375,19 @@ impl Input {
       _ => {}
     }
     Action::None
+  }
+
+  /// Esc and Ctrl+C on the empty box while the main agent is idle and
+  /// its helpers work: Stop, as during an answer. With text in the box
+  /// they keep their usual meaning (Ctrl+C empties it first).
+  fn helpers_key(&mut self, key: KeyEvent) -> Option<Action> {
+    if self.busy || self.helpers == 0 || !self.text.is_empty() {
+      return None;
+    }
+    let ctrl_c =
+      key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
+    let esc = key.code == KeyCode::Esc && key.modifiers.is_empty();
+    (ctrl_c || esc).then_some(Action::Stop)
   }
 
   /// Up and Esc while the model works. On the empty box, Up takes the
@@ -844,6 +864,30 @@ mod tests {
     idle.input.queued = 1;
     assert_eq!(idle.press(key(KeyCode::Esc)), Action::None);
     assert_eq!(idle.press(key(KeyCode::Up)), Action::None);
+  }
+
+  #[test]
+  fn esc_and_ctrl_c_stop_helpers_that_work_while_the_answer_is_done() {
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let mut b = Box::new(&[]);
+    // No helper at work: Ctrl+C on the empty box only says how to leave.
+    assert_eq!(b.press(ctrl_c), Action::None);
+    assert!(b.input.hint.as_deref().unwrap().contains("Ctrl+D"));
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::None);
+    // Two at work: both keys stop them.
+    b.input.helpers = 2;
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::Stop);
+    assert_eq!(b.press(ctrl_c), Action::Stop);
+    // Text in the box goes first: Ctrl+C empties it, Esc leaves it.
+    b.typed("draft");
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::None);
+    assert_eq!(b.text(), "draft");
+    assert_eq!(b.press(ctrl_c), Action::None);
+    assert_eq!(b.text(), "");
+    assert_eq!(b.press(ctrl_c), Action::Stop);
+    // The list under the box takes Esc first.
+    b.typed("/mo");
+    assert_eq!(b.press(key(KeyCode::Esc)), Action::None);
   }
 
   #[test]

@@ -179,7 +179,7 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | Up, Down, Ctrl+R | earlier messages; Ctrl+R searches them |
 | Ctrl+G | write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Backspace in the empty box | remove the last attached file |
-| Ctrl+C | empty the box, or stop (while chook works: the box first, if there is text in it): the answer and the session's helpers (see [subagents.md](subagents.md#stopping-everything)) |
+| Ctrl+C | empty the box, or stop (the box first, if there is text in it): while chook works, the answer and the session's helpers; after the answer, the helpers that still work (see [subagents.md](subagents.md#stopping-everything)); with nothing at work, a hint how to leave |
 | Ctrl+L | clear the screen |
 | Ctrl+O | the whole output of the last command the model ran (`/output`) |
 | Ctrl+D | leave (in a helper's view: back to the main agent) |
@@ -187,7 +187,7 @@ The full screen uses only what xterm-compatible terminals share (the alternate s
 | **Alt+Up**, Ctrl+Up | up a row; above the first row, back to the box |
 | **Alt+1** … **Alt+9** | watch helper 1 to 9 (in the full screen, Alt+1 … Alt+7 pick its tabs; there the Agents tab, Alt+2, watches helpers) |
 | **Alt+0** | back to the main agent |
-| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent; while chook works, in the empty box: the last queued message back, or (nothing queued) stop, as Ctrl+C does |
+| Esc | in the panel: back to the box; in a helper's view with an empty box: back to the main agent; while chook works, in the empty box: the last queued message back, or (nothing queued) stop, as Ctrl+C does; after the answer, in the empty box while helpers still work: stop them |
 | Up in the empty box while chook works | the last queued message back into the box |
 
 While a row of the panel is highlighted:

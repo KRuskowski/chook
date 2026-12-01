@@ -116,6 +116,9 @@ pub enum Read {
   Act(Act, String),
   /// The helper in this workspace waits for an approval.
   Ask(String),
+  /// Esc or Ctrl+C on the empty box of the main view while helpers work
+  /// (the main agent idle): stop them.
+  Stop,
 }
 
 /// A key pressed while the main agent works, for the chat to act on.
@@ -1145,6 +1148,8 @@ impl Tui {
           {
             Routed::Input => {
               typed = true;
+              input.helpers =
+                if viewing { 0 } else { (hooks.status)().helpers };
               input.key(
                 key,
                 &mut self.history,
@@ -1202,7 +1207,10 @@ impl Tui {
       };
       match action {
         // Only while the model works (the live box).
-        Action::None | Action::Withdraw | Action::Stop => {}
+        Action::None | Action::Withdraw => {}
+        // Helpers at work on the main view (see `Input::helpers`).
+        Action::Stop if self.view.is_none() => break Read::Stop,
+        Action::Stop => {}
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Detach => {
           input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
@@ -1227,7 +1235,7 @@ impl Tui {
     match &read {
       Read::Line(_) => self.show_idle((hooks.status)())?,
       Read::Eof | Read::Editor(_) => self.suspend()?,
-      Read::Switch(_) | Read::Act(..) | Read::Ask(_) => {
+      Read::Switch(_) | Read::Act(..) | Read::Ask(_) | Read::Stop => {
         if self.draft.is_none() {
           self.draft = Some(input.text.text().to_string());
         }
@@ -1929,13 +1937,16 @@ impl Tui {
         continue;
       };
       let action = match event {
-        Event::Key(key) => input.key(
-          key,
-          &mut self.history,
-          hooks.complete,
-          hooks.suggest,
-          hooks.sendable,
-        ),
+        Event::Key(key) => {
+          input.helpers = (hooks.status)().helpers;
+          input.key(
+            key,
+            &mut self.history,
+            hooks.complete,
+            hooks.suggest,
+            hooks.sendable,
+          )
+        }
         Event::Paste(text) => {
           input.paste(&text, &mut self.history);
           Action::None
@@ -1949,7 +1960,9 @@ impl Tui {
       };
       match action {
         // Only while the model works (the live box).
-        Action::None | Action::Withdraw | Action::Stop => {}
+        Action::None | Action::Withdraw => {}
+        // Helpers at work (see `Input::helpers`).
+        Action::Stop => break Read::Stop,
         Action::CycleMode => input.hint = Some((hooks.cycle_mode)()),
         Action::Detach => {
           input.hint = (hooks.detach)().map(|name| format!("removed {name}"))
