@@ -12,7 +12,9 @@
 //! a compaction, a merge, a model switch) holds the session's task, they
 //! answer from a snapshot the task publishes at every step (see
 //! [`live`]): the saved conversations, the current conversation's
-//! history, its context report and checkpoints. Out of a turn they still
+//! history, its context report and checkpoints. A project file the user
+//! opens (`files/read`) is read past the task through a
+//! [`crate::user_files::Viewer`]. Out of a turn they still
 //! go through the task, so they see every command sent before them.
 //! [`Engine::occupied`] tells a client that a command will wait.
 //!
@@ -269,6 +271,9 @@ struct Shared {
   saves: Option<crate::store::Saves>,
   /// What the files were before each change, for `session/checkpoints`.
   checkpoints: Option<Arc<crate::checkpoints::Recorder>>,
+  /// Reads the user's files while a turn runs, with the file tools (see
+  /// [`crate::user_files::Viewer`]).
+  viewer: Option<Arc<crate::user_files::Viewer>>,
   /// A name for the current conversation given while a long job ran; it
   /// goes into the conversation at the job's next step.
   rename: Mutex<Option<String>>,
@@ -494,6 +499,10 @@ impl Engine {
       store_root: store.as_ref().map(|s| s.root().to_path_buf()),
       saves: saver.as_ref().map(crate::store::Saver::view),
       checkpoints: checkpoints.clone(),
+      viewer: session
+        .agent
+        .as_ref()
+        .map(|a| Arc::new(crate::user_files::Viewer::of(a))),
       rename: Mutex::new(None),
     });
     shared_sink.set(logging_sink(Arc::downgrade(&shared), sink));
@@ -1266,15 +1275,30 @@ impl Engine {
     })
   }
 
-  /// A project file's text for the user's editor (`files/read`). Waits
-  /// for a running turn, as the file tools are the turn's meanwhile.
+  /// A project file's text for the user's editor (`files/read`). Never
+  /// waits for a turn: during one it reads the file as the turn left it
+  /// so far (chook replaces a file whole, so never half a change), with
+  /// the same checks (see [`crate::user_files::Viewer`]). Out of a turn
+  /// it goes through the session's task, so it sees a save sent before.
   pub fn files_read(
     &self,
     path: String,
   ) -> impl Future<Output = Result<p::FileText>> + Send + 'static {
-    self
-      .call_sync(move |st| st.files_read(&path))
-      .map(|r| r.and_then(|x| x))
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(
+        self
+          .call_sync(move |st| st.files_read(&path))
+          .map(|r| r.and_then(|x| x)),
+      );
+    }
+    let viewer = self.shared.viewer.clone();
+    Either::Right(async move {
+      let Some(viewer) = viewer else {
+        bail!("this chat has no file tools, so it cannot open files");
+      };
+      tokio::task::spawn_blocking(move || viewer.read(&path)).await?
+    })
   }
 
   /// Saves a project file as the user (`files/write`): see

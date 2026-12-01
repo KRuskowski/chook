@@ -238,6 +238,32 @@ impl Sandbox {
     })
   }
 
+  /// A copy of where paths lead and what may be reached (the folders,
+  /// the access, the secrets, chook's own folders, what listings show),
+  /// without the audit log and the checkpoints: for reading files
+  /// outside the session's task while a turn uses the sandbox (see
+  /// [`crate::user_files::Viewer`]). Nothing it does is recorded.
+  pub(crate) fn paths_view(&self) -> Sandbox {
+    Sandbox {
+      root: self.root.clone(),
+      lexical_root: self.lexical_root.clone(),
+      access: self.access,
+      allow_secrets: self.allow_secrets,
+      extra: self.extra.clone(),
+      members: self.members.clone(),
+      root_read_only: self.root_read_only,
+      protected: self.protected.clone(),
+      visibility: self.visibility.clone(),
+      audit: None,
+      audit_error: Mutex::new(None),
+      decision: Mutex::new(None),
+      last_outcome: Mutex::new(None),
+      attachments: Mutex::new(Vec::new()),
+      recorder: Mutex::new(None),
+      checkpoint_notice: Mutex::new(None),
+    }
+  }
+
   /// Keeps what the files were before each change from now on (see
   /// [`crate::checkpoints`]); `None` stops it.
   pub fn set_recorder(&self, r: Option<Arc<crate::checkpoints::Recorder>>) {

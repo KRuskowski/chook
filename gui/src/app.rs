@@ -826,6 +826,7 @@ impl App {
     // The sizes the views build with (Settings › Appearance).
     crate::ui::set_text_sizes(self.text_sizes());
     self.editor_replies();
+    self.editor_recheck();
     self.harvest();
     self.track_motion();
     self.memory_track();

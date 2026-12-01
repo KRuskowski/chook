@@ -573,6 +573,12 @@ const WEB_AFTER: &str = "<p>price: 2</p>\n";
 const WEB_RESUMED: &str = "<p>price: 2 EUR</p>\n";
 const HELPER_TASK: &str = "HELPER: show the new price in api and web";
 const RESUME_TASK: &str = "RESUME: add the currency in web";
+/// A question of the parent whose answer waits until [`HELD`] is let go.
+const HOLD: &str = "HOLD: think a while";
+
+/// Holds the answer to [`HOLD`] while true.
+static HELD: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(true);
 
 /// The parent spawns a helper over both repositories and waits for it;
 /// the helper keeps a note, tries a source repository, and changes both
@@ -621,6 +627,15 @@ fn script(source: PathBuf) -> impl Fn(&Value) -> Vec<Value> + Send + Sync {
         ]),
         _ => text("Changed api/lib.rs and web/index.html."),
       };
+    }
+    if last_user(req) == HOLD {
+      let deadline = Instant::now() + LIMIT;
+      while HELD.load(std::sync::atomic::Ordering::SeqCst)
+        && Instant::now() < deadline
+      {
+        thread::sleep(Duration::from_millis(10));
+      }
+      return text("Thought it over.");
     }
     match results {
       0 => calls(&[(
@@ -755,6 +770,41 @@ fn a_workspace_of_two_repositories_from_spawn_to_prune() {
   assert_eq!(got["repos"][0]["files"][0]["path"], "index.html", "{got:#}");
   assert_eq!(got["repos"][1]["files"][0]["added"], 1);
   assert_eq!(got["summary"], "Changed api/lib.rs and web/index.html.");
+
+  // While a turn of the parent runs, the workspace and its files are
+  // there at once.
+  let parent_requests = seen.lock().unwrap().len();
+  server.send("turn/send", json!({"text": HOLD}));
+  let deadline = Instant::now() + LIMIT;
+  while seen.lock().unwrap().len() == parent_requests {
+    assert!(Instant::now() < deadline, "the held question never came");
+    thread::sleep(Duration::from_millis(10));
+  }
+  let mut passed: Vec<Value> = server.backlog.get_mut().drain(..).collect();
+  for (method, params) in [
+    ("workspaces/list", json!({})),
+    ("workspaces/get", json!({"name": "price"})),
+    ("helpers/events", json!({"name": "price", "limit": 200})),
+  ] {
+    let start = Instant::now();
+    let id = server.send(method, params);
+    let reply = loop {
+      let left = Duration::from_secs(2).saturating_sub(start.elapsed());
+      let msg = server
+        .lines
+        .recv_timeout(left)
+        .unwrap_or_else(|_| panic!("{method} waited for the turn"));
+      if msg["id"] == id {
+        break msg;
+      }
+      passed.push(msg);
+    };
+    eprintln!("during the turn: {method} took {:?}", start.elapsed());
+    assert!(reply["error"].is_null(), "{method}: {reply}");
+  }
+  server.backlog.get_mut().extend(passed);
+  HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+  server.finish_turn(&mut no_approvals);
 
   // A restart: the registry still knows it. Without its record (as an
   // older chook left it) it is taken in again from its folder.

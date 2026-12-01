@@ -976,6 +976,45 @@ fn the_other_tabs_by_keys() {
 }
 
 #[test]
+fn a_diff_on_show_follows_its_file_and_says_when_it_changed() {
+  let (mut ui, _term) = setup(120, 32, Prefs::default());
+  let cps = || {
+    Ok(
+      json!({"turns": [{"turn": 1, "number": 1, "question": "fix it",
+      "files": [{"path": "src/a.rs", "change": "modified"}]}]}),
+    )
+  };
+  // Without a diff on show, the list comes in and that is all.
+  let effects = ui.panels.answer(Tab::Files, Want::Checkpoints, cps());
+  assert!(effects.is_empty(), "{effects:?}");
+  let heading = |ui: &Ui| -> String {
+    let sheet = ui.panels.sheet(Tab::Files, 80, 10);
+    sheet.heading.iter().map(|(t, _)| t.as_str()).collect()
+  };
+  ui.panels
+    .data
+    .show_diff("src/a.rs".into(), vec!["+one".into()]);
+  assert_eq!(heading(&ui), "Diff · src/a.rs");
+  // The list again (now and then while the tab is on show): the diff
+  // is made again, as the turn may have changed the file.
+  let effects = ui.panels.answer(Tab::Files, Want::Checkpoints, cps());
+  assert_eq!(effects, [Effect::Diff("src/a.rs".into())]);
+  ui.panels
+    .data
+    .show_diff("src/a.rs".into(), vec!["+one".into()]);
+  assert_eq!(heading(&ui), "Diff · src/a.rs", "the same: no note");
+  ui.panels
+    .data
+    .show_diff("src/a.rs".into(), vec!["+one".into(), "+two".into()]);
+  assert_eq!(heading(&ui), "Diff · src/a.rs · changed while open");
+  // Another file's diff starts without the note.
+  ui.panels
+    .data
+    .show_diff("src/b.rs".into(), vec!["-x".into()]);
+  assert_eq!(heading(&ui), "Diff · src/b.rs");
+}
+
+#[test]
 fn the_side_pane_opens_takes_the_focus_and_gives_it_back() {
   let (mut ui, term) = setup(120, 32, Prefs::default());
   with_data(&mut ui);

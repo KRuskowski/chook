@@ -10,6 +10,10 @@
 - **Fixed on Linux:** with the sandbox switched off (`--no-lockdown`) or on a system without Landlock, the assistant's commands failed with "cannot enter the command's sandbox" even after you said yes. They now run once you say yes.
 - When you switch to the `yolo` or `auto-edit` mode in such a session, chook now adds that commands still ask, and the status line for `yolo` says so too.
 - For programs that talk to chook: such a question carries `unconfined: true` and offers only `yes`, `no`, `decline` and `quit`. An answer of `session` or `permanent` that a question does not offer is now refused with a message saying why, and the question keeps waiting; nothing is written to your settings (see docs/protocol.md).
+- **Look at files while chook works.** In the desktop app, opening a project file in the editor no longer waits until chook has finished its answer: the file opens right away, showing it as chook has left it so far. The same rules apply as always: files your settings keep closed, files that look like passwords or keys, and files outside the project still do not open.
+- If chook (or anything else) changes a file while you have it open, the editor says "Changed on disk while open" and offers **Reload** to show the new text, or **Keep mine** to go on with yours. Nothing you typed is replaced without your say.
+- Saving a file still waits until chook's answer is done, so your save never gets mixed up with a change chook is making. The editor now says so plainly ("Saves after this turn") instead of showing a spinner.
+- In the terminal's full-screen view, the diff of a file in the Files tab now follows the file while chook changes it, and says "changed while open" when it did.
 
 ## 0.2.3 — 2026-12-01
 
