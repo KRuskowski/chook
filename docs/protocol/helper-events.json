@@ -68,6 +68,10 @@
           "description": "The call, e.g. `edit_file calc.py`.",
           "type": "string"
         },
+        "unconfined": {
+          "description": "A command that runs without the sandbox (absent otherwise): chook\nasks for every such command whatever the mode and the rules, so\n`answers` has no `session` and no `permanent`. Say so to the user.",
+          "type": "boolean"
+        },
         "verb": {
           "description": "The question, e.g. `apply?`, `read?`, `merge?`.",
           "type": "string"

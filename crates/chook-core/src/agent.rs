@@ -163,6 +163,9 @@ struct Pending<'a> {
   /// The glob of a `p` rule when it differs from `glob` (a command's
   /// prefix rule).
   permanent_glob: Option<&'a str>,
+  /// A command that runs without the sandbox: it asks every time whatever
+  /// the rules, so neither `s` nor `p` is offered.
+  unconfined: bool,
 }
 
 /// The mode and rules of a session; shared with the sandbox, which asks
@@ -1002,7 +1005,8 @@ impl Agent {
         }
         // A helper is in yolo for its tools whatever the user's mode.
         Mode::Yolo if !helpers::is_helper() => {
-          format!("yolo ({})", yolo_questions(&self.limits))
+          let unconfined = self.unconfined_commands();
+          format!("yolo ({})", yolo_questions(&self.limits, unconfined))
         }
         _ => mode.name().to_string(),
       },
@@ -1765,6 +1769,7 @@ impl Agent {
         glob: None,
         more: Vec::new(),
         permanent_glob: None,
+        unconfined: false,
       };
       let answer = match self.approve(&pending) {
         Approval::Yes(key) => {
@@ -1872,6 +1877,7 @@ impl Agent {
       glob: None,
       more: asking.iter().skip(1).map(|(c, l)| (*c, l)).collect(),
       permanent_glob: None,
+      unconfined: false,
     };
     match self.approve(&pending) {
       Approval::Yes(key) => {
@@ -2054,6 +2060,14 @@ impl Agent {
       let described = |rules: &[Rule], f: fn(&Rule) -> String| {
         rules.iter().map(f).collect::<Vec<_>>()
       };
+      // Without the sandbox a rule could never let the command through:
+      // only what holds is offered.
+      let rules = !p.unconfined;
+      let mut answers = vec![Decision::Yes];
+      if rules {
+        answers.extend([Decision::Session, Decision::Permanent]);
+      }
+      answers.extend([Decision::No, Decision::Decline, Decision::Quit]);
       let request = ApprovalRequest {
         id: 0,
         title: p.title.to_string(),
@@ -2062,23 +2076,31 @@ impl Agent {
         verb: p.verb.to_string(),
         class: p.class.name().to_string(),
         target: target.clone(),
-        answers: vec![
-          Decision::Yes,
-          Decision::Session,
-          Decision::Permanent,
-          Decision::No,
-          Decision::Decline,
-          Decision::Quit,
-        ],
-        session_rule: Some(described(&session, Rule::describe).join(", ")),
-        permanent_rule: Some(described(&permanent, Rule::as_toml).join("\n")),
-        permanent_file: Some(file.display().to_string()),
+        answers,
+        session_rule: rules
+          .then(|| described(&session, Rule::describe).join(", ")),
+        permanent_rule: rules
+          .then(|| described(&permanent, Rule::as_toml).join("\n")),
+        permanent_file: rules.then(|| file.display().to_string()),
         choices: Vec::new(),
+        unconfined: p.unconfined,
+      };
+      let offered = ApprovalRequest {
+        diff: String::new(),
+        ..request.clone()
       };
       let Answer {
         decision, reason, ..
       } = (self.approver)(request);
       let reason = reason.filter(|r| !r.trim().is_empty());
+      // An answer that was not offered (a client that sends it anyway)
+      // adds no rule: say why and ask again.
+      if let Some(why) = offered.refusal(decision) {
+        self
+          .events
+          .notice(NoticeKind::Approval, format!("not taken: {why}"));
+        continue;
+      }
       match decision {
         Decision::Yes => return Approval::Yes("y"),
         Decision::Session => {
@@ -2398,6 +2420,7 @@ impl Agent {
             glob: None,
             more: Vec::new(),
             permanent_glob: None,
+            unconfined: false,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -2519,6 +2542,7 @@ impl Agent {
             glob: Some(MEMORY_WRITE),
             more: Vec::new(),
             permanent_glob: None,
+            unconfined: false,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -2612,6 +2636,7 @@ impl Agent {
           glob: Some(what),
           more: Vec::new(),
           permanent_glob: None,
+          unconfined: false,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -2882,6 +2907,7 @@ impl Agent {
           located: None,
           glob: Some(&glob),
           permanent_glob: None,
+          unconfined: false,
           more: Vec::new(),
         };
         match self.approve(&pending) {
@@ -3017,6 +3043,7 @@ impl Agent {
               glob: Some(&host),
               more: Vec::new(),
               permanent_glob: None,
+              unconfined: false,
             };
             match self.approve(&pending) {
               Approval::Yes(key) => {
@@ -3213,6 +3240,7 @@ impl Agent {
           glob: Some(WEB_SEARCH),
           more: Vec::new(),
           permanent_glob: None,
+          unconfined: false,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -3360,6 +3388,7 @@ impl Agent {
             label: "keep them for every project (global)".to_string(),
           },
         ],
+        unconfined: false,
       };
       let answer = (self.approver)(request);
       match answer.decision {
@@ -3566,6 +3595,7 @@ impl Agent {
         glob: None,
         more: Vec::new(),
         permanent_glob: None,
+        unconfined: false,
       };
       self.approve(&pending)
     };
@@ -3834,6 +3864,7 @@ impl Agent {
           glob: Some(subject),
           more: Vec::new(),
           permanent_glob: None,
+          unconfined: false,
         };
         match self.approve(&pending) {
           Approval::Yes(key) => {
@@ -3982,6 +4013,7 @@ impl Agent {
             glob: Some(HELPERS_DROP),
             more: Vec::new(),
             permanent_glob: None,
+            unconfined: false,
           };
           match self.approve(&pending) {
             Approval::Yes(key) => {
@@ -4570,9 +4602,19 @@ pub fn describe(call: &ToolCall, rel: Option<&String>) -> String {
 /// What `yolo` mode skips and what it still asks, for the status line:
 /// `no questions for changes, commands, helpers, merges and network
 /// retries; asks at the cost limit, after 1000 rounds and for your ask
-/// rules`.
-pub fn yolo_questions(limits: &crate::limits::Limits) -> String {
+/// rules`. `unconfined`: commands run without the sandbox, so each one
+/// asks.
+pub fn yolo_questions(
+  limits: &crate::limits::Limits,
+  unconfined: bool,
+) -> String {
   let mut still = Vec::new();
+  if unconfined {
+    still.push(
+      "for every command, since commands run without the sandbox here"
+        .to_string(),
+    );
+  }
   if limits.max_turn_cost.is_some() {
     still.push("at the cost limit".to_string());
   }
@@ -4581,9 +4623,13 @@ pub fn yolo_questions(limits: &crate::limits::Limits) -> String {
     still.push(format!("after {cap} rounds"));
   }
   still.push("for your ask rules".to_string());
+  let skipped = if unconfined {
+    "changes, helpers, merges and network retries"
+  } else {
+    "changes, commands, helpers, merges and network retries"
+  };
   format!(
-    "no questions for changes, commands, helpers, merges and network \
-     retries; asks {}",
+    "no questions for {skipped}; asks {}",
     crate::hygiene::join_and(&still)
   )
 }
@@ -5010,6 +5056,63 @@ mod file_op_tests {
       Arc::new(Interrupt::default()),
     );
     (tmp, agent, asked)
+  }
+
+  /// A command that runs without the sandbox asks every time: its
+  /// question offers no `s` and no `p`, and such an answer, sent anyway,
+  /// adds no rule; the question comes again.
+  #[test]
+  fn an_unconfined_command_is_asked_without_rules() {
+    let (_tmp, mut agent, _) = setup("", Decision::Yes);
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    // Session first (Permanent would write to the real user config if
+    // the check failed), then yes.
+    let approver: Approver = Arc::new(move |r: ApprovalRequest| {
+      let mut log = log.lock().unwrap();
+      log.push(r);
+      Answer::new(if log.len() == 1 {
+        Decision::Session
+      } else {
+        Decision::Yes
+      })
+    });
+    agent.connect(
+      SharedSink::default(),
+      approver,
+      Arc::new(Interrupt::default()),
+    );
+    let rules = agent.state().perms.rules().len();
+    let pending = Pending {
+      title: "run `cargo test`",
+      summary: "Run in .",
+      body: "cargo test",
+      verb: "run?",
+      class: Class::Run,
+      located: None,
+      glob: Some("cargo test"),
+      more: Vec::new(),
+      permanent_glob: Some("cargo test*"),
+      unconfined: true,
+    };
+    assert!(matches!(agent.approve(&pending), Approval::Yes("y")));
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "asked again after the session answer");
+    let r = &asked[0];
+    assert!(r.unconfined);
+    assert_eq!(
+      r.answers,
+      [
+        Decision::Yes,
+        Decision::No,
+        Decision::Decline,
+        Decision::Quit
+      ]
+    );
+    assert_eq!(r.session_rule, None);
+    assert_eq!(r.permanent_rule, None);
+    assert_eq!(r.permanent_file, None);
+    assert_eq!(agent.state().perms.rules().len(), rules, "no rule added");
   }
 
   #[test]

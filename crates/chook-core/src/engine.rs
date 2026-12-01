@@ -201,7 +201,8 @@ fn withdraw_all(shared: &Shared, reason: &str) {
 struct Shared {
   sink: SharedSink,
   interrupt: Arc<Interrupt>,
-  approvals: Mutex<HashMap<u64, std::sync::mpsc::Sender<Answer>>>,
+  /// The approval requests waiting for an answer, and where it goes.
+  approvals: Mutex<HashMap<u64, Waiting>>,
   next_approval: AtomicU64,
   status: Mutex<Status>,
   /// What the session and its helpers cost so far.
@@ -213,8 +214,9 @@ struct Shared {
   helper_log: Mutex<HashMap<String, VecDeque<Event>>>,
   /// The client answers the helpers' approval requests.
   helper_approvals: AtomicBool,
-  /// Helpers' approval requests waiting for the client: workspace, id.
-  helper_asks: Mutex<std::collections::HashSet<(String, u64)>>,
+  /// Helpers' approval requests waiting for the client, by workspace and
+  /// id.
+  helper_asks: Mutex<HashMap<(String, u64), ApprovalRequest>>,
   /// Helpers' approval requests the user's mode answered (see
   /// [`helper_approval`]): workspace, id.
   helper_auto: Mutex<std::collections::HashSet<(String, u64)>>,
@@ -295,6 +297,15 @@ impl Drop for LongJob {
 }
 
 impl Shared {
+  /// Whether the model's commands run without the sandbox (each one
+  /// asks).
+  fn unconfined_commands(&self) -> bool {
+    self
+      .commands
+      .as_ref()
+      .is_ok_and(|t| t.settings.enabled && !t.commands.report.confined)
+  }
+
   /// What the session's helpers cost so far, when one reported a cost.
   fn helpers_cost(&self) -> Option<f64> {
     self.costs.lock().expect("costs").totals().1
@@ -458,7 +469,7 @@ impl Engine {
       helpers_error,
       helper_log: Mutex::new(HashMap::new()),
       helper_approvals: AtomicBool::new(false),
-      helper_asks: Mutex::new(std::collections::HashSet::new()),
+      helper_asks: Mutex::new(HashMap::new()),
       helper_auto: Mutex::new(std::collections::HashSet::new()),
       continue_prompts: AtomicBool::new(false),
       continues: Mutex::new(HashMap::new()),
@@ -923,7 +934,7 @@ impl Engine {
       .expect("approvals")
       .drain()
       .collect();
-    for (_, tx) in pending {
+    for (_, (tx, _)) in pending {
       let _ = tx.send(Answer::new(Decision::Quit));
     }
     // A question waiting at a limit ends (the senders are dropped).
@@ -1011,7 +1022,8 @@ impl Engine {
   }
 
   /// Answers the approval request `id`; `choice` picks one of its
-  /// `choices`, if it has any.
+  /// `choices`, if it has any. A `session` or `permanent` the request
+  /// does not offer is refused, and the request keeps waiting.
   pub fn answer_approval(
     &self,
     id: u64,
@@ -1019,13 +1031,16 @@ impl Engine {
     reason: Option<String>,
     choice: Option<String>,
   ) -> Result<()> {
-    let tx = self
-      .shared
-      .approvals
-      .lock()
-      .expect("approvals")
-      .remove(&id)
-      .ok_or_else(|| anyhow!("no approval request {id} is waiting"))?;
+    let tx = {
+      let mut waiting = self.shared.approvals.lock().expect("approvals");
+      let (_, request) = waiting
+        .get(&id)
+        .ok_or_else(|| anyhow!("no approval request {id} is waiting"))?;
+      if let Some(why) = request.refusal(decision) {
+        bail!("not taken: {why}");
+      }
+      waiting.remove(&id).expect("looked up above").0
+    };
     tx.send(Answer {
       decision,
       reason,
@@ -1404,9 +1419,9 @@ impl Engine {
       m.set(mode);
       mode
     }) {
-      Some(mode) => Either::Left(ready(Ok(Changed::note(format!(
-        "mode {mode}: {}",
-        mode.about()
+      Some(mode) => Either::Left(ready(Ok(Changed::note(mode_note(
+        mode,
+        self.shared.unconfined_commands(),
       ))))),
       None => Either::Right(self.call_sync(move |st| st.set_mode(mode))),
     }
@@ -1429,9 +1444,10 @@ impl Engine {
   ) -> impl Future<Output = Result<String>> + Send + 'static {
     use futures_util::future::{Either, ready};
     match self.mode_now(|m| m.cycle()) {
-      Some(mode) => {
-        Either::Left(ready(Ok(format!("mode {mode}: {}", mode.about()))))
-      }
+      Some(mode) => Either::Left(ready(Ok(mode_note(
+        mode,
+        self.shared.unconfined_commands(),
+      )))),
       None => Either::Right(self.call_sync(|st| st.cycle_mode())),
     }
   }
@@ -1902,19 +1918,21 @@ impl Engine {
     reason: Option<String>,
   ) -> Result<()> {
     let helpers = self.helpers()?;
-    if decision == Decision::Permanent {
-      bail!("a helper cannot add permanent rules; answer yes or session");
-    }
     let workspace = helpers.resolve(name);
     let key = (workspace.clone(), id);
-    if !self
-      .shared
-      .helper_asks
-      .lock()
-      .expect("helper asks")
-      .remove(&key)
     {
-      bail!("helper `{name}` is not waiting for approval request {id}");
+      let mut asks = self.shared.helper_asks.lock().expect("helper asks");
+      let Some(request) = asks.get(&key) else {
+        bail!("helper `{name}` is not waiting for approval request {id}");
+      };
+      // The helper waits on: another answer can still come.
+      if let Some(why) = request.refusal(decision) {
+        bail!("not taken: {why}");
+      }
+      if decision == Decision::Permanent {
+        bail!("a helper cannot add permanent rules; answer yes or session");
+      }
+      asks.remove(&key);
     }
     helpers.answer_approval(&workspace, id, decision, reason)
   }
@@ -2935,7 +2953,8 @@ fn helper_approval(shared: &Shared, workspace: &str, event: &Event) -> bool {
       }
       if shared.helper_approvals.load(Ordering::SeqCst) {
         let key = (workspace.to_string(), r.id);
-        shared.helper_asks.lock().expect("helper asks").insert(key);
+        let mut asks = shared.helper_asks.lock().expect("helper asks");
+        asks.insert(key, r.clone());
       } else if let Some(helpers) = shared.helpers.clone() {
         // This runs on the thread that reads the supervisor's output,
         // which the supervisor's reply has to come through.
@@ -2958,6 +2977,27 @@ fn helper_approval(shared: &Shared, workspace: &str, event: &Event) -> bool {
   false
 }
 
+/// `mode yolo: everything without asking ...`, and where commands run
+/// without the sandbox, that they still ask in the modes that would let
+/// them run.
+fn mode_note(mode: Mode, unconfined: bool) -> String {
+  match mode {
+    Mode::Yolo if unconfined => "mode yolo: everything without asking but \
+      commands, which run without the sandbox here, so each one asks"
+      .to_string(),
+    Mode::AutoEdit if unconfined => format!(
+      "mode {mode}: {}; commands still ask: they run without the sandbox \
+       here",
+      mode.about()
+    ),
+    _ => format!("mode {mode}: {}", mode.about()),
+  }
+}
+
+/// An approval request waiting for its answer: where the answer goes,
+/// and the request, to check the answer against.
+type Waiting = (std::sync::mpsc::Sender<Answer>, ApprovalRequest);
+
 /// The file tools' way of asking: an `approval_requested` event, then
 /// waiting (on the session's task, which runs the tools in a blocking
 /// section) for [`Engine::answer_approval`] or [`Engine::cancel`].
@@ -2969,7 +3009,11 @@ fn approver(shared: std::sync::Weak<Shared>) -> agent::Approver {
     let id = shared.next_approval.fetch_add(1, Ordering::SeqCst);
     request.id = id;
     let (tx, rx) = std::sync::mpsc::channel();
-    shared.approvals.lock().expect("approvals").insert(id, tx);
+    shared
+      .approvals
+      .lock()
+      .expect("approvals")
+      .insert(id, (tx, request.clone()));
     shared.sink.emit(Event::ApprovalRequested(request));
     let answer = rx.recv().unwrap_or(Answer::new(Decision::Quit));
     shared.approvals.lock().expect("approvals").remove(&id);
@@ -5691,7 +5735,7 @@ impl State {
       None => Changed::note(NO_TOOLS),
       Some(agent) => {
         agent.set_mode(mode);
-        Changed::note(format!("mode {mode}: {}", mode.about()))
+        Changed::note(mode_note(mode, agent.unconfined_commands()))
       }
     };
     self.publish_status();
@@ -5726,7 +5770,7 @@ impl State {
       None => NO_TOOLS.to_string(),
       Some(agent) => {
         let mode = agent.cycle_mode();
-        format!("mode {mode}: {}", mode.about())
+        mode_note(mode, agent.unconfined_commands())
       }
     };
     self.publish_status();
@@ -6230,7 +6274,7 @@ mod tests {
     };
     assert_eq!(yolo_cap(&none, 0), None);
     // The status line names what still asks.
-    let text = agent::yolo_questions(&limits);
+    let text = agent::yolo_questions(&limits, false);
     assert!(text.contains("merges and network retries"), "{text}");
     assert!(
       text.ends_with(
@@ -6239,9 +6283,33 @@ mod tests {
       "{text}"
     );
     assert_eq!(
-      agent::yolo_questions(&none),
+      agent::yolo_questions(&none, false),
       "no questions for changes, commands, helpers, merges and network \
        retries; asks for your ask rules"
+    );
+    // Commands without the sandbox ask in yolo too, and it says so.
+    assert_eq!(
+      agent::yolo_questions(&limits, true),
+      "no questions for changes, helpers, merges and network retries; asks \
+       for every command, since commands run without the sandbox here, at \
+       the cost limit, after 1000 rounds and for your ask rules"
+    );
+    assert_eq!(
+      mode_note(Mode::Yolo, true),
+      "mode yolo: everything without asking but commands, which run \
+       without the sandbox here, so each one asks"
+    );
+    assert!(
+      mode_note(Mode::AutoEdit, true)
+        .ends_with("; commands still ask: they run without the sandbox here")
+    );
+    assert_eq!(
+      mode_note(Mode::AutoEdit, false),
+      format!("mode auto-edit: {}", Mode::AutoEdit.about())
+    );
+    assert_eq!(
+      mode_note(Mode::Ask, true),
+      format!("mode ask: {}", Mode::Ask.about())
     );
   }
 

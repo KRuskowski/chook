@@ -184,6 +184,41 @@ fn approval_buttons_answer_too() {
   assert_eq!(out[0].params, json!({"id": 3, "decision": "session"}));
 }
 
+/// A command that runs without the sandbox: every one asks, so the card
+/// says so and has no Session or Always; `s` and `p` send nothing.
+#[test]
+fn an_unconfined_command_has_only_yes_no_and_deny() {
+  let mut app = ready();
+  let mut clip = MemoryClipboard::new();
+  app.pump([event(json!({"type": "approval_requested", "id": 4,
+    "title": "run `cargo test`",
+    "summary": "Run in . · runs without the sandbox: chook asks for every \
+                such command",
+    "diff": "cargo test", "verb": "run?", "class": "run",
+    "target": "run of this exact command", "unconfined": true,
+    "answers": ["yes", "no", "decline", "quit"]}))]);
+  settled(&mut app);
+  assert!(spot(&app, "approve:y").is_some());
+  assert!(spot(&app, "approve:n").is_some());
+  assert!(spot(&app, "approve:d").is_some());
+  assert!(spot(&app, "approve:s").is_none());
+  assert!(spot(&app, "approve:p").is_none());
+  let all = texts(&app);
+  assert!(
+    all.iter().any(|t| t.contains("No sandbox for this command")
+      && t.contains("chook asks before every command")),
+    "{all:#?}"
+  );
+  for c in ['s', 'p'] {
+    app.input(&InputEvent::typed(c), &mut clip);
+    app.frame(size(), 0.0);
+    assert!(app.outbox().is_empty(), "{c} sent an answer");
+  }
+  app.input(&InputEvent::typed('y'), &mut clip);
+  let out = app.outbox();
+  assert_eq!(out[0].params, json!({"id": 4, "decision": "yes"}));
+}
+
 #[test]
 fn a_question_at_a_limit_is_a_card_with_its_answers() {
   // The transcript's cards, as the list holds them.

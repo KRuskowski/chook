@@ -704,7 +704,10 @@ impl Confined {
     if !net.within(&self.ceiling) {
       bail!("this command cannot be given that network here");
     }
-    let domain = if *net == self.ceiling {
+    // Without Landlock (`abi` 0: switched off, or a kernel without it)
+    // nothing limits the network, and there is no domain to nest: a
+    // command's own network setting changes nothing.
+    let domain = if *net == self.ceiling || self.abi == 0 {
       None
     } else {
       Some(self.command_domain(net)?)

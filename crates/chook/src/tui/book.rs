@@ -702,6 +702,7 @@ mod tests {
       permanent_rule: None,
       permanent_file: None,
       choices: Vec::new(),
+      unconfined: false,
     };
     b.event("login", "app-login", Event::ApprovalRequested(request));
     assert_eq!(b.unasked().unwrap().workspace, "app-login");

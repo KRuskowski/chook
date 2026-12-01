@@ -43,6 +43,7 @@ deny = ["run:rm -rf*", "run:git push*"]
 | `ask` | Every command asks. |
 | `auto-edit` (default) | Commands an `allow` rule covers run; every other one asks. |
 | `yolo` | Everything runs without asking, inside the sandbox. `deny` rules still hold. |
+| without the sandbox | Every command asks, in every mode and whatever the rules say (see [below](#macos-and-without-the-sandbox)). |
 
 How a command line is matched:
 
@@ -66,6 +67,8 @@ How a command line is matched:
 ```
 
 `y` runs it once. `s` allows exactly this command line for the rest of the session. `p` adds a permanent rule to your config file after showing it: for a simple command its program and subcommand (`allow = ["run:npm install*"]`), for a longer line the line itself. `n` and `d` decline (with a reason for the model), `q` stops the answer.
+
+Where commands run without the sandbox, the question is `run? [y/n/d/q]`: `s` and `p` could never take effect there (every command asks), so they are not offered ([below](#macos-and-without-the-sandbox)).
 
 **The audit log** records every command with the decision, your answer, the folder, the exit code and how long it ran:
 
@@ -162,7 +165,7 @@ The chook outside the sandbox (the *warden*) starts the runner in an AppContaine
 
 ### macOS, and without the sandbox
 
-macOS has no sandbox for chook yet, and `--no-lockdown` (or `landlock = false`, `appcontainer = false`) switches it off everywhere. Commands then run as you, with your rights, and so **every command asks**, whatever the mode and the rules say (helpers' commands come to you as questions too). The startup line says `commands: not confined … (each one asks)`. A command still gets the scrubbed environment and its own process group, which is killed when it ends.
+macOS has no sandbox for chook yet, and `--no-lockdown` (or `landlock = false`, `appcontainer = false`) switches it off everywhere. Commands then run as you, with your rights, and so **every command asks**, whatever the mode and the rules say (helpers' commands come to you as questions too). The startup line says `commands: not confined … (each one asks)`, and the question before each command says `runs without the sandbox: chook asks for every such command`. It offers only `y` (run it this once), `n`, `d` and `q`: no `s` for the session and no `p` for a rule in your config, since no rule lets such a command run without asking. The same holds for the desktop app's buttons and for programs that drive chook (the request carries `unconfined: true`; a `session` or `permanent` answer is refused). A command still gets the scrubbed environment and its own process group, which is killed when it ends.
 
 ### What it does not cover
 
