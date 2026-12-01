@@ -12,6 +12,7 @@ pub mod agent;
 pub mod anthropic;
 #[cfg(windows)]
 pub mod appcontainer;
+pub mod arguments;
 pub mod attach;
 pub mod audit;
 pub mod board;

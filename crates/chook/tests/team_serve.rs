@@ -1373,3 +1373,121 @@ fn a_short_name_passes_on_after_a_merge_or_a_drop_with_its_agent_layer() {
   assert_eq!(names.len(), 1, "one helper goes by the name: {names:?}");
   assert!(names[0] != first && names[0] != second, "{names:?}");
 }
+
+/// Arguments in the shape Llama 4 Maverick sends them through an
+/// OpenAI-compatible gateway: lists as the text of a Python or JSON
+/// list, arguments inside `{"parameters": ...}`, a helper called by the
+/// `name` given to spawn_agent. chook repairs the format and finds the
+/// helper; a made-up name or a near-miss argument gets an error that
+/// lists the helpers or shows the tool's parameters.
+#[test]
+fn llama_shaped_arguments_are_repaired_and_helpers_found_by_name() {
+  let (_tmp, home, shop) = scratch("");
+  let plan = r#"[{'title': 'Change price()', 'state': 'in_progress',
+    'helper': 'price'}, {'title': 'Review the change', 'state': 'open'}]"#;
+  let (url, seen) = provider(move |req: &Value| {
+    if is_helper(req) {
+      return text("Changed it.");
+    }
+    match position(req).1 {
+      0 => calls(&[
+        ("l_plan", "update_tasks", json!({"tasks": plan})),
+        (
+          "l_spawn",
+          "spawn_agent",
+          json!({"task": PLAN_TASK, "name": "price-cents"}),
+        ),
+      ]),
+      2 => call(
+        "l_wait",
+        "wait_agents",
+        json!({"names": "[\"price-cents\"]"}),
+      ),
+      3 => calls(&[
+        (
+          "l_bad",
+          "message_agent",
+          json!({"name": "docs", "text": "Hi."}),
+        ),
+        (
+          "l_miss",
+          "message_agent",
+          json!({"name": "price-cents", "message": "Hi."}),
+        ),
+      ]),
+      5 => call(
+        "l_msg",
+        "message_agent",
+        json!({"parameters": {"name": "price", "text": "Also round."}}),
+      ),
+      6 => call("l_wait2", "wait_agents", json!({})),
+      _ => text("Planned and delegated."),
+    }
+  });
+  let mut server = Server::start(&home, &shop, &url, &FLAGS);
+  let events = server.turn("make prices cents", &mut |_, _| {});
+  let reqs = seen.lock().unwrap().clone();
+
+  // The task list from text: saved, and shown to the client.
+  let saved = tool_result(&reqs, "l_plan");
+  assert!(saved.starts_with("Task list saved (0/2 done)"), "{saved}");
+  let updates = of_type(&events, "tasks_updated");
+  assert_eq!(updates.len(), 1, "{events:#?}");
+  assert_eq!(updates[0]["tasks"][0]["helper"], "price");
+  assert_eq!(updates[0]["tasks"][1]["title"], "Review the change");
+  // The conversation keeps the call in the right format.
+  let later = reqs
+    .iter()
+    .find(|r| !is_helper(r) && position(r).1 == 2)
+    .unwrap();
+  let made = messages(later)
+    .into_iter()
+    .find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+    .unwrap();
+  let args: Value = serde_json::from_str(
+    made["tool_calls"][0]["function"]["arguments"]
+      .as_str()
+      .unwrap(),
+  )
+  .unwrap();
+  assert!(args["tasks"].is_array(), "{args}");
+
+  // The helper answers to the name the model gave it, and to the start
+  // of it.
+  let waited = tool_result(&reqs, "l_wait");
+  assert!(!waited.starts_with("Error"), "{waited}");
+  assert!(waited.contains("shop-price-cents"), "{waited}");
+  let sent = tool_result(&reqs, "l_msg");
+  assert!(sent.contains("continues its work"), "{sent}");
+
+  // No guessing: the made-up name lists the helpers, the near miss
+  // shows the parameters.
+  let bad = tool_result(&reqs, "l_bad");
+  assert!(bad.contains("there is no helper named `docs`"), "{bad}");
+  assert!(bad.contains("`shop-price-cents`"), "{bad}");
+  let miss = tool_result(&reqs, "l_miss");
+  for part in [
+    "unknown argument `message`",
+    "`text` is missing",
+    "`message_agent` takes: name (string, required), text (string, \
+     required)",
+    r#"Example: {"name":"<name>","text":"<text>"}"#,
+  ] {
+    assert!(miss.contains(part), "{part} not in {miss}");
+  }
+
+  // One dim line says it; the status counts the repairs.
+  let fixed: Vec<&Value> = of_type(&events, "notice")
+    .into_iter()
+    .filter(|n| {
+      n["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("fixed the arguments' format"))
+    })
+    .collect();
+  assert_eq!(fixed.len(), 1, "{events:#?}");
+  assert_eq!(fixed[0]["kind"], "note");
+  let status = server.ok("status", json!({}));
+  fits("status.json", &status);
+  assert_eq!(status["argument_repairs"], 3, "{status}");
+}

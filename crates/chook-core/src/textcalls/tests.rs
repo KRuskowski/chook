@@ -87,7 +87,7 @@ fn run_pieces(pieces: &[&str]) -> Seen {
   for p in pieces {
     collect(t.push(Event::Content(p.to_string())), &mut seen);
   }
-  collect(t.finish(false), &mut seen);
+  collect(t.finish(&[]), &mut seen);
   seen
 }
 
@@ -355,22 +355,63 @@ fn text_waits_only_while_it_could_be_a_call() {
   // A trailing `<` waits for the next piece.
   collect(t.push(Event::Content(" a <".into())), &mut seen);
   assert_eq!(seen.text, "season two a ");
-  collect(t.finish(false), &mut seen);
+  collect(t.finish(&[]), &mut seen);
   assert_eq!(seen.text, "season two a <");
 }
 
 #[test]
-fn calls_the_server_made_win_over_text() {
+fn a_call_the_server_made_too_is_not_run_twice() {
   let tools = tools();
   let mut t = TextCalls::new(Some(&tools));
   let mut seen = Seen::default();
   collect(
-    t.push(Event::Content("search(query=\"x\")".into())),
+    t.push(Event::Content(
+      "search(case_insensitive=\"true\", query=\"x\")".into(),
+    )),
     &mut seen,
   );
-  collect(t.finish(true), &mut seen);
-  assert_eq!(seen.text, "search(query=\"x\")");
-  assert!(seen.calls.is_empty());
+  // The same call, with the arguments in another order and format.
+  let native =
+    native_call("search", r#"{"query":"x","case_insensitive":true}"#);
+  collect(t.finish(&[native]), &mut seen);
+  assert_eq!(seen, Seen::default());
+}
+
+fn native_call(name: &str, arguments: &str) -> ToolCall {
+  ToolCall {
+    id: "n1".into(),
+    name: name.into(),
+    arguments: arguments.into(),
+  }
+}
+
+/// As Llama 4 Maverick answered through Vertex AI (and LiteLLM), not
+/// streamed: the call as text, a made-up next message, and the calls of
+/// that message made real by the server. All three run, the text's
+/// first; the server's come as they are, from the client.
+#[test]
+fn calls_in_the_text_run_besides_the_ones_the_server_made() {
+  let tools = tools();
+  let mut t = TextCalls::new(Some(&tools));
+  let mut seen = Seen::default();
+  collect(
+    t.push(Event::Content(
+      "(read_file(path=\"docs/api.md\"))<|header_start|>assistant\
+       <|header_end|>\n\n"
+        .into(),
+    )),
+    &mut seen,
+  );
+  let native = [
+    native_call("search", r#"{"query":"add"}"#),
+    native_call("read_file", r#"{"path":"src/main.cpp"}"#),
+  ];
+  collect(t.finish(&native), &mut seen);
+  assert_eq!(
+    seen.calls,
+    vec![("read_file".into(), json!({"path": "docs/api.md"}))]
+  );
+  assert_eq!(seen.text, "");
 }
 
 #[test]
@@ -397,7 +438,7 @@ fn without_tools_harmony_is_still_taken_apart() {
   let mut t = TextCalls::new(None);
   let mut seen = Seen::default();
   collect(t.push(Event::Content(LEAKED.into())), &mut seen);
-  collect(t.finish(false), &mut seen);
+  collect(t.finish(&[]), &mut seen);
   assert_eq!(seen.text, "go");
   assert_eq!(seen.invalid.len(), 2);
   assert!(seen.invalid[0].1.contains("no tools are offered"));
@@ -408,7 +449,7 @@ fn without_tools_harmony_is_still_taken_apart() {
     t.push(Event::Content("search(query=\"x\")".into())),
     &mut seen,
   );
-  collect(t.finish(false), &mut seen);
+  collect(t.finish(&[]), &mut seen);
   assert_eq!(seen.text, "search(query=\"x\")");
 }
 
@@ -460,7 +501,10 @@ fn llama_tail_after_calls_the_server_made_is_dropped() {
     )),
     &mut seen,
   );
-  collect(t.finish(true), &mut seen);
+  collect(
+    t.finish(&[native_call("read_file", r#"{"path":"a"}"#)]),
+    &mut seen,
+  );
   assert_eq!(seen, Seen::default());
 }
 
@@ -482,4 +526,57 @@ fn llama_answer_behind_its_own_header_is_kept() {
   let seen =
     run_split("<|header_start|>ipython<|header_end|>\n\n{\"result\": 1}");
   assert_eq!(seen.text, "");
+}
+
+/// As Llama 4 Maverick answered through a gateway: the call in
+/// parentheses, then a made-up message that repeats it.
+#[test]
+fn llama_call_in_parentheses() {
+  let seen = run_split(concat!(
+    "(multi_edit(path=\"a\", edits=[{\"old_text\": \"x\", ",
+    "\"new_text\": \"y\"}]))<|header_start|>assistant<|header_end|>\n\n",
+    "multi_edit(path=\"a\", edits=[])",
+  ));
+  assert_eq!(
+    seen.calls,
+    vec![(
+      "multi_edit".into(),
+      json!({"path": "a", "edits": [{"old_text": "x", "new_text": "y"}]})
+    )]
+  );
+  assert_eq!(seen.text, "");
+  let seen = run_split("( read_file(path=\"a\") )\n(search(query=\"b\"))");
+  assert_eq!(seen.calls.len(), 2, "{seen:?}");
+  // Prose in parentheses stays prose.
+  for text in ["(see read_file(path=\"a\"))", "(read_file(path=\"a\") x)"] {
+    let seen = run_split(text);
+    assert!(seen.calls.is_empty(), "{text}: {seen:?}");
+    assert_eq!(seen.text, text);
+  }
+}
+
+/// Llama 4 sends a list as the text of a Python list; the call runs with
+/// the list (see crate::arguments).
+#[test]
+fn llama_list_sent_as_text_is_repaired() {
+  let seen = run_split(concat!(
+    "multi_edit(path=\"a\", ",
+    "edits=\"[{'old_text': 'x', 'new_text': 'y'}]\")",
+  ));
+  assert!(seen.invalid.is_empty(), "{seen:?}");
+  assert_eq!(
+    seen.calls,
+    vec![(
+      "multi_edit".into(),
+      json!({"path": "a", "edits": [{"old_text": "x", "new_text": "y"}]})
+    )]
+  );
+  let seen = run_split(concat!(
+    "<|channel|>commentary to=functions.read_file<|message|>",
+    "{\"path\": \"a\", \"line_start\": \"10\"}<|call|>",
+  ));
+  assert_eq!(
+    seen.calls,
+    vec![("read_file".into(), json!({"path": "a", "line_start": 10}))]
+  );
 }

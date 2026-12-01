@@ -5,9 +5,13 @@
 //! [search(path="include", query="VERSION", case_insensitive=True)]
 //! ```
 //!
+//! Llama 4 also puts a single call in parentheses:
+//! `(search(query="VERSION"))`.
+//!
 //! An answer counts as such calls only when it is nothing else: calls of
 //! offered tools with keyword arguments, one or more per line, each line
-//! a call or a bracketed list of calls, maybe inside a code fence. Prose
+//! a call, a call in parentheses or a bracketed list of calls, maybe
+//! inside a code fence. Prose
 //! that mentions `search(...)` is left alone.
 //!
 //! [`Pythonic`] takes the text as it streams in. While the answer so far
@@ -81,6 +85,23 @@ impl Pythonic {
 /// The calls of the tools `names` that `text` is, if it is nothing else.
 pub fn calls_in(text: &str, names: &[String]) -> Option<Vec<Call>> {
   parse_calls(text, names).ok().filter(|c| !c.is_empty())
+}
+
+/// `text` as one Python (or JSON) list or dict, e.g. a list a model sent
+/// as a string: `[{'title': 'Build', 'state': 'open'}]`.
+pub fn literal(text: &str) -> Option<Value> {
+  let mut p = Parser {
+    s: text.as_bytes(),
+    i: 0,
+    names: &[],
+  };
+  p.space(true);
+  if !matches!(p.peek(), Some(b'[' | b'{')) {
+    return None;
+  }
+  let value = p.value().ok()?;
+  p.space(true);
+  p.peek().is_none().then_some(value)
 }
 
 /// Parses a whole answer as calls of the tools `names`.
@@ -186,6 +207,14 @@ impl Parser<'_> {
               break;
             }
           }
+        }
+        // Llama 4 puts a call in parentheses: `(search(query="x"))`.
+        Some(b'(') => {
+          self.i += 1;
+          self.space(true);
+          calls.push(self.call()?);
+          self.space(true);
+          self.expect(b")")?;
         }
         Some(_) => calls.push(self.call()?),
       }

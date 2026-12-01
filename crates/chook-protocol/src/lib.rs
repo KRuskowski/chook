@@ -763,6 +763,11 @@ pub struct Status {
   /// session without helpers (or before it was looked at).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub workspaces: Option<Box<WorkspaceUsage>>,
+  /// Tool calls of this session whose arguments chook brought into the
+  /// format of the tool's schema before they ran (a list sent as text, a
+  /// number in quotes, arguments inside `{"parameters": ...}`).
+  #[serde(default, skip_serializing_if = "is_zero")]
+  pub argument_repairs: u64,
 }
 
 /// The project's helper workspaces in a few numbers, for a status line
@@ -1627,6 +1632,10 @@ pub struct TurnSummary {
   /// a summary of what it found so far: the answer is that summary.
   #[serde(default, skip_serializing_if = "is_false")]
   pub summarized: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+  *n == 0
 }
 
 fn is_false(b: &bool) -> bool {

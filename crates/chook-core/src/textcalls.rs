@@ -84,15 +84,28 @@ impl TextCalls {
     }
   }
 
-  /// The end of the answer. `native_calls`: the server sent real tool
-  /// calls, so text that looks like calls stays text.
-  pub fn finish(&mut self, native_calls: bool) -> Vec<Event> {
+  /// The end of the answer. `native`: the calls the server made of the
+  /// answer. Calls written in the text still run, before them, unless
+  /// they repeat one of them: Llama 4 behind Vertex AI writes its call as
+  /// text and goes on with a made-up next message, whose calls the server
+  /// turns into real ones (`(update_tasks(...))<|header_start|>assistant
+  /// <|header_end|>` with spawn_agent and message_agent as real calls).
+  pub fn finish(&mut self, native: &[ToolCall]) -> Vec<Event> {
     let pieces = self.tokens.finish();
     let mut out = self.pieces(pieces);
-    let held = if native_calls {
-      Err(self.pythonic.take_text())
-    } else {
-      self.pythonic.finish()
+    let held = match self.pythonic.finish() {
+      Ok(calls) if !native.is_empty() => {
+        let kept: Vec<pythonic::Call> = calls
+          .into_iter()
+          .filter(|(name, args)| !self.repeats(name, args, native))
+          .collect();
+        if kept.is_empty() {
+          Err(String::new())
+        } else {
+          Ok(kept)
+        }
+      }
+      other => other,
     };
     self.held(held, &mut out);
     // After the end of its message the model only makes things up; a
@@ -100,7 +113,7 @@ impl TextCalls {
     // assistant, and nothing was called before.
     if let Some((role, text)) = self.tail.take()
       && role == "assistant"
-      && !native_calls
+      && native.is_empty()
       && self.made == 0
     {
       let mut again = Pythonic::new(self.names());
@@ -112,6 +125,28 @@ impl TextCalls {
       self.held(held, &mut out);
     }
     out
+  }
+
+  /// True when the call `name(args)` written as text is one of the calls
+  /// the server made (their arguments compared in the tool's format).
+  fn repeats(&self, name: &str, args: &Value, native: &[ToolCall]) -> bool {
+    let schema = self
+      .tools
+      .iter()
+      .find(|(n, _)| n == name)
+      .map(|(_, s)| s.clone())
+      .unwrap_or(Value::Null);
+    let fixed = |v: &Value| {
+      let mut v = v.clone();
+      crate::arguments::repair(&mut v, &schema);
+      v
+    };
+    let ours = fixed(args);
+    native.iter().any(|c| {
+      c.name == name
+        && serde_json::from_str::<Value>(&c.arguments)
+          .is_ok_and(|theirs| fixed(&theirs) == ours)
+    })
   }
 
   /// The end of what [`Pythonic`] held back: calls or text.
@@ -174,7 +209,8 @@ impl TextCalls {
     out
   }
 
-  /// The call as a tool call, or as an invalid one with the reason.
+  /// The call as a tool call, or as an invalid one with the reason. The
+  /// arguments' format is repaired first (see [`crate::arguments`]).
   fn checked(
     &mut self,
     name: String,
@@ -182,6 +218,12 @@ impl TextCalls {
   ) -> Event {
     self.made += 1;
     let id = format!("call_{}{}", self.stamp, self.made);
+    let mut args = args;
+    if let Ok(v) = &mut args
+      && let Some((_, schema)) = self.tools.iter().find(|(n, _)| *n == name)
+    {
+      crate::arguments::repair(v, schema);
+    }
     let problem = match &args {
       Err((body, e)) => Some(format!(
         "the arguments are not valid JSON ({e}): {}",
@@ -218,113 +260,7 @@ impl TextCalls {
         )
       });
     };
-    let Some(given) = args.as_object() else {
-      return Some(format!(
-        "the arguments of `{name}` must be an object. {}",
-        describe(name, schema)
-      ));
-    };
-    let props = schema["properties"].as_object();
-    // Arguments the schema does not name are refused unless it allows
-    // them outright.
-    let open = matches!(
-      &schema["additionalProperties"],
-      Value::Bool(true) | Value::Object(_)
-    );
-    let mut wrong: Vec<String> = Vec::new();
-    if let Some(props) = props {
-      for (key, value) in given {
-        match props.get(key) {
-          None if !open => wrong.push(format!("unknown argument `{key}`")),
-          None => {}
-          Some(p) => {
-            if !type_fits(&p["type"], value) {
-              wrong.push(format!(
-                "`{key}` must be {}",
-                type_name(&p["type"]).unwrap_or("something else")
-              ));
-            }
-          }
-        }
-      }
-    }
-    for req in schema["required"].as_array().into_iter().flatten() {
-      if let Some(req) = req.as_str()
-        && !given.contains_key(req)
-      {
-        wrong.push(format!("`{req}` is missing"));
-      }
-    }
-    if wrong.is_empty() {
-      return None;
-    }
-    Some(format!("{}. {}", wrong.join(", "), describe(name, schema)))
-  }
-}
-
-/// "`search` takes: query (string, required), path (string)."
-fn describe(name: &str, schema: &Value) -> String {
-  let required: Vec<&str> = schema["required"]
-    .as_array()
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .collect();
-  let args: Vec<String> = schema["properties"]
-    .as_object()
-    .into_iter()
-    .flatten()
-    .map(|(key, p)| {
-      let mut parts: Vec<&str> = Vec::new();
-      if let Some(t) = type_name(&p["type"]) {
-        parts.push(t);
-      }
-      if required.contains(&key.as_str()) {
-        parts.push("required");
-      }
-      if parts.is_empty() {
-        key.clone()
-      } else {
-        format!("{key} ({})", parts.join(", "))
-      }
-    })
-    .collect();
-  if args.is_empty() {
-    format!("`{name}` takes no arguments.")
-  } else {
-    format!("`{name}` takes: {}.", args.join(", "))
-  }
-}
-
-fn type_name(t: &Value) -> Option<&str> {
-  match t {
-    Value::String(s) => Some(s.as_str()),
-    Value::Array(a) => a.iter().find_map(Value::as_str),
-    _ => None,
-  }
-}
-
-/// True when `value` is of the JSON schema type `t` (any type when the
-/// schema names none).
-fn type_fits(t: &Value, value: &Value) -> bool {
-  let one = |t: &str| match t {
-    "string" => value.is_string(),
-    "boolean" => value.is_boolean(),
-    "number" => value.is_number(),
-    "integer" => {
-      value.is_i64()
-        || value.is_u64()
-        || value.as_f64().is_some_and(|f| f.fract() == 0.0)
-    }
-    "array" => value.is_array(),
-    "object" => value.is_object(),
-    "null" => value.is_null(),
-    _ => true,
-  };
-  match t {
-    Value::String(s) => one(s),
-    Value::Array(a) => a.iter().filter_map(Value::as_str).any(one),
-    _ => true,
+    crate::arguments::problem(name, args, schema, &self.tools)
   }
 }
 
