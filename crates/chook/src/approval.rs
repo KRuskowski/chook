@@ -192,33 +192,123 @@ fn ask_choice(
   }
 }
 
-/// The usual question: `[y/s/p/n/d/q]`.
+/// The keys of the usual question, from the answers the request offers:
+/// `y/s/p/n/d/q`, or `y/n/d/q` for a command that runs without the
+/// sandbox.
+pub struct Keys {
+  /// The answers offered, in prompt order.
+  pub offered: Vec<Decision>,
+  /// e.g. `y/s/p/n/d/q`.
+  pub letters: String,
+  /// What each key does, e.g. `y yes · s yes to every edit of a.rs this
+  /// session · ...`.
+  pub legend: String,
+}
+
+impl Keys {
+  pub fn of(request: &ApprovalRequest) -> Keys {
+    let all = [
+      Decision::Yes,
+      Decision::Session,
+      Decision::Permanent,
+      Decision::No,
+      Decision::Decline,
+      Decision::Quit,
+    ];
+    // A request without a list (an old engine) takes them all.
+    let offered: Vec<Decision> = all
+      .into_iter()
+      .filter(|d| request.answers.is_empty() || request.answers.contains(d))
+      .collect();
+    let once = !offered.contains(&Decision::Session)
+      && !offered.contains(&Decision::Permanent);
+    let legend: Vec<String> = offered
+      .iter()
+      .map(|d| match d {
+        Decision::Yes if once && request.class == "run" => {
+          "y yes, run it this once".to_string()
+        }
+        Decision::Yes if once => "y yes, this once".to_string(),
+        Decision::Yes => "y yes".to_string(),
+        Decision::Session => {
+          format!("s yes to every {} this session", request.target)
+        }
+        Decision::Permanent => {
+          "p yes, and always (adds a rule to your config)".to_string()
+        }
+        Decision::No => "n no".to_string(),
+        Decision::Decline => "d no, and tell the model why".to_string(),
+        _ => "q stop this answer".to_string(),
+      })
+      .collect();
+    let letters: Vec<&str> = offered.iter().map(|d| d.letter()).collect();
+    Keys {
+      letters: letters.join("/"),
+      legend: legend.join(" · "),
+      offered,
+    }
+  }
+
+  /// Whether the legend is worth showing again: `s` or `p` is missing,
+  /// which the usual legend, shown once a session, names.
+  fn unusual(&self) -> bool {
+    !self.offered.contains(&Decision::Session)
+      || !self.offered.contains(&Decision::Permanent)
+  }
+
+  /// `please answer y, n, d or q`.
+  fn please(&self) -> String {
+    let letters: Vec<&str> = self.offered.iter().map(|d| d.letter()).collect();
+    match letters.split_last() {
+      Some((last, rest)) if !rest.is_empty() => {
+        format!("please answer {} or {last}", rest.join(", "))
+      }
+      _ => format!("please answer {}", letters.join("")),
+    }
+  }
+
+  /// An answer read with [`parse_answer`], if the request offers it.
+  pub fn take(&self, answer: Option<Answer>) -> Option<Answer> {
+    let decision = match answer.as_ref()? {
+      Answer::Yes => Decision::Yes,
+      Answer::Session => Decision::Session,
+      Answer::Permanent => Decision::Permanent,
+      Answer::No(_) => Decision::No,
+      Answer::Reason(_) => Decision::Decline,
+      Answer::Quit => Decision::Quit,
+    };
+    // Only `s` and `p` add rules; the ways to say no always work.
+    let ok = self.offered.contains(&decision)
+      || !matches!(decision, Decision::Session | Decision::Permanent);
+    answer.filter(|_| ok)
+  }
+}
+
+/// The usual question: `[y/s/p/n/d/q]`, or fewer keys where the request
+/// offers fewer answers.
 fn ask_keys(
   request: &ApprovalRequest,
   legend_shown: &mut bool,
   tty: &mut Terminal,
   colors: bool,
 ) -> (Decision, Option<String>) {
-  if !*legend_shown {
-    *legend_shown = true;
-    let legend = format!(
-      "y yes · s yes to every {} this session · p yes, and always (adds a \
-       rule to your config) · n no · d no, and tell the model why · q stop \
-       this answer",
-      request.target
-    );
-    let legend = ui::paint(theme::current().dim, &legend, colors);
+  let keys = Keys::of(request);
+  if !*legend_shown || keys.unusual() {
+    // The usual legend counts as shown only when it was.
+    *legend_shown |= !keys.unusual();
+    let legend = ui::paint(theme::current().dim, &keys.legend, colors);
     let text = wrap::block(&legend, INDENT, INDENT, ui::columns(), colors);
     let _ = write!(tty, "{text}");
   }
+  let letters = &keys.letters;
   loop {
     let prompt = if colors {
-      format!("{INDENT}{BOLD}{}{Reset} [y/s/p/n/d/q] ", request.verb)
+      format!("{INDENT}{BOLD}{}{Reset} [{letters}] ", request.verb)
     } else {
-      format!("{INDENT}{} [y/s/p/n/d/q] ", request.verb)
+      format!("{INDENT}{} [{letters}] ", request.verb)
     };
     let answer = match tty.read_line(&prompt) {
-      Line::Text(text) => parse_answer(&text),
+      Line::Text(text) => keys.take(parse_answer(&text)),
       Line::Interrupted | Line::Eof => return (Decision::Quit, None),
     };
     match answer {
@@ -247,7 +337,7 @@ fn ask_keys(
         return (Decision::Decline, Some(reason));
       }
       Some(Answer::Quit) => return (Decision::Quit, None),
-      None => tty.say(&format!("{INDENT}please answer y, s, p, n, d or q")),
+      None => tty.say(&format!("{INDENT}{}", keys.please())),
     }
   }
 }
@@ -750,7 +840,68 @@ mod tests {
           label: format!("keep them for {id}"),
         })
         .collect(),
+      unconfined: false,
     }
+  }
+
+  fn asking(answers: Vec<Decision>, unconfined: bool) -> ApprovalRequest {
+    ApprovalRequest {
+      id: 1,
+      title: "run `cargo test`".into(),
+      summary: "Run in .".into(),
+      diff: "cargo test".into(),
+      verb: "run?".into(),
+      class: "run".into(),
+      target: "run of this exact command".into(),
+      answers,
+      session_rule: None,
+      permanent_rule: None,
+      permanent_file: None,
+      choices: Vec::new(),
+      unconfined,
+    }
+  }
+
+  #[test]
+  fn the_usual_question_has_every_key() {
+    use Decision::{Decline, No, Permanent, Quit, Session, Yes};
+    let keys = Keys::of(&asking(
+      vec![Yes, Session, Permanent, No, Decline, Quit],
+      false,
+    ));
+    assert_eq!(keys.letters, "y/s/p/n/d/q");
+    assert_eq!(
+      keys.legend,
+      "y yes · s yes to every run of this exact command this session · p \
+       yes, and always (adds a rule to your config) · n no · d no, and tell \
+       the model why · q stop this answer"
+    );
+    assert!(!keys.unusual());
+    assert_eq!(keys.take(parse_answer("p")), Some(Answer::Permanent));
+  }
+
+  /// A command without the sandbox asks every time: no `s`, no `p`.
+  #[test]
+  fn an_unconfined_command_offers_only_yes_this_once() {
+    use Decision::{Decline, No, Quit, Yes};
+    let keys = Keys::of(&asking(vec![Yes, No, Decline, Quit], true));
+    assert_eq!(keys.letters, "y/n/d/q");
+    assert_eq!(
+      keys.legend,
+      "y yes, run it this once · n no · d no, and tell the model why · q \
+       stop this answer"
+    );
+    // Shown every time, though the usual one was shown before.
+    assert!(keys.unusual());
+    for typed in ["p", "s", "always", "session"] {
+      assert_eq!(keys.take(parse_answer(typed)), None, "{typed}");
+    }
+    assert_eq!(keys.please(), "please answer y, n, d or q");
+    assert_eq!(keys.take(parse_answer("y")), Some(Answer::Yes));
+    assert_eq!(
+      keys.take(parse_answer("n: not now")),
+      Some(Answer::No(Some("not now".into())))
+    );
   }
 
   #[test]

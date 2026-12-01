@@ -393,6 +393,7 @@ mod tests {
       permanent_rule: None,
       permanent_file: None,
       choices: Vec::new(),
+      unconfined: false,
     };
     let out = all(
       &mut t,

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Honest questions for commands that run without the sandbox.** Where chook cannot put the assistant's commands in its sandbox (on a Mac, with `--no-lockdown`, on Linux without Landlock, or on Windows when the AI model runs on the same computer), it asks before every single command, whatever your settings say. Until now the question still offered "yes for this session" and "always", which could never take effect there. Now it says plainly "runs without the sandbox: chook asks for every such command" and offers only what works: yes for this one run, no, no with a reason, or stop. The desktop app shows only the Yes, No and Deny buttons and explains why under the command.
+- There is deliberately no "yes for the rest of the session" for such commands: a command like running the tests carries out whatever the project's files say, and the assistant can change those files, so allowing it once more would mean allowing anything, with your rights.
+- **Fixed on Linux:** with the sandbox switched off (`--no-lockdown`) or on a system without Landlock, the assistant's commands failed with "cannot enter the command's sandbox" even after you said yes. They now run once you say yes.
+- When you switch to the `yolo` or `auto-edit` mode in such a session, chook now adds that commands still ask, and the status line for `yolo` says so too.
+- For programs that talk to chook: such a question carries `unconfined: true` and offers only `yes`, `no`, `decline` and `quit`. An answer of `session` or `permanent` that a question does not offer is now refused with a message saying why, and the question keeps waiting; nothing is written to your settings (see docs/protocol.md).
+
 ## 0.2.3 — 2026-12-01
 
 You can now always see which version of chook you are using, and the desktop app has a quick way back to the conversation.

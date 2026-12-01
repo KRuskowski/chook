@@ -3873,6 +3873,20 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
   if !req.summary.is_empty() {
     children.push(ui::label(&req.summary, 13.0, c.text_secondary));
   }
+  if req.unconfined {
+    // Why there is no Session and no Always.
+    children.push(
+      Rich::new()
+        .icon(Icon::LockOpen, p.coral)
+        .bold("No sandbox for this command.", p.coral)
+        .add(
+          " It runs with your rights, so chook asks before every command; \
+           it can only be allowed this once.",
+          c.text_secondary,
+        )
+        .label(12.5),
+    );
+  }
   let lines: Vec<&str> = req.diff.trim_end_matches('\n').split('\n').collect();
   if !req.diff.is_empty() {
     let unfolded = app.unfolded.contains(&(tab.clone(), id));
