@@ -143,7 +143,7 @@ fn chrono_now() -> Option<i64> {
 
 /// The room the memory view has, beside the sidebar.
 pub fn room(app: &App) -> f32 {
-  app.size.x - super::sidebar_width(app) - 28.0
+  super::main_width(app) - 28.0
 }
 
 /// The height of the columns and the graph.
@@ -1212,6 +1212,13 @@ fn details(app: &App, v: &MemoryView, height: f32) -> Widget {
         ));
       }
       if changeable && v.details.is_some() {
+        buttons.push(ui::icon_button(
+          Icon::SquarePen,
+          "",
+          "mem-editor",
+          Look::Flat,
+          theme,
+        ));
         buttons.push(ui::icon_button(
           Icon::Pencil,
           "Edit",

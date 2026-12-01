@@ -70,6 +70,8 @@ pub const SESSIONS_SEARCH_ID: &str = "session-search";
 pub const PATH_ID: &str = "path";
 /// The folders popover's path field.
 pub const FOLDER_ID: &str = "folder-path";
+/// The folders popover's field for a file to open in the editor.
+pub const OPEN_FILE_ID: &str = "open-file-path";
 /// The start screen's field for a new project's name.
 pub const PROJECT_NAME_ID: &str = "project-name";
 pub const HELPER_NAME_ID: &str = "helper-name";
@@ -1351,7 +1353,7 @@ pub fn status_bar(app: &App) -> Widget {
   let mut buttons = Vec::new();
   let mut spots = Vec::new();
   let mut x = 0.0;
-  let room = app.size.x - sidebar_width(app) - 28.0;
+  let room = main_width(app) - 28.0;
   let pieces = fit_status(status_pieces(&app.model, theme), room, gap_w, size);
   for (i, piece) in pieces.into_iter().enumerate() {
     let rich = piece.rich;
@@ -1603,7 +1605,7 @@ fn slash_list(app: &App) -> Option<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
   // The main column, less its margins and the list's padding.
-  let width = (app.size.x - sidebar_width(app) - 46.0).max(240.0);
+  let width = (main_width(app) - 46.0).max(240.0);
   let selected = app.slash_selected.min(found.len() - 1);
   let mut rows = vec![
     Rich::new()
@@ -1853,7 +1855,14 @@ pub fn session(app: &App, list: Widget) -> Widget {
     body_children,
   );
   ui::set_flex(&mut main, 1.0);
-  let mut row = vec![main];
+  // The editor beside the conversation, or in its place.
+  let room = app.size.x - sidebar_width(app);
+  let editor_w = editor::surface_width(app, room);
+  let mut row = match editor::surface(app, editor_w - 1.0) {
+    Some(ed) if editor::takes_row(app, room) => vec![ed],
+    Some(ed) => vec![main, ed],
+    None => vec![main],
+  };
   if let Some(side) = crate::view::sidebar::sidebar(app) {
     row.push(side);
   }
@@ -2179,6 +2188,14 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       let what = match state {
         ToolState::Preparing => format!("preparing {tool}…"),
         ToolState::Running => format!("{label}…"),
+        // The file a call read or changed: a link into the editor.
+        ToolState::Done => {
+          let t = title.clone().unwrap_or_else(|| label.clone());
+          match changed_file(&t) {
+            Some(path) => file_link(&t, &path),
+            None => t,
+          }
+        }
         _ => title.clone().unwrap_or_else(|| label.clone()),
       };
       let mut text = format!("**{dot}** {what}");
@@ -2343,22 +2360,32 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
           .label(13.0),
         ui::markdown(body_id, &text, ui::markdown_style(theme)),
       ];
+      let mut buttons = Vec::new();
       if all.len() > CHANGE_FOLD_AFTER {
         let label = if *expanded {
           "Show less".to_string()
         } else {
           format!("Show all {} lines", all.len())
         };
-        children.push(ui::row(
-          6.0,
-          28.0,
-          vec![ui::button(
-            &label,
-            &format!("change:toggle:{id}"),
-            Look::Flat,
-            theme,
-          )],
+        buttons.push(ui::button(
+          &label,
+          &format!("change:toggle:{id}"),
+          Look::Flat,
+          theme,
         ));
+      }
+      // The file, in the editor.
+      if let Some(path) = changed_file(title) {
+        buttons.push(ui::icon_button(
+          Icon::SquarePen,
+          "Open in the editor",
+          &format!("editor:file:{path}"),
+          Look::Flat,
+          theme,
+        ));
+      }
+      if !buttons.is_empty() {
+        children.push(ui::row(6.0, 28.0, buttons));
       }
       card(
         BoxStyle::fill(mix(c.surface, c.background, 0.5)).with_radius(10.0),
@@ -5045,7 +5072,11 @@ pub fn folders_popover(app: &App, inner: f32) -> Widget {
   let mut children = vec![popover_title(
     Icon::Folder,
     &title,
-    &[("Enter", "adds"), ("Esc", "")],
+    &[
+      ("Enter", "adds or opens"),
+      ("Tab", "next field"),
+      ("Esc", ""),
+    ],
     theme,
   )];
   let folders = m.folders();
@@ -5120,6 +5151,48 @@ pub fn folders_popover(app: &App, inner: f32) -> Widget {
       ui::icon_button(Icon::Plus, "Add", "folder-add", Look::Primary, theme),
     ],
   ));
+  // A project file into the editor.
+  let mut file = Widget::text_area(OPEN_FILE_ID);
+  if let Widget::TextArea {
+    placeholder,
+    max_lines,
+    style,
+    flex,
+    value,
+    submit,
+    clear_on_submit,
+    ..
+  } = &mut file
+  {
+    *placeholder = "src/main.rs: a file of the project to edit".into();
+    *max_lines = 1;
+    *style = TextAreaStyle::from_theme(theme);
+    style.padding = 8.0;
+    *flex = 1.0;
+    *value = app.open_file_input.clone();
+    *submit = SubmitMode::Enter;
+    *clear_on_submit = false;
+  }
+  children.push(ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 8.0,
+      align_items: Align::End,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![
+      file,
+      ui::icon_button(
+        Icon::SquarePen,
+        "Open in the editor",
+        "folder-open-file",
+        Look::Normal,
+        theme,
+      ),
+    ],
+  ));
   let note = if m.folders_busy {
     "starting chook again with the new folders…".to_string()
   } else {
@@ -5149,6 +5222,58 @@ pub fn sidebar_width(app: &App) -> f32 {
   }
 }
 
+/// The file a tool line or a change is about, from its title: `read
+/// src/a.rs (lines 1-9)`, `edit_file src/a.rs`, `write_file docs/b.md`.
+pub fn changed_file(title: &str) -> Option<String> {
+  let (verb, rest) = title.split_once(' ')?;
+  if !matches!(verb, "read" | "write_file" | "edit_file" | "multi_edit") {
+    return None;
+  }
+  let path = match rest.rfind(" (") {
+    Some(i) if rest.ends_with(')') => &rest[..i],
+    _ => rest,
+  };
+  let path = path.trim();
+  (!path.is_empty() && !path.contains('\n')).then(|| path.to_string())
+}
+
+/// The scheme of the links that open a file in the editor.
+pub const FILE_LINK: &str = "chook-file:";
+
+/// `title` with `path` in it as a link that opens it in the editor (left
+/// as it is for a path a Markdown link cannot hold).
+fn file_link(title: &str, path: &str) -> String {
+  let plain = |c: char| !c.is_whitespace() && !"()[]<>`*_\\".contains(c);
+  match title.find(path) {
+    Some(i) if path.chars().all(plain) => format!(
+      "{}[{path}]({FILE_LINK}{path}){}",
+      &title[..i],
+      &title[i + path.len()..]
+    ),
+    _ => title.to_string(),
+  }
+}
+
+/// The width the editor takes beside the conversation, 0 when it is not
+/// on show or takes the conversation's place.
+pub fn editor_side_width(app: &App) -> f32 {
+  if !app.editor_shown() {
+    return 0.0;
+  }
+  let room = app.size.x - sidebar_width(app);
+  if editor::takes_row(app, room) {
+    0.0
+  } else {
+    editor::surface_width(app, room)
+  }
+}
+
+/// The width the conversation's column has: the window less the
+/// sidebar and the editor beside it.
+pub fn main_width(app: &App) -> f32 {
+  app.size.x - sidebar_width(app) - editor_side_width(app)
+}
+
 /// The width the side panel takes (with its gap), 0 when it is closed.
 pub fn panel_width(app: &App) -> f32 {
   if !matches!(
@@ -5157,7 +5282,7 @@ pub fn panel_width(app: &App) -> f32 {
   ) {
     return 0.0;
   }
-  let room = app.size.x - sidebar_width(app);
+  let room = main_width(app);
   (room * 0.46).clamp(340.0, 620.0) + 12.0
 }
 
@@ -5195,6 +5320,13 @@ fn panel(app: &App) -> Option<Widget> {
     head.push(ui::label("•", 18.0, pal().khaki));
   }
   head.push(ui::spacer());
+  // The instruction file on show in the editor, with what is typed.
+  if app.model.instructions().is_some_and(|v| v.doc.is_some()) {
+    let mut open =
+      header_button(app, Icon::Maximize2, "", "instr-editor", Look::Flat);
+    ui::set_flex(&mut open, 0.0);
+    head.push(open);
+  }
   head.push(close);
   let head = ui::row(8.0, 32.0, head);
   let mut p = ui::container(
@@ -5337,7 +5469,7 @@ pub fn workspace_page(app: &App) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let p = pal();
-  let room = app.size.x - sidebar_width(app) - panel_width(app) - 28.0;
+  let room = main_width(app) - panel_width(app) - 28.0;
   let inner = (room - 40.0).clamp(280.0, 900.0);
   let mut children = Vec::new();
   let Some(d) = app.model.shown_workspace() else {

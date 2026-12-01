@@ -3022,13 +3022,189 @@ fn the_larger_editor_without_wrapping() {
   let scrolled = |app: &App| {
     app
       .interaction
-      .text_edit("message-editor")
+      .text_edit(&editor_field(app))
       .map_or(0.0, |s| s.scroll_x)
   };
   assert!(scrolled(&app) > 100.0, "{}", scrolled(&app));
   press(&mut app, Key::Home, Modifiers::NONE);
   assert_eq!(scrolled(&app), 0.0);
   check("editor-long-lines", &mut app);
+}
+
+/// The text field of the editor's tab on show.
+fn editor_field(app: &App) -> String {
+  let tab = app.editor.as_ref().and_then(|e| e.tab()).expect("a tab");
+  chook_gui::view::editor::field_id(tab.key)
+}
+
+/// Opens project file `path` in the editor with `text`, as chook reads
+/// it.
+fn open_file(app: &mut App, path: &str, text: &str) {
+  app.open_in_editor(chook_gui::app::EditorDoc::file(path));
+  let out = app.outbox();
+  let r = out
+    .iter()
+    .rev()
+    .find(|r| r.method == "files/read")
+    .expect("files/read");
+  let chook_protocol::Id::Number(id) = r.id.clone() else {
+    panic!("a number id");
+  };
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "path": path, "text": text, "revision": "r1", "size": text.len(),
+    "crlf": false, "editable": true}}))]);
+  app.frame(app.size, 0.0);
+}
+
+const CALC_RS: &str = concat!(
+  "//! A small calculator: the four operations on whole numbers.\n",
+  "\n",
+  "use std::fmt;\n",
+  "\n",
+  "/// What went wrong.\n",
+  "#[derive(Debug, Clone, PartialEq)]\n",
+  "pub enum CalcError {\n",
+  "  DivideByZero,\n",
+  "  Overflow { op: char, a: i64, b: i64 },\n",
+  "}\n",
+  "\n",
+  "impl fmt::Display for CalcError {\n",
+  "  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n",
+  "    match self {\n",
+  "      CalcError::DivideByZero => write!(f, \"division by zero\"),\n",
+  "      CalcError::Overflow { op, a, b } => {\n",
+  "        write!(f, \"{a} {op} {b} does not fit in 64 bits\")\n",
+  "      }\n",
+  "    }\n",
+  "  }\n",
+  "}\n",
+  "\n",
+  "/// Adds two numbers.\n",
+  "pub fn add(a: i64, b: i64) -> Result<i64, CalcError> {\n",
+  "  a.checked_add(b).ok_or(CalcError::Overflow { op: '+', a, b })\n",
+  "}\n",
+  "\n",
+  "/// Subtracts `b` from `a`.\n",
+  "pub fn sub(a: i64, b: i64) -> Result<i64, CalcError> {\n",
+  "  a.checked_sub(b).ok_or(CalcError::Overflow { op: '-', a, b })\n",
+  "}\n",
+  "\n",
+  "/// Divides, refusing zero.\n",
+  "pub fn div(a: i64, b: i64) -> Result<i64, CalcError> {\n",
+  "  if b == 0 {\n",
+  "    return Err(CalcError::DivideByZero);\n",
+  "  }\n",
+  "  Ok(a / b)\n",
+  "}\n",
+  "\n",
+  "#[cfg(test)]\n",
+  "mod tests {\n",
+  "  use super::*;\n",
+  "\n",
+  "  #[test]\n",
+  "  fn adds() {\n",
+  "    assert_eq!(add(2, 3), Ok(5));\n",
+  "  }\n",
+  "}\n",
+);
+
+/// The conversation with a project file open beside it: its tab next
+/// to the message's, the path, the find bar with the matches marked,
+/// the bracket pair at the caret, the status bar.
+fn editor_beside_the_conversation(size: Vec2) -> App {
+  let mut app = session_at(size, true);
+  app.pump(transcript_lines());
+  app.pump([event(json!({"type": "request_finished",
+                         "interrupted": false}))]);
+  app.frame(size, 0.0);
+  open_file(&mut app, "README.md", "# calc\n\nA calculator.\n");
+  open_file(&mut app, "src/calc.rs", CALC_RS);
+  // The caret on `{` of `impl fmt::Display for CalcError {`.
+  press(&mut app, Key::Home, Modifiers::CTRL);
+  for _ in 0..11 {
+    press(&mut app, Key::Down, Modifiers::NONE);
+  }
+  press(&mut app, Key::End, Modifiers::NONE);
+  press(&mut app, Key::Left, Modifiers::NONE);
+  // A change not saved yet.
+  app.frame(size, 0.0);
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  press(&mut app, Key::Character("f".into()), Modifiers::CTRL);
+  app.frame(size, 0.0);
+  for c in "CalcError".chars() {
+    app.input(&gloomy_core::input::InputEvent::typed(c), &mut clip);
+  }
+  app.frame(size, 0.0);
+  app
+}
+
+/// The editor beside the conversation, 1100 × 700.
+#[test]
+fn a_file_in_the_editor_beside_the_conversation() {
+  let size = Vec2::new(1100.0, 700.0);
+  let mut app = editor_beside_the_conversation(size);
+  check("editor-split", &mut app);
+}
+
+/// The same at 1600 × 1000, with the bracket pair (the text has the
+/// keys) and an unsaved change.
+#[test]
+fn a_file_in_the_editor_beside_the_conversation_wide() {
+  let size = Vec2::new(1600.0, 1000.0);
+  let mut app = editor_beside_the_conversation(size);
+  press(&mut app, Key::Escape, Modifiers::NONE);
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  press(&mut app, Key::Home, Modifiers::CTRL);
+  for c in "// Checked arithmetic.\n".chars() {
+    let ev = if c == '\n' {
+      gloomy_core::input::InputEvent::key(Key::Enter, Modifiers::NONE)
+    } else {
+      gloomy_core::input::InputEvent::typed(c)
+    };
+    app.input(&ev, &mut clip);
+  }
+  for _ in 0..12 {
+    press(&mut app, Key::Down, Modifiers::NONE);
+  }
+  press(&mut app, Key::End, Modifiers::NONE);
+  app.frame(size, 0.0);
+  check("editor-split-wide", &mut app);
+}
+
+/// A Markdown file with its preview beside the text.
+#[test]
+fn a_markdown_file_with_its_preview() {
+  let size = Vec2::new(1100.0, 700.0);
+  let mut app = session_at(size, true);
+  app.frame(size, 0.0);
+  open_file(&mut app, "docs/CHOOK.md", PROJECT_INSTRUCTIONS);
+  press(&mut app, Key::Character("p".into()), Modifiers::CTRL);
+  app.frame(size, 0.0);
+  check("editor-preview", &mut app);
+}
+
+/// Maximized (Ctrl+Shift+E) at 1600 × 1000, with the replace row.
+#[test]
+fn the_editor_maximized_with_find_and_replace() {
+  let size = Vec2::new(1600.0, 1000.0);
+  let mut app = editor_beside_the_conversation(size);
+  press(
+    &mut app,
+    Key::Character("e".into()),
+    Modifiers {
+      ctrl: true,
+      shift: true,
+      ..Modifiers::NONE
+    },
+  );
+  press(&mut app, Key::Character("h".into()), Modifiers::CTRL);
+  app.frame(size, 0.0);
+  let mut clip = gloomy_core::clipboard::MemoryClipboard::new();
+  for c in "CalcErr".chars() {
+    app.input(&gloomy_core::input::InputEvent::typed(c), &mut clip);
+  }
+  app.frame(size, 0.0);
+  check("editor-maximized", &mut app);
 }
 
 // The whole window zoomed (Ctrl+= / Ctrl+-): the window keeps its

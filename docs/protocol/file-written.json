@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `files/write` did.",
+  "properties": {
+    "checkpoint": {
+      "default": null,
+      "description": "The question (its index in the conversation's messages, as in\n`session/checkpoints`) whose checkpoint keeps what the file was\nbefore: rewinding it puts the file back. None when no checkpoint\nkeeps it.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "current": {
+      "default": null,
+      "description": "After a conflict: the text the file has now.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "note": {
+      "default": null,
+      "description": "What to tell the user.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "type": "string"
+    },
+    "revision": {
+      "description": "The file's revision now: for the next write, or to overwrite the\nchange made elsewhere.",
+      "type": "string"
+    },
+    "saved": {
+      "description": "Saved. False: the file changed elsewhere since `revision`; nothing\nwas written, and `current` holds the file as it is now.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "saved",
+    "path",
+    "revision"
+  ],
+  "title": "FileWritten",
+  "type": "object"
+}

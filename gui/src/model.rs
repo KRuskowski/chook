@@ -19,6 +19,7 @@ use crate::transcript::{Entry, Transcript};
 
 mod context;
 mod documents;
+mod editor;
 mod instructions;
 mod memory;
 mod rewind;
@@ -27,6 +28,7 @@ mod slash;
 
 pub use context::{ContextView, compacted_line, meter, short};
 pub use documents::{DocumentsView, Indexing, extent, scope_label};
+pub use editor::{EditorPending, EditorReply};
 pub use instructions::{
   InstructionsConflict, InstructionsDoc, InstructionsView,
 };
@@ -443,6 +445,8 @@ enum Pending {
   Sandbox,
   /// `turn/cancel`: says which helpers it stopped too.
   Stopped,
+  /// A request of the editor (see `editor.rs`).
+  Editor(EditorPending),
   Plain,
 }
 
@@ -543,6 +547,8 @@ pub struct Model {
   /// The Instructions panel as it was closed (with its drafts), for when
   /// it opens again.
   instructions_closed: Option<Box<InstructionsView>>,
+  /// Answers for the editor's documents, for the app to take.
+  editor_replies: Vec<EditorReply>,
   /// A large file being indexed, for the line above the composer.
   pub indexing: Option<Indexing>,
   /// The document the Documents panel highlights once its list is there.
@@ -619,6 +625,7 @@ impl Model {
       workspaces: WorkspacesView::default(),
       board: BoardView::default(),
       instructions_closed: None,
+      editor_replies: Vec::new(),
       indexing: None,
       documents_wanted: None,
       mcp: Vec::new(),
@@ -1060,6 +1067,7 @@ impl Model {
           self.notice(NoticeKind::Note, stopped.summary());
         }
       }
+      Pending::Editor(p) => editor::answered(self, p, result),
       Pending::HelperSend(_) | Pending::Answer | Pending::Plain => {}
     }
   }
@@ -1094,6 +1102,7 @@ impl Model {
         self.notice(NoticeKind::Warning, message);
       }
       Pending::Sandbox => sandbox::failed(self, message),
+      Pending::Editor(p) => editor::failed(self, p, message),
       Pending::InstructionsList
       | Pending::InstructionsRead(_)
       | Pending::InstructionsWrite(..) => {
