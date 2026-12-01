@@ -84,15 +84,28 @@ impl TextCalls {
     }
   }
 
-  /// The end of the answer. `native_calls`: the server sent real tool
-  /// calls, so text that looks like calls stays text.
-  pub fn finish(&mut self, native_calls: bool) -> Vec<Event> {
+  /// The end of the answer. `native`: the calls the server made of the
+  /// answer. Calls written in the text still run, before them, unless
+  /// they repeat one of them: Llama 4 behind Vertex AI writes its call as
+  /// text and goes on with a made-up next message, whose calls the server
+  /// turns into real ones (`(update_tasks(...))<|header_start|>assistant
+  /// <|header_end|>` with spawn_agent and message_agent as real calls).
+  pub fn finish(&mut self, native: &[ToolCall]) -> Vec<Event> {
     let pieces = self.tokens.finish();
     let mut out = self.pieces(pieces);
-    let held = if native_calls {
-      Err(self.pythonic.take_text())
-    } else {
-      self.pythonic.finish()
+    let held = match self.pythonic.finish() {
+      Ok(calls) if !native.is_empty() => {
+        let kept: Vec<pythonic::Call> = calls
+          .into_iter()
+          .filter(|(name, args)| !self.repeats(name, args, native))
+          .collect();
+        if kept.is_empty() {
+          Err(String::new())
+        } else {
+          Ok(kept)
+        }
+      }
+      other => other,
     };
     self.held(held, &mut out);
     // After the end of its message the model only makes things up; a
@@ -100,7 +113,7 @@ impl TextCalls {
     // assistant, and nothing was called before.
     if let Some((role, text)) = self.tail.take()
       && role == "assistant"
-      && !native_calls
+      && native.is_empty()
       && self.made == 0
     {
       let mut again = Pythonic::new(self.names());
@@ -112,6 +125,28 @@ impl TextCalls {
       self.held(held, &mut out);
     }
     out
+  }
+
+  /// True when the call `name(args)` written as text is one of the calls
+  /// the server made (their arguments compared in the tool's format).
+  fn repeats(&self, name: &str, args: &Value, native: &[ToolCall]) -> bool {
+    let schema = self
+      .tools
+      .iter()
+      .find(|(n, _)| n == name)
+      .map(|(_, s)| s.clone())
+      .unwrap_or(Value::Null);
+    let fixed = |v: &Value| {
+      let mut v = v.clone();
+      crate::arguments::repair(&mut v, &schema);
+      v
+    };
+    let ours = fixed(args);
+    native.iter().any(|c| {
+      c.name == name
+        && serde_json::from_str::<Value>(&c.arguments)
+          .is_ok_and(|theirs| fixed(&theirs) == ours)
+    })
   }
 
   /// The end of what [`Pythonic`] held back: calls or text.

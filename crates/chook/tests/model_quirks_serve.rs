@@ -231,6 +231,43 @@ fn llama_made_up_tool_results_are_not_shown() {
   assert!(call["content"].is_null() || call["content"] == "", "{call}");
 }
 
+/// Llama 4 Maverick through Vertex AI (seen with and without LiteLLM):
+/// the call written as text, then a made-up next message whose call the
+/// server made real. Both run, the text's first, and the text is not
+/// shown.
+#[test]
+fn llama_text_call_runs_besides_the_call_the_server_made() {
+  let (home, project) = world();
+  let (url, seen) = provider(|req| {
+    if common::answered(req) {
+      return text("Done.");
+    }
+    let mut d = pieces(
+      "(read_file(path=\"a.txt\"))<|header_start|>assistant\
+       <|header_end|>\n\n",
+      7,
+    );
+    d.extend(tool_call("c1", "search", json!({"pattern": "alpha"})));
+    d
+  });
+  let mut server = Server::start(home.path(), &project, &url, &["--yes"]);
+  server.ok("model/set", json!({"model": "llama"}));
+  let events = server.turn(json!({"text": "look at a.txt"}));
+  assert_eq!(shown_text(&events), "Done.");
+  let reqs = seen.lock().unwrap().clone();
+  let calls = &assistants(&reqs[1])[0]["tool_calls"];
+  let names: Vec<&str> = calls
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|c| c["function"]["name"].as_str().unwrap())
+    .collect();
+  assert_eq!(names, ["read_file", "search"], "{reqs:#?}");
+  let results = tool_results(&reqs[1]);
+  assert!(results[0].contains("alpha 1.4.2"), "{results:?}");
+  assert!(results[1].contains("a.txt"), "{results:?}");
+}
+
 #[test]
 fn a_text_call_with_wrong_arguments_is_explained_to_the_model() {
   let (home, project) = world();

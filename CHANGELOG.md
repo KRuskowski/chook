@@ -6,6 +6,7 @@
 - When a call is really wrong, for example a missing or misspelled detail, chook does not guess. The assistant gets a clear message with the exact details the tool expects and a small example, so it can correct itself on the next try instead of giving up.
 - The assistant can now address a helper by the names it naturally uses: the words it gave when starting the helper, the helper's name in any upper or lower case, or the start of the name. If no helper fits, it gets the list of helpers instead of a bare "there is no workspace named ...".
 - Llama 4 sometimes writes its actions in brackets, like `(update_tasks(...))`. chook now recognizes these and carries them out instead of showing them as text.
+- Llama 4 sometimes writes one action as text and the service it runs on turns its next actions into proper ones. chook now carries out both, in order, instead of showing the first as text and skipping it; an action that appears twice runs once.
 
 ## 0.2.1 — 2026-12-01
 
