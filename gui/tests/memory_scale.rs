@@ -150,10 +150,12 @@ fn a_frame_of_the_memory_view_stays_cheap_with_thousands_of_notes() {
   let small = slowest_frame(20);
   let large = slowest_frame(10_000);
   eprintln!("memory view frame: 20 notes {small:?}, 10,000 notes {large:?}");
-  // Debug builds on a busy machine: generous, but far below what drawing
-  // every note costs.
+  // Debug builds on busy CI runners: compare with the 20-note frame of
+  // the same run instead of a fixed time. Drawing every note took
+  // 41.8 s here; a view that draws only what is on screen stays within a
+  // few 20-note frames.
   assert!(
-    large < Duration::from_millis(60),
+    large < small * 4 + Duration::from_millis(40),
     "a frame with 10,000 notes took {large:?} (20 notes: {small:?})"
   );
 }

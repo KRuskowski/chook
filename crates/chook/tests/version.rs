@@ -104,5 +104,11 @@ fn version_json_reports_a_newer_release_the_cache_knows() {
       .unwrap()
       .starts_with("2026-11-30T08:00:00")
   );
-  assert_eq!(r.data_dir.as_deref(), Some(data.to_str().unwrap()));
+  // The same folder, whatever spelling (Windows reports the long form of
+  // an 8.3 temp path).
+  let reported = std::path::PathBuf::from(r.data_dir.as_deref().unwrap());
+  assert_eq!(
+    reported.canonicalize().unwrap(),
+    data.canonicalize().unwrap()
+  );
 }
