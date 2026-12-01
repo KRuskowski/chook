@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-01
+
+A small release right after 0.2.0: `yolo` mode now really works without questions.
 
 - In `yolo` mode chook now really stops asking. Before, a few questions came anyway, whatever the mode: when a helper's work was merged (also with the desktop app's Merge button), whether to run a command again with the internet after it failed without it, and "keep going?" after 200 rounds of work on one question. In `yolo` mode these now go ahead on their own, and a short line in the conversation says what happened: a merge shows what was merged, a command that needed the internet runs again with it (never beyond what a project's own settings allow, and without changing your settings), and the work simply goes on. The other modes ask as before.
 - `yolo` still has a safety net for the cost: after five times the round limit (1000 rounds by default) it asks once whether to go on, a cost limit per question that you set (`max_turn_cost`) still asks, and when the assistant keeps repeating the same steps after being told so, chook stops it and lets it sum up instead of asking. Rules of your own that say "ask" are asked in `yolo` mode too.
