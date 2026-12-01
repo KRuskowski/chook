@@ -4,6 +4,8 @@
 
 An AI assistant that works on your files: it reads and changes your project, runs your builds and tests, and hands bigger jobs to a team of helper agents. In the terminal or in a desktop app, with any OpenAI-compatible API and with Claude, locked into your project folder by the operating system.
 
+<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui: the start screen, a project opened, a fix with its task list, a change approved on a card and the tests running in a command card, the model picker searched for Llama, the sandbox popover, and the larger editor with Markdown in colour" width="840"></p>
+
 <p align="center"><img src="docs/assets/demo.gif" alt="chook in the terminal, full screen: a question typed with the slash menu open, an answer that reads files and runs the tests, the task list ticking off its steps, a helper agent at work in the Agents tab, and the side pane with helpers, tasks and memory next to the conversation" width="840"></p>
 
 ## Install
@@ -36,8 +38,6 @@ In the chat, type `/` for the list of commands, Shift+Tab to switch the mode, an
 **The terminal app** takes the whole window: tabs for the chat, the helper agents, the memory, the workspaces, the task list, the team board and the changed files; a scrollback with search; a side pane that keeps helpers, tasks and memory in view. Everything works with the keyboard alone (Alt+1…7, `j`/`k`, single-letter actions) and with the mouse. `chook --inline` keeps the chat below your shell's output instead. See [docs/tui.md](docs/tui.md).
 
 **The desktop app** (`chook-gui`) shows the same sessions in a window: several projects in tabs, helpers in a sidebar, changes approved on cards in the conversation, a Settings screen, editors in Fira Code, zoom, and a memory view. It talks to chook in the background, so chook keeps all of its protection. See [gui/README.md](gui/README.md).
-
-<p align="center"><img src="docs/assets/gui-demo.gif" alt="chook-gui: the start screen, a project opened, a fix with its task list, a change approved on a card and the tests running in a command card, the model picker searched for Llama, the sandbox popover, and the larger editor with Markdown in colour" width="840"></p>
 
 ## What it does
 
