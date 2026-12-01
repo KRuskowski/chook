@@ -110,8 +110,12 @@ check() {
   version="$(crate_version)"
   local got
   got="$(APPIMAGE_EXTRACT_AND_RUN=1 "${out}" --version)"
-  [[ "${got}" == "chook ${version}" ]] \
-    || die "${out} --version said '${got}'"
+  # Built from a git checkout, chook names its commit after the version:
+  # `chook 0.2.3 (abc1234)`.
+  case "${got}" in
+    "chook ${version}" | "chook ${version} ("*")") ;;
+    *) die "${out} --version said '${got}'" ;;
+  esac
   got="$(APPIMAGE_EXTRACT_AND_RUN=1 "${out}" --gui --version)"
   [[ "${got}" == "chook-gui ${version}" ]] \
     || die "${out} --gui --version said '${got}'"

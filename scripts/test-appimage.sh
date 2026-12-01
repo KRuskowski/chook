@@ -40,7 +40,13 @@ cat /tmp/out >&2
 grep -qi "fuse" /tmp/out
 echo "without FUSE: the runtime says so"
 export APPIMAGE_EXTRACT_AND_RUN=1
-test "$("${app}" --version)" = "chook ${version}"
+# Built from a git checkout, chook names its commit after the version:
+# chook 0.2.3 (abc1234).
+said="$("${app}" --version)"
+case "${said}" in
+  "chook ${version}" | "chook ${version} ("*")") ;;
+  *) echo "--version said: ${said}" >&2; exit 1 ;;
+esac
 test "$("${app}" __update-selftest)" = "chook ${version}"
 CHOOK_UPDATE_FEED=http://127.0.0.1:9 CHOOK_DATA_DIR=/tmp/data \
   "${app}" update --check > /tmp/check 2>&1 || true

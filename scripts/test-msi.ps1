@@ -168,7 +168,10 @@ function Test-Installed([string] $Version, [string] $Expected) {
   if ($run.Exe.TrimEnd('\') -ne (Join-Path $Dir 'chook.exe')) {
     Fail "a new shell finds $($run.Exe)"
   }
-  if ($Expected -and $run.Output.Trim() -ne "chook $Expected") {
+  # Built from a git checkout, chook names its commit after the version:
+  # chook 0.2.3 (abc1234).
+  $want = '^chook ' + [regex]::Escape($Expected) + '( \([0-9a-f]+\))?$'
+  if ($Expected -and $run.Output.Trim() -notmatch $want) {
     Fail "chook --version printed '$($run.Output.Trim())'"
   }
   Pass "new shell: chook --version -> $($run.Output.Trim())"
