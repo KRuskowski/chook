@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-01
+
+Stop now stops the helpers too, the desktop app gets a real editor and a memory view built for thousands of notes, scrollbars can be dragged, and Llama models work with the task list and helpers.
 
 - **Stop now stops everything that works for you.** Pressing Stop (the Stop button or Esc in the desktop app, Esc or Ctrl+C in the terminal) used to stop only the main assistant: helpers kept working in their own copies of the project, and the assistant could even send them on again. Now Stop ends the assistant's answer and stops all of its helpers at once, including ones still waiting for their turn. A line says what was stopped, for example "stopped: main agent + 3 helpers (api, docs, ui)".
 - Nothing is lost: what each helper changed until then stays in its copy of the project, where you can look at it, merge it, or let the helper go on later. A helper in the middle of a long-running command has that command stopped as well. Helpers that had not started yet never start, and nothing starts again by itself until you send your next message.
