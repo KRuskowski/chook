@@ -419,27 +419,80 @@ impl Helpers {
   }
 
   /// The workspace a name of the user's stands for, for workspaces of any
-  /// session: a short name of this session, a short name one workspace
-  /// of the project has (from an earlier session), else the name itself.
+  /// session: a name [`Helpers::find`] knows, else the name itself.
   pub fn resolve_any(&self, name: &str) -> String {
+    self.find(name).unwrap_or_else(|_| self.resolve(name))
+  }
+
+  /// The workspace a helper's name stands for, among the project's
+  /// workspaces of any session: a short name or an earlier name of this
+  /// session, a workspace name, a short name one workspace has, the
+  /// workspace name without the project in front (`update-docs` for
+  /// `calc-update-docs`, the `name` given to spawn_agent), the same
+  /// ignoring case, or the unique start of one of these. Nothing else is
+  /// guessed: an error lists the helpers' names.
+  pub fn find(&self, name: &str) -> Result<String> {
+    let name = name.trim().trim_matches(['`', '"', '\'']).trim();
     let resolved = self.resolve(name);
-    if resolved != name.trim() {
-      return resolved;
+    if resolved != name {
+      return Ok(resolved);
     }
-    let Ok(all) = self.list(None) else {
-      return resolved;
+    let all = self.list(None)?;
+    if let Some(i) = all.iter().find(|i| i.meta.name == name) {
+      return Ok(i.meta.name.clone());
+    }
+    let started = self.session_names();
+    match match_name(name, &all, &started) {
+      Ok(workspace) => Ok(workspace),
+      Err(matching) => bail!("{}", self.not_found(name, &all, &matching)),
+    }
+  }
+
+  /// "There is no helper named `docs`. The helpers are: ..."
+  fn not_found(&self, name: &str, all: &[Info], matching: &[String]) -> String {
+    let shown = |i: &Info| {
+      let short = self.display_name(&i.meta.name);
+      let short = match &i.meta.short_name {
+        Some(s) if short == i.meta.name => s.clone(),
+        _ => short,
+      };
+      if short == i.meta.name {
+        format!("`{}` ({})", i.meta.name, i.meta.state.name())
+      } else {
+        format!(
+          "`{short}` (workspace `{}`, {})",
+          i.meta.name,
+          i.meta.state.name()
+        )
+      }
     };
-    if all.iter().any(|i| i.meta.name == resolved) {
-      return resolved;
+    if !matching.is_empty() {
+      let list: Vec<String> = all
+        .iter()
+        .filter(|i| matching.contains(&i.meta.name))
+        .map(shown)
+        .collect();
+      return format!(
+        "`{name}` fits several helpers: {}; give one of these names",
+        list.join(", ")
+      );
     }
-    let matching: Vec<&Info> = all
-      .iter()
-      .filter(|i| i.meta.short_name.as_deref() == Some(resolved.as_str()))
-      .collect();
-    match matching.as_slice() {
-      [one] => one.meta.name.clone(),
-      _ => resolved,
+    // Merged and dropped ones last; at most a screenful.
+    let mut list: Vec<&Info> = all.iter().collect();
+    list.sort_by_key(|i| !i.meta.state.active());
+    let names: Vec<String> =
+      list.iter().take(STATUS_LIMIT).map(|i| shown(i)).collect();
+    if names.is_empty() {
+      return format!(
+        "there is no helper named `{name}`: this project has no helpers \
+         (spawn_agent starts one)"
+      );
     }
+    format!(
+      "there is no helper named `{name}`. The helpers are: {}. Use one of \
+       these names (a short name or the workspace name)",
+      names.join(", ")
+    )
   }
 
   fn start_poller(&self) {
@@ -826,24 +879,28 @@ impl Helpers {
         }
         None => Err(anyhow!("spawn_agent needs a task")),
       },
-      "agent_status" => {
-        let name = text("name").map(|n| self.resolve(&n));
-        self.describe_status(name.as_deref())
-      }
+      "agent_status" => match text("name").map(|n| self.find(&n)) {
+        Some(Err(e)) => Err(e),
+        name => self.describe_status(name.and_then(Result::ok).as_deref()),
+      },
       "wait_agents" => {
         let names = args["names"].as_array().map(|a| {
           a.iter()
-            .filter_map(|v| v.as_str().map(|n| self.resolve(n)))
-            .collect::<Vec<_>>()
+            .filter_map(Value::as_str)
+            .map(|n| self.find(n))
+            .collect::<Result<Vec<_>>>()
         });
         let timeout = args["timeout_s"]
           .as_f64()
           .filter(|t| *t > 0.0)
           .map(Duration::from_secs_f64);
-        self.wait(names, timeout)
+        match names.transpose() {
+          Ok(names) => self.wait(names, timeout),
+          Err(e) => Err(e),
+        }
       }
       "agent_diff" => match text("name") {
-        Some(name) => self.describe_diff(&self.resolve(&name)),
+        Some(name) => self.find(&name).and_then(|w| self.describe_diff(&w)),
         None => Err(anyhow!("agent_diff needs a name")),
       },
       "message_agent" => match (text("name"), text("text")) {
@@ -901,7 +958,7 @@ impl Helpers {
     let session = self.session.lock().expect("session").clone();
     let created = self.call(&Request::CreateWorkspace {
       task: task.to_string(),
-      name_hint: hint,
+      name_hint: hint.clone(),
       short_name: short_name.clone(),
       repos: repos.clone(),
       session,
@@ -922,6 +979,21 @@ impl Helpers {
         .lock()
         .expect("short names")
         .insert(s.clone(), workspace.clone());
+    }
+    // The model may call the helper by the `name` it gave (Llama does).
+    if let Some(h) = hint.map(|h| h.trim().to_string())
+      && !h.is_empty()
+      && h != workspace
+      && short_name.as_deref() != Some(h.as_str())
+    {
+      let taken = {
+        let names = self.shared.short_names.lock().expect("short names");
+        names.contains_key(&h)
+      };
+      if !taken {
+        let mut aliases = self.shared.aliases.lock().expect("aliases");
+        aliases.insert(h, workspace.clone());
+      }
     }
     let started = self.call(&Request::StartAgent {
       workspace: workspace.clone(),
@@ -1003,7 +1075,7 @@ impl Helpers {
     text: &str,
     escalate: bool,
   ) -> Result<String> {
-    let workspace = self.resolve_any(name);
+    let workspace = self.find(name)?;
     workspace::validate_name(&workspace)?;
     let team = &self.shared.team;
     if let Some(q) = team.open_question(&workspace) {
@@ -1866,6 +1938,66 @@ fn status_line(
   )
 }
 
+/// The workspace `name` stands for among `all` (see [`Helpers::find`];
+/// `started`: this session's workspaces, which win a tie), or the
+/// workspaces it fits when it fits several (none: none).
+fn match_name(
+  name: &str,
+  all: &[Info],
+  started: &[String],
+) -> Result<String, Vec<String>> {
+  let lower = name.to_lowercase();
+  // Every name a workspace answers to.
+  let names = |i: &Info| -> Vec<String> {
+    let mut list = vec![i.meta.name.clone()];
+    if let Some(s) = &i.meta.short_name {
+      list.push(s.clone());
+    }
+    let project = workspace::project_name(&i.meta.root);
+    if let Some(rest) = i.meta.name.strip_prefix(&format!("{project}-")) {
+      list.push(rest.to_string());
+    }
+    list
+  };
+  let pick = |found: Vec<&Info>| -> Option<Result<String, Vec<String>>> {
+    match found.as_slice() {
+      [] => None,
+      [one] => Some(Ok(one.meta.name.clone())),
+      many => {
+        let ours: Vec<&&Info> = many
+          .iter()
+          .filter(|i| started.contains(&i.meta.name))
+          .collect();
+        Some(match ours.as_slice() {
+          [one] => Ok(one.meta.name.clone()),
+          _ => Err(many.iter().map(|i| i.meta.name.clone()).collect()),
+        })
+      }
+    }
+  };
+  let exact: Vec<&Info> = all
+    .iter()
+    .filter(|i| names(i).iter().any(|n| n.to_lowercase() == lower))
+    .collect();
+  if let Some(found) = pick(exact) {
+    return found;
+  }
+  // A start of a name: at least three characters, so that `a` does not
+  // pick a helper.
+  if lower.chars().count() < 3 {
+    return Err(Vec::new());
+  }
+  let start: Vec<&Info> = all
+    .iter()
+    .filter(|i| {
+      names(i)
+        .iter()
+        .any(|n| n.to_lowercase().starts_with(&lower))
+    })
+    .collect();
+  pick(start).unwrap_or(Err(Vec::new()))
+}
+
 /// The tool definitions; with several repositories `spawn_agent` takes
 /// the ones to copy.
 pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
@@ -2563,5 +2695,79 @@ mod tests {
     );
     let about = def["function"]["description"].as_str().unwrap();
     assert!(about.contains("finished one that is not merged"), "{about}");
+  }
+
+  /// A workspace of the project `calc` for [`match_name`].
+  fn named(name: &str, short: Option<&str>) -> Info {
+    Info {
+      meta: workspace::Meta {
+        name: name.into(),
+        task: "t".into(),
+        model: None,
+        state: State::Done,
+        root: std::path::PathBuf::from("/src/calc"),
+        repo: "calc".into(),
+        branch: name.into(),
+        base_commit: "abcd".into(),
+        base_branch: None,
+        created: chrono::Local::now(),
+        started: None,
+        finished: None,
+        summary: None,
+        error: None,
+        files_changed: None,
+        lock: None,
+        short_name: short.map(str::to_string),
+        repos: Vec::new(),
+        session: None,
+        updated: None,
+        last_task: None,
+        adopted: false,
+      },
+      elapsed_secs: None,
+      path: std::path::PathBuf::from("/w"),
+      log: std::path::PathBuf::from("/w/log"),
+    }
+  }
+
+  #[test]
+  fn helpers_are_found_by_the_names_a_model_uses() {
+    let all = vec![
+      named("calc-update-api-docs", Some("docs-helper")),
+      named("calc-fix-parser", None),
+      named("calc-fix-lexer", None),
+    ];
+    let found = |n: &str| match_name(n, &all, &[]);
+    let docs = Ok("calc-update-api-docs".to_string());
+    // The workspace without the project, its short name, any case, and
+    // the unique start of these.
+    for n in [
+      "update-api-docs",
+      "docs-helper",
+      "Docs-Helper",
+      "update",
+      "docs",
+    ] {
+      assert_eq!(found(n), docs, "{n}");
+    }
+    assert_eq!(found("calc-fix-p"), Ok("calc-fix-parser".to_string()));
+    // Never guessed: a start that fits several, too short a start, a
+    // word from the middle.
+    assert_eq!(
+      found("fix"),
+      Err(vec![
+        "calc-fix-parser".to_string(),
+        "calc-fix-lexer".to_string()
+      ])
+    );
+    assert_eq!(found("up"), Err(Vec::new()));
+    assert_eq!(found("api"), Err(Vec::new()));
+    assert_eq!(found("readme"), Err(Vec::new()));
+    // This session's helper wins a tie.
+    let ours = vec!["calc-fix-lexer".to_string()];
+    assert_eq!(
+      match_name("fix", &all, &ours),
+      Ok("calc-fix-lexer".to_string())
+    );
   }
 }
