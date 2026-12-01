@@ -4,14 +4,15 @@
 //! the editors (Instructions, Ctrl+G), whose code blocks syntect colours
 //! line by line in their language.
 
+use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gloomy_core::markdown::CodeHighlighter;
 use gloomy_core::rich_text::{TextSpan, TextStyle};
 use gloomy_core::text_highlight::{
-  FenceHighlighter, MarkdownHighlighter, MarkdownSyntaxColors, SpanStyle,
-  StyledRange, TextHighlighter,
+  FenceHighlighter, LineHighlighter, MarkdownHighlighter, MarkdownSyntaxColors,
+  SpanStyle, StyledRange, TextHighlighter,
 };
 use gloomy_core::theme::srgb_to_linear;
 use gloomy_core::widget::Color;
@@ -21,7 +22,7 @@ use syntect::highlighting::{
   FontStyle, HighlightState, Highlighter as Styler, RangedHighlightIterator,
   Theme, ThemeSet,
 };
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 /// The terminal's theme, compiled in.
 const THEME: &str = include_str!("../../themes/psychotropic.tmTheme");
@@ -214,32 +215,8 @@ impl FenceHighlighter for SyntectFences {
       }
       FenceState::Syntax(p, h) => (p, h),
     };
-    // syntect's grammars expect each line with its newline.
-    let with_newline = format!("{line}\n");
-    let Ok(ops) = parse.parse_line(&with_newline, syntaxes()) else {
-      return;
-    };
     let styler = Styler::new(theme());
-    let ranges =
-      RangedHighlightIterator::new(highlight, &ops, &with_newline, &styler);
-    for (style, _, range) in ranges {
-      let end = range.end.min(line.len());
-      if end <= range.start {
-        continue;
-      }
-      let f = style.font_style;
-      out.push(StyledRange {
-        start: range.start,
-        end,
-        style: SpanStyle {
-          color: color(style.foreground),
-          bold: f.contains(FontStyle::BOLD),
-          italic: f.contains(FontStyle::ITALIC),
-          underline: f.contains(FontStyle::UNDERLINE),
-          strikethrough: false,
-        },
-      });
-    }
+    syntect_line(line, parse, highlight, &styler, out);
   }
 }
 
@@ -268,6 +245,172 @@ pub fn markdown_editor(theme_name: &str) -> TextHighlighter {
   };
   cell
     .get_or_init(|| make(MarkdownSyntaxColors::from_theme(&theme)))
+    .clone()
+}
+
+/// Files with more lines than this are coloured only around the lines
+/// on show (see [`file_editor`]), so opening and typing stay quick.
+pub const WINDOW_FROM: usize = 4000;
+
+/// What syntect knows the file at `path` by: its extension, else its
+/// name (`Makefile`).
+fn file_syntax(path: &str) -> Option<&'static SyntaxReference> {
+  let set = syntaxes();
+  let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+  let ext = name.rsplit_once('.').map(|(_, e)| e);
+  ext
+    .and_then(|e| set.find_syntax_by_extension(e))
+    .or_else(|| set.find_syntax_by_extension(name))
+    .filter(|s| s.name != "Plain Text")
+}
+
+/// The file at `path` is Markdown.
+pub fn is_markdown(path: &str) -> bool {
+  let lower = path.to_ascii_lowercase();
+  [".md", ".markdown", ".mdx", ".mkd"]
+    .iter()
+    .any(|e| lower.ends_with(e))
+}
+
+/// The name of the file's language for the status bar: `Rust`,
+/// `Markdown`, `Plain Text`.
+pub fn language_name(path: &str) -> String {
+  if is_markdown(path) {
+    return "Markdown".into();
+  }
+  file_syntax(path).map_or_else(|| "Plain Text".into(), |s| s.name.clone())
+}
+
+/// A whole file coloured by syntect in its language, line by line.
+/// With a `window` (first and last line, from 0), only those lines
+/// are coloured, starting afresh at the first: the rest is plain text.
+struct SyntectFile {
+  syntax: &'static SyntaxReference,
+  styler: Styler<'static>,
+  window: Option<(usize, usize)>,
+}
+
+/// Where syntect is between two lines of a file; `line` counts lines
+/// only for a window (else every state would differ, and an edit would
+/// colour everything after it again).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileState {
+  line: usize,
+  inner: Option<(ParseState, HighlightState)>,
+}
+
+impl SyntectFile {
+  fn fresh(&self) -> (ParseState, HighlightState) {
+    let highlight = HighlightState::new(&self.styler, ScopeStack::new());
+    (ParseState::new(self.syntax), highlight)
+  }
+}
+
+/// Colours `line` with syntect, moving `parse` and `highlight` past it.
+fn syntect_line(
+  line: &str,
+  parse: &mut ParseState,
+  highlight: &mut HighlightState,
+  styler: &Styler,
+  out: &mut Vec<StyledRange>,
+) {
+  // syntect's grammars expect each line with its newline.
+  let with_newline = format!("{line}\n");
+  let Ok(ops) = parse.parse_line(&with_newline, syntaxes()) else {
+    return;
+  };
+  let ranges =
+    RangedHighlightIterator::new(highlight, &ops, &with_newline, styler);
+  for (style, _, range) in ranges {
+    let end = range.end.min(line.len());
+    if end <= range.start {
+      continue;
+    }
+    let f = style.font_style;
+    out.push(StyledRange {
+      start: range.start,
+      end,
+      style: SpanStyle {
+        color: color(style.foreground),
+        bold: f.contains(FontStyle::BOLD),
+        italic: f.contains(FontStyle::ITALIC),
+        underline: f.contains(FontStyle::UNDERLINE),
+        strikethrough: false,
+      },
+    });
+  }
+}
+
+impl LineHighlighter for SyntectFile {
+  type State = FileState;
+
+  fn start(&self) -> FileState {
+    let inner = match self.window {
+      Some((first, _)) if first > 0 => None,
+      _ => Some(self.fresh()),
+    };
+    FileState { line: 0, inner }
+  }
+
+  fn highlight_line(
+    &self,
+    line: &str,
+    state: &mut FileState,
+    out: &mut Vec<StyledRange>,
+  ) {
+    if let Some((first, last)) = self.window {
+      let n = state.line;
+      state.line += 1;
+      if n == first {
+        state.inner = Some(self.fresh());
+      }
+      if n < first || n > last {
+        state.inner = None;
+        return;
+      }
+    }
+    if let Some((parse, highlight)) = &mut state.inner {
+      syntect_line(line, parse, highlight, &self.styler, out);
+    }
+  }
+}
+
+/// The colours of the file at `path` in the editor: Markdown's for a
+/// Markdown file (in theme `theme_name`), else syntect's for its
+/// language, none for a language syntect does not know. `window` (the
+/// first and last line to colour) for a large file. Made once per
+/// language and window: text areas keep their colours while the
+/// highlighter stays the same.
+pub fn file_editor(
+  path: &str,
+  theme_name: &str,
+  window: Option<(usize, usize)>,
+) -> TextHighlighter {
+  if is_markdown(path) {
+    return markdown_editor(theme_name);
+  }
+  let Some(syntax) = file_syntax(path) else {
+    return TextHighlighter::none();
+  };
+  type Key = (String, Option<(usize, usize)>);
+  static MADE: OnceLock<Mutex<HashMap<Key, TextHighlighter>>> = OnceLock::new();
+  let mut made = MADE
+    .get_or_init(Default::default)
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  // Windows come and go while scrolling a large file.
+  if made.len() > 64 {
+    made.retain(|(_, w), _| w.is_none());
+  }
+  made
+    .entry((syntax.name.clone(), window))
+    .or_insert_with(|| {
+      TextHighlighter::new(SyntectFile {
+        syntax,
+        styler: Styler::new(theme()),
+        window,
+      })
+    })
     .clone()
 }
 

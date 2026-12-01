@@ -266,15 +266,16 @@ fn the_code_size_reaches_the_editors_and_code_in_answers() {
   let style = bodies.first().expect("the answer");
   assert_eq!(style.font_size, 16.0);
   assert!((style.font_size * style.code_scale - 18.0).abs() < 0.01);
-  // Ctrl+G: the editor, 14.5 at the default size, follows it.
+  // Ctrl+G: the editor, 14 at the default size, follows it.
   app.input(&ctrl('g', false), &mut clip);
   app.frame(size(), 0.0);
+  let key = app.editor.as_ref().unwrap().tabs[0].key;
   let Widget::TextArea { font_size, .. } =
-    widget(&app, crate::view::editor::EDITOR_ID)
+    widget(&app, &crate::view::editor::field_id(key))
   else {
     unreachable!()
   };
-  assert_eq!(font_size, 18.5);
+  assert_eq!(font_size, 18.0);
 }
 
 #[test]

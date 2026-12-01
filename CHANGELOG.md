@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- The desktop app has a real editor now, like a code editor's, instead of a box over the window. It opens beside the conversation (or in its place, with one click or Ctrl+Shift+E) and has a tab for each open document: the message you are writing (Ctrl+G), your instruction files (CHOOK.md), memory notes, and now any file of your project. A dot on a tab shows unsaved changes, the path of the file is shown above the text, and a bar at the bottom shows the line and column, the selection, the indentation, the line endings, the language and whether long lines wrap.
+- Project files open from the conversation (a file named on a line like "read src/calc.rs" is a link, and a change's card has "Open in the editor") or by typing a path in the folders popover. Saving (Ctrl+S) goes through chook the same way its own changes do: your permission rules are respected (a file a rule keeps closed does not open, one a rule keeps from being changed opens read-only and tells you why), and every save can be undone with "Undo changes" or /rewind. If the file was changed elsewhere in the meantime, nothing is overwritten: you choose to reload it or to overwrite it.
+- Find and replace (Ctrl+F, Ctrl+H) with match case, whole words and regular expressions; every match is marked and counted. Ctrl+L goes to a line. The bracket that matches the one at the cursor is framed. Code is coloured in its language, Markdown can show its preview right beside the text, and each tab keeps its own undo history.
+- Large files stay quick: a file of 10 000 lines opens in a fraction of a second and typing in it stays immediate.
+- The message editor (Ctrl+G) works as before: Ctrl+Enter sends the message and brings the conversation back, Ctrl+S puts the text back into the message field, Esc keeps it for later.
+- For programs that talk to chook: two new requests, `files/read` and `files/write`, open and save a project file for the user (see docs/protocol.md).
+
 ## 0.2.1 — 2026-12-01
 
 A small release right after 0.2.0: `yolo` mode now really works without questions.

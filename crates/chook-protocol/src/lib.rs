@@ -345,6 +345,12 @@ pub mod method {
   /// through the project and proposes a `CHOOK.md` (or improvements to
   /// the one there), shown for approval (`/init`).
   pub const INSTRUCTIONS_INIT: &str = "instructions/init";
+  /// [`crate::FileParams`] → [`crate::FileText`]: a project file's text
+  /// and revision, for the user's editor.
+  pub const FILES_READ: &str = "files/read";
+  /// [`crate::FileWriteParams`] → [`crate::FileWritten`]: saves a project
+  /// file as the user, unless it changed since its revision.
+  pub const FILES_WRITE: &str = "files/write";
   /// No params → [`crate::DocumentList`]: the indexed documents the
   /// session can search (this conversation's, the project's, global).
   pub const DOCUMENTS_LIST: &str = "documents/list";
@@ -413,7 +419,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 72] = [
+  pub const ALL: [&str; 74] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -468,6 +474,8 @@ pub mod method {
     INSTRUCTIONS_READ,
     INSTRUCTIONS_WRITE,
     INSTRUCTIONS_INIT,
+    FILES_READ,
+    FILES_WRITE,
     DOCUMENTS_LIST,
     DOCUMENTS_KEEP,
     DOCUMENTS_FORGET,
@@ -4493,6 +4501,77 @@ pub struct InstructionsWritten {
   pub note: Option<String>,
 }
 
+// Files the user opens and saves in a client's editor.
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FileParams {
+  /// The file, as the model's file tools take it: relative to the
+  /// project (`src/main.rs`), or absolute in an extra folder.
+  pub path: String,
+}
+
+/// A file's text, for the user's editor (`files/read`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FileText {
+  /// The file as shown: relative to the project, or absolute in an
+  /// extra folder. What `files/write` takes.
+  pub path: String,
+  /// The text, with LF line endings.
+  pub text: String,
+  /// What `files/write` must be given to save over this text.
+  pub revision: String,
+  /// Its size in bytes on disk.
+  pub size: u64,
+  /// The file ends its lines with CRLF; a save keeps them so.
+  #[serde(default)]
+  pub crlf: bool,
+  /// It can be saved through `files/write`.
+  pub editable: bool,
+  /// Why not, when it cannot: a read-only folder, a permission rule, a
+  /// session that only reads.
+  #[serde(default)]
+  pub not_editable: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FileWriteParams {
+  /// A [`FileText::path`].
+  pub path: String,
+  /// The new text: UTF-8, at most 8 MiB.
+  pub text: String,
+  /// The revision the text was based on (from `files/read`, or from a
+  /// conflict's answer to overwrite the change made elsewhere).
+  pub revision: String,
+}
+
+/// What `files/write` did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct FileWritten {
+  /// Saved. False: the file changed elsewhere since `revision`; nothing
+  /// was written, and `current` holds the file as it is now.
+  pub saved: bool,
+  pub path: String,
+  /// The file's revision now: for the next write, or to overwrite the
+  /// change made elsewhere.
+  pub revision: String,
+  /// After a conflict: the text the file has now.
+  #[serde(default)]
+  pub current: Option<String>,
+  /// The question (its index in the conversation's messages, as in
+  /// `session/checkpoints`) whose checkpoint keeps what the file was
+  /// before: rewinding it puts the file back. None when no checkpoint
+  /// keeps it.
+  #[serde(default)]
+  pub checkpoint: Option<u64>,
+  /// What to tell the user.
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
 // The user's settings, outside a session: `chook config show --json`.
 
 /// What `chook config show --json` prints: the user's config file, the
@@ -4684,6 +4763,10 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
       one::<InstructionsWriteParams>(),
     ),
     ("instructions-written.json", one::<InstructionsWritten>()),
+    ("file-params.json", one::<FileParams>()),
+    ("file-text.json", one::<FileText>()),
+    ("file-write-params.json", one::<FileWriteParams>()),
+    ("file-written.json", one::<FileWritten>()),
     ("document-list.json", one::<DocumentList>()),
     ("document-params.json", one::<DocumentParams>()),
     ("document-keep-params.json", one::<DocumentKeepParams>()),

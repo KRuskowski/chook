@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A file's text, for the user's editor (`files/read`).",
+  "properties": {
+    "crlf": {
+      "default": false,
+      "description": "The file ends its lines with CRLF; a save keeps them so.",
+      "type": "boolean"
+    },
+    "editable": {
+      "description": "It can be saved through `files/write`.",
+      "type": "boolean"
+    },
+    "not_editable": {
+      "default": null,
+      "description": "Why not, when it cannot: a read-only folder, a permission rule, a\nsession that only reads.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "description": "The file as shown: relative to the project, or absolute in an\nextra folder. What `files/write` takes.",
+      "type": "string"
+    },
+    "revision": {
+      "description": "What `files/write` must be given to save over this text.",
+      "type": "string"
+    },
+    "size": {
+      "description": "Its size in bytes on disk.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "text": {
+      "description": "The text, with LF line endings.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "text",
+    "revision",
+    "size",
+    "editable"
+  ],
+  "title": "FileText",
+  "type": "object"
+}

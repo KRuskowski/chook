@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "path": {
+      "description": "The file, as the model's file tools take it: relative to the\nproject (`src/main.rs`), or absolute in an extra folder.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "title": "FileParams",
+  "type": "object"
+}

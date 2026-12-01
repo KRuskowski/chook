@@ -12,6 +12,8 @@
 //! - [`app`]: widget trees, input routing and actions on top of the
 //!   model, still without a window.
 //! - [`view`], [`ui`], [`highlight`]: the gloomy widgets.
+//! - [`editing`]: what the editor works out from a text (search,
+//!   lines, brackets).
 //! - [`motion`]: the chick, the shimmer and the animations' timings.
 //! - [`sizes`]: the window's zoom and the sizes of code and text.
 //! - [`rpc`]: the child process and its reader threads.
@@ -23,6 +25,7 @@
 
 pub mod app;
 pub mod attach;
+pub mod editing;
 pub mod glue;
 pub mod highlight;
 pub mod hub;

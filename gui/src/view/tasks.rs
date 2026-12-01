@@ -68,7 +68,8 @@ pub fn card(app: &App) -> Option<Widget> {
   } else {
     0.0
   };
-  let width = (app.size.x - side - 28.0).max(240.0);
+  let width =
+    (app.size.x - side - super::editor_side_width(app) - 28.0).max(240.0);
   let open = !app.tasks_collapsed;
   let shown = tasks.len().min(MAX_ROWS);
   let mut head = Rich::new()

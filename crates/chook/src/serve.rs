@@ -577,7 +577,9 @@ pub(crate) fn waits(engine: &Engine, name: &str, params: &Value) -> bool {
     | method::EFFORT_SET
     | method::HELPERS_ORCHESTRATE
     | method::HELPERS_MERGE
-    | method::WORKSPACES_MERGE => true,
+    | method::WORKSPACES_MERGE
+    | method::FILES_READ
+    | method::FILES_WRITE => true,
     method::SESSION_REWIND => flag("dry_run") != Some(true),
     // Applies at once during a turn, unless it is the new default too.
     method::MODE_SET => {
@@ -965,6 +967,13 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
             .map_err(failed)
         })
       })
+    }
+    // The file tools are the turn's while one runs: these wait for it.
+    method::FILES_READ => {
+      with_params!(p::FileParams, |p| later!(engine.files_read(p.path)))
+    }
+    method::FILES_WRITE => {
+      with_params!(p::FileWriteParams, |p| later!(engine.files_write(p)))
     }
     method::HOOKS_LIST => ready(value(engine.hooks_list())),
     method::CUSTOM_COMMANDS_LIST => ready(value(engine.custom_commands())),

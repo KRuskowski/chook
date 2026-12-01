@@ -1392,7 +1392,7 @@ pub(crate) fn read_for_change(target: &Resolved) -> Result<Vec<u8>, ToolError> {
 }
 
 /// More CRLF line ends than bare LF ones.
-fn uses_crlf(bytes: &[u8]) -> bool {
+pub(crate) fn uses_crlf(bytes: &[u8]) -> bool {
   let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
   let lf = bytes.iter().filter(|&&b| b == b'\n').count();
   crlf > 0 && crlf * 2 > lf

@@ -41,7 +41,7 @@ The engine runs a turn (and a compaction, a merge it waits on the user for, a mo
 
 **Changes that apply at once, also during a turn.** `turn/send` with text (it steers the turn, see [Sending during a turn](#sending-during-a-turn)), `turn/withdraw`, `turn/cancel`, `approval/answer`, `turn/continue`, `mode/set` without `default` (from the turn's next tool call on), `session/rename` (the status and the lists show the new name at once; it goes into the conversation and its file at the turn's next step), `session/delete` of another conversation, the `memory/*` changes, `helpers/send`, `helpers/cancel`, `helpers/drop`, `helpers/approve`, `helpers/rename`, `helpers/answer`, `board/promote`, `team/*`, `workspaces/drop`, `workspaces/rename`, `workspaces/prune`, `workspaces/resume`, `instructions/write`, `documents/keep`, `documents/forget`, `mcp/approve`, `mcp/enable`, `mcp/restart`, `mcp/prompt`, `commands/stop`, `hooks/approve`, `sandbox/set` when it needs no restart (from the next command on).
 
-**Changes that wait for the turn.** `session/new`, `session/resume`, `session/compact`, `session/rewind` (not a dry run), `model/set`, `effort/set`, `mode/set` with `default: true`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`. They queue and run after the turn, in the order they arrived; their answer comes then. When one arrives while a turn (or another long job) runs, the server first sends the event `request_waiting` `{id, method}` with the request's id, so a client can show "after this turn" instead of a spinner:
+**Changes that wait for the turn.** `session/new`, `session/resume`, `session/compact`, `session/rewind` (not a dry run), `model/set`, `effort/set`, `mode/set` with `default: true`, `helpers/orchestrate`, `helpers/merge`, `workspaces/merge`, `files/read`, `files/write` (the file tools are the turn's while it runs). They queue and run after the turn, in the order they arrived; their answer comes then. When one arrives while a turn (or another long job) runs, the server first sends the event `request_waiting` `{id, method}` with the request's id, so a client can show "after this turn" instead of a spinner:
 
 ```
 > {"jsonrpc":"2.0","id":12,"method":"effort/set","params":{"effort":"low"}}
@@ -120,6 +120,8 @@ Client to server. "Changed" is `{"notices": [{"kind": "note"|"warning"|"error"|"
 | `instructions/read` | `{file}` | `InstructionsText`: one file's text and revision |
 | `instructions/write` | `{file, text, revision}` | `InstructionsWritten`: saves the file, unless it changed since `revision` |
 | `instructions/init` | none | `{queued}`: a turn in which the model proposes the project's `CHOOK.md` (or improvements to it), always shown for approval (`/init`) |
+| `files/read` | `{path}` | `FileText`: a project file's text and revision, for the user's editor (see [Files](#files)) |
+| `files/write` | `{path, text, revision}` | `FileWritten`: saves the file as the user, unless it changed since `revision` |
 | `documents/list` | none | `DocumentList`: the indexed documents the session can search: the conversation's, the project's, global ones (see [Documents](#documents)) |
 | `documents/keep` | `{document, to?}` | `{document: DocumentInfo}`: keeps a document for `project` (the default) or `global`, or gives it back to the `conversation` |
 | `documents/forget` | `{document}` | `{document: DocumentInfo}`: deletes a document with its index (ask the user first); `document` is how it was |
@@ -386,6 +388,31 @@ The JSON Schemas are `instructions-list.json`, `instructions-file-params.json` (
 ```
 
 `instructions/init` (no params, result `{queued}` like `turn/send`) starts the turn of `/init` ([memory.md](memory.md#a-chookmd-written-by-the-model-init)): the model looks through the project and writes the project's `CHOOK.md`, or improves the `CHOOK.md` or `AGENTS.md` there. Its events are those of any turn; the change comes as an `approval_requested` in every mode, and nothing but that file can change in this turn. It fails like `turn/send` would (an `error` notice and a `turn_finished` with outcome `error`) in a session without file tools or in `chat` mode.
+
+## Files
+
+`files/read` and `files/write` are for an editor of the project's files (the desktop app's editor). They act as the user, through the sandbox of the model's file tools:
+
+- A `path` is what the file tools take: relative to the project (`src/main.rs`; with several folders, starting with the folder's name), or absolute in an extra folder of `[sandbox]`. It leads only where the tools' paths lead: no further than the project's folders, not through links out of them, never to chook's own files or to files that look like secrets (`.env`, keys).
+- The user's permission rules that **deny** apply: `read:<glob>` keeps a file from being read, `edit:<glob>` (`write:<glob>` for a new file) from being saved. Rules that ask and the mode's defaults do not: they are about the model, and a save is the user's own act. A session that only reads (`--read-only`) or a read-only folder cannot be saved to.
+- A file is read up to 8 MiB, as UTF-8 text (else an error). `text` has LF line endings; `crlf` says the file ends its lines in CRLF, and a save keeps them so. `editable` is false, with the reason in `not_editable`, when a save would be refused.
+- `files/write` saves `text` (UTF-8, at most 8 MiB, no NUL) only when the file is still at `revision`; otherwise it writes nothing and answers `saved: false` with the text the file has now in `current` and its `revision` (reload, or write again over that revision to overwrite). It is a `write_file` through the sandbox: written atomically, recorded in the audit log with the decision source `user (editor)`, and kept in the checkpoint of the conversation's latest question: `checkpoint` is that question's `turn` (as in `session/checkpoints`), and rewinding it puts the file back; `checkpoint_recorded` is sent with the question's files. Before the conversation's first question nothing keeps it (`checkpoint` null, `note` says so). `note` is what to tell the user.
+- Both wait for a running turn (`request_waiting` first), as the file tools are the turn's meanwhile. Without file tools (`--chat`) they fail with `-32000`, as does a path or a save that is refused (the message says why).
+
+| Type | Fields |
+| --- | --- |
+| `FileText` | `path, text, revision, size, crlf, editable, not_editable?` |
+| `FileWritten` | `saved, path, revision, current?, checkpoint?, note?` |
+
+The JSON Schemas are `file-params.json` (`files/read`), `file-text.json`, `file-write-params.json` and `file-written.json` in [protocol/](protocol/).
+
+```text
+> {"jsonrpc":"2.0","id":4,"method":"files/read","params":{"path":"src/lib.rs"}}
+< {"jsonrpc":"2.0","id":4,"result":{"path":"src/lib.rs","text":"fn a() {}\n","revision":"11-5d2f8a3c1b9e0f47","size":11,"crlf":false,"editable":true,"not_editable":null}}
+> {"jsonrpc":"2.0","id":5,"method":"files/write","params":{"path":"src/lib.rs","text":"fn a() -> u8 { 1 }\n","revision":"11-5d2f8a3c1b9e0f47"}}
+< {"jsonrpc":"2.0","method":"event","params":{"type":"checkpoint_recorded","turn":0,"files":["src/lib.rs"]}}
+< {"jsonrpc":"2.0","id":5,"result":{"saved":true,"path":"src/lib.rs","revision":"19-0a6c4e2b8d1f3957","current":null,"checkpoint":0,"note":"Saved src/lib.rs. Undo changes on the last question (or /rewind) puts it back."}}
+```
 
 ## Checkpoints
 
