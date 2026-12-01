@@ -1111,7 +1111,7 @@ impl ChatStream {
           None => {
             let native = self.calls.finish();
             if let Some(t) = &mut self.text_calls {
-              self.queue.extend(t.finish(!native.is_empty()));
+              self.queue.extend(t.finish(&native));
             }
             self.queue.extend(native.into_iter().map(Event::ToolCall));
           }
@@ -1237,12 +1237,18 @@ impl CallAssembler {
 /// `events` of a whole answer with the tool calls written as text taken
 /// out of its text (see [`crate::textcalls`]).
 fn recover_calls(events: Vec<Event>, mut text_calls: TextCalls) -> Vec<Event> {
-  let native = events.iter().any(|e| matches!(e, Event::ToolCall(_)));
+  let native: Vec<ToolCall> = events
+    .iter()
+    .filter_map(|e| match e {
+      Event::ToolCall(c) => Some(c.clone()),
+      _ => None,
+    })
+    .collect();
   let mut out = Vec::new();
   for e in events {
     out.extend(text_calls.push(e));
   }
-  out.extend(text_calls.finish(native));
+  out.extend(text_calls.finish(&native));
   out
 }
 
@@ -1514,6 +1520,49 @@ mod tests {
     "\n\n",
     "data: [DONE]\n\n",
   );
+
+  /// As Vertex AI (through LiteLLM) streams Llama 4 Maverick's call: the
+  /// text and the whole call in one delta, one index. The call's name is
+  /// taken as sent; a wrong one (seen: `spawn_agent` with the arguments of
+  /// update_tasks) comes from the server, not from putting pieces
+  /// together.
+  #[test]
+  fn text_and_a_whole_call_in_one_delta() {
+    let stream = concat!(
+      r#"data: {"id":"M4","object":"chat.completion.chunk","choices":[{"#,
+      r#""index":0,"delta":{"content":"\n\n","tool_calls":[{"id":"#,
+      r#""function-call-b151","function":{"arguments":"#,
+      r#""{\"tasks\":\"[{'title': 'Build', 'state': 'done'}]\"}","#,
+      r#""name":"spawn_agent"},"type":"function","index":0}]}}]}"#,
+      "
+
+",
+      r#"data: {"id":"M4","choices":[{"finish_reason":"tool_calls","#,
+      r#""index":0,"delta":{}}]}"#,
+      "
+
+",
+      "data: [DONE]
+
+",
+    )
+    .as_bytes();
+    for cut in 0..=stream.len() {
+      assert_eq!(
+        stream_events(stream, cut),
+        vec![
+          Event::Content("\n\n".into()),
+          Event::ToolCallStarted("spawn_agent".into()),
+          Event::ToolCall(call(
+            "function-call-b151",
+            "spawn_agent",
+            r#"{"tasks":"[{'title': 'Build', 'state': 'done'}]"}"#
+          )),
+        ],
+        "cut at {cut}"
+      );
+    }
+  }
 
   #[test]
   fn tool_call_split_at_every_byte_is_assembled() {

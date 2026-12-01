@@ -513,6 +513,7 @@ impl Engine {
       max_cost: opening.max_cost,
       hard_limits: opening.hard_limits,
       spent: 0.0,
+      argument_repairs: 0,
       shared: Arc::clone(&shared),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
@@ -2933,6 +2934,7 @@ fn placeholder_status(session: &Session) -> Status {
     orchestrate: None,
     sandbox: None,
     workspaces: None,
+    argument_repairs: 0,
   }
 }
 
@@ -3076,6 +3078,9 @@ struct State {
   /// What the session's requests cost, as the provider says or as the
   /// model's price makes it, for the cost limit.
   spent: f64,
+  /// Calls whose arguments' format was repaired (see
+  /// [`crate::arguments`]).
+  argument_repairs: u64,
   shared: Arc<Shared>,
 }
 
@@ -3227,6 +3232,7 @@ impl State {
       workspaces: self.shared.helpers.as_ref().and_then(|h| {
         h.usage_now().map(|all| Box::new(workspace_usage(h, &all)))
       }),
+      argument_repairs: self.argument_repairs,
     }
   }
 
@@ -3279,6 +3285,75 @@ impl State {
       list.push(search);
     }
     Some(tools)
+  }
+
+  /// Repairs the format of the calls' arguments against their tools'
+  /// schemas, and refuses the calls that cannot run as they are, with the
+  /// tool's parameters and an example in `invalid` (see
+  /// [`crate::arguments`]). The repaired arguments go into the
+  /// conversation, so the model sees its calls in the right format.
+  /// Repairs are counted, written to the trace file (`CHOOK_TRACE`), and
+  /// said in one dim line per question (`noted`).
+  fn prepare_calls(
+    &mut self,
+    calls: &mut [crate::client::ToolCall],
+    invalid: &mut Vec<(String, String)>,
+    noted: &mut bool,
+  ) {
+    let Some(serde_json::Value::Array(tools)) = self.tools_now() else {
+      return;
+    };
+    let schemas: Vec<(String, serde_json::Value)> = tools
+      .iter()
+      .filter_map(|t| {
+        let f = &t["function"];
+        Some((f["name"].as_str()?.to_string(), f["parameters"].clone()))
+      })
+      .collect();
+    let mut repaired: Vec<String> = Vec::new();
+    for call in calls.iter_mut() {
+      if invalid.iter().any(|(id, _)| *id == call.id) {
+        continue;
+      }
+      let Some((_, schema)) = schemas.iter().find(|(n, _)| *n == call.name)
+      else {
+        continue;
+      };
+      if let Some((text, fixes)) =
+        crate::arguments::repair_text(&call.arguments, schema)
+      {
+        crate::trace::event(|| {
+          format!(
+            "arguments of {} repaired ({}): {} -> {}",
+            call.name,
+            fixes.join("; "),
+            call.arguments,
+            text
+          )
+        });
+        call.arguments = text;
+        self.argument_repairs += 1;
+        if !repaired.contains(&call.name) {
+          repaired.push(call.name.clone());
+        }
+      }
+      let args = serde_json::from_str::<serde_json::Value>(&call.arguments);
+      let refusal = match &args {
+        Ok(v) => crate::arguments::refusal(&call.name, v, schema, &schemas),
+        // Not JSON at all: the tool says so, as it always did.
+        Err(_) => None,
+      };
+      if let Some(error) = refusal {
+        invalid.push((call.id.clone(), error));
+      }
+    }
+    if !repaired.is_empty() && !*noted {
+      *noted = true;
+      self.notice(
+        NoticeKind::Note,
+        format!("{}: fixed the arguments' format", repaired.join(", ")),
+      );
+    }
   }
 
   /// chook's estimate of the next request: (the system prompt and the
@@ -4088,6 +4163,8 @@ impl State {
     let mut guard = LoopGuard::default();
     let mut wrap: Option<Wrap> = None;
     let mut summarized = false;
+    // A repair of arguments is said once per question.
+    let mut repaired_noted = false;
     // The tools of MCP servers that are still starting.
     if let Some(agent) = &self.session.agent {
       tokio::task::block_in_place(|| agent.wait_for_mcp());
@@ -4261,8 +4338,9 @@ impl State {
           None => End::Answer,
         });
       }
-      let calls = turn.tool_calls;
-      let invalid = turn.invalid;
+      let mut calls = turn.tool_calls;
+      let mut invalid = turn.invalid;
+      self.prepare_calls(&mut calls, &mut invalid, &mut repaired_noted);
       // gpt-oss wants the reasoning behind its calls back while it works.
       let reasoning = if crate::models::is_gpt_oss(&model) {
         turn.reasoning

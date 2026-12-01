@@ -2286,7 +2286,22 @@ impl Agent {
       return format!("Not run: helper agents are not available: {why}.");
     }
     let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-    let name = args["name"].as_str().unwrap_or("").trim().to_string();
+    let mut name = args["name"].as_str().unwrap_or("").trim().to_string();
+    // A name the model made up or shortened: the helper it fits, as the
+    // tools show it, or the names there are.
+    if (call.name == "request_merge" || call.name == "drop_agent")
+      && !name.is_empty()
+    {
+      let h = self.helpers.as_ref().expect("checked above");
+      match h.find(&name) {
+        Ok(workspace) => name = h.display_name(&workspace),
+        Err(e) => {
+          let text = format!("Error: {e:#}");
+          self.skipped(&call.name, &format!("{}: {e:#}", call.name));
+          return text;
+        }
+      }
+    }
     if call.name == "request_merge" {
       let (result, stop) = self.merge_helper(&name, false);
       *stopped |= stop;

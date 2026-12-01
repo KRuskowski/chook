@@ -3022,6 +3022,12 @@
     "Status": {
       "description": "What the session looks like now.",
       "properties": {
+        "argument_repairs": {
+          "description": "Tool calls of this session whose arguments chook brought into the\nformat of the tool's schema before they ran (a list sent as text, a\nnumber in quotes, arguments inside `{\"parameters\": ...}`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "budget": {
           "$ref": "#/$defs/Budget",
           "default": {
