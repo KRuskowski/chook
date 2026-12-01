@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use chook_protocol::{
-  self as p, ApprovalRequest, BoardEntry, Decision, Effort, Event, HelperInfo,
+  self as p, ApprovalRequest, Decision, Effort, Event, HelperInfo,
   HelperQuestion, HelperReport, HelperState, Id, InitializeResult, Message,
   Mode, ModelInfo, NoticeKind, Request, Response, SandboxReport,
   SessionSummary, Status, WorkspaceInfo, WorkspaceList, WorkspacePruned,
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::transcript::{Entry, Transcript};
 
+mod board;
 mod context;
 mod documents;
 mod editor;
@@ -26,6 +27,10 @@ mod rewind;
 mod sandbox;
 mod slash;
 
+pub use board::{
+  BoardFilter, BoardView, ORCHESTRATOR, matches as board_matches, paths_meet,
+  summary as board_summary,
+};
 pub use context::{ContextView, compacted_line, meter, short};
 pub use documents::{DocumentsView, Indexing, extent, scope_label};
 pub use editor::{EditorPending, EditorReply};
@@ -311,7 +316,8 @@ pub enum Dialog {
   Documents(Box<DocumentsView>),
   /// What fills the context window, and "Compact now".
   Context(Box<ContextView>),
-  /// The team board, all of it ([`Model::board`]).
+  /// The team board's view, in the conversation's place; its state
+  /// is [`Model::board`] (see `board.rs`).
   Board,
   /// Ask before `mcp/approve`: a server of the project's `.mcp.json`.
   ConfirmMcp(String),
@@ -325,27 +331,6 @@ pub enum Dialog {
   Rewind(Box<RewindView>),
   /// What holds the session in, with its controls (see `sandbox.rs`).
   Sandbox(Box<SandboxView>),
-}
-
-/// The session's team board, kept up to date by `board_posted`.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct BoardView {
-  /// Oldest first.
-  pub entries: Vec<BoardEntry>,
-  /// Why the session has no board, if it has none.
-  pub unavailable: Option<String>,
-}
-
-impl BoardView {
-  fn add(&mut self, entry: BoardEntry) {
-    match self.entries.iter_mut().find(|e| e.id == entry.id) {
-      Some(e) => *e = entry,
-      None => {
-        self.entries.push(entry);
-        self.entries.sort_by_key(|e| e.id);
-      }
-    }
-  }
 }
 
 /// Every helper workspace of the project, as the sidebar lists them
@@ -1078,7 +1063,7 @@ impl Model {
         if let Ok(list) = parse::<p::BoardList>(result) {
           self.board.unavailable = list.unavailable;
           for e in list.entries {
-            self.board.add(e);
+            self.board.add(e, false);
           }
         }
       }
@@ -1559,7 +1544,7 @@ impl Model {
         workspace,
         report,
       } => self.helper_report(&name, &workspace, report),
-      Event::BoardPosted { entry } => self.board.add(entry),
+      Event::BoardPosted { entry } => self.board.add(entry, true),
       Event::MemoryChanged { .. } => self.memory_changed(),
       // Only helper engines send it, to their orchestrator.
       Event::TeamCall { .. } => {}
@@ -1682,26 +1667,6 @@ impl Model {
       Pending::Plain,
     );
     true
-  }
-
-  /// Opens the board panel, with the board read again.
-  pub fn open_board(&mut self) {
-    if !self.ready() {
-      return;
-    }
-    self.dialog = Some(Dialog::Board);
-    self.request(method::BOARD_LIST, json!({}), Pending::Board);
-  }
-
-  /// Keeps board entry `id` (a decision or interface) as a project note.
-  pub fn keep_board_entry(&mut self, id: u64) {
-    if self.ready() {
-      self.request(
-        method::BOARD_PROMOTE,
-        json!({"ids": [id]}),
-        Pending::BoardPromoted,
-      );
-    }
   }
 
   /// Queues an approval request, shown in `tab`.

@@ -64,6 +64,7 @@ use chook_protocol::history::History;
 
 mod about;
 mod attach;
+mod board;
 mod editor;
 mod instructions;
 mod memory;
@@ -189,6 +190,16 @@ pub struct App {
   pub mem_name: String,
   pub mem_desc: String,
   pub mem_body: String,
+  /// The board view's search box.
+  pub board_search: String,
+  /// The board list's scroll state, kept between frames.
+  board_list: VirtualListState,
+  /// Entries that just came in, lighting up in the board's list.
+  board_arriving: HashSet<u64>,
+  /// The board entry whose author a question is typed for, and the
+  /// question.
+  board_asking: Option<u64>,
+  pub board_ask: String,
   /// The workspace panel's text field (a new name, a message).
   pub ws_text: String,
   /// When to ask for the workspaces again, in the animator's time
@@ -351,6 +362,7 @@ impl App {
       ("ctrl+o", "sessions"),
       ("ctrl+n", "new"),
       ("ctrl+shift+m", "memory"),
+      ("ctrl+shift+b", "board"),
       ("ctrl+shift+i", "instructions"),
       ("ctrl+s", "instructions-save"),
       ("ctrl+p", "instructions-preview"),
@@ -426,6 +438,11 @@ impl App {
       mem_name: String::new(),
       mem_desc: String::new(),
       mem_body: String::new(),
+      board_search: String::new(),
+      board_list: VirtualListState::default(),
+      board_arriving: HashSet::new(),
+      board_asking: None,
+      board_ask: String::new(),
       ws_text: String::new(),
       ws_poll_at: None,
       instr_text: String::new(),
@@ -837,6 +854,7 @@ impl App {
     self.harvest();
     self.track_motion();
     self.memory_track();
+    self.board_track();
     self.effects.get_mut().clear();
     for piece in view::status_pieces(&self.model, &self.theme) {
       if let (Some(action), Some(tip)) = (piece.action, piece.tip) {
@@ -1097,6 +1115,11 @@ impl App {
       // The memory view takes the conversation's place.
       self.list_tab = None;
       return view::memory::memory_page(self);
+    }
+    if self.model.board_open() {
+      // So does the board's.
+      self.list_tab = None;
+      return view::board::board_page(self);
     }
     if let Tab::Workspace(_) = tab {
       // A workspace has no conversation: its view.
@@ -1491,6 +1514,15 @@ impl App {
         )
         .with_keys("Ctrl+Shift+I"),
       );
+      if self.model.board_available() {
+        items.push(
+          MenuItem::new(
+            format!("{}  Team board", ui_icon::StickyNote),
+            "board",
+          )
+          .with_keys("Ctrl+Shift+B"),
+        );
+      }
       items.push(MenuItem::new(
         format!("{}  Rewind…", ui_icon::History),
         "rewind:open",
@@ -1647,16 +1679,13 @@ impl App {
       )
   }
 
-  /// The side panel (the memory, the instructions, the board) is open.
+  /// The side panel (the memory, the instructions) is open.
   pub fn panel_open(&self) -> bool {
     self.screen == Screen::Session
       && matches!(
         self.model.dialog,
         Some(
-          Dialog::Memory(_)
-            | Dialog::Instructions(_)
-            | Dialog::Documents(_)
-            | Dialog::Board
+          Dialog::Memory(_) | Dialog::Instructions(_) | Dialog::Documents(_)
         )
       )
   }
@@ -1802,6 +1831,18 @@ impl App {
         return;
       }
       self.memory_key(ev, clip);
+      return;
+    }
+    if self.model.board_open() {
+      // As in the memory view: the app's keys, the view's Esc.
+      if let Some(action) = self.shortcuts.action_for(ev).map(str::to_string)
+        && action != "escape"
+        && !action.starts_with("instructions-")
+      {
+        self.shortcut(&action);
+        return;
+      }
+      self.board_key(ev, clip);
       return;
     }
     if self.panel_open() && !self.focus_is(COMPOSER_ID) {
@@ -2260,6 +2301,7 @@ impl App {
       }
       "new" => self.model.new_session(),
       "memory" => self.toggle_memory(),
+      "board" => self.toggle_board(),
       "instructions" => self.open_instructions(),
       "documents" => {
         self.interaction.focused_id = None;
@@ -2332,6 +2374,7 @@ impl App {
     self.screen == Screen::Session
       && self.settings_view.is_none()
       && (self.model.memory().is_some()
+        || self.model.board_open()
         || self.model.tab != Tab::Main
         || (self.editor_shown() && self.editor_covers()))
   }
@@ -2353,6 +2396,8 @@ impl App {
     self.menu = None;
     if self.model.memory().is_some() {
       self.close_memory();
+    } else if self.model.board_open() {
+      self.close_board();
     } else if self.panel_open() {
       self.model.close_dialog();
     }
@@ -2531,6 +2576,9 @@ impl App {
           MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
             self.memory_text(&id, text, false)
           }
+          view::board::BOARD_SEARCH_ID | view::board::BOARD_ASK_ID => {
+            self.board_text(&id, text, false)
+          }
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           FOLDER_ID => self.folder_input = text,
@@ -2576,6 +2624,9 @@ impl App {
           MEM_NAME_ID | MEM_DESC_ID | MEM_BODY_ID | MEM_SEARCH_ID => {
             self.memory_text(&id, text, true)
           }
+          view::board::BOARD_SEARCH_ID | view::board::BOARD_ASK_ID => {
+            self.board_text(&id, text, true)
+          }
           PATH_ID => self.open(Path::new(text.trim())),
           OPEN_FILE_ID => self.open_typed_file(),
           view::editor::FIND_ID
@@ -2600,6 +2651,12 @@ impl App {
     // A built-in command the app runs; never a message.
     if let Slash::App(action) = self.model.slash(&text) {
       self.composer.clear();
+      if action == "board" {
+        // `/board`, with a kind, words or `keep ID…`.
+        let args = text.trim().split_once(' ').map_or("", |(_, a)| a);
+        self.board_command(args);
+        return;
+      }
       self.app_command(action);
       return;
     }
@@ -2850,6 +2907,9 @@ impl App {
     if verb.starts_with("mem") && self.memory_click(verb, arg) {
       return true;
     }
+    if verb.starts_with("board") && self.board_click(verb, arg) {
+      return true;
+    }
     if (verb == "settings" || verb.starts_with("cfg-"))
       && self.settings_click(verb, arg)
     {
@@ -2924,16 +2984,6 @@ impl App {
           if let Some(o) = option {
             self.model.answer_question(name, &o);
           }
-        }
-      }
-      ("board", "open") => {
-        self.interaction.focused_id = None;
-        self.model.open_board();
-      }
-      ("board", "close") => self.model.close_dialog(),
-      ("board-keep", id) => {
-        if let Ok(id) = id.parse::<u64>() {
-          self.model.keep_board_entry(id);
         }
       }
       ("side", i) => self.select_entry(arg_index(i)),
@@ -3632,6 +3682,15 @@ fn static_tooltips_base() -> Tooltips {
       "A new conversation; this one stays saved <kbd>Ctrl+N</kbd>",
     ),
     ("memory", "What chook remembers <kbd>Ctrl+Shift+M</kbd>"),
+    (
+      "board",
+      "The team board: what the helpers and the orchestrator posted \
+       <kbd>Ctrl+Shift+B</kbd>",
+    ),
+    ("board:open", "Open the team board <kbd>Ctrl+Shift+B</kbd>"),
+    ("board-close", "Back to the conversation <kbd>Esc</kbd>"),
+    ("board-read-all", "Mark every entry as read"),
+    ("board-unshow", "Close the entry <kbd>Esc</kbd>"),
     ("mem-editor", "Open the note in the editor"),
     ("splash:keys", view::KEYS_HINT),
     (
@@ -4024,6 +4083,8 @@ fn expand_home(p: &Path) -> PathBuf {
 mod tests;
 #[cfg(test)]
 mod tests_attach;
+#[cfg(test)]
+mod tests_board;
 #[cfg(test)]
 mod tests_editor;
 #[cfg(test)]

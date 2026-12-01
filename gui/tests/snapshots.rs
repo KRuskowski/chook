@@ -1270,7 +1270,12 @@ fn a_helpers_question() {
 /// Two helpers at work: api asks a question the orchestrator passed on
 /// to the user, web reported a warning; four entries on the board.
 fn team() -> App {
-  let mut app = session(true);
+  team_at(Vec2::new(W as f32, H as f32))
+}
+
+/// [`team`] in a window of `size` logical pixels.
+fn team_at(size: Vec2) -> App {
+  let mut app = session_at(size, true);
   // Ages on the board are counted from here.
   let now: i64 = 1_795_856_400;
   app.now_override = Some(now);
@@ -1337,12 +1342,65 @@ fn a_question_passed_on_to_the_user() {
   check("question", &mut app);
 }
 
+/// More on the board of [`team`]: a long decision, a question, notes
+/// that name other entries.
+fn busy_board(app: &mut App) {
+  // The pop-ups of the question and the warning would cover the view.
+  let ids: Vec<u64> = app.toasts.toasts().iter().map(|t| t.id).collect();
+  for id in ids {
+    app.toasts.dismiss(id);
+  }
+  let now = app.now_override.unwrap_or(0);
+  let more = [
+    json!({"id": 5, "author": "orchestrator", "kind": "decision",
+           "text": "Ownership while the helpers work: **api** edits only \
+                    `src/lib.rs` and `src/price/`, **web** only `web/`. \
+                    Nobody reformats files they do not change.\n\n\
+                    - tests stay with the module they test\n\
+                    - one CHANGELOG entry at the end, by the orchestrator\n\n\
+                    Report what you ran and what you could not verify.",
+           "paths": ["src/lib.rs", "src/price/", "web/"], "at": now - 300}),
+    json!({"id": 6, "author": "web", "workspace": "calc-web",
+           "kind": "question",
+           "text": "Does #3 round down or to the nearest cent?",
+           "paths": ["src/lib.rs"], "at": now - 200}),
+    json!({"id": 7, "author": "api", "workspace": "calc-api",
+           "kind": "note",
+           "text": "To the nearest cent, see #3; tests in \
+                    `src/price/tests.rs`.",
+           "paths": ["src/price/tests.rs"], "at": now - 120}),
+    json!({"id": 8, "author": "orchestrator", "kind": "interface",
+           "text": "`format_price(cents: u32, currency: &str) -> String` \
+                    lives in `web/format.rs`.",
+           "paths": ["web/format.rs"], "at": now - 60,
+           "promoted": "interface-format-price"}),
+  ];
+  for e in more {
+    app.pump([event(json!({"type": "board_posted", "entry": e}))]);
+  }
+}
+
 #[test]
 fn the_team_board() {
-  let mut app = team();
-  app.model.open_board();
+  let mut app = team_at(Vec2::new(1100.0, 700.0));
+  busy_board(&mut app);
+  app.click("board");
   app.outbox();
+  // The orchestrator's ownership rules on show.
+  app.click("boardrow:5");
   check("board", &mut app);
+}
+
+#[test]
+fn the_team_board_in_a_large_window() {
+  let mut app = team_at(Vec2::new(1600.0, 1000.0));
+  busy_board(&mut app);
+  app.click("board");
+  app.outbox();
+  // The filters on the left beside the entry; a helper's question on
+  // show, the entries about the same files below it.
+  app.click("boardrow:6");
+  check("board-wide", &mut app);
 }
 
 #[test]
