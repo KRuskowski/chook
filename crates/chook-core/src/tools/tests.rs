@@ -1712,7 +1712,7 @@ fn office_documents_come_back_converted() {
   assert!(out.contains("| North | 2,500 |"), "{out}");
   assert_eq!(
     crate::agent::result_summary("read_file", &out).as_deref(),
-    Some("Word document as text, 36 lines")
+    Some("Word document as text, 41 lines")
   );
   // Lines of the converted text.
   let part = run(
@@ -1721,7 +1721,7 @@ fn office_documents_come_back_converted() {
     json!({"path": "report.docx", "start_line": 3, "end_line": 4}),
   )
   .unwrap();
-  assert!(part.contains("[lines 3-4 of 36 of the text]"), "{part}");
+  assert!(part.contains("[lines 3-4 of 41 of the text]"), "{part}");
   assert!(part.contains("# Quarterly Report"), "{part}");
 }
 

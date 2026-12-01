@@ -45,7 +45,12 @@ struct Changes {
   inserted: usize,
   deleted: usize,
   moved: usize,
+  /// What changed, for the list at the end: `Bob inserted "text"`.
+  list: Vec<String>,
 }
+
+/// The most tracked changes listed at the end.
+const MAX_CHANGES_LISTED: usize = 100;
 
 #[derive(Default)]
 struct Ctx {
@@ -257,6 +262,13 @@ pub fn convert(pkg: &mut Package) -> Result<Converted> {
     out.push_str("\n\nComments:\n\n");
     out.push_str(&join_blocks(&comment_lines));
   }
+  if !cx.changes.list.is_empty() {
+    out.push_str("\n\nTracked changes (shown accepted in the text above):\n\n");
+    out.push_str(&cx.changes.list.join("\n"));
+    if cx.changes.list.len() >= MAX_CHANGES_LISTED {
+      out.push_str("\n(more changes are not listed)");
+    }
+  }
 
   let mut notes = Vec::new();
   let c = &cx.changes;
@@ -273,7 +285,8 @@ pub fn convert(pkg: &mut Package) -> Result<Converted> {
     }
     notes.push(format!(
       "It has tracked changes ({}) that are not accepted yet: the text \
-       shows them accepted (inserted text in, deleted text left out).",
+       shows them accepted (inserted text in, deleted text left out), and \
+       they are listed at the end.",
       parts.join(", ")
     ));
   }
@@ -429,6 +442,23 @@ impl Ctx {
     }
   }
 
+  /// Lists a change of run text for the end: who, what, the text.
+  fn list_change(&mut self, n: &Node, verb: &str, text: &str) {
+    let text = tidy(text).replace('\n', " ");
+    if text.is_empty() || self.changes.list.len() >= MAX_CHANGES_LISTED {
+      return;
+    }
+    let mut short: String = text.chars().take(200).collect();
+    if short.len() < text.len() {
+      short.push('…');
+    }
+    let who = n.attr("author").filter(|a| !a.trim().is_empty());
+    self.changes.list.push(match who {
+      Some(a) => format!("- {a} {verb} \"{short}\""),
+      None => format!("- {verb} \"{short}\""),
+    });
+  }
+
   fn count_change(&mut self, k: &Node) {
     match k.name.as_str() {
       "ins" => self.changes.inserted += 1,
@@ -563,12 +593,30 @@ impl Ctx {
       | "separator"
       | "continuationSeparator"
       | "Fallback" => {}
-      "del" | "moveFrom" => self.count_change(n),
+      "del" | "moveFrom" => {
+        self.count_change(n);
+        let gone: String = n
+          .find_all("delText")
+          .into_iter()
+          .chain(n.find_all("t"))
+          .map(|t| t.text())
+          .collect();
+        let verb = if n.is("del") { "deleted" } else { "moved away" };
+        self.list_change(n, verb, &gone);
+      }
       "ins" | "moveTo" => {
         self.count_change(n);
+        let mut inner = String::new();
         for k in n.nodes() {
-          self.inline(k, out);
+          self.inline(k, &mut inner);
         }
+        out.push_str(&inner);
+        let verb = if n.is("ins") {
+          "inserted"
+        } else {
+          "moved here"
+        };
+        self.list_change(n, verb, &inner);
       }
       "footnoteReference" | "endnoteReference" => {
         let endnote = n.is("endnoteReference");

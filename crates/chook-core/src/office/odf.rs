@@ -35,6 +35,8 @@ struct Ctx {
   open: Vec<(String, usize, String)>,
   on: HashMap<usize, String>,
   changes: (usize, usize, usize),
+  /// Deleted text, for the list at the end: `Ann deleted "text"`.
+  deleted: Vec<String>,
   nest: usize,
   /// Lists so far, to keep each one's items together.
   list_no: usize,
@@ -116,6 +118,10 @@ pub fn convert_text(pkg: &mut Package) -> Result<Converted> {
       }
     }
   }
+  if !cx.deleted.is_empty() {
+    out.push_str("\n\nTracked changes (shown accepted in the text above):\n\n");
+    out.push_str(&cx.deleted.join("\n"));
+  }
   let mut notes = Vec::new();
   let (ins, del, fmt) = cx.changes;
   if ins + del + fmt > 0 {
@@ -131,7 +137,8 @@ pub fn convert_text(pkg: &mut Package) -> Result<Converted> {
     }
     notes.push(format!(
       "It has tracked changes ({}) that are not accepted yet: the text \
-       shows them accepted (inserted text in, deleted text left out).",
+       shows them accepted (inserted text in, deleted text left out); \
+       deleted text is listed at the end.",
       parts.join(", ")
     ));
   }
@@ -312,7 +319,30 @@ impl Ctx {
             for c in r.nodes() {
               match c.name.as_str() {
                 "insertion" => self.changes.0 += 1,
-                "deletion" => self.changes.1 += 1,
+                "deletion" => {
+                  self.changes.1 += 1;
+                  let who = c
+                    .find("creator")
+                    .map(|n| n.text())
+                    .filter(|a| !a.trim().is_empty());
+                  let text: Vec<String> = c
+                    .children("p")
+                    .chain(c.children("h"))
+                    .map(|p| tidy(&p.text()))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                  let text = text.join(" ");
+                  if !text.is_empty() && self.deleted.len() < 100 {
+                    let mut short: String = text.chars().take(200).collect();
+                    if short.len() < text.len() {
+                      short.push('…');
+                    }
+                    self.deleted.push(match who {
+                      Some(a) => format!("- {} deleted \"{short}\"", a.trim()),
+                      None => format!("- deleted \"{short}\""),
+                    });
+                  }
+                }
                 "format-change" => self.changes.2 += 1,
                 _ => {}
               }

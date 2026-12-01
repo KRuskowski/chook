@@ -83,7 +83,14 @@ fn word_tracked_changes_are_shown_accepted_and_mentioned() {
     "{}",
     c.text
   );
-  assert!(!c.text.contains("rejected"), "{}", c.text);
+  // The text reads accepted; what changed is listed at the end.
+  let (body, tail) = c
+    .text
+    .split_once("\nTracked changes (shown accepted")
+    .unwrap();
+  assert!(!body.contains("rejected"), "{}", c.text);
+  assert!(tail.contains("- Bob inserted \"approved\""), "{tail}");
+  assert!(tail.contains("- Bob deleted \"rejected\""), "{tail}");
   let banner = c.banner("report.docx");
   assert!(
     banner.contains("tracked changes (1 insertion, 1 deletion)"),
@@ -243,7 +250,10 @@ fn opendocument_text_and_presentation() {
     ),
     "{t}"
   );
-  assert!(!t.contains("removed words"), "{t}");
+  // Deleted text only in the list at the end.
+  let (body, tail) = t.split_once("\nTracked changes (shown accepted").unwrap();
+  assert!(!body.contains("removed words"), "{t}");
+  assert!(tail.contains("deleted \"removed words\""), "{tail}");
   assert!(t.starts_with("Header: Example Org plan"), "{t}");
   assert!(c.banner("plan.odt").contains("1 deletion"));
 
