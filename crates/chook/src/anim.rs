@@ -617,7 +617,15 @@ pub fn final_lines(
   let mut out = String::new();
   if let Some(title) = title {
     let marker = ui::paint(mark_style, &format!("{BULLET} "), colors);
-    let text = ui::paint(title_style, title, colors);
+    // One line, cut to the terminal (a path in its middle), so that a
+    // long command or path does not wrap across the screen. A failure's
+    // title is its reason: that wraps, to be read whole.
+    let title = if outcome == Outcome::Failed {
+      title.to_string()
+    } else {
+      wrap::truncate_title(title, columns.saturating_sub(4))
+    };
+    let text = ui::paint(title_style, &title, colors);
     out.push_str(&wrap::block(&text, &marker, "  ", columns, colors));
   }
   if let Some(detail) = detail {
@@ -699,6 +707,14 @@ mod tests {
       out,
       "   ⎿ calc.py: not applied,\n     declined by the user\n     today\n"
     );
+    // A long title stays on one line, cut; a failure's reason wraps.
+    let long = "read crates/chook-core/src/tools/a/very/deep/folder/calc.rs";
+    let out = final_lines(Outcome::Done, Some(long), None, 40, false);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(wrap::width(out.trim_end()) < 40, "{out}");
+    assert!(out.contains("/calc.rs") && out.contains('…'), "{out}");
+    let out = final_lines(Outcome::Failed, Some(long), None, 40, false);
+    assert!(out.lines().count() > 1, "{out}");
     let coloured = final_lines(Outcome::Failed, Some("x"), None, 40, true);
     let red = theme::current().diff_removed;
     assert!(

@@ -29,6 +29,7 @@ pub mod about;
 pub mod app;
 pub mod attach;
 pub mod editing;
+pub mod elide;
 pub mod glue;
 pub mod highlight;
 pub mod hub;

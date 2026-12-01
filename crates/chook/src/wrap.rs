@@ -506,6 +506,99 @@ pub fn truncate(text: &str, max: usize) -> String {
   out
 }
 
+/// Cuts plain `path` to at most `max` columns in its middle: its file
+/// name whole and as much of the folders before it as fits, from both
+/// ends (`crates/chook-c…/tools/file.rs`). A file name too long even for
+/// that keeps its end (`…ng_file_name.rs`).
+pub fn truncate_middle(path: &str, max: usize) -> String {
+  if width(path) <= max {
+    return path.to_string();
+  }
+  let (head, name) = match path.trim_end_matches('/').rfind('/') {
+    Some(i) if i > 0 => path.split_at(i),
+    _ => (path, ""),
+  };
+  let name_w = width(name);
+  if name_w + 1 > max || (name.is_empty() && max < 3) {
+    // The end that fits after the ellipsis.
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 1;
+    for c in path.chars().rev() {
+      let w = c.width().unwrap_or(0);
+      if used + w > max {
+        break;
+      }
+      out.push(c);
+      used += w;
+    }
+    if max == 0 {
+      return String::new();
+    }
+    out.push('…');
+    return out.into_iter().rev().collect();
+  }
+  let budget = max - 1 - name_w;
+  let chars: Vec<char> = head.chars().collect();
+  // Half (rounded up) for the start, the rest for the end of the
+  // folders.
+  let mut start = String::new();
+  let mut used = 0;
+  let mut i = 0;
+  while i < chars.len() {
+    let w = chars[i].width().unwrap_or(0);
+    if used + w > budget.div_ceil(2) {
+      break;
+    }
+    start.push(chars[i]);
+    used += w;
+    i += 1;
+  }
+  let mut end: Vec<char> = Vec::new();
+  let mut j = chars.len();
+  while j > i {
+    let w = chars[j - 1].width().unwrap_or(0);
+    if used + w > budget {
+      break;
+    }
+    end.push(chars[j - 1]);
+    used += w;
+    j -= 1;
+  }
+  let end: String = end.into_iter().rev().collect();
+  format!("{start}…{end}{name}")
+}
+
+/// One line of plain `text` (its first, with ` …` when more follow) in
+/// at most `max` columns, ending in `…` when cut; the longest word with
+/// a `/` in it (a path) gives way first, in its middle, so that its
+/// file name stays.
+pub fn truncate_title(text: &str, max: usize) -> String {
+  let mut lines = text.trim().lines();
+  let mut text = lines.next().unwrap_or("").replace('\t', "  ");
+  if lines.any(|l| !l.trim().is_empty()) {
+    text.push_str(" …");
+  }
+  let full = width(&text);
+  if full <= max {
+    return text;
+  }
+  let over = full - max;
+  let path = text
+    .split(' ')
+    .filter(|w| w.contains('/'))
+    .max_by_key(|w| width(w));
+  if let Some(path) = path {
+    let name = path.trim_end_matches('/');
+    let name = name.rfind('/').map_or(name, |i| &name[i..]);
+    let pw = width(path);
+    if pw >= over + width(name) + 1 {
+      let cut = truncate_middle(path, pw - over);
+      return text.replacen(path, &cut, 1);
+    }
+  }
+  truncate(&text, max)
+}
+
 /// Lays out a whole text at once: `marker` on the first line, `base` on
 /// the others, wrapped to `columns`.
 pub fn block(
@@ -546,6 +639,32 @@ mod tests {
       assert!(line.starts_with(' '), "no left margin: {line:?}");
       assert!(width(line) < columns, "too wide: {line:?}");
     }
+  }
+
+  #[test]
+  fn long_titles_are_cut_to_one_line() {
+    let path = "crates/chook-core/src/tools/a/very/deep/folder/calc.rs";
+    let title = format!("read {path} (lines 1-90)");
+    for max in [30, 40, 60] {
+      let out = truncate_title(&title, max);
+      assert!(width(&out) <= max, "{out}");
+      assert!(out.starts_with("read cr"), "{out}");
+      assert!(out.contains("…") && out.contains("/calc.rs"), "{out}");
+    }
+    // A command: cut at its end.
+    let cmd = "ran `git log --oneline | head -3; ls .git/MERGE_HEAD 2>&1`";
+    let out = truncate_title(cmd, 30);
+    assert_eq!(width(&out), 30, "{out}");
+    assert!(
+      out.starts_with("ran `git log") && out.ends_with('…'),
+      "{out}"
+    );
+    // A file name too long for the room keeps its end.
+    assert_eq!(truncate_middle("a/very_long_name.rs", 8), "…name.rs");
+    assert_eq!(truncate_middle("src/tools/x.rs", 11), "src…ls/x.rs");
+    // More lines: the first, marked.
+    assert_eq!(truncate_title("cd a &&\n make", 40), "cd a && …");
+    assert_eq!(truncate_title("fits", 40), "fits");
   }
 
   #[test]

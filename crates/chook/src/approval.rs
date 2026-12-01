@@ -492,7 +492,9 @@ fn render_change_layout(
 ) -> String {
   let t = theme::current();
   let marker = ui::paint(t.list_marker, &format!("{BULLET} "), colors);
-  let mut out = wrap::block(change.title, &marker, "  ", columns, colors);
+  // The title on one line, its path cut in the middle if need be.
+  let title = wrap::truncate_title(change.title, columns.saturating_sub(4));
+  let mut out = wrap::block(&title, &marker, "  ", columns, colors);
   let marker = format!("  {} ", ui::paint(t.dim, RESULT, colors));
   let summary = ui::paint(BOLD, change.summary, colors);
   out.push_str(&wrap::block(&summary, &marker, "    ", columns, colors));

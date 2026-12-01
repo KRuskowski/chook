@@ -55,6 +55,34 @@ fn window(tasks: &[TaskItem], shown: usize) -> usize {
   focus.saturating_sub(1).min(tasks.len() - shown)
 }
 
+/// What a step whose row was cut reports under the pointer: its
+/// tooltip shows the whole step.
+pub fn title_action(id: &str) -> String {
+  format!("task-title:{id}")
+}
+
+/// The whole of step `id` of `tasks` (Markdown), for its tooltip.
+pub fn whole(tasks: &[TaskItem], action: &str) -> Option<String> {
+  let id = action.strip_prefix("task-title:")?;
+  let t = tasks.iter().find(|t| t.id == id)?;
+  let mut out = titles::plain_markdown(&t.title);
+  if let Some(h) = &t.helper {
+    out.push_str(&format!("  ·  helper {}", titles::plain_markdown(h)));
+  }
+  if let Some(n) = &t.note {
+    out.push_str(&format!("\n\n{}", titles::plain_markdown(n)));
+  }
+  Some(out)
+}
+
+/// `label` in the middle of a row `height` high, in a free layout.
+fn label_at(mut label: Widget, height: f32) -> Widget {
+  if let Widget::Label { y, height: lh, .. } = &mut label {
+    *y = ((height - *lh) * 0.5).max(0.0);
+  }
+  label
+}
+
 /// The card for the transcript on show, when it has a list.
 pub fn card(app: &App) -> Option<Widget> {
   let tasks = app.model.shown().shown_tasks();
@@ -72,24 +100,32 @@ pub fn card(app: &App) -> Option<Widget> {
     (app.size.x - side - super::editor_side_width(app) - 28.0).max(240.0);
   let open = !app.tasks_collapsed;
   let shown = tasks.len().min(MAX_ROWS);
-  let mut head = Rich::new()
+  let mut head = Line::new()
     .icon(Icon::ListChecks, pal().khaki)
-    .bold("Tasks", c.text)
-    .add("  ", c.text)
-    .add(&progress(tasks), c.text_secondary);
+    .bold("Tasks", c.text, Fit::Keep)
+    .add(
+      &format!("  {}", progress(tasks)),
+      c.text_secondary,
+      Fit::Keep,
+    );
   if open && tasks.len() > shown {
     head = head.add(
       &format!("  ·  {} more", tasks.len() - shown),
       c.text_disabled,
+      Fit::Drop(0),
     );
   }
   if !open && let Some(t) = current(tasks) {
-    head = head.add("  ·  ", c.text_disabled).add(&t.title, c.text);
+    head = head.add("  ·  ", c.text_disabled, Fit::Keep).add(
+      &elide::first_line(&t.title),
+      c.text,
+      Fit::End(2),
+    );
     if let Some(h) = &t.helper {
       head = head
-        .add("  ", c.text)
+        .add("  ", c.text, Fit::Keep)
         .icon(Icon::Bot, pal().lavender)
-        .add(h, pal().lavender);
+        .add(h, pal().lavender, Fit::End(1));
     }
   }
   let chevron = if open {
@@ -98,16 +134,8 @@ pub fn card(app: &App) -> Option<Widget> {
     Icon::ChevronUp
   };
   let head_w = width - 24.0;
-  let mut head_label = head.label(13.0);
-  if let Widget::Label { width: w, .. } = &mut head_label
-    && *w > head_w - 40.0
-  {
-    head_label = ui::label(
-      &ui::fit(head.text(), FontFace::Sans, 13.0, head_w - 40.0),
-      13.0,
-      c.text_secondary,
-    );
-  }
+  // Cut to the room left of the chevron, keeping the colours.
+  let head_label = head.fit(13.0, head_w - 40.0).rich.label(13.0);
   let mut header = ui::clickable_row(
     head_w,
     24.0,
@@ -193,29 +221,54 @@ fn task_row(app: &App, t: &TaskItem, width: f32) -> Widget {
     TaskState::Blocked => mix(c.text, c.error, 0.3),
     TaskState::Open => c.text_secondary,
   };
+  let title = elide::first_line(&t.title);
   let mut text = if t.state == TaskState::InProgress {
-    Rich::new().bold(&t.title, title_color)
+    Line::new().bold(&title, title_color, Fit::End(2))
   } else {
-    Rich::new().add(&t.title, title_color)
+    Line::new().add(&title, title_color, Fit::End(2))
   };
   if let Some(h) = &t.helper {
     text = text
-      .add("   ", c.text)
+      .add("   ", c.text, Fit::Keep)
       .icon(Icon::Bot, pal().lavender)
-      .add(h, pal().lavender);
+      .add(h, pal().lavender, Fit::End(1));
   }
   if let Some(n) = &t.note {
-    text = text.add("  —  ", c.text_disabled).add(n, c.text_disabled);
+    text = text.add(
+      &format!("  —  {}", elide::first_line(n)),
+      c.text_disabled,
+      Fit::End(0),
+    );
   }
+  // Cut to the row, its colours kept; then the whole step on hover.
   let room = width - 40.0;
-  let label = if text.width(13.0) > room {
-    ui::label(
-      &ui::fit(text.text(), FontFace::Sans, 13.0, room),
-      13.0,
-      title_color,
-    )
+  let fitted = text.fit(13.0, room);
+  let label = fitted.rich.label(13.0);
+  let label = if fitted.cut {
+    let mut spot = ui::container(
+      Layout {
+        direction: Direction::None,
+        ..Layout::default()
+      },
+      0.0,
+      BoxStyle::default(),
+      vec![
+        ui::hotspot(&title_action(&t.id), 0.0, 0.0, room, ROW_H, theme),
+        label_at(label, ROW_H),
+      ],
+    );
+    if let Widget::Container {
+      width: w,
+      height: h,
+      ..
+    } = &mut spot
+    {
+      *w = Some(room);
+      *h = Some(ROW_H);
+    }
+    spot
   } else {
-    text.label(13.0)
+    label
   };
   let style = if t.state == TaskState::InProgress {
     BoxStyle::fill(mix(c.surface, pal().khaki, 0.025)).with_radius(6.0)

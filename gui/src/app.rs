@@ -111,6 +111,9 @@ struct ListCache {
   /// The text sizes and theme the cards were built with: when they
   /// change, every card is built again.
   look: Option<(crate::sizes::TextSizes, String)>,
+  /// The width the cards were built for: when it changes, the cards
+  /// whose titles are cut to it are built again.
+  width: f32,
 }
 
 /// Revision that no entry has: the card is rebuilt at the next sync.
@@ -138,6 +141,9 @@ pub struct App {
   lists: HashMap<Tab, ListCache>,
   /// The tab whose list is in `ui`.
   list_tab: Option<Tab>,
+  /// The width of the transcript list's cards as the last layout had
+  /// it (rounded down to `titles::STEP`), which the cards are built for.
+  list_room: Option<f32>,
   /// The conversation's area as the last layout had it while the splash
   /// showed (the splash fits itself into it).
   pub splash_room: Option<Vec2>,
@@ -391,6 +397,7 @@ impl App {
       shortcuts,
       lists: HashMap::new(),
       list_tab: None,
+      list_room: None,
       splash_room: None,
       splash_details: false,
       splash_keys: false,
@@ -895,6 +902,16 @@ impl App {
   /// its text.
   fn build_ui(&mut self) {
     self.build_tree();
+    // The cards' titles are cut to the list's width, which only the
+    // layout knows: when that changed, once more with the new width.
+    if let Some(w) = self.laid_out_list_width()
+      && self.list_room != Some(w)
+    {
+      self.list_room = Some(w);
+      self.harvest();
+      self.effects.get_mut().clear();
+      self.build_tree();
+    }
     // A large file's coloured lines that moved with the scrolling need
     // the tree built once more.
     if self.editor_after_layout() {
@@ -1105,7 +1122,24 @@ impl App {
     {
       k.1 = STALE;
     }
-    sync(&mut cache, self.model.shown(), &self.theme);
+    // Another width: the titles are cut to it afresh.
+    let width = self.list_width();
+    if cache.width != width {
+      let t = self.model.shown();
+      let cut: std::collections::HashSet<u64> = t
+        .items()
+        .iter()
+        .filter(|i| view::titles::fits_width(&i.entry))
+        .map(|i| i.id)
+        .collect();
+      for k in &mut cache.keys {
+        if cut.contains(&k.0) {
+          k.1 = STALE;
+        }
+      }
+      cache.width = width;
+    }
+    sync(&mut cache, self.model.shown(), &self.theme, width);
     // Not while a resumed conversation's messages are on their way: the
     // list says so (an empty start page looked like a lost conversation).
     let splash = tab == Tab::Main
@@ -1137,6 +1171,32 @@ impl App {
     self.lists.insert(tab.clone(), cache);
     self.list_tab = Some(tab);
     list
+  }
+
+  /// The width the transcript's cards are built for: the list's, as
+  /// the last layout had it, or a guess before the first.
+  pub(crate) fn list_width(&self) -> f32 {
+    self.list_room.unwrap_or_else(|| {
+      view::titles::room(
+        view::main_width(self) - view::panel_width(self) - 40.0,
+      )
+    })
+  }
+
+  /// The width of the transcript list's cards in the tree as laid out.
+  fn laid_out_list_width(&mut self) -> Option<f32> {
+    self.list_tab.as_ref()?;
+    match find_list_mut(&mut self.ui, LIST_ID) {
+      Some(Widget::VirtualList {
+        bounds, padding, ..
+      }) if bounds.width > 0.0 => {
+        // As the list lays its items out.
+        let gutter = gloomy_core::virtual_list::LIST_SCROLLBAR_GUTTER;
+        let inner = bounds.width - 2.0 * *padding - gutter;
+        Some(view::titles::room(inner))
+      }
+      _ => None,
+    }
   }
 
   /// The entry id of the card of the approval on show, if it is in
@@ -3186,6 +3246,11 @@ impl App {
         }
         _ => return false,
       },
+      ("title", id) => {
+        if let Ok(id) = id.parse() {
+          self.model.shown_mut().toggle_title(id);
+        }
+      }
       ("command", rest) => match rest.split_once(':') {
         Some(("toggle", id)) => {
           if let Ok(id) = id.parse() {
@@ -3348,6 +3413,38 @@ impl App {
       return;
     }
     let hit = self.hit(pos);
+    // A title cut to its card: the whole of it.
+    if let Some(action) = hit.as_deref()
+      && let Some(id) = view::titles::parse_action(action)
+      && let Some(whole) = self
+        .shown()
+        .items()
+        .iter()
+        .find(|i| i.id == id)
+        .and_then(|i| view::titles::whole(&i.entry))
+    {
+      self.tooltips.set(action, whole);
+    }
+    // A step of the task list cut to its row: the whole step.
+    if let Some(action) = hit.as_deref()
+      && let Some(whole) =
+        view::tasks::whole(self.shown().shown_tasks(), action)
+    {
+      self.tooltips.set(action, whole);
+    }
+    // A file's link on a line of work: its whole path.
+    if let Some(action) = hit.as_deref()
+      && let Some((_, url)) = gloomy_core::markdown::parse_link_action(action)
+      && let Some(path) = url.strip_prefix(view::FILE_LINK)
+    {
+      self.tooltips.set(
+        action,
+        format!(
+          "{}  ·  opens in the editor",
+          view::titles::plain_markdown(path)
+        ),
+      );
+    }
     self.tooltips.hover(hit.as_deref(), pos, Instant::now());
     // Dragging along the effort meter sets the effort under the pointer.
     if self.interaction.is_pressed
@@ -3728,7 +3825,7 @@ fn verb_tip(verb: &str) -> &'static str {
 /// Brings the cards of `cache` up to date with `t`: new entries get
 /// cards, changed ones are rebuilt keeping their Markdown caches (so a
 /// streaming answer is parsed incrementally), removed ones go.
-fn sync(cache: &mut ListCache, t: &Transcript, theme: &Theme) {
+fn sync(cache: &mut ListCache, t: &Transcript, theme: &Theme, width: f32) {
   let old_keys = std::mem::take(&mut cache.keys);
   let mut old: Vec<Option<Widget>> = std::mem::take(&mut cache.items)
     .into_iter()
@@ -3746,21 +3843,21 @@ fn sync(cache: &mut ListCache, t: &Transcript, theme: &Theme) {
     let widget = match prev {
       Some(j) if old_keys[j].1 == item.rev => {
         kept += 1;
-        old
-          .get_mut(j)
-          .and_then(Option::take)
-          .unwrap_or_else(|| view::entry_widget(item, theme))
+        old.get_mut(j).and_then(Option::take).unwrap_or_else(|| {
+          view::entry_widget(item, theme, width, t.title_open(item.id))
+        })
       }
       Some(j) => {
         kept += 1;
         changed.push(i);
-        let mut new = view::entry_widget(item, theme);
+        let mut new =
+          view::entry_widget(item, theme, width, t.title_open(item.id));
         if let Some(o) = old.get_mut(j).and_then(Option::take) {
           keep_markdown(o, &mut new);
         }
         new
       }
-      None => view::entry_widget(item, theme),
+      None => view::entry_widget(item, theme, width, t.title_open(item.id)),
     };
     cache.items.push(widget);
     cache.keys.push((item.id, item.rev));
@@ -3808,18 +3905,27 @@ fn replace_markdown(w: &mut Widget, old: &mut HashMap<String, Widget>) {
       id: Some(id),
       source,
       style,
+      width,
+      bounds,
       ..
     } => {
       if let Some(mut o) = old.remove(id.as_str()) {
         if let Widget::Markdown {
           source: os,
           style: ost,
+          width: ow,
+          bounds: ob,
           ..
         } = &mut o
         {
           *os = std::mem::take(source);
           if ost != style {
             *ost = style.clone();
+          }
+          // A title's line, placed by hand at the width it was cut to.
+          if width.is_some() {
+            *ow = *width;
+            *ob = *bounds;
           }
         }
         *w = o;
@@ -3926,6 +4032,8 @@ mod tests_open;
 mod tests_sandbox;
 #[cfg(test)]
 mod tests_sizes;
+#[cfg(test)]
+mod tests_titles;
 
 /// The app menu's lines for the project's hooks that wait for approval.
 fn hook_menu_items(

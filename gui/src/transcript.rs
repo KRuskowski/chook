@@ -253,6 +253,9 @@ pub struct Transcript {
   /// The list was all done when the next question came: the card goes
   /// until the model writes a new one.
   pub tasks_put_away: bool,
+  /// Entries whose title was clicked open: shown whole below its line,
+  /// which is cut to the card's width.
+  titles_open: std::collections::HashSet<u64>,
 }
 
 impl Transcript {
@@ -507,6 +510,19 @@ impl Transcript {
         *expanded = !*expanded;
       }
     });
+  }
+
+  /// Shows or hides the whole title of entry `id` below its line.
+  pub fn toggle_title(&mut self, id: u64) {
+    if !self.titles_open.remove(&id) {
+      self.titles_open.insert(id);
+    }
+    self.update(id, |_| {});
+  }
+
+  /// Whether the whole title of entry `id` is on show.
+  pub fn title_open(&self, id: u64) -> bool {
+    self.titles_open.contains(&id)
   }
 
   /// Folds or unfolds the diff of the change entry `id`.

@@ -3629,3 +3629,189 @@ fn the_sandbox_popover_with_limits() {
   assert!(app.click("status:sandbox"));
   check("sandbox-limits", &mut app);
 }
+
+// Titles far wider than their cards: a command, paths, a search, an MCP
+// tool, a change and an approval. Each stays on one line inside its
+// card, cut with an ellipsis.
+
+const LONG_COMMAND: &str = "git log --oneline | head -3; ls .git/MERGE_HEAD \
+  2>&1 | less; cargo test --workspace --locked --all-targets -- \
+  --nocapture --test-threads=1 a_very_long_test_name_that_goes_on";
+
+const LONG_PATH: &str = "crates/chook-core/src/tools/a/very/deep/folder/\
+  that/goes/on/and/on/calc-engine-with-a-long-name.rs";
+
+fn long_title_lines() -> Vec<Incoming> {
+  let mut out = vec![event(json!({"type": "user_message",
+    "text": "Merge the helpers' work and run the tests"}))];
+  let tools = [
+    (
+      "t1",
+      "read",
+      format!("read {LONG_PATH} (lines 1-90)"),
+      "90 lines".to_string(),
+    ),
+    (
+      "t2",
+      "search",
+      "search `fn a_very_long_function_name_that_nobody_would_write(\
+       argument: &SomeType)` in crates/chook-core/src"
+        .to_string(),
+      "3 matches in 2 files".to_string(),
+    ),
+    (
+      "t3",
+      "mcp__a_server_with_a_long_name__create_review_comment",
+      "mcp__a_server_with_a_long_name__create_pull_request_review_comment"
+        .to_string(),
+      "created the comment".to_string(),
+    ),
+  ];
+  for (id, tool, title, detail) in tools {
+    out.push(event(
+      json!({"type": "tool_started", "id": id, "tool": tool,
+                          "label": "working"}),
+    ));
+    out.push(event(json!({"type": "tool_finished", "id": id,
+                          "outcome": "done", "title": title,
+                          "detail": detail, "tool": tool})));
+  }
+  out.extend([
+    event(json!({"type": "tool_started", "id": "c1",
+                 "tool": "run_command", "label": "running"})),
+    event(json!({"type": "command_started", "id": 1,
+                 "command": LONG_COMMAND, "cwd": ".", "tool_id": "c1"})),
+    event(json!({"type": "command_output", "id": 1,
+                 "text": "42fe742 Merge chook helper cpc-sdk\n59\n"})),
+    event(json!({"type": "command_finished", "id": 1, "exit_code": 0,
+                 "duration_ms": 1200, "output_bytes": 40,
+                 "output_lines": 2})),
+    event(
+      json!({"type": "tool_finished", "id": "c1", "outcome": "done",
+                 "title": format!("ran `{LONG_COMMAND}`")}),
+    ),
+    event(json!({"type": "change_shown",
+      "title": format!("edit_file {LONG_PATH}"),
+      "summary": format!("Edit {LONG_PATH} (+1 -1)"),
+      "diff": format!("--- a/{LONG_PATH}\n+++ b/{LONG_PATH}\n@@ -1 +1 @@\n\
+                       -a - b\n+a + b\n")})),
+    event(json!({"type": "approval_requested", "id": 1,
+      "title": format!("run_command `{LONG_COMMAND}`"),
+      "summary": format!("Run {LONG_COMMAND}"),
+      "diff": "", "verb": "run?", "class": "command", "target": "command",
+      "answers": ["yes", "no"]})),
+    event(json!({"type": "approval_resolved", "id": 1, "decision": "yes"})),
+  ]);
+  out
+}
+
+fn long_titles_at(size: Vec2) -> App {
+  let mut app = session_at(size, false);
+  app.pump(long_title_lines());
+  app
+}
+
+#[test]
+fn long_titles_cut_to_their_cards() {
+  let mut app = long_titles_at(Vec2::new(1100.0, 700.0));
+  check("long-titles", &mut app);
+  let mut app = long_titles_at(Vec2::new(700.0, 700.0));
+  check("long-titles-narrow", &mut app);
+}
+
+/// A box in window pixels: left, top, right, bottom.
+type Edges = (f32, f32, f32, f32);
+
+/// The transcript list's box and its cards' boxes, as laid out in
+/// `app`.
+fn list_cards(app: &App) -> (Edges, Vec<Edges>) {
+  use gloomy_core::Widget;
+  use gloomy_core::text_area::absolute_bounds;
+  let id = chook_gui::view::LIST_ID;
+  let b = absolute_bounds(&app.ui, &app.interaction, id).expect("the list");
+  fn find<'a>(w: &'a Widget, id: &str) -> Option<&'a Widget> {
+    match w {
+      Widget::VirtualList { id: i, .. } if i == id => Some(w),
+      Widget::Container { children, .. } => {
+        children.iter().find_map(|c| find(c, id))
+      }
+      _ => None,
+    }
+  }
+  let Some(Widget::VirtualList { items, state, .. }) = find(&app.ui, id) else {
+    panic!("no list");
+  };
+  let cards = state
+    .visible_range()
+    .map(|i| {
+      let c = items[i].bounds();
+      (
+        b.x + c.x,
+        b.y + c.y,
+        b.x + c.x + c.width,
+        b.y + c.y + c.height,
+      )
+    })
+    .collect();
+  ((b.x, b.y, b.x + b.width, b.y + b.height), cards)
+}
+
+/// Renders the long titles in a window of `size` logical pixels zoomed
+/// by `zoom`, and checks that nothing is drawn to the right of the
+/// cards: between each card's right edge and the list's, every pixel
+/// is the list's background. A title running past its card draws there
+/// (the list clips it only at its own edge).
+fn nothing_right_of_the_cards(size: Vec2, zoom: f32) {
+  let mut app = long_titles_at(size);
+  let name = format!("long-titles-{}x{}@{zoom}", size.x, size.y);
+  let Some(image) = render_zoomed(&name, &mut app, zoom) else {
+    return;
+  };
+  if let Some(dir) = std::env::var_os("CHOOK_GUI_DUMP") {
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    image.save(dir.join(format!("{name}.png"))).unwrap();
+  }
+  let ((_, top, right, bottom), cards) = list_cards(&app);
+  assert!(cards.len() >= 8, "{name}: {} cards", cards.len());
+  let px = |x: f32, y: f32| {
+    *image.get_pixel(
+      ((x * zoom) as u32).min(image.width() - 1),
+      ((y * zoom) as u32).min(image.height() - 1),
+    )
+  };
+  // The background: the list's right edge at its top.
+  let bg = px(right - 2.0, top + 2.0);
+  let mut stray = Vec::new();
+  for (_, ct, cr, cb) in cards {
+    let (y0, y1) =
+      ((ct.max(top) * zoom) as u32, (cb.min(bottom) * zoom) as u32);
+    let (x0, x1) = (((cr - 1.0) * zoom).ceil() as u32, (right * zoom) as u32);
+    for y in y0..y1.min(image.height()) {
+      for x in x0..x1.min(image.width()) {
+        let p = image.get_pixel(x, y);
+        if (0..3).any(|i| (p[i] as i32 - bg[i] as i32).abs() > 24) {
+          stray.push((x, y));
+        }
+      }
+    }
+  }
+  assert!(
+    stray.len() <= 4,
+    "{name}: {} pixels drawn right of the cards, first at {:?}",
+    stray.len(),
+    stray.first()
+  );
+}
+
+#[test]
+fn nothing_draws_past_the_cards_at_any_width_or_zoom() {
+  // Tall enough that the whole transcript shows (no scrollbar in the
+  // list's gutter).
+  nothing_right_of_the_cards(Vec2::new(700.0, 1000.0), 1.0);
+  nothing_right_of_the_cards(Vec2::new(1100.0, 1000.0), 1.0);
+  // 200 %: a window of 1100 pixels is 550 wide.
+  nothing_right_of_the_cards(Vec2::new(550.0, 1000.0), 2.0);
+  // 67 %: one of 1100 is 1642 wide.
+  nothing_right_of_the_cards(Vec2::new(1642.0, 1000.0), 0.67);
+}

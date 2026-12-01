@@ -24,6 +24,7 @@ use gloomy_core::widget::Color;
 use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 
 use crate::app::{App, Screen};
+use crate::elide::{self, Fit, Line, MarkdownLine};
 use crate::model::{
   ApprovalStage, Asked, Dialog, Model, Phase, PickRow, SessionRow, Tab,
   WorkspaceStage, effort_name, mode_name,
@@ -43,6 +44,7 @@ pub mod sandbox;
 pub mod settings;
 pub mod sidebar;
 pub mod tasks;
+pub mod titles;
 
 pub const LIST_ID: &str = "transcript";
 pub const COMPOSER_ID: &str = "composer";
@@ -223,7 +225,7 @@ fn web_link(text: &str, url: &str) -> String {
 /// What a web call got: the page's domain, its title as a link (opened
 /// only on a click), sizes and whether it was indexed; or a search's
 /// results. Links report `web<id>:link:<url>` (see `App::click`).
-fn web_card(id: u64, web: &Web, theme: &Theme) -> Widget {
+fn web_card(id: u64, web: &Web, theme: &Theme, room: f32) -> Widget {
   let c = &theme.colors;
   let link_style = small_md(theme, c.text_secondary, 12.5);
   match web {
@@ -245,13 +247,19 @@ fn web_card(id: u64, web: &Web, theme: &Theme) -> Widget {
       if p.truncated {
         meta.push_str(" · cut at the size limit");
       }
+      let chip = domain_chip(&p.domain, theme);
+      let chip_w = Rich::new()
+        .icon(Icon::Globe, c.text_secondary)
+        .add(" ", c.text)
+        .add(&ui::fit(&p.domain, FontFace::Sans, 12.0, 260.0), c.text)
+        .width(12.0)
+        + 2.0 * 3.0
+        + 4.0;
+      let meta = elide::end(&meta, FontFace::Sans, 12.0, room - chip_w - 12.0);
       let head = ui::row(
         8.0,
         22.0,
-        vec![
-          domain_chip(&p.domain, theme),
-          ui::label(&meta, 12.0, c.text_secondary),
-        ],
+        vec![chip, ui::label(&meta, 12.0, c.text_secondary)],
       );
       let title = p.title.clone().unwrap_or_else(|| p.url.clone());
       let link = ui::markdown(
@@ -2100,7 +2108,25 @@ const CHANGE_FOLD_AFTER: usize = 40;
 /// ... to its first this many lines.
 const CHANGE_FOLDED: usize = 24;
 
-pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
+/// The width of the text in a card ([`card`]) built for `width`: its
+/// margin and padding off.
+fn card_room(width: f32) -> f32 {
+  width - 2.0 * (4.0 + 12.0)
+}
+
+/// The width of the text of a line ([`indented`]) built for `width`.
+fn line_room(width: f32) -> f32 {
+  width - 2.0 * 3.0 - 14.0
+}
+
+/// The card of `item` for a transcript `width` pixels wide (the list's
+/// width less its padding); `open`: its title is shown whole.
+pub fn entry_widget(
+  item: &Item,
+  theme: &Theme,
+  width: f32,
+  open: bool,
+) -> Widget {
   let c = &theme.colors;
   let p = pal();
   let id = item.id;
@@ -2117,16 +2143,34 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       } else {
         (Icon::Sprout, "New conversation")
       };
-      let mut head = Rich::new().icon(icon, p.khaki).bold(what, p.khaki);
+      let mut head =
+        Line::new()
+          .icon(icon, p.khaki)
+          .bold(what, p.khaki, Fit::Keep);
       if let Some(t) = title {
-        head = head.add("  ·  ", c.text_disabled).add(t, c.text);
+        head = head.add("  ·  ", c.text_disabled, Fit::Keep).add(
+          &elide::first_line(t),
+          c.text,
+          Fit::End(2),
+        );
       }
       if *resumed {
-        head = head
-          .add("  ·  ", c.text_disabled)
-          .add(&format!("{messages} messages"), c.text_secondary);
+        head = head.add(
+          &format!("  ·  {messages} messages"),
+          c.text_secondary,
+          Fit::Drop(1),
+        );
       }
-      let mut children = vec![head.label(13.0)];
+      let room = card_room(width);
+      let mut children =
+        vec![titles::label_row(id, &head, 13.0, room, open, theme)];
+      if open && let Some(t) = title {
+        children.push(ui::markdown(
+          Some(format!("e{id}-title")),
+          &titles::plain_markdown(t),
+          small_md(theme, c.text_secondary, 12.5),
+        ));
+      }
       if !notes.is_empty() {
         let text = notes.join("\n\n");
         children.push(ui::markdown(
@@ -2268,37 +2312,57 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         ToolState::Failed => (Icon::CircleX.into(), c.error),
         ToolState::Skipped => (Icon::CircleSlash.into(), c.text_disabled),
       };
-      let what = match state {
-        ToolState::Preparing => format!("preparing {tool}…"),
-        ToolState::Running => format!("{label}…"),
-        // The file a call read or changed: a link into the editor.
-        ToolState::Done => {
-          let t = title.clone().unwrap_or_else(|| label.clone());
-          match changed_file(&t) {
-            Some(path) => file_link(&t, &path),
-            None => t,
+      let mut lead = format!("**{dot}** ");
+      if *step {
+        // A step under the call before it.
+        lead = format!("{} {lead}", Icon::CornerDownRight);
+      }
+      let mut line = MarkdownLine::new().text(&lead, Fit::Keep);
+      let text = |t: &str| elide::first_line(t);
+      line = match state {
+        ToolState::Preparing => {
+          line.text(&format!("preparing {tool}…"), Fit::End(2))
+        }
+        ToolState::Running => {
+          line.text(&text(&format!("{label}…")), Fit::End(2))
+        }
+        _ => {
+          // The file a call read or changed: its path cut in the
+          // middle, and once done a link into the editor.
+          let t = text(title.as_deref().unwrap_or(label));
+          let link = |p: &str| format!("{FILE_LINK}{p}");
+          match changed_file(&t).and_then(|p| file_link_parts(&t, &p)) {
+            Some((before, path, after)) => line
+              .text(&before, Fit::Keep)
+              .path(
+                &path,
+                (*state == ToolState::Done).then(|| link(&path)).as_deref(),
+                Fit::Middle(2),
+              )
+              .text(&after, Fit::End(1)),
+            None => line.text(&t, Fit::End(2)),
           }
         }
-        _ => title.clone().unwrap_or_else(|| label.clone()),
       };
-      let mut text = format!("**{dot}** {what}");
       // A web card says it all below.
       if let Some(d) =
         detail.as_ref().filter(|d| !d.is_empty() && web.is_none())
       {
-        text.push_str(" · ");
-        text.push_str(d);
+        line = line.text(&format!(" · {}", text(d)), Fit::End(0));
       }
       let mut s = small_md(theme, c.text_secondary, 13.0);
       s.strong = Some(color);
-      if *step {
-        // A step under the call before it.
-        text = format!("{} {text}", Icon::CornerDownRight);
+      let room = line_room(width);
+      let row =
+        titles::markdown_row(id, body_id, &line, s.clone(), room, open, theme);
+      let mut parts = vec![row];
+      if open && let Some(whole) = titles::whole(&item.entry) {
+        let mut s = small_md(theme, c.text_secondary, 12.5);
+        s.strong = Some(color);
+        parts.push(ui::markdown(Some(format!("e{id}-title")), &whole, s));
       }
-      let line = ui::markdown(body_id, &text, s);
-      let mut parts = vec![line];
       if let Some(w) = web {
-        parts.push(web_card(id, w, theme));
+        parts.push(web_card(id, w, theme, room));
       }
       if let Some(files) = attach::card_files(id, attachments, true, theme) {
         parts.push(files);
@@ -2338,13 +2402,13 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
             (Icon::CircleX.into(), c.error, "ended".into())
           }
         };
-      let first = command.lines().next().unwrap_or("");
-      let shown: String = first.chars().take(120).collect();
-      let mut head = Rich::new()
+      // Very long commands: only what a line can ever show is measured.
+      let first: String =
+        elide::first_line(command).chars().take(1000).collect();
+      let mut head = Line::new()
         .icon(icon, color)
-        .bold(&format!("$ {shown}"), c.text)
-        .add("  ", c.text)
-        .add(&state, color);
+        .bold(&format!("$ {first}"), c.text, Fit::End(3))
+        .add(&format!("  {state}"), color, Fit::Keep);
       if !*running {
         head = head.add(
           &format!(
@@ -2352,15 +2416,26 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
             *duration_ms as f64 / 1000.0
           ),
           c.text_secondary,
+          Fit::Drop(1),
         );
       }
       if cwd != "." {
-        head = head.add(&format!("  ·  in {cwd}"), c.text_disabled);
+        head =
+          head.add(&format!("  ·  in {cwd}"), c.text_disabled, Fit::Drop(0));
       }
       if *background {
-        head = head.add("  ·  background", c.text_disabled);
+        head = head.add("  ·  background", c.text_disabled, Fit::Drop(2));
       }
-      let mut children = vec![head.label(13.0)];
+      let room = card_room(width);
+      let mut children =
+        vec![titles::label_row(id, &head, 13.0, room, open, theme)];
+      if open && let Some(whole) = titles::whole(&item.entry) {
+        children.push(ui::markdown(
+          Some(format!("e{id}-title")),
+          &whole,
+          ui::markdown_style(theme),
+        ));
+      }
       let all: Vec<&str> = output.trim_end_matches('\n').lines().collect();
       const FOLDED: usize = 12;
       let from = if *expanded {
@@ -2434,15 +2509,25 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
       }
       let f = fence(&shown);
       let text = format!("{f}diff\n{shown}\n{f}");
-      let mut children = vec![
-        Rich::new()
-          .icon(Icon::FileDiff, c.success)
-          .bold(title, c.text)
-          .add("  ", c.text)
-          .add(summary, c.text_secondary)
-          .label(13.0),
-        ui::markdown(body_id, &text, ui::markdown_style(theme)),
-      ];
+      let head = Line::new()
+        .icon(Icon::FileDiff, c.success)
+        .bold(&elide::first_line(title), c.text, Fit::Middle(2))
+        .add(
+          &format!("  {}", elide::first_line(summary)),
+          c.text_secondary,
+          Fit::End(1),
+        );
+      let room = card_room(width);
+      let mut children =
+        vec![titles::label_row(id, &head, 13.0, room, open, theme)];
+      if open && let Some(whole) = titles::whole(&item.entry) {
+        children.push(ui::markdown(
+          Some(format!("e{id}-title")),
+          &whole,
+          small_md(theme, c.text_secondary, 12.5),
+        ));
+      }
+      children.push(ui::markdown(body_id, &text, ui::markdown_style(theme)));
       let mut buttons = Vec::new();
       if all.len() > CHANGE_FOLD_AFTER {
         let label = if *expanded {
@@ -2488,12 +2573,43 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
         }
         Some(d) => (decision_text(*d).to_string(), c.error, Icon::ShieldOff),
       };
-      let mut r = Rich::new().icon(icon, color).add(title, c.text);
+      let fit = if changed_file(title).is_some() {
+        Fit::Middle(2)
+      } else {
+        Fit::End(2)
+      };
+      let mut r = Line::new().icon(icon, color).add(
+        &elide::first_line(title),
+        c.text,
+        fit,
+      );
       if !summary.is_empty() {
-        r = r.add("  ", c.text).add(summary, c.text_secondary);
+        r = r.add(
+          &format!("  {}", elide::first_line(summary)),
+          c.text_secondary,
+          Fit::End(1),
+        );
       }
-      r = r.add("  →  ", c.text_disabled).add(&answer, color);
-      indented(r.label(13.0))
+      r = r.add("  →  ", c.text_disabled, Fit::Keep).add(
+        &answer,
+        color,
+        Fit::Keep,
+      );
+      let row = titles::label_row(id, &r, 13.0, line_room(width), open, theme);
+      match titles::whole(&item.entry).filter(|_| open) {
+        Some(whole) => indented(ui::column(
+          4.0,
+          vec![
+            row,
+            ui::markdown(
+              Some(format!("e{id}-title")),
+              &whole,
+              small_md(theme, c.text_secondary, 12.5),
+            ),
+          ],
+        )),
+        None => indented(row),
+      }
     }
     Entry::Turn {
       outcome,
@@ -2658,12 +2774,21 @@ pub fn entry_widget(item: &Item, theme: &Theme) -> Widget {
           titles.join(", ")
         ),
       };
-      let mut line = Rich::new()
+      let room = width - 8.0;
+      let mut line = Line::new()
         .icon(Icon::History, p.sky)
-        .add(&text, c.text_disabled)
+        .add(&text, c.text_disabled, Fit::End(1))
+        .fit(11.5, room)
+        .rich
         .label(11.5);
-      if let Widget::Label { text_align, .. } = &mut line {
+      if let Widget::Label {
+        text_align,
+        width: w,
+        ..
+      } = &mut line
+      {
         *text_align = gloomy_core::widget::TextAlign::Right;
+        *w = w.min(room);
       }
       margin(line)
     }
@@ -3856,22 +3981,47 @@ pub fn approval_card(app: &App, tab: &Tab, id: u64, asked: &Asked) -> Widget {
   let stage = &app.model.approval_stage;
   let focused = app.approval_focused();
   let mut children = Vec::new();
-  let mut head = Rich::new()
+  // The title and the summary cut to the card; whole on hover, and
+  // below them on a click.
+  let room = card_room(app.list_width());
+  let open = app.model.shown().title_open(id);
+  let fit = if changed_file(&req.title).is_some() {
+    Fit::Middle(3)
+  } else {
+    Fit::End(3)
+  };
+  let mut head = Line::new()
     .icon(Icon::ShieldAlert, c.warning)
-    .bold(&req.title, c.text)
-    .add("  ", c.text)
-    .bold(&req.verb, p.khaki);
+    .bold(&elide::first_line(&req.title), c.text, fit)
+    .bold(&format!("  {}", req.verb), p.khaki, Fit::Keep);
   if let Some(name) = helper {
     head = head
-      .add("   ", c.text)
+      .add("   ", c.text, Fit::Drop(1))
       .icon(Icon::Bot, p.lavender)
-      .add("helper ", c.text_secondary)
-      .bold(name, p.lavender)
-      .add(" asks", c.text_secondary);
+      .add("helper ", c.text_secondary, Fit::Drop(1))
+      .bold(name, p.lavender, Fit::End(2))
+      .add(" asks", c.text_secondary, Fit::Drop(1));
   }
-  children.push(head.label(15.0));
+  children.push(titles::label_row(id, &head, 15.0, room, open, theme));
   if !req.summary.is_empty() {
-    children.push(ui::label(&req.summary, 13.0, c.text_secondary));
+    let summary = Line::new().add(
+      &elide::first_line(&req.summary),
+      c.text_secondary,
+      Fit::End(1),
+    );
+    children.push(titles::label_row(id, &summary, 13.0, room, open, theme));
+  }
+  if open {
+    let mut whole = titles::plain_markdown(&req.title);
+    if !req.summary.is_empty() {
+      whole.push_str("\n\n");
+      whole.push_str(&titles::plain_markdown(&req.summary));
+    }
+    children.push(ui::markdown(
+      Some(format!("e{id}-title")),
+      &whole,
+      small_md(theme, c.text_secondary, 12.5),
+    ));
   }
   if req.unconfined {
     // Why there is no Session and no Always.
@@ -5341,18 +5491,20 @@ pub fn changed_file(title: &str) -> Option<String> {
 /// The scheme of the links that open a file in the editor.
 pub const FILE_LINK: &str = "chook-file:";
 
-/// `title` with `path` in it as a link that opens it in the editor (left
-/// as it is for a path a Markdown link cannot hold).
-fn file_link(title: &str, path: &str) -> String {
+/// `title` split around `path`, for a link that opens it in the editor:
+/// the text before it, the path and the text after it. None for a path
+/// a Markdown link cannot hold.
+fn file_link_parts(
+  title: &str,
+  path: &str,
+) -> Option<(String, String, String)> {
   let plain = |c: char| !c.is_whitespace() && !"()[]<>`*_\\".contains(c);
-  match title.find(path) {
-    Some(i) if path.chars().all(plain) => format!(
-      "{}[{path}]({FILE_LINK}{path}){}",
-      &title[..i],
-      &title[i + path.len()..]
-    ),
-    _ => title.to_string(),
-  }
+  let i = title.find(path).filter(|_| path.chars().all(plain))?;
+  Some((
+    title[..i].to_string(),
+    path.to_string(),
+    title[i + path.len()..].to_string(),
+  ))
 }
 
 /// The width the editor takes beside the conversation, 0 when it is not
