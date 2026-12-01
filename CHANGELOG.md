@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 — 2026-12-01
+
+chook now reads Word, Excel and PowerPoint files, the desktop app gets a proper team board view and keeps long titles inside their cards, files and diffs open while chook works, and commands without a sandbox are asked about honestly.
 
 - **The team board in the desktop app has a view of its own.** When chook works with helpers, the notes they leave for each other (decisions, interfaces, claims on files, questions) used to open in a panel that floated over the conversation, squeezed it into a narrow column, and with a long board ran out of its frame and over the task list, the message field and the status line. Now the board opens in place of the conversation, like the memory view: a compact list of the entries, newest first, one line each, with filters (kind, author, unread, kept) and a search; the entry you pick shows in full on the right, with its files (a click opens one), the other entries about the same files, **Keep as project note**, and **Ask** its author. Open it with the new sticky-note button at the top, the BOARD heading in the sidebar, the menu (☰), Ctrl+Shift+B or `/board`; the project's name or the speech-bubble button takes you back to the conversation.
 - New entries are marked as unread until you look at them, counted on the board's button and in the sidebar, and come in while the board is open without moving what you are reading. **Mark all read** clears them. The sidebar keeps the three newest as a preview.

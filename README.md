@@ -15,7 +15,7 @@ Download from the [releases page](https://github.com/KRuskowski/chook/releases):
 | System | Download |
 |---|---|
 | Windows | `chook-<version>-x86_64.msi`: no administrator rights needed, adds **chook** (terminal) and **chook desktop** to the Start menu, keeps itself up to date |
-| Debian, Ubuntu | chook's apt repository, so `apt upgrade` updates it ([four setup lines](docs/install.md#debian-and-ubuntu)), or the packages: `sudo apt install ./chook_0.2.3-1_amd64.deb ./chook-gui_0.2.3-1_amd64.deb` |
+| Debian, Ubuntu | chook's apt repository, so `apt upgrade` updates it ([four setup lines](docs/install.md#debian-and-ubuntu)), or the packages: `sudo apt install ./chook_0.2.4-1_amd64.deb ./chook-gui_0.2.4-1_amd64.deb` |
 | Any Linux | `chook-<version>-x86_64.AppImage`: chook and the desktop app in one file that updates itself (`aarch64` for ARM64); `chook-<version>-x86_64-linux.tar.gz`: one static binary for scripts and servers |
 | From source (also macOS) | `cargo install --git https://github.com/KRuskowski/chook chook` with Rust 1.91 or newer; the desktop app: `cd gui && cargo build --release` |
 
@@ -59,7 +59,7 @@ In the chat, type `/` for the list of commands, Shift+Tab to switch the mode, an
 
 **Long sessions.** When the context fills up, chook summarizes the older part and keeps everything it took out searchable; long jobs go on for hundreds of steps, and chook notices when the model goes in circles. [docs/context.md](docs/context.md)
 
-**And more.** Web pages and search ([docs/web.md](docs/web.md)), pictures, PDFs and large documents ([docs/documents.md](docs/documents.md)), MCP tool servers ([docs/mcp.md](docs/mcp.md)), hooks ([docs/hooks.md](docs/hooks.md)), JSON output for scripts and CI ([docs/scripting.md](docs/scripting.md)), and `chook serve --stdio` for programs that drive it ([docs/protocol.md](docs/protocol.md)).
+**And more.** Web pages and search ([docs/web.md](docs/web.md)), pictures, PDFs, Word, Excel and PowerPoint files, and large documents ([docs/documents.md](docs/documents.md)), MCP tool servers ([docs/mcp.md](docs/mcp.md)), hooks ([docs/hooks.md](docs/hooks.md)), JSON output for scripts and CI ([docs/scripting.md](docs/scripting.md)), and `chook serve --stdio` for programs that drive it ([docs/protocol.md](docs/protocol.md)).
 
 ## Documentation
 
