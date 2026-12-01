@@ -381,6 +381,19 @@ impl App {
         }
       }
       ("mem-save", _) => self.save_note(),
+      ("mem-editor", _) => {
+        // The note's text in the editor (see `open_in_editor`).
+        let d = self.model.memory().and_then(|v| v.details.clone());
+        if let Some(d) = d {
+          self.open_in_editor(super::EditorDoc::memory_note(
+            &fact_ref(&d.fact),
+            &d.fact.description,
+            &d.body,
+            d.fact.kind,
+            d.fact.importance,
+          ));
+        }
+      }
       ("mem-cancel", _) => self.model.memory_cancel_edit(),
       ("mem-imp", n) => {
         if let Ok(n) = n.parse() {

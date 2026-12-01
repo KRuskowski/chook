@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "path": {
+      "description": "A [`FileText::path`].",
+      "type": "string"
+    },
+    "revision": {
+      "description": "The revision the text was based on (from `files/read`, or from a\nconflict's answer to overwrite the change made elsewhere).",
+      "type": "string"
+    },
+    "text": {
+      "description": "The new text: UTF-8, at most 8 MiB.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "text",
+    "revision"
+  ],
+  "title": "FileWriteParams",
+  "type": "object"
+}

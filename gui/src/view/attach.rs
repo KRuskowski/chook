@@ -304,7 +304,7 @@ pub fn chips(app: &App) -> Option<Widget> {
 }
 
 /// The paperclip and the screenshot button left of the composer, and
-/// the larger editor (Ctrl+G).
+/// the editor (Ctrl+G).
 pub fn composer_tools(app: &App) -> Vec<Widget> {
   let theme = &app.theme;
   let mut out = Vec::new();
@@ -349,7 +349,7 @@ pub fn tooltips() -> Vec<(&'static str, &'static str)> {
     ),
     (
       "editor:open",
-      "A larger editor for the message <kbd>Ctrl+G</kbd>",
+      "Write the message in the editor <kbd>Ctrl+G</kbd>",
     ),
   ]
 }

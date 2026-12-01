@@ -1251,6 +1251,28 @@ impl Engine {
     })
   }
 
+  /// A project file's text for the user's editor (`files/read`). Waits
+  /// for a running turn, as the file tools are the turn's meanwhile.
+  pub fn files_read(
+    &self,
+    path: String,
+  ) -> impl Future<Output = Result<p::FileText>> + Send + 'static {
+    self
+      .call_sync(move |st| st.files_read(&path))
+      .map(|r| r.and_then(|x| x))
+  }
+
+  /// Saves a project file as the user (`files/write`): see
+  /// [`crate::user_files`]. Waits for a running turn.
+  pub fn files_write(
+    &self,
+    params: p::FileWriteParams,
+  ) -> impl Future<Output = Result<p::FileWritten>> + Send + 'static {
+    self
+      .call_sync(move |st| st.files_write(&params))
+      .map(|r| r.and_then(|x| x))
+  }
+
   /// `/init`: a turn in which the model looks through the project and
   /// proposes a `CHOOK.md`, or improvements to the instruction file
   /// there; the file is always shown for approval.
@@ -5159,6 +5181,47 @@ impl State {
       ),
       Some(_) => None,
     }
+  }
+
+  fn file_agent(&self) -> Result<&agent::Agent> {
+    self.session.agent.as_ref().ok_or_else(|| {
+      anyhow!("this chat has no file tools, so it cannot open files")
+    })
+  }
+
+  /// `files/read`.
+  fn files_read(&self, path: &str) -> Result<p::FileText> {
+    crate::user_files::read(self.file_agent()?, path)
+  }
+
+  /// `files/write`: kept under the conversation's latest question.
+  fn files_write(&self, params: &p::FileWriteParams) -> Result<p::FileWritten> {
+    let agent = self.file_agent()?;
+    let question = self
+      .conv
+      .messages
+      .iter()
+      .rposition(|m| m.role == "user")
+      .map(|index| crate::user_files::Question {
+        index,
+        text: &self.conv.messages[index].content,
+      });
+    let turn = question.as_ref().map(|q| q.index as u64);
+    let rec = self
+      .checkpoints
+      .as_deref()
+      .map(|r| (r, self.conv.id.as_deref()));
+    let (written, files) =
+      crate::user_files::write(agent, params, rec, question)?;
+    if let Some(turn) = turn
+      && !files.is_empty()
+    {
+      self
+        .shared
+        .sink
+        .emit(Event::CheckpointRecorded { turn, files });
+    }
+    Ok(written)
   }
 
   /// Every question of the conversation, with what its turn changed.

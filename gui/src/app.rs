@@ -56,8 +56,9 @@ use crate::transcript::{Entry, Transcript};
 use crate::view::memory::MEM_SEARCH_ID;
 use crate::view::{
   self, APPROVAL_ID, COMPOSER_ID, FOLDER_ID, HELPER_NAME_ID, LIST_ID,
-  MEM_BODY_ID, MEM_DESC_ID, MEM_NAME_ID, PATH_ID, PROJECT_NAME_ID, REASON_ID,
-  RENAME_ID, SESSIONS_SEARCH_ID, STATUS_ID, WS_FIELD_ID,
+  MEM_BODY_ID, MEM_DESC_ID, MEM_NAME_ID, OPEN_FILE_ID, PATH_ID,
+  PROJECT_NAME_ID, REASON_ID, RENAME_ID, SESSIONS_SEARCH_ID, STATUS_ID,
+  WS_FIELD_ID,
 };
 use chook_protocol::history::History;
 
@@ -72,7 +73,7 @@ mod settings;
 mod sizes;
 
 pub use attach::GlueRequest;
-pub use editor::EditorState;
+pub use editor::{DocKind, EditorDoc, EditorPane, EditorTab, FindBar};
 pub use memory::MemDrag;
 pub use open::FolderPurpose;
 pub use sessions::TabInfo;
@@ -195,6 +196,8 @@ pub struct App {
   pub launch: Option<Launch>,
   /// The folders popover's path field and its read-only switch.
   pub folder_input: String,
+  /// The folders popover's field of a file to open in the editor.
+  pub open_file_input: String,
   pub folder_read_only: bool,
   /// The user went back to the folder choice; the glue stops chook.
   pub close_request: bool,
@@ -278,10 +281,9 @@ pub struct App {
   /// A picture shown larger: its key among gloomy's pictures, and what
   /// it is.
   pub lightbox: Option<(String, String)>,
-  /// Ctrl+G: the larger editor of the message, while open.
-  pub editor: Option<EditorState>,
-  /// The editor's text kept by Esc, with the composer's text then.
-  editor_kept: Option<(String, String)>,
+  /// The editor's tabs (the message of Ctrl+G, instructions, notes,
+  /// project files), while any is open.
+  pub editor: Option<EditorPane>,
   /// Images wait for a yes: the model does not see them.
   pub confirm_blind: bool,
   /// The Settings view, while open (in place of the screen).
@@ -344,6 +346,8 @@ impl App {
       ("ctrl+w", "close-tab"),
       ("ctrl+b", "sidebar"),
       ("ctrl+g", "editor"),
+      ("ctrl+e", "editor-toggle"),
+      ("ctrl+shift+e", "editor-max"),
       ("ctrl+shift+o", "open-folder"),
       ("ctrl+,", "settings"),
     ] {
@@ -395,6 +399,7 @@ impl App {
       mem_arriving: HashSet::new(),
       launch: None,
       folder_input: String::new(),
+      open_file_input: String::new(),
       folder_read_only: false,
       mem_name: String::new(),
       mem_desc: String::new(),
@@ -442,7 +447,6 @@ impl App {
       drop_hover: false,
       lightbox: None,
       editor: None,
-      editor_kept: None,
       confirm_blind: false,
       settings_view: None,
       config: ConfigState::default(),
@@ -799,6 +803,7 @@ impl App {
   pub fn rebuild(&mut self) {
     // The sizes the views build with (Settings › Appearance).
     crate::ui::set_text_sizes(self.text_sizes());
+    self.editor_replies();
     self.harvest();
     self.track_motion();
     self.memory_track();
@@ -855,8 +860,19 @@ impl App {
     self.interaction.effects = self.effects.get_mut().drain(..).collect();
   }
 
-  /// Builds the main tree and lays it out.
+  /// Builds the main tree and lays it out, with the editor's marks over
+  /// its text.
   fn build_ui(&mut self) {
+    self.build_tree();
+    // A large file's coloured lines that moved with the scrolling need
+    // the tree built once more.
+    if self.editor_after_layout() {
+      self.build_tree();
+      self.editor_after_layout();
+    }
+  }
+
+  fn build_tree(&mut self) {
     self.ui = match self.screen {
       _ if self.settings_view.is_some() => view::settings::page(self),
       Screen::Choose { .. } => view::chooser(self),
@@ -1177,14 +1193,6 @@ impl App {
         body,
         size,
         &view::modal_style(&theme, 460.0),
-      ));
-    } else if in_session && self.editor.is_some() {
-      let body = view::editor::editor(self);
-      let width = view::editor::width(size);
-      layers.push(overlay::modal_layer(
-        body,
-        size,
-        &view::modal_style(&theme, width),
       ));
     } else if in_session && self.lightbox.is_some() {
       layers.push(view::attach::lightbox(self));
@@ -1512,8 +1520,7 @@ impl App {
               | Dialog::ConfirmHook(_)
               | Dialog::Rewind(_)
           )
-        ) || self.editor.is_some()
-          || self.lightbox.is_some()
+        ) || self.lightbox.is_some()
           || self.confirm_blind))
   }
 
@@ -1588,10 +1595,6 @@ impl App {
       return;
     }
     if self.screen == Screen::Session {
-      if self.editor.is_some() {
-        self.editor_key(ev, clip);
-        return;
-      }
       if self.lightbox.is_some() {
         if matches!(key, Some(Key::Escape | Key::Enter | Key::Space)) {
           self.lightbox = None;
@@ -1666,6 +1669,10 @@ impl App {
     }
     if self.popover_open() {
       self.popover_key(ev, clip);
+      return;
+    }
+    if self.editor_focused() {
+      self.editor_key(ev, clip);
       return;
     }
     if matches!(self.model.dialog, Some(Dialog::RenameHelper(_))) {
@@ -2037,8 +2044,16 @@ impl App {
       }
       Some(Dialog::Sandbox(_)) => self.sandbox_key(ev, clip),
       Some(Dialog::Folders) => {
+        // Tab between the folder to add and the file to open.
+        let on_file = self.focus_is(OPEN_FILE_ID);
+        if key == Some(Key::Tab) {
+          let to = if on_file { FOLDER_ID } else { OPEN_FILE_ID };
+          self.interaction.focused_id = Some(to.into());
+          return;
+        }
         if let Some(o) = self.overlay.as_mut() {
-          self.interaction.focused_id = Some(FOLDER_ID.into());
+          let to = if on_file { OPEN_FILE_ID } else { FOLDER_ID };
+          self.interaction.focused_id = Some(to.into());
           handle_input_event(o, &mut self.interaction, ev, clip);
           self.text_events();
         }
@@ -2151,6 +2166,8 @@ impl App {
       }
       "sidebar" => self.toggle_sidebar(),
       "editor" => self.open_editor(),
+      "editor-toggle" => self.editor_toggle(),
+      "editor-max" => self.editor_maximize(),
       "mode" => self.model.cycle_mode(),
       // Several sessions: the tabs; one: its agents.
       "next-tab" if self.sessions.len() > 1 => self.cycle_session(true),
@@ -2357,6 +2374,7 @@ impl App {
           HELPER_NAME_ID => self.helper_name = text,
           PATH_ID => self.path_input = text,
           FOLDER_ID => self.folder_input = text,
+          OPEN_FILE_ID => self.open_file_input = text,
           view::sandbox::SANDBOX_CMD_ID => self.model.sandbox_typed(text),
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
           | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
@@ -2364,10 +2382,13 @@ impl App {
           }
           PROJECT_NAME_ID => self.project_name = text,
           view::instructions::INSTR_ID => self.instr_text = text,
-          view::editor::EDITOR_ID => {
-            if let Some(e) = &mut self.editor {
-              e.text = text;
-            }
+          view::editor::FIND_ID
+          | view::editor::REPLACE_ID
+          | view::editor::GOTO_ID => {
+            self.editor_bar_text(&id, text, false, false)
+          }
+          _ if id.starts_with(view::editor::FIELD_PREFIX) => {
+            self.editor_changed(&id, text)
           }
           _ => {}
         },
@@ -2396,6 +2417,12 @@ impl App {
             self.memory_text(&id, text, true)
           }
           PATH_ID => self.open(Path::new(text.trim())),
+          OPEN_FILE_ID => self.open_typed_file(),
+          view::editor::FIND_ID
+          | view::editor::REPLACE_ID
+          | view::editor::GOTO_ID => {
+            self.editor_bar_text(&id, text, true, false)
+          }
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
           | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
             self.settings_text(&id, text, true)
@@ -2643,6 +2670,13 @@ impl App {
       Tab::Main | Tab::Workspace(_) => None,
     };
     // A link on a web card: only on the user's click, only the web.
+    // A file named on a line of work: into the editor.
+    if let Some((_, url)) = gloomy_core::markdown::parse_link_action(action)
+      && let Some(path) = url.strip_prefix(view::FILE_LINK)
+    {
+      self.open_in_editor(EditorDoc::file(path));
+      return true;
+    }
     if let Some((widget, url)) =
       gloomy_core::markdown::parse_link_action(action)
       && widget.starts_with("web")
@@ -2667,9 +2701,6 @@ impl App {
     match (verb, arg) {
       ("splash", "details") => self.splash_details = !self.splash_details,
       ("splash", "keys") => self.splash_keys = !self.splash_keys,
-      ("modal", "scrim") if self.editor.is_some() => {
-        self.close_editor(false, false)
-      }
       ("modal", "scrim") if self.lightbox.is_some() => self.lightbox = None,
       ("modal", "scrim") if self.confirm_blind => self.blind_answer(false),
       ("modal", "scrim") => {
@@ -2685,11 +2716,7 @@ impl App {
       ("lightbox", _) => self.lightbox = None,
       ("blind", "send") => self.blind_answer(true),
       ("blind", "keep") => self.blind_answer(false),
-      ("editor", "open") => self.open_editor(),
-      ("editor", "apply") => self.close_editor(true, false),
-      ("editor", "send") => self.close_editor(true, true),
-      ("editor", "close") => self.close_editor(false, false),
-      ("editor", "preview") => self.editor_preview(),
+      ("editor", _) if self.editor_click(action) => {}
       ("editor-opt", which) => self.editor_option(which),
       ("modal", "card") => {}
       _ if action == POPOVER_DISMISS_ACTION => self.close_popover(),
@@ -3115,6 +3142,7 @@ impl App {
       }
       ("folders", _) => self.open_popover("folders", |m| m.open_folders()),
       ("folder-add", _) => self.add_folder(),
+      ("folder-open-file", _) => self.open_typed_file(),
       ("folder-ro", _) => self.folder_read_only = !self.folder_read_only,
       ("folder-remove", i) => {
         let name = self
@@ -3326,12 +3354,18 @@ impl App {
   /// (an editor whose long lines do not wrap), positive `delta.y`
   /// towards the end.
   pub fn scroll_by(&mut self, pos: Vec2, delta: Vec2) {
+    let field = self
+      .editor
+      .as_ref()
+      .and_then(|e| e.tab())
+      .map(|t| t.field())
+      .unwrap_or_default();
     let mut interaction = std::mem::take(&mut self.interaction);
     if let Some(t) = self.pointer_tree() {
       // Sideways only in the editors: the rest of the window does not
       // scroll sideways, and a touchpad's slightly diagonal swipe must
       // not move it.
-      let in_editor = [view::instructions::INSTR_ID, view::editor::EDITOR_ID]
+      let in_editor = [view::instructions::INSTR_ID, field.as_str()]
         .iter()
         .any(|id| {
           gloomy_core::text_area::absolute_bounds(t, &interaction, id)
@@ -3403,6 +3437,53 @@ fn static_tooltips_base() -> Tooltips {
       "Your standing instructions (CHOOK.md) <kbd>Ctrl+Shift+I</kbd>",
     ),
     ("instr-save", "Save the file <kbd>Ctrl+S</kbd>"),
+    ("mem-editor", "Edit the note's text in the editor"),
+    (
+      "instr-editor",
+      "Open it in the editor, beside the conversation",
+    ),
+    (
+      "editor:preview",
+      "Markdown's preview beside the text <kbd>Ctrl+P</kbd>",
+    ),
+    (
+      "editor:max",
+      "The editor in the conversation's place, or beside it \
+       <kbd>Ctrl+Shift+E</kbd>",
+    ),
+    (
+      "editor:hide",
+      "Back to the conversation; the tabs stay <kbd>Esc</kbd> \
+       (<kbd>Ctrl+E</kbd> shows them again)",
+    ),
+    ("editor:save", "Save <kbd>Ctrl+S</kbd>"),
+    ("editor:goto", "Go to a line <kbd>Ctrl+L</kbd>"),
+    ("editor:find-opt:case", "Match case <kbd>Alt+C</kbd>"),
+    ("editor:find-opt:word", "Whole words <kbd>Alt+W</kbd>"),
+    (
+      "editor:find-opt:regex",
+      "Regular expression <kbd>Alt+R</kbd>",
+    ),
+    (
+      "editor:find-next",
+      "Next match <kbd>Enter</kbd> <kbd>F3</kbd>",
+    ),
+    (
+      "editor:find-prev",
+      "Previous match <kbd>Shift+Enter</kbd> <kbd>Shift+F3</kbd>",
+    ),
+    ("editor:find-close", "Close the bar <kbd>Esc</kbd>"),
+    ("editor:replace", "Replace <kbd>Ctrl+H</kbd>"),
+    ("editor:replace-one", "Replace this match <kbd>Enter</kbd>"),
+    (
+      "editor:replace-all",
+      "Replace every match <kbd>Ctrl+Enter</kbd>",
+    ),
+    ("editor:send", "Send the message <kbd>Ctrl+Enter</kbd>"),
+    (
+      "editor:apply",
+      "The text back into the message field <kbd>Ctrl+S</kbd>",
+    ),
     (
       "editor-opt:numbers",
       "Line numbers on the left; a click on one selects the line",
@@ -3726,6 +3807,8 @@ fn expand_home(p: &Path) -> PathBuf {
 mod tests;
 #[cfg(test)]
 mod tests_attach;
+#[cfg(test)]
+mod tests_editor;
 #[cfg(test)]
 mod tests_open;
 #[cfg(test)]

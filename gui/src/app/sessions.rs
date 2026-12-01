@@ -33,8 +33,7 @@ pub(crate) struct Parked {
   ws_text: String,
   instr_text: String,
   drafts: Vec<crate::attach::Draft>,
-  editor: Option<super::EditorState>,
-  editor_kept: Option<(String, String)>,
+  editor: Option<super::EditorPane>,
   confirm_blind: bool,
   lightbox: Option<(String, String)>,
   popover_anchor: Option<String>,
@@ -83,7 +82,6 @@ impl Parked {
       instr_text: String::new(),
       drafts: Vec::new(),
       editor: None,
-      editor_kept: None,
       confirm_blind: false,
       lightbox: None,
       popover_anchor: None,
@@ -158,7 +156,6 @@ impl App {
     swap(&mut self.instr_text, &mut p.instr_text);
     swap(&mut self.drafts, &mut p.drafts);
     swap(&mut self.editor, &mut p.editor);
-    swap(&mut self.editor_kept, &mut p.editor_kept);
     swap(&mut self.confirm_blind, &mut p.confirm_blind);
     swap(&mut self.lightbox, &mut p.lightbox);
     swap(&mut self.popover_anchor, &mut p.popover_anchor);

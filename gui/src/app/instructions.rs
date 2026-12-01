@@ -69,6 +69,34 @@ impl App {
     self.model.instructions_save(&text, overwrite);
   }
 
+  /// The file on show goes to the editor, with what is typed (unsaved
+  /// changes stay unsaved there); the panel closes.
+  fn instructions_to_editor(&mut self) {
+    let Some(v) = self.model.instructions() else {
+      return;
+    };
+    let Some(doc) = v.doc.clone() else { return };
+    let text = self.instr_text.clone();
+    let mut d = super::EditorDoc::instructions(&doc.file.id, &doc.file.path);
+    d.text = Some(text);
+    let key = self.open_in_editor(d);
+    if let Some(t) = self
+      .editor
+      .as_mut()
+      .and_then(|p| p.tabs.iter_mut().find(|t| t.key == key))
+    {
+      t.saved = doc.saved;
+      t.revision = Some(doc.revision);
+      t.read_only = (!doc.file.editable).then(|| {
+        doc
+          .file
+          .not_editable
+          .unwrap_or_else(|| "it is read-only".into())
+      });
+    }
+    self.model.close_dialog();
+  }
+
   /// A click on one of the panel's buttons.
   pub(super) fn instructions_click(&mut self, verb: &str, arg: &str) {
     match verb {
@@ -93,6 +121,7 @@ impl App {
         self.instructions_focus();
       }
       "instr-init" => self.model.init_instructions(),
+      "instr-editor" => self.instructions_to_editor(),
       _ => {}
     }
   }

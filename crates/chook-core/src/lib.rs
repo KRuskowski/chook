@@ -65,5 +65,6 @@ pub mod textcalls;
 pub mod tools;
 pub mod trace;
 pub mod updates;
+pub mod user_files;
 pub mod web;
 pub mod workspace;
