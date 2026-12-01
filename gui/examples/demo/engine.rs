@@ -13,8 +13,9 @@
 //! the way (a misspelt optional field would otherwise vanish silently).
 //! A request the engine has no answer for stops the recording.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
+use crate::notes::{self, Note};
 use chook_gui::model::Incoming;
 use chook_protocol as p;
 use serde::Serialize;
@@ -76,8 +77,8 @@ struct State {
   questions: Vec<(u64, String)>,
   /// The silly change was taken back.
   undone: bool,
-  /// Notes dragged to the global layer.
-  global: HashSet<String>,
+  /// The memory's notes.
+  notes: Vec<Note>,
 }
 
 /// The fake engine.
@@ -142,7 +143,7 @@ impl Engine {
         helper_state: "running",
         questions: Vec::new(),
         undone: false,
-        global: HashSet::new(),
+        notes: notes::all(),
       },
       rng: 7,
       root: ROOT.into(),
@@ -202,14 +203,23 @@ impl Engine {
         Step::Wait(0.3),
         reply(m, &id, json!({"models": self.models()})),
       ],
-      "memory/list" => vec![Step::Wait(0.15), reply(m, &id, self.memory())],
+      "memory/list" => {
+        let list = notes::list(&self.state.notes, params);
+        vec![Step::Wait(0.15), reply(m, &id, list)]
+      }
       "memory/layers" => {
-        vec![Step::Wait(0.15), reply(m, &id, self.memory_layers())]
+        let layers = notes::layers(&self.state.notes);
+        vec![Step::Wait(0.15), reply(m, &id, layers)]
       }
       "memory/get" => {
         let name = params["name"].as_str().unwrap_or_default();
         let name = name.rsplit('/').next().unwrap_or(name);
-        vec![Step::Wait(0.1), reply(m, &id, self.memory_details(name))]
+        let note = notes::details(&self.state.notes, name);
+        vec![Step::Wait(0.1), reply(m, &id, note)]
+      }
+      "files/read" => {
+        let path = params["path"].as_str().unwrap_or_default();
+        vec![Step::Wait(0.15), reply(m, &id, file_text(path))]
       }
       "memory/move" => {
         let names: Vec<String> = params["names"]
@@ -219,13 +229,16 @@ impl Engine {
           .filter_map(|n| n.as_str())
           .map(|n| n.rsplit('/').next().unwrap_or(n).to_string())
           .collect();
-        self.state.global.extend(names.iter().cloned());
-        let done: Vec<Value> = self
-          .facts()
-          .into_iter()
-          .map(|(f, _)| f)
-          .filter(|f| names.iter().any(|n| f["name"] == n.as_str()))
-          .collect();
+        let mut done = Vec::new();
+        for n in &mut self.state.notes {
+          if names.iter().any(|x| x == n.name()) {
+            n.fact["region"] = json!("global");
+            n.fact["region_label"] = json!("global");
+            n.fact["layer"] = json!("g");
+            n.fact["updated"] = json!("2026-11-28T09:20:00Z");
+            done.push(n.fact.clone());
+          }
+        }
         vec![
           Step::Wait(0.2),
           reply(m, &id, json!({"done": done, "failed": []})),
@@ -248,6 +261,10 @@ impl Engine {
       }
       "helpers/events" => vec![reply(m, &id, json!({"events": []}))],
       "board/list" => vec![reply(m, &id, json!({"entries": []}))],
+      // Settings asks for the project's commands; the demo has none.
+      "custom_commands/list" => {
+        vec![reply(m, &id, json!({"commands": [], "skills": []}))]
+      }
       other => panic!("the demo engine has no answer for {other}: {line}"),
     };
     self.scripts.push(Script {
@@ -312,7 +329,8 @@ impl Engine {
 
   fn initialized(&self) -> Value {
     json!({
-      "protocol_version": 1, "server_version": "0.2.0",
+      "protocol_version": 1, "server_version": env!("CARGO_PKG_VERSION"),
+      "build": {"date": "2026-12-01", "target": "x86_64-unknown-linux-gnu"},
       "capabilities": {"approvals": true, "helpers": true,
                        "reasoning": true, "helper_approvals": true},
       "models": self.models(),
@@ -373,7 +391,8 @@ impl Engine {
       "helpers": s.helpers,
       "budget": {"spend": s.spend, "max": 50.0},
       "session_cost": s.cost,
-      "memory": {"enabled": true, "facts": 8, "instructions": []},
+      "memory": {"enabled": true, "facts": s.notes.len(),
+                 "instructions": []},
       "sandbox": self.sandbox()
     });
     if !s.last.is_null() {
@@ -554,7 +573,7 @@ impl Engine {
       "read_file",
       "reading api/src/eggs.rs",
       "read api/src/eggs.rs",
-      "38 lines",
+      "37 lines",
       0.3,
       event,
     ));
@@ -955,69 +974,18 @@ impl Engine {
         "into": "main", "ahead": 1, "behind": 0, "files_changed": 1,
         "added": 8, "removed": 1, "files": []}]})
   }
+}
 
-  /// The notes, with the ones dragged to the global layer there now.
-  fn facts(&self) -> Vec<(Value, &'static str)> {
-    facts()
-      .into_iter()
-      .map(|(mut f, body)| {
-        let name = f["name"].as_str().unwrap_or_default().to_string();
-        if self.state.global.contains(&name) {
-          f["region"] = json!("global");
-          f["region_label"] = json!("global");
-          f["layer"] = json!("g");
-          f["updated"] = json!("2026-11-28T09:20:00Z");
-        }
-        (f, body)
-      })
-      .collect()
-  }
-
-  fn memory(&self) -> Value {
-    let facts: Vec<Value> = self.facts().into_iter().map(|(f, _)| f).collect();
-    let n = |layer: &str| facts.iter().filter(|f| f["layer"] == layer).count();
-    let reminders: Vec<Value> = facts
-      .iter()
-      .filter(|f| f["kind"] == "reminder")
-      .cloned()
-      .collect();
-    json!({"facts": facts, "reminders": reminders, "enabled": true,
-      "regions": [
-        {"kind": "agent", "label": "agent main", "facts": n("a"),
-         "writable": true, "id": "a"},
-        {"kind": "project", "label": "project coop", "facts": n("p"),
-         "writable": true, "id": "p"},
-        {"kind": "global", "label": "global", "facts": n("g"),
-         "writable": true, "id": "g"},
-        {"kind": "agent", "label": "agent docs", "facts": n("d"),
-         "writable": false, "id": "d", "helper": true}]})
-  }
-
-  fn memory_layers(&self) -> Value {
-    let facts: Vec<Value> = self.facts().into_iter().map(|(f, _)| f).collect();
-    let layer = |id: &str, kind: &str, label: &str, bytes: u64| {
-      let n = facts.iter().filter(|f| f["layer"] == id).count();
-      json!({"id": id, "kind": kind, "label": label, "facts": n,
-             "bytes": bytes, "oldest": "2026-10-02T09:00:00Z",
-             "newest": "2026-11-27T17:30:00Z", "vectors": n,
-             "missing_vectors": 0, "writable": id != "d",
-             "helper": id == "d"})
-    };
-    json!({"layers": [layer("a", "agent", "agent main", 9216),
-                      layer("p", "project", "project coop", 41_984),
-                      layer("g", "global", "global", 23_552),
-                      layer("d", "agent", "agent docs", 8192)],
-           "meaning": {"mode": "local", "ready": true}})
-  }
-
-  fn memory_details(&self, name: &str) -> Value {
-    let (fact, body) = self
-      .facts()
-      .into_iter()
-      .find(|(f, _)| f["name"] == name)
-      .unwrap_or_else(|| facts().remove(0));
-    json!({"fact": fact, "body": body, "links_out": [], "links_in": []})
-  }
+/// `files/read`: the fixed `api/src/eggs.rs`, an empty file for any
+/// other path.
+fn file_text(path: &str) -> Value {
+  let text = if path.ends_with("eggs.rs") {
+    EGGS_RS
+  } else {
+    ""
+  };
+  json!({"path": path, "text": text, "revision": "r1",
+         "size": text.len(), "editable": true})
 }
 
 /// The status after the fix: its cost and tokens added.
@@ -1058,12 +1026,14 @@ fn check_result(method: &str, result: &Value) {
     "memory/layers" => typed::<p::MemoryLayers>(method, result),
     "memory/get" => typed::<p::MemoryFactDetails>(method, result),
     "memory/move" => typed::<p::MemoryBulkResult>(method, result),
+    "files/read" => typed::<p::FileText>(method, result),
     "session/checkpoints" => typed::<p::CheckpointList>(method, result),
     "session/rewind" => typed::<p::Rewound>(method, result),
     "workspaces/list" => typed::<p::WorkspaceList>(method, result),
     "helpers/list" => typed::<p::HelperList>(method, result),
     "helpers/events" => typed::<p::HelperEvents>(method, result),
     "board/list" => typed::<p::BoardList>(method, result),
+    "custom_commands/list" => typed::<p::CustomCommandList>(method, result),
     other => panic!("no result type known for {other}"),
   }
 }
@@ -1118,107 +1088,6 @@ fn checked(v: Value) -> Incoming {
   Incoming::Line(v.to_string())
 }
 
-fn fact_json(
-  name: &str,
-  kind: &str,
-  layer: &str,
-  imp: u8,
-  desc: &str,
-) -> Value {
-  let (region, label) = match layer {
-    "a" => ("agent", "agent main"),
-    "p" => ("project", "project coop"),
-    "d" => ("agent", "agent docs"),
-    _ => ("global", "global"),
-  };
-  let source = if layer == "d" { WORKSPACE } else { "main" };
-  json!({"name": name, "kind": kind, "region": region, "layer": layer,
-         "region_label": label, "description": desc, "importance": imp,
-         "source": source, "created": "2026-11-20T09:00:00Z",
-         "updated": "2026-11-27T17:30:00Z", "use_count": 4,
-         "superseded": false})
-}
-
-/// The notes chook keeps here, with their bodies.
-fn facts() -> Vec<(Value, &'static str)> {
-  let mut corn = fact_json(
-    "buy-corn",
-    "reminder",
-    "p",
-    1,
-    "Buy more corn before the weekend",
-  );
-  corn["reminder"] = json!({"trigger": "session", "when": "next session"});
-  vec![
-    (
-      fact_json(
-        "run-tests-first",
-        "feedback",
-        "a",
-        2,
-        "Run the tests before saying something works",
-      ),
-      "`cargo test` in api, `npm test` in web.",
-    ),
-    (corn, "The feeder runs dry on Sundays."),
-    (
-      fact_json(
-        "local-days",
-        "feedback",
-        "p",
-        3,
-        "Egg dates are the hen's local day, never UTC",
-      ),
-      "An egg laid at 00:30 belongs to the day it was laid.",
-    ),
-    (
-      fact_json(
-        "one-pun",
-        "user",
-        "p",
-        2,
-        "Exactly one chicken pun per answer",
-      ),
-      "One pun is *eggs*-actly right; two is a fowl.",
-    ),
-    (
-      fact_json(
-        "test-hens",
-        "reference",
-        "p",
-        1,
-        "Test hens: Henrietta, Mabel and Nugget",
-      ),
-      "Fixtures live in `api/tests/hens.rs`. Nugget lays nothing on \
-       purpose: she is the zero case.",
-    ),
-    (
-      fact_json(
-        "docs-style",
-        "feedback",
-        "d",
-        1,
-        "Doc comments say what, not how",
-      ),
-      "Learned while documenting eggs_today.",
-    ),
-    (
-      fact_json(
-        "short-answers",
-        "user",
-        "g",
-        3,
-        "Short answers without preamble",
-      ),
-      "No preamble, no summary of what was just said.",
-    ),
-    (
-      fact_json("no-unwrap", "feedback", "g", 2, "No unwrap outside tests"),
-      "Use `?` and `anyhow::Context` in library code.",
-    ),
-  ]
-}
-
 const REASONING: &str = "Zero eggs although Henrietta laid three: the \
   filter drops every egg. Plan first, then look at eggs_today.";
 
@@ -1234,6 +1103,47 @@ const FIX_DIFF: &str = "\
 -    hen.eggs.iter().filter(|e| e.laid > today).count()
 +    hen.eggs.iter().filter(|e| e.laid == today).count()
  }
+";
+
+/// `api/src/eggs.rs` after the fix (FIX_DIFF's lines are 12 to 16).
+const EGGS_RS: &str = "\
+//! Eggs: what the hens laid, and when.
+
+use crate::hens::Hen;
+use crate::time::Date;
+
+/// One egg, and the hen's local day it was laid on.
+pub struct Egg {
+    pub laid: Date,
+    pub weight_g: u16,
+}
+
+/// Eggs the hen laid today.
+pub fn eggs_today(hen: &Hen, today: Date) -> usize {
+    hen.eggs.iter().filter(|e| e.laid == today).count()
+}
+
+/// Eggs the hen laid from `first` to `last`, both days included.
+pub fn eggs_between(hen: &Hen, first: Date, last: Date) -> usize {
+    hen.eggs
+        .iter()
+        .filter(|e| e.laid >= first && e.laid <= last)
+        .count()
+}
+
+/// The heaviest egg of the day, in grams.
+pub fn heaviest_today(hen: &Hen, today: Date) -> Option<u16> {
+    hen.eggs
+        .iter()
+        .filter(|e| e.laid == today)
+        .map(|e| e.weight_g)
+        .max()
+}
+
+/// Writes a new egg to the log.
+pub fn log_egg(hen: &Hen, egg: &Egg) {
+    info!(\"{} laid an egg\", hen.name);
+}
 ";
 
 const TEST_OUTPUT: &str = "   Compiling coop-api v0.3.1 (~/projects/coop/api)

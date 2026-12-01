@@ -81,14 +81,18 @@ What the recorder adds on top of the app: the mouse pointer and a ring where it 
 ### The story
 
 1. The start screen; a click on the recent folder `coop`.
-2. The splash: the chick, a chicken fact, the sandbox report.
-3. "Henrietta shows 0 eggs. Fix and test it": reasoning, a task list of three steps, a read and a search, the change asks first on a card in the conversation and is answered with its compact Yes button; `cargo test` runs in a card with its output, the steps tick off, the answer streams in.
-4. A click on the model on the status line: the model picker, grouped by family; typing `llama` narrows it to the Llama models. Esc.
-5. A click on "sandboxed" on the status line: the sandbox popover with the lock, the folders, the commands' network and the protection of `.git`. Esc.
-6. Ctrl+G: the larger editor, in Fira Code, with Markdown in colour while a short note is typed; Ctrl+P shows how it reads; Esc.
+2. The splash: the chick, the version, a chicken fact, the sandbox report.
+3. "Henrietta shows 0 eggs. Fix and test it": reasoning, a task list of three steps, a read and a search, the change asks first on a card in the conversation and is answered with its compact Yes button; `cargo test` runs in a card with its output and its Stop button, the steps tick off, the answer streams in.
+4. The wheel scrolls back up to the lines of work; a click on `api/src/eggs.rs` in one of them opens the file in the editor beside the conversation (tabs, path, line numbers, Rust in colour, the status bar). Ctrl+F and `today`: every match marked and counted. Esc closes the search bar, Esc again puts the editor away.
+5. A click on the memory button: the memory view with 2,412 notes, the layers and filters with their counts on the left, the table in the middle. A click on the layer "project coop", a click on the column "Changed" (newest first), a click on a row: the note's text, links, topics and history on the right. Shift and a click select four notes: the bar with what can be done to all of them.
+6. The speech bubble in the header: back to the conversation.
+7. A click on "sandboxed" on the status line: the sandbox popover with the lock, the folders, the commands' network and the protection of `.git`. Esc.
+8. The ☰ menu, "About chook": Settings › About with the versions of the app and of chook, how it was installed and the update status.
+
+The recording lasts about 40 seconds and the GIF is about 2.4 MB.
 
 ### Changing it
 
-The story, with how long each moment stays on screen, is `story()` in `gui/examples/demo/main.rs`; the answers, events and their timing are in `engine.rs`. The story waits for states of the app (an approval on show, the answer done, a popover open) rather than for fixed times, so the engine's timing can change without breaking it; a wait that lasts longer than 30 seconds of recording time stops the recorder with the name of what it waited for.
+The story, with how long each moment stays on screen, is `story()` in `gui/examples/demo/main.rs`; the answers, events and their timing are in `engine.rs`; the memory's notes, a few written by hand and the rest made from word lists, and how `memory/list` filters, sorts and pages them, are in `notes.rs`. The recorder also answers what the window's glue would ask chook (`chook version --json` for About, `chook config show --json` for Settings). The story waits for states of the app (an approval on show, the answer done, a popover open) rather than for fixed times, so the engine's timing can change without breaking it; a wait that lasts longer than 30 seconds of recording time stops the recorder with the name of what it waited for.
 
 To look at single frames, keep them: `KEEP_FRAMES=/tmp/frames scripts/demo/record-gui.sh`; the PNGs are numbered in order and `frames.ffconcat` says how long each one stays.

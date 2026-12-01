@@ -16,12 +16,13 @@
 //! are painted by the recorder, not by the app.
 
 mod engine;
+mod notes;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chook_gui::app::App;
+use chook_gui::app::{App, ConfigJob, GlueRequest};
 use chook_gui::ui;
 use chook_gui::view;
 use engine::Engine;
@@ -87,59 +88,87 @@ fn story(d: &mut Director) {
   use chook_gui::model::Dialog;
 
   // The start screen; the project is one of the recent folders.
-  d.wait(1.0);
+  d.wait(0.6);
   d.click("recent:0");
   d.until("chook to start", |a| a.model.ready());
   // The splash: the chick hops in, a chicken fact, the sandbox.
-  d.wait(1.0);
+  d.wait(0.6);
 
   // A job of several steps: the task list, a change that asks first in
   // a card right in the conversation, the tests running live.
   d.type_text("Henrietta shows 0 eggs. Fix and test it");
   d.key("enter", None);
   d.until("the approval", |a| a.model.approval().is_some());
-  d.wait(1.2);
+  d.wait(0.9);
   d.click("approve:y");
   d.until("the answer", |a| !a.model.busy());
-  d.wait(1.4);
+  d.wait(0.8);
 
-  // The model picker on the status line: a search narrows it down to a
-  // family.
+  // The file named on a line of work opens in the editor, beside the
+  // conversation; a search marks every match.
   d.close_toasts();
-  d.click("status:model");
-  d.until(
-    "the models",
-    |a| matches!(&a.model.dialog, Some(Dialog::Models(p)) if !p.loading),
-  );
-  d.wait(1.0);
-  d.type_text("llama");
-  d.wait(1.6);
-  d.key("escape", Some("Esc"));
+  d.scroll_conversation(-260.0);
   d.wait(0.4);
+  d.click_link("chook-file:api/src/eggs.rs");
+  d.until("the file", |a| {
+    a.editor
+      .as_ref()
+      .and_then(|p| p.tab())
+      .is_some_and(|t| !t.loading)
+  });
+  d.wait(1.0);
+  d.key("ctrl+f", Some("Ctrl+F"));
+  d.wait(0.3);
+  d.type_text("today");
+  d.wait(1.4);
+  // Esc closes the search, Esc again puts the editor away (its tabs
+  // stay).
+  d.key("escape", Some("Esc"));
+  d.wait(0.3);
+  d.key("escape", Some("Esc"));
+  d.wait(0.5);
+  // Its notice ("Kept: Ctrl+E opens it again") would cover the table.
+  d.close_toasts();
+
+  // The memory: thousands of notes, the layers and filters on the left,
+  // a table that sorts, the note on the right, several at once.
+  d.click("memory");
+  d.until("the notes", |a| {
+    a.model.memory().is_some_and(|v| v.total.is_some())
+  });
+  d.wait(1.0);
+  d.click("memfilter:layer:p");
+  d.wait(0.8);
+  // Newest first.
+  d.click("memsort:updated");
+  d.wait(0.8);
+  d.click("memrow:2");
+  d.until("the note", |a| {
+    a.model.memory().is_some_and(|v| v.details.is_some())
+  });
+  d.wait(1.6);
+  d.click_with("memrow:5", Modifiers::SHIFT);
+  d.wait(1.2);
+
+  // Back to the conversation from any view: the speech bubble.
+  d.click(view::BACK_CHAT);
+  d.wait(1.0);
 
   // The sandbox popover: what holds the assistant's commands in.
   d.click("status:sandbox");
   d.until("the sandbox", |a| {
     matches!(&a.model.dialog, Some(Dialog::Sandbox(_)))
   });
-  d.wait(3.2);
+  d.wait(2.1);
   d.key("escape", Some("Esc"));
-  d.wait(0.4);
+  d.wait(0.3);
 
-  // The larger editor: Markdown in colour, in Fira Code.
-  d.key("ctrl+g", Some("Ctrl+G"));
-  d.wait(0.6);
-  d.type_text("# Next for the coop");
-  d.key("enter", None);
-  d.key("enter", None);
-  d.type_text("- count **duck** eggs too");
-  d.key("enter", None);
-  d.type_text("- `eggs_today` per *week*");
-  d.wait(1.6);
-  d.key("ctrl+p", Some("Ctrl+P"));
-  d.wait(2.0);
-  d.key("escape", Some("Esc"));
-  d.wait(1.0);
+  // About: the versions, from the menu.
+  d.click("app-menu");
+  d.wait(0.4);
+  d.click("settings:about");
+  d.until("the versions", |a| a.about.report.is_some());
+  d.wait(2.6);
 }
 
 /// Plays the story: the app, the scripted engine, the clock and the
@@ -174,6 +203,9 @@ impl Director {
       .to_vec();
     let mut app = App::choose(size, recent);
     quiet(&mut app);
+    // The build as a release has it, the same in every recording.
+    app.gui_build.commit = None;
+    app.gui_build.date = Some("2026-12-01".into());
     // 2026-11-28 10:20 +01:00, for the workspaces' ages.
     app.now_override = Some(1_795_857_600);
     let renderer = HeadlessRenderer::new(HeadlessConfig {
@@ -255,10 +287,32 @@ impl Director {
     }
   }
 
+  /// What the window's glue would run (`chook version --json`, `chook
+  /// config show --json`), answered as chook would.
+  fn glue(&mut self) {
+    for req in std::mem::take(&mut self.app.glue) {
+      match req {
+        GlueRequest::Version(check) => {
+          self.app.version_done(check, Ok(version_report()));
+        }
+        GlueRequest::Config(ConfigJob::Show) => {
+          let report = serde_json::json!({
+            "file": "~/.config/chook/config.toml", "exists": true,
+            "selected": "work"});
+          self
+            .app
+            .config_done(ConfigJob::Show, Ok(report.to_string()));
+        }
+        other => panic!("the demo has no answer for {other:?}"),
+      }
+    }
+  }
+
   /// One frame: time moves on, the app takes what arrived and is drawn.
   fn step(&mut self) {
     self.t += DT;
     self.exchange();
+    self.glue();
     let size = Vec2::new(W as f32, H as f32);
     self.app.frame(size, DT as f32);
     self.render();
@@ -360,15 +414,66 @@ impl Director {
     }
   }
 
+  /// The middle of the first (topmost) line whose action is a link to
+  /// `url`.
+  fn find_link(&self, url: &str) -> Vec2 {
+    let mut hits = Vec::new();
+    for y in (0..H).step_by(2) {
+      for x in (0..W).step_by(2) {
+        let p = Vec2::new(x as f32, y as f32);
+        let action = self.app.hit(p);
+        let link = action
+          .as_deref()
+          .and_then(gloomy_core::markdown::parse_link_action);
+        if link.is_some_and(|(_, u)| u == url) {
+          hits.push(p);
+        }
+      }
+    }
+    let top = hits.first().expect("a link on screen").y;
+    let line: Vec<Vec2> =
+      hits.into_iter().filter(|p| p.y < top + 14.0).collect();
+    let (lo, hi) = line.iter().fold(
+      (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)),
+      |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    (lo + hi) * 0.5
+  }
+
+  /// Moves to the link to `url` and clicks it.
+  fn click_link(&mut self, url: &str) {
+    let to = self.find_link(url);
+    self.press(to, Modifiers::NONE);
+  }
+
+  /// Turns the wheel over the conversation, `dy` pixels in all
+  /// (negative: back up), a bit each frame.
+  fn scroll_conversation(&mut self, dy: f32) {
+    let at = Vec2::new(W as f32 * 0.5, H as f32 * 0.35);
+    let n = 8;
+    for _ in 0..n {
+      self.app.scroll(at, dy / n as f32);
+      self.step();
+    }
+  }
+
   /// Moves to what reports `action` and clicks it.
   fn click(&mut self, action: &str) {
+    self.click_with(action, Modifiers::NONE);
+  }
+
+  /// The same with keys held (Shift, Ctrl).
+  fn click_with(&mut self, action: &str, mods: Modifiers) {
     let to = self.find(action);
+    self.press(to, mods);
+  }
+
+  /// Moves to `to` and clicks there.
+  fn press(&mut self, to: Vec2, mods: Modifiers) {
     self.glide(to);
     self.wait(0.25);
     let ms = (self.t * 1000.0) as u64;
-    self
-      .app
-      .pointer_down(to, Modifiers::NONE, ms, &mut self.clip);
+    self.app.pointer_down(to, mods, ms, &mut self.clip);
     self.exchange();
     self.ring = Some((to, self.t));
     self.step();
@@ -491,6 +596,21 @@ impl Director {
     );
     Ok(())
   }
+}
+
+/// What `chook version --json` prints for the demo: a release installed
+/// as the AppImage, up to date.
+fn version_report() -> String {
+  serde_json::json!({
+    "version": env!("CARGO_PKG_VERSION"),
+    "build": {"date": "2026-12-01", "target": "x86_64-unknown-linux-gnu"},
+    "protocol_version": chook_protocol::PROTOCOL_VERSION,
+    "install": {"kind": "appimage", "label": "the AppImage",
+                "automatic": true},
+    "update": {"check": true, "checked_at": "2026-11-28T08:02:00+01:00"},
+    "data_dir": "~/.local/share/chook",
+    "config_file": "~/.config/chook/config.toml"})
+  .to_string()
 }
 
 /// No caret blinking and no tooltips: they follow the wall clock, and
