@@ -10,6 +10,7 @@
 - The assistant can now address a helper by the names it naturally uses: the words it gave when starting the helper, the helper's name in any upper or lower case, or the start of the name. If no helper fits, it gets the list of helpers instead of a bare "there is no workspace named ...".
 - Llama 4 sometimes writes its actions in brackets, like `(update_tasks(...))`. chook now recognizes these and carries them out instead of showing them as text.
 - Llama 4 sometimes writes one action as text and the service it runs on turns its next actions into proper ones. chook now carries out both, in order, instead of showing the first as text and skipping it; an action that appears twice runs once.
+- Desktop app: scrollbars can be dragged. Grab the handle of the conversation, an editor, the settings or any other scrolling area and move it; the view follows, also when the mouse leaves the bar, until you let go. A click beside the handle moves a page, and holding the button keeps paging. Scrolling areas that did not show a scrollbar before (such as the settings) now show one when their content does not fit.
 
 ## 0.2.1 — 2026-12-01
 
