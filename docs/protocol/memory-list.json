@@ -1,5 +1,97 @@
 {
   "$defs": {
+    "MemoryCount": {
+      "description": "A number of facts with something in common.",
+      "properties": {
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "key": {
+          "description": "What `memory/list` takes to filter by it: a layer id, a kind, an\n`about` entry.",
+          "type": "string"
+        },
+        "label": {
+          "description": "For people.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "label",
+        "count"
+      ],
+      "type": "object"
+    },
+    "MemoryFacets": {
+      "description": "How the facts of a list divide up, for a list of filters with their\nnumbers. The layers count every fact the session sees; the rest\ncount the facts of the layer asked for (or of every layer).",
+      "properties": {
+        "about": {
+          "description": "The files, tools and topics most facts are about, most first (at\nmost 30).",
+          "items": {
+            "$ref": "#/$defs/MemoryCount"
+          },
+          "type": "array"
+        },
+        "changed_week": {
+          "description": "Changed in the last 7 days.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "due_reminders": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "importance": {
+          "description": "Facts of importance 0, 1, 2 and 3.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "kinds": {
+          "description": "Per kind (only kinds that occur).",
+          "items": {
+            "$ref": "#/$defs/MemoryCount"
+          },
+          "type": "array"
+        },
+        "layers": {
+          "description": "Per layer, in the order of [`MemoryList::regions`].",
+          "items": {
+            "$ref": "#/$defs/MemoryCount"
+          },
+          "type": "array"
+        },
+        "open_reminders": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "description": "Every fact of the layer (or of every layer).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "layers",
+        "kinds",
+        "importance",
+        "open_reminders",
+        "due_reminders",
+        "changed_week",
+        "about"
+      ],
+      "type": "object"
+    },
     "MemoryFact": {
       "description": "A fact, without its body.",
       "properties": {
@@ -33,6 +125,15 @@
           "default": "",
           "description": "The id of its layer (see [`MemoryRegion::id`]); `@<layer>/<name>`\nnames this fact exactly, wherever a name is taken.",
           "type": "string"
+        },
+        "links": {
+          "description": "How many links it has to and from other facts; given by a paged\n`memory/list` (with `limit`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "name": {
           "description": "Kebab-case, unique within its region; what the other methods take\n(`region/name` when the same name is in several regions).",
@@ -86,6 +187,40 @@
         "source",
         "created",
         "updated"
+      ],
+      "type": "object"
+    },
+    "MemoryFound": {
+      "description": "Why a fact was found by `memory/list` with a query.",
+      "properties": {
+        "matched": {
+          "default": [],
+          "description": "The words of the fact (lower case) that matched, to highlight.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reasons": {
+          "description": "Why it was found, e.g. `matches \"tests\" in name`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "score": {
+          "description": "Higher is more relevant; only comparable within one query.",
+          "format": "double",
+          "type": "number"
+        },
+        "via": {
+          "$ref": "#/$defs/MemoryVia"
+        }
+      },
+      "required": [
+        "score",
+        "via",
+        "reasons"
       ],
       "type": "object"
     },
@@ -217,6 +352,36 @@
         }
       },
       "type": "object"
+    },
+    "MemoryVia": {
+      "description": "How a recalled fact was found.",
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "Matched the query's words.",
+          "type": "string"
+        },
+        {
+          "const": "entity",
+          "description": "About a file or thing the query names.",
+          "type": "string"
+        },
+        {
+          "const": "link",
+          "description": "Linked to a fact that matched.",
+          "type": "string"
+        },
+        {
+          "const": "top",
+          "description": "No query: among the most important and recent.",
+          "type": "string"
+        },
+        {
+          "const": "meaning",
+          "description": "Close in meaning to the query, without sharing its words.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -225,12 +390,37 @@
       "description": "The memory is on; when false the lists are empty and `off` says\nwhy.",
       "type": "boolean"
     },
+    "facets": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryFacets"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "With `facets`."
+    },
     "facts": {
-      "description": "Ordered by layer (agent, workspace, projects, global, helpers'\nagents), then name.",
+      "description": "Ordered by layer (agent, workspace, projects, global, helpers'\nagents), then name, unless `sort` or a query says otherwise. With\n`limit`: one page.",
       "items": {
         "$ref": "#/$defs/MemoryFact"
       },
       "type": "array"
+    },
+    "found": {
+      "description": "With a query: why each fact was found, in the order of `facts`.",
+      "items": {
+        "$ref": "#/$defs/MemoryFound"
+      },
+      "type": "array"
+    },
+    "next_cursor": {
+      "description": "With `limit`: the `cursor` of the next page; none after the last.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "off": {
       "default": null,
@@ -238,6 +428,13 @@
         "string",
         "null"
       ]
+    },
+    "offset": {
+      "default": 0,
+      "description": "With `limit`: where this page starts.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "path": {
       "default": null,
@@ -255,11 +452,20 @@
     },
     "reminders": {
       "default": [],
-      "description": "The open reminders among them (or of every layer when `region` is\ngiven), to show first.",
+      "description": "The open reminders among them (or of every layer when `region` is\ngiven), to show first. Not given for a page (`limit`): the\n`reminders` filter lists them.",
       "items": {
         "$ref": "#/$defs/MemoryFact"
       },
       "type": "array"
+    },
+    "total": {
+      "description": "With `limit`: how many facts match in all.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
     }
   },
   "required": [

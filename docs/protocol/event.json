@@ -3211,6 +3211,37 @@
       "type": "object"
     },
     {
+      "description": "The memory changed: the model saved, linked, replaced or forgot\nnotes, or a client changed them (`memory/remember`, `memory/move`,\n...). A client showing the memory asks for what it shows again.",
+      "properties": {
+        "by": {
+          "description": "`model` (a tool call) or `user` (a protocol request).",
+          "type": "string"
+        },
+        "change": {
+          "description": "`saved`, `linked`, `forgot`, `superseded`, `moved` or `updated`.",
+          "type": "string"
+        },
+        "names": {
+          "default": [],
+          "description": "The facts concerned, as named (`name`, `region/name` or\n`@<layer>/name`); may be empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "const": "memory_changed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "change",
+        "by"
+      ],
+      "type": "object"
+    },
+    {
       "description": "The model's command `id` started (see docs/commands.md); `tool_id`\nis the `tool_started` line of its `run_command` call. `cwd` is\nrelative to the project folder.",
       "properties": {
         "background": {

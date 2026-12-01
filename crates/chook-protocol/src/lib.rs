@@ -1827,6 +1827,19 @@ pub enum Event {
   },
   /// An entry went up on the team board.
   BoardPosted { entry: BoardEntry },
+  /// The memory changed: the model saved, linked, replaced or forgot
+  /// notes, or a client changed them (`memory/remember`, `memory/move`,
+  /// ...). A client showing the memory asks for what it shows again.
+  MemoryChanged {
+    /// `saved`, `linked`, `forgot`, `superseded`, `moved` or `updated`.
+    change: String,
+    /// The facts concerned, as named (`name`, `region/name` or
+    /// `@<layer>/name`); may be empty.
+    #[serde(default)]
+    names: Vec<String>,
+    /// `model` (a tool call) or `user` (a protocol request).
+    by: String,
+  },
   /// The model's command `id` started (see docs/commands.md); `tool_id`
   /// is the `tool_started` line of its `run_command` call. `cwd` is
   /// relative to the project folder.
@@ -3618,6 +3631,10 @@ pub struct MemoryFact {
   /// For a fact of kind `reminder`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reminder: Option<MemoryReminder>,
+  /// How many links it has to and from other facts; given by a paged
+  /// `memory/list` (with `limit`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub links: Option<u32>,
 }
 
 /// A link between two facts, or from a fact to what it is about.
@@ -3678,6 +3695,45 @@ pub struct MemoryRegion {
   pub helper: bool,
 }
 
+/// How `memory/list` orders the facts.
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySort {
+  /// By layer (agent, workspace, projects, global, helpers' agents),
+  /// then name: the order without `sort`.
+  #[default]
+  Layer,
+  Name,
+  Kind,
+  Importance,
+  /// When it last changed.
+  Updated,
+  Created,
+  /// How often it was recalled or read.
+  Used,
+  /// How many links it has.
+  Links,
+  /// How well it matches `query`, best first (the order with a query).
+  Rank,
+}
+
+/// Which reminders `memory/list` keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryReminderFilter {
+  /// Reminders not done yet.
+  Open,
+  /// Open reminders that come up now: their day has come, or they come
+  /// up at the start of a session.
+  Due,
+  /// Reminders marked done.
+  Done,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryListParams {
@@ -3690,16 +3746,109 @@ pub struct MemoryListParams {
   /// Include superseded facts.
   #[serde(default)]
   pub superseded: bool,
+  /// Only facts of these kinds (empty: every kind).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub kinds: Vec<MemoryKind>,
+  /// Only facts at least this important (0 to 3).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub min_importance: Option<u8>,
+  /// Only these reminders.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reminders: Option<MemoryReminderFilter>,
+  /// Only facts changed in the last this many days.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub changed_days: Option<u32>,
+  /// Only facts about this file, tool or topic (`topic:build`,
+  /// `file:src/agent.rs`, as in [`MemoryFactDetails::about`]).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub about: Option<String>,
+  /// Words, a question or a file: only the facts recall finds for it
+  /// (words and meaning, the links of the best), ranked, each with why
+  /// in [`MemoryList::found`]. Helpers' layers are not searched.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub query: Option<String>,
+  /// The order; default `layer`, or `rank` with a query.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sort: Option<MemorySort>,
+  /// Reverses the order.
+  #[serde(default)]
+  pub desc: bool,
+  /// Pages: at most this many facts (1 to 500) from `offset` (or from
+  /// `cursor`), with [`MemoryList::total`]. Without it every fact comes
+  /// at once, with the open reminders.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub limit: Option<u32>,
+  /// Where the page starts in the ordered, filtered facts.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub offset: Option<u64>,
+  /// [`MemoryList::next_cursor`] of the page before: the next page.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cursor: Option<String>,
+  /// Also count the facts by layer, kind, importance, reminders, age and
+  /// what they are about ([`MemoryList::facets`]).
+  #[serde(default)]
+  pub facets: bool,
+}
+
+/// Why a fact was found by `memory/list` with a query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryFound {
+  /// Higher is more relevant; only comparable within one query.
+  pub score: f64,
+  pub via: MemoryVia,
+  /// Why it was found, e.g. `matches "tests" in name`.
+  pub reasons: Vec<String>,
+  /// The words of the fact (lower case) that matched, to highlight.
+  #[serde(default)]
+  pub matched: Vec<String>,
+}
+
+/// A number of facts with something in common.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryCount {
+  /// What `memory/list` takes to filter by it: a layer id, a kind, an
+  /// `about` entry.
+  pub key: String,
+  /// For people.
+  pub label: String,
+  pub count: u64,
+}
+
+/// How the facts of a list divide up, for a list of filters with their
+/// numbers. The layers count every fact the session sees; the rest
+/// count the facts of the layer asked for (or of every layer).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct MemoryFacets {
+  /// Every fact of the layer (or of every layer).
+  pub total: u64,
+  /// Per layer, in the order of [`MemoryList::regions`].
+  pub layers: Vec<MemoryCount>,
+  /// Per kind (only kinds that occur).
+  pub kinds: Vec<MemoryCount>,
+  /// Facts of importance 0, 1, 2 and 3.
+  pub importance: Vec<u64>,
+  pub open_reminders: u64,
+  pub due_reminders: u64,
+  /// Changed in the last 7 days.
+  pub changed_week: u64,
+  /// The files, tools and topics most facts are about, most first (at
+  /// most 30).
+  pub about: Vec<MemoryCount>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct MemoryList {
   /// Ordered by layer (agent, workspace, projects, global, helpers'
-  /// agents), then name.
+  /// agents), then name, unless `sort` or a query says otherwise. With
+  /// `limit`: one page.
   pub facts: Vec<MemoryFact>,
   /// The open reminders among them (or of every layer when `region` is
-  /// given), to show first.
+  /// given), to show first. Not given for a page (`limit`): the
+  /// `reminders` filter lists them.
   #[serde(default)]
   pub reminders: Vec<MemoryFact>,
   pub regions: Vec<MemoryRegion>,
@@ -3711,6 +3860,21 @@ pub struct MemoryList {
   /// The memory folder.
   #[serde(default)]
   pub path: Option<String>,
+  /// With `limit`: how many facts match in all.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub total: Option<u64>,
+  /// With `limit`: where this page starts.
+  #[serde(default)]
+  pub offset: u64,
+  /// With `limit`: the `cursor` of the next page; none after the last.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub next_cursor: Option<String>,
+  /// With a query: why each fact was found, in the order of `facts`.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub found: Vec<MemoryFound>,
+  /// With `facets`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub facets: Option<MemoryFacets>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

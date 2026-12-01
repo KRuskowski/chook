@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **The desktop app's memory view is now built for thousands of notes.** Before, it drew every note as a card each time the window was redrawn, so with a few dozen notes it became sluggish and with a few hundred it hardly reacted any more. It now works like a mail program: the layers and filters on the left, each with how many notes it has; the notes as a table in the middle that you can sort by name, layer, type, importance, date or links; and the note you picked on the right, with its text, its links (click one to go there), what it is about and its history. Only the notes on screen are loaded and drawn, so 10,000 notes scroll as smoothly as ten.
+- Filter by layer, by type, by importance, by reminders that are due or open, by notes changed this week, or by topic or file, and combine them; each filter in use shows above the list and is removed with a click.
+- Select several notes with Ctrl or Shift and a click (or Ctrl+A for all of them) and forget them with one question, mark reminders done, or move them one layer wider or narrower. Drag notes onto a layer on the left to keep them there.
+- Work without the mouse: the arrow keys, Page Up and Page Down, Home and End move through the list, Shift selects as you go, Space picks a note, typing a name jumps to it, Delete forgets.
+- Search waits until you pause typing, then searches all your notes and lists the best matches first, each with a short line saying why it was found.
+- The memory view updates by itself when chook saves or forgets notes while you look, and it keeps answering while chook is working.
+- For programs that talk to chook: the memory list can now be asked for one page at a time, filtered, sorted and searched, with counts for each layer and filter, and chook announces when the memory changes (see docs/protocol.md).
+
 ## 0.2.1 — 2026-12-01
 
 A small release right after 0.2.0: `yolo` mode now really works without questions.

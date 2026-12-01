@@ -1,38 +1,54 @@
-//! The memory view's keys, clicks and drags.
+//! The memory view's keys, clicks, drags and its list's scrolling.
 //!
-//! A card pressed and moved a few pixels becomes a drag: its ghost
-//! follows the pointer (with every ticked card, when it is ticked), the
-//! column under the pointer lights up when it takes notes, and letting
-//! go there moves them (`memory/move`). A press without a move is a
-//! click: it shows the note, Ctrl ticks it, Shift ticks the range from
-//! the last one clicked. Esc steps back: out of a form or a question,
-//! the note on show, the ticks, the search, then the view itself.
+//! The list is a mail client's: a click selects and shows a note, Ctrl
+//! adds one to the selection, Shift selects a range; ↑ ↓, PgUp PgDn,
+//! Home End move (with Shift the selection grows), Ctrl+A selects every
+//! note, Space adds or removes the one under the cursor, typing a name
+//! jumps to it, Del forgets the selection (after one question). The
+//! search box searches once typing pauses ([`SEARCH_PAUSE`]); Enter at
+//! once. Esc steps back: out of a form or a question, the selection,
+//! the note on show, the search, the filters, then the view itself.
+//!
+//! A row pressed and moved a few pixels becomes a drag: its ghost
+//! follows the pointer (with every selected row, when it is selected),
+//! a layer on the left lights up when it takes notes, and letting go
+//! there moves them (`memory/move`).
+//!
+//! Before each rebuild the list's scroll state is taken from the last
+//! tree ([`App::memory_track`]): the view builds only the rows on show,
+//! and the model asks for the pages they are on.
 
 use super::*;
 use crate::memgraph;
-use crate::model::{MemoryMode, fact_ref};
-use crate::view::memory::MEM_SEARCH_ID;
+use crate::model::{MemoryMode, MemoryRow};
+use crate::view::memory::{MEM_LIST_ID, MEM_SEARCH_ID};
+use chook_protocol::{MemoryKind, MemoryReminderFilter};
+use serde_json::json;
 
-/// A card (or several) being dragged.
+/// Rows (or a note) being dragged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemDrag {
-  /// The notes going: the dragged one, or every ticked one.
+  /// The notes going: the dragged one, or every selected one.
   pub refs: Vec<String>,
-  /// The layer the dragged card is in.
+  /// The layer the dragged row is in.
   pub from: String,
   /// The pointer.
   pub pos: Vec2,
-  /// The column under the pointer.
+  /// The layer under the pointer.
   pub over: Option<String>,
 }
 
-/// How far a pressed card moves before it is dragged.
+/// How far a pressed row moves before it is dragged.
 const DRAG_START: f32 = 6.0;
 /// Steps of the graph's layout per frame while it settles.
 const GRAPH_STEPS: usize = 6;
+/// Seconds of no typing before the search box searches.
+pub const SEARCH_PAUSE: f64 = 0.18;
+/// Seconds after which typed letters start a new type-ahead.
+const TYPE_AHEAD: f64 = 1.0;
 
 impl App {
-  /// The card being dragged, if any.
+  /// The rows (or note) being dragged, if any.
   pub fn mem_drag(&self) -> Option<&MemDrag> {
     self.mem_drag.as_ref()
   }
@@ -42,9 +58,25 @@ impl App {
     self.mem_layout.as_ref()
   }
 
-  /// Whether note `r` just arrived in its column (it slides in).
+  /// Whether note `r` just moved (its row flashes).
   pub fn mem_arriving(&self, r: &str) -> bool {
     self.mem_arriving.contains(r)
+  }
+
+  /// The list's scroll position and heights, from the last frame.
+  pub fn mem_list_state(&self) -> VirtualListState {
+    self.mem_list.clone()
+  }
+
+  /// Whether typed words wait for the pause before they are searched.
+  pub fn mem_search_pending(&self) -> bool {
+    self.mem_search_due.is_some()
+  }
+
+  /// Seconds until the typed words are searched.
+  pub(super) fn memory_next_search(&self) -> Option<f32> {
+    let now = self.anim.borrow().now();
+    self.mem_search_due.map(|t| (t - now).max(0.0) as f32)
   }
 
   /// Opens the memory view, or closes it when it is open.
@@ -56,6 +88,7 @@ impl App {
     self.model.open_memory();
     if self.model.memory().is_some() {
       self.anim.get_mut().remove("mem-graph-in");
+      self.mem_list = VirtualListState::default();
       self.interaction.focused_id = Some(MEM_SEARCH_ID.into());
     }
   }
@@ -66,20 +99,85 @@ impl App {
     }
     self.mem_drag = None;
     self.mem_press = None;
+    self.mem_search_due = None;
     self.interaction.focused_id = Some(COMPOSER_ID.into());
   }
 
-  /// Before a rebuild: what moved starts sliding, the graph's layout
-  /// follows the graph.
+  /// Before a rebuild: the list's scroll state out of the last tree
+  /// (scrolled to the top for a new list, to the cursor after a key),
+  /// the pages of the rows on show asked for, what moved flashes, the
+  /// graph's layout follows the graph.
   pub(super) fn memory_track(&mut self) {
-    let Some(v) = self.model.memory() else {
+    if self.model.memory().is_none() {
       self.mem_layout = None;
+      self.mem_list = VirtualListState::default();
+      return;
+    }
+    // A copy: the tree keeps its own until the next one replaces it
+    // (a snapshot settles and rebuilds twice).
+    if let Some(Widget::VirtualList { state, .. }) =
+      find_list_mut(&mut self.ui, MEM_LIST_ID)
+    {
+      self.mem_list = state.clone();
+    }
+    self.memory_scroll();
+    self.memory_arrivals();
+    self.memory_graph_layout();
+  }
+
+  /// Keeps the list where the model wants it, and asks for the rows on
+  /// show.
+  fn memory_scroll(&mut self) {
+    let Some(Dialog::Memory(v)) = &mut self.model.dialog else {
       return;
     };
-    let arrived = v.arrived.clone();
+    let h = crate::view::memory::row_height(v);
+    let s = &mut self.mem_list;
+    if std::mem::take(&mut v.scroll_top) {
+      s.scroll_y = 0.0;
+      s.target_y = 0.0;
+    }
+    if let Some(i) = v.scroll_to.take() {
+      let top = i as f32 * h;
+      let view = s.viewport_height().max(h);
+      if top < s.target_y {
+        s.target_y = top;
+      } else if top + h > s.target_y + view {
+        s.target_y = top + h - view;
+      }
+      // Keys move the view at once; the wheel eases.
+      s.scroll_y = s.target_y;
+    }
+    let total = v.total.unwrap_or(0);
+    if total == 0 {
+      return;
+    }
+    let first = (s.scroll_y / h).floor().max(0.0) as usize;
+    let rows = (s.viewport_height().max(600.0) / h).ceil() as usize;
+    let last = (first + rows).min(total - 1);
+    self.model.memory_need(first.min(total - 1), last);
+  }
+
+  fn memory_arrivals(&mut self) {
+    let Some(Dialog::Memory(v)) = &mut self.model.dialog else {
+      return;
+    };
+    if v.arrived.is_empty() {
+      return;
+    }
+    let arrived = std::mem::take(&mut v.arrived);
+    for r in &arrived {
+      self.anim.get_mut().remove(&format!("arrive:{r}"));
+    }
+    self.mem_arriving = arrived.into_iter().collect();
+  }
+
+  fn memory_graph_layout(&mut self) {
+    let Some(v) = self.model.memory() else {
+      return;
+    };
     let rev = v.graph_rev;
-    let graph = v.graph.clone();
-    let groups = graph.as_ref().map(|g| {
+    let groups = v.graph.as_ref().map(|g| {
       let mut ids: Vec<String> = Vec::new();
       let groups: Vec<usize> = g
         .nodes
@@ -105,15 +203,6 @@ impl App {
         .collect();
       (groups, edges)
     });
-    if !arrived.is_empty() {
-      for r in &arrived {
-        self.anim.get_mut().remove(&format!("arrive:{r}"));
-      }
-      self.mem_arriving = arrived.into_iter().collect();
-      if let Some(Dialog::Memory(v)) = &mut self.model.dialog {
-        v.arrived.clear();
-      }
-    }
     match (groups, &self.mem_layout) {
       (Some((groups, edges)), l) if l.as_ref().is_none_or(|l| l.rev != rev) => {
         let mut layout = memgraph::Layout::new(&groups, &edges, rev);
@@ -127,8 +216,16 @@ impl App {
     }
   }
 
-  /// One frame of the graph settling; true while it moves.
+  /// One frame: the typed words searched once typing paused, the graph
+  /// settling. True while something moves.
   pub(super) fn memory_frame(&mut self) -> bool {
+    if let Some(due) = self.mem_search_due
+      && self.anim.get_mut().now() >= due
+    {
+      self.mem_search_due = None;
+      let text = self.mem_search.clone();
+      self.model.memory_search(&text);
+    }
     let shown = self
       .model
       .memory()
@@ -154,15 +251,26 @@ impl App {
     }
   }
 
+  /// Rows that fit the list on show (PgUp, PgDn).
+  fn memory_page_rows(&self) -> i64 {
+    let h = self
+      .model
+      .memory()
+      .map_or(crate::view::memory::ROW_H, crate::view::memory::row_height);
+    let view = self.mem_list.viewport_height();
+    let view = if view > 0.0 { view } else { 400.0 };
+    ((view / h).floor() as i64 - 1).max(1)
+  }
+
   /// Keys while the memory view is open.
   pub(super) fn memory_key(
     &mut self,
     ev: &InputEvent,
     clip: &mut dyn Clipboard,
   ) {
-    let key = plain_key(ev);
+    let plain = plain_key(ev);
     let editing = self.model.memory_form().is_some();
-    if key == Some(Key::Escape) {
+    if plain == Some(Key::Escape) {
       self.memory_escape();
       return;
     }
@@ -170,8 +278,17 @@ impl App {
       self.memory_form_key(ev, clip);
       return;
     }
-    if let InputEvent::Key { key, mods, .. } = ev
-      && mods.command()
+    let InputEvent::Key { key, mods, .. } = ev else {
+      if !self.focus_is(MEM_SEARCH_ID) && typing(ev) {
+        self.memory_typed(ev);
+      } else {
+        handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
+        self.text_events();
+      }
+      return;
+    };
+    let (shift, command) = (mods.shift, mods.command());
+    if command
       && let Key::Character(c) = key
       && c.eq_ignore_ascii_case("f")
     {
@@ -180,9 +297,9 @@ impl App {
     }
     if self.focus_is(MEM_SEARCH_ID) {
       match key {
-        Some(Key::Down) => {
+        Key::Down | Key::PageDown if !command => {
           self.interaction.focused_id = None;
-          self.model.memory_step(1);
+          self.model.memory_move_cursor(1, false);
         }
         _ => {
           handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
@@ -191,27 +308,52 @@ impl App {
       }
       return;
     }
+    let page = self.memory_page_rows();
+    let far = i64::MAX / 4;
     match key {
-      Some(Key::Up) => self.model.memory_step(-1),
-      Some(Key::Down) => self.model.memory_step(1),
-      Some(Key::Delete) => self.model.memory_ask_forget(true),
-      Some(Key::Enter) => {
+      Key::Up => self.model.memory_move_cursor(-1, shift),
+      Key::Down => self.model.memory_move_cursor(1, shift),
+      Key::PageUp => self.model.memory_move_cursor(-page, shift),
+      Key::PageDown => self.model.memory_move_cursor(page, shift),
+      Key::Home => self.model.memory_move_cursor(-far, shift),
+      Key::End => self.model.memory_move_cursor(far, shift),
+      Key::Character(c) if command && c.eq_ignore_ascii_case("a") => {
+        self.model.memory_select_all();
+      }
+      Key::Space if !command => self.model.memory_toggle_cursor(),
+      Key::Delete => self.model.memory_ask_forget(true),
+      Key::Enter => {
         if self.model.memory().is_some_and(|v| v.confirm_forget) {
           self.model.memory_forget();
         }
       }
-      Some(Key::Character(c)) if c == "/" => {
+      Key::Character(c) if c == "/" && !command => {
         self.interaction.focused_id = Some(MEM_SEARCH_ID.into());
       }
       _ => {
         if typing(ev) {
-          // Typing anywhere searches.
-          self.interaction.focused_id = Some(MEM_SEARCH_ID.into());
-          handle_input_event(&mut self.ui, &mut self.interaction, ev, clip);
-          self.text_events();
+          self.memory_typed(ev);
         }
       }
     }
+  }
+
+  /// Letters typed on the list: jumps to the note whose name starts
+  /// with them.
+  fn memory_typed(&mut self, ev: &InputEvent) {
+    let text = match ev {
+      InputEvent::Text(t) => t.clone(),
+      InputEvent::Key { text: Some(t), .. } => t.clone(),
+      _ => return,
+    };
+    let now = self.anim.get_mut().now();
+    if now - self.mem_typed.1 > TYPE_AHEAD {
+      self.mem_typed.0.clear();
+    }
+    self.mem_typed.0.push_str(&text);
+    self.mem_typed.1 = now;
+    let prefix = self.mem_typed.0.clone();
+    self.model.memory_type_ahead(&prefix);
   }
 
   /// Esc: one step back.
@@ -219,19 +361,30 @@ impl App {
     let Some(v) = self.model.memory() else {
       return;
     };
+    let in_search = self.focus_is(MEM_SEARCH_ID)
+      && (!self.mem_search.is_empty() || !v.query.is_empty());
     if self.mem_drag.take().is_some() {
       self.mem_press = None;
+    } else if in_search {
+      // In the search box Esc clears it first.
+      self.mem_search.clear();
+      self.mem_search_due = None;
+      self.model.memory_search("");
     } else if v.edit.is_some() {
       self.model.memory_cancel_edit();
     } else if v.confirm_forget {
       self.model.memory_ask_forget(false);
-    } else if v.selected.is_some() {
-      self.model.memory_select(None);
-    } else if !v.checked.is_empty() {
-      self.model.memory_untick();
-    } else if !self.mem_search.is_empty() {
+    } else if v.selected.len() > 1 {
+      self.model.memory_unselect();
+    } else if v.shown.is_some() {
+      self.model.memory_show(None);
+      self.model.memory_unselect();
+    } else if !self.mem_search.is_empty() || !v.query.is_empty() {
       self.mem_search.clear();
+      self.mem_search_due = None;
       self.model.memory_search("");
+    } else if v.filter != Default::default() {
+      self.model.memory_filter(|f| *f = Default::default());
     } else {
       self.close_memory();
     }
@@ -289,20 +442,18 @@ impl App {
   pub(super) fn memory_text(&mut self, id: &str, text: String, submit: bool) {
     match id {
       MEM_SEARCH_ID => {
-        if text != self.mem_search || submit {
-          self.model.memory_search(&text);
-        }
+        let changed = text != self.mem_search;
         self.mem_search = text;
         if submit {
-          // Enter shows the best hit.
+          // Enter: at once, and the best hit on show.
+          self.mem_search_due = None;
+          let q = self.mem_search.clone();
+          self.model.memory_search(&q);
           self.interaction.focused_id = None;
-          let first = self
-            .model
-            .memory()
-            .and_then(|v| v.visible().first().map(|f| fact_ref(f)));
-          if let Some(r) = first {
-            self.model.memory_select(Some(&r));
-          }
+          self.model.memory_move_cursor(1, false);
+        } else if changed {
+          let now = self.anim.get_mut().now();
+          self.mem_search_due = Some(now + SEARCH_PAUSE);
         }
       }
       MEM_NAME_ID => {
@@ -327,41 +478,99 @@ impl App {
     }
   }
 
+  /// A left-column filter clicked: on, or off when it is the one in
+  /// effect.
+  fn memory_filter_click(&mut self, arg: &str) {
+    let (what, value) = arg.split_once(':').unwrap_or((arg, ""));
+    let value = value.to_string();
+    match what {
+      "layer" => self.model.memory_filter(|f| {
+        f.layer = (!value.is_empty() && f.layer.as_deref() != Some(&value))
+          .then_some(value);
+      }),
+      "kind" => {
+        let Ok(k) = serde_json::from_value::<MemoryKind>(json!(value)) else {
+          return;
+        };
+        self
+          .model
+          .memory_filter(|f| f.kind = (f.kind != Some(k)).then_some(k));
+      }
+      "imp" => {
+        let Ok(n) = value.parse::<u8>() else {
+          return;
+        };
+        self.model.memory_filter(|f| {
+          f.min_importance = (f.min_importance != Some(n)).then_some(n);
+        });
+      }
+      "rem" => {
+        let Ok(r) =
+          serde_json::from_value::<MemoryReminderFilter>(json!(value))
+        else {
+          return;
+        };
+        self.model.memory_filter(|f| {
+          f.reminders = (f.reminders != Some(r)).then_some(r);
+        });
+      }
+      "recent" => self.model.memory_filter(|f| f.recent = !f.recent),
+      "about" => self.model.memory_filter(|f| {
+        f.about = (f.about.as_deref() != Some(&value)).then_some(value);
+      }),
+      "clear" => self.model.memory_filter(|f| *f = Default::default()),
+      _ => {}
+    }
+  }
+
   /// A click in the memory view; returns whether it was one.
   pub(super) fn memory_click(&mut self, verb: &str, arg: &str) -> bool {
     match (verb, arg) {
       ("memory-close", _) => self.close_memory(),
-      ("memcard", r) => self.memory_card_click(r, Modifiers::default()),
-      ("memcheck", r) => {
-        self.model.memory_toggle(r);
+      ("memrow", i) => {
+        self.memory_row_click(arg_index(i), Modifiers::default());
       }
+      ("memsort", col) => {
+        if let Some(s) = crate::view::memory::parse_sort(col) {
+          self.model.memory_sort(s);
+        }
+      }
+      ("memfilter", what) => self.memory_filter_click(what),
+      ("memlink", name) => self.model.memory_show(Some(name)),
       ("memnode", i) => {
         let key = self.model.memory().and_then(|v| {
           let n = v.graph.as_ref()?.nodes.get(arg_index(i))?;
-          n.fact.as_ref().map(fact_ref)
+          n.fact.as_ref().map(crate::model::fact_ref)
         });
         if let Some(r) = key {
-          self.model.memory_select(Some(&r));
+          self.model.memory_show(Some(&r));
         }
       }
       ("mem-mode", m) => {
         let mode = if m == "graph" {
           MemoryMode::Graph
         } else {
-          MemoryMode::Layers
+          MemoryMode::List
         };
         self.anim.get_mut().remove("mem-graph-in");
         self.model.memory_mode(mode);
       }
-      ("mem-focus", id) => self.model.memory_focus(id),
-      ("mem-unselect", _) => self.model.memory_select(None),
-      ("mem-untick", _) => self.model.memory_untick(),
-      ("mem-move", id) => {
-        let names =
-          self.model.memory().map(|v| v.targets()).unwrap_or_default();
+      ("mem-retry", _) => self.model.memory_retry(),
+      ("mem-unselect", _) => self.model.memory_unselect(),
+      ("mem-unselect-note", _) => self.model.memory_show(None),
+      ("mem-promote", _) => self.model.memory_step_layer(true),
+      ("mem-demote", _) => self.model.memory_step_layer(false),
+      ("mem-done-selected", _) => self.model.memory_done_selected(),
+      ("mem-move-one", id) => {
+        let names = self.model.memory_shown_target();
         self.model.memory_move(names, id);
       }
       ("mem-forget", _) => self.model.memory_ask_forget(true),
+      ("mem-forget-one", _) => {
+        // The note on show alone, whatever else is selected.
+        self.model.memory_unselect();
+        self.model.memory_ask_forget(true);
+      }
       ("mem-forget-yes", _) => self.model.memory_forget(),
       ("mem-forget-no", _) => self.model.memory_ask_forget(false),
       ("mem-done", r) => self.model.memory_done(r, true),
@@ -397,24 +606,21 @@ impl App {
     true
   }
 
-  /// A card clicked: shown; with Ctrl ticked, with Shift a range ticked.
-  fn memory_card_click(&mut self, r: &str, mods: Modifiers) {
-    if mods.shift {
-      let order: Vec<String> = self
-        .model
-        .memory()
-        .map(|v| v.visible().iter().map(|f| fact_ref(f)).collect())
-        .unwrap_or_default();
-      self.model.memory_tick_range(r, &order);
-    } else if mods.command() {
-      self.model.memory_toggle(r);
-    } else {
-      self.interaction.focused_id = None;
-      self.model.memory_select(Some(r));
-    }
+  /// A row clicked: selected and shown; with Ctrl added to the
+  /// selection, with Shift a range selected. The list takes the keys.
+  fn memory_row_click(&mut self, i: usize, mods: Modifiers) {
+    self.interaction.focused_id = None;
+    self.model.memory_click_row(i, mods.command(), mods.shift);
   }
 
-  /// The primary button went down on a card: a click or a drag, decided
+  /// The row under an action, `memrow:<i>`.
+  fn memory_row_at(&self, action: &str) -> Option<(usize, MemoryRow)> {
+    let i = arg_index(action.strip_prefix("memrow:")?);
+    let row = self.model.memory()?.row(i)?.clone();
+    Some((i, row))
+  }
+
+  /// The primary button went down on a row: a click or a drag, decided
   /// when it moves or comes up.
   pub(super) fn memory_press(
     &mut self,
@@ -422,46 +628,43 @@ impl App {
     pos: Vec2,
     mods: Modifiers,
   ) -> bool {
-    let Some(r) = action.strip_prefix("memcard:") else {
-      return false;
-    };
-    if self.model.memory().is_none() {
+    if !action.starts_with("memrow:") || self.model.memory().is_none() {
       return false;
     }
-    self.mem_press = Some((r.to_string(), pos, mods));
+    self.mem_press = Some((action.to_string(), pos, mods));
     true
   }
 
-  /// The pointer moved with a card pressed: the drag starts, follows,
-  /// and finds the column under the pointer. Returns whether a drag
+  /// The pointer moved with a row pressed: the drag starts, follows,
+  /// and finds the layer under the pointer. Returns whether a drag
   /// runs.
   pub(super) fn memory_drag_move(&mut self, pos: Vec2) -> bool {
     if self.mem_drag.is_none() {
-      let Some((r, start, _)) = &self.mem_press else {
+      let Some((action, start, _)) = &self.mem_press else {
         return false;
       };
       if !self.interaction.is_pressed || (pos - *start).length() < DRAG_START {
         return false;
       }
+      let Some((_, row)) = self.memory_row_at(action) else {
+        return false;
+      };
       let Some(v) = self.model.memory() else {
         return false;
       };
-      let Some(f) = v.fact(r) else {
-        return false;
-      };
-      let refs = if v.checked.contains(r) {
+      let refs = if v.selected.contains_key(&row.r) {
         v.targets()
       } else {
-        vec![r.clone()]
+        vec![row.r.clone()]
       };
       self.mem_drag = Some(MemDrag {
         refs,
-        from: f.layer.clone(),
+        from: row.fact.layer.clone(),
         pos,
         over: None,
       });
     }
-    let over = self.memory_column_at(pos);
+    let over = self.memory_layer_at(pos);
     if let Some(d) = &mut self.mem_drag {
       d.pos = pos;
       d.over = over;
@@ -469,11 +672,10 @@ impl App {
     true
   }
 
-  /// The column (layer id) under `pos`.
-  fn memory_column_at(&self, pos: Vec2) -> Option<String> {
+  /// The layer (id) on the left under `pos`.
+  fn memory_layer_at(&self, pos: Vec2) -> Option<String> {
     let v = self.model.memory()?;
-    let list = v.list.as_ref()?;
-    list.regions.iter().find_map(|r| {
+    v.regions.iter().find_map(|r| {
       let b = absolute_bounds(
         &self.ui,
         &self.interaction,
@@ -487,13 +689,13 @@ impl App {
     })
   }
 
-  /// The button came up: a drop where a drag ends on a column that
-  /// takes notes, else the click of the press. Returns whether the
-  /// memory view used it.
+  /// The button came up: a drop where a drag ends on a layer that takes
+  /// notes, else the click of the press. Returns whether the memory view
+  /// used it.
   pub(super) fn memory_release(&mut self, pos: Vec2) -> bool {
     let press = self.mem_press.take();
     if let Some(d) = self.mem_drag.take() {
-      let over = self.memory_column_at(pos).or(d.over);
+      let over = self.memory_layer_at(pos).or(d.over);
       let takes = over.as_ref().is_some_and(|o| {
         *o != d.from && self.model.memory().is_some_and(|v| v.droppable(o))
       });
@@ -502,8 +704,12 @@ impl App {
       }
       return true;
     }
-    if let Some((r, _, mods)) = press {
-      self.memory_card_click(&r, mods);
+    if let Some((action, _, mods)) = press {
+      let i = action
+        .strip_prefix("memrow:")
+        .map(arg_index)
+        .unwrap_or(usize::MAX);
+      self.memory_row_click(i, mods);
       return true;
     }
     false

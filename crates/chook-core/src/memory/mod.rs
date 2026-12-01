@@ -111,7 +111,10 @@ pub use engine::{
   DB_FILE, DIR_ENV, DIR_NAME, Fact, FactDetails, FactEdit, MAIN_AGENT, Memory,
   PromoteReport, PromoteTo, RememberInput, Remembered, Stats, dir,
 };
-pub use manage::{Bulk, Graph, GraphEdge, GraphNode, LayerStats};
+pub use manage::{
+  Browse, BrowsePage, BrowseSort, Browsed, Bulk, Facets, Found, Graph,
+  GraphEdge, GraphNode, LayerStats, ReminderFilter,
+};
 pub use recall::{Recalled, Via};
 pub use store::MemoryStore;
 pub use types::{

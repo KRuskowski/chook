@@ -645,3 +645,138 @@ fn folders_added_in_the_app_restart_chook_in_the_same_conversation() {
   hub.shutdown(&mut app, Duration::from_secs(10));
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `chook memory import` of `n` notes (a flat folder of Markdown files,
+/// as Claude Code keeps them), into the scratch home's global memory.
+fn import_notes(chook: &Path, project: &Path, home: &Path, n: usize) {
+  let words = ["lantern", "harbour", "quartz", "meadow", "zebra"];
+  let folder = home.join("import");
+  std::fs::create_dir_all(&folder).unwrap();
+  for i in 0..n {
+    let text = format!(
+      "---\nname: note-{i:04}\ndescription: \"Note {i} about the {} \
+       of the build\"\nkind: {}\nimportance: {}\n---\nBody of note {i}.\n",
+      words[i % words.len()],
+      ["note", "feedback", "project", "reference"][i % 4],
+      i % 4
+    );
+    std::fs::write(folder.join(format!("note-{i:04}.md")), text).unwrap();
+  }
+  let mut cmd = Command::new(chook);
+  cmd
+    .args(["memory", "import"])
+    .arg(&folder)
+    .current_dir(project);
+  with_home(&mut cmd, home);
+  let out = cmd.output().expect("run chook memory import");
+  assert!(
+    out.status.success(),
+    "{}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+}
+
+#[test]
+fn the_memory_view_pages_thousands_of_notes_from_chook() {
+  const N: usize = 3000;
+  let chook = chook_bin();
+  let url = mock_provider();
+  let dir = scratch("memory");
+  let project = dir.join("project");
+  import_notes(&chook, &project, &dir, N);
+  let cmd = serve_command(&chook, &url, &project, &dir);
+  let mut conn = Connection::spawn_command(cmd, rpc::no_wake()).unwrap();
+  let size = Vec2::new(1000.0, 700.0);
+  let mut app = App::session(size, &project);
+  run_until(&mut app, &mut conn, "initialize", |a| a.model.ready());
+
+  // The view opens on the first page, with the numbers of every layer.
+  let started = Instant::now();
+  assert!(app.click("memory"));
+  run_until(&mut app, &mut conn, "the first page", |a| {
+    a.model.memory().is_some_and(|v| v.total.is_some())
+  });
+  let first = started.elapsed();
+  let v = app.model.memory().unwrap();
+  assert_eq!(v.total, Some(N));
+  assert!(v.loaded() < N, "a page, not everything: {}", v.loaded());
+  assert_eq!(v.facets.as_ref().unwrap().total, N as u64);
+  eprintln!("first page of {N} notes from chook in {first:?}");
+
+  // End: the last note, from its own page.
+  let mut clip = MemoryClipboard::new();
+  app.interaction.focused_id = None;
+  app.input(
+    &InputEvent::key(gloomy_core::Key::End, gloomy_core::Modifiers::NONE),
+    &mut clip,
+  );
+  run_until(&mut app, &mut conn, "the last note", |a| {
+    a.model.memory().is_some_and(|v| {
+      v.details
+        .as_ref()
+        .is_some_and(|d| d.fact.name == "note-2999")
+    })
+  });
+
+  // A search: once typing pauses, the engine ranks; every hit is one of
+  // the fifth of the notes about zebras.
+  app.input(
+    &InputEvent::key(
+      gloomy_core::Key::Character("f".into()),
+      gloomy_core::Modifiers::CTRL,
+    ),
+    &mut clip,
+  );
+  for c in "zebra".chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  app.frame(size, 0.5);
+  run_until(&mut app, &mut conn, "the search", |a| {
+    a.model
+      .memory()
+      .is_some_and(|v| v.query == "zebra" && v.total.is_some() && !v.loading())
+  });
+  let v = app.model.memory().unwrap();
+  let found = v.total.unwrap();
+  assert!(found >= 50, "{found} found");
+  let row = v.row(0).unwrap();
+  assert!(row.fact.description.contains("zebra"), "{:?}", row.fact);
+  assert!(row.found.as_ref().is_some_and(|f| !f.reasons.is_empty()));
+
+  // Three selected with the keys, forgotten after one question.
+  app.input(
+    &InputEvent::key(gloomy_core::Key::Escape, gloomy_core::Modifiers::NONE),
+    &mut clip,
+  );
+  run_until(&mut app, &mut conn, "every note again", |a| {
+    a.model
+      .memory()
+      .is_some_and(|v| v.query.is_empty() && v.total == Some(N))
+  });
+  app.interaction.focused_id = None;
+  let down = |shift: bool| {
+    let mods = if shift {
+      gloomy_core::Modifiers::SHIFT
+    } else {
+      gloomy_core::Modifiers::NONE
+    };
+    InputEvent::key(gloomy_core::Key::Down, mods)
+  };
+  app.input(&down(false), &mut clip);
+  app.input(&down(true), &mut clip);
+  app.input(&down(true), &mut clip);
+  assert_eq!(app.model.memory().unwrap().selected.len(), 3);
+  app.input(
+    &InputEvent::key(gloomy_core::Key::Delete, gloomy_core::Modifiers::NONE),
+    &mut clip,
+  );
+  app.input(
+    &InputEvent::key(gloomy_core::Key::Enter, gloomy_core::Modifiers::NONE),
+    &mut clip,
+  );
+  run_until(&mut app, &mut conn, "three fewer", |a| {
+    a.model.memory().is_some_and(|v| v.total == Some(N - 3))
+  });
+  let v = app.model.memory().unwrap();
+  assert_eq!(v.row(0).unwrap().fact.name, "note-0003");
+}

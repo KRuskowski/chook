@@ -2048,6 +2048,8 @@ impl Repl {
         Ok(())
       }
       Event::TeamCall { .. } | Event::BoardPosted { .. } => Ok(()),
+      // The terminal shows the memory call's line already.
+      Event::MemoryChanged { .. } => Ok(()),
       // The chat queued it and knows.
       Event::MessageQueued { .. } => Ok(()),
       Event::MessageInjected { ids, text, .. } => {

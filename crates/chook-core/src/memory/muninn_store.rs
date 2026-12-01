@@ -1694,6 +1694,25 @@ impl MemoryStore for MuninnStore {
     })
   }
 
+  fn about_many(
+    &self,
+    facts: &[FactId],
+  ) -> Result<HashMap<FactId, Vec<Entity>>> {
+    self.with_read(|inner| {
+      Ok(
+        facts
+          .iter()
+          .map(|id| {
+            let about = Self::get_fact(inner, *id)
+              .map(|f| f.about.keys().cloned().collect())
+              .unwrap_or_default();
+            (*id, about)
+          })
+          .collect(),
+      )
+    })
+  }
+
   fn facts_about_file(&self, path: &str) -> Result<Vec<(FactId, Entity)>> {
     self.with_read(|inner| {
       let mut out = Vec::new();

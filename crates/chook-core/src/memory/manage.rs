@@ -87,17 +87,319 @@ pub struct Graph {
   pub left_out: usize,
 }
 
+/// Which reminders [`Memory::browse`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderFilter {
+  /// Not done.
+  Open,
+  /// Open, and up now: their day has come, or they come up at the start
+  /// of a session.
+  Due,
+  Done,
+}
+
+/// The orders of [`Memory::browse`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BrowseSort {
+  /// Layers in priority order, then names.
+  #[default]
+  Layer,
+  Name,
+  Kind,
+  Importance,
+  Updated,
+  Created,
+  Used,
+  Links,
+  /// How well a fact matches the query, best first.
+  Rank,
+}
+
+/// What [`Memory::browse`] lists: which facts, in which order, which
+/// page of them.
+#[derive(Debug, Clone, Default)]
+pub struct Browse {
+  /// The layer kinds; `None`: all.
+  pub regions: Option<RegionSet>,
+  /// Only this layer.
+  pub layer: Option<RegionId>,
+  pub superseded: bool,
+  /// Only these kinds (empty: all).
+  pub kinds: Vec<Kind>,
+  pub min_importance: Option<u8>,
+  pub reminders: Option<ReminderFilter>,
+  /// Changed in the last this many days.
+  pub changed_days: Option<u32>,
+  /// About this entity (`topic:build`, `file:src/x.rs`).
+  pub about: Option<String>,
+  /// Only what [`Memory::recall_wide`] finds for it, ranked.
+  pub query: Option<String>,
+  /// Default: [`BrowseSort::Rank`] with a query, else
+  /// [`BrowseSort::Layer`].
+  pub sort: Option<BrowseSort>,
+  pub desc: bool,
+  pub offset: usize,
+  /// The page's size; `None`: every fact from `offset` on.
+  pub limit: Option<usize>,
+  /// Count the facts by layer, kind, and so on ([`Facets`]).
+  pub facets: bool,
+}
+
+/// Why [`Memory::browse`] found a fact for its query.
+#[derive(Debug, Clone)]
+pub struct Found {
+  pub score: f64,
+  pub via: super::recall::Via,
+  pub reasons: Vec<String>,
+  pub matched: Vec<String>,
+}
+
+/// A fact of a [`BrowsePage`].
+#[derive(Debug, Clone)]
+pub struct Browsed {
+  pub fact: Fact,
+  /// Links to and from other facts.
+  pub links: usize,
+  pub found: Option<Found>,
+}
+
+/// How the facts divide up (see [`Browse::facets`]): the layers over
+/// every fact the handle sees, the rest over the facts of the layer
+/// asked for (or of all of them).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facets {
+  pub total: usize,
+  /// Per layer: its id, its label and its facts.
+  pub layers: Vec<(RegionId, String, usize)>,
+  pub kinds: Vec<(Kind, usize)>,
+  pub importance: [usize; 4],
+  pub open_reminders: usize,
+  pub due_reminders: usize,
+  /// Changed in the last 7 days.
+  pub changed_week: usize,
+  /// The entities most facts are about, most first.
+  pub about: Vec<(String, usize)>,
+}
+
+/// One page of [`Memory::browse`].
+#[derive(Debug, Clone, Default)]
+pub struct BrowsePage {
+  pub facts: Vec<Browsed>,
+  /// The facts that match, on every page.
+  pub total: usize,
+  pub facets: Option<Facets>,
+}
+
+/// Entities listed in [`Facets::about`].
+const FACET_ABOUT: usize = 30;
+
+/// Whether `f` is a reminder that comes up now.
+fn is_due(f: &super::store::FactRow, now: i64) -> bool {
+  use super::types::Trigger;
+  is_open_reminder(f)
+    && f
+      .reminder
+      .as_ref()
+      .and_then(|r| r.trigger.as_ref())
+      .is_some_and(|t| match t {
+        Trigger::Session => true,
+        Trigger::Date(day) => *day <= now,
+        _ => false,
+      })
+}
+
 impl Memory {
+  /// The facts this handle sees for a list to browse: filtered, ordered
+  /// and cut into a page, with their links counted and (for a query) why
+  /// each was found. Thousands of facts take one pass; only the page is
+  /// turned into [`Fact`]s.
+  pub fn browse(&self, b: &Browse) -> Result<BrowsePage> {
+    use super::store::FactRow;
+    let _held = self.held()?;
+    let now = self.now();
+    let regions = self.readable(b.regions.unwrap_or(RegionSet::ALL));
+    let order: HashMap<RegionId, usize> =
+      regions.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+    let all_ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
+    let all = self.store.facts_in(&all_ids, b.superseded)?;
+    let in_layer = |f: &FactRow| b.layer.is_none_or(|l| f.region == l);
+    let facets = b.facets.then(|| {
+      let mut per_layer: HashMap<RegionId, usize> = HashMap::new();
+      for f in &all {
+        *per_layer.entry(f.region).or_default() += 1;
+      }
+      Facets {
+        layers: regions
+          .iter()
+          .map(|r| {
+            let n = per_layer.get(&r.id).copied().unwrap_or(0);
+            (r.id, Memory::label(r), n)
+          })
+          .collect(),
+        ..Facets::default()
+      }
+    });
+    // The candidates in their first order: recall's, or the layers'.
+    let mut found: HashMap<super::store::FactId, Found> = HashMap::new();
+    let mut rows: Vec<FactRow> = match b.query.as_deref().map(str::trim) {
+      Some(q) if !q.is_empty() => {
+        let hits = self.recall_wide(
+          q,
+          b.regions.unwrap_or(RegionSet::ALL),
+          super::recall::WIDE_LIMIT,
+        )?;
+        hits
+          .into_iter()
+          .map(|h| {
+            found.insert(
+              h.fact.id,
+              Found {
+                score: h.score,
+                via: h.via,
+                reasons: h.reasons,
+                matched: h.matched,
+              },
+            );
+            h.fact.row
+          })
+          .filter(|f| in_layer(f))
+          .collect()
+      }
+      _ => all.iter().filter(|f| in_layer(f)).cloned().collect(),
+    };
+    let ranked = !found.is_empty() || b.query.is_some();
+    let base_ids: Vec<_> =
+      all.iter().filter(|f| in_layer(f)).map(|f| f.id).collect();
+    let need_about = b.about.is_some() || b.facets;
+    let about = if need_about {
+      self.store.about_many(&base_ids)?
+    } else {
+      HashMap::new()
+    };
+    let facets = facets.map(|mut fc| {
+      let base: Vec<&FactRow> = all.iter().filter(|f| in_layer(f)).collect();
+      fc.total = base.len();
+      let mut kinds: HashMap<Kind, usize> = HashMap::new();
+      let mut entities: HashMap<String, usize> = HashMap::new();
+      for f in &base {
+        *kinds.entry(f.kind).or_default() += 1;
+        fc.importance[usize::from(f.importance.min(3))] += 1;
+        fc.open_reminders += usize::from(is_open_reminder(f));
+        fc.due_reminders += usize::from(is_due(f, now));
+        fc.changed_week += usize::from(now - f.updated_at <= 7 * 86_400);
+        for e in about.get(&f.id).into_iter().flatten() {
+          *entities.entry(e.to_string()).or_default() += 1;
+        }
+      }
+      fc.kinds = Kind::ALL
+        .iter()
+        .filter_map(|k| kinds.get(k).map(|n| (*k, *n)))
+        .collect();
+      let mut entities: Vec<(String, usize)> = entities.into_iter().collect();
+      entities.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+      entities.truncate(FACET_ABOUT);
+      fc.about = entities;
+      fc
+    });
+    let since = b.changed_days.map(|d| now - i64::from(d) * 86_400);
+    rows.retain(|f| {
+      (b.kinds.is_empty() || b.kinds.contains(&f.kind))
+        && b.min_importance.is_none_or(|m| f.importance >= m)
+        && since.is_none_or(|s| f.updated_at >= s)
+        && match b.reminders {
+          None => true,
+          Some(ReminderFilter::Open) => is_open_reminder(f),
+          Some(ReminderFilter::Due) => is_due(f, now),
+          Some(ReminderFilter::Done) => {
+            f.kind == Kind::Reminder && !is_open_reminder(f)
+          }
+        }
+        && b.about.as_ref().is_none_or(|want| {
+          about
+            .get(&f.id)
+            .is_some_and(|list| list.iter().any(|e| e.to_string() == *want))
+        })
+    });
+    // Links, counted once for every candidate (a sort may need them).
+    let ids: Vec<_> = rows.iter().map(|f| f.id).collect();
+    let mut links: HashMap<super::store::FactId, usize> = HashMap::new();
+    for e in self.store.edges_touching(&ids)? {
+      *links.entry(e.src).or_default() += 1;
+      *links.entry(e.dst).or_default() += 1;
+    }
+    let sort = b.sort.unwrap_or(if ranked {
+      BrowseSort::Rank
+    } else {
+      BrowseSort::Layer
+    });
+    let rank: HashMap<super::store::FactId, usize> =
+      rows.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    let layer_of = |f: &FactRow| order.get(&f.region).copied().unwrap_or(0);
+    let n_links = |f: &FactRow| links.get(&f.id).copied().unwrap_or(0);
+    rows.sort_by(|a, c| {
+      use std::cmp::Ordering;
+      let by = match sort {
+        BrowseSort::Layer => layer_of(a).cmp(&layer_of(c)),
+        BrowseSort::Name => Ordering::Equal,
+        BrowseSort::Kind => a.kind.as_str().cmp(c.kind.as_str()),
+        BrowseSort::Importance => a.importance.cmp(&c.importance),
+        BrowseSort::Updated => a.updated_at.cmp(&c.updated_at),
+        BrowseSort::Created => a.created_at.cmp(&c.created_at),
+        BrowseSort::Used => a.use_count.cmp(&c.use_count),
+        BrowseSort::Links => n_links(a).cmp(&n_links(c)),
+        BrowseSort::Rank => rank[&a.id].cmp(&rank[&c.id]),
+      };
+      let by = if b.desc { by.reverse() } else { by };
+      by.then_with(|| a.name.cmp(&c.name))
+        .then_with(|| layer_of(a).cmp(&layer_of(c)))
+    });
+    let total = rows.len();
+    let end = match b.limit {
+      Some(l) => b.offset.saturating_add(l).min(total),
+      None => total,
+    };
+    let start = b.offset.min(end);
+    let mut facts = Vec::with_capacity(end - start);
+    for row in rows.drain(start..end) {
+      let links = n_links(&row);
+      let found = found.remove(&row.id);
+      facts.push(Browsed {
+        fact: self.to_fact(row)?,
+        links,
+        found,
+      });
+    }
+    Ok(BrowsePage {
+      facts,
+      total,
+      facets,
+    })
+  }
+
   /// Every layer this handle sees, in priority order (agent, workspace,
   /// projects, global, then the helpers' agent layers), with its numbers.
   pub fn layers(&self) -> Result<Vec<LayerStats>> {
+    self.layer_stats(true)
+  }
+
+  /// [`Memory::layers`] without what takes a look at the disk or the
+  /// vectors (`bytes`, `vectors`, `missing_vectors` stay 0): for every
+  /// page of a list.
+  pub fn layers_counted(&self) -> Result<Vec<LayerStats>> {
+    self.layer_stats(false)
+  }
+
+  fn layer_stats(&self, full: bool) -> Result<Vec<LayerStats>> {
     let _held = self.held()?;
     let mut out = Vec::new();
     for r in self.readable(RegionSet::ALL) {
       let all = self.store.facts_in(&[r.id], true)?;
       let current: Vec<_> =
         all.iter().filter(|f| f.superseded_by.is_none()).collect();
-      let (vectors, missing_vectors) = self.store.vector_state(r.id)?;
+      let (vectors, missing_vectors) = match full {
+        true => self.store.vector_state(r.id)?,
+        false => (0, 0),
+      };
       let dir = self.store.layer_dir(r.id);
       let helper = self.is_helper_layer(r.id);
       out.push(LayerStats {
@@ -110,6 +412,7 @@ impl Memory {
         open_reminders: current.iter().filter(|f| is_open_reminder(f)).count(),
         bytes: dir
           .as_deref()
+          .filter(|_| full)
           .map(super::muninn_store::dir_size)
           .unwrap_or(0),
         oldest: all.iter().map(|f| f.created_at).min(),

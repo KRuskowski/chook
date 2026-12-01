@@ -266,6 +266,7 @@ fn region(engine: &Engine, id: &str, pick: &mut Pick) -> Result<Option<View>> {
     region: None,
     layer: Some(id.to_string()),
     superseded: true,
+    ..MemoryListParams::default()
   })?;
   let label = list
     .regions
@@ -353,6 +354,7 @@ fn fact(
     region: Some(MemoryRegionKind::Agent),
     layer: None,
     superseded: false,
+    ..MemoryListParams::default()
   })?;
   let f = &d.fact;
   // A helper's notes can be moved out and forgotten, not changed.

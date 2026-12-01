@@ -1236,6 +1236,7 @@ impl Transcript {
       | Event::HelperQuestionResolved { .. }
       | Event::HelperReport { .. }
       | Event::BoardPosted { .. }
+      | Event::MemoryChanged { .. }
       | Event::Notice { .. }
       | Event::RequestWaiting { .. }
       | Event::UpdateAvailable { .. }

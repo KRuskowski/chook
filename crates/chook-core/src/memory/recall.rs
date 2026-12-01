@@ -43,6 +43,8 @@ use super::types::{RegionKind, RegionSet, Rel};
 pub const HALF_LIFE_DAYS: f64 = 30.0;
 /// Full-text candidates looked at before re-ranking.
 const CANDIDATES: usize = 200;
+/// At most this many facts in a [`Memory::recall_wide`].
+pub const WIDE_LIMIT: usize = 1000;
 /// A fact is close in meaning when its similarity to the query lies this
 /// many standard deviations above the mean similarity of all facts (and
 /// reaches the model's floor, when it has one).
@@ -300,7 +302,29 @@ impl Memory {
     filter: RegionSet,
     limit: usize,
   ) -> Result<Vec<Recalled>> {
-    let limit = limit.clamp(1, 50);
+    self.recall_ranked(query, filter, limit.clamp(1, 50), CANDIDATES)
+  }
+
+  /// [`Memory::recall`] for a list to browse rather than a model's
+  /// context: up to [`WIDE_LIMIT`] facts, from as many full-text
+  /// candidates, ranked the same way.
+  pub fn recall_wide(
+    &self,
+    query: &str,
+    filter: RegionSet,
+    limit: usize,
+  ) -> Result<Vec<Recalled>> {
+    let limit = limit.clamp(1, WIDE_LIMIT);
+    self.recall_ranked(query, filter, limit, CANDIDATES.max(limit))
+  }
+
+  fn recall_ranked(
+    &self,
+    query: &str,
+    filter: RegionSet,
+    limit: usize,
+    candidates: usize,
+  ) -> Result<Vec<Recalled>> {
     let _held = self.held()?;
     let now = self.now();
     *self.recall_note.borrow_mut() = None;
@@ -381,7 +405,7 @@ impl Memory {
 
     // 1. Full-text hits, fused with the facts closest in meaning when
     // there are vectors.
-    let hits = self.store.search(&terms, &ids, false, CANDIDATES)?;
+    let hits = self.store.search(&terms, &ids, false, candidates)?;
     let (hits, lexical) = self.rerank(hits, &qwords)?;
     let close = self.meaning_hits(query, &ids)?;
     let text_ids: std::collections::HashSet<FactId> =
@@ -391,7 +415,7 @@ impl Memory {
     let fused = if close.is_empty() {
       hits
     } else {
-      super::muninn_store::fuse(&close, &hits, CANDIDATES)
+      super::muninn_store::fuse(&close, &hits, candidates)
     };
     let best = fused.first().map_or(1.0, |h| h.score).max(f64::EPSILON);
     for hit in fused {
