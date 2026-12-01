@@ -570,6 +570,66 @@ pub fn hotspot(
 }
 
 /// Shortens `text` with an ellipsis to fit `max` pixels.
+///
+/// The longest start of `text` that fits with the `…`, found by halving
+/// (gloomy's `ellipsize` drops one character at a time and measures the
+/// rest each time: seconds for a paragraph in a narrow row).
 pub fn fit(text: &str, face: FontFace, size: f32, max: f32) -> String {
-  gloomy_core::tab_bar::ellipsize(text, face, size, max)
+  use gloomy_core::fonts::measure;
+  if measure(face, size, text) <= max {
+    return text.to_string();
+  }
+  // Where each character ends; the text cut there, with the `…`.
+  let ends: Vec<usize> =
+    text.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+  let cut = |n: usize| -> String {
+    let start = if n == 0 { "" } else { &text[..ends[n - 1]] };
+    format!("{}…", start.trim_end())
+  };
+  // The most characters that fit: `lo` fits (or is 0), `hi` does not.
+  let (mut lo, mut hi) = (0, ends.len());
+  while hi - lo > 1 {
+    let mid = (lo + hi) / 2;
+    if measure(face, size, &cut(mid)) <= max {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  if lo == 0 && measure(face, size, &cut(0)) > max {
+    return String::new();
+  }
+  cut(lo)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn fit_cuts_where_gloomys_ellipsize_does_and_fast() {
+    let text = "Ownership rules for parallel helpers: each helper edits \
+                ONLY its own area. Nobody edits bindings/c/ or src/. ";
+    for face in [FontFace::Sans, FontFace::SansBold, FontFace::Mono] {
+      for max in [0.0, 5.0, 12.0, 40.0, 100.0, 233.0, 400.0, 2000.0] {
+        assert_eq!(
+          fit(text, face, 13.0, max),
+          gloomy_core::tab_bar::ellipsize(text, face, 13.0, max),
+          "{face:?} {max}"
+        );
+      }
+    }
+    assert_eq!(
+      fit("äöü ß 文字", FontFace::Sans, 13.0, 30.0).chars().last(),
+      Some('…')
+    );
+    // A long paragraph in a narrow row: a handful of measurements, not
+    // one per character (which took seconds in a debug build).
+    let long = text.repeat(40);
+    let t = std::time::Instant::now();
+    for _ in 0..20 {
+      fit(&long, FontFace::Sans, 13.0, 300.0);
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+  }
 }

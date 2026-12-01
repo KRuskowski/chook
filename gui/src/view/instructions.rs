@@ -252,7 +252,10 @@ pub fn instructions_dialog(app: &App, inner: f32) -> Widget {
       vec![preview],
     );
     if let Widget::Container { height, .. } = &mut card {
-      *height = Some(lines as f32 * line_h + 20.0);
+      // As tall as the field it stands for, or a hair less: the panel
+      // scrolls what does not fit, and a scroll bar for a pixel would
+      // only be in the way.
+      *height = Some(lines as f32 * line_h + 18.0);
     }
     children.push(card);
   } else {

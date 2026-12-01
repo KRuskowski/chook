@@ -5,8 +5,8 @@
 //! for an answer (an approval, or the answer to its question) or carries
 //! a warning it reported. A click shows it in the main view; the pointer
 //! on it brings out its actions, a right click lists them. Under the
-//! agents, the newest entries of the team board, which the board panel
-//! shows in full. The left edge is dragged to change the width.
+//! agents, the newest entries of the team board, a click away from the
+//! board's view. The left edge is dragged to change the width.
 
 use super::*;
 
@@ -118,9 +118,10 @@ pub fn sidebar(app: &App) -> Option<Widget> {
 /// Entries of the board the sidebar shows.
 const BOARD_ROWS: usize = 3;
 
-/// The board's section: its newest entries, one line each, and a button
-/// that opens the board panel. Nothing while the board is empty and no
-/// helper works.
+/// The board's section: its heading (a click opens the board view, with
+/// how many entries are unread) and its newest entries, one line each
+/// (a click shows that entry in the view). Nothing while the board is
+/// empty and no helper works.
 fn board_section(app: &App, inner: f32) -> Vec<Widget> {
   let theme = &app.theme;
   let c = &theme.colors;
@@ -128,11 +129,20 @@ fn board_section(app: &App, inner: f32) -> Vec<Widget> {
   if m.board.entries.is_empty() && m.helpers.is_empty() {
     return Vec::new();
   }
-  let mut open =
-    ui::icon_button(Icon::StickyNote, "", "board:open", Look::Flat, theme);
-  small(&mut open, 24.0);
-  let mut out =
-    vec![ui::spacer_fixed(6.0), section("Board", Some(open), theme)];
+  let unread = m.board.unread.len();
+  let mut head = Rich::new().bold("BOARD", c.text_disabled);
+  if unread > 0 {
+    head = head.add(&format!("  {unread} new"), c.primary);
+  }
+  let mut pieces = vec![(0.0, head.label(11.0))];
+  pieces.push((
+    inner - 22.0,
+    ui::icon(Icon::ChevronRight, 13.0, c.text_disabled),
+  ));
+  let mut heading =
+    ui::clickable_row(inner, 24.0, pieces, "board:open", false, theme);
+  ui::ease_hover_row(&mut heading, app.hover("board:open"));
+  let mut out = vec![ui::spacer_fixed(6.0), heading];
   if m.board.entries.is_empty() {
     out.push(ui::label(
       &ui::fit(
@@ -147,21 +157,30 @@ fn board_section(app: &App, inner: f32) -> Vec<Widget> {
     return out;
   }
   for e in m.board.entries.iter().rev().take(BOARD_ROWS) {
-    let (icon, color) = super::board_kind_look(e.kind);
-    let text = format!("{}: {}", e.author, e.text);
+    let (icon, color) = super::board::kind_look(e.kind);
+    let new = m.board.is_unread(e.id);
+    let text =
+      format!("{}: {}", e.author, crate::model::board_summary(&e.text));
+    let face = if new {
+      FontFace::SansBold
+    } else {
+      FontFace::Sans
+    };
     let line = Rich::new().icon(icon, color).add(
-      &ui::fit(&text, FontFace::Sans, 12.0, inner - 30.0),
-      c.text_secondary,
+      &ui::fit(&text, face, 12.0, inner - 36.0),
+      if new { c.text } else { c.text_secondary },
     );
-    let mut row = ui::clickable_row(
-      inner,
-      22.0,
-      vec![(6.0, line.label(12.0))],
-      "board:open",
-      false,
-      theme,
-    );
-    ui::ease_hover_row(&mut row, app.hover("board:open"));
+    let mut label = line.label(12.0);
+    if new && let Widget::Label { font, .. } = &mut label {
+      *font = Some("bold".into());
+    }
+    let mut pieces = vec![(14.0, label)];
+    if new {
+      pieces.push((3.0, ui::label("●", 8.0, c.primary)));
+    }
+    let action = format!("board-show:{}", e.id);
+    let mut row = ui::clickable_row(inner, 22.0, pieces, &action, false, theme);
+    ui::ease_hover_row(&mut row, app.hover(&action));
     out.push(row);
   }
   out

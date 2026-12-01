@@ -22,6 +22,7 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
   ("/resume", "sessions"),
   ("/sessions", "sessions"),
   ("/memory", "memory"),
+  ("/board", "board"),
   ("/instructions", "instructions"),
   ("/documents", "documents"),
   ("/folders", "folders"),
