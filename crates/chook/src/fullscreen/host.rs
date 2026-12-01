@@ -599,7 +599,8 @@ impl Host {
         Effect::Type(text) => link.notify(link::TYPE, json!({"text": text})),
         Effect::Copy(text) => out(osc52(&text).as_bytes()),
         Effect::Diff(path) => {
-          self.ui.panels.data.diff = Some((path.clone(), git_diff(&path)));
+          let lines = git_diff(&path);
+          self.ui.panels.data.show_diff(path, lines);
         }
         Effect::Suspend => self.suspend(),
         Effect::Show(_) | Effect::Toast(_) => {}

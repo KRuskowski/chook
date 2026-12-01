@@ -228,9 +228,40 @@ fn waiting_text(method: &str) -> String {
     method::MODE_SET => "The mode changes",
     method::HELPERS_ORCHESTRATE => "Orchestration changes",
     method::HELPERS_MERGE | method::WORKSPACES_MERGE => "The merge is shown",
+    method::FILES_WRITE | method::INSTRUCTIONS_WRITE => "Your file is saved",
     other => return format!("{other} runs after this turn"),
   };
   format!("{what} after this turn.")
+}
+
+/// The tools of the model that change files.
+const CHANGING_TOOLS: [&str; 7] = [
+  "write_file",
+  "edit_file",
+  "multi_edit",
+  "create_dir",
+  "delete_file",
+  "move_file",
+  "run_command",
+];
+
+/// Whether `event` of the main session may come with files changed on
+/// disk: a change applied, a command that ended, a rewind, the end of a
+/// turn (which catches the rest).
+fn touches_files(event: &Event) -> bool {
+  match event {
+    Event::ChangeShown { .. }
+    | Event::CommandFinished { .. }
+    | Event::CheckpointRecorded { .. }
+    | Event::Rewound(_)
+    | Event::TurnFinished(_) => true,
+    Event::ToolFinished {
+      outcome: p::Outcome::Done,
+      tool: Some(tool),
+      ..
+    } => CHANGING_TOOLS.contains(&tool.as_str()),
+    _ => false,
+  }
 }
 
 /// Models that make embeddings, not answers: not offered for chat.
@@ -556,6 +587,9 @@ pub struct Model {
   instructions_closed: Option<Box<InstructionsView>>,
   /// Answers for the editor's documents, for the app to take.
   editor_replies: Vec<EditorReply>,
+  /// Events since the last take may have changed files (see
+  /// [`Model::take_files_touched`]).
+  files_touched: bool,
   /// A large file being indexed, for the line above the composer.
   pub indexing: Option<Indexing>,
   /// The document the Documents panel highlights once its list is there.
@@ -633,6 +667,7 @@ impl Model {
       board: BoardView::default(),
       instructions_closed: None,
       editor_replies: Vec::new(),
+      files_touched: false,
       indexing: None,
       documents_wanted: None,
       mcp: Vec::new(),
@@ -1291,6 +1326,9 @@ impl Model {
   }
 
   fn event(&mut self, event: Event) {
+    if touches_files(&event) {
+      self.files_touched = true;
+    }
     match event {
       Event::StatusChanged(s) => {
         self.status = Some(*s);

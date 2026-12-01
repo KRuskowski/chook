@@ -12,6 +12,13 @@
 //! was). A save over a change made elsewhere is refused and offers to
 //! reload or overwrite.
 //!
+//! A running turn does not hold up opening a file: chook reads it at
+//! once, as the turn left it so far. A save waits for the turn, and the
+//! tab says so ("Saves after this turn"). When the model (or anything
+//! else) changes an open file meanwhile, the tab says so and offers the
+//! new text ([`EditorTab::changed`]); nothing replaces what is typed
+//! without the user's word.
+//!
 //! Keys while the editor has the focus: Ctrl+S saves, Ctrl+W closes the
 //! tab, Ctrl+Tab and Ctrl+Shift+Tab switch tabs, Ctrl+F finds, Ctrl+H
 //! replaces, Ctrl+L goes to a line, Ctrl+P shows Markdown's preview
@@ -157,6 +164,12 @@ pub struct EditorTab {
   pub error: Option<String>,
   /// A save found it changed elsewhere: its revision and text now.
   pub conflict: Option<(String, String)>,
+  /// It changed on disk while open (the model changed it, say): its
+  /// revision and text now, until reloaded or dismissed.
+  pub changed: Option<(String, String)>,
+  /// The revision on disk the user chose to keep their text over: not
+  /// offered again (a save then shows the conflict).
+  pub kept: Option<String>,
   /// The file ends lines in CRLF (kept when saved).
   pub crlf: bool,
   /// Markdown's preview beside the text.
@@ -332,6 +345,8 @@ impl App {
       saving: false,
       error: None,
       conflict: None,
+      changed: None,
+      kept: None,
       crlf: false,
       preview: false,
       window: None,
@@ -644,6 +659,43 @@ impl App {
     t.text = current;
   }
 
+  /// After a change on disk: the text the file has now, dropping the
+  /// edits.
+  fn editor_reload_changed(&mut self) {
+    let Some(t) = self.editor.as_mut().and_then(|p| p.tab_mut()) else {
+      return;
+    };
+    let Some((rev, current)) = t.changed.take() else {
+      return;
+    };
+    t.revision = Some(rev);
+    t.conflict = None;
+    t.saved = current.clone();
+    set_field_value(&mut self.ui, &t.field(), &current);
+    t.text = current;
+  }
+
+  /// Reads the open project files again when events said files may
+  /// have changed (see [`crate::model::Model::take_files_touched`]).
+  pub(super) fn editor_recheck(&mut self) {
+    if !self.model.take_files_touched() {
+      return;
+    }
+    let Some(pane) = &self.editor else { return };
+    let open: Vec<(u64, String)> = pane
+      .tabs
+      .iter()
+      .filter(|t| !t.loading && !t.saving && t.revision.is_some())
+      .filter_map(|t| match &t.kind {
+        DocKind::File { path } => Some((t.key, path.clone())),
+        _ => None,
+      })
+      .collect();
+    for (key, path) in open {
+      self.model.editor_check_file(key, &path);
+    }
+  }
+
   /// Takes what the model has for the documents: texts read, saves
   /// done or refused.
   pub(super) fn editor_replies(&mut self) {
@@ -651,6 +703,7 @@ impl App {
       let key = match &reply {
         EditorReply::Loaded { key, .. }
         | EditorReply::LoadFailed { key, .. }
+        | EditorReply::Checked { key, .. }
         | EditorReply::Saved { key, .. }
         | EditorReply::Conflict { key, .. }
         | EditorReply::SaveFailed { key, .. } => *key,
@@ -679,6 +732,21 @@ impl App {
           t.read_only = read_only;
           t.crlf = crlf;
         }
+        EditorReply::Checked { text, revision, .. } => {
+          // A save on its way decides; its answer has the revision.
+          if t.loading || t.saving {
+            continue;
+          }
+          if t.revision.as_deref() == Some(revision.as_str()) {
+            t.changed = None;
+          } else if t.saved == text {
+            // Back to what the tab has (or changed to the same text).
+            t.revision = Some(revision);
+            t.changed = None;
+          } else if t.kept.as_deref() != Some(revision.as_str()) {
+            t.changed = Some((revision, text));
+          }
+        }
         EditorReply::LoadFailed { why, .. } => {
           t.loading = false;
           t.read_only = Some("it could not be read".into());
@@ -692,6 +760,7 @@ impl App {
         } => {
           t.saving = false;
           t.conflict = None;
+          t.changed = None;
           t.saved = text;
           if revision.is_some() {
             t.revision = revision;
@@ -1143,6 +1212,13 @@ impl App {
       }
       "overwrite" => self.editor_save(true),
       "reload" => self.editor_reload(),
+      "reload-changed" => self.editor_reload_changed(),
+      "keep-changed" => {
+        if let Some(t) = self.editor.as_mut().and_then(|p| p.tab_mut()) {
+          t.kept = t.changed.take().map(|(rev, _)| rev);
+        }
+        self.editor_focus_text();
+      }
       "preview" => {
         if let Some(t) = self.editor.as_mut().and_then(|p| p.tab_mut()) {
           t.preview = !t.preview;

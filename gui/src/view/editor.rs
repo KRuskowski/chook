@@ -365,6 +365,14 @@ fn breadcrumb(app: &App, t: &EditorTab) -> Widget {
         .add(" Opening…", c.text_secondary)
         .label(size),
     );
+  } else if t.saving && app.model.editor_save_waits(t.key) {
+    // The turn has the file tools: the save comes after it.
+    row.push(
+      Rich::new()
+        .icon(Icon::Clock, c.info)
+        .add(" Saves after this turn", c.text_secondary)
+        .label(size),
+    );
   } else if t.saving {
     row.push(
       Rich::new()
@@ -949,6 +957,35 @@ pub fn surface(app: &App, width: f32) -> Option<Widget> {
           "Overwrite",
           "editor:overwrite",
           Look::Danger,
+        ),
+      ],
+    ));
+  }
+  if t.changed.is_some() && t.conflict.is_none() {
+    let text = if t.dirty() {
+      "Changed on disk while open (your edits are not saved yet)."
+    } else {
+      "Changed on disk while open."
+    };
+    children.push(notice_bar(
+      app,
+      Icon::RefreshCw,
+      c.info,
+      text,
+      vec![
+        small_button(
+          app,
+          Icon::RotateCcw,
+          "Reload",
+          "editor:reload-changed",
+          Look::Flat,
+        ),
+        small_button(
+          app,
+          Icon::X,
+          "Keep mine",
+          "editor:keep-changed",
+          Look::Flat,
         ),
       ],
     ));

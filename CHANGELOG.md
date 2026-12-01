@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Look at files while chook works.** In the desktop app, opening a project file in the editor no longer waits until chook has finished its answer: the file opens right away, showing it as chook has left it so far. The same rules apply as always: files your settings keep closed, files that look like passwords or keys, and files outside the project still do not open.
+- If chook (or anything else) changes a file while you have it open, the editor says "Changed on disk while open" and offers **Reload** to show the new text, or **Keep mine** to go on with yours. Nothing you typed is replaced without your say.
+- Saving a file still waits until chook's answer is done, so your save never gets mixed up with a change chook is making. The editor now says so plainly ("Saves after this turn") instead of showing a spinner.
+- In the terminal's full-screen view, the diff of a file in the Files tab now follows the file while chook changes it, and says "changed while open" when it did.
+
 ## 0.2.3 — 2026-12-01
 
 You can now always see which version of chook you are using, and the desktop app has a quick way back to the conversation.

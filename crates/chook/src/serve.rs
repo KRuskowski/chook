@@ -579,7 +579,6 @@ pub(crate) fn waits(engine: &Engine, name: &str, params: &Value) -> bool {
     | method::HELPERS_ORCHESTRATE
     | method::HELPERS_MERGE
     | method::WORKSPACES_MERGE
-    | method::FILES_READ
     | method::FILES_WRITE => true,
     method::SESSION_REWIND => flag("dry_run") != Some(true),
     // Applies at once during a turn, unless it is the new default too.
@@ -982,7 +981,8 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
         })
       })
     }
-    // The file tools are the turn's while one runs: these wait for it.
+    // Opening a file never waits for a turn; a save does, as the file
+    // tools are the turn's while it runs.
     method::FILES_READ => {
       with_params!(p::FileParams, |p| later!(engine.files_read(p.path)))
     }
