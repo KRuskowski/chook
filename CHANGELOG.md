@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 — 2026-12-02
+
+Adding, changing and removing providers in the desktop app's Settings works reliably now, also with a company gateway.
 
 - **Fixed: adding your own server or a new key in the desktop app's Settings.** With many providers in the list (every built-in one is listed), "Add a provider…" opened its form below the visible part of the window: the button vanished and nothing seemed to happen. The form, and a provider's own login form, now scroll into view as they open, and when no provider works yet the "No provider can answer yet" box at the top has the button too.
 - The API key field has a **Paste** button, and besides Ctrl+V it now also takes Ctrl+Shift+V and Shift+Insert. The key is still shown only as dots.
