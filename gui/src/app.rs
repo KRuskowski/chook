@@ -69,6 +69,7 @@ mod editor;
 mod instructions;
 mod memory;
 mod open;
+mod providers;
 mod sandbox;
 mod sessions;
 mod settings;
@@ -78,6 +79,10 @@ pub use attach::GlueRequest;
 pub use editor::{DocKind, EditorDoc, EditorPane, EditorTab, FindBar};
 pub use memory::MemDrag;
 pub use open::FolderPurpose;
+pub use providers::{
+  ModelsState, has_key as provider_has_key, key_text as provider_key_text,
+  offered as offered_providers,
+};
 pub use sessions::TabInfo;
 pub use settings::{
   Added, ConfigJob, ConfigState, Control, EditForm, LOGIN_CARD_ID, LoginForm,
@@ -317,6 +322,12 @@ pub struct App {
   pub settings_view: Option<SettingsView>,
   /// chook's settings, as `chook config show` reported them.
   pub config: ConfigState,
+  /// The models of the other providers, for the model picker, until the
+  /// settings change (see `app/providers.rs`).
+  provider_models: HashMap<String, providers::ModelsState>,
+  /// The provider picked on the start screen for new sessions; None:
+  /// the default.
+  pub start_provider: Option<String>,
   /// This app's version and build (tests set their own).
   pub gui_build: crate::about::GuiBuild,
   /// Settings › About: what `chook version` reported.
@@ -491,6 +502,8 @@ impl App {
       confirm_blind: false,
       settings_view: None,
       config: ConfigState::default(),
+      provider_models: HashMap::new(),
+      start_provider: None,
       gui_build: crate::about::GuiBuild::current(),
       about: Default::default(),
       picking: None,
@@ -655,6 +668,12 @@ impl App {
       self.restart_with_folders(change, changed.restart);
     }
     if let Some(restart) = self.model.sandbox_restart.take() {
+      self.popover_anchor = None;
+      self.restart_for_sandbox(&restart);
+    }
+    // A switch of the provider the engine cannot make in place: the
+    // same restart, the conversation goes on.
+    if let Some(restart) = self.model.provider_restart.take() {
       self.popover_anchor = None;
       self.restart_for_sandbox(&restart);
     }
@@ -2514,6 +2533,8 @@ impl App {
       self.anim.get_mut().remove("popover-in");
     }
     if let Some(Dialog::Models(_)) = &self.model.dialog {
+      // The other providers, as groups under the session's.
+      self.sync_providers();
       // Typing finds a model; the list starts at the one in use.
       self.interaction.focused_id = Some(view::MODELS_SEARCH_ID.into());
       self.interaction.scroll_offsets.remove(view::MODEL_LIST_ID);
@@ -2749,7 +2770,7 @@ impl App {
   pub fn open(&mut self, dir: &Path) {
     let dir = expand_home(dir);
     if dir.is_dir() {
-      self.open_request = Some(Launch::folder(&dir));
+      self.open_request = Some(self.with_start_provider(Launch::folder(&dir)));
     } else {
       self.choose_error(format!("not a folder: {}", dir.display()));
     }
@@ -2768,7 +2789,10 @@ impl App {
       return;
     };
     match p.first_dir() {
-      Some(dir) => self.open_request = Some(Launch::project(&p.name, &dir)),
+      Some(dir) => {
+        let launch = Launch::project(&p.name, &dir);
+        self.open_request = Some(self.with_start_provider(launch));
+      }
       None => self.choose_error(format!("project {} has no folder", p.name)),
     }
   }
@@ -2801,7 +2825,7 @@ impl App {
     }
     let args = projects::new_project_args(&name, &self.new_project);
     let first = self.new_project[0].0.clone();
-    let then = Launch::project(&name, &first);
+    let then = self.with_start_provider(Launch::project(&name, &first));
     self.project_ops.push((self.session_id, args, Some(then)));
     self.new_project.clear();
     self.project_name.clear();
@@ -2919,6 +2943,11 @@ impl App {
     }
     if (verb == "settings" || verb.starts_with("cfg-"))
       && self.settings_click(verb, arg)
+    {
+      return true;
+    }
+    if (verb.starts_with("provider-") || verb == "start-provider")
+      && self.providers_click(verb, arg)
     {
       return true;
     }
@@ -3363,7 +3392,7 @@ impl App {
       ("project-open", _) => {
         if let Some(l) = Launch::folders(&self.new_project) {
           self.new_project.clear();
-          self.open_request = Some(l);
+          self.open_request = Some(self.with_start_provider(l));
         }
       }
       ("folders", _) => self.open_popover("folders", |m| m.open_folders()),
@@ -4100,6 +4129,8 @@ mod tests_board;
 mod tests_editor;
 #[cfg(test)]
 mod tests_open;
+#[cfg(test)]
+mod tests_providers;
 #[cfg(test)]
 mod tests_sandbox;
 #[cfg(test)]

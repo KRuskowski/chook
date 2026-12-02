@@ -1,0 +1,197 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "LoginProblem": {
+      "description": "Why `chook config login` kept no key.",
+      "properties": {
+        "detail": {
+          "description": "The details, e.g. `HTTP 401: Invalid API key`.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`rejected` (401 or 403: the key is wrong), `unreachable` (no\nanswer: a wrong address, no network, a timeout), `unexpected`\n(another answer, such as a server error) or `refused` (the name,\nthe address or the settings were not accepted).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "ModelInfo": {
+      "description": "One model the provider offers, with what chook knows about it.",
+      "properties": {
+        "context": {
+          "description": "The context window in tokens, when chook knows it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "current": {
+          "default": false,
+          "description": "The session uses this model.",
+          "type": "boolean"
+        },
+        "default_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level it uses when none is sent, where documented."
+        },
+        "id": {
+          "type": "string"
+        },
+        "levels": {
+          "default": [],
+          "description": "Effort levels it takes, lowest first; empty for none.",
+          "items": {
+            "$ref": "#/$defs/Effort"
+          },
+          "type": "array"
+        },
+        "price": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Price"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "start_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level the picker starts from for this model."
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "vision": {
+          "description": "The model sees images: true, false, or none when chook does not\nknow.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Price": {
+      "description": "Dollars per million tokens.",
+      "properties": {
+        "input": {
+          "format": "double",
+          "type": "number"
+        },
+        "output": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "type": "object"
+    },
+    "Tier": {
+      "description": "Model tier, from chook's model table or the config file.",
+      "enum": [
+        "light",
+        "standard",
+        "frontier"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `chook config models PROVIDER --json` prints: the models a\nprovider of the user's config lists now, with what chook knows about\nthem, for a client's model picker (another provider than the\nsession's). Never the key.",
+  "properties": {
+    "listed": {
+      "default": false,
+      "description": "The provider answered with a list of models.",
+      "type": "boolean"
+    },
+    "model": {
+      "default": null,
+      "description": "Its default model, from the config.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "models": {
+      "default": [],
+      "description": "Its models, sorted; `current` is never set.",
+      "items": {
+        "$ref": "#/$defs/ModelInfo"
+      },
+      "type": "array"
+    },
+    "ok": {
+      "description": "The list could be read (or the provider has none: `models` is then\nempty and `listed` false).",
+      "type": "boolean"
+    },
+    "problem": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LoginProblem"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Why there is no list (`rejected`, `unreachable`, `unexpected` or\n`refused`, as for a login)."
+    },
+    "provider": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "provider",
+    "ok"
+  ],
+  "title": "ProviderModels",
+  "type": "object"
+}

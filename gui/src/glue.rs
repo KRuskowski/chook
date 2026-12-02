@@ -1,8 +1,9 @@
 //! The jobs the window glue does for the app that take a while or need
 //! the desktop: the folder and file dialogs, `chook config` commands
 //! (reading and changing the settings, keeping a key), `chook version`
-//! (Settings › About) and `chook project` commands (listing and
-//! changing the saved projects). Each runs off the window's thread and
+//! (Settings › About), `chook project` commands (listing and
+//! changing the saved projects) and `chook config models` (another
+//! provider's models for the model picker). Each runs off the window's thread and
 //! reports back through a channel; the window is woken when one
 //! finishes. The window's thread never waits
 //! for chook: on a busy computer starting chook can take many seconds,
@@ -125,6 +126,8 @@ enum Done {
     result: Result<String, String>,
   },
   Projects(Result<String, String>),
+  /// `chook config models NAME --json`: the provider, its answer.
+  ProviderModels(String, Result<String, String>),
 }
 
 /// A command of the `chook` program, run in order with the others.
@@ -148,6 +151,9 @@ pub struct Jobs {
   /// `chook` commands run one after the other on one thread, so a
   /// change is read back only after it was written.
   cli_tx: Sender<CliJob>,
+  /// For the jobs that run on threads of their own (another provider's
+  /// models: a slow provider holds up neither the others nor Settings).
+  cli: Arc<dyn ChookCli>,
   tx: Sender<Done>,
   rx: Receiver<Done>,
   wake: Wake,
@@ -163,6 +169,7 @@ impl Jobs {
     let (cli_tx, cli_rx) = channel::<CliJob>();
     let done = tx.clone();
     let woken = wake.clone();
+    let shared = Arc::clone(&cli);
     std::thread::spawn(move || {
       for job in cli_rx {
         let out = match job {
@@ -203,6 +210,7 @@ impl Jobs {
     Jobs {
       picker,
       cli_tx,
+      cli: shared,
       tx,
       rx,
       wake,
@@ -255,6 +263,18 @@ impl Jobs {
         }
         GlueRequest::Version(check) => {
           let _ = self.cli_tx.send(CliJob::Version(check));
+        }
+        GlueRequest::ProviderModels(name) => {
+          let cli = Arc::clone(&self.cli);
+          let tx = self.tx.clone();
+          let wake = self.wake.clone();
+          std::thread::spawn(move || {
+            let args =
+              ["config", "models", name.as_str(), "--json"].map(String::from);
+            let result = cli.run(&args, None);
+            let _ = tx.send(Done::ProviderModels(name, result));
+            wake();
+          });
         }
         other => rest.push(other),
       }
@@ -316,5 +336,8 @@ fn deliver(app: &mut App, done: Done) {
     }
     // No chook, or an old one: no saved projects to show.
     Done::Projects(Err(_)) => {}
+    Done::ProviderModels(name, result) => {
+      app.provider_models_done(name, result)
+    }
   }
 }

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::keystore;
 use crate::presets;
@@ -44,7 +44,7 @@ pub const DEFAULT_SUBAGENT_TIMEOUT_MIN: u64 = 15;
 pub const DEFAULT_QUESTION_TIMEOUT_SECS: u64 = 300;
 
 /// How the key travels with each request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Auth {
   /// `Authorization: Bearer <key>` (OpenAI and nearly everyone else).
@@ -59,7 +59,9 @@ pub enum Auth {
 }
 
 /// Which wire protocol a provider speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
   /// OpenAI chat completions (`<url>/chat/completions`), spoken by nearly
@@ -680,8 +682,9 @@ pub struct ProviderDef {
   pub embedding_dimensions: Option<u32>,
 }
 
-/// The provider chosen for this run, key included.
-#[derive(Clone, Default)]
+/// The provider chosen for this run, key included. Serialized only to
+/// hand it from the supervisor to the locked session (`use_provider`).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
   pub name: String,
   pub url: String,

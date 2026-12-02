@@ -845,6 +845,13 @@ pub struct Restart {
   /// a restart keeps it, as far as the project's file allows.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub run: Option<crate::run::SessionRun>,
+  /// The provider the session switched to (`provider/set`): a restart
+  /// goes on with it, whatever the command line says.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider: Option<String>,
+  /// The model the session used: a restart keeps it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub model: Option<String>,
 }
 
 impl Restart {

@@ -349,6 +349,45 @@ fn find(app: &App, action: &str) -> Option<Vec2> {
     .find(|p| app.hit(*p).as_deref() == Some(action))
 }
 
+/// The start screen with the providers of the settings to start with:
+/// one picked, one without a key (greyed).
+#[test]
+fn start_screen_with_providers() {
+  let mut app = App::choose(
+    Vec2::new(W as f32, H as f32),
+    vec![
+      PathBuf::from("/home/me/projects/calc"),
+      PathBuf::from("/home/me/notes"),
+    ],
+  );
+  let key = |available: bool| {
+    json!({"needed": true, "available": available,
+           "kind": if available { "stored-file" } else { "none" },
+           "source": "stored (file)"})
+  };
+  let report = json!({
+    "file": "/home/me/.config/chook/config.toml", "exists": true,
+    "selected": "work",
+    "providers": [
+      {"name": "work", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "default": true,
+       "model": "gemini", "key": key(true)},
+      {"name": "team", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "model": "gemini",
+       "key": key(true)},
+      {"name": "anthropic", "url": "https://api.anthropic.com",
+       "protocol": "anthropic", "builtin": true, "configured": true,
+       "key": key(true)},
+      {"name": "spare", "url": "https://spare.example.org/v1",
+       "protocol": "openai", "configured": true, "key": key(false)}
+    ],
+    "settings": []
+  });
+  app.config_done(chook_gui::app::ConfigJob::Show, Ok(report.to_string()));
+  assert!(app.click("start-provider:team"));
+  check("start-providers", &mut app);
+}
+
 #[test]
 fn start_screen() {
   let mut app = App::choose(
@@ -613,6 +652,73 @@ fn model_picker_at(size: Vec2) -> App {
   }
   app.model.picker_move(-1);
   app
+}
+
+/// A key report of `chook config show --json`.
+fn key_report(available: bool, kind: &str) -> Value {
+  json!({"needed": true, "available": available, "kind": kind,
+         "source": if available { "stored (file)" } else { "none" }})
+}
+
+/// The model picker with the other providers of the settings as groups:
+/// one with its models, one still waking up, one that did not answer
+/// and one without a key.
+#[test]
+fn model_picker_with_providers() {
+  let mut app = session_at(Vec2::new(W as f32, H as f32), true);
+  let report = json!({
+    "file": "/home/me/.config/chook/config.toml", "exists": true,
+    "selected": "work",
+    "providers": [
+      {"name": "work", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "default": true,
+       "model": "claude-opus", "key": key_report(true, "keyring")},
+      {"name": "team", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "model": "gemini-flash",
+       "key": key_report(true, "stored-file")},
+      {"name": "anthropic", "url": "https://api.anthropic.com",
+       "protocol": "anthropic", "builtin": true, "configured": true,
+       "key": key_report(true, "command")},
+      {"name": "lab", "url": "https://lab.example.org/v1",
+       "protocol": "openai", "configured": true, "model": "m",
+       "key": key_report(true, "config")},
+      {"name": "spare", "url": "https://spare.example.org/v1",
+       "protocol": "openai", "configured": true,
+       "key": key_report(false, "none")}
+    ],
+    "settings": []
+  });
+  app.config_done(chook_gui::app::ConfigJob::Show, Ok(report.to_string()));
+  assert!(app.click("models"));
+  app.outbox();
+  if let Some(Dialog::Models(p)) = &mut app.model.dialog {
+    p.loading = false;
+  }
+  // The answers of `chook config models`: team's list, lab unreachable;
+  // anthropic still on its way.
+  app.glue.clear();
+  app.provider_models_done(
+    "team".into(),
+    Ok(
+      json!({"provider": "team", "ok": true, "listed": true,
+              "models": [
+                {"id": "gemini-flash", "tier": "light",
+                 "levels": ["low", "high"],
+                 "price": {"input": 0.3, "output": 2.5}, "vision": true},
+                {"id": "llama-4", "tier": "standard", "levels": []}]})
+      .to_string(),
+    ),
+  );
+  app.provider_models_done(
+    "lab".into(),
+    Ok(
+      json!({"provider": "lab", "ok": false,
+              "problem": {"kind": "unreachable",
+                          "detail": "no answer within 20 s"}})
+      .to_string(),
+    ),
+  );
+  check("models-providers", &mut app);
 }
 
 #[test]

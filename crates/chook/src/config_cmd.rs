@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use chook_core::client::KeyCheck;
 use chook_core::{config, config_edit, login};
-use chook_protocol::{LoginProblem, LoginReport};
+use chook_protocol::{LoginProblem, LoginReport, ProviderModels};
 use clap::{Parser, Subcommand};
 
 /// The first argument of the command.
@@ -78,6 +78,16 @@ enum ConfigCommand {
     #[arg(long)]
     json: bool,
   },
+  /// The models a provider lists now (its key is used, never printed),
+  /// with what chook knows about each; for the desktop app's model
+  /// picker.
+  Models {
+    provider: String,
+    /// As JSON (docs/protocol/provider-models.json); exits 0 also when
+    /// the list cannot be read: `ok` says.
+    #[arg(long)]
+    json: bool,
+  },
   /// Use your sign-in with Anthropic's `ant` CLI (`ant auth login`) for
   /// the Claude API instead of an API key.
   UseAnt {
@@ -89,9 +99,9 @@ enum ConfigCommand {
 /// True when the command line asks for `chook config`: `config`
 /// followed by one of its commands or an option.
 pub fn wanted(args: &[std::ffi::OsString]) -> bool {
-  const COMMANDS: [&str; 9] = [
-    "show", "set", "unset", "login", "logout", "remove", "check", "use-ant",
-    "help",
+  const COMMANDS: [&str; 10] = [
+    "show", "set", "unset", "login", "logout", "remove", "check", "models",
+    "use-ant", "help",
   ];
   args.get(1).is_some_and(|a| a == ARG)
     && args.get(2).is_some_and(|a| {
@@ -226,6 +236,25 @@ fn run(command: ConfigCommand) -> Result<String> {
         )),
       }
     }
+    ConfigCommand::Models { provider, json } => {
+      let report = models(&provider);
+      if json {
+        return Ok(serde_json::to_string_pretty(&report)? + "\n");
+      }
+      if let Some(p) = &report.problem {
+        bail!("{}: {}", p.kind, p.detail);
+      }
+      if !report.listed {
+        return Ok(format!("{provider} lists no models.\n"));
+      }
+      Ok(
+        report
+          .models
+          .iter()
+          .map(|m| format!("{}\n", m.id))
+          .collect(),
+      )
+    }
     ConfigCommand::UseAnt { provider } => {
       let path = path()?;
       if !config_edit::use_ant(&path, &provider)? {
@@ -357,6 +386,27 @@ fn check(provider: &str) -> LoginReport {
     Err(e) => report.problem = Some(refused(format!("{e:#}"))),
   }
   report
+}
+
+/// `chook config models`: the provider's models as its list says now,
+/// with what chook knows about each ([models] of the config included).
+fn models(provider: &str) -> ProviderModels {
+  if let Ok(file) = config::load_file_config() {
+    chook_core::models::install(&file.models);
+  }
+  let checked = check(provider);
+  ProviderModels {
+    provider: checked.provider,
+    ok: checked.ok,
+    listed: checked.checked,
+    models: checked
+      .models
+      .iter()
+      .map(|id| chook_core::proto::model_info(id, false))
+      .collect(),
+    model: checked.model,
+    problem: checked.problem,
+  }
 }
 
 /// Reads the key from stdin and runs the login flow with `ui`; also

@@ -65,6 +65,7 @@ use crate::store::{CompactReason, Conversation, Entry, Store};
 mod live;
 
 use live::Live;
+mod provider;
 mod sandbox;
 pub use sandbox::{command_sandbox, sandbox_status};
 
@@ -534,6 +535,7 @@ impl Engine {
       hard_limits: opening.hard_limits,
       spent: 0.0,
       argument_repairs: 0,
+      provider_switched: false,
       shared: Arc::clone(&shared),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
@@ -3230,6 +3232,9 @@ struct State {
   /// Calls whose arguments' format was repaired (see
   /// [`crate::arguments`]).
   argument_repairs: u64,
+  /// The user switched the provider (`provider/set`): a restart keeps
+  /// it (see `engine/provider.rs`).
+  provider_switched: bool,
   shared: Arc<Shared>,
 }
 
@@ -5909,11 +5914,14 @@ impl State {
       .id
       .clone()
       .filter(|_| !self.conv.messages.is_empty());
+    let (provider, model) = self.restart_provider();
     let restart = Restart {
       resume: resume.clone(),
       folders: Some(folders.clone()),
       mode: Some(mode),
       run,
+      provider,
+      model,
     };
     Ok(p::FoldersChanged {
       project: folders.project.clone(),

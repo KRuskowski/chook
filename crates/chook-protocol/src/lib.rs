@@ -233,6 +233,17 @@ pub mod method {
   pub const MODEL_LIST: &str = "model/list";
   /// [`crate::SetModelParams`] → [`crate::Changed`].
   pub const MODEL_SET: &str = "model/set";
+  /// [`crate::SetProviderParams`] → [`crate::ProviderChanged`]: goes on
+  /// with the conversation through another provider of the user's
+  /// config (and one of its models), read from the config as it is now,
+  /// key included. When the running engine cannot reach the provider
+  /// (its sandbox lets it connect only to the old one's port), the
+  /// answer's `restart` says to start it again, as for folders.
+  pub const PROVIDER_SET: &str = "provider/set";
+  /// No params → [`crate::Changed`]: the user's config changed (a
+  /// provider added, changed or removed, a key kept): the engine reads
+  /// its provider's address and key again.
+  pub const PROVIDERS_RELOAD: &str = "providers/reload";
   /// [`crate::SetEffortParams`] → [`crate::Changed`].
   pub const EFFORT_SET: &str = "effort/set";
   /// [`crate::SetModeParams`] → [`crate::Changed`].
@@ -422,7 +433,7 @@ pub mod method {
   pub const EVENT: &str = "event";
 
   /// Every client-to-server method.
-  pub const ALL: [&str; 74] = [
+  pub const ALL: [&str; 76] = [
     INITIALIZE,
     SHUTDOWN,
     STATUS,
@@ -443,6 +454,8 @@ pub mod method {
     APPROVAL_ANSWER,
     MODEL_LIST,
     MODEL_SET,
+    PROVIDER_SET,
+    PROVIDERS_RELOAD,
     EFFORT_SET,
     MODE_SET,
     HELPERS_LIST,
@@ -2939,6 +2952,39 @@ pub struct SetModelParams {
   pub effort: Option<Effort>,
 }
 
+/// `provider/set`: another provider of the user's config, by its name
+/// (as `chook --providers` lists it), with one of its models (none: its
+/// default model).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SetProviderParams {
+  pub provider: String,
+  #[serde(default)]
+  pub model: Option<String>,
+  #[serde(default)]
+  pub effort: Option<Effort>,
+}
+
+/// The answer to `provider/set`. Without `restart` the session goes on
+/// with `provider` and `model` now (a `status_changed` follows); with it
+/// nothing has changed yet, and the client starts `chook serve` again
+/// with `CHOOK_RESTART` set to it: the new engine goes on with the
+/// conversation through the new provider.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ProviderChanged {
+  /// What to tell the user.
+  #[serde(default)]
+  pub notices: Vec<NoticeLine>,
+  /// The provider and model the session uses from now on (after the
+  /// restart, when there is one).
+  pub provider: String,
+  pub model: String,
+  /// The value for `CHOOK_RESTART`, when the switch needs a restart.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub restart: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SetEffortParams {
@@ -5061,6 +5107,32 @@ pub struct LoginProblem {
   pub detail: String,
 }
 
+/// What `chook config models PROVIDER --json` prints: the models a
+/// provider of the user's config lists now, with what chook knows about
+/// them, for a client's model picker (another provider than the
+/// session's). Never the key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct ProviderModels {
+  pub provider: String,
+  /// The list could be read (or the provider has none: `models` is then
+  /// empty and `listed` false).
+  pub ok: bool,
+  /// The provider answered with a list of models.
+  #[serde(default)]
+  pub listed: bool,
+  /// Its models, sorted; `current` is never set.
+  #[serde(default)]
+  pub models: Vec<ModelInfo>,
+  /// Its default model, from the config.
+  #[serde(default)]
+  pub model: Option<String>,
+  /// Why there is no list (`rejected`, `unreachable`, `unexpected` or
+  /// `refused`, as for a login).
+  #[serde(default)]
+  pub problem: Option<LoginProblem>,
+}
+
 /// One setting in a [`ConfigReport`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -5124,6 +5196,8 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("list-models-params.json", one::<ListModelsParams>()),
     ("model-list.json", one::<ModelList>()),
     ("set-model-params.json", one::<SetModelParams>()),
+    ("set-provider-params.json", one::<SetProviderParams>()),
+    ("provider-changed.json", one::<ProviderChanged>()),
     ("set-effort-params.json", one::<SetEffortParams>()),
     ("set-mode-params.json", one::<SetModeParams>()),
     ("changed.json", one::<Changed>()),
@@ -5216,6 +5290,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("config-report.json", one::<ConfigReport>()),
     ("version-report.json", one::<VersionReport>()),
     ("login-report.json", one::<LoginReport>()),
+    ("provider-models.json", one::<ProviderModels>()),
   ]
 }
 

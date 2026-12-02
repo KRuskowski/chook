@@ -230,10 +230,22 @@ fn start(cli: Cli) -> Result<ExitCode> {
     .as_ref()
     .and_then(|f| f.project.as_ref())
     .and_then(|p| p.model.clone());
+  // A restart goes on with the provider the session switched to and the
+  // model it used (`provider/set`), whatever the command line says.
+  let restart = chook_core::relaunch::restart_state().and_then(Result::ok);
+  let mut cli = cli;
+  let mut restart_model = None;
+  if let Some(r) = restart {
+    if let Some(name) = r.provider {
+      cli.provider = Some(name);
+      cli.url = None;
+    }
+    restart_model = r.model;
+  }
   let provider = crate::config::Provider::load(crate::config::Overrides {
     provider: cli.provider.clone(),
     url: cli.url.clone(),
-    model: cli.model.clone().or(project_model),
+    model: restart_model.or(cli.model.clone()).or(project_model),
     system: cli.system.clone(),
   })?;
   let start = match folders.as_ref().filter(|f| f.restarted) {
@@ -575,6 +587,8 @@ pub(crate) fn waits(engine: &Engine, name: &str, params: &Value) -> bool {
     | method::SESSION_RESUME
     | method::SESSION_COMPACT
     | method::MODEL_SET
+    | method::PROVIDER_SET
+    | method::PROVIDERS_RELOAD
     | method::EFFORT_SET
     | method::HELPERS_ORCHESTRATE
     | method::HELPERS_MERGE
@@ -745,6 +759,10 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
     method::MODEL_SET => with_params!(p::SetModelParams, |p| {
       later!(engine.set_model(p.model, p.effort.map(Into::into)))
     }),
+    method::PROVIDER_SET => with_params!(p::SetProviderParams, |p| {
+      later!(engine.set_provider(p.provider, p.model, p.effort.map(Into::into)))
+    }),
+    method::PROVIDERS_RELOAD => later!(engine.reload_provider()),
     method::EFFORT_SET => with_params!(p::SetEffortParams, |p| {
       later!(engine.set_effort(p.effort.into()))
     }),

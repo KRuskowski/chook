@@ -1,0 +1,45 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "How hard the model thinks.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`provider/set`: another provider of the user's config, by its name\n(as `chook --providers` lists it), with one of its models (none: its\ndefault model).",
+  "properties": {
+    "effort": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "model": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "provider": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "provider"
+  ],
+  "title": "SetProviderParams",
+  "type": "object"
+}

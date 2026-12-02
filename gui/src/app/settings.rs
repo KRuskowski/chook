@@ -1061,9 +1061,10 @@ impl App {
       self.config.loading = false;
       match result.map(|json| serde_json::from_str::<ConfigReport>(&json)) {
         Ok(Ok(report)) => {
-          self.config.report = Some(report);
+          let old = self.config.report.replace(report);
           self.config.error = None;
           self.sync_default_mode();
+          self.providers_reported(old.as_ref());
         }
         Ok(Err(e)) => {
           self.config.error =
@@ -1115,7 +1116,16 @@ impl App {
       Ok(_) => {
         if let Some(v) = &mut self.settings_view {
           v.errors.remove(&field);
-          v.saved = Some(format!("{what} · applies to new sessions"));
+          // A provider's key or address: the running sessions read
+          // their provider again (`providers/reload`).
+          let live = matches!(field.as_str(), "login" | "edit" | "ant")
+            || field.starts_with("logout:");
+          let applies = if live {
+            "open sessions use it too"
+          } else {
+            "applies to new sessions"
+          };
+          v.saved = Some(format!("{what} · {applies}"));
           if field == "login" {
             // A server without a key: its settings are written.
             let name = v.login.take().map(|f| f.provider.trim().to_string());
@@ -1600,7 +1610,7 @@ impl App {
   }
 
   /// Opens the login form for `provider` (or for a new one).
-  fn open_login(&mut self, provider: &str, new: bool) {
+  pub(super) fn open_login(&mut self, provider: &str, new: bool) {
     let is_default = self
       .config
       .report

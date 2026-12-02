@@ -25,8 +25,8 @@ use gloomy_core::{PsychotropicPalette, Theme, Vec2, VirtualListStyle, Widget};
 use crate::app::{App, Screen};
 use crate::elide::{self, Fit, Line, MarkdownLine};
 use crate::model::{
-  ApprovalStage, Asked, Dialog, Model, Phase, PickRow, SessionRow, Tab,
-  WorkspaceStage, effort_name, mode_name,
+  ApprovalStage, Asked, Dialog, GroupState, Model, Phase, PickRow, SessionRow,
+  Tab, WorkspaceStage, effort_name, mode_name,
 };
 use crate::motion;
 use crate::transcript::{Entry, Item, ToolState, Web};
@@ -3513,6 +3513,76 @@ fn sandbox_card(m: &Model, theme: &Theme) -> Widget {
   )
 }
 
+/// The start screen's choice of the provider a new session starts with:
+/// the providers of the settings as buttons (the chosen one marked, one
+/// without a key greyed: it leads to Settings), in lines that fit
+/// `width`. None while the settings are not read or offer only one.
+fn start_providers(app: &App, width: f32) -> Option<Widget> {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let report = app.config.report.as_ref()?;
+  let offered = crate::app::offered_providers(report);
+  if offered.len() < 2 || app.provider_missing().is_some() {
+    return None;
+  }
+  let chosen = app.start_provider_name();
+  let lead = Rich::new()
+    .icon(Icon::Cpu, c.text_secondary)
+    .add("Provider", c.text_secondary)
+    .label(12.5);
+  let lead_w = 84.0;
+  let mut lines = Vec::new();
+  let mut line = vec![sized_widget(lead, lead_w)];
+  let mut used = lead_w;
+  for p in offered {
+    let usable = crate::app::provider_has_key(p);
+    let text = if usable {
+      p.name.clone()
+    } else {
+      ui::with_icon(Icon::Lock, &p.name)
+    };
+    let look = if chosen.as_deref() == Some(p.name.as_str()) {
+      Look::Primary
+    } else if usable {
+      Look::Normal
+    } else {
+      Look::Flat
+    };
+    let action = format!("start-provider:{}", p.name);
+    let mut b = ui::button(&text, &action, look, theme);
+    ui::ease_hover(&mut b, app.hover(&action));
+    let w = ui::button_width(&text) + 6.0;
+    if used + w > width && line.len() > 1 {
+      lines.push(centred_row(std::mem::take(&mut line)));
+      line.push(sized_widget(ui::label("", 12.5, c.text), lead_w));
+      used = lead_w;
+    }
+    used += w;
+    line.push(b);
+  }
+  lines.push(centred_row(line));
+  Some(ui::column(4.0, lines))
+}
+
+/// A line of buttons, each centred on it.
+fn centred_row(children: Vec<Widget>) -> Widget {
+  let mut row = ui::row(6.0, 32.0, children);
+  if let Widget::Container { layout, .. } = &mut row {
+    layout.align_items = Align::Center;
+  }
+  row
+}
+
+/// `w` in a box `width` wide.
+fn sized_widget(w: Widget, width: f32) -> Widget {
+  let mut row = centred_row(vec![w]);
+  if let Widget::Container { width: cw, .. } = &mut row {
+    *cw = Some(width);
+  }
+  ui::set_flex(&mut row, 0.0);
+  row
+}
+
 /// The start screen: a folder to open, typed or picked from the recent
 /// ones.
 pub fn chooser(app: &App) -> Widget {
@@ -3605,6 +3675,9 @@ pub fn chooser(app: &App) -> Widget {
   ui::set_flex(&mut keys, 0.0);
   children.push(ui::spacer_fixed(2.0));
   children.push(ui::row(10.0, 42.0, vec![open, project, ui::spacer(), keys]));
+  if let Some(choice) = start_providers(app, width) {
+    children.push(choice);
+  }
   if app.picking.is_some() {
     children.push(
       Rich::new()
@@ -4723,7 +4796,9 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   let Some(Dialog::Models(picker)) = &m.dialog else {
     return Widget::container();
   };
-  let any_context = m.models.iter().any(|i| i.context.is_some());
+  let any_context = (0..m.picker_len())
+    .filter_map(|i| m.picker_entry(i))
+    .any(|(_, i)| i.context.is_some());
   let legend = if any_context {
     format!(
       "{} sees images · $ per M tokens in / out · context window",
@@ -4772,8 +4847,12 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   for r in &rows {
     match r {
       PickRow::Family(f) => lines.push(model_family_heading(f, theme)),
+      PickRow::Provider(g) => lines.push(provider_heading(app, *g)),
+      PickRow::Note(g) => lines.push(provider_note(app, *g, inner)),
       PickRow::Model(i) => {
-        let info = &m.models[*i];
+        let Some((_, info)) = m.picker_entry(*i) else {
+          continue;
+        };
         lines.push(model_row(
           app,
           info,
@@ -4785,7 +4864,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
       }
     }
   }
-  if rows.is_empty() && !m.models.is_empty() {
+  if rows.is_empty() && m.picker_len() > 0 {
     lines.push(
       Rich::new()
         .icon(Icon::Search, c.text_disabled)
@@ -4848,7 +4927,7 @@ pub fn models_popover(app: &App, inner: f32) -> Widget {
   if !foot.is_empty() {
     children.push(foot.label(12.0));
   }
-  if let Some(info) = m.models.get(picker.selected)
+  if let Some((_, info)) = m.picker_entry(picker.selected)
     && !info.levels.is_empty()
   {
     children.push(
@@ -4878,17 +4957,25 @@ pub const MODEL_ROW: f32 = 30.0;
 pub const MODEL_LIST_GAP: f32 = 2.0;
 pub const MODEL_ROW_STEP: f32 = MODEL_ROW + MODEL_LIST_GAP;
 pub const MODEL_HEADING: f32 = 22.0;
+/// A provider's heading.
+pub const MODEL_PROVIDER: f32 = 30.0;
 /// The model card without its list: title, search, effort, notes.
 const MODEL_CARD_REST: f32 = 200.0;
+
+/// The height of a line of the picker's list, without the gap after it.
+fn pick_row_height(r: &PickRow) -> f32 {
+  match r {
+    PickRow::Family(_) => MODEL_HEADING,
+    PickRow::Provider(_) => MODEL_PROVIDER,
+    PickRow::Note(_) | PickRow::Model(_) => MODEL_ROW,
+  }
+}
 
 /// The height of the picker's list with all of `rows`.
 pub fn model_list_height(rows: &[PickRow]) -> f32 {
   rows
     .iter()
-    .map(|r| match r {
-      PickRow::Family(_) => MODEL_HEADING + MODEL_LIST_GAP,
-      PickRow::Model(_) => MODEL_ROW_STEP,
-    })
+    .map(|r| pick_row_height(r) + MODEL_LIST_GAP)
     .sum::<f32>()
     - MODEL_LIST_GAP
 }
@@ -4897,11 +4984,10 @@ pub fn model_list_height(rows: &[PickRow]) -> f32 {
 pub fn model_row_span(rows: &[PickRow], i: usize) -> Option<(f32, f32)> {
   let mut y = 0.0;
   for r in rows {
-    match r {
-      PickRow::Family(_) => y += MODEL_HEADING + MODEL_LIST_GAP,
-      PickRow::Model(j) if *j == i => return Some((y, y + MODEL_ROW)),
-      PickRow::Model(_) => y += MODEL_ROW_STEP,
+    if *r == PickRow::Model(i) {
+      return Some((y, y + MODEL_ROW));
     }
+    y += pick_row_height(r) + MODEL_LIST_GAP;
   }
   None
 }
@@ -4911,17 +4997,129 @@ fn model_rows_below(rows: &[PickRow], bottom: f32) -> usize {
   let mut y = 0.0;
   let mut n = 0;
   for r in rows {
-    match r {
-      PickRow::Family(_) => y += MODEL_HEADING + MODEL_LIST_GAP,
-      PickRow::Model(_) => {
-        if y + MODEL_ROW > bottom + 1.0 {
-          n += 1;
-        }
-        y += MODEL_ROW_STEP;
+    if matches!(r, PickRow::Model(_)) && y + MODEL_ROW > bottom + 1.0 {
+      n += 1;
+    }
+    y += pick_row_height(r) + MODEL_LIST_GAP;
+  }
+  n
+}
+
+/// A provider's heading in the model picker: its name, where its key
+/// comes from, and for another provider than the session's what picking
+/// one of its models does.
+fn provider_heading(app: &App, g: Option<usize>) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let m = &app.model;
+  let mut text = Rich::new().icon(Icon::Cpu, c.text_secondary);
+  match g.and_then(|g| m.providers.get(g)) {
+    None => {
+      let name = m.current_provider().unwrap_or("");
+      text = text
+        .bold(name, c.text)
+        .add("  ·  this session's provider", c.text_disabled);
+    }
+    Some(group) => {
+      let color = if group.state == GroupState::NoKey {
+        c.text_disabled
+      } else {
+        c.text
+      };
+      text = text.bold(&group.name, color).add(
+        &format!("  ·  {}", group.key),
+        if group.state == GroupState::NoKey {
+          c.text_disabled
+        } else {
+          c.success
+        },
+      );
+      if !group.models.is_empty() {
+        text = text.add("  ·  pick a model to switch", c.text_disabled);
       }
     }
   }
-  n
+  let mut row = ui::row(0.0, MODEL_PROVIDER, vec![text.label(12.5)]);
+  if let Widget::Container { layout, .. } = &mut row {
+    layout.align_items = Align::End;
+  }
+  row
+}
+
+/// Instead of another provider's models: they are on their way, could
+/// not be read (a click asks again), the provider lists none, or it has
+/// no key ("Add a key" opens Settings at its login).
+fn provider_note(app: &App, g: usize, inner: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let Some(group) = app.model.providers.get(g) else {
+    return Widget::container();
+  };
+  match &group.state {
+    GroupState::Loading => ui::row(
+      0.0,
+      MODEL_ROW,
+      vec![
+        Rich::new()
+          .add("    ", c.text)
+          .spinner(c.info)
+          .add(
+            &format!("asking {} for its models…", group.name),
+            c.text_disabled,
+          )
+          .label(12.5),
+      ],
+    ),
+    GroupState::Failed(why) => {
+      let action = format!("provider-retry:{}", group.name);
+      let text = ui::fit(
+        &format!("its models could not be read: {why} · click to ask again"),
+        FontFace::Sans,
+        12.5,
+        inner - 60.0,
+      );
+      let pieces = vec![
+        (12.0, ui::icon(Icon::TriangleAlert, 13.0, c.warning)),
+        (32.0, ui::label(&text, 12.5, c.text_secondary)),
+      ];
+      let mut row =
+        ui::clickable_row(inner, MODEL_ROW, pieces, &action, false, theme);
+      ui::ease_hover_row(&mut row, app.hover(&action));
+      row
+    }
+    GroupState::Ready => ui::row(
+      0.0,
+      MODEL_ROW,
+      vec![
+        Rich::new()
+          .add("    ", c.text)
+          .add(
+            "lists no models and has no default model (Settings › \
+             Providers & keys sets one)",
+            c.text_disabled,
+          )
+          .label(12.5),
+      ],
+    ),
+    GroupState::NoKey => {
+      let action = format!("provider-key:{}", group.name);
+      let pieces = vec![
+        (12.0, ui::icon(Icon::Lock, 13.0, c.text_disabled)),
+        (
+          32.0,
+          ui::label(
+            "no key yet: Add a key… (Settings › Providers & keys)",
+            12.5,
+            c.text_disabled,
+          ),
+        ),
+      ];
+      let mut row =
+        ui::clickable_row(inner, MODEL_ROW, pieces, &action, false, theme);
+      ui::ease_hover_row(&mut row, app.hover(&action));
+      row
+    }
+  }
 }
 
 /// A family's heading in the model picker.

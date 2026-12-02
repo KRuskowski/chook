@@ -172,10 +172,24 @@ impl Server {
     env: &[(&str, &str)],
     init: Value,
   ) -> (Server, Value) {
+    let mut args = vec!["--url", url, "-m", "m"];
+    args.extend_from_slice(extra);
+    Server::launch_args(home, project, &args, env, init)
+  }
+
+  /// `chook serve --stdio ARGS` (no `--url`: the providers of the
+  /// config), also returning the initialize result.
+  pub fn launch_args(
+    home: &Path,
+    project: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    init: Value,
+  ) -> (Server, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd
-      .args(["serve", "--stdio", "--url", url, "-m", "m"])
-      .args(extra)
+      .args(["serve", "--stdio"])
+      .args(args)
       // Tests never download the local model.
       .env_clear()
       .env("CHOOK_NO_MODEL_DOWNLOAD", "1")

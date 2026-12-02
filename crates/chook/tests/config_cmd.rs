@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use chook_protocol::LoginReport;
+use chook_protocol::{LoginReport, ProviderModels};
 
 const GOOD: &str = "sk-config-good";
 const BAD: &str = "sk-config-wrong";
@@ -334,12 +334,26 @@ fn a_provider_is_checked_changed_and_removed() {
   assert!(r.ok && r.checked, "{r:?}");
   assert_eq!(r.models, ["mock-a", "mock-b"]);
   assert!(!out(&o).contains(GOOD));
+  // Its models for the desktop app's picker, with what chook knows.
+  let o = home.run(&["config", "models", "work", "--json"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  assert!(!out(&o).contains(GOOD));
+  let m: ProviderModels = serde_json::from_slice(&o.stdout).unwrap();
+  assert!(m.ok && m.listed && m.problem.is_none(), "{m:?}");
+  let ids: Vec<&str> = m.models.iter().map(|x| x.id.as_str()).collect();
+  assert_eq!(ids, ["mock-a", "mock-b"]);
+  assert!(m.models.iter().all(|x| !x.current));
   // A key that no longer works.
   let key_file = home.dir.path().join("keys").join("work");
   std::fs::write(&key_file, BAD).unwrap();
   let o = home.run(&["config", "check", "work", "--json"], None);
   let r: LoginReport = serde_json::from_slice(&o.stdout).unwrap();
   assert_eq!(r.problem.unwrap().kind, "rejected");
+  let o = home.run(&["config", "models", "work", "--json"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  let m: ProviderModels = serde_json::from_slice(&o.stdout).unwrap();
+  assert!(!m.ok && m.models.is_empty(), "{m:?}");
+  assert_eq!(m.problem.unwrap().kind, "rejected");
   let o = home.run(&["config", "check", "nobody", "--json"], None);
   let r: LoginReport = serde_json::from_slice(&o.stdout).unwrap();
   assert_eq!(r.problem.unwrap().kind, "refused");

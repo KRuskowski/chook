@@ -556,23 +556,14 @@ fn list_editor(app: &App, width: f32) -> Widget {
 /// Where a key comes from, in words, and its colour.
 fn key_words(p: &ProviderReport, theme: &Theme) -> (String, Color) {
   let c = &theme.colors;
-  let k = &p.key;
-  if !k.needed {
-    return ("no key needed".into(), c.text_secondary);
-  }
-  if !k.available {
-    return ("no key yet".into(), c.text_disabled);
-  }
-  let words = match k.kind.as_str() {
-    "env" => format!("key from {}", k.source),
-    "keyring" => "key in your keyring".into(),
-    "stored-file" => "key in a private file".into(),
-    "file" => format!("key from {}", k.source),
-    "command" => "key from a command".into(),
-    "config" => "key in the config file".into(),
-    _ => format!("key: {}", k.source),
+  let color = if !p.key.needed {
+    c.text_secondary
+  } else if !p.key.available {
+    c.text_disabled
+  } else {
+    c.success
   };
-  (words, c.success)
+  (crate::app::provider_key_text(p), color)
 }
 
 /// The providers in the order they are listed: the default, those with

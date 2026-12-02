@@ -23,6 +23,7 @@ mod documents;
 mod editor;
 mod instructions;
 mod memory;
+mod providers;
 mod rewind;
 mod sandbox;
 mod slash;
@@ -40,6 +41,7 @@ pub use instructions::{
 pub use memory::{
   MemoryEdit, MemoryFilter, MemoryMode, MemoryRow, MemoryView, fact_ref,
 };
+pub use providers::{GroupState, ProviderGroup};
 pub use rewind::{CheckpointsFor, RewindView};
 pub use sandbox::{
   NETWORKS, SandboxRow, SandboxView, network_name, parse_network,
@@ -188,7 +190,14 @@ pub struct Picker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickRow {
   Family(String),
+  /// A model of the picker's list (see [`Model::picker_entry`]).
   Model(usize),
+  /// The heading of a provider: the session's (None) or another one's
+  /// (its place in [`Model::providers`]).
+  Provider(Option<usize>),
+  /// What there is to say instead of another provider's models: they are
+  /// on their way, could not be read, or it has no key.
+  Note(usize),
 }
 
 /// The family of a model, for the picker's sections: `Gemini`, `Llama`,
@@ -466,6 +475,8 @@ enum Pending {
   Rewind(bool),
   /// `sandbox/set`.
   Sandbox,
+  /// `provider/set`.
+  ProviderSet,
   /// `turn/cancel`: says which helpers it stopped too.
   Stopped,
   /// A request of the editor (see `editor.rs`).
@@ -523,7 +534,12 @@ pub struct Model {
   outbox: Vec<Request>,
   pub phase: Phase,
   pub server: Option<ServerInfo>,
+  /// The models of the session's provider (`model/list`).
   pub models: Vec<ModelInfo>,
+  /// The other providers of the user's settings, for the model picker
+  /// (the app fills them in from `chook config`; see
+  /// `model/providers.rs`).
+  pub providers: Vec<ProviderGroup>,
   pub status: Option<Status>,
   /// The mode new sessions start in (`permissions.mode` of the config
   /// file, or its default), once the app read it.
@@ -599,6 +615,9 @@ pub struct Model {
   /// A change of the sandbox needs chook to start again: the value for
   /// `CHOOK_RESTART`, for the app.
   pub sandbox_restart: Option<String>,
+  /// A switch of the provider needs chook to start again: the value for
+  /// `CHOOK_RESTART`, for the app.
+  pub provider_restart: Option<String>,
   /// `session/new` or `session/resume` was sent: the next
   /// `session_started` replaces the transcript.
   switching: bool,
@@ -626,6 +645,7 @@ impl Model {
       phase: Phase::Starting,
       server: None,
       models: Vec::new(),
+      providers: Vec::new(),
       status: None,
       default_mode: None,
       main: Transcript::new(),
@@ -639,6 +659,7 @@ impl Model {
       restart: None,
       folders_busy: false,
       sandbox_restart: None,
+      provider_restart: None,
       files_refill: Vec::new(),
       last_files: Vec::new(),
       notices: Vec::new(),
@@ -1086,6 +1107,7 @@ impl Model {
         }
       }
       Pending::Sandbox => sandbox::answered(self, result),
+      Pending::ProviderSet => providers::answered(self, result),
       Pending::Stopped => {
         // The turn's own end says that it stopped; the helpers do not.
         if let Ok(stopped) = parse::<p::Stopped>(result)
@@ -1129,6 +1151,9 @@ impl Model {
         self.notice(NoticeKind::Warning, message);
       }
       Pending::Sandbox => sandbox::failed(self, message),
+      Pending::ProviderSet => {
+        self.notice(NoticeKind::Error, message);
+      }
       Pending::Editor(p) => editor::failed(self, p, message),
       Pending::InstructionsList
       | Pending::InstructionsRead(_)
@@ -1316,8 +1341,20 @@ impl Model {
     }
     match event {
       Event::StatusChanged(s) => {
+        let before = self.status.as_ref().map(|s| s.provider.clone());
+        let provider = s.provider.clone();
         self.status = Some(*s);
         self.check_history();
+        // Another provider: its models.
+        if before.is_some_and(|b| b != provider) {
+          self.models.clear();
+          self.providers.retain(|g| g.name != provider);
+          self.request(
+            method::MODEL_LIST,
+            json!({"wait_secs": 30}),
+            Pending::Models,
+          );
+        }
       }
       Event::Notice { kind, text } => self.notice(kind, text),
       Event::RequestWaiting {
@@ -2139,12 +2176,17 @@ impl Model {
       .sort_by_key(|(f, _)| (Some(f) != current.as_ref(), f.to_lowercase()));
     let headed = families.len() > 1;
     let mut rows = Vec::new();
+    // With other providers, the session's comes first under its name.
+    if !self.providers.is_empty() {
+      rows.push(PickRow::Provider(None));
+    }
     for (family, list) in families {
       if headed {
         rows.push(PickRow::Family(family));
       }
       rows.extend(list.into_iter().map(PickRow::Model));
     }
+    self.provider_rows(&words, &mut rows);
     rows
   }
 
@@ -2155,7 +2197,7 @@ impl Model {
       .into_iter()
       .filter_map(|r| match r {
         PickRow::Model(i) => Some(i),
-        PickRow::Family(_) => None,
+        PickRow::Family(_) | PickRow::Provider(_) | PickRow::Note(_) => None,
       })
       .collect()
   }
@@ -2205,18 +2247,19 @@ impl Model {
     self.picker_highlight(order[to as usize]);
   }
 
-  /// Highlights model `i` (its place in [`Model::models`]) with the
-  /// effort it would get.
+  /// Highlights model `i` (see [`Model::picker_entry`]) with the effort
+  /// it would get.
   fn picker_highlight(&mut self, i: usize) {
-    let n = self.models.len();
     let status_effort = self.status.as_ref().and_then(|s| s.effort);
     let current = self.current_model().map(str::to_string);
-    if let Some(Dialog::Models(picker)) = &mut self.dialog
-      && i < n
-    {
+    let Some((other, m)) = self.picker_entry(i) else {
+      return;
+    };
+    let m = m.clone();
+    let same = other.is_none() && current.as_deref() == Some(m.id.as_str());
+    if let Some(Dialog::Models(picker)) = &mut self.dialog {
       picker.selected = i;
-      let m = &self.models[picker.selected];
-      picker.effort = if current.as_deref() == Some(m.id.as_str()) {
+      picker.effort = if same {
         status_effort
       } else {
         m.start_level.or(m.default_level)
@@ -2231,28 +2274,32 @@ impl Model {
     }
   }
 
-  /// Highlights model `i` (its place in [`Model::models`]).
+  /// Highlights model `i` (see [`Model::picker_entry`]).
   pub fn picker_select(&mut self, i: usize) {
     self.picker_highlight(i);
   }
 
   /// Moves the picker's effort by `delta` levels of the highlighted model.
   pub fn picker_effort(&mut self, delta: i32) {
+    let Some(Dialog::Models(picker)) = &self.dialog else {
+      return;
+    };
+    let Some((_, m)) = self.picker_entry(picker.selected) else {
+      return;
+    };
+    let levels = m.levels.clone();
     let Some(Dialog::Models(picker)) = &mut self.dialog else {
       return;
     };
-    let Some(m) = self.models.get(picker.selected) else {
-      return;
-    };
-    if m.levels.is_empty() {
+    if levels.is_empty() {
       return;
     }
     let at = picker
       .effort
-      .and_then(|e| m.levels.iter().position(|l| *l == e))
+      .and_then(|e| levels.iter().position(|l| *l == e))
       .unwrap_or(0) as i32;
-    let i = (at + delta).clamp(0, m.levels.len() as i32 - 1);
-    picker.effort = Some(m.levels[i as usize]);
+    let i = (at + delta).clamp(0, levels.len() as i32 - 1);
+    picker.effort = Some(levels[i as usize]);
   }
 
   /// Sets the picker's effort.
@@ -2263,23 +2310,30 @@ impl Model {
   }
 
   /// Applies the picker: `model/set`, or `effort/set` when only the
-  /// level changed. Closes the dialog.
+  /// level changed, or `provider/set` for a model of another provider.
+  /// Closes the dialog.
   pub fn picker_apply(&mut self) {
     let order = self.picker_order();
     if !matches!(self.dialog, Some(Dialog::Models(_))) {
       return;
     }
     // Nothing matches the search: nothing to apply.
-    if order.is_empty() && !self.models.is_empty() {
+    if order.is_empty() && self.picker_len() > 0 {
       return;
     }
     let Some(Dialog::Models(picker)) = self.dialog.take() else {
       return;
     };
-    let Some(m) = self.models.get(picker.selected) else {
+    let Some((other, m)) = self.picker_entry(picker.selected) else {
       return;
     };
-    let same = self.current_model() == Some(m.id.as_str());
+    let id = m.id.clone();
+    if let Some(g) = other {
+      let name = self.providers[g].name.clone();
+      self.set_provider(&name, &id, picker.effort);
+      return;
+    }
+    let same = self.current_model() == Some(id.as_str());
     if same {
       let now = self.status.as_ref().and_then(|s| s.effort);
       if let Some(e) = picker.effort
@@ -2289,7 +2343,7 @@ impl Model {
       }
       return;
     }
-    let mut params = json!({"model": m.id});
+    let mut params = json!({"model": id});
     if let Some(e) = picker.effort {
       params["effort"] = json!(e);
     }

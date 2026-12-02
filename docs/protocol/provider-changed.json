@@ -1,0 +1,76 @@
+{
+  "$defs": {
+    "NoticeKind": {
+      "description": "The kind of a [`Event::Notice`].",
+      "oneOf": [
+        {
+          "const": "note",
+          "description": "Information, shown dim in the terminal UI.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something worth attention (yellow).",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed (red).",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "A short line from an approval prompt (rule added, ...).",
+          "type": "string"
+        }
+      ]
+    },
+    "NoticeLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to `provider/set`. Without `restart` the session goes on\nwith `provider` and `model` now (a `status_changed` follows); with it\nnothing has changed yet, and the client starts `chook serve` again\nwith `CHOOK_RESTART` set to it: the new engine goes on with the\nconversation through the new provider.",
+  "properties": {
+    "model": {
+      "type": "string"
+    },
+    "notices": {
+      "default": [],
+      "description": "What to tell the user.",
+      "items": {
+        "$ref": "#/$defs/NoticeLine"
+      },
+      "type": "array"
+    },
+    "provider": {
+      "description": "The provider and model the session uses from now on (after the\nrestart, when there is one).",
+      "type": "string"
+    },
+    "restart": {
+      "description": "The value for `CHOOK_RESTART`, when the switch needs a restart.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "provider",
+    "model"
+  ],
+  "title": "ProviderChanged",
+  "type": "object"
+}

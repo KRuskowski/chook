@@ -186,7 +186,8 @@ impl State {
         GlueRequest::PickFiles
         | GlueRequest::PickFolder { .. }
         | GlueRequest::Config(_)
-        | GlueRequest::Version(_) => {}
+        | GlueRequest::Version(_)
+        | GlueRequest::ProviderModels(_) => {}
       }
     }
     while let Ok(done) = self.done_rx.try_recv() {

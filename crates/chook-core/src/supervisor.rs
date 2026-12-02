@@ -31,6 +31,7 @@
 //! {"op":"read_file","path":"/home/me/Downloads/plot.png"}
 //! {"op":"save_login","provider":"...","url":null,"model":null,
 //!  "key":"...","make_default":false}
+//! {"op":"use_provider","provider":"...","model":null}
 //! {"op":"add_rule","class":"edit","glob":"src/main.rs","policy":"allow"}
 //! {"op":"add_network_command","glob":"git clone*"}
 //! {"op":"set_default_mode","mode":"yolo"}
@@ -71,6 +72,13 @@
 //! path to a regular file of at most 32 MB that is an image, a PDF or
 //! text, never one that looks like it holds secrets (keys, `.env`, the
 //! folders of SSH, GnuPG and cloud tools, chook's own config and data).
+//! `use_provider` is the user's switch to another provider of the user's
+//! config (`provider/set`, or the config changed): the supervisor reads
+//! that provider from the config as it is now, with its key (running its
+//! `key_cmd` if it has one), hands it to the session, which cannot read
+//! the config folder or run anything itself, and starts helpers with it
+//! from then on. The name is checked and must be one of the config's
+//! providers; the model's tools never reach this request.
 //! `web_fetch` gets one web address for a session whose network reaches
 //! only its provider, only when the setup has `web`: an `http` or `https`
 //! address without a user name, refused when its host resolves to an
@@ -349,6 +357,14 @@ pub enum Request {
     key: String,
     #[serde(default)]
     make_default: bool,
+  },
+  /// The user switches the session to another provider of the user
+  /// config (or its settings changed): that provider, read now, with its
+  /// key; helpers start with it from then on.
+  UseProvider {
+    provider: String,
+    #[serde(default)]
+    model: Option<String>,
   },
   /// `p` at an approval prompt: a permanent rule in the user config.
   AddRule {
@@ -666,6 +682,11 @@ pub enum Reply {
   LoginSaved {
     /// What was done, one line each.
     messages: Vec<String>,
+  },
+  /// `use_provider`: the provider with its key (never shown in logs:
+  /// [`crate::config::Provider`]'s `Debug` leaves the key out).
+  Provider {
+    provider: Box<crate::config::Provider>,
   },
   /// The screenshot as PNG (base64); none when the user cancelled.
   Screenshot {
@@ -1032,6 +1053,10 @@ struct Supervisor {
   threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
   /// What the workspaces take, measured off the requests' way.
   sizes: crate::sizes::Sizes,
+  /// The provider and default model helpers start with after the user
+  /// switched the session's provider (`use_provider`); none: those of
+  /// the setup.
+  switched: Mutex<Option<(String, String)>>,
 }
 
 /// How long one request may spend measuring workspaces it has no size
@@ -1181,6 +1206,47 @@ impl Supervisor {
       meta_lock: Mutex::new(()),
       threads: Mutex::new(Vec::new()),
       sizes: crate::sizes::Sizes::default(),
+      switched: Mutex::new(None),
+    })
+  }
+
+  /// The default model of helpers: the setup's, or the one of a
+  /// provider switched to.
+  fn default_model(&self) -> String {
+    match &*self.switched.lock().unwrap() {
+      Some((_, model)) => model.clone(),
+      None => self.hs().default_model.clone(),
+    }
+  }
+
+  /// `use_provider`: `name` from the user config as it is now, with its
+  /// key; helpers start with it from now on (their default model: the
+  /// config's `subagent_model`, else the session's new model).
+  fn use_provider(&self, name: &str, model: Option<String>) -> Result<Reply> {
+    crate::keystore::check_name(name)
+      .map_err(|why| anyhow!("bad provider name: {why}"))?;
+    if let Some(m) = &model {
+      workspace::validate_model(m)?;
+    }
+    let file = crate::config::load_file_config()?;
+    if !crate::config::all_providers(&file)
+      .iter()
+      .any(|d| d.name == name)
+    {
+      bail!("there is no provider `{name}` in your settings");
+    }
+    let provider = crate::config::Provider::load(crate::config::Overrides {
+      provider: Some(name.to_string()),
+      model,
+      ..Default::default()
+    })?;
+    if self.setup.helpers.is_some()
+      && let Some(m) = file.subagent_model.clone().or(provider.model.clone())
+    {
+      *self.switched.lock().unwrap() = Some((name.to_string(), m));
+    }
+    Ok(Reply::Provider {
+      provider: Box::new(provider),
     })
   }
 
@@ -1291,6 +1357,9 @@ impl Supervisor {
         key,
         make_default,
       }),
+      Request::UseProvider { provider, model } => {
+        self.use_provider(&provider, model)
+      }
       Request::AddRule {
         class,
         glob,
@@ -1630,7 +1699,7 @@ impl Supervisor {
     let model = model
       .filter(|m| !m.trim().is_empty())
       .or_else(|| meta.model.clone())
-      .unwrap_or_else(|| self.hs().default_model.clone());
+      .unwrap_or_else(|| self.default_model());
     workspace::validate_model(&model)?;
     let mut sched = self.sched.lock().unwrap();
     if sched.shutting_down {
@@ -1906,7 +1975,7 @@ impl Supervisor {
     }
     let model = model
       .filter(|m| !m.trim().is_empty())
-      .unwrap_or_else(|| self.hs().default_model.clone());
+      .unwrap_or_else(|| self.default_model());
     workspace::validate_model(&model)?;
     let queued = {
       let _guard = self.meta_lock.lock().unwrap();
@@ -2218,7 +2287,10 @@ impl Supervisor {
     let model = meta.model.clone().unwrap_or_default();
     workspace::validate_model(&model)?;
     let mut args: Vec<OsString> = vec!["serve".into(), "--stdio".into()];
-    if let Some(url) = &self.hs().url {
+    let switched = self.switched.lock().unwrap().clone();
+    if let Some((provider, _)) = switched {
+      args.push(format!("--provider={provider}").into());
+    } else if let Some(url) = &self.hs().url {
       args.push(format!("--url={url}").into());
     } else if let Some(provider) = &self.hs().provider {
       args.push(format!("--provider={provider}").into());
@@ -3157,6 +3229,22 @@ impl Client {
     }
   }
 
+  /// `use_provider`: provider `name` of the user config as it is now,
+  /// with its key; helpers start with it from now on.
+  pub fn use_provider(
+    &mut self,
+    name: &str,
+    model: Option<&str>,
+  ) -> Result<crate::config::Provider> {
+    match self.call(&Request::UseProvider {
+      provider: name.to_string(),
+      model: model.map(str::to_string),
+    })? {
+      Reply::Provider { provider } => Ok(*provider),
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
   /// Appends a rule to the user config: (the rule as written, the file,
   /// whether it was there already).
   pub fn add_rule(
@@ -3330,6 +3418,10 @@ mod tests {
         model: None,
         key: "sk-x".into(),
         make_default: true,
+      },
+      Request::UseProvider {
+        provider: "gw".into(),
+        model: Some("gemini".into()),
       },
       Request::AddRule {
         class: "edit".into(),

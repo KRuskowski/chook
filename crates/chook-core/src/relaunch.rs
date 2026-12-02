@@ -171,6 +171,8 @@ fn next(asked: &str, before: Option<&str>) -> String {
         folders,
         mode: asked.mode,
         run: asked.run,
+        provider: asked.provider,
+        model: asked.model,
       }
       .to_env()
     }
@@ -327,6 +329,8 @@ mod tests {
       folders: f,
       mode: None,
       run: None,
+      provider: None,
+      model: None,
     };
     let good = restart("c1", Some(folders(&["api", "web"]))).to_env();
     assert_eq!(next(&good, None), good);

@@ -448,11 +448,14 @@ impl State {
       .id
       .clone()
       .filter(|_| !self.conv.messages.is_empty());
+    let (provider, model) = self.restart_provider();
     let restart = Restart {
       resume,
       folders: Some(folders),
       mode: Some(mode),
       run: Some(run),
+      provider,
+      model,
     };
     Ok(p::SandboxChanged {
       notices,

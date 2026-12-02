@@ -33,6 +33,9 @@ pub enum GlueRequest {
   /// A web address the user clicked, for the browser (only `http` and
   /// `https`, see `gloomy_core::links::open_url`).
   OpenUrl(String),
+  /// `chook config models NAME --json`: another provider's models for
+  /// the model picker.
+  ProviderModels(String),
 }
 
 impl App {
