@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.6 — 2026-12-02
+
+Every provider you set up now shows in the desktop app's model list, and you can switch to another provider in the middle of a conversation.
 
 - **Fixed: providers you add in the desktop app can now be used.** A provider added in Settings (for example a second key for the same company gateway) showed up only in Settings: the model list in the status line offered just the models of the provider the session had started with, and there was no way to change the provider of a running session. Now the model list shows every provider of your settings as a group under its name, with where its key comes from and its models. Pick a model of another provider and the conversation goes on with that provider and its key; nothing is lost. If the session's sandbox cannot reach the other provider (a different port), chook starts again and continues the conversation, and says so.
 - Providers added, changed or removed in Settings now reach the sessions that are already open: the model list is updated, and a new key or address of the provider a session uses is picked up from its next question.
