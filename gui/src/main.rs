@@ -142,9 +142,7 @@ impl State {
   /// Starts what the app asked the glue for, each on a thread of its
   /// own (the dialogs block), and hands back what finished.
   fn jobs(&mut self) {
-    self.jobs.start(&mut self.app);
-    self.jobs.finish(&mut self.app);
-    for req in std::mem::take(&mut self.app.glue) {
+    for req in self.jobs.pump(&mut self.app) {
       let tx = self.done_tx.clone();
       let wake = self.wake.clone();
       match req {

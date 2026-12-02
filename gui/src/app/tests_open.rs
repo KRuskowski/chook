@@ -555,8 +555,12 @@ fn a_key_is_typed_pasted_and_sent_to_chook_but_never_shown() {
   let mut app = App::choose(size(), Vec::new());
   app.open_settings(Section::Providers);
   rig.run(&mut app);
-  assert!(has_action(&app.ui, "cfg-login:openai"));
-  app.click("cfg-login:openai");
+  // openai has no key: not in the list, in the chooser.
+  assert!(!has_action(&app.ui, "cfg-login:openai"));
+  app.click("cfg-add");
+  app.frame(size(), 0.0);
+  assert!(has_action(&app.ui, "cfg-add-service:openai"));
+  app.click("cfg-add-service:openai");
   assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_KEY_ID));
   let mut clip = MemoryClipboard::new();
   clip.set_text("  sk-pasted-SECRET \n");
@@ -598,7 +602,7 @@ fn a_key_is_typed_pasted_and_sent_to_chook_but_never_shown() {
   rig.run(&mut app);
   let v = app.settings_view.as_ref().unwrap();
   assert!(v.login.is_none());
-  assert!(v.saved.as_ref().unwrap().contains("Logged in to openai"));
+  assert!(v.saved.as_ref().unwrap().contains("Added openai"));
   assert_eq!(app.provider_missing(), None);
 }
 
@@ -644,7 +648,11 @@ fn an_ant_sign_in_that_is_set_up_is_not_offered_again() {
   let mut app = App::choose(size(), Vec::new());
   app.open_settings(Section::Providers);
   rig.run(&mut app);
-  // The command it has stays: no button that would write another.
+  // Its row says so; the command it has stays: no button that would
+  // write another, not in its form either.
+  assert!(plain_text(&app).contains("key from your ant sign-in"));
+  app.click("cfg-edit:anthropic");
+  app.frame(size(), 0.0);
   assert!(!has_action(&app.ui, "cfg-ant:anthropic"));
   assert!(
     plain_text(&app).contains("anthropic signs in with your ant sign-in"),
@@ -665,6 +673,7 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
   app.open_settings(Section::Providers);
   rig.run(&mut app);
   app.click("cfg-add");
+  app.click("cfg-add-own");
   app.frame(size(), 0.0);
   let mut clip = MemoryClipboard::new();
   assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_NAME_ID));
@@ -680,7 +689,7 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
   let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
   let e = form.error.unwrap();
   assert!(e.contains("called work already"), "{e}");
-  assert!(e.contains("pencil on its row"), "{e}");
+  assert!(e.contains("Edit on its row"), "{e}");
   app.input(&key(Key::Tab), &mut clip);
   assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_KEY_ID));
   // A new name, still without http(s).
@@ -1196,25 +1205,10 @@ fn report_many(keyed: bool) -> Value {
   ] {
     list.push(json!({"name": name, "url": "https://x.example/v1",
       "protocol": "openai", "builtin": true, "model": "m",
-      "key": {"needed": true, "available": false, "kind": "none",
-              "source": "$K", "note": "not set"}}));
+      "key": {"needed": true, "available": true, "kind": "env",
+              "source": "$K"}}));
   }
   r
-}
-
-/// Whether the login card (or what it came to) has a button `action`.
-fn card_has(w: &Widget, action: &str) -> bool {
-  match w {
-    Widget::Container {
-      id: Some(id),
-      children,
-      ..
-    } if id == LOGIN_CARD_ID => children.iter().any(|c| has_action(c, action)),
-    Widget::Container { children, .. } => {
-      children.iter().any(|c| card_has(c, action))
-    }
-    _ => false,
-  }
 }
 
 /// Where the pointer reaches `action` in the window, if anywhere.
@@ -1257,6 +1251,34 @@ fn press(app: &mut App, action: &str, clip: &mut MemoryClipboard) {
   press_at(app, p, clip);
 }
 
+/// Add a provider › Your own server or gateway, with the pointer.
+fn add_own(app: &mut App, clip: &mut MemoryClipboard) {
+  press(app, "cfg-add", clip);
+  press(app, "cfg-add-own", clip);
+}
+
+/// Add a provider › the service `name`, with the pointer.
+fn add_service(app: &mut App, name: &str, clip: &mut MemoryClipboard) {
+  press(app, "cfg-add", clip);
+  press(app, &format!("cfg-add-service:{name}"), clip);
+}
+
+/// Whether the button `action` of the tree is greyed (None: no such
+/// button).
+fn disabled(w: &Widget, action: &str) -> Option<bool> {
+  match w {
+    Widget::Button {
+      action: a,
+      disabled,
+      ..
+    } if a == action => Some(*disabled),
+    Widget::Container { children, .. } => {
+      children.iter().find_map(|c| disabled(c, action))
+    }
+    _ => None,
+  }
+}
+
 /// A click into the text field `id` (it must be in view).
 fn click_field(app: &mut App, id: &str, clip: &mut MemoryClipboard) {
   let p = field_spot(app, id)
@@ -1286,7 +1308,7 @@ fn the_add_form_opens_in_view_below_a_long_list_of_providers() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report_many(true));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-add", &mut clip);
+  add_own(&mut app, &mut clip);
   // Every part of the form can be reached with the pointer, not only
   // after scrolling.
   for id in [SET_NAME_ID, SET_URL_ID, SET_LOGIN_MODEL_ID] {
@@ -1296,12 +1318,14 @@ fn the_add_form_opens_in_view_below_a_long_list_of_providers() {
     assert!(spot(&app, action).is_some(), "{action}");
   }
   assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_NAME_ID));
-  // The same for a provider's own login near the end of the list.
+  // The same for a new key of a provider near the end of the list.
+  app.input(&key(Key::Escape), &mut clip);
   app.input(&key(Key::Escape), &mut clip);
   app.frame(size(), 0.0);
   app.scroll(Vec2::new(500.0, 400.0), 2000.0);
   app.frame(size(), 0.0);
-  press(&mut app, "cfg-login:spare", &mut clip);
+  press(&mut app, "cfg-edit:spare", &mut clip);
+  press(&mut app, "cfg-edit-key", &mut clip);
   for action in ["cfg-key", "cfg-key-paste", "cfg-login-go"] {
     assert!(spot(&app, action).is_some(), "{action}");
   }
@@ -1312,7 +1336,7 @@ fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report(true));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-add", &mut clip);
+  add_own(&mut app, &mut clip);
   click_field(&mut app, SET_NAME_ID, &mut clip);
   typed(&mut app, "mytest", &mut clip);
   click_field(&mut app, SET_URL_ID, &mut clip);
@@ -1380,7 +1404,7 @@ fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
   assert!(spot(&app, "cfg-added-done").is_some());
   assert!(app.settings_view.as_ref().unwrap().login.is_none());
   // No default before it has a model: sessions would not start.
-  assert!(!card_has(&app.ui, "cfg-default:mytest"));
+  assert_eq!(disabled(&app.ui, "cfg-default:mytest"), Some(true));
   // Its model from the list it gave, narrowed by typing.
   assert!(spot(&app, "cfg-added-model:model-00").is_some());
   assert!(text.contains("more; type to narrow the list"), "{text}");
@@ -1397,8 +1421,8 @@ fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
     args,
     ["config", "set", "providers.mytest.model", "model-03"]
   );
-  // Now it can be the default, right here.
-  assert!(card_has(&app.ui, "cfg-default:mytest"));
+  // Now it can be the default: its circle in the list.
+  assert_eq!(disabled(&app.ui, "cfg-default:mytest"), Some(false));
   after["providers"][1]["default"] = json!(false);
   after["providers"][2]["default"] = json!(true);
   *rig.cli.report.lock().unwrap() = after;
@@ -1416,7 +1440,7 @@ fn a_rejected_key_and_an_unreachable_address_are_said_at_the_form() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report_many(false));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-add", &mut clip);
+  add_own(&mut app, &mut clip);
   typed(&mut app, "mytest", &mut clip);
   app.input(&key(Key::Tab), &mut clip);
   typed(&mut app, "http://127.0.0.1:9/v1", &mut clip);
@@ -1474,7 +1498,7 @@ fn the_claude_api_is_not_added_as_an_openai_compatible_server() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report_with_claude(ant));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-add", &mut clip);
+  add_own(&mut app, &mut clip);
   typed(&mut app, "claude", &mut clip);
   app.input(&key(Key::Tab), &mut clip);
   typed(&mut app, "https://api.anthropic.com/v1", &mut clip);
@@ -1483,21 +1507,23 @@ fn the_claude_api_is_not_added_as_an_openai_compatible_server() {
   press(&mut app, "cfg-login-go", &mut clip);
   let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
   let e = form.error.unwrap();
-  assert!(e.contains("log in on the row of anthropic"), "{e}");
+  assert!(e.contains("Anthropic under Add a provider"), "{e}");
   assert!(rig.cli.changes().is_empty());
 }
 
 #[test]
 fn a_provider_is_changed_tried_and_removed_from_its_row() {
   let mut rig = Rig::new();
-  let mut app = providers_open(&mut rig, report(true));
+  let mut app = providers_open(&mut rig, report_many(true));
   let mut clip = MemoryClipboard::new();
-  // A built-in one: its model and key only.
-  press(&mut app, "cfg-edit:openai", &mut clip);
+  // A built-in one: its model and key only, nothing to remove but what
+  // chook keeps.
+  press(&mut app, "cfg-edit:gemini", &mut clip);
   assert!(field_spot(&app, SET_EDIT_MODEL_ID).is_some());
   assert!(field_spot(&app, SET_EDIT_URL_ID).is_none());
-  assert!(spot(&app, "cfg-edit-remove").is_none());
   press(&mut app, "cfg-edit-cancel", &mut clip);
+  app.scroll(Vec2::new(500.0, 400.0), -5000.0);
+  app.frame(size(), 0.0);
   // One of the file's own: address and model, one setting each.
   press(&mut app, "cfg-edit:work", &mut clip);
   click_field(&mut app, SET_EDIT_URL_ID, &mut clip);
@@ -1530,10 +1556,10 @@ fn a_provider_is_changed_tried_and_removed_from_its_row() {
   rig.run(&mut app);
   let (args, _) = rig.cli.changes().last().cloned().unwrap();
   assert_eq!(args, ["config", "unset", "providers.work.model"]);
-  // Its key tried: the models it listed, those for embeddings left out;
-  // the note while the server takes its time.
-  press(&mut app, "cfg-edit:work", &mut clip);
-  press(&mut app, "cfg-edit-check", &mut clip);
+  // Its key tried from its row: the note while the server takes its
+  // time, then the status in words; the models for its form, those for
+  // embeddings left out.
+  press(&mut app, "cfg-check:work", &mut clip);
   app.frame(size(), 3.0);
   assert!(!all_text(&app).contains("Still waiting"));
   app.frame(size(), 3.0);
@@ -1550,7 +1576,8 @@ fn a_provider_is_changed_tried_and_removed_from_its_row() {
   let (args, _) = rig.cli.changes().last().cloned().unwrap();
   assert_eq!(args, ["config", "check", "work", "--json"]);
   let text = all_text(&app);
-  assert!(text.contains("The key works — 2 models"), "{text}");
+  assert!(text.contains("works · 2 models"), "{text}");
+  press(&mut app, "cfg-edit:work", &mut clip);
   assert!(spot(&app, "cfg-edit-model:bigger").is_some());
   assert!(!has_action(&app.ui, "cfg-edit-model:text-embedding-3"));
   press(&mut app, "cfg-edit-model:bigger", &mut clip);
@@ -1565,8 +1592,9 @@ fn a_provider_is_changed_tried_and_removed_from_its_row() {
       .model,
     "bigger"
   );
+  press(&mut app, "cfg-edit-cancel", &mut clip);
   // A key that no longer works.
-  press(&mut app, "cfg-edit-check", &mut clip);
+  press(&mut app, "cfg-check:work", &mut clip);
   rig
     .cli
     .answers
@@ -1576,15 +1604,19 @@ fn a_provider_is_changed_tried_and_removed_from_its_row() {
     "provider": "work", "ok": false,
     "problem": {"kind": "rejected", "detail": "HTTP 401: key expired"}})));
   rig.run(&mut app);
-  assert!(all_text(&app).contains("Key rejected (HTTP 401: key expired)"));
+  let text = all_text(&app);
+  assert!(text.contains("key rejected"), "{text}");
+  assert!(
+    text.contains("Key rejected (HTTP 401: key expired)"),
+    "{text}"
+  );
   // Removed, after asking.
-  press(&mut app, "cfg-edit-remove", &mut clip);
-  assert!(all_text(&app).contains("delete the key chook keeps"));
-  press(&mut app, "cfg-edit-remove-yes", &mut clip);
+  press(&mut app, "cfg-remove:work", &mut clip);
+  assert!(all_text(&app).contains("key chook keeps for it are deleted"));
+  press(&mut app, "cfg-remove-yes:work", &mut clip);
   rig.run(&mut app);
   let (args, _) = rig.cli.changes().last().cloned().unwrap();
   assert_eq!(args, ["config", "remove", "work"]);
-  assert!(app.settings_view.as_ref().unwrap().edit.is_none());
 }
 
 #[test]
@@ -1592,7 +1624,7 @@ fn a_long_key_check_says_that_it_still_waits() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report(true));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-login:openai", &mut clip);
+  add_service(&mut app, "openai", &mut clip);
   typed(&mut app, "sk-x", &mut clip);
   press(&mut app, "cfg-login-go", &mut clip);
   // The glue has not answered yet: the window's frames go on.
@@ -1618,7 +1650,7 @@ fn a_pasted_key_loses_what_came_with_it() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report(true));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-login:openai", &mut clip);
+  add_service(&mut app, "openai", &mut clip);
   clip.set_text("\"sk-quoted\"\n");
   press(&mut app, "cfg-key-paste", &mut clip);
   press(&mut app, "cfg-login-go", &mut clip);
@@ -1632,7 +1664,7 @@ fn a_server_without_a_model_list_keeps_the_key_untried_and_says_so() {
   let mut rig = Rig::new();
   let mut app = providers_open(&mut rig, report(true));
   let mut clip = MemoryClipboard::new();
-  press(&mut app, "cfg-add", &mut clip);
+  add_own(&mut app, &mut clip);
   typed(&mut app, "nolist", &mut clip);
   app.input(&key(Key::Tab), &mut clip);
   typed(&mut app, "http://127.0.0.1:9/v1", &mut clip);

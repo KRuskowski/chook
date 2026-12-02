@@ -2813,43 +2813,100 @@ fn settings_sized(
   app
 }
 
-#[test]
-fn settings_providers_and_a_login() {
-  use chook_gui::app::Section;
-  let mut app = settings_at(Section::Providers, true);
-  assert!(app.click("cfg-login:anthropic"));
-  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
-    f.key = "sk-ant-not-a-real-key-0123456789".into();
+/// Settings as a user with a gateway of their own sees them: `work`
+/// (the default, a key file), Claude through the ant sign-in, `a1`
+/// (no key, no model), `a2` (a key chook keeps), the built-in services
+/// without keys; in a window of 1100 × 700.
+fn users_settings() -> App {
+  let key = |available: bool, kind: &str, source: &str| {
+    json!({"needed": true, "available": available, "kind": kind,
+           "source": source,
+           "note": if available { Value::Null } else { json!("not set") }})
+  };
+  let mut providers = vec![json!({
+    "name": "anthropic", "url": "https://api.anthropic.com",
+    "protocol": "anthropic", "builtin": true, "configured": true,
+    "model": "claude-opus-5-5",
+    "key": key(true, "command",
+               "`ant auth print-credentials --format key`")})];
+  for (name, url, model) in [
+    ("openai", "https://api.openai.com/v1", Some("gpt-6-luna")),
+    ("gemini", "https://generativelanguage.googleapis.com", None),
+    ("mistral", "https://api.mistral.ai/v1", None),
+    ("deepseek", "https://api.deepseek.com", None),
+    ("groq", "https://api.groq.com/openai/v1", None),
+    ("xai", "https://api.x.ai/v1", None),
+    ("openrouter", "https://openrouter.ai/api/v1", None),
+    ("together", "https://api.together.ai/v1", None),
+  ] {
+    providers.push(json!({"name": name, "url": url, "protocol": "openai",
+      "builtin": true, "model": model,
+      "key": key(false, "none", "$KEY")}));
   }
+  providers.push(json!({"name": "ollama",
+    "url": "http://localhost:11434/v1", "protocol": "openai",
+    "builtin": true,
+    "key": {"needed": false, "available": true, "kind": "none",
+            "source": "no key needed"}}));
+  providers.push(json!({"name": "work", "url": "https://llm.example.com/v1",
+    "protocol": "openai", "configured": true, "default": true,
+    "model": "big-model",
+    "key": key(true, "file", "~/keys/work.txt")}));
+  providers.push(json!({"name": "a1", "url": "https://a1.example.net/v1",
+    "protocol": "openai", "configured": true,
+    "key": key(false, "none", "$KEY")}));
+  providers.push(json!({"name": "a2", "url": "https://a2.example.net/v1",
+    "protocol": "openai", "configured": true, "model": "m2",
+    "key": key(true, "stored-file", "stored (file)")}));
+  let mut report = config_report(true);
+  report.selected = Some("work".into());
+  report.providers = serde_json::from_value(json!(providers)).unwrap();
+  let size = Vec2::new(1100.0, 700.0);
+  let mut app = App::choose(size, recent());
+  app.config.report = Some(report);
+  app.open_settings(chook_gui::app::Section::Providers);
+  app.glue.clear();
+  app.config.loading = false;
+  app
+}
+
+/// What `chook config check NAME --json` found, handed to the app.
+fn checked(app: &mut App, name: &str, models: usize) {
+  let models: Vec<String> = (0..models)
+    .map(|i| format!("{name}-model-{i:02}"))
+    .collect();
+  let job = chook_gui::app::ConfigJob::Check(name.into());
+  let answer = json!({"provider": name, "ok": true, "checked": true,
+                      "models": models});
+  app.config_done(job, Ok(answer.to_string()));
+}
+
+/// Settings › Providers: only the user's own providers, each with its
+/// status in words and the default to click.
+#[test]
+fn settings_providers_list() {
+  let mut app = users_settings();
+  checked(&mut app, "work", 19);
+  checked(&mut app, "anthropic", 6);
   check("settings-providers", &mut app);
 }
 
-/// The form that adds a server, with what was typed, scrolled into
-/// view below the providers.
-fn add_form(app: &mut App) {
-  assert!(app.click("cfg-add"));
-  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
-    f.provider = "mytest".into();
-    f.url = "http://localhost:8080/v1".into();
-    f.key = "sk-not-a-real-key-0123456789".into();
-  }
-}
-
+/// Add a provider: the user's own server, or a service chook knows.
 #[test]
 fn settings_add_a_provider() {
-  use chook_gui::app::Section;
-  let mut app = settings_at(Section::Providers, true);
-  add_form(&mut app);
+  let mut app = users_settings();
+  assert!(app.click("cfg-add"));
   check("settings-add-provider", &mut app);
 }
 
+/// The own server's form, filled in, with a key the server refused.
 #[test]
 fn settings_add_a_provider_with_a_rejected_key() {
-  use chook_gui::app::Section;
-  let mut app = settings_at(Section::Providers, true);
-  add_form(&mut app);
+  let mut app = users_settings();
+  assert!(app.click("cfg-add"));
+  assert!(app.click("cfg-add-own"));
   let report = chook_protocol::LoginReport {
-    provider: "mytest".into(),
+    provider: "a3".into(),
     problem: Some(chook_protocol::LoginProblem {
       kind: "rejected".into(),
       detail: "HTTP 401: Invalid API key".into(),
@@ -2857,31 +2914,47 @@ fn settings_add_a_provider_with_a_rejected_key() {
     ..Default::default()
   };
   if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
-    f.key.clear();
+    f.provider = "a3".into();
+    f.url = "https://a3.example.net/v1".into();
     f.error = Some(chook_gui::app::login_problem(&report));
   }
   check("settings-add-provider-rejected", &mut app);
 }
 
-/// What adding a server came to: its models to choose from, Done.
+/// Claude picked in the chooser: its key, or the ant sign-in.
+#[test]
+fn settings_add_claude() {
+  use chook_gui::app::Section;
+  let mut app =
+    settings_sized(Section::Providers, true, Vec2::new(1100.0, 700.0));
+  assert!(app.click("cfg-add"));
+  assert!(app.click("cfg-add-service:anthropic"));
+  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
+    f.key = "sk-ant-not-a-real-key-0123456789".into();
+  }
+  check("settings-add-claude", &mut app);
+}
+
+/// What adding a server came to, under its new row: its model to
+/// choose from the ones it listed, Done.
 #[test]
 fn settings_a_provider_added() {
-  use chook_gui::app::{Added, Section};
-  let mut app = settings_at(Section::Providers, true);
-  let mut report = config_report(true);
-  report.providers.insert(
-    1,
+  use chook_gui::app::Added;
+  let mut app = users_settings();
+  let mut report = app.config.report.clone().unwrap();
+  report.providers.push(
     serde_json::from_value(json!({
-      "name": "mytest", "url": "http://localhost:8080/v1",
+      "name": "a3", "url": "https://a3.example.net/v1",
       "protocol": "openai", "configured": true,
       "key": {"needed": true, "available": true, "kind": "stored-file",
               "source": "stored (file)"}}))
     .unwrap(),
   );
   app.config.report = Some(report);
+  checked(&mut app, "a3", 12);
   if let Some(v) = app.settings_view.as_mut() {
     v.added = Some(Added {
-      provider: "mytest".into(),
+      provider: "a3".into(),
       new: true,
       checked: true,
       models: (0..12).map(|i| format!("model-{i:02}")).collect(),
@@ -2892,20 +2965,26 @@ fn settings_a_provider_added() {
   check("settings-provider-added", &mut app);
 }
 
-/// Changing a provider of the config file: its address and model, its
-/// key tried (with the models it listed), Remove.
+/// Changing a provider under its row: its address and model (from the
+/// models its last check listed), a new key.
 #[test]
 fn settings_change_a_provider() {
-  use chook_gui::app::Section;
-  let mut app = settings_at(Section::Providers, true);
+  let mut app = users_settings();
+  let models = ["big-model", "big-model-mini", "small", "text-embedding-3"];
+  let job = chook_gui::app::ConfigJob::Check("work".into());
+  let answer = json!({"provider": "work", "ok": true, "checked": true,
+                      "models": models});
+  app.config_done(job, Ok(answer.to_string()));
   assert!(app.click("cfg-edit:work"));
-  if let Some(e) = app.settings_view.as_mut().and_then(|v| v.edit.as_mut()) {
-    e.checked = Some(Ok("The key works — 22 models".into()));
-    e.models = ["big-model", "big-model-mini", "small", "text-embedding-3"]
-      .map(String::from)
-      .to_vec();
-  }
   check("settings-edit-provider", &mut app);
+}
+
+/// Remove asks once, under the row.
+#[test]
+fn settings_remove_a_provider() {
+  let mut app = users_settings();
+  assert!(app.click("cfg-remove:a2"));
+  check("settings-remove-provider", &mut app);
 }
 
 #[test]

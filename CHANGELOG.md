@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+The desktop app's list of providers in Settings is now short, clear and always up to date.
+
+- **Fixed: the provider list in Settings did not change after you removed or added a provider.** Removing a provider did delete it from your config file, but the list kept showing it, and a provider you added did not appear, until you restarted the app. The app now reads your settings again after every change (adding, editing, removing, choosing the default) and rebuilds the list from what your config file says, so the list never shows a provider that is gone. While a change is being made, its row is greyed and says what is happening ("Removing…"). Open conversations also pick up the change.
+- **Only your own providers are listed.** Settings › Providers & keys now shows "Your providers": the ones in your config file and the ones you have a key for, for example your company gateway and Claude. The ten or so services chook knows but you have not set up (OpenAI, Gemini, Mistral and so on) no longer fill the list with Log in buttons and marks.
+- Each provider shows its address, its model, where its key comes from and, in plain words, whether it works: "works · 19 models", "no key", "key rejected", "unreachable", "not checked yet". **Check** tries it right away; when something is wrong, the reason is written under it.
+- Click the circle in front of a provider to make it the one new sessions use. A provider without a key or a model cannot be chosen yet, and pointing at its circle says why.
+- Every provider has **Edit** (address, model, a new key), **Check** and **Remove**. Remove asks once, then deletes the provider from your config file together with the key chook keeps for it.
+- **Add a provider** (now at the top of the list) opens a chooser: your own server or gateway (any OpenAI-compatible address, with its name, address, key and model), or one of the services chook knows. Picking a service asks only for its key; for Anthropic you can use your `ant` sign-in instead, and Ollama on your own computer needs just its address. The new provider appears in the list right away.
+- The provider screen works with the keyboard: Tab moves between the buttons, Enter presses one, Esc closes a form. In a small window the forms scroll into view, and the row buttons shrink to icons.
+- Checking a key no longer holds up other changes in Settings while a slow server wakes up.
+
 ## 0.2.6 — 2026-12-02
 
 Every provider you set up now shows in the desktop app's model list, and you can switch to another provider in the middle of a conversation.

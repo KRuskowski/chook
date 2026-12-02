@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use super::provider_list::{self, RowBusy};
 use super::*;
 use chook_protocol::{ConfigReport, LoginReport, ProviderReport};
 
@@ -633,6 +634,8 @@ pub struct ConfigState {
   pub error: Option<String>,
   /// A `show` is on its way.
   pub loading: bool,
+  /// Asked again while one was on its way: one more follows it.
+  pub again: bool,
 }
 
 /// The form that logs in to a provider or adds one.
@@ -642,6 +645,11 @@ pub struct LoginForm {
   pub provider: String,
   /// A provider chook does not know yet: name and URL are asked.
   pub new: bool,
+  /// A service chook knows, picked in the chooser: added, not changed.
+  pub service: bool,
+  /// One that needs no key (a server on this computer): its address
+  /// and model are asked instead.
+  pub keyless: bool,
   /// The key as typed; never drawn, gone once sent.
   pub key: String,
   pub url: String,
@@ -655,24 +663,17 @@ pub struct LoginForm {
   pub error: Option<String>,
 }
 
-/// The form that changes a provider: its address (one of the config
-/// file's own), its model, its key tried, removed.
+/// The form that changes a provider, under its row: its address (one
+/// of the config file's own), its model, a new key.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EditForm {
   pub provider: String,
   /// The config file defines it (not a built-in one): its address can
-  /// change and it can be removed.
+  /// change.
   pub own: bool,
   pub url: String,
   pub model: String,
-  /// Asking before it is removed.
-  pub confirm_remove: bool,
-  /// Its key is being tried; for how many seconds.
-  pub checking: bool,
-  pub waited: f32,
-  /// What the last try found: what works, or why not.
-  pub checked: Option<Result<String, String>>,
-  /// The models the provider listed then, for its model.
+  /// The models the provider listed when last asked, for its model.
   pub models: Vec<String>,
 }
 
@@ -845,6 +846,18 @@ pub struct SettingsView {
   pub reveal: bool,
   /// A provider being changed.
   pub edit: Option<EditForm>,
+  /// The chooser of Add a provider is open.
+  pub chooser: bool,
+  /// The provider whose removal is being asked about.
+  pub remove: Option<String>,
+  /// The rows whose change runs, by provider.
+  pub busy: HashMap<String, RowBusy>,
+  /// The button of the providers' part that has the keys (its action).
+  pub focus: Option<String>,
+  /// Scroll that button into view once laid out.
+  pub reveal_focus: bool,
+  /// What the last change of a provider came to, over the list.
+  pub note: Option<String>,
 }
 
 impl SettingsView {
@@ -863,6 +876,12 @@ impl SettingsView {
       added: None,
       reveal: false,
       edit: None,
+      chooser: false,
+      remove: None,
+      busy: HashMap::new(),
+      focus: None,
+      reveal_focus: false,
+      note: None,
     }
   }
 }
@@ -895,6 +914,28 @@ fn form_fields(new: bool) -> Vec<&'static str> {
 }
 
 impl App {
+  /// The forms of providers the report no longer has are closed: the
+  /// list shows only what the file says.
+  fn drop_gone_forms(&mut self) {
+    let names: Vec<String> = self
+      .config
+      .report
+      .as_ref()
+      .map(|r| r.providers.iter().map(|p| p.name.clone()).collect())
+      .unwrap_or_default();
+    let Some(v) = &mut self.settings_view else {
+      return;
+    };
+    let here = |n: &str| names.iter().any(|x| x == n);
+    if v.edit.as_ref().is_some_and(|e| !here(&e.provider)) {
+      v.edit = None;
+    }
+    if v.remove.as_deref().is_some_and(|n| !here(n)) {
+      v.remove = None;
+    }
+    v.busy.retain(|n, _| here(n));
+  }
+
   /// Opens the view at `section` (or closes it when it is open there).
   pub fn open_settings(&mut self, section: Section) {
     self.menu = None;
@@ -932,6 +973,9 @@ impl App {
   /// Asks the glue to read chook's settings again.
   pub fn load_config(&mut self) {
     if self.config.loading {
+      // The one on its way may have left before a change was written:
+      // another follows it.
+      self.config.again = true;
       return;
     }
     self.config.loading = true;
@@ -1059,11 +1103,19 @@ impl App {
   ) {
     if job == ConfigJob::Show {
       self.config.loading = false;
+      if std::mem::take(&mut self.config.again) {
+        self.load_config();
+      }
       match result.map(|json| serde_json::from_str::<ConfigReport>(&json)) {
         Ok(Ok(report)) => {
           let old = self.config.report.replace(report);
           self.config.error = None;
           self.sync_default_mode();
+          // The list is what the file says now: the rows of changes
+          // written show them.
+          self.rows_settled();
+          self.drop_gone_forms();
+          self.reach_reported(old.as_ref());
           self.providers_reported(old.as_ref());
         }
         Ok(Err(e)) => {
@@ -1078,17 +1130,23 @@ impl App {
       self.check_done(provider, result);
       return;
     }
+    if let Some(p) = provider_list::provider_of(&job) {
+      self.row_written(&p);
+    }
     if let ConfigJob::Login { provider, url, .. } = &job {
       self.login_done(provider.clone(), url.is_some(), result);
       self.load_config();
       return;
+    }
+    if let Some(v) = &mut self.settings_view {
+      v.note = None;
     }
     let field = match &job {
       ConfigJob::Set { field, .. } => field.clone(),
       ConfigJob::Login { .. } => "login".to_string(),
       ConfigJob::Logout(p) => format!("logout:{p}"),
       ConfigJob::UseAnt(_) => "ant".to_string(),
-      ConfigJob::Remove(_) => "edit".to_string(),
+      ConfigJob::Remove(p) => format!("row:{p}"),
       ConfigJob::Show | ConfigJob::Check(_) => {
         unreachable!("handled above")
       }
@@ -1097,7 +1155,15 @@ impl App {
       ConfigJob::Login { provider, .. } => format!("Logged in to {provider}"),
       ConfigJob::Logout(p) => format!("The key of {p} is removed"),
       ConfigJob::UseAnt(p) => format!("{p} signs in with ant now"),
-      ConfigJob::Remove(p) => format!("{p} is removed"),
+      ConfigJob::Remove(p) => {
+        format!("{p} is removed from your config file")
+      }
+      ConfigJob::Set { field, changes } if field == "providers" => {
+        match changes.iter().find(|(k, _)| k == "default") {
+          Some((_, Some(p))) => format!("{p} is the default now"),
+          _ => "Saved".to_string(),
+        }
+      }
       ConfigJob::Set { field, .. } if field == "edit" => {
         let p = self
           .settings_view
@@ -1126,13 +1192,16 @@ impl App {
             "applies to new sessions"
           };
           v.saved = Some(format!("{what} · {applies}"));
+          if provider_list::provider_of(&job).is_some() {
+            v.note = Some(what.clone());
+          }
           if field == "login" {
             // A server without a key: its settings are written.
-            let name = v.login.take().map(|f| f.provider.trim().to_string());
-            if let Some(provider) = name {
+            let form = v.login.take();
+            if let Some(f) = form {
               let added = Added {
-                provider,
-                new: true,
+                provider: f.provider.trim().to_string(),
+                new: f.new || f.service,
                 keyless: true,
                 ..Added::default()
               };
@@ -1181,6 +1250,14 @@ impl App {
 
   /// A click in the view; false when `verb` is not the view's.
   pub(super) fn settings_click(&mut self, verb: &str, arg: &str) -> bool {
+    // A click with the pointer: the keys' ring goes (Enter puts it back
+    // where the keys go next).
+    if let Some(v) = &mut self.settings_view {
+      v.focus = None;
+    }
+    if self.provider_list_click(verb, arg) {
+      return true;
+    }
     match verb {
       "settings" => {
         // Settings toggles; a named place opens (or stays) there.
@@ -1234,10 +1311,6 @@ impl App {
       }
       "cfg-list-add" => self.add_network_command(),
       "cfg-netcmd" => self.interaction.focused_id = Some(SET_NETCMD_ID.into()),
-      "cfg-default" => {
-        let changes = vec![("default".to_string(), Some(arg.to_string()))];
-        self.config_set("providers", changes);
-      }
       "cfg-login" => self.open_login(arg, false),
       "cfg-edit" => self.open_edit(arg),
       "cfg-edit-cancel" => {
@@ -1254,19 +1327,6 @@ impl App {
           e.model = arg.to_string();
         }
       }
-      "cfg-edit-check" => {
-        let Some(e) = self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
-        else {
-          return true;
-        };
-        if !e.checking {
-          e.checking = true;
-          e.waited = 0.0;
-          e.checked = None;
-          let job = ConfigJob::Check(e.provider.clone());
-          self.glue.push(GlueRequest::Config(job));
-        }
-      }
       "cfg-edit-key" => {
         let name = self
           .settings_view
@@ -1277,27 +1337,6 @@ impl App {
           self.open_login(&name, false);
         }
       }
-      "cfg-edit-remove" => {
-        if let Some(e) =
-          self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
-        {
-          e.confirm_remove = !e.confirm_remove;
-        }
-      }
-      "cfg-edit-remove-yes" => {
-        let name = self
-          .settings_view
-          .as_ref()
-          .and_then(|v| v.edit.as_ref())
-          .filter(|e| e.own && e.confirm_remove)
-          .map(|e| e.provider.clone());
-        if let (Some(name), Some(v)) = (name, &mut self.settings_view) {
-          v.pending += 1;
-          v.errors.remove("edit");
-          self.glue.push(GlueRequest::Config(ConfigJob::Remove(name)));
-        }
-      }
-      "cfg-add" => self.open_login("", true),
       "cfg-login-default" => {
         if let Some(f) = self.login_form() {
           f.default = !f.default;
@@ -1305,8 +1344,10 @@ impl App {
       }
       "cfg-login-cancel" => {
         if let Some(v) = &mut self.settings_view {
-          v.login = None;
+          // A service's form goes back to the chooser it came from.
+          v.chooser = v.login.take().is_some_and(|f| f.service || f.new);
         }
+        self.interaction.focused_id = None;
       }
       "cfg-login-go" => self.submit_login(),
       "cfg-added-model" => self.save_added_model(arg),
@@ -1336,7 +1377,9 @@ impl App {
       "cfg-ant" => {
         if let Some(v) = &mut self.settings_view {
           v.pending += 1;
+          v.login = None;
         }
+        self.row_busy(arg, "Setting up the ant sign-in…");
         let job = ConfigJob::UseAnt(arg.to_string());
         self.glue.push(GlueRequest::Config(job));
       }
@@ -1617,6 +1660,12 @@ impl App {
       .as_ref()
       .and_then(|r| r.providers.iter().find(|p| p.name == provider))
       .is_some_and(|p| p.default);
+    // One that is not in the list (a service without a key, asked for
+    // from elsewhere) gets the chooser's form, over the list.
+    let unlisted = !new
+      && self.config.report.as_ref().is_some_and(|r| {
+        !provider_list::listed(r).iter().any(|p| p.name == provider)
+      });
     // The first provider with a key becomes the default unless one is.
     let none_default = self
       .config
@@ -1628,10 +1677,14 @@ impl App {
       v.query.clear();
       v.added = None;
       v.edit = None;
+      v.remove = None;
+      v.chooser = false;
+      v.focus = None;
       v.reveal = true;
       v.login = Some(LoginForm {
         provider: provider.to_string(),
         new,
+        service: unlisted,
         default: is_default || none_default,
         ..LoginForm::default()
       });
@@ -1668,6 +1721,14 @@ impl App {
       },
       Err(why) => Err(why),
     };
+    // A service picked in the chooser is added, not logged in to.
+    let new = new
+      || self
+        .settings_view
+        .as_ref()
+        .and_then(|v| v.login.as_ref())
+        .is_some_and(|f| f.service);
+    let outcome = outcome.map(|a| Added { new, ..a });
     let Some(v) = &mut self.settings_view else {
       if let Err(why) = outcome {
         self.toasts.push(
@@ -1682,12 +1743,21 @@ impl App {
     v.reveal = true;
     match outcome {
       Ok(added) => {
+        let reach = if added.checked {
+          provider_list::Reach::Works(added.models.clone())
+        } else {
+          provider_list::Reach::Unlisted
+        };
+        let name = added.provider.clone();
         let line = added.headline();
         v.saved = Some(format!("{line} · applies to new sessions"));
         v.login = None;
         v.errors.remove("login");
         v.added = Some(added);
+        v.focus = Some("cfg-added-done".into());
         self.interaction.focused_id = None;
+        // Kept through the report that follows (the provider changed).
+        self.set_reach(&name, reach, true);
         self.toasts.push(
           format!("{}  {line}", ui_icon::Check),
           ToastKind::Success,
@@ -1716,17 +1786,37 @@ impl App {
     else {
       return;
     };
+    // Its pencil again closes it.
+    let open = self
+      .settings_view
+      .as_ref()
+      .and_then(|v| v.edit.as_ref())
+      .is_some_and(|e| e.provider == provider);
+    // The models it listed when last asked, to pick from.
+    let models = match self.provider_reach(provider) {
+      Some(provider_list::Reach::Works(m)) => m.clone(),
+      _ => Vec::new(),
+    };
     if let Some(v) = &mut self.settings_view {
       v.login = None;
       v.added = None;
+      v.remove = None;
+      v.chooser = false;
       v.errors.remove("edit");
+      if open {
+        v.edit = None;
+        v.focus = Some(format!("cfg-edit:{provider}"));
+        self.interaction.focused_id = None;
+        return;
+      }
       v.reveal = true;
+      v.focus = None;
       v.edit = Some(EditForm {
         provider: p.name.clone(),
         own: p.configured && !p.builtin,
         url: p.url.clone(),
         model: p.model.clone().unwrap_or_default(),
-        ..EditForm::default()
+        models,
       });
     }
     self.interaction.focused_id = Some(SET_EDIT_MODEL_ID.into());
@@ -1777,42 +1867,8 @@ impl App {
       }
       return;
     }
+    self.row_busy(name, "Saving…");
     self.config_set("edit", changes);
-  }
-
-  /// What `chook config check --json` found, in the edit form.
-  fn check_done(&mut self, provider: &str, result: Result<String, String>) {
-    let Some(e) = self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
-    else {
-      return;
-    };
-    if e.provider != provider {
-      return;
-    }
-    e.checking = false;
-    let report = result.and_then(|text| {
-      serde_json::from_str::<LoginReport>(&text).map_err(|e| {
-        format!("chook answered in a way this app cannot read ({e})")
-      })
-    });
-    e.checked = Some(match report {
-      Ok(r) if r.ok && r.checked => {
-        let n = chat_models(&r.models, "").len();
-        e.models = r.models;
-        Ok(format!(
-          "The key works — {n} model{}",
-          if n == 1 { "" } else { "s" }
-        ))
-      }
-      Ok(r) if r.ok => Ok(format!(
-        "{provider} lists no models, so its key cannot be tried this way"
-      )),
-      Ok(r) => Err(login_problem(&r)),
-      Err(why) => Err(why),
-    });
-    if let Some(v) = &mut self.settings_view {
-      v.reveal = true;
-    }
   }
 
   /// Seconds pass for a key's check that is under way (its note);
@@ -1826,8 +1882,8 @@ impl App {
       f.waited += dt;
       waiting = true;
     }
-    if let Some(e) = v.edit.as_mut().filter(|e| e.checking) {
-      e.waited += dt;
+    for b in v.busy.values_mut() {
+      b.waited += dt;
       waiting = true;
     }
     waiting
@@ -1850,7 +1906,9 @@ impl App {
       return;
     }
     added.filter = model.clone();
-    let key = format!("providers.{}.model", added.provider);
+    let name = added.provider.clone();
+    let key = format!("providers.{name}.model");
+    self.row_busy(&name, "Saving…");
     self.config_set("added", vec![(key, Some(model))]);
   }
 
@@ -1863,40 +1921,22 @@ impl App {
     }
   }
 
-  /// After the layout: the login form (or what it came to) scrolled
-  /// into view, its top first when it is taller than the view.
+  /// After the layout: the login form, the chooser (or what a login
+  /// came to) scrolled into view, its top first when it is taller than
+  /// the view.
   pub(super) fn reveal_login(&mut self) {
     if !self.settings_view.as_ref().is_some_and(|v| v.reveal) {
       return;
     }
-    let id = crate::view::settings::CONTENT_ID;
-    let card = absolute_bounds(&self.ui, &self.interaction, LOGIN_CARD_ID);
-    let pane = absolute_bounds(&self.ui, &self.interaction, id);
-    let (Some(card), Some(pane)) = (card, pane) else {
+    let laid_out =
+      absolute_bounds(&self.ui, &self.interaction, LOGIN_CARD_ID).is_some();
+    if !laid_out {
       return;
-    };
+    }
     if let Some(v) = &mut self.settings_view {
       v.reveal = false;
     }
-    let margin = 16.0;
-    let mut dy = 0.0;
-    let bottom = card.y + card.height + margin;
-    if bottom > pane.y + pane.height {
-      dy = bottom - (pane.y + pane.height);
-    }
-    if card.y - dy < pane.y + margin {
-      dy = card.y - pane.y - margin;
-    }
-    if dy.abs() < 1.0 {
-      return;
-    }
-    let off = self
-      .interaction
-      .scroll_offsets
-      .entry(id.to_string())
-      .or_insert(Vec2::ZERO);
-    off.y = (off.y + dy).max(0.0);
-    self.build_tree();
+    self.scroll_into_view(LOGIN_CARD_ID);
   }
 
   /// Checks the form and hands the login to chook.
@@ -1913,6 +1953,7 @@ impl App {
     if form.busy {
       return;
     }
+    let keyless = form.keyless;
     let name = form.provider.trim().to_string();
     let url = form.url.trim().to_string();
     let model = form.model.trim().to_string();
@@ -1930,22 +1971,22 @@ impl App {
       )
     } else if form.new && known.contains(&name) {
       Some(format!(
-        "there is a provider called {name} already: change it with the \
-         pencil on its row, or choose another name"
+        "there is a provider called {name} already: change it with Edit \
+         on its row, or choose another name"
       ))
-    } else if form.new
+    } else if (form.new || keyless)
       && !(url.starts_with("http://") || url.starts_with("https://"))
     {
       Some("the address starts with http:// or https://".to_string())
     } else if form.new && host_of(&url) == CLAUDE_HOST {
       // The Claude API speaks a protocol of its own.
       Some(
-        "that is the Claude API, which has a protocol of its own: log in \
-         on the row of anthropic above (this form adds OpenAI-compatible \
-         servers)"
+        "that is the Claude API, which has a protocol of its own: choose \
+         Anthropic under Add a provider, or give anthropic a new key with \
+         Edit on its row (this form adds OpenAI-compatible servers)"
           .to_string(),
       )
-    } else if !form.new && key.is_empty() {
+    } else if !form.new && !keyless && key.is_empty() {
       Some("paste the API key first".to_string())
     } else if key.chars().any(char::is_whitespace) {
       Some("an API key has no spaces in it".to_string())
@@ -1968,10 +2009,10 @@ impl App {
     let model = (!model.is_empty()).then_some(model);
     let job = if key.is_empty() {
       // A server without a key (a local one): only its settings.
-      let mut changes = vec![
-        (format!("providers.{name}.url"), Some(url)),
-        (format!("providers.{name}.auth"), Some("none".to_string())),
-      ];
+      let mut changes = vec![(format!("providers.{name}.url"), Some(url))];
+      if new {
+        changes.push((format!("providers.{name}.auth"), Some("none".into())));
+      }
       if let Some(m) = model {
         changes.push((format!("providers.{name}.model"), Some(m)));
       }
@@ -2006,25 +2047,41 @@ impl App {
     let Some(r) = &self.config.report else {
       return;
     };
-    let names: Vec<(String, bool)> = r
+    let names: Vec<(String, bool, bool)> = r
       .providers
       .iter()
-      .map(|p| (p.name.clone(), p.key.available))
+      .map(|p| {
+        (
+          p.name.clone(),
+          p.key.available,
+          provider_list::can_be_default(p),
+        )
+      })
       .collect();
-    for (name, keyed) in names {
+    for (name, keyed, can) in names {
       let login = if keyed {
         format!("Enter a new key for {name}")
       } else {
         format!("Log in to {name} with an API key")
       };
       self.tooltips.set(format!("cfg-login:{name}"), login);
+      let default = if can {
+        format!("Make {name} the default: new sessions use it")
+      } else {
+        format!("{name} needs a key and a model before it can be the default")
+      };
+      self.tooltips.set(format!("cfg-default:{name}"), default);
       self.tooltips.set(
-        format!("cfg-default:{name}"),
-        format!("New sessions use {name}"),
+        format!("cfg-edit:{name}"),
+        format!("Change {name}: its address, model or key"),
       );
       self.tooltips.set(
-        format!("cfg-logout:{name}"),
-        format!("Remove the key chook keeps for {name}"),
+        format!("cfg-check:{name}"),
+        format!("Try {name}'s key now and count its models"),
+      );
+      self.tooltips.set(
+        format!("cfg-remove:{name}"),
+        format!("Remove {name} from your config file (asks first)"),
       );
     }
   }
@@ -2043,10 +2100,15 @@ impl App {
       let Some(v) = &mut self.settings_view else {
         return;
       };
+      let service = v.login.as_ref().is_some_and(|f| f.service || f.new);
       if v.login.take().is_some()
         || v.added.take().is_some()
         || v.edit.take().is_some()
+        || v.remove.take().is_some()
+        || std::mem::take(&mut v.chooser)
       {
+        // A service's form goes back to the chooser.
+        v.chooser = service;
         self.interaction.focused_id = None;
       } else if !v.query.is_empty() {
         v.query.clear();
@@ -2062,6 +2124,9 @@ impl App {
       )
     {
       self.shortcut(&action);
+      return;
+    }
+    if self.provider_list_key(ev) {
       return;
     }
     let form_open = self

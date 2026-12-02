@@ -171,21 +171,26 @@ impl App {
     name: String,
     result: Result<String, String>,
   ) {
-    let state = match result.and_then(|json| {
+    let parsed = result.and_then(|json| {
       serde_json::from_str::<ProviderModels>(&json).map_err(|e| {
         format!("chook answered in a way this app cannot read ({e})")
       })
-    }) {
+    });
+    // Asked before the settings changed: not kept.
+    if self.provider_models.get(&name) != Some(&ModelsState::Loading) {
+      return;
+    }
+    // Settings' status of the provider learns from it too.
+    if let Ok(r) = &parsed {
+      self.reach_from_models(&name, r);
+    }
+    let state = match parsed {
       Ok(r) => match r.problem {
         Some(p) => ModelsState::Failed(p.detail),
         None => ModelsState::Ready(r.models),
       },
       Err(why) => ModelsState::Failed(why),
     };
-    // Asked before the settings changed: not kept.
-    if self.provider_models.get(&name) != Some(&ModelsState::Loading) {
-      return;
-    }
     self.provider_models.insert(name, state);
     self.sync_providers();
   }

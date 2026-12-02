@@ -157,6 +157,8 @@ pub struct Jobs {
   tx: Sender<Done>,
   rx: Receiver<Done>,
   wake: Wake,
+  /// Jobs started and not yet handed back.
+  running: usize,
 }
 
 impl Jobs {
@@ -214,13 +216,20 @@ impl Jobs {
       tx,
       rx,
       wake,
+      running: 0,
     }
+  }
+
+  /// Whether every job started has been handed back.
+  pub fn idle(&self) -> bool {
+    self.running == 0
   }
 
   /// Starts the app's requests that are jobs (dialogs, `chook config`);
   /// leaves the others in `app.glue` for the window glue.
   pub fn start(&mut self, app: &mut App) {
     for (session, args, then) in app.take_project_ops() {
+      self.running += 1;
       let _ = self.cli_tx.send(CliJob::Project {
         session,
         args,
@@ -228,12 +237,14 @@ impl Jobs {
       });
     }
     if std::mem::take(&mut app.projects_stale) {
+      self.running += 1;
       let _ = self.cli_tx.send(CliJob::ListProjects);
     }
     let mut rest = Vec::new();
     for req in std::mem::take(&mut app.glue) {
       match req {
         GlueRequest::PickFolder { session, purpose } => {
+          self.running += 1;
           let picker = Arc::clone(&self.picker);
           let tx = self.tx.clone();
           let wake = self.wake.clone();
@@ -249,6 +260,7 @@ impl Jobs {
           });
         }
         GlueRequest::PickFiles => {
+          self.running += 1;
           let picker = Arc::clone(&self.picker);
           let tx = self.tx.clone();
           let wake = self.wake.clone();
@@ -258,13 +270,31 @@ impl Jobs {
             wake();
           });
         }
+        // A key's check writes nothing and can wait 90 s for a server
+        // that is asleep: on a thread of its own, so that the changes
+        // and the reads of the settings do not wait for it.
+        GlueRequest::Config(job @ ConfigJob::Check(_)) => {
+          self.running += 1;
+          let cli = Arc::clone(&self.cli);
+          let tx = self.tx.clone();
+          let wake = self.wake.clone();
+          std::thread::spawn(move || {
+            let (args, stdin) = job.command();
+            let result = cli.run(&args, stdin.as_deref());
+            let _ = tx.send(Done::Config(job, result));
+            wake();
+          });
+        }
         GlueRequest::Config(job) => {
+          self.running += 1;
           let _ = self.cli_tx.send(CliJob::Config(job));
         }
         GlueRequest::Version(check) => {
+          self.running += 1;
           let _ = self.cli_tx.send(CliJob::Version(check));
         }
         GlueRequest::ProviderModels(name) => {
+          self.running += 1;
           let cli = Arc::clone(&self.cli);
           let tx = self.tx.clone();
           let wake = self.wake.clone();
@@ -282,10 +312,27 @@ impl Jobs {
     app.glue = rest;
   }
 
+  /// One turn of the window's loop: hands what finished to the app,
+  /// then starts what it asked for, also what the finished jobs asked
+  /// for in turn (a change done asks to read the settings again).
+  /// Returns the requests that are the window's own (opening a link or
+  /// a file, a screenshot).
+  ///
+  /// The order matters: started first and finished after, the requests
+  /// a finished job made were left for the window, which dropped them
+  /// (0.2.6: after a provider was removed or added, the settings were
+  /// never read again and Settings kept showing the old list).
+  pub fn pump(&mut self, app: &mut App) -> Vec<GlueRequest> {
+    self.finish(app);
+    self.start(app);
+    std::mem::take(&mut app.glue)
+  }
+
   /// Hands what finished to the app; returns how many jobs did.
   pub fn finish(&mut self, app: &mut App) -> usize {
     let mut n = 0;
     while let Ok(done) = self.rx.try_recv() {
+      self.running = self.running.saturating_sub(1);
       deliver(app, done);
       n += 1;
     }
@@ -297,6 +344,7 @@ impl Jobs {
   pub fn wait(&mut self, app: &mut App, timeout: Duration) -> bool {
     match self.rx.recv_timeout(timeout) {
       Ok(done) => {
+        self.running = self.running.saturating_sub(1);
         deliver(app, done);
         true
       }

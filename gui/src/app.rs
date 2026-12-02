@@ -69,6 +69,7 @@ mod editor;
 mod instructions;
 mod memory;
 mod open;
+mod provider_list;
 mod providers;
 mod sandbox;
 mod sessions;
@@ -79,6 +80,11 @@ pub use attach::GlueRequest;
 pub use editor::{DocKind, EditorDoc, EditorPane, EditorTab, FindBar};
 pub use memory::MemDrag;
 pub use open::FolderPurpose;
+pub use provider_list::{
+  Reach, RowBusy, SERVICES, Service, Stop, Tone, can_be_default,
+  chooser_services, listed as listed_providers, service, service_title,
+  status_chip, status_detail,
+};
 pub use providers::{
   ModelsState, has_key as provider_has_key, key_text as provider_key_text,
   offered as offered_providers,
@@ -325,6 +331,9 @@ pub struct App {
   /// The models of the other providers, for the model picker, until the
   /// settings change (see `app/providers.rs`).
   provider_models: HashMap<String, providers::ModelsState>,
+  /// What is known of whether each provider answers (Settings' status
+  /// chips), from checks, logins and the model picker's lists.
+  provider_reach: HashMap<String, provider_list::ReachEntry>,
   /// The provider picked on the start screen for new sessions; None:
   /// the default.
   pub start_provider: Option<String>,
@@ -503,6 +512,7 @@ impl App {
       settings_view: None,
       config: ConfigState::default(),
       provider_models: HashMap::new(),
+      provider_reach: HashMap::new(),
       start_provider: None,
       gui_build: crate::about::GuiBuild::current(),
       about: Default::default(),
@@ -921,6 +931,7 @@ impl App {
     }
     self.build_ui();
     self.reveal_login();
+    self.reveal_focus();
     // The splash fits itself into the conversation's area, which only
     // the layout knows: when that changed, once more with the new size
     // (the area does not depend on what it holds).
@@ -4129,6 +4140,8 @@ mod tests_board;
 mod tests_editor;
 #[cfg(test)]
 mod tests_open;
+#[cfg(test)]
+mod tests_provider_list;
 #[cfg(test)]
 mod tests_providers;
 #[cfg(test)]

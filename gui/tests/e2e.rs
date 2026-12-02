@@ -913,21 +913,14 @@ fn settle_seeing(
   let mut seen = false;
   let mut last = Instant::now();
   loop {
-    jobs.start(app);
-    jobs.wait(app, Duration::from_millis(100));
+    // As the window does it.
+    let _ = jobs.pump(app);
+    std::thread::sleep(Duration::from_millis(20));
     let now = Instant::now();
     app.frame(WINDOW, (now - last).as_secs_f32());
     last = now;
     seen |= !words.is_empty() && shown(app).contains(words);
-    let checking = app
-      .settings_view
-      .as_ref()
-      .and_then(|v| v.edit.as_ref())
-      .is_some_and(|e| e.checking);
-    let busy = app.config.loading
-      || checking
-      || app.settings_view.as_ref().is_some_and(|v| v.pending > 0);
-    if !busy && app.glue.is_empty() {
+    if jobs.idle() && app.glue.is_empty() {
       break;
     }
     assert!(Instant::now() < deadline, "chook config did not finish");
@@ -974,6 +967,18 @@ fn ui_text(w: &gloomy_core::Widget, out: &mut String) {
       }
     }
     _ => {}
+  }
+}
+
+/// Whether a button of the tree reports `action`.
+fn has_button(w: &gloomy_core::Widget, action: &str) -> bool {
+  use gloomy_core::Widget;
+  match w {
+    Widget::Button { action: a, .. } => a == action,
+    Widget::Container { children, .. } => {
+      children.iter().any(|c| has_button(c, action))
+    }
+    _ => false,
   }
 }
 
@@ -1053,6 +1058,7 @@ fn providers_are_added_and_logged_in_from_the_settings() {
   // A new server: its address pasted without /v1, the key typed and
   // pasted with the Paste button.
   click_on(&mut app, "cfg-add", &mut clip);
+  click_on(&mut app, "cfg-add-own", &mut clip);
   type_into(&mut app, SET_NAME_ID, "mytest", &mut clip);
   type_into(&mut app, SET_URL_ID, "", &mut clip);
   clip.set_text(&server);
@@ -1099,6 +1105,7 @@ fn providers_are_added_and_logged_in_from_the_settings() {
   // A wrong key, then an address nothing answers at: said at the form,
   // nothing kept.
   click_on(&mut app, "cfg-add", &mut clip);
+  click_on(&mut app, "cfg-add-own", &mut clip);
   type_into(&mut app, SET_NAME_ID, "other", &mut clip);
   type_into(&mut app, SET_URL_ID, &format!("{server}/v1"), &mut clip);
   click_on(&mut app, "cfg-key", &mut clip);
@@ -1130,11 +1137,12 @@ fn providers_are_added_and_logged_in_from_the_settings() {
   assert!(!std::fs::read_to_string(&config).unwrap().contains("other"));
   press(&mut app, "escape", &mut clip);
 
-  // The Claude API (its address set in the file): a key for it, on its
-  // row up the list.
+  // The Claude API (its address set in the file): a new key for it,
+  // from its row.
   app.scroll(Vec2::new(500.0, 400.0), -5000.0);
   app.frame(WINDOW, 0.0);
-  click_on(&mut app, "cfg-login:anthropic", &mut clip);
+  click_on(&mut app, "cfg-edit:anthropic", &mut clip);
+  click_on(&mut app, "cfg-edit-key", &mut clip);
   for c in GOOD_KEY.chars() {
     app.input(&InputEvent::typed(c), &mut clip);
   }
@@ -1168,6 +1176,7 @@ fn providers_stay_and_are_changed_tried_and_removed_in_the_settings() {
   let (mut app, mut jobs) = settings_app(&chook, &home);
   let mut clip = MemoryClipboard::new();
   click_on(&mut app, "cfg-add", &mut clip);
+  click_on(&mut app, "cfg-add-own", &mut clip);
   type_into(&mut app, SET_NAME_ID, "gateway", &mut clip);
   type_into(&mut app, SET_URL_ID, &format!("{server}/v1/"), &mut clip);
   click_on(&mut app, "cfg-key", &mut clip);
@@ -1209,23 +1218,26 @@ fn providers_stay_and_are_changed_tried_and_removed_in_the_settings() {
       &format!("url = \"{moved}/v1\"")
     )
   );
-  // Its key tried from its row's form: the models to chat with.
-  click_on(&mut app, "cfg-edit:gateway", &mut clip);
-  click_on(&mut app, "cfg-edit-check", &mut clip);
+  // Its key tried from its row: its status, the models to chat with.
+  click_on(&mut app, "cfg-check:gateway", &mut clip);
   assert!(settle_seeing(&mut app, &mut jobs, note));
   let text = shown(&app);
-  assert!(text.contains("The key works — 12 models"), "{text}");
+  assert!(text.contains("works · 12 models"), "{text}");
+  click_on(&mut app, "cfg-edit:gateway", &mut clip);
+  let text = shown(&app);
   assert!(!text.contains("text-embedding-3"), "{text}");
   click_on(&mut app, "cfg-edit-model:model-00", &mut clip);
   click_on(&mut app, "cfg-edit-save", &mut clip);
   settle_jobs(&mut app, &mut jobs);
   let file = std::fs::read_to_string(&config).unwrap();
   assert!(file.contains("model = \"model-00\""), "{file}");
-  // Removed, after asking: the section, the default, the key file.
-  click_on(&mut app, "cfg-edit:gateway", &mut clip);
-  click_on(&mut app, "cfg-edit-remove", &mut clip);
-  click_on(&mut app, "cfg-edit-remove-yes", &mut clip);
+  // Removed, after asking: the section, the default, the key file,
+  // and its row.
+  click_on(&mut app, "cfg-remove:gateway", &mut clip);
+  click_on(&mut app, "cfg-remove-yes:gateway", &mut clip);
   settle_jobs(&mut app, &mut jobs);
+  assert!(!has_button(&app.ui, "cfg-edit:gateway"), "{}", shown(&app));
+  assert!(shown(&app).contains("gateway is removed from your config file"));
   let file = std::fs::read_to_string(&config).unwrap();
   assert!(!file.contains("gateway"), "{file}");
   assert!(file.starts_with("# Mine."), "{file}");
