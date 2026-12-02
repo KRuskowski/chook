@@ -678,7 +678,9 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
   );
   app.click("cfg-login-go");
   let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
-  assert!(form.error.unwrap().contains("already"), "work exists");
+  let e = form.error.unwrap();
+  assert!(e.contains("called work already"), "{e}");
+  assert!(e.contains("pencil on its row"), "{e}");
   app.input(&key(Key::Tab), &mut clip);
   assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_KEY_ID));
   // A new name, still without http(s).
@@ -710,6 +712,10 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
     ]
   );
   assert_eq!(stdin, None);
+  // Said where the form was; its model is asked for there.
+  let added = app.settings_view.as_ref().unwrap().added.clone().unwrap();
+  assert_eq!(added.headline(), "Added local (no key needed)");
+  assert!(all_text(&app).contains("has no default model yet"));
 }
 
 #[test]
@@ -1169,4 +1175,481 @@ fn the_search_finds_about() {
     Some(Section::About)
   );
   assert!(app.about.loading);
+}
+
+/// [`report`] with ten more providers without a key, as a config with
+/// every built-in one listed: the list is longer than the window.
+fn report_many(keyed: bool) -> Value {
+  let mut r = report(keyed);
+  let list = r["providers"].as_array_mut().unwrap();
+  for name in [
+    "anthropic",
+    "gemini",
+    "mistral",
+    "deepseek",
+    "groq",
+    "xai",
+    "openrouter",
+    "together",
+    "local",
+    "spare",
+  ] {
+    list.push(json!({"name": name, "url": "https://x.example/v1",
+      "protocol": "openai", "builtin": true, "model": "m",
+      "key": {"needed": true, "available": false, "kind": "none",
+              "source": "$K", "note": "not set"}}));
+  }
+  r
+}
+
+/// Whether the login card (or what it came to) has a button `action`.
+fn card_has(w: &Widget, action: &str) -> bool {
+  match w {
+    Widget::Container {
+      id: Some(id),
+      children,
+      ..
+    } if id == LOGIN_CARD_ID => children.iter().any(|c| has_action(c, action)),
+    Widget::Container { children, .. } => {
+      children.iter().any(|c| card_has(c, action))
+    }
+    _ => false,
+  }
+}
+
+/// Where the pointer reaches `action` in the window, if anywhere.
+fn spot(app: &App, action: &str) -> Option<Vec2> {
+  let mut y = 2.0;
+  while y < app.size.y {
+    let mut x = 2.0;
+    while x < app.size.x {
+      let p = Vec2::new(x, y);
+      if app.hit(p).as_deref() == Some(action) {
+        return Some(p);
+      }
+      x += 4.0;
+    }
+    y += 4.0;
+  }
+  None
+}
+
+/// The middle of the text field `id`, when the pointer reaches it there.
+fn field_spot(app: &App, id: &str) -> Option<Vec2> {
+  let b = absolute_bounds(&app.ui, &app.interaction, id)?;
+  let p = Vec2::new(b.x + b.width / 2.0, b.y + b.height / 2.0);
+  (app.hit(p).as_deref() == Some(id)).then_some(p)
+}
+
+/// A click of the mouse at `p`, and the frame after it.
+fn press_at(app: &mut App, p: Vec2, clip: &mut MemoryClipboard) {
+  app.pointer_move(p);
+  app.pointer_down(p, Modifiers::NONE, 1000, clip);
+  app.pointer_up(p);
+  app.frame(size(), 0.0);
+}
+
+/// A click on what `action` names, as a user would (it must be in view).
+fn press(app: &mut App, action: &str, clip: &mut MemoryClipboard) {
+  let p = spot(app, action).unwrap_or_else(|| {
+    panic!("{action} cannot be reached:\n{}", all_text(app))
+  });
+  press_at(app, p, clip);
+}
+
+/// A click into the text field `id` (it must be in view).
+fn click_field(app: &mut App, id: &str, clip: &mut MemoryClipboard) {
+  let p = field_spot(app, id)
+    .unwrap_or_else(|| panic!("{id} cannot be reached:\n{}", all_text(app)));
+  press_at(app, p, clip);
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(id));
+}
+
+/// What `chook config login --json` prints.
+fn login_answer(v: Value) -> Result<String, String> {
+  Ok(v.to_string())
+}
+
+/// Settings › Providers with `report`, read and laid out.
+fn providers_open(rig: &mut Rig, report: Value) -> App {
+  *rig.cli.report.lock().unwrap() = report;
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  app.settle();
+  app.frame(size(), 0.0);
+  app
+}
+
+#[test]
+fn the_add_form_opens_in_view_below_a_long_list_of_providers() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report_many(true));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-add", &mut clip);
+  // Every part of the form can be reached with the pointer, not only
+  // after scrolling.
+  for id in [SET_NAME_ID, SET_URL_ID, SET_LOGIN_MODEL_ID] {
+    assert!(field_spot(&app, id).is_some(), "{id}");
+  }
+  for action in ["cfg-key", "cfg-key-paste", "cfg-login-go"] {
+    assert!(spot(&app, action).is_some(), "{action}");
+  }
+  assert_eq!(app.interaction.focused_id.as_deref(), Some(SET_NAME_ID));
+  // The same for a provider's own login near the end of the list.
+  app.input(&key(Key::Escape), &mut clip);
+  app.frame(size(), 0.0);
+  app.scroll(Vec2::new(500.0, 400.0), 2000.0);
+  app.frame(size(), 0.0);
+  press(&mut app, "cfg-login:spare", &mut clip);
+  for action in ["cfg-key", "cfg-key-paste", "cfg-login-go"] {
+    assert!(spot(&app, action).is_some(), "{action}");
+  }
+}
+
+#[test]
+fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report(true));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-add", &mut clip);
+  click_field(&mut app, SET_NAME_ID, &mut clip);
+  typed(&mut app, "mytest", &mut clip);
+  click_field(&mut app, SET_URL_ID, &mut clip);
+  clip.set_text("http://127.0.0.1:9/v1");
+  app.input(&ctrl("v"), &mut clip);
+  // The key: typed, the Paste button, Shift+Insert.
+  press(&mut app, "cfg-key", &mut clip);
+  typed(&mut app, "sk-", &mut clip);
+  clip.set_text("  good-SECRET \n");
+  press(&mut app, "cfg-key-paste", &mut clip);
+  clip.set_text("-2");
+  app.input(
+    &InputEvent::key(
+      Key::Insert,
+      Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+      },
+    ),
+    &mut clip,
+  );
+  app.frame(size(), 0.0);
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  assert_eq!(
+    (form.provider.as_str(), form.url.as_str(), form.key.as_str()),
+    ("mytest", "http://127.0.0.1:9/v1", "sk-good-SECRET-2")
+  );
+  assert!(!all_text(&app).contains("SECRET"));
+  let models: Vec<String> = (0..12).map(|i| format!("model-{i:02}")).collect();
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(login_answer(json!({
+    "provider": "mytest", "ok": true, "checked": true,
+    "url": "http://127.0.0.1:9/v1", "models": models, "stored": "file"})));
+  let mut after = report(true);
+  after["providers"].as_array_mut().unwrap().push(json!({
+    "name": "mytest", "url": "http://127.0.0.1:9/v1", "protocol": "openai",
+    "configured": true,
+    "key": {"needed": true, "available": true, "kind": "stored-file",
+            "source": "stored (file)"}}));
+  *rig.cli.report.lock().unwrap() = after.clone();
+  press(&mut app, "cfg-login-go", &mut clip);
+  rig.run(&mut app);
+  let (args, stdin) = rig.cli.changes().last().cloned().unwrap();
+  // `work` is the default already: not asked for.
+  assert_eq!(
+    args,
+    [
+      "config",
+      "login",
+      "mytest",
+      "--url",
+      "http://127.0.0.1:9/v1",
+      "--json"
+    ]
+  );
+  assert_eq!(stdin.as_deref(), Some("sk-good-SECRET-2"));
+  // Said where the form was, with the list read again.
+  let text = all_text(&app);
+  assert!(text.contains("Added mytest — 12 models"), "{text}");
+  assert!(text.contains("has no default model yet"), "{text}");
+  assert!(spot(&app, "cfg-added-done").is_some());
+  assert!(app.settings_view.as_ref().unwrap().login.is_none());
+  // No default before it has a model: sessions would not start.
+  assert!(!card_has(&app.ui, "cfg-default:mytest"));
+  // Its model from the list it gave, narrowed by typing.
+  assert!(spot(&app, "cfg-added-model:model-00").is_some());
+  assert!(text.contains("more; type to narrow the list"), "{text}");
+  click_field(&mut app, SET_ADDED_MODEL_ID, &mut clip);
+  typed(&mut app, "03", &mut clip);
+  app.frame(size(), 0.0);
+  assert!(spot(&app, "cfg-added-model:model-00").is_none());
+  after["providers"][2]["model"] = json!("model-03");
+  *rig.cli.report.lock().unwrap() = after.clone();
+  press(&mut app, "cfg-added-model:model-03", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(
+    args,
+    ["config", "set", "providers.mytest.model", "model-03"]
+  );
+  // Now it can be the default, right here.
+  assert!(card_has(&app.ui, "cfg-default:mytest"));
+  after["providers"][1]["default"] = json!(false);
+  after["providers"][2]["default"] = json!(true);
+  *rig.cli.report.lock().unwrap() = after;
+  press(&mut app, "cfg-default:mytest", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args, ["config", "set", "default", "mytest"]);
+  assert!(all_text(&app).contains("New sessions use "));
+  press(&mut app, "cfg-added-done", &mut clip);
+  assert!(app.settings_view.as_ref().unwrap().added.is_none());
+}
+
+#[test]
+fn a_rejected_key_and_an_unreachable_address_are_said_at_the_form() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report_many(false));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-add", &mut clip);
+  typed(&mut app, "mytest", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "http://127.0.0.1:9/v1", &mut clip);
+  let cases = [
+    (
+      json!({"kind": "rejected", "detail": "HTTP 401: Invalid API key"}),
+      "Key rejected (HTTP 401: Invalid API key). Check the key",
+    ),
+    (
+      json!({"kind": "unreachable",
+             "detail": "error sending request: Connection refused"}),
+      "Address unreachable (error sending request: Connection refused)",
+    ),
+    (
+      json!({"kind": "unexpected", "detail": "HTTP 502: Bad Gateway"}),
+      "unexpected answer (HTTP 502: Bad Gateway)",
+    ),
+  ];
+  for (problem, said) in cases {
+    rig
+      .cli
+      .answers
+      .lock()
+      .unwrap()
+      .push_back(login_answer(json!({
+      "provider": "mytest", "ok": false, "problem": problem})));
+    press(&mut app, "cfg-key", &mut clip);
+    typed(&mut app, "sk-x", &mut clip);
+    press(&mut app, "cfg-login-go", &mut clip);
+    rig.run(&mut app);
+    let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+    assert!(!form.busy && form.key.is_empty());
+    // Next to the form, in view.
+    let text = all_text(&app);
+    assert!(text.contains(said), "{text}");
+    assert!(spot(&app, "cfg-login-go").is_some());
+  }
+  // A chook that fails in words: the words.
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(Err("no key on stdin".into()));
+  press(&mut app, "cfg-key", &mut clip);
+  typed(&mut app, "sk-x", &mut clip);
+  press(&mut app, "cfg-login-go", &mut clip);
+  rig.run(&mut app);
+  assert!(all_text(&app).contains("no key on stdin"));
+}
+
+#[test]
+fn the_claude_api_is_not_added_as_an_openai_compatible_server() {
+  let ant = "pass show claude";
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report_with_claude(ant));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-add", &mut clip);
+  typed(&mut app, "claude", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "https://api.anthropic.com/v1", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "sk-ant-x", &mut clip);
+  press(&mut app, "cfg-login-go", &mut clip);
+  let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
+  let e = form.error.unwrap();
+  assert!(e.contains("log in on the row of anthropic"), "{e}");
+  assert!(rig.cli.changes().is_empty());
+}
+
+#[test]
+fn a_provider_is_changed_tried_and_removed_from_its_row() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report(true));
+  let mut clip = MemoryClipboard::new();
+  // A built-in one: its model and key only.
+  press(&mut app, "cfg-edit:openai", &mut clip);
+  assert!(field_spot(&app, SET_EDIT_MODEL_ID).is_some());
+  assert!(field_spot(&app, SET_EDIT_URL_ID).is_none());
+  assert!(spot(&app, "cfg-edit-remove").is_none());
+  press(&mut app, "cfg-edit-cancel", &mut clip);
+  // One of the file's own: address and model, one setting each.
+  press(&mut app, "cfg-edit:work", &mut clip);
+  click_field(&mut app, SET_EDIT_URL_ID, &mut clip);
+  app.input(&ctrl("a"), &mut clip);
+  typed(&mut app, "https://llm.example.org/v1", &mut clip);
+  click_field(&mut app, SET_EDIT_MODEL_ID, &mut clip);
+  app.input(&ctrl("a"), &mut clip);
+  typed(&mut app, "bigger", &mut clip);
+  press(&mut app, "cfg-edit-save", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(
+    args,
+    [
+      "config",
+      "set",
+      "providers.work.url",
+      "https://llm.example.org/v1",
+      "providers.work.model",
+      "bigger"
+    ]
+  );
+  assert!(app.settings_view.as_ref().unwrap().edit.is_none());
+  // Only what changed is written; an emptied model is unset.
+  press(&mut app, "cfg-edit:work", &mut clip);
+  click_field(&mut app, SET_EDIT_MODEL_ID, &mut clip);
+  app.input(&ctrl("a"), &mut clip);
+  app.input(&key(Key::Backspace), &mut clip);
+  press(&mut app, "cfg-edit-save", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args, ["config", "unset", "providers.work.model"]);
+  // Its key tried: the models it listed, those for embeddings left out;
+  // the note while the server takes its time.
+  press(&mut app, "cfg-edit:work", &mut clip);
+  press(&mut app, "cfg-edit-check", &mut clip);
+  app.frame(size(), 3.0);
+  assert!(!all_text(&app).contains("Still waiting"));
+  app.frame(size(), 3.0);
+  assert!(all_text(&app).contains("Still waiting for the server (6 s)"));
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(login_answer(json!({
+    "provider": "work", "ok": true, "checked": true,
+    "models": ["big", "bigger", "text-embedding-3"]})));
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args, ["config", "check", "work", "--json"]);
+  let text = all_text(&app);
+  assert!(text.contains("The key works — 2 models"), "{text}");
+  assert!(spot(&app, "cfg-edit-model:bigger").is_some());
+  assert!(!has_action(&app.ui, "cfg-edit-model:text-embedding-3"));
+  press(&mut app, "cfg-edit-model:bigger", &mut clip);
+  assert_eq!(
+    app
+      .settings_view
+      .as_ref()
+      .unwrap()
+      .edit
+      .as_ref()
+      .unwrap()
+      .model,
+    "bigger"
+  );
+  // A key that no longer works.
+  press(&mut app, "cfg-edit-check", &mut clip);
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(login_answer(json!({
+    "provider": "work", "ok": false,
+    "problem": {"kind": "rejected", "detail": "HTTP 401: key expired"}})));
+  rig.run(&mut app);
+  assert!(all_text(&app).contains("Key rejected (HTTP 401: key expired)"));
+  // Removed, after asking.
+  press(&mut app, "cfg-edit-remove", &mut clip);
+  assert!(all_text(&app).contains("delete the key chook keeps"));
+  press(&mut app, "cfg-edit-remove-yes", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args, ["config", "remove", "work"]);
+  assert!(app.settings_view.as_ref().unwrap().edit.is_none());
+}
+
+#[test]
+fn a_long_key_check_says_that_it_still_waits() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report(true));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-login:openai", &mut clip);
+  typed(&mut app, "sk-x", &mut clip);
+  press(&mut app, "cfg-login-go", &mut clip);
+  // The glue has not answered yet: the window's frames go on.
+  assert!(app.frame(size(), 2.0));
+  assert!(!all_text(&app).contains("Still waiting"));
+  app.frame(size(), 4.0);
+  let text = all_text(&app);
+  assert!(
+    text.contains("Still waiting for the server (6 s)"),
+    "{text}"
+  );
+  assert!(spot(&app, "cfg-login-go").is_some());
+}
+
+#[test]
+fn a_pasted_key_loses_what_came_with_it() {
+  assert_eq!(clean_key("  sk-abc \n"), "sk-abc");
+  assert_eq!(clean_key("Bearer sk-abc"), "sk-abc");
+  assert_eq!(clean_key("\"sk-abc\""), "sk-abc");
+  assert_eq!(clean_key("'Bearer sk-abc'"), "sk-abc");
+  assert_eq!(clean_key("sk-\"abc"), "sk-\"abc");
+  // As sent to chook.
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report(true));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-login:openai", &mut clip);
+  clip.set_text("\"sk-quoted\"\n");
+  press(&mut app, "cfg-key-paste", &mut clip);
+  press(&mut app, "cfg-login-go", &mut clip);
+  rig.run(&mut app);
+  let (_, stdin) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(stdin.as_deref(), Some("sk-quoted"));
+}
+
+#[test]
+fn a_server_without_a_model_list_keeps_the_key_untried_and_says_so() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report(true));
+  let mut clip = MemoryClipboard::new();
+  press(&mut app, "cfg-add", &mut clip);
+  typed(&mut app, "nolist", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "http://127.0.0.1:9/v1", &mut clip);
+  app.input(&key(Key::Tab), &mut clip);
+  typed(&mut app, "sk-x", &mut clip);
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(login_answer(json!({
+    "provider": "nolist", "ok": true, "checked": false, "stored": "file"})));
+  press(&mut app, "cfg-login-go", &mut clip);
+  rig.run(&mut app);
+  let text = all_text(&app);
+  assert!(
+    text.contains("Added nolist — the key is kept untried: nolist lists no"),
+    "{text}"
+  );
 }

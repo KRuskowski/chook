@@ -80,10 +80,12 @@ pub use memory::MemDrag;
 pub use open::FolderPurpose;
 pub use sessions::TabInfo;
 pub use settings::{
-  ConfigJob, ConfigState, Control, LoginForm, ROWS, Row, SET_KEY_ID,
-  SET_LOGIN_MODEL_ID, SET_MODEL_ID, SET_NAME_ID, SET_NETCMD_ID, SET_SEARCH_ID,
-  SET_URL_ID, Section, SettingsView, choices as settings_choices, list_text,
-  parse_list, signs_in_with_ant,
+  Added, ConfigJob, ConfigState, Control, EditForm, LOGIN_CARD_ID, LoginForm,
+  ROWS, Row, SET_ADDED_MODEL_ID, SET_EDIT_MODEL_ID, SET_EDIT_URL_ID,
+  SET_KEY_ID, SET_LOGIN_MODEL_ID, SET_MODEL_ID, SET_NAME_ID, SET_NETCMD_ID,
+  SET_SEARCH_ID, SET_URL_ID, STILL_WAITING, Section, SettingsView, chat_models,
+  choices as settings_choices, clean_key, list_text, login_problem, parse_list,
+  signs_in_with_ant, still_waiting,
 };
 
 /// Which screen is up.
@@ -706,6 +708,8 @@ impl App {
       moving |= gloomy_core::tick(o, dt);
     }
     moving |= self.memory_frame();
+    // A key's check under way: its note counts the seconds.
+    moving |= self.settings_tick(dt);
     self.poll_workspaces();
     self.rebuild();
     moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
@@ -897,6 +901,7 @@ impl App {
       self.settings_tooltips();
     }
     self.build_ui();
+    self.reveal_login();
     // The splash fits itself into the conversation's area, which only
     // the layout knows: when that changed, once more with the new size
     // (the area does not depend on what it holds).
@@ -2585,7 +2590,8 @@ impl App {
           OPEN_FILE_ID => self.open_file_input = text,
           view::sandbox::SANDBOX_CMD_ID => self.model.sandbox_typed(text),
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
-          | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
+          | SET_LOGIN_MODEL_ID | SET_NETCMD_ID | SET_ADDED_MODEL_ID
+          | SET_EDIT_URL_ID | SET_EDIT_MODEL_ID => {
             self.settings_text(&id, text, false)
           }
           PROJECT_NAME_ID => self.project_name = text,
@@ -2635,7 +2641,8 @@ impl App {
             self.editor_bar_text(&id, text, true, false)
           }
           SET_SEARCH_ID | SET_MODEL_ID | SET_NAME_ID | SET_URL_ID
-          | SET_LOGIN_MODEL_ID | SET_NETCMD_ID => {
+          | SET_LOGIN_MODEL_ID | SET_NETCMD_ID | SET_ADDED_MODEL_ID
+          | SET_EDIT_URL_ID | SET_EDIT_MODEL_ID => {
             self.settings_text(&id, text, true)
           }
           _ => {}
@@ -3566,6 +3573,10 @@ impl App {
       );
       if action == "about-copy" {
         self.copy_about(clip);
+        return;
+      }
+      if action == "cfg-key-paste" {
+        self.paste_key(clip);
         return;
       }
       if self.click(&action) {

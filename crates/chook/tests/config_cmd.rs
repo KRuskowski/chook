@@ -9,27 +9,40 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
+use chook_protocol::LoginReport;
+
 const GOOD: &str = "sk-config-good";
 const BAD: &str = "sk-config-wrong";
 
-/// Answers `GET /v1/models`: two models for [`GOOD`], 401 otherwise.
+/// Answers `GET /v1/models`: two models for [`GOOD`] (as a bearer token
+/// or, as the Claude API takes it, in `x-api-key`), 401 otherwise; 404
+/// for every other path.
 fn mock() -> String {
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   let url = format!("http://{}/v1", listener.local_addr().unwrap());
   std::thread::spawn(move || {
     for mut stream in listener.incoming().flatten() {
       let mut reader = BufReader::new(stream.try_clone().unwrap());
+      let mut first = String::new();
+      let _ = reader.read_line(&mut first);
       let mut auth = String::new();
       loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
           break;
         }
-        if line.to_lowercase().starts_with("authorization:") {
+        let lower = line.to_lowercase();
+        if lower.starts_with("authorization:")
+          || lower.starts_with("x-api-key:")
+        {
           auth = line.trim().to_string();
         }
       }
-      let (status, body) = if auth.ends_with(&format!("Bearer {GOOD}")) {
+      let (status, body) = if !first.starts_with("GET /v1/models") {
+        ("404 Not Found", "not found")
+      } else if auth.ends_with(&format!("Bearer {GOOD}"))
+        || auth.ends_with(&format!(": {GOOD}"))
+      {
         ("200 OK", r#"{"data":[{"id":"mock-a"},{"id":"mock-b"}]}"#)
       } else {
         (
@@ -243,4 +256,120 @@ fn a_piped_key_is_tried_and_kept_only_when_it_works() {
     serde_json::from_slice(&o.stdout).unwrap();
   let work = r.providers.iter().find(|p| p.name == "work").unwrap();
   assert!(!work.key.available, "{work:?}");
+}
+
+/// `config login --json`, as the desktop app runs it.
+fn login_json(home: &Home, args: &[&str], key: &str) -> LoginReport {
+  let mut all = vec!["config", "login"];
+  all.extend(args);
+  all.push("--json");
+  let o = home.run(&all, Some(&format!("{key}\n")));
+  assert!(o.status.success(), "{}", out(&o));
+  assert!(!out(&o).contains(GOOD), "{}", out(&o));
+  serde_json::from_slice(&o.stdout).expect("a login report")
+}
+
+#[test]
+fn a_login_reports_what_happened_as_json() {
+  let url = mock();
+  let root = url.trim_end_matches("/v1").to_string();
+  let home = Home::new(FILE);
+  // A wrong key: rejected, with the server's words; nothing kept.
+  let r = login_json(&home, &["work", "--url", &url], BAD);
+  assert!(!r.ok, "{r:?}");
+  let p = r.problem.unwrap();
+  assert_eq!(p.kind, "rejected");
+  assert!(p.detail.contains("HTTP 401: Invalid API key"), "{p:?}");
+  assert!(!home.text().contains("[providers.work]"));
+  // Nothing answers: unreachable.
+  let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+  let gone = format!("http://{}/v1", closed.local_addr().unwrap());
+  drop(closed);
+  let r = login_json(&home, &["work", "--url", &gone], GOOD);
+  assert_eq!(r.problem.unwrap().kind, "unreachable");
+  assert!(!home.text().contains("[providers.work]"));
+  // The address without /v1: chook finds the models there and keeps
+  // that address; the key is tried, the models are reported.
+  let r = login_json(&home, &["work", "--url", &root], GOOD);
+  assert!(r.ok && r.checked, "{r:?}");
+  assert_eq!(r.url.as_deref(), Some(url.as_str()));
+  assert_eq!(r.models, ["mock-a", "mock-b"]);
+  assert_eq!(r.stored.as_deref(), Some("file"));
+  assert_eq!((r.model, r.default), (None, false));
+  assert!(home.text().contains(&format!("url = \"{url}\"")));
+  // A name chook cannot keep a key for: refused.
+  let r = login_json(&home, &["bad name", "--url", &url], GOOD);
+  assert_eq!(r.problem.unwrap().kind, "refused");
+}
+
+#[test]
+fn a_claude_key_is_tried_with_its_own_header() {
+  let url = mock();
+  let root = url.trim_end_matches("/v1").to_string();
+  let file = format!("{FILE}\n[providers.anthropic]\nurl = \"{root}\"\n");
+  let home = Home::new(&file);
+  let r = login_json(&home, &["anthropic", "--default"], BAD);
+  assert_eq!(r.problem.unwrap().kind, "rejected");
+  let r = login_json(&home, &["anthropic", "--default"], GOOD);
+  assert!(r.ok && r.checked && r.default, "{r:?}");
+  assert_eq!(r.models, ["mock-a", "mock-b"]);
+  // Its address stays as written.
+  assert_eq!(r.url.as_deref(), Some(root.as_str()));
+  assert!(home.dir.path().join("keys").join("anthropic").exists());
+}
+
+#[test]
+fn a_provider_is_checked_changed_and_removed() {
+  let url = mock();
+  let home = Home::new(FILE);
+  // A request's path pasted with the address: the base address is kept.
+  let pasted = format!("{url}/chat/completions");
+  let r = login_json(&home, &["work", "--url", &pasted, "--default"], GOOD);
+  assert!(r.ok && r.checked, "{r:?}");
+  assert!(home.text().contains(&format!("url = \"{url}\"")));
+  // Its key tried, wherever it comes from.
+  let o = home.run(&["config", "check", "work", "--json"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  let r: LoginReport = serde_json::from_slice(&o.stdout).unwrap();
+  assert!(r.ok && r.checked, "{r:?}");
+  assert_eq!(r.models, ["mock-a", "mock-b"]);
+  assert!(!out(&o).contains(GOOD));
+  // A key that no longer works.
+  let key_file = home.dir.path().join("keys").join("work");
+  std::fs::write(&key_file, BAD).unwrap();
+  let o = home.run(&["config", "check", "work", "--json"], None);
+  let r: LoginReport = serde_json::from_slice(&o.stdout).unwrap();
+  assert_eq!(r.problem.unwrap().kind, "rejected");
+  let o = home.run(&["config", "check", "nobody", "--json"], None);
+  let r: LoginReport = serde_json::from_slice(&o.stdout).unwrap();
+  assert_eq!(r.problem.unwrap().kind, "refused");
+  // Its address changed: only that line.
+  let before = home.text();
+  let o = home.run(
+    &[
+      "config",
+      "set",
+      "providers.work.url",
+      "https://llm.example.org/v1/",
+    ],
+    None,
+  );
+  assert!(o.status.success(), "{}", out(&o));
+  assert_eq!(
+    home.text(),
+    before.replace(&url, "https://llm.example.org/v1")
+  );
+  // Removed: its section, the default naming it, its stored key; the
+  // rest of the file as it was.
+  let o = home.run(&["config", "remove", "work"], None);
+  assert!(o.status.success(), "{}", out(&o));
+  let text = home.text();
+  assert!(!text.contains("work"), "{text}");
+  assert!(
+    text.contains("# Remember things.\nenabled = true"),
+    "{text}"
+  );
+  assert!(!key_file.exists());
+  let o = home.run(&["config", "remove", "nobody"], None);
+  assert!(!o.status.success());
 }

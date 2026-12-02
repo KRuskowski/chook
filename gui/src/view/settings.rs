@@ -5,8 +5,10 @@
 
 use super::*;
 use crate::app::{
-  Control, LoginForm, Row, SET_KEY_ID, SET_LOGIN_MODEL_ID, SET_MODEL_ID,
-  SET_NAME_ID, SET_NETCMD_ID, SET_SEARCH_ID, SET_URL_ID, Section,
+  Added, Control, EditForm, LOGIN_CARD_ID, LoginForm, Row, SET_ADDED_MODEL_ID,
+  SET_EDIT_MODEL_ID, SET_EDIT_URL_ID, SET_KEY_ID, SET_LOGIN_MODEL_ID,
+  SET_MODEL_ID, SET_NAME_ID, SET_NETCMD_ID, SET_SEARCH_ID, SET_URL_ID,
+  STILL_WAITING, Section, chat_models, still_waiting,
 };
 use chook_protocol::ProviderReport;
 
@@ -624,6 +626,11 @@ fn provider_row(app: &App, p: &ProviderReport, width: f32) -> Widget {
     ui::ease_hover(&mut b, app.hover(&action));
     buttons.push(b);
   }
+  let edit = format!("cfg-edit:{}", p.name);
+  let mut b =
+    small_button(&ui::with_icon(Icon::Pencil, ""), &edit, Look::Flat, theme);
+  ui::ease_hover(&mut b, app.hover(&edit));
+  buttons.push(b);
   if p.key.available && matches!(p.key.kind.as_str(), "keyring" | "stored-file")
   {
     let action = format!("cfg-logout:{}", p.name);
@@ -651,6 +658,16 @@ fn provider_row(app: &App, p: &ProviderReport, width: f32) -> Widget {
     *w = Some(width);
   }
   row
+}
+
+/// The masked key field with its Paste button.
+fn key_row(app: &App, form: &LoginForm, width: f32) -> Widget {
+  let theme = &app.theme;
+  let text = "Paste";
+  let mut paste = small_button(text, "cfg-key-paste", Look::Normal, theme);
+  ui::ease_hover(&mut paste, app.hover("cfg-key-paste"));
+  let room = width - ui::button_width(text) - 2.0;
+  ui::row(8.0, 34.0, vec![key_field(app, form, room), paste])
 }
 
 /// The masked key field: dots for what was typed, never the key.
@@ -738,7 +755,7 @@ fn login_card(app: &App, form: &LoginForm, width: f32) -> Widget {
       field(SET_URL_ID, &form.url, "https://llm.example.com/v1", theme),
     ));
   }
-  lines.push(labelled("API key", key_field(app, form, inner - 110.0)));
+  lines.push(labelled("API key", key_row(app, form, inner - 110.0)));
   let needs_model = form.new
     || app
       .config
@@ -770,13 +787,11 @@ fn login_card(app: &App, form: &LoginForm, width: f32) -> Widget {
     note,
     small_md(theme, c.text_secondary, 12.0),
   ));
+  if form.busy && form.waited >= STILL_WAITING {
+    lines.push(waiting_note(app, form.waited));
+  }
   if let Some(e) = &form.error {
-    lines.push(
-      Rich::new()
-        .icon(Icon::TriangleAlert, c.error)
-        .add(e, c.error)
-        .label(12.5),
-    );
+    lines.push(problem(app, e));
   }
   let default_look = if form.default {
     Look::Selected
@@ -813,12 +828,367 @@ fn login_card(app: &App, form: &LoginForm, width: f32) -> Widget {
       go,
     ],
   ));
-  card(
+  let mut w = card(
     BoxStyle::fill(c.surface)
       .with_radius(10.0)
       .with_border(mix(c.border, c.primary, 0.35), 1.0),
     lines,
+  );
+  ui::set_id(&mut w, LOGIN_CARD_ID);
+  w
+}
+
+/// Plain text as Markdown, so that it wraps and shows as typed.
+fn md_plain(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for ch in text.chars() {
+    if "\\`*_[]<>#|~".contains(ch) {
+      out.push('\\');
+    }
+    out.push(ch);
+  }
+  out
+}
+
+/// Why something was refused: an icon and the words, wrapped.
+fn problem(app: &App, text: &str) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let mut words =
+    ui::markdown(None, &md_plain(text), small_md(theme, c.error, 12.5));
+  ui::set_flex(&mut words, 1.0);
+  ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 6.0,
+      align_items: Align::Start,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![ui::icon(Icon::TriangleAlert, 14.0, c.error), words],
   )
+}
+
+/// The note under a key's check that takes long.
+fn waiting_note(app: &App, waited: f32) -> Widget {
+  let c = &app.theme.colors;
+  let mut words = ui::markdown(
+    None,
+    &md_plain(&still_waiting(waited)),
+    small_md(&app.theme, c.text_secondary, 12.5),
+  );
+  ui::set_flex(&mut words, 1.0);
+  ui::container(
+    Layout {
+      direction: Direction::Row,
+      spacing: 6.0,
+      align_items: Align::Start,
+      ..Layout::default()
+    },
+    0.0,
+    BoxStyle::default(),
+    vec![ui::icon(Icon::Hourglass, 14.0, c.text_secondary), words],
+  )
+}
+
+/// Models as buttons that pick one (`action:MODEL`), as many as fit in
+/// `width`, and how many more there are.
+fn model_chips(
+  app: &App,
+  models: &[&str],
+  action: &str,
+  width: f32,
+) -> Vec<Widget> {
+  let theme = &app.theme;
+  let mut chips = Vec::new();
+  let mut used = 0.0;
+  for m in models.iter().take(MODEL_CHOICES) {
+    let text = ui::fit(m, FontFace::Sans, 12.5, 220.0);
+    let w = ui::button_width(&text) - 6.0;
+    if used + w > width - 40.0 && !chips.is_empty() {
+      break;
+    }
+    used += w + 6.0;
+    let action = format!("{action}:{m}");
+    let mut b = ui::button_sized(&text, &action, Look::Flat, theme, w, 28.0);
+    ui::ease_hover(&mut b, app.hover(&action));
+    chips.push(b);
+  }
+  let shown = chips.len();
+  let mut out = Vec::new();
+  if shown > 0 {
+    out.push(ui::row(6.0, 30.0, chips));
+  }
+  if models.len() > shown {
+    out.push(ui::label(
+      &format!("and {} more; type to narrow the list", models.len() - shown),
+      12.0,
+      theme.colors.text_disabled,
+    ));
+  }
+  out
+}
+
+/// The form that changes a provider, under its row: its address (one
+/// of the config file's own), its model, its key tried or replaced, and
+/// removing it.
+fn edit_card(app: &App, e: &EditForm, width: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let p = app
+    .config
+    .report
+    .as_ref()
+    .and_then(|r| r.providers.iter().find(|p| p.name == e.provider));
+  let mut lines = vec![
+    Rich::new()
+      .icon(Icon::Pencil, pal().khaki)
+      .bold(&format!("Change {}", e.provider), c.text)
+      .label(14.0),
+  ];
+  let labelled = |name: &str, w: Widget| -> Widget {
+    ui::row(
+      10.0,
+      34.0,
+      vec![sized(ui::label(name, 12.5, c.text_secondary), 84.0), w],
+    )
+  };
+  if e.own {
+    lines.push(labelled(
+      "Address",
+      field(SET_EDIT_URL_ID, &e.url, "https://llm.example.com/v1", theme),
+    ));
+  } else {
+    let url = ui::fit(&e.url, FontFace::Sans, 12.5, width - 200.0);
+    lines.push(labelled(
+      "Address",
+      Rich::new()
+        .add(&url, c.text)
+        .add("  built in", c.text_disabled)
+        .label(12.5),
+    ));
+  }
+  lines.push(labelled(
+    "Model",
+    field(SET_EDIT_MODEL_ID, &e.model, "its default model", theme),
+  ));
+  if !e.models.is_empty() {
+    // The list narrows once something else than its model is typed.
+    let saved = p.and_then(|p| p.model.as_deref()).unwrap_or("");
+    let typed = if e.model.trim() == saved {
+      ""
+    } else {
+      e.model.trim()
+    };
+    let models: Vec<&str> = chat_models(&e.models, typed)
+      .into_iter()
+      .filter(|m| *m != e.model.trim())
+      .collect();
+    lines.extend(model_chips(app, &models, "cfg-edit-model", width));
+  }
+  let (words, color) = match p {
+    Some(p) => key_words(p, theme),
+    None => ("no key yet".to_string(), c.text_disabled),
+  };
+  let needed = p.is_none_or(|p| p.key.needed);
+  let mut key_line = vec![
+    sized(ui::label("Key", 12.5, c.text_secondary), 84.0),
+    ui::label(&ui::fit(&words, FontFace::Sans, 12.5, 220.0), 12.5, color),
+    ui::spacer(),
+  ];
+  if needed {
+    key_line.push(ui::icon_button(
+      Icon::Lock,
+      "New key…",
+      "cfg-edit-key",
+      Look::Flat,
+      theme,
+    ));
+  }
+  let check = if e.checking {
+    ui::with_icon(Sign::Spinner, "Trying the key…")
+  } else {
+    ui::with_icon(Icon::RefreshCw, "Check")
+  };
+  let mut check = ui::button(&check, "cfg-edit-check", Look::Normal, theme);
+  if let Widget::Button { disabled, .. } = &mut check {
+    *disabled = e.checking;
+  }
+  key_line.push(check);
+  lines.push(ui::row(10.0, 34.0, key_line));
+  if e.checking && e.waited >= STILL_WAITING {
+    lines.push(waiting_note(app, e.waited));
+  }
+  match &e.checked {
+    Some(Ok(said)) => lines.push(
+      Rich::new()
+        .icon(Icon::CircleCheck, c.success)
+        .add(said, c.text)
+        .label(12.5),
+    ),
+    Some(Err(why)) => lines.push(problem(app, why)),
+    None => {}
+  }
+  let refused = app
+    .settings_view
+    .as_ref()
+    .and_then(|v| v.errors.get("edit"));
+  if let Some(why) = refused {
+    lines.push(problem(app, why));
+  }
+  if e.confirm_remove {
+    lines.push(ui::markdown(
+      None,
+      &format!(
+        "Remove **{}** from your config file and delete the key chook keeps \
+         for it? Keys from elsewhere (a variable, a key file) stay.",
+        md_plain(&e.provider)
+      ),
+      small_md(theme, c.text, 12.5),
+    ));
+    lines.push(ui::row(
+      8.0,
+      34.0,
+      vec![
+        ui::spacer(),
+        ui::button("Keep it", "cfg-edit-remove", Look::Flat, theme),
+        ui::icon_button(
+          Icon::Trash2,
+          "Remove",
+          "cfg-edit-remove-yes",
+          Look::Danger,
+          theme,
+        ),
+      ],
+    ));
+  } else {
+    let mut row = Vec::new();
+    if e.own {
+      row.push(ui::icon_button(
+        Icon::Trash2,
+        "Remove…",
+        "cfg-edit-remove",
+        Look::Flat,
+        theme,
+      ));
+    }
+    row.push(ui::spacer());
+    row.push(ui::button("Cancel", "cfg-edit-cancel", Look::Flat, theme));
+    row.push(ui::icon_button(
+      Icon::Check,
+      "Save",
+      "cfg-edit-save",
+      Look::Primary,
+      theme,
+    ));
+    lines.push(ui::row(8.0, 34.0, row));
+  }
+  let mut w = card(
+    BoxStyle::fill(c.surface)
+      .with_radius(10.0)
+      .with_border(mix(c.border, c.primary, 0.35), 1.0),
+    lines,
+  );
+  ui::set_id(&mut w, LOGIN_CARD_ID);
+  w
+}
+
+/// How many models the card offers to choose from at once.
+const MODEL_CHOICES: usize = 8;
+
+/// What a login or a new provider came to, where its form was: the
+/// models the provider lists, its model to choose when it has none,
+/// Make default, Done.
+fn added_card(app: &App, added: &Added, width: f32) -> Widget {
+  let theme = &app.theme;
+  let c = &theme.colors;
+  let p = app
+    .config
+    .report
+    .as_ref()
+    .and_then(|r| r.providers.iter().find(|p| p.name == added.provider));
+  let model = p.and_then(|p| p.model.clone());
+  let is_default = p.is_some_and(|p| p.default);
+  let mut lines = vec![
+    Rich::new()
+      .icon(Icon::CircleCheck, c.success)
+      .bold(&added.headline(), c.text)
+      .label(14.0),
+  ];
+  match &model {
+    Some(m) => lines.push(
+      Rich::new()
+        .add("Model  ", c.text_secondary)
+        .bold(m, c.text)
+        .label(12.5),
+    ),
+    None => {
+      lines.push(ui::markdown(
+        None,
+        &format!(
+          "{} has no default model yet, and a session needs one. Choose \
+           it here:",
+          md_plain(&added.provider)
+        ),
+        small_md(theme, c.text_secondary, 12.5),
+      ));
+      let hint = if added.models.is_empty() {
+        "the model's name"
+      } else {
+        "type to narrow the list, or a model's name"
+      };
+      lines.push(ui::row(
+        8.0,
+        34.0,
+        vec![
+          field(SET_ADDED_MODEL_ID, &added.filter, hint, theme),
+          ui::button("Use it", "cfg-added-save", Look::Normal, theme),
+        ],
+      ));
+      let matching = added.matching();
+      lines.extend(model_chips(app, &matching, "cfg-added-model", width));
+    }
+  }
+  if let Some(e) = app
+    .settings_view
+    .as_ref()
+    .and_then(|v| v.errors.get("added"))
+  {
+    lines.push(problem(app, e));
+  }
+  let mut buttons = Vec::new();
+  if is_default {
+    buttons.push(
+      Rich::new()
+        .icon(Icon::CircleCheck, c.success)
+        .add("New sessions use ", c.text_secondary)
+        .bold(&added.provider, c.text)
+        .label(12.5),
+    );
+  } else if model.is_some() {
+    let action = format!("cfg-default:{}", added.provider);
+    let mut b = ui::icon_button(
+      Icon::CircleCheck,
+      "Make default",
+      &action,
+      Look::Normal,
+      theme,
+    );
+    ui::ease_hover(&mut b, app.hover(&action));
+    buttons.push(b);
+  }
+  buttons.push(ui::spacer());
+  buttons.push(ui::button("Done", "cfg-added-done", Look::Flat, theme));
+  lines.push(ui::row(8.0, 34.0, buttons));
+  let mut w = card(
+    BoxStyle::fill(c.surface)
+      .with_radius(10.0)
+      .with_border(mix(c.border, c.success, 0.45), 1.0),
+    lines,
+  );
+  ui::set_id(&mut w, LOGIN_CARD_ID);
+  w
 }
 
 /// The providers' part of the view.
@@ -840,7 +1210,19 @@ fn providers(app: &App, width: f32) -> Vec<Widget> {
         why.trim_end_matches('.')
       ),
       width,
-      Vec::new(),
+      // Also here: with many providers the one below the list is out
+      // of view.
+      vec![ui::row(
+        8.0,
+        34.0,
+        vec![ui::icon_button(
+          Icon::Plus,
+          "Add a provider…",
+          "cfg-add",
+          Look::Normal,
+          theme,
+        )],
+      )],
     ));
   } else if let Some(sel) = &report.selected {
     out.push(
@@ -853,6 +1235,7 @@ fn providers(app: &App, width: f32) -> Vec<Widget> {
     );
   }
   let form = app.settings_view.as_ref().and_then(|v| v.login.as_ref());
+  let added = app.settings_view.as_ref().and_then(|v| v.added.as_ref());
   let mut rows = Vec::new();
   for p in ordered(app) {
     rows.push(provider_row(app, p, width - 24.0));
@@ -861,6 +1244,17 @@ fn providers(app: &App, width: f32) -> Vec<Widget> {
       && f.provider == p.name
     {
       rows.push(login_card(app, f, width - 24.0));
+    }
+    if let Some(a) = added
+      && !a.new
+      && a.provider == p.name
+    {
+      rows.push(added_card(app, a, width - 24.0));
+    }
+    if let Some(e) = app.settings_view.as_ref().and_then(|v| v.edit.as_ref())
+      && e.provider == p.name
+    {
+      rows.push(edit_card(app, e, width - 24.0));
     }
     if let Some(e) = app
       .settings_view
@@ -888,8 +1282,22 @@ fn providers(app: &App, width: f32) -> Vec<Widget> {
         .label(12.5),
     );
   }
+  if let Some(e) = app
+    .settings_view
+    .as_ref()
+    .and_then(|v| v.errors.get("login"))
+  {
+    out.push(problem(app, e));
+  }
+  if let Some(a) = added
+    && a.new
+  {
+    out.push(added_card(app, a, width));
+  }
   match form {
     Some(f) if f.new => out.push(login_card(app, f, width)),
+    // The callout above has the button.
+    _ if app.provider_missing().is_some() => {}
     _ => out.push(ui::row(
       8.0,
       34.0,

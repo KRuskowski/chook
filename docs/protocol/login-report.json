@@ -1,0 +1,101 @@
+{
+  "$defs": {
+    "LoginProblem": {
+      "description": "Why `chook config login` kept no key.",
+      "properties": {
+        "detail": {
+          "description": "The details, e.g. `HTTP 401: Invalid API key`.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`rejected` (401 or 403: the key is wrong), `unreachable` (no\nanswer: a wrong address, no network, a timeout), `unexpected`\n(another answer, such as a server error) or `refused` (the name,\nthe address or the settings were not accepted).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "detail"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `chook config login --json` prints: whether the key was tried\nand kept, and what the provider said. Never the key.",
+  "properties": {
+    "checked": {
+      "default": false,
+      "description": "The key was tried with the provider's list of models; false when\nthe provider lists none, so the key is kept untried.",
+      "type": "boolean"
+    },
+    "default": {
+      "default": false,
+      "description": "The provider is the default now.",
+      "type": "boolean"
+    },
+    "messages": {
+      "default": [],
+      "description": "What chook said on the way, one line each.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "model": {
+      "default": null,
+      "description": "The provider's default model now.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "models": {
+      "default": [],
+      "description": "The provider's models, sorted (empty when it lists none).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "ok": {
+      "description": "The key is kept (and the settings written).",
+      "type": "boolean"
+    },
+    "problem": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LoginProblem"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Why the key was not kept."
+    },
+    "provider": {
+      "type": "string"
+    },
+    "stored": {
+      "default": null,
+      "description": "Where the key is kept: `keyring` or `file`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "url": {
+      "default": null,
+      "description": "The address the provider has now: a new server's, with `/v1`\nadded when the server answers only there.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "provider",
+    "ok"
+  ],
+  "title": "LoginReport",
+  "type": "object"
+}

@@ -5,6 +5,8 @@
 //! sees the streamed answer; the file is written in the project. A
 //! second test runs two sessions in tabs, each with its own process,
 //! and answers a question that arrives in the tab that is not on show.
+//! Another adds providers in Settings through the real `chook config`
+//! against a local model server.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,7 +23,7 @@ use chook_gui::rpc::{self, Connection};
 use chook_gui::transcript::{Entry, ToolState};
 use chook_protocol::Decision;
 use gloomy_core::Vec2;
-use gloomy_core::clipboard::MemoryClipboard;
+use gloomy_core::clipboard::{Clipboard, MemoryClipboard};
 use gloomy_core::input::InputEvent;
 use serde_json::{Value, json};
 
@@ -779,4 +781,456 @@ fn the_memory_view_pages_thousands_of_notes_from_chook() {
   });
   let v = app.model.memory().unwrap();
   assert_eq!(v.row(0).unwrap().fact.name, "note-0003");
+}
+
+/// The key the model server takes.
+const GOOD_KEY: &str = "sk-good";
+
+/// The key the model server answers slowly for, as a gateway that was
+/// asleep does.
+const SLOW_KEY: &str = "sk-slow";
+
+/// A server of models at `http://127.0.0.1:PORT` (returned), shaped like
+/// a LiteLLM gateway: `GET /v1/models` lists twelve models and one for
+/// embeddings for [`GOOD_KEY`], sent as a bearer token or, as the Claude
+/// API takes it, in `x-api-key`; the same after 7 s for [`SLOW_KEY`];
+/// 401 for any other key; 404 for every other path (an address without
+/// `/v1`).
+fn models_server() -> String {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}", listener.local_addr().unwrap());
+  thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      thread::spawn(move || answer_models(stream));
+    }
+  });
+  url
+}
+
+/// One request to [`models_server`].
+fn answer_models(mut stream: TcpStream) {
+  let mut reader = BufReader::new(stream.try_clone().unwrap());
+  let mut first = String::new();
+  let _ = reader.read_line(&mut first);
+  let mut key = String::new();
+  loop {
+    let mut h = String::new();
+    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+      break;
+    }
+    let lower = h.to_lowercase();
+    let value = h.split_once(':').map_or("", |(_, v)| v.trim());
+    if lower.starts_with("authorization:") {
+      key = value.strip_prefix("Bearer ").unwrap_or("").to_string();
+    } else if lower.starts_with("x-api-key:") {
+      key = value.to_string();
+    }
+  }
+  if key == SLOW_KEY {
+    thread::sleep(Duration::from_secs(7));
+  }
+  let mut models: Vec<Value> = (0..12)
+    .map(|i| json!({"id": format!("model-{i:02}"), "type": "model"}))
+    .collect();
+  models.push(json!({"id": "text-embedding-3", "type": "model"}));
+  let (status, body) = if !first.starts_with("GET /v1/models") {
+    ("404 Not Found", "not found".to_string())
+  } else if key == GOOD_KEY || key == SLOW_KEY {
+    (
+      "200 OK",
+      json!({"object": "list", "data": models}).to_string(),
+    )
+  } else {
+    (
+      "401 Unauthorized",
+      json!({"error": {"message": "Invalid API key"}}).to_string(),
+    )
+  };
+  let _ = write!(
+    stream,
+    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    body.len()
+  );
+}
+
+/// This repository's `chook` with a home of its own and no session bus
+/// (so no system keyring): `chook config` as the window runs it.
+struct HomeCli {
+  chook: PathBuf,
+  home: PathBuf,
+}
+
+impl chook_gui::glue::ChookCli for HomeCli {
+  fn run(
+    &self,
+    args: &[String],
+    stdin: Option<&str>,
+  ) -> Result<String, String> {
+    let mut cmd = Command::new(&self.chook);
+    with_home(&mut cmd, &self.home);
+    // No key from the environment: only what is logged in.
+    cmd.env_remove("CHOOK_API_KEY");
+    chook_gui::glue::run_command(cmd, args, stdin)
+  }
+}
+
+/// No folder dialogs here.
+struct NoPicker;
+
+impl chook_gui::picker::Picker for NoPicker {
+  fn pick_folder(
+    &self,
+    _: &str,
+    _: Option<&Path>,
+  ) -> chook_gui::picker::Picked<PathBuf> {
+    chook_gui::picker::Picked::Cancelled
+  }
+
+  fn pick_files(&self, _: &str) -> chook_gui::picker::Picked<Vec<PathBuf>> {
+    chook_gui::picker::Picked::Cancelled
+  }
+}
+
+const WINDOW: Vec2 = Vec2 {
+  x: 1000.0,
+  y: 700.0,
+};
+
+/// Runs the app's `chook config` commands until none is on its way.
+fn settle_jobs(app: &mut App, jobs: &mut chook_gui::glue::Jobs) {
+  settle_seeing(app, jobs, "");
+}
+
+/// [`settle_jobs`], the window's frames with the time that passed;
+/// whether `words` showed on the way.
+fn settle_seeing(
+  app: &mut App,
+  jobs: &mut chook_gui::glue::Jobs,
+  words: &str,
+) -> bool {
+  let deadline = Instant::now() + STEP;
+  let mut seen = false;
+  let mut last = Instant::now();
+  loop {
+    jobs.start(app);
+    jobs.wait(app, Duration::from_millis(100));
+    let now = Instant::now();
+    app.frame(WINDOW, (now - last).as_secs_f32());
+    last = now;
+    seen |= !words.is_empty() && shown(app).contains(words);
+    let checking = app
+      .settings_view
+      .as_ref()
+      .and_then(|v| v.edit.as_ref())
+      .is_some_and(|e| e.checking);
+    let busy = app.config.loading
+      || checking
+      || app.settings_view.as_ref().is_some_and(|v| v.pending > 0);
+    if !busy && app.glue.is_empty() {
+      break;
+    }
+    assert!(Instant::now() < deadline, "chook config did not finish");
+  }
+  app.settle();
+  app.frame(WINDOW, 0.0);
+  seen
+}
+
+/// Settings › Providers & keys of an app started anew, read from
+/// `chook config` with the home `home`.
+fn settings_app(chook: &Path, home: &Path) -> (App, chook_gui::glue::Jobs) {
+  use chook_gui::app::Section;
+  let cli = HomeCli {
+    chook: chook.to_path_buf(),
+    home: home.to_path_buf(),
+  };
+  let mut jobs = chook_gui::glue::Jobs::new(
+    std::sync::Arc::new(NoPicker),
+    std::sync::Arc::new(cli),
+    rpc::no_wake(),
+  );
+  let mut app = App::choose(WINDOW, Vec::new());
+  app.open_settings(Section::Providers);
+  settle_jobs(&mut app, &mut jobs);
+  (app, jobs)
+}
+
+/// Every text of the window's tree.
+fn ui_text(w: &gloomy_core::Widget, out: &mut String) {
+  use gloomy_core::Widget;
+  match w {
+    Widget::Label { text, .. } | Widget::Button { text, .. } => {
+      out.push_str(text);
+      out.push('\n');
+    }
+    Widget::Markdown { source, .. } => {
+      out.push_str(source);
+      out.push('\n');
+    }
+    Widget::Container { children, .. } => {
+      for c in children {
+        ui_text(c, out);
+      }
+    }
+    _ => {}
+  }
+}
+
+fn shown(app: &App) -> String {
+  let mut s = String::new();
+  ui_text(&app.ui, &mut s);
+  s
+}
+
+/// A click where the pointer reaches `action` (it must be in view).
+fn click_on(app: &mut App, action: &str, clip: &mut MemoryClipboard) {
+  let mut at = None;
+  let mut y = 2.0;
+  while at.is_none() && y < WINDOW.y {
+    let mut x = 2.0;
+    while x < WINDOW.x {
+      let p = Vec2::new(x, y);
+      if app.hit(p).as_deref() == Some(action) {
+        at = Some(p);
+        break;
+      }
+      x += 4.0;
+    }
+    y += 4.0;
+  }
+  let p =
+    at.unwrap_or_else(|| panic!("{action} cannot be reached:\n{}", shown(app)));
+  click_at(app, p, clip);
+}
+
+fn click_at(app: &mut App, p: Vec2, clip: &mut MemoryClipboard) {
+  app.pointer_move(p);
+  app.pointer_down(p, gloomy_core::Modifiers::NONE, 1000, clip);
+  app.pointer_up(p);
+  app.frame(WINDOW, 0.0);
+}
+
+/// A click into the text field `id` (it must be in view), then `text`
+/// typed into it.
+fn type_into(app: &mut App, id: &str, text: &str, clip: &mut MemoryClipboard) {
+  let b =
+    gloomy_core::text_area::absolute_bounds(&app.ui, &app.interaction, id)
+      .unwrap_or_else(|| panic!("no field {id}:\n{}", shown(app)));
+  let p = Vec2::new(b.x + b.width / 2.0, b.y + b.height / 2.0);
+  assert_eq!(app.hit(p).as_deref(), Some(id), "{id} is not in view");
+  click_at(app, p, clip);
+  for c in text.chars() {
+    app.input(&InputEvent::typed(c), clip);
+  }
+  app.frame(WINDOW, 0.0);
+}
+
+/// Settings › Providers & keys against the real `chook config`: a new
+/// server added with its address without `/v1` and a key typed and
+/// pasted, kept in a file (no keyring runs), its model chosen from the
+/// list the server gave and made the default; a wrong key and an
+/// address nothing answers at said at the form; and a key for the
+/// Claude API, tried with its own header.
+#[test]
+fn providers_are_added_and_logged_in_from_the_settings() {
+  use chook_gui::app::{SET_ADDED_MODEL_ID, SET_NAME_ID, SET_URL_ID};
+  let chook = chook_bin();
+  let server = models_server();
+  let dir = scratch("providers");
+  let home = dir.join("home");
+  std::fs::create_dir_all(&home).unwrap();
+  let config = home.join("config.toml");
+  std::fs::write(
+    &config,
+    format!("# Mine.\n\n[providers.anthropic]\nurl = \"{server}\"\n"),
+  )
+  .unwrap();
+  let (mut app, mut jobs) = settings_app(&chook, &home);
+  let mut clip = MemoryClipboard::new();
+  assert!(shown(&app).contains("No provider can answer yet"));
+
+  // A new server: its address pasted without /v1, the key typed and
+  // pasted with the Paste button.
+  click_on(&mut app, "cfg-add", &mut clip);
+  type_into(&mut app, SET_NAME_ID, "mytest", &mut clip);
+  type_into(&mut app, SET_URL_ID, "", &mut clip);
+  clip.set_text(&server);
+  press(&mut app, "ctrl+v", &mut clip);
+  click_on(&mut app, "cfg-key", &mut clip);
+  for c in "sk-".chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  clip.set_text("good\n");
+  click_on(&mut app, "cfg-key-paste", &mut clip);
+  // Not the default yet: that comes once it has a model.
+  click_on(&mut app, "cfg-login-default", &mut clip);
+  click_on(&mut app, "cfg-login-go", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let text = shown(&app);
+  assert!(text.contains("Added mytest — 12 models"), "{text}");
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.starts_with("# Mine."), "{file}");
+  assert!(
+    file.contains(&format!("[providers.mytest]\nurl = \"{server}/v1\"")),
+    "{file}"
+  );
+  let kept = std::fs::read_to_string(home.join("keys").join("mytest"));
+  assert_eq!(kept.unwrap().trim(), GOOD_KEY);
+  assert!(!file.contains(GOOD_KEY));
+  // The list has it, with its key in a private file.
+  assert!(text.contains("key in a private file"), "{text}");
+  // Its model, from the list the server gave, narrowed by typing.
+  type_into(&mut app, SET_ADDED_MODEL_ID, "03", &mut clip);
+  click_on(&mut app, "cfg-added-model:model-03", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("model = \"model-03\""), "{file}");
+  // And the default, right there.
+  click_on(&mut app, "cfg-default:mytest", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("default = \"mytest\""), "{file}");
+  assert_eq!(app.provider_missing(), None);
+  let r = app.config.report.as_ref().unwrap();
+  assert_eq!(r.selected.as_deref(), Some("mytest"));
+  click_on(&mut app, "cfg-added-done", &mut clip);
+
+  // A wrong key, then an address nothing answers at: said at the form,
+  // nothing kept.
+  click_on(&mut app, "cfg-add", &mut clip);
+  type_into(&mut app, SET_NAME_ID, "other", &mut clip);
+  type_into(&mut app, SET_URL_ID, &format!("{server}/v1"), &mut clip);
+  click_on(&mut app, "cfg-key", &mut clip);
+  for c in "sk-wrong".chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  click_on(&mut app, "cfg-login-go", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let text = shown(&app);
+  assert!(
+    text.contains("Key rejected (HTTP 401: Invalid API key)"),
+    "{text}"
+  );
+  let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+  let nobody = format!("http://{}/v1", closed.local_addr().unwrap());
+  drop(closed);
+  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
+    f.url = nobody;
+  }
+  click_on(&mut app, "cfg-key", &mut clip);
+  for c in GOOD_KEY.chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  click_on(&mut app, "cfg-login-go", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let text = shown(&app);
+  assert!(text.contains("Address unreachable ("), "{text}");
+  assert!(!home.join("keys").join("other").exists());
+  assert!(!std::fs::read_to_string(&config).unwrap().contains("other"));
+  press(&mut app, "escape", &mut clip);
+
+  // The Claude API (its address set in the file): a key for it, on its
+  // row up the list.
+  app.scroll(Vec2::new(500.0, 400.0), -5000.0);
+  app.frame(WINDOW, 0.0);
+  click_on(&mut app, "cfg-login:anthropic", &mut clip);
+  for c in GOOD_KEY.chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  press(&mut app, "enter", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let text = shown(&app);
+  assert!(
+    text.contains("Logged in to anthropic — 12 models"),
+    "{text}"
+  );
+  assert!(home.join("keys").join("anthropic").exists());
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Providers managed in Settings against the real `chook config`: one
+/// added (its key answered slowly, as by a gateway that was asleep: the
+/// form says it still waits) stays after the app starts anew, since the
+/// app reads the file its child commands write; its address changed
+/// touches only that line; its key tried from its row; removed with its
+/// key.
+#[test]
+fn providers_stay_and_are_changed_tried_and_removed_in_the_settings() {
+  use chook_gui::app::{SET_EDIT_URL_ID, SET_NAME_ID, SET_URL_ID};
+  let chook = chook_bin();
+  let server = models_server();
+  let dir = scratch("manage");
+  let home = dir.join("home");
+  std::fs::create_dir_all(&home).unwrap();
+  let config = home.join("config.toml");
+  std::fs::write(&config, "# Mine.\n").unwrap();
+  let (mut app, mut jobs) = settings_app(&chook, &home);
+  let mut clip = MemoryClipboard::new();
+  click_on(&mut app, "cfg-add", &mut clip);
+  type_into(&mut app, SET_NAME_ID, "gateway", &mut clip);
+  type_into(&mut app, SET_URL_ID, &format!("{server}/v1/"), &mut clip);
+  click_on(&mut app, "cfg-key", &mut clip);
+  clip.set_text(&format!("  {SLOW_KEY}\n"));
+  click_on(&mut app, "cfg-key-paste", &mut clip);
+  type_into(&mut app, "settings-login-model", "model-01", &mut clip);
+  click_on(&mut app, "cfg-login-go", &mut clip);
+  let note = "Still waiting for the server";
+  let saw = settle_seeing(&mut app, &mut jobs, note);
+  assert!(saw, "no note while the server took its time");
+  let text = shown(&app);
+  assert!(text.contains("Added gateway — 12 models"), "{text}");
+  // Started anew: still there, as the file says.
+  drop((app, jobs));
+  let (mut app, mut jobs) = settings_app(&chook, &home);
+  let r = app.config.report.as_ref().unwrap();
+  let gw = r.providers.iter().find(|p| p.name == "gateway").unwrap();
+  assert_eq!(gw.url, format!("{server}/v1"));
+  assert_eq!(gw.model.as_deref(), Some("model-01"));
+  assert!(gw.key.available && gw.default, "{gw:?}");
+  assert!(shown(&app).contains("key in a private file"));
+  // Its address changed, a request's path pasted with it: that line
+  // only, without the path.
+  let before = std::fs::read_to_string(&config).unwrap();
+  click_on(&mut app, "cfg-edit:gateway", &mut clip);
+  type_into(&mut app, SET_EDIT_URL_ID, "", &mut clip);
+  press(&mut app, "ctrl+a", &mut clip);
+  let moved = server.replace("127.0.0.1", "localhost");
+  for c in format!("{moved}/v1/chat/completions").chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  click_on(&mut app, "cfg-edit-save", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let after = std::fs::read_to_string(&config).unwrap();
+  assert_eq!(
+    after,
+    before.replace(
+      &format!("url = \"{server}/v1\""),
+      &format!("url = \"{moved}/v1\"")
+    )
+  );
+  // Its key tried from its row's form: the models to chat with.
+  click_on(&mut app, "cfg-edit:gateway", &mut clip);
+  click_on(&mut app, "cfg-edit-check", &mut clip);
+  assert!(settle_seeing(&mut app, &mut jobs, note));
+  let text = shown(&app);
+  assert!(text.contains("The key works — 12 models"), "{text}");
+  assert!(!text.contains("text-embedding-3"), "{text}");
+  click_on(&mut app, "cfg-edit-model:model-00", &mut clip);
+  click_on(&mut app, "cfg-edit-save", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("model = \"model-00\""), "{file}");
+  // Removed, after asking: the section, the default, the key file.
+  click_on(&mut app, "cfg-edit:gateway", &mut clip);
+  click_on(&mut app, "cfg-edit-remove", &mut clip);
+  click_on(&mut app, "cfg-edit-remove-yes", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(!file.contains("gateway"), "{file}");
+  assert!(file.starts_with("# Mine."), "{file}");
+  assert!(!home.join("keys").join("gateway").exists());
+  let r = app.config.report.as_ref().unwrap();
+  assert!(r.providers.iter().all(|p| p.name != "gateway"));
+  let _ = std::fs::remove_dir_all(&dir);
 }

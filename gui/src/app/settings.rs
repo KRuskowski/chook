@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use chook_protocol::{ConfigReport, ProviderReport};
+use chook_protocol::{ConfigReport, LoginReport, ProviderReport};
 
 /// The sections of the view, in the rail's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -538,6 +538,10 @@ pub enum ConfigJob {
   Logout(String),
   /// `chook config use-ant PROVIDER`.
   UseAnt(String),
+  /// `chook config remove PROVIDER`: its section and its stored key.
+  Remove(String),
+  /// `chook config check PROVIDER --json`: its key tried.
+  Check(String),
 }
 
 /// Never shows the key.
@@ -557,6 +561,8 @@ impl std::fmt::Debug for ConfigJob {
         .finish(),
       ConfigJob::Logout(p) => f.debug_tuple("Logout").field(p).finish(),
       ConfigJob::UseAnt(p) => f.debug_tuple("UseAnt").field(p).finish(),
+      ConfigJob::Remove(p) => f.debug_tuple("Remove").field(p).finish(),
+      ConfigJob::Check(p) => f.debug_tuple("Check").field(p).finish(),
     }
   }
 }
@@ -602,11 +608,18 @@ impl ConfigJob {
         if *default {
           args.push(s("--default"));
         }
+        // What happened as a report: the models, or why the key was
+        // not kept (rejected, unreachable).
+        args.push(s("--json"));
         (args, Some(key.clone()))
       }
       ConfigJob::Logout(p) => (vec![s("config"), s("logout"), p.clone()], None),
       ConfigJob::UseAnt(p) => {
         (vec![s("config"), s("use-ant"), p.clone()], None)
+      }
+      ConfigJob::Remove(p) => (vec![s("config"), s("remove"), p.clone()], None),
+      ConfigJob::Check(p) => {
+        (vec![s("config"), s("check"), p.clone(), s("--json")], None)
       }
     }
   }
@@ -623,7 +636,7 @@ pub struct ConfigState {
 }
 
 /// The form that logs in to a provider or adds one.
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq)]
 pub struct LoginForm {
   /// Empty while a new provider has no name yet.
   pub provider: String,
@@ -637,7 +650,159 @@ pub struct LoginForm {
   pub default: bool,
   /// `chook config login` runs.
   pub busy: bool,
+  /// Seconds it has run: a server that was asleep can take a while.
+  pub waited: f32,
   pub error: Option<String>,
+}
+
+/// The form that changes a provider: its address (one of the config
+/// file's own), its model, its key tried, removed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EditForm {
+  pub provider: String,
+  /// The config file defines it (not a built-in one): its address can
+  /// change and it can be removed.
+  pub own: bool,
+  pub url: String,
+  pub model: String,
+  /// Asking before it is removed.
+  pub confirm_remove: bool,
+  /// Its key is being tried; for how many seconds.
+  pub checking: bool,
+  pub waited: f32,
+  /// What the last try found: what works, or why not.
+  pub checked: Option<Result<String, String>>,
+  /// The models the provider listed then, for its model.
+  pub models: Vec<String>,
+}
+
+/// After this many seconds of a key's check, the form says that it
+/// still waits for the server.
+pub const STILL_WAITING: f32 = 5.0;
+
+/// The words under a key's check that takes long.
+pub fn still_waiting(waited: f32) -> String {
+  format!(
+    "Still waiting for the server ({} s). A server that was asleep can \
+     take up to a minute to answer; chook waits 90 s.",
+    waited as u32
+  )
+}
+
+/// The chat models of `models` (not those for embeddings) whose name
+/// has every word of `typed`, in order.
+pub fn chat_models<'a>(models: &'a [String], typed: &str) -> Vec<&'a str> {
+  let words: Vec<String> =
+    typed.split_whitespace().map(str::to_lowercase).collect();
+  models
+    .iter()
+    .filter(|m| !crate::model::embedding_model(m))
+    .filter(|m| {
+      let m = m.to_lowercase();
+      words.iter().all(|w| m.contains(w.as_str()))
+    })
+    .map(String::as_str)
+    .collect()
+}
+
+/// A key as pasted from somewhere: without the spaces, quotes or the
+/// `Bearer ` around it.
+pub fn clean_key(key: &str) -> String {
+  let mut k = key.trim();
+  for _ in 0..2 {
+    k = k
+      .strip_prefix("Bearer ")
+      .or_else(|| k.strip_prefix("bearer "))
+      .unwrap_or(k)
+      .trim();
+    for q in ['"', '\'', '`'] {
+      if k.len() >= 2 && k.starts_with(q) && k.ends_with(q) {
+        k = k[1..k.len() - 1].trim();
+      }
+    }
+  }
+  k.to_string()
+}
+
+/// What a login or a new provider came to, shown where its form was
+/// until Done: how many models the provider lists, and what is left to
+/// do (choosing its model, making it the default).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Added {
+  pub provider: String,
+  /// A new provider (else a new key for one chook knows).
+  pub new: bool,
+  /// The key was tried with the provider's list of models.
+  pub checked: bool,
+  /// A server without a key (a local one).
+  pub keyless: bool,
+  /// The provider's models, as its list said.
+  pub models: Vec<String>,
+  /// The model being typed: it narrows the list, Enter keeps it.
+  pub filter: String,
+}
+
+impl Added {
+  /// The line that says what happened.
+  pub fn headline(&self) -> String {
+    let p = &self.provider;
+    let did = if self.new {
+      format!("Added {p}")
+    } else {
+      format!("Logged in to {p}")
+    };
+    // The models to chat with; those for embeddings are not counted.
+    let n = chat_models(&self.models, "").len();
+    if self.keyless {
+      format!("{did} (no key needed)")
+    } else if self.checked && n == 0 {
+      did
+    } else if self.checked {
+      format!("{did} — {n} model{}", if n == 1 { "" } else { "s" })
+    } else {
+      format!(
+        "{did} — the key is kept untried: {p} lists no models, so the \
+         first question shows whether it works"
+      )
+    }
+  }
+
+  /// The chat models whose name has every word typed, in order.
+  pub fn matching(&self) -> Vec<&str> {
+    chat_models(&self.models, &self.filter)
+  }
+}
+
+/// Why `chook config login` kept no key, in words for the form.
+pub fn login_problem(r: &LoginReport) -> String {
+  let Some(p) = &r.problem else {
+    return "chook kept no key".into();
+  };
+  let detail = p.detail.trim_start_matches('✗').trim();
+  match p.kind.as_str() {
+    "rejected" => {
+      format!("Key rejected ({detail}). Check the key and paste it again.")
+    }
+    "unreachable" => {
+      format!("Address unreachable ({detail}). Check the address.")
+    }
+    "unexpected" => format!(
+      "The server gave an unexpected answer ({detail}). Check the address."
+    ),
+    _ => detail.to_string(),
+  }
+}
+
+/// The Claude API's host: its provider (`anthropic`) logs in on its row.
+const CLAUDE_HOST: &str = "api.anthropic.com";
+
+/// The host and port of an address (`https://h.example:8080/v1` →
+/// `h.example:8080`), lower case.
+fn host_of(url: &str) -> String {
+  let rest = url.trim().split_once("://").map_or(url, |(_, r)| r);
+  let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+  let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+  host.to_ascii_lowercase()
 }
 
 impl std::fmt::Debug for LoginForm {
@@ -673,6 +838,13 @@ pub struct SettingsView {
   /// The size row (Appearance) that has the keys: Tab reaches it, the
   /// arrows change it.
   pub size_focus: Option<&'static str>,
+  /// What the last login or new provider came to, until Done.
+  pub added: Option<Added>,
+  /// Scroll the login form (or what it came to) into view once laid
+  /// out: with many providers it opens below the fold.
+  pub reveal: bool,
+  /// A provider being changed.
+  pub edit: Option<EditForm>,
 }
 
 impl SettingsView {
@@ -688,6 +860,9 @@ impl SettingsView {
       came_from: section,
       netcmd_text: String::new(),
       size_focus: None,
+      added: None,
+      reveal: false,
+      edit: None,
     }
   }
 }
@@ -701,6 +876,14 @@ pub const SET_URL_ID: &str = "settings-url";
 pub const SET_LOGIN_MODEL_ID: &str = "settings-login-model";
 /// The field that adds a command to `run.network_commands`.
 pub const SET_NETCMD_ID: &str = "settings-netcmd";
+/// The model of a provider just added or logged in to.
+pub const SET_ADDED_MODEL_ID: &str = "settings-added-model";
+/// The address of the provider being changed.
+pub const SET_EDIT_URL_ID: &str = "settings-edit-url";
+/// The model of the provider being changed.
+pub const SET_EDIT_MODEL_ID: &str = "settings-edit-model";
+/// The login form, or what it came to: scrolled into view.
+pub const LOGIN_CARD_ID: &str = "settings-login-card";
 
 /// The login form's fields in Tab order.
 fn form_fields(new: bool) -> Vec<&'static str> {
@@ -890,17 +1073,39 @@ impl App {
       }
       return;
     }
+    if let ConfigJob::Check(provider) = &job {
+      self.check_done(provider, result);
+      return;
+    }
+    if let ConfigJob::Login { provider, url, .. } = &job {
+      self.login_done(provider.clone(), url.is_some(), result);
+      self.load_config();
+      return;
+    }
     let field = match &job {
       ConfigJob::Set { field, .. } => field.clone(),
       ConfigJob::Login { .. } => "login".to_string(),
       ConfigJob::Logout(p) => format!("logout:{p}"),
       ConfigJob::UseAnt(_) => "ant".to_string(),
-      ConfigJob::Show => unreachable!("handled above"),
+      ConfigJob::Remove(_) => "edit".to_string(),
+      ConfigJob::Show | ConfigJob::Check(_) => {
+        unreachable!("handled above")
+      }
     };
     let what = match &job {
       ConfigJob::Login { provider, .. } => format!("Logged in to {provider}"),
       ConfigJob::Logout(p) => format!("The key of {p} is removed"),
       ConfigJob::UseAnt(p) => format!("{p} signs in with ant now"),
+      ConfigJob::Remove(p) => format!("{p} is removed"),
+      ConfigJob::Set { field, .. } if field == "edit" => {
+        let p = self
+          .settings_view
+          .as_ref()
+          .and_then(|v| v.edit.as_ref())
+          .map(|e| e.provider.clone())
+          .unwrap_or_default();
+        format!("{p} is changed")
+      }
       _ => "Saved".to_string(),
     };
     if let Some(v) = &mut self.settings_view {
@@ -912,10 +1117,26 @@ impl App {
           v.errors.remove(&field);
           v.saved = Some(format!("{what} · applies to new sessions"));
           if field == "login" {
-            v.login = None;
+            // A server without a key: its settings are written.
+            let name = v.login.take().map(|f| f.provider.trim().to_string());
+            if let Some(provider) = name {
+              let added = Added {
+                provider,
+                new: true,
+                keyless: true,
+                ..Added::default()
+              };
+              v.saved =
+                Some(format!("{} · applies to new sessions", added.headline()));
+              v.added = Some(added);
+              v.reveal = true;
+            }
           }
           if field == "default-model" {
             v.model_text = None;
+          }
+          if field == "edit" {
+            v.edit = None;
           }
         }
         self.toasts.push(
@@ -1008,6 +1229,64 @@ impl App {
         self.config_set("providers", changes);
       }
       "cfg-login" => self.open_login(arg, false),
+      "cfg-edit" => self.open_edit(arg),
+      "cfg-edit-cancel" => {
+        if let Some(v) = &mut self.settings_view {
+          v.edit = None;
+          v.errors.remove("edit");
+        }
+      }
+      "cfg-edit-save" => self.save_edit(),
+      "cfg-edit-model" => {
+        if let Some(e) =
+          self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
+        {
+          e.model = arg.to_string();
+        }
+      }
+      "cfg-edit-check" => {
+        let Some(e) = self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
+        else {
+          return true;
+        };
+        if !e.checking {
+          e.checking = true;
+          e.waited = 0.0;
+          e.checked = None;
+          let job = ConfigJob::Check(e.provider.clone());
+          self.glue.push(GlueRequest::Config(job));
+        }
+      }
+      "cfg-edit-key" => {
+        let name = self
+          .settings_view
+          .as_ref()
+          .and_then(|v| v.edit.as_ref())
+          .map(|e| e.provider.clone());
+        if let Some(name) = name {
+          self.open_login(&name, false);
+        }
+      }
+      "cfg-edit-remove" => {
+        if let Some(e) =
+          self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
+        {
+          e.confirm_remove = !e.confirm_remove;
+        }
+      }
+      "cfg-edit-remove-yes" => {
+        let name = self
+          .settings_view
+          .as_ref()
+          .and_then(|v| v.edit.as_ref())
+          .filter(|e| e.own && e.confirm_remove)
+          .map(|e| e.provider.clone());
+        if let (Some(name), Some(v)) = (name, &mut self.settings_view) {
+          v.pending += 1;
+          v.errors.remove("edit");
+          self.glue.push(GlueRequest::Config(ConfigJob::Remove(name)));
+        }
+      }
       "cfg-add" => self.open_login("", true),
       "cfg-login-default" => {
         if let Some(f) = self.login_form() {
@@ -1020,6 +1299,22 @@ impl App {
         }
       }
       "cfg-login-go" => self.submit_login(),
+      "cfg-added-model" => self.save_added_model(arg),
+      "cfg-added-save" => {
+        let typed = self
+          .settings_view
+          .as_ref()
+          .and_then(|v| v.added.as_ref())
+          .map(|a| a.filter.clone())
+          .unwrap_or_default();
+        self.save_added_model(&typed);
+      }
+      "cfg-added-done" => {
+        if let Some(v) = &mut self.settings_view {
+          v.added = None;
+          v.errors.remove("added");
+        }
+      }
       "cfg-key" => self.interaction.focused_id = Some(SET_KEY_ID.into()),
       "cfg-logout" => {
         if let Some(v) = &mut self.settings_view {
@@ -1321,6 +1616,9 @@ impl App {
     if let Some(v) = &mut self.settings_view {
       v.section = Section::Providers;
       v.query.clear();
+      v.added = None;
+      v.edit = None;
+      v.reveal = true;
       v.login = Some(LoginForm {
         provider: provider.to_string(),
         new,
@@ -1330,6 +1628,265 @@ impl App {
     }
     self.interaction.focused_id =
       Some(if new { SET_NAME_ID } else { SET_KEY_ID }.into());
+  }
+
+  /// What `chook config login --json` came to: the form makes way for
+  /// what was added, or says why the key was not kept.
+  fn login_done(
+    &mut self,
+    provider: String,
+    new: bool,
+    result: Result<String, String>,
+  ) {
+    let outcome = match result {
+      Ok(text) => match serde_json::from_str::<LoginReport>(&text) {
+        Ok(r) if r.ok => Ok(Added {
+          provider: r.provider,
+          new,
+          checked: r.checked,
+          models: r.models,
+          ..Added::default()
+        }),
+        Ok(r) => Err(login_problem(&r)),
+        // A chook that answers in words: it kept the key.
+        Err(_) => Ok(Added {
+          provider,
+          new,
+          checked: true,
+          ..Added::default()
+        }),
+      },
+      Err(why) => Err(why),
+    };
+    let Some(v) = &mut self.settings_view else {
+      if let Err(why) = outcome {
+        self.toasts.push(
+          format!("{}  {why}", ui_icon::TriangleAlert),
+          ToastKind::Warning,
+          8.0,
+        );
+      }
+      return;
+    };
+    v.pending = v.pending.saturating_sub(1);
+    v.reveal = true;
+    match outcome {
+      Ok(added) => {
+        let line = added.headline();
+        v.saved = Some(format!("{line} · applies to new sessions"));
+        v.login = None;
+        v.errors.remove("login");
+        v.added = Some(added);
+        self.interaction.focused_id = None;
+        self.toasts.push(
+          format!("{}  {line}", ui_icon::Check),
+          ToastKind::Success,
+          3.0,
+        );
+      }
+      Err(why) => {
+        if let Some(form) = &mut v.login {
+          form.busy = false;
+          form.error = Some(why);
+        } else {
+          v.errors.insert("login".into(), why);
+        }
+      }
+    }
+  }
+
+  /// Opens the form that changes `provider`, under its row.
+  fn open_edit(&mut self, provider: &str) {
+    let Some(p) = self
+      .config
+      .report
+      .as_ref()
+      .and_then(|r| r.providers.iter().find(|p| p.name == provider))
+      .cloned()
+    else {
+      return;
+    };
+    if let Some(v) = &mut self.settings_view {
+      v.login = None;
+      v.added = None;
+      v.errors.remove("edit");
+      v.reveal = true;
+      v.edit = Some(EditForm {
+        provider: p.name.clone(),
+        own: p.configured && !p.builtin,
+        url: p.url.clone(),
+        model: p.model.clone().unwrap_or_default(),
+        ..EditForm::default()
+      });
+    }
+    self.interaction.focused_id = Some(SET_EDIT_MODEL_ID.into());
+  }
+
+  /// Writes what changed in the edit form, one setting each.
+  fn save_edit(&mut self) {
+    let Some(e) = self.settings_view.as_ref().and_then(|v| v.edit.clone())
+    else {
+      return;
+    };
+    let Some(p) = self
+      .config
+      .report
+      .as_ref()
+      .and_then(|r| r.providers.iter().find(|p| p.name == e.provider))
+      .cloned()
+    else {
+      return;
+    };
+    let name = &e.provider;
+    let url = e.url.trim();
+    let model = e.model.trim();
+    let error = if e.own && url.is_empty() {
+      Some("its address cannot be empty".to_string())
+    } else if model.chars().any(char::is_whitespace) {
+      Some("a model's name has no spaces".to_string())
+    } else {
+      None
+    };
+    if let Some(why) = error {
+      if let Some(v) = &mut self.settings_view {
+        v.errors.insert("edit".into(), why);
+      }
+      return;
+    }
+    let mut changes = Vec::new();
+    if e.own && url != p.url {
+      changes.push((format!("providers.{name}.url"), Some(url.to_string())));
+    }
+    if model != p.model.as_deref().unwrap_or("") {
+      let value = (!model.is_empty()).then(|| model.to_string());
+      changes.push((format!("providers.{name}.model"), value));
+    }
+    if changes.is_empty() {
+      if let Some(v) = &mut self.settings_view {
+        v.edit = None;
+      }
+      return;
+    }
+    self.config_set("edit", changes);
+  }
+
+  /// What `chook config check --json` found, in the edit form.
+  fn check_done(&mut self, provider: &str, result: Result<String, String>) {
+    let Some(e) = self.settings_view.as_mut().and_then(|v| v.edit.as_mut())
+    else {
+      return;
+    };
+    if e.provider != provider {
+      return;
+    }
+    e.checking = false;
+    let report = result.and_then(|text| {
+      serde_json::from_str::<LoginReport>(&text).map_err(|e| {
+        format!("chook answered in a way this app cannot read ({e})")
+      })
+    });
+    e.checked = Some(match report {
+      Ok(r) if r.ok && r.checked => {
+        let n = chat_models(&r.models, "").len();
+        e.models = r.models;
+        Ok(format!(
+          "The key works — {n} model{}",
+          if n == 1 { "" } else { "s" }
+        ))
+      }
+      Ok(r) if r.ok => Ok(format!(
+        "{provider} lists no models, so its key cannot be tried this way"
+      )),
+      Ok(r) => Err(login_problem(&r)),
+      Err(why) => Err(why),
+    });
+    if let Some(v) = &mut self.settings_view {
+      v.reveal = true;
+    }
+  }
+
+  /// Seconds pass for a key's check that is under way (its note);
+  /// true while one is.
+  pub(super) fn settings_tick(&mut self, dt: f32) -> bool {
+    let Some(v) = &mut self.settings_view else {
+      return false;
+    };
+    let mut waiting = false;
+    if let Some(f) = v.login.as_mut().filter(|f| f.busy) {
+      f.waited += dt;
+      waiting = true;
+    }
+    if let Some(e) = v.edit.as_mut().filter(|e| e.checking) {
+      e.waited += dt;
+      waiting = true;
+    }
+    waiting
+  }
+
+  /// The provider just added gets `model` as its default model.
+  fn save_added_model(&mut self, model: &str) {
+    let Some(v) = &mut self.settings_view else {
+      return;
+    };
+    let Some(added) = &mut v.added else {
+      return;
+    };
+    let model = model.trim().to_string();
+    if model.is_empty() || model.chars().any(char::is_whitespace) {
+      v.errors.insert(
+        "added".into(),
+        "choose a model above, or type its name (no spaces)".into(),
+      );
+      return;
+    }
+    added.filter = model.clone();
+    let key = format!("providers.{}.model", added.provider);
+    self.config_set("added", vec![(key, Some(model))]);
+  }
+
+  /// The clipboard's text into the key field (its Paste button).
+  pub fn paste_key(&mut self, clip: &mut dyn Clipboard) {
+    let text = clip.get_text();
+    self.interaction.focused_id = Some(SET_KEY_ID.into());
+    if let (Some(text), Some(form)) = (text, self.login_form()) {
+      form.key.push_str(text.trim());
+    }
+  }
+
+  /// After the layout: the login form (or what it came to) scrolled
+  /// into view, its top first when it is taller than the view.
+  pub(super) fn reveal_login(&mut self) {
+    if !self.settings_view.as_ref().is_some_and(|v| v.reveal) {
+      return;
+    }
+    let id = crate::view::settings::CONTENT_ID;
+    let card = absolute_bounds(&self.ui, &self.interaction, LOGIN_CARD_ID);
+    let pane = absolute_bounds(&self.ui, &self.interaction, id);
+    let (Some(card), Some(pane)) = (card, pane) else {
+      return;
+    };
+    if let Some(v) = &mut self.settings_view {
+      v.reveal = false;
+    }
+    let margin = 16.0;
+    let mut dy = 0.0;
+    let bottom = card.y + card.height + margin;
+    if bottom > pane.y + pane.height {
+      dy = bottom - (pane.y + pane.height);
+    }
+    if card.y - dy < pane.y + margin {
+      dy = card.y - pane.y - margin;
+    }
+    if dy.abs() < 1.0 {
+      return;
+    }
+    let off = self
+      .interaction
+      .scroll_offsets
+      .entry(id.to_string())
+      .or_insert(Vec2::ZERO);
+    off.y = (off.y + dy).max(0.0);
+    self.build_tree();
   }
 
   /// Checks the form and hands the login to chook.
@@ -1349,7 +1906,7 @@ impl App {
     let name = form.provider.trim().to_string();
     let url = form.url.trim().to_string();
     let model = form.model.trim().to_string();
-    let key = form.key.trim().to_string();
+    let key = clean_key(&form.key);
     let error = if name.is_empty() {
       Some("give the provider a short name, e.g. work".to_string())
     } else if !name
@@ -1362,11 +1919,22 @@ impl App {
           .to_string(),
       )
     } else if form.new && known.contains(&name) {
-      Some(format!("there is a provider called {name} already"))
+      Some(format!(
+        "there is a provider called {name} already: change it with the \
+         pencil on its row, or choose another name"
+      ))
     } else if form.new
       && !(url.starts_with("http://") || url.starts_with("https://"))
     {
       Some("the address starts with http:// or https://".to_string())
+    } else if form.new && host_of(&url) == CLAUDE_HOST {
+      // The Claude API speaks a protocol of its own.
+      Some(
+        "that is the Claude API, which has a protocol of its own: log in \
+         on the row of anthropic above (this form adds OpenAI-compatible \
+         servers)"
+          .to_string(),
+      )
     } else if !form.new && key.is_empty() {
       Some("paste the API key first".to_string())
     } else if key.chars().any(char::is_whitespace) {
@@ -1382,6 +1950,7 @@ impl App {
     }
     form.error = None;
     form.busy = true;
+    form.waited = 0.0;
     let default = form.default;
     let new = form.new;
     // The key leaves the form for chook's stdin.
@@ -1420,6 +1989,10 @@ impl App {
 
   /// The tooltips of the providers' buttons.
   pub(super) fn settings_tooltips(&mut self) {
+    self.tooltips.set(
+      "cfg-key-paste",
+      "Paste the key from the clipboard (Ctrl+V, Shift+Insert)",
+    );
     let Some(r) = &self.config.report else {
       return;
     };
@@ -1460,7 +2033,10 @@ impl App {
       let Some(v) = &mut self.settings_view else {
         return;
       };
-      if v.login.take().is_some() {
+      if v.login.take().is_some()
+        || v.added.take().is_some()
+        || v.edit.take().is_some()
+      {
         self.interaction.focused_id = None;
       } else if !v.query.is_empty() {
         v.query.clear();
@@ -1511,7 +2087,7 @@ impl App {
   /// The key field: what is typed or pasted goes into the form, and the
   /// field shows only dots.
   fn secret_key(&mut self, ev: &InputEvent, clip: &mut dyn Clipboard) {
-    let pasted = paste_chord(ev).then(|| clip.get_text()).flatten();
+    let pasted = key_paste_chord(ev).then(|| clip.get_text()).flatten();
     let Some(form) = self.login_form() else {
       return;
     };
@@ -1562,6 +2138,26 @@ impl App {
           self.add_network_command();
         }
       }
+      SET_EDIT_URL_ID | SET_EDIT_MODEL_ID => {
+        if let Some(e) = &mut v.edit {
+          if id == SET_EDIT_URL_ID {
+            e.url = text;
+          } else {
+            e.model = text;
+          }
+        }
+        if submitted {
+          self.save_edit();
+        }
+      }
+      SET_ADDED_MODEL_ID => {
+        if let Some(a) = &mut v.added {
+          a.filter = text.clone();
+        }
+        if submitted {
+          self.save_added_model(&text);
+        }
+      }
       SET_NAME_ID | SET_URL_ID | SET_LOGIN_MODEL_ID => {
         if let Some(f) = &mut v.login {
           match id {
@@ -1576,5 +2172,20 @@ impl App {
       }
       _ => {}
     }
+  }
+}
+
+/// Pastes into the key field: Ctrl+V (Cmd+V), Ctrl+Shift+V as in a
+/// terminal, and Shift+Insert.
+fn key_paste_chord(ev: &InputEvent) -> bool {
+  match ev {
+    InputEvent::Key { key, mods, .. } => match key {
+      Key::Character(c) => {
+        mods.command() && !mods.alt && c.eq_ignore_ascii_case("v")
+      }
+      Key::Insert => mods.shift && !mods.ctrl && !mods.alt,
+      _ => false,
+    },
+    _ => false,
   }
 }

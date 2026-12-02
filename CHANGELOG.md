@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: adding your own server or a new key in the desktop app's Settings.** With many providers in the list (every built-in one is listed), "Add a provider…" opened its form below the visible part of the window: the button vanished and nothing seemed to happen. The form, and a provider's own login form, now scroll into view as they open, and when no provider works yet the "No provider can answer yet" box at the top has the button too.
+- The API key field has a **Paste** button, and besides Ctrl+V it now also takes Ctrl+Shift+V and Shift+Insert. The key is still shown only as dots.
+- When a key is not kept, the form says why in plain words, right next to it: "Key rejected (HTTP 401: …)" when the server refuses the key, "Address unreachable (…)" when nothing answers at the address, or the server's unexpected answer.
+- After a server is added, the form shows what happened, for example "Added mytest — 12 models". If the server has no default model yet, you pick one right there from the models it lists (typing narrows the list); then **Make default** makes it the provider new sessions use. Before, a server added without a model could be made the default, and then every new session failed to start.
+- An address without `/v1` (for example `http://localhost:8080`) works now: when the server answers only at `/v1`, chook uses that address and tries the key there. Before, the key was kept without being tried and the provider was saved with an address that did not work. This also applies to `chook --login` and `chook config login`.
+- Entering the address of the Claude API in "Add a provider" now says to log in on the row of `anthropic` instead, which speaks Claude's own protocol.
+- **Change and remove providers in Settings.** Each provider has a pencil button that opens its form right under it: change the address (for servers you added) and the default model, try the key with **Check** (it says "The key works — 22 models" or why not, and offers the models to pick from), enter a new key, or **Remove…** a server you added, which deletes it from your config file together with the key chook keeps for it (after asking). Built-in providers can get a new key and a default model. Every change touches only that one line of your config file; your comments stay.
+- Addresses are taken the way people paste them: a trailing `/` and a pasted request path such as `/v1/chat/completions` are removed, and an `http://` address of a server that only answers over `https://` is switched to `https://` (before, the server dropped the key on the way and chook said the key was not accepted).
+- A pasted key loses spaces, line breaks, quotes and a `Bearer ` in front of it.
+- Checking a key waits up to 90 seconds, so a server that was asleep (for example a gateway on Cloud Run) has time to start; after a few seconds the form says that it is still waiting for the server.
+- Models for embeddings are no longer offered as a provider's model in the desktop app.
+- Removing the default provider no longer takes the comment at the top of your config file with it.
+- For programs: `chook config login --json` prints what happened (the models, where the key is kept, or why it was not kept) as JSON; see docs/protocol/login-report.json. New: `chook config check PROVIDER [--json]` tries a provider's key wherever it comes from, and `chook config remove PROVIDER` removes a provider and the key chook keeps for it.
+
 ## 0.2.4 — 2026-12-01
 
 chook now reads Word, Excel and PowerPoint files, the desktop app gets a proper team board view and keeps long titles inside their cards, files and diffs open while chook works, and commands without a sandbox are asked about honestly.

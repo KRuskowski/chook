@@ -57,7 +57,17 @@ pub fn run_chook(
   args: &[String],
   stdin: Option<&str>,
 ) -> Result<String, String> {
-  let mut cmd = Command::new(chook);
+  run_command(Command::new(chook), args, stdin)
+}
+
+/// [`run_chook`] with `cmd`, a `chook` command whose environment is set
+/// (tests give it a home of its own).
+pub fn run_command(
+  mut cmd: Command,
+  args: &[String],
+  stdin: Option<&str>,
+) -> Result<String, String> {
+  let chook = PathBuf::from(cmd.get_program());
   cmd
     .args(args)
     .stdin(Stdio::piped())
@@ -72,6 +82,8 @@ pub fn run_chook(
   let mut child = cmd
     .spawn()
     .map_err(|e| format!("cannot start {}: {e}", chook.display()))?;
+  // Written and closed (dropped) before chook is waited for: it reads
+  // stdin to its end.
   if let Some(mut input) = child.stdin.take() {
     use std::io::Write;
     if let Some(text) = stdin {

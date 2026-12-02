@@ -69,6 +69,9 @@ pub trait Prompter {
   fn warn(&mut self, text: &str) {
     self.say(text);
   }
+  /// What trying a key at `url` (the provider's base address) found;
+  /// for interfaces that show it in their own way.
+  fn checked(&mut self, _url: &str, _check: &KeyCheck) {}
 }
 
 /// A login to keep: what `/login` in a locked session hands to the
@@ -155,6 +158,12 @@ pub struct LoggedIn {
   pub provider: Provider,
   /// The provider is now the default in the config file.
   pub made_default: bool,
+  /// The provider's models, as its list said (empty when it lists
+  /// none or the key was kept untried).
+  pub models: Vec<String>,
+  /// Where chook kept the key; none when it was not kept (a locked
+  /// session) or a supervisor kept it.
+  pub stored: Option<Place>,
 }
 
 enum Target {
@@ -234,7 +243,9 @@ pub async fn login(
       def.name, configured.source
     ));
   }
-  let Some((key, models)) = ask_key(&def, ui).await? else {
+  let mut def = def;
+  // A new server's address without a path may need `/v1`.
+  let Some((key, models)) = ask_key(&mut def, ui, new).await? else {
     return Ok(None);
   };
   let model = match &def.model {
@@ -265,6 +276,8 @@ pub async fn login(
       return Ok(Some(LoggedIn {
         provider,
         made_default: false,
+        models,
+        stored: None,
       }));
     };
     if let Err(why) = keystore::check_name(&def.name) {
@@ -276,6 +289,8 @@ pub async fn login(
       return Ok(Some(LoggedIn {
         provider,
         made_default: false,
+        models,
+        stored: None,
       }));
     }
     let make_default = file.default.as_deref() != Some(def.name.as_str())
@@ -307,12 +322,16 @@ pub async fn login(
         return Ok(Some(LoggedIn {
           provider,
           made_default: false,
+          models,
+          stored: None,
         }));
       }
     }
     return Ok(Some(LoggedIn {
       provider,
       made_default: make_default,
+      models,
+      stored: None,
     }));
   }
   let key = provider.key.as_deref().expect("set above");
@@ -374,6 +393,8 @@ pub async fn login(
   Ok(Some(LoggedIn {
     provider,
     made_default: make_default,
+    models,
+    stored: Some(place),
   }))
 }
 
@@ -475,6 +496,35 @@ pub fn check_url(url: &str) -> Result<String, String> {
   }
 }
 
+/// The paths of single requests that a pasted address may end in: the
+/// provider's base address is what comes before them.
+const ENDPOINTS: [&str; 6] = [
+  "/chat/completions",
+  "/completions",
+  "/models",
+  "/embeddings",
+  "/responses",
+  "/messages",
+];
+
+/// A provider's base address from what was typed or pasted: checked as
+/// [`check_url`], without a trailing `/` and without the path of one
+/// request (`.../v1/chat/completions` → `.../v1`).
+pub fn provider_url(url: &str) -> Result<String, String> {
+  let mut url = check_url(url)?;
+  let bare = url.split(['?', '#']).next().unwrap_or(&url).to_string();
+  if let Some(end) = ENDPOINTS
+    .iter()
+    .find(|e| bare.to_ascii_lowercase().ends_with(*e))
+  {
+    url = bare[..bare.len() - end.len()]
+      .trim_end_matches('/')
+      .to_string();
+    check_url(&url)?;
+  }
+  Ok(url)
+}
+
 /// A name for a new server, from the first part of its host name.
 fn suggest_name(url: &str, defs: &[ProviderDef]) -> Option<String> {
   let host = reqwest::Url::parse(url).ok()?.host_str()?.to_lowercase();
@@ -502,8 +552,13 @@ fn ask_new_server(
     if answer.trim().is_empty() {
       return Ok(None);
     }
-    match check_url(&answer) {
-      Ok(url) => break url,
+    match provider_url(&answer) {
+      Ok(url) => {
+        if url != answer.trim().trim_end_matches('/') {
+          ui.say(&format!("Using {url}, the server's base address."));
+        }
+        break url;
+      }
       Err(why) => ui.warn(&why),
     }
   };
@@ -549,12 +604,16 @@ fn ask_new_server(
 }
 
 /// Asks for the key until it works or the user gives up. Returns the key
-/// and the provider's models (empty when unknown).
+/// and the provider's models (empty when unknown). With `guess_v1` (a
+/// new server), an address without a path that has no model list gets
+/// `/v1` when the server answers there, as most OpenAI-compatible
+/// servers do; `def.url` then has it.
 async fn ask_key(
-  def: &ProviderDef,
+  def: &mut ProviderDef,
   ui: &mut dyn Prompter,
+  guess_v1: bool,
 ) -> Result<Option<(String, Vec<String>)>> {
-  let name = &def.name;
+  let name = def.name.clone();
   loop {
     let prompt =
       format!("API key for {name} (typing is hidden; Enter alone cancels): ");
@@ -570,16 +629,44 @@ async fn ask_key(
       continue;
     }
     ui.say(&format!("Checking the key with {}/models …", def.url));
-    let client = Client::new(&Provider {
-      name: name.clone(),
-      url: def.url.trim_end_matches('/').to_string(),
-      protocol: def.protocol,
-      auth: def.auth.clone(),
-      headers: def.headers.clone(),
-      key: Some(key.clone()),
-      ..Provider::default()
-    })?;
-    match client.check_key().await {
+    let mut check = try_key(def, &key).await?;
+    if guess_v1
+      && matches!(check, KeyCheck::NoModelList | KeyCheck::Unexpected(_))
+      && let Some(with_v1) = with_v1(&def.url)
+    {
+      let mut other = def.clone();
+      other.url = with_v1;
+      let there = try_key(&other, &key).await?;
+      if matches!(there, KeyCheck::Works(_) | KeyCheck::Rejected(_)) {
+        ui.say(&format!(
+          "{} answers at {}; using that address.",
+          name, other.url
+        ));
+        def.url = other.url;
+        check = there;
+      }
+    }
+    // Over http a server that sends everyone to https loses the key on
+    // the way (the redirect drops it): https, when that works.
+    if guess_v1
+      && matches!(check, KeyCheck::Rejected(_))
+      && let Some(rest) = def.url.strip_prefix("http://")
+      && redirects_to_https(&def.url).await
+    {
+      let mut other = def.clone();
+      other.url = format!("https://{rest}");
+      let there = try_key(&other, &key).await?;
+      if matches!(there, KeyCheck::Works(_)) {
+        ui.say(&format!(
+          "{} answers at {}; using that address.",
+          name, other.url
+        ));
+        def.url = other.url;
+        check = there;
+      }
+    }
+    ui.checked(&def.url, &check);
+    match check {
       KeyCheck::Works(models) => {
         let n = models.len();
         ui.say(&format!(
@@ -616,6 +703,67 @@ async fn ask_key(
       }
     }
   }
+}
+
+/// Tries the key `def` has now (from wherever it comes: the file, a
+/// variable, a key file or command, a stored key) with its model list.
+pub async fn check_provider(def: &ProviderDef) -> Result<KeyCheck> {
+  let key = if def.auth == Auth::None {
+    String::new()
+  } else {
+    match def.key.resolve()? {
+      Some(key) => key,
+      None => bail!("{} has no key yet", def.name),
+    }
+  };
+  try_key(def, &key).await
+}
+
+/// Whether the server at `url` (http) sends requests on to https, as
+/// hosted servers do; asked without a key.
+async fn redirects_to_https(url: &str) -> bool {
+  let Ok(client) = reqwest::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    .connect_timeout(std::time::Duration::from_secs(10))
+    .timeout(std::time::Duration::from_secs(30))
+    .build()
+  else {
+    return false;
+  };
+  let models = format!("{}/models", url.trim_end_matches('/'));
+  match client.get(models).send().await {
+    Ok(r) => {
+      r.status().is_redirection()
+        && r
+          .headers()
+          .get(reqwest::header::LOCATION)
+          .and_then(|v| v.to_str().ok())
+          .is_some_and(|l| l.starts_with("https://"))
+    }
+    Err(_) => false,
+  }
+}
+
+/// Tries `key` with the model list of `def`.
+async fn try_key(def: &ProviderDef, key: &str) -> Result<KeyCheck> {
+  let client = Client::new(&Provider {
+    name: def.name.clone(),
+    url: def.url.trim_end_matches('/').to_string(),
+    protocol: def.protocol,
+    auth: def.auth.clone(),
+    headers: def.headers.clone(),
+    key: (!key.is_empty()).then(|| key.to_string()),
+    ..Provider::default()
+  })?;
+  Ok(client.check_key().await)
+}
+
+/// `url` with `/v1`, when it has no path of its own
+/// (`http://localhost:8080` but not `https://host/api`).
+fn with_v1(url: &str) -> Option<String> {
+  let parsed = reqwest::Url::parse(url).ok()?;
+  (parsed.path().trim_matches('/').is_empty() && parsed.query().is_none())
+    .then(|| format!("{}/v1", url.trim_end_matches('/')))
 }
 
 /// Asks for a default model, for providers without one.
@@ -774,6 +922,8 @@ pub struct Scripted {
   pub said: Vec<String>,
   /// What went wrong; the last one is why it stopped.
   pub warned: Vec<String>,
+  /// The address the key was last tried at, and what that found.
+  pub check: Option<(String, KeyCheck)>,
 }
 
 impl std::fmt::Debug for Scripted {
@@ -825,6 +975,10 @@ impl Prompter for Scripted {
 
   fn warn(&mut self, text: &str) {
     self.warned.push(text.to_string());
+  }
+
+  fn checked(&mut self, url: &str, check: &KeyCheck) {
+    self.check = Some((url.to_string(), check.clone()));
   }
 }
 
@@ -1659,6 +1813,27 @@ mod tests {
     );
     assert!(check_url("h.example/v1").is_err());
     assert!(check_url("https://").is_err());
+    // A request's path pasted with the address goes.
+    assert_eq!(
+      provider_url("https://h.example/v1/chat/completions"),
+      Ok("https://h.example/v1".into())
+    );
+    assert_eq!(
+      provider_url("https://h.example/v1/models/ "),
+      Ok("https://h.example/v1".into())
+    );
+    assert_eq!(
+      provider_url("https://h.example/v1/"),
+      Ok("https://h.example/v1".into())
+    );
+    assert!(provider_url("https://h.example/chat/completions").is_ok());
+    // Only an address without a path gets /v1 tried.
+    assert_eq!(
+      with_v1("http://localhost:8080/").as_deref(),
+      Some("http://localhost:8080/v1")
+    );
+    assert_eq!(with_v1("https://h.example/api"), None);
+    assert_eq!(with_v1("https://h.example/v1"), None);
     let defs = config::all_providers(&FileConfig::default());
     assert_eq!(
       suggest_name("https://llm.example.com/v1", &defs).as_deref(),

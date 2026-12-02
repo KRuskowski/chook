@@ -239,6 +239,12 @@ pub fn parse_value(key: &str, value: &str) -> Result<toml_edit::Value> {
       if value.is_empty() {
         bail!("{key} cannot be empty; unset it instead");
       }
+      if key.starts_with("providers.") && key.ends_with(".url") {
+        // A provider's base address, without a request's path.
+        return crate::login::provider_url(value)
+          .map(Into::into)
+          .map_err(|why| anyhow!("{key}: {why}"));
+      }
       if (key.ends_with(".url") || key == "web.searxng_url")
         && let Err(why) = crate::login::check_url(value)
       {
@@ -372,6 +378,106 @@ pub fn apply(path: &Path, changes: &[(String, Option<String>)]) -> Result<()> {
     // too) before it is written.
     Ok(())
   })
+}
+
+/// Removes the section `[providers.NAME]` from the config file at `path`
+/// (a built-in provider is then as chook ships it), and `default` when it
+/// names the provider; nothing else changes. Returns whether the file
+/// had the section.
+pub fn remove_provider(path: &Path, name: &str) -> Result<bool> {
+  keystore::check_name(name).map_err(|why| anyhow!("`{name}`: {why}"))?;
+  let mut had = false;
+  config::edit_config_at(path, |doc| {
+    if let Some(list) =
+      doc.get_mut("providers").and_then(|i| i.as_table_like_mut())
+    {
+      had = list.remove(name).is_some();
+      if list.is_empty() {
+        doc.remove("providers");
+      }
+    }
+    if doc.get("default").and_then(|v| v.as_str()) == Some(name) {
+      remove_keeping_comments(doc, "default");
+    }
+    Ok(())
+  })?;
+  Ok(had)
+}
+
+/// Removes the top-level value `key`; the comments above it (the file's
+/// own, often) stay, above what comes next.
+fn remove_keeping_comments(doc: &mut toml_edit::DocumentMut, key: &str) {
+  let prefix = doc
+    .as_table()
+    .key(key)
+    .and_then(|k| k.leaf_decor().prefix())
+    .and_then(|p| p.as_str())
+    .unwrap_or("")
+    .to_string();
+  doc.remove(key);
+  if !prefix.contains('#') {
+    return;
+  }
+  // Blank lines only before the next item: the comment's own spacing.
+  let join = |old: Option<&str>| match old {
+    Some(o) if !o.trim().is_empty() => format!("{prefix}{o}"),
+    _ => prefix.clone(),
+  };
+  // The next value at the top.
+  let next = doc
+    .as_table()
+    .iter()
+    .find(|(_, item)| item.is_value())
+    .map(|(k, _)| k.to_string());
+  if let Some(next) = next
+    && let Some(mut k) = doc.as_table_mut().key_mut(&next)
+  {
+    let old = k
+      .leaf_decor()
+      .prefix()
+      .and_then(|p| p.as_str())
+      .map(str::to_string);
+    k.leaf_decor_mut().set_prefix(join(old.as_deref()));
+    return;
+  }
+  // Else the first section, as written.
+  let mut first: Option<&mut toml_edit::Table> = None;
+  let mut stack: Vec<&mut toml_edit::Table> = Vec::new();
+  for (_, item) in doc.as_table_mut().iter_mut() {
+    if let Some(t) = item.as_table_mut() {
+      stack.push(t);
+    }
+  }
+  while let Some(t) = stack.pop() {
+    if t.is_implicit() {
+      for (_, item) in t.iter_mut() {
+        if let Some(inner) = item.as_table_mut() {
+          stack.push(inner);
+        }
+      }
+      continue;
+    }
+    let earlier = first.as_ref().is_none_or(|f| {
+      t.position().unwrap_or(isize::MAX) < f.position().unwrap_or(isize::MAX)
+    });
+    if earlier {
+      first = Some(t);
+    }
+  }
+  match first {
+    Some(t) => {
+      let old = t
+        .decor()
+        .prefix()
+        .and_then(|p| p.as_str())
+        .map(str::to_string);
+      t.decor_mut().set_prefix(join(old.as_deref()));
+    }
+    None => {
+      let old = doc.trailing().as_str().map(str::to_string);
+      doc.set_trailing(join(old.as_deref()));
+    }
+  }
 }
 
 /// The command that gives the key of an `ant auth login` sign-in.
@@ -592,6 +698,64 @@ tier = \"frontier\"   # mine
       .collect();
     apply(&path, &changes)?;
     Ok(std::fs::read_to_string(&path).unwrap())
+  }
+
+  #[test]
+  fn a_provider_is_removed_with_its_section_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = FILE.replace("default = \"openai\"", "default = \"work\"");
+    std::fs::write(&path, &text).unwrap();
+    assert!(remove_provider(&path, "work").unwrap());
+    let out = std::fs::read_to_string(&path).unwrap();
+    // The section and the default naming it are gone, nothing else.
+    assert!(!out.contains("work") && !out.contains("Be brief"), "{out}");
+    assert!(out.contains("# Facts, yes.\nenabled = true   # trailing note"));
+    assert!(out.contains("[models.\"my-model\"]\ntier = \"frontier\""));
+    assert!(out.starts_with("# My settings. Keep them short."), "{out}");
+    assert!(!remove_provider(&path, "work").unwrap());
+    assert!(remove_provider(&path, "bad name").is_err());
+    // The file's comment above the default stays when nothing else is
+    // left, or when only sections are.
+    for (text, want) in [
+      (
+        "# Mine.\n\ndefault = \"gw\"\n\n[providers.gw]\nurl = \"http://h/v1\"\n",
+        "# Mine.\n",
+      ),
+      (
+        "# Mine.\n\ndefault = \"gw\"\n\n[providers.gw]\nurl = \"http://h/v1\"\n\n\
+         [memory]\nenabled = false\n",
+        "# Mine.\n\n[memory]\nenabled = false\n",
+      ),
+    ] {
+      std::fs::write(&path, text).unwrap();
+      assert!(remove_provider(&path, "gw").unwrap());
+      let out = std::fs::read_to_string(&path).unwrap();
+      assert_eq!(out.trim_end(), want.trim_end());
+    }
+  }
+
+  #[test]
+  fn a_provider_url_loses_a_pasted_request_path() {
+    let out = edited(
+      FILE,
+      &[(
+        "providers.work.url",
+        Some("https://llm.example.com/v1/chat/completions"),
+      )],
+    )
+    .unwrap();
+    assert_eq!(out, FILE);
+    let out = edited(
+      FILE,
+      &[("providers.work.url", Some("https://other.example/v1/"))],
+    )
+    .unwrap();
+    assert_eq!(
+      out,
+      FILE.replace("llm.example.com/v1", "other.example/v1"),
+      "only that line changes"
+    );
   }
 
   #[test]

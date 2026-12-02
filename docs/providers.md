@@ -33,7 +33,7 @@ chook --login mistral      # or name it
 chook --logout mistral     # forget the stored key again
 ```
 
-`chook --login` lists the built-in providers and those in your config file, plus "another OpenAI-compatible server", which asks for the server's base URL and a short name (lowercase letters, digits, `-` and `_`) and adds a `[providers.<name>]` section to the config file. Naming a provider chook does not know (`chook --login work`) offers the same.
+`chook --login` lists the built-in providers and those in your config file, plus "another OpenAI-compatible server", which asks for the server's base URL and a short name (lowercase letters, digits, `-` and `_`) and adds a `[providers.<name>]` section to the config file. A base URL without a path (`http://localhost:8080`) gets `/v1` when the server lists its models only there. Naming a provider chook does not know (`chook --login work`) offers the same.
 
 The key is typed without being shown. It is never accepted on the command line, never logged, and never written into the config file. chook tries it right away with `GET <url>/models`, which costs nothing:
 
@@ -44,7 +44,7 @@ The key is typed without being shown. It is never accepted on the command line, 
 
 For a provider without a default model, chook asks for one (Enter skips) and writes it to the config file. Finally it offers to make the provider the default (`default = "<name>"`). Changes to the config file keep its comments and layout; if there is no config file yet, it is created from the commented template (`chook --init-config`).
 
-Without a terminal, `chook config login <provider>` takes the key on stdin and does the same without asking (add `--url` for a new server, `--model`, `--default`); the desktop app's Settings use it (see [usage.md](usage.md#settings-from-the-shell-chook-config)).
+Without a terminal, `chook config login <provider>` takes the key on stdin and does the same without asking (add `--url` for a new server, `--model`, `--default`, `--json` for a report of what happened); the desktop app's Settings use it (see [usage.md](usage.md#settings-from-the-shell-chook-config)).
 
 In the chat, `/login [provider]` (also `/api`) does the same, with the provider list in the chat's own picker (type to filter, Enter to choose, Escape to cancel), and then continues the conversation with that provider and key; `/logout [provider]` removes a stored key after asking.
 

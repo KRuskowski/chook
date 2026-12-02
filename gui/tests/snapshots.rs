@@ -2718,6 +2718,90 @@ fn settings_providers_and_a_login() {
   check("settings-providers", &mut app);
 }
 
+/// The form that adds a server, with what was typed, scrolled into
+/// view below the providers.
+fn add_form(app: &mut App) {
+  assert!(app.click("cfg-add"));
+  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
+    f.provider = "mytest".into();
+    f.url = "http://localhost:8080/v1".into();
+    f.key = "sk-not-a-real-key-0123456789".into();
+  }
+}
+
+#[test]
+fn settings_add_a_provider() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Providers, true);
+  add_form(&mut app);
+  check("settings-add-provider", &mut app);
+}
+
+#[test]
+fn settings_add_a_provider_with_a_rejected_key() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Providers, true);
+  add_form(&mut app);
+  let report = chook_protocol::LoginReport {
+    provider: "mytest".into(),
+    problem: Some(chook_protocol::LoginProblem {
+      kind: "rejected".into(),
+      detail: "HTTP 401: Invalid API key".into(),
+    }),
+    ..Default::default()
+  };
+  if let Some(f) = app.settings_view.as_mut().and_then(|v| v.login.as_mut()) {
+    f.key.clear();
+    f.error = Some(chook_gui::app::login_problem(&report));
+  }
+  check("settings-add-provider-rejected", &mut app);
+}
+
+/// What adding a server came to: its models to choose from, Done.
+#[test]
+fn settings_a_provider_added() {
+  use chook_gui::app::{Added, Section};
+  let mut app = settings_at(Section::Providers, true);
+  let mut report = config_report(true);
+  report.providers.insert(
+    1,
+    serde_json::from_value(json!({
+      "name": "mytest", "url": "http://localhost:8080/v1",
+      "protocol": "openai", "configured": true,
+      "key": {"needed": true, "available": true, "kind": "stored-file",
+              "source": "stored (file)"}}))
+    .unwrap(),
+  );
+  app.config.report = Some(report);
+  if let Some(v) = app.settings_view.as_mut() {
+    v.added = Some(Added {
+      provider: "mytest".into(),
+      new: true,
+      checked: true,
+      models: (0..12).map(|i| format!("model-{i:02}")).collect(),
+      ..Added::default()
+    });
+    v.reveal = true;
+  }
+  check("settings-provider-added", &mut app);
+}
+
+/// Changing a provider of the config file: its address and model, its
+/// key tried (with the models it listed), Remove.
+#[test]
+fn settings_change_a_provider() {
+  use chook_gui::app::Section;
+  let mut app = settings_at(Section::Providers, true);
+  assert!(app.click("cfg-edit:work"));
+  if let Some(e) = app.settings_view.as_mut().and_then(|v| v.edit.as_mut()) {
+    e.checked = Some(Ok("The key works — 22 models".into()));
+    e.models = ["big-model", "big-model-mini", "small", "text-embedding-3"]
+      .map(String::from)
+      .to_vec();
+  }
+  check("settings-edit-provider", &mut app);
+}
+
 #[test]
 fn settings_without_a_provider() {
   use chook_gui::app::Section;

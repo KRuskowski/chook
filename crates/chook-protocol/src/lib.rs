@@ -5012,6 +5012,55 @@ pub struct KeyReport {
   pub note: Option<String>,
 }
 
+/// What `chook config login --json` prints: whether the key was tried
+/// and kept, and what the provider said. Never the key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct LoginReport {
+  pub provider: String,
+  /// The key is kept (and the settings written).
+  pub ok: bool,
+  /// The address the provider has now: a new server's, with `/v1`
+  /// added when the server answers only there.
+  #[serde(default)]
+  pub url: Option<String>,
+  /// The key was tried with the provider's list of models; false when
+  /// the provider lists none, so the key is kept untried.
+  #[serde(default)]
+  pub checked: bool,
+  /// The provider's models, sorted (empty when it lists none).
+  #[serde(default)]
+  pub models: Vec<String>,
+  /// The provider's default model now.
+  #[serde(default)]
+  pub model: Option<String>,
+  /// Where the key is kept: `keyring` or `file`.
+  #[serde(default)]
+  pub stored: Option<String>,
+  /// The provider is the default now.
+  #[serde(default)]
+  pub default: bool,
+  /// Why the key was not kept.
+  #[serde(default)]
+  pub problem: Option<LoginProblem>,
+  /// What chook said on the way, one line each.
+  #[serde(default)]
+  pub messages: Vec<String>,
+}
+
+/// Why `chook config login` kept no key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct LoginProblem {
+  /// `rejected` (401 or 403: the key is wrong), `unreachable` (no
+  /// answer: a wrong address, no network, a timeout), `unexpected`
+  /// (another answer, such as a server error) or `refused` (the name,
+  /// the address or the settings were not accepted).
+  pub kind: String,
+  /// The details, e.g. `HTTP 401: Invalid API key`.
+  pub detail: String,
+}
+
 /// One setting in a [`ConfigReport`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -5166,6 +5215,7 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     ("run-result.json", one::<RunResult>()),
     ("config-report.json", one::<ConfigReport>()),
     ("version-report.json", one::<VersionReport>()),
+    ("login-report.json", one::<LoginReport>()),
   ]
 }
 
