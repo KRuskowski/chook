@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.7 — 2026-12-02
+
+The desktop app's provider settings are rebuilt: only the providers you use, clear status, and every change shows up at once.
 
 The desktop app's list of providers in Settings is now short, clear and always up to date.
 
