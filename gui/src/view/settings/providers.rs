@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::app::{
-  Reach, RowBusy, Tone, can_be_default, chooser_services, listed_providers,
-  service, service_title, status_chip, status_detail,
+  Reach, RowBusy, Tone, chooser_services, listed_providers, service,
+  service_title, status_chip, status_detail,
 };
 use chook_protocol::ConfigReport;
 
@@ -148,7 +148,7 @@ fn provider_row(app: &App, p: &ProviderReport, width: f32) -> Widget {
   // The default: a radio to click.
   let (mark, mark_color) = if p.default {
     (Icon::CircleCheck, c.primary)
-  } else if can_be_default(p) {
+  } else if crate::app::provider_has_key(p) {
     (Icon::Circle, c.text_secondary)
   } else {
     (Icon::Circle, c.text_disabled)
@@ -168,7 +168,8 @@ fn provider_row(app: &App, p: &ProviderReport, width: f32) -> Widget {
   {
     style.text_color = mark_color;
     style.disabled = BoxStyle::fill(with_alpha(c.background, 0.0));
-    *disabled = busy.is_some() || p.default || !can_be_default(p);
+    // Without a model, a click asks for it first.
+    *disabled = busy.is_some() || p.default || !crate::app::provider_has_key(p);
   }
   if !p.default {
     ui::ease_hover(&mut radio, app.hover(&action));
@@ -619,6 +620,18 @@ fn edit_card(app: &App, e: &EditForm, width: f32) -> Widget {
       .bold(&format!("Change {}", e.provider), c.text)
       .label(14.0),
   ];
+  if e.then_default {
+    lines.push(ui::markdown(
+      Some("then-default".into()),
+      &format!(
+        "**Choose {}'s model first**: a session needs one. Once it is \
+         saved, {} is the default.",
+        md_plain(&e.provider),
+        md_plain(&e.provider)
+      ),
+      small_md(theme, c.text, 13.0),
+    ));
+  }
   let labelled = |name: &str, w: Widget| -> Widget {
     ui::row(
       10.0,
@@ -717,7 +730,11 @@ fn edit_card(app: &App, e: &EditForm, width: f32) -> Widget {
       ui::button("Cancel", "cfg-edit-cancel", Look::Flat, theme),
       ui::icon_button(
         Icon::Check,
-        "Save",
+        if e.then_default {
+          "Save and make default"
+        } else {
+          "Save"
+        },
         "cfg-edit-save",
         Look::Primary,
         theme,
@@ -807,9 +824,23 @@ fn added_card(app: &App, added: &Added, width: f32) -> Widget {
         .add("Click its circle to make it the default.", c.text_secondary)
         .label(12.5),
     );
+  } else if added.make_default {
+    buttons.push(
+      Rich::new()
+        .add(
+          "New sessions use it once its model is chosen.",
+          c.text_secondary,
+        )
+        .label(12.5),
+    );
   }
   buttons.push(ui::spacer());
-  buttons.push(ui::button("Done", "cfg-added-done", Look::Flat, theme));
+  // Adding a provider ends with its model chosen: a session needs one.
+  let mut done = ui::button("Done", "cfg-added-done", Look::Flat, theme);
+  if let Widget::Button { disabled, .. } = &mut done {
+    *disabled = model.is_none();
+  }
+  buttons.push(done);
   lines.push(ui::row(8.0, 34.0, buttons));
   let mut w = card(
     BoxStyle::fill(c.surface)

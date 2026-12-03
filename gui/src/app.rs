@@ -75,6 +75,7 @@ mod sandbox;
 mod sessions;
 mod settings;
 mod sizes;
+mod start_fix;
 
 pub use attach::GlueRequest;
 pub use editor::{DocKind, EditorDoc, EditorPane, EditorTab, FindBar};
@@ -97,6 +98,9 @@ pub use settings::{
   SET_SEARCH_ID, SET_URL_ID, STILL_WAITING, Section, SettingsView, chat_models,
   choices as settings_choices, clean_key, list_text, login_problem, parse_list,
   signs_in_with_ant, still_waiting,
+};
+pub use start_fix::{
+  FIX_MODEL_ID, StartFix, StartProblem, diagnose as diagnose_start,
 };
 
 /// Which screen is up.
@@ -232,6 +236,8 @@ pub struct App {
   pub open_request: Option<Launch>,
   /// How this session's chook was started (for a restart).
   pub launch: Option<Launch>,
+  /// The fix the start-failed screen offers, as far as the user got.
+  pub start_fix: StartFix,
   /// The folders popover's path field and its read-only switch.
   pub folder_input: String,
   /// The folders popover's field of a file to open in the editor.
@@ -445,6 +451,7 @@ impl App {
       helper_name: String::new(),
       path_input: String::new(),
       open_request: None,
+      start_fix: StartFix::default(),
       mem_search: String::new(),
       mem_search_due: None,
       mem_typed: (String::new(), f64::MIN),
@@ -551,6 +558,7 @@ impl App {
     self.auto_shown = false;
     self.alerted = None;
     self.last_tab = Tab::Main;
+    self.start_fix = StartFix::default();
   }
 
   /// Back to the folder choice in this session, with `error` if
@@ -740,6 +748,7 @@ impl App {
     // A key's check under way: its note counts the seconds.
     moving |= self.settings_tick(dt);
     self.poll_workspaces();
+    self.sync_start_fix();
     self.rebuild();
     moving || self.anim.get_mut().is_animating() || self.toasts.is_animating()
   }
@@ -2627,6 +2636,7 @@ impl App {
             self.settings_text(&id, text, false)
           }
           PROJECT_NAME_ID => self.project_name = text,
+          FIX_MODEL_ID => self.start_fix_text(text, false),
           view::instructions::INSTR_ID => self.instr_text = text,
           view::editor::FIND_ID
           | view::editor::REPLACE_ID
@@ -2667,6 +2677,7 @@ impl App {
           }
           PATH_ID => self.open(Path::new(text.trim())),
           OPEN_FILE_ID => self.open_typed_file(),
+          FIX_MODEL_ID => self.start_fix_text(text, true),
           view::editor::FIND_ID
           | view::editor::REPLACE_ID
           | view::editor::GOTO_ID => {
@@ -2914,6 +2925,20 @@ impl App {
 
   /// A click on something that reported `action`. Returns whether it
   /// was used.
+  /// Starts chook of this session again (Try again), in the mode it
+  /// was in.
+  pub(crate) fn reopen(&mut self) {
+    let launch = self
+      .launch
+      .clone()
+      .or_else(|| self.dir.as_deref().map(Launch::folder));
+    let mode = self.model.status.as_ref().map(|s| view_mode(s.mode));
+    self.open_request = match (launch, mode) {
+      (Some(l), Some(m)) => Some(l.with_mode(m)),
+      (l, _) => l,
+    };
+  }
+
   pub fn click(&mut self, action: &str) -> bool {
     let used = self.route_click(action);
     self.sync_asked();
@@ -2960,6 +2985,9 @@ impl App {
     if (verb.starts_with("provider-") || verb == "start-provider")
       && self.providers_click(verb, arg)
     {
+      return true;
+    }
+    if verb.starts_with("fix-") && self.start_fix_click(verb, arg) {
       return true;
     }
     if verb.starts_with("sandbox-") && self.sandbox_click(verb, arg) {
@@ -3371,18 +3399,7 @@ impl App {
           self.glue.push(GlueRequest::OpenFile(f));
         }
       }
-      ("reopen", _) => {
-        let launch = self
-          .launch
-          .clone()
-          .or_else(|| self.dir.as_deref().map(Launch::folder));
-        // The session goes on in the mode it was in.
-        let mode = self.model.status.as_ref().map(|s| view_mode(s.mode));
-        self.open_request = match (launch, mode) {
-          (Some(l), Some(m)) => Some(l.with_mode(m)),
-          (l, _) => l,
-        };
-      }
+      ("reopen", _) => self.reopen(),
       ("project", i) => self.open_project(arg_index(i)),
       ("project-pick", _) => self.pick_for_project(),
       ("open-folder", _) => self.open_folder_dialog(),

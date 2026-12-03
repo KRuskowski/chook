@@ -17,7 +17,7 @@
 use anyhow::{Result, anyhow, bail};
 use chook_protocol::{self as p, Changed, NoticeKind};
 
-use super::{Engine, State};
+use super::{Engine, State, no_model};
 use crate::agent::Lock;
 use crate::client::Client;
 use crate::config::{Overrides, Provider};
@@ -36,7 +36,7 @@ impl Engine {
     effort: Option<Effort>,
   ) -> impl Future<Output = Result<p::ProviderChanged>> + Send + 'static {
     let f = self.call_long(move |st| {
-      Box::pin(async move { st.set_provider(&name, model, effort) })
+      Box::pin(async move { st.set_provider(&name, model, effort).await })
     });
     async move { f.await? }
   }
@@ -126,10 +126,12 @@ impl State {
     let provider = self
       .provider_switched
       .then(|| self.session.provider.name.clone());
-    (provider, Some(self.session.model.clone()))
+    // None without a model: the new session chooses one.
+    let model = Some(self.session.model.clone()).filter(|m| !m.is_empty());
+    (provider, model)
   }
 
-  fn set_provider(
+  async fn set_provider(
     &mut self,
     name: &str,
     model: Option<String>,
@@ -139,14 +141,27 @@ impl State {
     if helpers::is_helper() {
       bail!("a helper keeps the provider it was started with");
     }
-    let provider = self.load_provider(name, model.as_deref())?;
-    let Some(model) = provider.model.clone() else {
-      bail!("{name} has no default model: pick one of its models");
-    };
+    let mut provider = self.load_provider(name, model.as_deref())?;
     let blocked = match &self.session.agent {
       Some(agent) => blocked_ports(&agent.lock, &provider.url),
       None => Vec::new(),
     };
+    // No model asked for and none in its settings: one from its list
+    // (after a restart, the new session chooses it, see no_model.rs).
+    let mut chosen = false;
+    if provider.model.is_none() && blocked.is_empty() {
+      let listed = no_model::listed_by(&Client::new(&provider)?).await;
+      let model = no_model::choose(name, listed).map_err(|why| {
+        anyhow!(
+          "{name} has no default model and {}: pick one of its models",
+          no_model::as_clause(&why, name)
+        )
+      })?;
+      // Read again with it, so that helpers start with it too.
+      provider = self.load_provider(name, Some(&model))?;
+      chosen = true;
+    }
+    let model = provider.model.clone().unwrap_or_default();
     if !blocked.is_empty() {
       let agent = self.session.agent.as_ref().expect("blocked needs an agent");
       let run = agent
@@ -171,12 +186,16 @@ impl State {
         mode: Some(mode),
         run,
         provider: Some(name.to_string()),
-        model: Some(model.clone()),
+        model: provider.model.clone(),
+      };
+      let what = match &provider.model {
+        Some(m) => format!("{m} via {name}"),
+        None => name.to_string(),
       };
       let text = format!(
-        "chook starts again to switch to {model} via {name}: this \
-         session's sandbox lets it connect only to the provider it \
-         started with, and {name} needs {}; the conversation goes on",
+        "chook starts again to switch to {what}: this session's sandbox \
+         lets it connect only to the provider it started with, and {name} \
+         needs {}; the conversation goes on",
         ports_text(&blocked)
       );
       return Ok(p::ProviderChanged {
@@ -194,6 +213,7 @@ impl State {
       self.session.effort = effort;
     }
     self.session.fit_effort();
+    self.fill_helper_model();
     self.conv.provider = provider.name.clone();
     self.session.provider = provider;
     self.provider_switched = true;
@@ -208,6 +228,15 @@ impl State {
         "now using {model}{at} via {name}; the conversation so far goes \
          with the next question"
       )
+    };
+    let text = if chosen {
+      format!(
+        "{text} ({name} has no default model, so chook chose {model} from \
+         its list; {})",
+        no_model::keep_hint(name, &model)
+      )
+    } else {
+      text
     };
     let mut changed = Changed::note(text);
     let busy = match self.session.agent.as_ref().map(|a| &a.helpers) {
@@ -236,7 +265,8 @@ impl State {
     }
     let name = self.session.provider.name.clone();
     let model = self.session.model.clone();
-    let fresh = match self.load_provider(&name, Some(&model)) {
+    let model = Some(model.as_str()).filter(|m| !m.is_empty());
+    let fresh = match self.load_provider(&name, model) {
       Ok(p) => p,
       // `--url` names no provider of the config: nothing to read again.
       Err(_) if !self.provider_switched && name == "custom" => {
@@ -249,8 +279,19 @@ impl State {
         )));
       }
     };
+    // A session without a model takes the one now in its settings.
+    let adopted = match fresh.model.clone() {
+      Some(m) if self.session.model.is_empty() => {
+        self.use_chosen_model(&m);
+        self.publish_status();
+        Some(Changed::note(format!(
+          "now using {m}, {name}'s model in your settings"
+        )))
+      }
+      _ => None,
+    };
     if same_requests(&fresh, &self.session.provider) {
-      return Ok(Changed::default());
+      return Ok(adopted.unwrap_or_default());
     }
     if let Some(agent) = &self.session.agent {
       let blocked = blocked_ports(&agent.lock, &fresh.url);

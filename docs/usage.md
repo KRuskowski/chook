@@ -338,7 +338,8 @@ chook 0.2.2 (abc1234, 2026-11-30)
 | `no key for provider ...` | Set the key variable shown by `chook --providers`, or add a `key_env` / `key_file` / `key_cmd` line to the config file. On Windows, open a new terminal after `setx`. |
 | `the provider rejected the key` | The key is wrong, expired or for another provider. Check which source chook reads with `chook --providers`. |
 | `unknown model` | List the available names with `chook -l` and pass one with `-m`. |
-| `provider ... has no default model` | That provider has no preset model; pass `-m` or set `model` in the config file. |
+| `provider ... has no default model` (a question on the command line) | That provider has no `model` in the config file. Pass `-m NAME` for this question (`chook -p NAME -l` lists its models), or keep one: `chook config set providers.NAME.model MODEL`. An interactive session, `chook serve` and the desktop app start anyway: they choose a model from the provider's list and say which one and how to keep it. |
+| `pick a model first: ... has no default model` | The provider has no default model and its model list could not be read when the session started (a server that is down or asleep). Choose a model with the model picker or `/model NAME`; `chook config set providers.NAME.model MODEL` keeps it for next time. |
 | `the budget on this key is used up` | The key's spending limit is reached. `chook --usage` shows spend and reset date on LiteLLM gateways. |
 | `rate limited (HTTP 429)` | Wait a minute, or use a different model. |
 | `cannot reach the provider` | Check the URL (it should usually end in `/v1`), your network, and proxy variables. |

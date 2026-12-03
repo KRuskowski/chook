@@ -1246,3 +1246,113 @@ fn providers_stay_and_are_changed_tried_and_removed_in_the_settings() {
   assert!(r.providers.iter().all(|p| p.name != "gateway"));
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What chook 0.2.7 and earlier did when the default provider had no
+/// model: one line on stderr, exit code 1, before `initialize`.
+fn chook_of_0_2_7() -> Command {
+  let said = "error: provider `test` has no default model; pass -m (see \
+              `chook -l`)";
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("cmd");
+    cmd.raw_arg(format!("/C echo {said} 1>&2 & exit 1"));
+    cmd
+  }
+  #[cfg(not(windows))]
+  {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &format!("echo '{said}' >&2; exit 1")]);
+    cmd
+  }
+}
+
+/// A colleague made a provider the default in Settings without a model,
+/// and chook did not start any more ("chook did not start … has no
+/// default model; pass -m"): the start screen offers the provider's
+/// models, read by the real `chook config models`; "Use and remember"
+/// writes the model with the real `chook config set`, and the real
+/// `chook serve` then starts with it.
+#[test]
+fn a_start_without_a_model_is_fixed_on_the_start_screen() {
+  let chook = chook_bin();
+  let server = models_server();
+  let dir = scratch("no-model");
+  let project = dir.join("project");
+  let home = dir.join("home");
+  std::fs::create_dir_all(&home).unwrap();
+  let config = home.join("config.toml");
+  std::fs::write(
+    &config,
+    format!(
+      "default = \"test\"\n\n[providers.test]\nurl = \"{server}/v1\"\nkey \
+       = \"{GOOD_KEY}\"\n"
+    ),
+  )
+  .unwrap();
+  let cli = HomeCli {
+    chook: chook.clone(),
+    home: home.clone(),
+  };
+  let mut jobs = chook_gui::glue::Jobs::new(
+    std::sync::Arc::new(NoPicker),
+    std::sync::Arc::new(cli),
+    rpc::no_wake(),
+  );
+  let mut starts = 0;
+  let mut spawn = |launch: &Launch| {
+    starts += 1;
+    let mut cmd = if starts == 1 {
+      chook_of_0_2_7()
+    } else {
+      let mut cmd = Command::new(&chook);
+      cmd.args(["serve", "--stdio"]).args(&launch.args);
+      with_home(&mut cmd, &home);
+      // Only the key of the config file.
+      cmd.env_remove("CHOOK_API_KEY");
+      cmd
+    };
+    cmd.current_dir(&launch.dir);
+    for (k, v) in &launch.env {
+      cmd.env(k, v);
+    }
+    Connection::spawn_command(cmd, rpc::no_wake()).map_err(|e| e.to_string())
+  };
+  let mut no_projects = |_: &[String]| Err("no projects here".to_string());
+  let mut hub = Hub::new();
+  let mut clip = MemoryClipboard::new();
+  let mut app = App::choose(WINDOW, Vec::new());
+  app.open_request = Some(Launch::folder(&project));
+  let mut run = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+    let deadline = Instant::now() + STEP;
+    loop {
+      hub.exchange(app, &mut spawn, &mut no_projects);
+      let _ = jobs.pump(app);
+      app.frame(WINDOW, 0.016);
+      if done(app) {
+        return;
+      }
+      assert!(Instant::now() < deadline, "timed out waiting for {what}");
+      thread::sleep(Duration::from_millis(20));
+    }
+  };
+  run(&mut app, "the models to choose from", &|a| {
+    a.model.down() && has_button(&a.ui, "fix-model:model-03")
+  });
+  let text = shown(&app);
+  assert!(text.contains("chook did not start"), "{text}");
+  assert!(text.contains("test has no default model"), "{text}");
+  assert!(!has_button(&app.ui, "fix-model:text-embedding-3"), "{text}");
+  assert!(has_button(&app.ui, "reopen"));
+  assert!(has_button(&app.ui, "fix-settings"));
+  click_on(&mut app, "fix-model:model-03", &mut clip);
+  click_on(&mut app, "fix-use", &mut clip);
+  run(&mut app, "chook started again", &|a| a.model.ready());
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("model = \"model-03\""), "{file}");
+  assert_eq!(app.model.current_model(), Some("model-03"));
+  assert_eq!(app.start_problem(), None);
+  hub.shutdown(&mut app, Duration::from_secs(10));
+  assert_eq!(starts, 2);
+  let _ = std::fs::remove_dir_all(&dir);
+}

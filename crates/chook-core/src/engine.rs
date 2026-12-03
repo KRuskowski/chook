@@ -65,6 +65,7 @@ use crate::store::{CompactReason, Conversation, Entry, Store};
 mod live;
 
 use live::Live;
+mod no_model;
 mod provider;
 mod sandbox;
 pub use sandbox::{command_sandbox, sandbox_status};
@@ -555,7 +556,13 @@ impl Engine {
     st.publish_live();
     st.note_session();
     st.start_history();
+    // A provider without a default model: one from its list, before
+    // anything else (commands sent meanwhile wait for it).
+    let choose = st.session.model.is_empty().then(|| LongJob::new(&shared));
     let task = tokio::spawn(async move {
+      if let Some(_long) = choose {
+        st.choose_start_model().await;
+      }
       st.session_start_hooks("start");
       st.publish_live();
       while let Some(job) = rx.recv().await {
@@ -3643,6 +3650,9 @@ impl State {
     if self.conv.id.is_none() && !self.conv.messages.is_empty() {
       self.save();
     }
+    if s.compact_model.is_none() {
+      self.need_model().await?;
+    }
     let archive = self.open_archive();
     self.wait_for_memory();
     let (fixed, _) = self.estimate();
@@ -5075,6 +5085,19 @@ impl State {
     files: Vec<crate::attach::Attachment>,
     custom: bool,
   ) -> TurnSummary {
+    // No model (its provider has none, and its list could not be read):
+    // the question goes back with what to do.
+    if self.session.model.is_empty() {
+      let asked = Asked {
+        end: Err(self.no_model_error().await),
+        total: None,
+        added: false,
+        summarized: false,
+      };
+      let mut summary = self.summary(&asked, true, false);
+      summary.returned = Some(text);
+      return summary;
+    }
     // The first question names the conversation, unless /rename did.
     let titled = self.conv.title.is_none()
       && !self.conv.messages.iter().any(|e| e.role == "user");
@@ -5222,6 +5245,15 @@ impl State {
   /// Drops everything after the last question and asks it again. Files
   /// already changed stay changed.
   async fn retry(&mut self) -> TurnSummary {
+    if self.session.model.is_empty() {
+      let asked = Asked {
+        end: Err(self.no_model_error().await),
+        total: None,
+        added: false,
+        summarized: false,
+      };
+      return self.summary(&asked, true, true);
+    }
     let last_question =
       self.conv.messages.iter().rposition(|e| e.role == "user");
     let Some(question) =
@@ -5649,7 +5681,9 @@ impl State {
     name: String,
     effort: Option<Effort>,
   ) -> Changed {
-    let changed = if name != self.session.model {
+    let changed = if name.trim().is_empty() {
+      Changed::note("which model? give its name (/models lists them)")
+    } else if name != self.session.model {
       self.switch_model(name, effort).await
     } else if let Some(level) = effort {
       self.set_effort(level)
@@ -5680,11 +5714,16 @@ impl State {
       );
     }
     let before = self.session.effort;
+    // The first model of a session that started without one.
+    let first = self.session.model.is_empty();
     self.session.model = name;
     if wanted.is_some() {
       self.session.effort = wanted;
     }
     self.session.fit_effort();
+    if first {
+      self.fill_helper_model();
+    }
     let effort = match (wanted.or(before), self.session.effort) {
       (Some(_), None) => " (it has no effort setting; none is sent)".into(),
       (Some(asked), Some(e)) if wanted.is_some() && asked != e => {
@@ -5701,6 +5740,13 @@ impl State {
          question",
         self.session.model
       )
+    };
+    let text = if first {
+      let keep =
+        no_model::keep_hint(&self.session.provider.name, &self.session.model);
+      format!("{text}; {keep}")
+    } else {
+      text
     };
     changed.and(NoticeKind::Note, text)
   }
@@ -6150,6 +6196,11 @@ impl Models {
       Err(e) => ModelState::Failed(e.clone()),
     };
     result
+  }
+
+  /// Whether the request for the list is still on its way.
+  pub fn pending(&self) -> bool {
+    matches!(&*self.state.lock().unwrap(), ModelState::Loading(_))
   }
 
   /// Starts the request unless the list is there (or failed, unless

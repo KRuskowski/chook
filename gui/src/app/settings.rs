@@ -668,6 +668,9 @@ pub struct LoginForm {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EditForm {
   pub provider: String,
+  /// Opened by a click on its default circle while it had no model: it
+  /// becomes the default when its model is saved.
+  pub then_default: bool,
   /// The config file defines it (not a built-in one): its address can
   /// change.
   pub own: bool,
@@ -741,6 +744,10 @@ pub struct Added {
   pub models: Vec<String>,
   /// The model being typed: it narrows the list, Enter keeps it.
   pub filter: String,
+  /// It becomes the default once its model is chosen (asked for in the
+  /// form; a default without a model would keep sessions from starting
+  /// with chook 0.2.7 and earlier).
+  pub make_default: bool,
 }
 
 impl Added {
@@ -1130,6 +1137,12 @@ impl App {
       self.check_done(provider, result);
       return;
     }
+    if matches!(&job, ConfigJob::Set { field, .. }
+                if field == super::start_fix::FIX_FIELD)
+    {
+      self.start_fix_done(result);
+      return;
+    }
     if let Some(p) = provider_list::provider_of(&job) {
       self.row_written(&p);
     }
@@ -1203,6 +1216,7 @@ impl App {
                 provider: f.provider.trim().to_string(),
                 new: f.new || f.service,
                 keyless: true,
+                make_default: f.default && f.model.trim().is_empty(),
                 ..Added::default()
               };
               v.saved =
@@ -1361,6 +1375,16 @@ impl App {
         self.save_added_model(&typed);
       }
       "cfg-added-done" => {
+        // Not before its model is chosen (the button is greyed).
+        let pending = self.settings_view.as_ref().and_then(|v| {
+          let a = v.added.as_ref()?;
+          let r = self.config.report.as_ref()?;
+          let p = r.providers.iter().find(|p| p.name == a.provider)?;
+          p.model.is_none().then_some(())
+        });
+        if pending.is_some() {
+          return true;
+        }
         if let Some(v) = &mut self.settings_view {
           v.added = None;
           v.errors.remove("added");
@@ -1643,9 +1667,20 @@ impl App {
       }
       return;
     }
+    if typed.is_empty() {
+      if let Some(v) = &mut self.settings_view {
+        v.errors.insert(
+          "default-model".into(),
+          format!(
+            "{name} is the default provider and needs a model; choose one \
+             (or make another provider the default first)"
+          ),
+        );
+      }
+      return;
+    }
     let key = format!("providers.{name}.model");
-    let value = (!typed.is_empty()).then_some(typed);
-    self.config_set("default-model", vec![(key, value)]);
+    self.config_set("default-model", vec![(key, Some(typed))]);
   }
 
   pub(super) fn login_form(&mut self) -> Option<&mut LoginForm> {
@@ -1728,7 +1763,17 @@ impl App {
         .as_ref()
         .and_then(|v| v.login.as_ref())
         .is_some_and(|f| f.service);
-    let outcome = outcome.map(|a| Added { new, ..a });
+    // Asked to be the default without a model: once it has one.
+    let make_default = self
+      .settings_view
+      .as_ref()
+      .and_then(|v| v.login.as_ref())
+      .is_some_and(|f| f.default && f.model.trim().is_empty());
+    let outcome = outcome.map(|a| Added {
+      new,
+      make_default,
+      ..a
+    });
     let Some(v) = &mut self.settings_view else {
       if let Err(why) = outcome {
         self.toasts.push(
@@ -1813,6 +1858,7 @@ impl App {
       v.focus = None;
       v.edit = Some(EditForm {
         provider: p.name.clone(),
+        then_default: false,
         own: p.configured && !p.builtin,
         url: p.url.clone(),
         model: p.model.clone().unwrap_or_default(),
@@ -1844,6 +1890,15 @@ impl App {
       Some("its address cannot be empty".to_string())
     } else if model.chars().any(char::is_whitespace) {
       Some("a model's name has no spaces".to_string())
+    } else if model.is_empty() && e.then_default {
+      Some(format!(
+        "choose {name}'s model first: then it is the default"
+      ))
+    } else if model.is_empty() && p.default {
+      Some(format!(
+        "{name} is the default provider and needs a model (make another \
+         provider the default first to leave it without one)"
+      ))
     } else {
       None
     };
@@ -1860,6 +1915,9 @@ impl App {
     if model != p.model.as_deref().unwrap_or("") {
       let value = (!model.is_empty()).then(|| model.to_string());
       changes.push((format!("providers.{name}.model"), value));
+    }
+    if e.then_default && !p.default {
+      changes.push(("default".into(), Some(name.clone())));
     }
     if changes.is_empty() {
       if let Some(v) = &mut self.settings_view {
@@ -1908,8 +1966,12 @@ impl App {
     added.filter = model.clone();
     let name = added.provider.clone();
     let key = format!("providers.{name}.model");
+    let mut changes = vec![(key, Some(model))];
+    if added.make_default {
+      changes.push(("default".into(), Some(name.clone())));
+    }
     self.row_busy(&name, "Saving…");
-    self.config_set("added", vec![(key, Some(model))]);
+    self.config_set("added", changes);
   }
 
   /// The clipboard's text into the key field (its Paste button).
@@ -2007,6 +2069,9 @@ impl App {
     // The key leaves the form for chook's stdin.
     form.key.clear();
     let model = (!model.is_empty()).then_some(model);
+    // The default only with a model: chosen after the login otherwise
+    // (see Added::make_default).
+    let default = default && model.is_some();
     let job = if key.is_empty() {
       // A server without a key (a local one): only its settings.
       let mut changes = vec![(format!("providers.{name}.url"), Some(url))];
@@ -2047,7 +2112,7 @@ impl App {
     let Some(r) = &self.config.report else {
       return;
     };
-    let names: Vec<(String, bool, bool)> = r
+    let names: Vec<(String, bool, bool, bool)> = r
       .providers
       .iter()
       .map(|p| {
@@ -2055,10 +2120,11 @@ impl App {
           p.name.clone(),
           p.key.available,
           provider_list::can_be_default(p),
+          super::providers::has_key(p),
         )
       })
       .collect();
-    for (name, keyed, can) in names {
+    for (name, keyed, can, usable) in names {
       let login = if keyed {
         format!("Enter a new key for {name}")
       } else {
@@ -2067,8 +2133,10 @@ impl App {
       self.tooltips.set(format!("cfg-login:{name}"), login);
       let default = if can {
         format!("Make {name} the default: new sessions use it")
+      } else if usable {
+        format!("Choose {name}'s model and make it the default")
       } else {
-        format!("{name} needs a key and a model before it can be the default")
+        format!("{name} needs a key before it can be the default")
       };
       self.tooltips.set(format!("cfg-default:{name}"), default);
       self.tooltips.set(

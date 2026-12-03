@@ -431,11 +431,47 @@ impl App {
     self.set_reach(name, reach, false);
   }
 
+  /// `name` is to be the default but has no model: its edit form opens
+  /// with its models to pick from (asked for when not known), and saving
+  /// its model makes it the default.
+  fn default_after_model(&mut self, name: &str) {
+    let open = self
+      .settings_view
+      .as_ref()
+      .and_then(|v| v.edit.as_ref())
+      .is_some_and(|e| e.provider == name);
+    if !open {
+      self.settings_click("cfg-edit", name);
+    }
+    let mut ask = false;
+    if let Some(e) = self.settings_view.as_mut().and_then(|v| v.edit.as_mut()) {
+      e.then_default = true;
+      ask = e.models.is_empty();
+    }
+    if ask {
+      self.check_provider(name);
+    }
+  }
+
   /// The clicks of the list and the chooser; false when `verb` is not
   /// theirs.
   pub(super) fn provider_list_click(&mut self, verb: &str, arg: &str) -> bool {
     match verb {
       "cfg-default" => {
+        // A key but no model: its model is asked for first, under its
+        // row; saved, it becomes the default.
+        let needs_model = self.config.report.as_ref().is_some_and(|r| {
+          r.providers.iter().any(|p| {
+            p.name == arg
+              && !p.default
+              && providers::has_key(p)
+              && p.model.is_none()
+          })
+        });
+        if needs_model {
+          self.default_after_model(arg);
+          return true;
+        }
         let ok = self.config.report.as_ref().is_some_and(|r| {
           r.providers
             .iter()

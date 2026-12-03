@@ -715,16 +715,39 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
       "providers.local.url",
       "http://localhost:8080/v1",
       "providers.local.auth",
-      "none",
+      "none"
+    ]
+  );
+  assert_eq!(stdin, None);
+  // Said where the form was; its model is asked for there, and only
+  // with it does it become the default (0.2.7 made a default without a
+  // model, and then chook did not start at all).
+  let added = app.settings_view.as_ref().unwrap().added.clone().unwrap();
+  assert_eq!(added.headline(), "Added local (no key needed)");
+  assert!(added.make_default);
+  let text = all_text(&app);
+  assert!(text.contains("has no default model yet"), "{text}");
+  assert!(
+    text.contains("New sessions use it once its model"),
+    "{text}"
+  );
+  if let Some(a) = app.settings_view.as_mut().and_then(|v| v.added.as_mut()) {
+    a.filter = "llama-local".into();
+  }
+  app.click("cfg-added-save");
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(
+    args,
+    [
+      "config",
+      "set",
+      "providers.local.model",
+      "llama-local",
       "default",
       "local"
     ]
   );
-  assert_eq!(stdin, None);
-  // Said where the form was; its model is asked for there.
-  let added = app.settings_view.as_ref().unwrap().added.clone().unwrap();
-  assert_eq!(added.headline(), "Added local (no key needed)");
-  assert!(all_text(&app).contains("has no default model yet"));
 }
 
 #[test]
@@ -1403,8 +1426,12 @@ fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
   assert!(text.contains("has no default model yet"), "{text}");
   assert!(spot(&app, "cfg-added-done").is_some());
   assert!(app.settings_view.as_ref().unwrap().login.is_none());
-  // No default before it has a model: sessions would not start.
-  assert_eq!(disabled(&app.ui, "cfg-default:mytest"), Some(true));
+  // Adding it ends with its model chosen: Done waits for it.
+  assert_eq!(disabled(&app.ui, "cfg-added-done"), Some(true));
+  press(&mut app, "cfg-added-done", &mut clip);
+  assert!(app.settings_view.as_ref().unwrap().added.is_some());
+  // Its circle can be clicked: it asks for the model first.
+  assert_eq!(disabled(&app.ui, "cfg-default:mytest"), Some(false));
   // Its model from the list it gave, narrowed by typing.
   assert!(spot(&app, "cfg-added-model:model-00").is_some());
   assert!(text.contains("more; type to narrow the list"), "{text}");
@@ -1423,6 +1450,7 @@ fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
   );
   // Now it can be the default: its circle in the list.
   assert_eq!(disabled(&app.ui, "cfg-default:mytest"), Some(false));
+  assert_eq!(disabled(&app.ui, "cfg-added-done"), Some(false));
   after["providers"][1]["default"] = json!(false);
   after["providers"][2]["default"] = json!(true);
   *rig.cli.report.lock().unwrap() = after;
@@ -1547,15 +1575,22 @@ fn a_provider_is_changed_tried_and_removed_from_its_row() {
     ]
   );
   assert!(app.settings_view.as_ref().unwrap().edit.is_none());
-  // Only what changed is written; an emptied model is unset.
+  // The default provider's model cannot be emptied: sessions need
+  // one (chook 0.2.7 and earlier did not start without it).
+  let before = rig.cli.changes().len();
   press(&mut app, "cfg-edit:work", &mut clip);
   click_field(&mut app, SET_EDIT_MODEL_ID, &mut clip);
   app.input(&ctrl("a"), &mut clip);
   app.input(&key(Key::Backspace), &mut clip);
   press(&mut app, "cfg-edit-save", &mut clip);
   rig.run(&mut app);
-  let (args, _) = rig.cli.changes().last().cloned().unwrap();
-  assert_eq!(args, ["config", "unset", "providers.work.model"]);
+  assert_eq!(rig.cli.changes().len(), before, "nothing was written");
+  let text = all_text(&app);
+  assert!(
+    text.contains("is the default provider and needs a model"),
+    "{text}"
+  );
+  press(&mut app, "cfg-edit-cancel", &mut clip);
   // Its key tried from its row: the note while the server takes its
   // time, then the status in words; the models for its form, those for
   // embeddings left out.
@@ -1684,4 +1719,240 @@ fn a_server_without_a_model_list_keeps_the_key_untried_and_says_so() {
     text.contains("Added nolist — the key is kept untried: nolist lists no"),
     "{text}"
   );
+}
+
+/// The settings of a user who made `test` the default without a model
+/// (Settings of 0.2.5 to 0.2.7 let that happen): `test` has a key but no
+/// model, `work` is ready (key and model).
+fn report_without_model() -> Value {
+  let mut r = report(true);
+  r["selected"] = json!("test");
+  let providers = r["providers"].as_array_mut().unwrap();
+  providers[1]["default"] = json!(false);
+  providers.push(json!({
+    "name": "test", "url": "https://gw.example.com/v1",
+    "protocol": "openai", "configured": true, "default": true,
+    "key": {"needed": true, "available": true, "kind": "config",
+            "source": "config file"}}));
+  r
+}
+
+/// chook 0.2.7's last words when the default provider has no model.
+const NO_MODEL: &str =
+  "error: provider `test` has no default model; pass -m (see `chook -l`)";
+
+/// A session whose chook ended with `said`.
+fn failed_with(rig: &mut Rig, dir: &Path, said: &str) -> App {
+  let mut app = App::session(size(), dir);
+  app.outbox();
+  app.pump([
+    Incoming::Log(said.into()),
+    Incoming::Closed("chook serve ended: exit code: 1".into()),
+  ]);
+  app.frame(size(), 0.0);
+  rig.run(&mut app);
+  app
+}
+
+#[test]
+fn a_start_without_a_model_offers_the_providers_models_and_starts_again() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  *rig.cli.report.lock().unwrap() = report_without_model();
+  // `chook config models test --json`.
+  rig.cli.answers.lock().unwrap().push_back(Ok(
+    json!({
+    "provider": "test", "ok": true, "listed": true,
+    "models": [{"id": "chat-a"}, {"id": "chat-b"},
+               {"id": "text-embedding-3"}]})
+    .to_string(),
+  ));
+  let mut clip = MemoryClipboard::new();
+  let mut app = failed_with(&mut rig, dir.path(), NO_MODEL);
+  assert!(app.model.down());
+  assert_eq!(
+    app.start_problem(),
+    Some(StartProblem::NoModel("test".into()))
+  );
+  let asked: Vec<Vec<String>> =
+    rig.cli.changes().into_iter().map(|(a, _)| a).collect();
+  assert!(
+    asked.contains(
+      &["config", "models", "test", "--json"]
+        .map(String::from)
+        .to_vec()
+    ),
+    "{asked:?}"
+  );
+  let text = all_text(&app);
+  assert!(text.contains("chook did not start"), "{text}");
+  assert!(text.contains("test has no default model"), "{text}");
+  // Its chat models to pick from; Try again and Open Settings stay.
+  assert!(spot(&app, "fix-model:chat-a").is_some(), "{text}");
+  assert!(spot(&app, "fix-model:chat-b").is_some());
+  assert!(!has_action(&app.ui, "fix-model:text-embedding-3"));
+  assert!(spot(&app, "fix-use").is_some());
+  assert!(spot(&app, "reopen").is_some());
+  assert!(spot(&app, "fix-settings").is_some());
+  // Nothing chosen: said, nothing written.
+  press(&mut app, "fix-use", &mut clip);
+  assert!(all_text(&app).contains("choose a model above"));
+  assert_eq!(rig.cli.changes().len(), asked.len());
+  // Picked, used and remembered: written, then chook starts again.
+  press(&mut app, "fix-model:chat-b", &mut clip);
+  assert_eq!(app.start_fix.model, "chat-b");
+  assert!(app.open_request.is_none());
+  press(&mut app, "fix-use", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args, ["config", "set", "providers.test.model", "chat-b"]);
+  let launch = app.open_request.clone().expect("chook starts again");
+  assert_eq!(launch.dir, dir.path());
+  // The new start shows the session, without the fix.
+  app.start_session(dir.path());
+  app.pump([line(json!({"jsonrpc": "2.0", "id": 1, "result": {
+    "protocol_version": 1, "server_version": "0.2.8",
+    "capabilities": {"approvals": true, "helpers": false,
+                     "reasoning": false},
+    "models": [],
+    "status": {"model": "chat-b", "provider": "test", "mode": "ask",
+               "tools": true, "busy": false, "helpers": []},
+    "sandbox": {"root": dir.path(), "locked": true, "lock": "Landlock",
+                "helpers": false}}}))]);
+  app.frame(size(), 0.0);
+  assert!(app.model.ready());
+  assert_eq!(app.model.current_model(), Some("chat-b"));
+  assert_eq!(app.start_problem(), None);
+  assert!(!has_action(&app.ui, "fix-use"));
+}
+
+#[test]
+fn a_start_without_a_model_can_go_on_with_another_provider() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  *rig.cli.report.lock().unwrap() = report_without_model();
+  // The list cannot be read: a name can still be typed.
+  rig.cli.answers.lock().unwrap().push_back(Ok(
+    json!({
+    "provider": "test", "ok": false, "listed": false,
+    "problem": {"kind": "unreachable", "detail": "connection refused"}})
+    .to_string(),
+  ));
+  let mut clip = MemoryClipboard::new();
+  let mut app = failed_with(&mut rig, dir.path(), NO_MODEL);
+  let text = all_text(&app);
+  assert!(text.contains("connection refused"), "{text}");
+  assert!(spot(&app, "fix-use").is_some());
+  // Another provider that is ready: work (key and model).
+  press(&mut app, "fix-others", &mut clip);
+  assert!(
+    spot(&app, "fix-provider:work").is_some(),
+    "{}",
+    all_text(&app)
+  );
+  assert!(!has_action(&app.ui, "fix-provider:openai"), "no key");
+  press(&mut app, "fix-provider:work", &mut clip);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(args, ["config", "set", "default", "work"]);
+  assert!(app.open_request.is_some());
+}
+
+#[test]
+fn a_start_with_an_unknown_default_provider_offers_another() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  *rig.cli.report.lock().unwrap() = report(true);
+  let mut clip = MemoryClipboard::new();
+  let said = "error: line 1: default names unknown provider `tset`; did you \
+              mean `test`?";
+  let mut app = failed_with(&mut rig, dir.path(), said);
+  assert_eq!(
+    app.start_problem(),
+    Some(StartProblem::Provider(Some("tset".into())))
+  );
+  let text = all_text(&app);
+  assert!(text.contains("The provider tset cannot be used"), "{text}");
+  assert!(spot(&app, "fix-provider:work").is_some(), "{text}");
+  assert!(spot(&app, "fix-settings").is_some());
+  // Open Settings: at the providers.
+  press(&mut app, "fix-settings", &mut clip);
+  assert_eq!(
+    app.settings_view.as_ref().map(|v| v.section),
+    Some(Section::Providers)
+  );
+}
+
+#[test]
+fn a_failed_start_without_a_known_cause_keeps_its_buttons() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  let app = failed_with(&mut rig, dir.path(), "error: disk full");
+  assert_eq!(app.start_problem(), None);
+  assert!(!has_action(&app.ui, "fix-use"));
+  assert!(has_action(&app.ui, "reopen"));
+  assert!(has_action(&app.ui, "fix-settings"));
+}
+
+#[test]
+fn making_a_provider_without_a_model_the_default_asks_for_its_model() {
+  let mut rig = Rig::new();
+  let mut r = report(true);
+  r["providers"].as_array_mut().unwrap().push(json!({
+    "name": "gw", "url": "https://gw.example.com/v1", "protocol": "openai",
+    "configured": true,
+    "key": {"needed": true, "available": true, "kind": "config",
+            "source": "config file"}}));
+  *rig.cli.report.lock().unwrap() = r;
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  // Its key is tried for its models when its circle is clicked.
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(login_answer(json!({
+    "provider": "gw", "ok": true, "checked": true,
+    "models": ["gw-chat", "gw-embed-1"]})));
+  assert_eq!(disabled(&app.ui, "cfg-default:gw"), Some(false));
+  click(&mut app, "cfg-default:gw");
+  rig.run(&mut app);
+  let edit = app.settings_view.as_ref().unwrap().edit.clone().unwrap();
+  assert_eq!(edit.provider, "gw");
+  assert!(edit.then_default);
+  let text = all_text(&app);
+  assert!(text.contains("Choose gw's model first"), "{text}");
+  assert!(text.contains("Save and make default"), "{text}");
+  // Not without a model.
+  let before = rig.cli.changes().len();
+  click(&mut app, "cfg-edit-save");
+  rig.run(&mut app);
+  assert_eq!(rig.cli.changes().len(), before);
+  assert!(all_text(&app).contains("choose gw's model first"));
+  // Picked from its list: model and default in one go.
+  assert!(has_action(&app.ui, "cfg-edit-model:gw-chat"));
+  click(&mut app, "cfg-edit-model:gw-chat");
+  click(&mut app, "cfg-edit-save");
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(
+    args,
+    [
+      "config",
+      "set",
+      "providers.gw.model",
+      "gw-chat",
+      "default",
+      "gw"
+    ]
+  );
+}
+
+/// A click on `action` without the pointer (the row may be out of
+/// view), then a frame.
+fn click(app: &mut App, action: &str) {
+  assert!(app.click(action), "{action}");
+  app.frame(size(), 0.0);
 }

@@ -292,6 +292,9 @@ pub struct Helpers {
   /// Stop (`turn/cancel`, Esc) stops the helpers too, unless the client
   /// says otherwise (`[helpers] stop_with_main`, default true).
   pub stop_with_main: bool,
+  /// The model helpers start with when `default_model` is empty (the
+  /// session started without one): the session's, once it has one.
+  filled_model: Mutex<Option<String>>,
 }
 
 /// What a prune did.
@@ -357,6 +360,7 @@ impl Helpers {
       stale_days: crate::settings::DEFAULT_STALE_DAYS,
       usage: Mutex::new(None),
       stop_with_main: true,
+      filled_model: Mutex::new(None),
     }
   }
 
@@ -817,7 +821,7 @@ impl Helpers {
     let mut line = status_line(
       self.max_agents,
       &self.repos,
-      &self.default_model,
+      &self.start_model(),
       self.confinement,
       orchestrate,
     );
@@ -915,6 +919,28 @@ impl Helpers {
     Some(result.unwrap_or_else(|e| format!("Error: {e:#}")))
   }
 
+  /// Helpers set up without a default model (the session had none)
+  /// start with `model` from now on; others keep theirs.
+  pub fn fill_default_model(&self, model: &str) {
+    if self.default_model.is_empty() && !model.is_empty() {
+      *self.filled_model.lock().expect("filled model") =
+        Some(model.to_string());
+    }
+  }
+
+  /// The model helpers start with: the setup's, else the one filled in.
+  fn start_model(&self) -> String {
+    if !self.default_model.is_empty() {
+      return self.default_model.clone();
+    }
+    self
+      .filled_model
+      .lock()
+      .expect("filled model")
+      .clone()
+      .unwrap_or_default()
+  }
+
   /// Creates a workspace and starts a helper in it. `short_name` is what
   /// the model calls it (`login`); it must be unique in the session.
   pub fn spawn(
@@ -995,6 +1021,11 @@ impl Helpers {
         aliases.insert(h, workspace.clone());
       }
     }
+    // Set up without a model: the session's (the supervisor has none).
+    let model = model.or_else(|| {
+      let m = self.start_model();
+      (self.default_model.is_empty() && !m.is_empty()).then_some(m)
+    });
     let started = self.call(&Request::StartAgent {
       workspace: workspace.clone(),
       task: task.to_string(),
@@ -1926,6 +1957,11 @@ fn status_line(
     Confinement::Landlock => "each locked in with Landlock",
     Confinement::AppContainer => "each in its own AppContainer",
     Confinement::None => "not kernel-sandboxed on this system",
+  };
+  let model = if model.is_empty() {
+    "the session's model"
+  } else {
+    model
   };
   let repos = if repos.len() > 1 {
     format!(" · repositories {}", repos.join(", "))

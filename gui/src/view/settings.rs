@@ -32,7 +32,12 @@ fn content_width(app: &App) -> f32 {
 }
 
 /// A one-line text field.
-fn field(id: &str, value: &str, placeholder: &str, theme: &Theme) -> Widget {
+pub(crate) fn field(
+  id: &str,
+  value: &str,
+  placeholder: &str,
+  theme: &Theme,
+) -> Widget {
   let mut w = Widget::text_area(id);
   if let Widget::TextArea {
     placeholder: p,
@@ -562,7 +567,7 @@ fn list_editor(app: &App, width: f32) -> Widget {
 }
 
 /// Plain text as Markdown, so that it wraps and shows as typed.
-fn md_plain(text: &str) -> String {
+pub(crate) fn md_plain(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
   for ch in text.chars() {
     if "\\`*_[]<>#|~".contains(ch) {
@@ -574,7 +579,7 @@ fn md_plain(text: &str) -> String {
 }
 
 /// Why something was refused: an icon and the words, wrapped.
-fn problem(app: &App, text: &str) -> Widget {
+pub(crate) fn problem(app: &App, text: &str) -> Widget {
   let theme = &app.theme;
   let c = &theme.colors;
   let mut words =
@@ -617,7 +622,7 @@ fn waiting_note(app: &App, waited: f32) -> Widget {
 
 /// Models as buttons that pick one (`action:MODEL`), as many as fit in
 /// `width`, and how many more there are.
-fn model_chips(
+pub(crate) fn model_chips(
   app: &App,
   models: &[&str],
   action: &str,

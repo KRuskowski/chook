@@ -459,6 +459,85 @@ pub fn info(model: &str) -> Info {
   lookup(model, &CONFIGURED.read().expect("models lock"))
 }
 
+/// Words in the names of models that do not chat: embeddings, speech,
+/// pictures and video, moderation, reranking, old completion models.
+const NOT_FOR_CHAT: &[&str] = &[
+  "embed",
+  "tts",
+  "whisper",
+  "transcribe",
+  "speech",
+  "audio",
+  "realtime",
+  "dall-e",
+  "image",
+  "imagen",
+  "veo",
+  "lyria",
+  "sora",
+  "moderation",
+  "rerank",
+  "guard",
+  "davinci",
+  "babbage",
+];
+
+/// True when `model` is one to chat with, by its name: not one that
+/// makes embeddings, speech or pictures.
+pub fn chat_model(model: &str) -> bool {
+  let base = base_name(model).to_lowercase();
+  !base.is_empty() && !NOT_FOR_CHAT.iter().any(|w| base.contains(w))
+}
+
+/// The model to chat with when a provider has no default model: one of
+/// `listed` (the provider's list), the same one for the same list. Only
+/// models to chat with; those chook knows a tier of first (the config
+/// file's `[models]` included), standard before frontier before light;
+/// a name without a date before a dated one; then the highest name (the
+/// newest version, as names go).
+pub fn pick_chat_model(listed: &[String]) -> Option<String> {
+  pick_from(listed, &CONFIGURED.read().expect("models lock"))
+}
+
+fn pick_from(
+  listed: &[String],
+  configured: &[(String, ModelConfig)],
+) -> Option<String> {
+  let rank = |m: &str| match lookup(m, configured).tier {
+    Some(Tier::Standard) => 0,
+    Some(Tier::Frontier) => 1,
+    Some(Tier::Light) => 2,
+    None => 3,
+  };
+  listed
+    .iter()
+    .filter(|m| chat_model(m))
+    .min_by(|a, b| {
+      (rank(a), dated(a))
+        .cmp(&(rank(b), dated(b)))
+        .then_with(|| base_name(b).cmp(base_name(a)))
+        .then_with(|| b.cmp(a))
+    })
+    .cloned()
+}
+
+/// True when the name ends in a date (`-20251001`, `-2025-08-07`,
+/// `@20250929`): a snapshot of a model that has an undated name too.
+fn dated(model: &str) -> bool {
+  let digits = |s: &str| s.chars().filter(char::is_ascii_digit).count();
+  let tail = model.rsplit(['-', '@']).next().unwrap_or("");
+  if tail.len() == 8 && digits(tail) == 8 && tail.starts_with("20") {
+    return true;
+  }
+  // `-2025-08-07`: the last three parts.
+  let parts: Vec<&str> = model.rsplit('-').take(3).collect();
+  parts.len() == 3
+    && parts[2].len() == 4
+    && parts[2].starts_with("20")
+    && digits(parts[2]) == 4
+    && parts[..2].iter().all(|p| p.len() == 2 && digits(p) == 2)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -510,6 +589,82 @@ mod tests {
       assert!(info(none).tier.is_some(), "{none}");
     }
     assert_eq!(info("something-else"), Info::default());
+  }
+
+  #[test]
+  fn chat_models_by_name() {
+    for chat in ["gpt-5-mini", "claude-sonnet-5-5", "llama-4", "my-model"] {
+      assert!(chat_model(chat), "{chat}");
+    }
+    for not in [
+      "text-embedding-3-small",
+      "openai/text-embedding-3-large",
+      "gemini-embedding-001",
+      "tts-1",
+      "whisper-1",
+      "dall-e-3",
+      "gpt-image-1",
+      "gemini-2.5-flash-image",
+      "omni-moderation-latest",
+      "",
+    ] {
+      assert!(!chat_model(not), "{not}");
+    }
+  }
+
+  #[test]
+  fn the_model_picked_for_a_provider_without_one() {
+    let names =
+      |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    let pick = |v: &[&str]| pick_from(&names(v), &[]);
+    // A chat model, never the embedding model before it.
+    assert_eq!(
+      pick(&["text-embedding-3-small", "chat-model"]).as_deref(),
+      Some("chat-model")
+    );
+    assert_eq!(pick(&["text-embedding-3-small", "tts-1"]), None);
+    assert_eq!(pick(&[]), None);
+    // Known tiers first: standard, then frontier, then light.
+    let mixed = [
+      "zz-unknown",
+      "claude-haiku-5-5",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+    ];
+    assert_eq!(pick(&mixed).as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(
+      pick(&["zz-unknown", "claude-haiku-5-5", "claude-opus-5-5"]).as_deref(),
+      Some("claude-opus-5-5")
+    );
+    // An undated name before a dated snapshot; the newest version.
+    assert_eq!(
+      pick(&["claude-sonnet-4-6-20260101", "claude-sonnet-4-6"]).as_deref(),
+      Some("claude-sonnet-4-6")
+    );
+    assert_eq!(
+      pick(&["gpt-5-mini-2025-08-07", "gpt-5-mini"]).as_deref(),
+      Some("gpt-5-mini")
+    );
+    assert_eq!(
+      pick(&["claude-sonnet-4-6", "claude-sonnet-5-5"]).as_deref(),
+      Some("claude-sonnet-5-5")
+    );
+    // The order of the list does not matter.
+    let a = pick(&["b-model", "a-model", "c-model"]);
+    let b = pick(&["c-model", "b-model", "a-model"]);
+    assert_eq!(a, b);
+    // A tier from the config file counts like a built-in one.
+    let configured = sorted(&BTreeMap::from([(
+      "house-chat".to_string(),
+      ModelConfig {
+        tier: Some(Tier::Standard),
+        ..ModelConfig::default()
+      },
+    )]));
+    assert_eq!(
+      pick_from(&names(&["zz-unknown", "house-chat"]), &configured).as_deref(),
+      Some("house-chat")
+    );
   }
 
   #[test]

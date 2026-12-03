@@ -833,12 +833,6 @@ fn start(cli: Cli) -> Result<ExitCode> {
     Start::Last | Start::Pick => store::last_model(&provider.name),
     Start::Id(id) => store::model_of(id, &provider.name),
   });
-  let Some(model) = model else {
-    bail!(
-      "provider `{}` has no default model; pass -m (see `chook -l`)",
-      provider.name
-    );
-  };
   // A restarted session goes on with its conversation; the question and
   // piped input of the command line were for the first start.
   let stream_in = cli.input == headless::InputFormat::StreamJson;
@@ -879,19 +873,29 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if cli.max_turns == Some(0) {
     bail!("--max-turns takes a number above 0");
   }
-  if cli.max_cost.is_some() && chook_core::models::info(&model).price.is_none()
-  {
-    bail!(
-      "--max-cost needs the price of {model}, which chook does not know; \
-       set it under [models] in the config file (see docs/providers.md)"
-    );
-  }
   let interactive = !headless
     && (restarted
       || cli.interactive
       || (prompt.trim().is_empty()
         && std::io::stdin().is_terminal()
         && files.is_empty()));
+  // Without a model, an interactive session chooses one from the
+  // provider's list (see chook_core's engine/no_model.rs); a question on
+  // the command line has nobody to ask.
+  let model = match model {
+    Some(m) => m,
+    None if interactive => String::new(),
+    None => bail!("{}", no_model_text(&provider.name)),
+  };
+  if cli.max_cost.is_some()
+    && !model.is_empty()
+    && chook_core::models::info(&model).price.is_none()
+  {
+    bail!(
+      "--max-cost needs the price of {model}, which chook does not know; \
+       set it under [models] in the config file (see docs/providers.md)"
+    );
+  }
   if !interactive
     && !stream_in
     && matches!(start, Start::New)
@@ -948,6 +952,21 @@ fn start(cli: Cli) -> Result<ExitCode> {
     custom,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
+}
+
+/// Why a question on the command line cannot go out: `provider` has no
+/// default model. Says how to give one now and how to keep one.
+fn no_model_text(provider: &str) -> String {
+  if provider == "custom" {
+    return "the server of --url has no default model; pass -m NAME \
+            (`chook --url URL -l` lists its models)"
+      .to_string();
+  }
+  format!(
+    "provider `{provider}` has no default model: pass -m NAME for this \
+     question (`chook -p {provider} -l` lists its models), or keep one \
+     with `chook config set providers.{provider}.model NAME`"
+  )
 }
 
 /// True when this start should become the launcher of an interactive

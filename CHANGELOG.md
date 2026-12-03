@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+chook now starts even when your provider has no model set, and the desktop app can fix the cause itself.
+
+- **Fixed: the desktop app could not start at all after a provider without a model was made the default.** It showed "chook did not start … has no default model; pass -m", and Try again showed the same error again, until the config file was edited by hand. Now chook starts anyway: it asks the provider for its list of models and picks one to chat with (never a model for embeddings, speech or pictures). The start of the conversation says which model it chose and how to keep it for good (Settings › Providers, or `chook config set providers.NAME.model MODEL`).
+- If the provider cannot be reached when chook starts (a server that is down or still waking up), chook starts all the same, without a model. Your first message is then not sent: chook says to pick a model first and lists the ones it knows, and the message stays in the input box. Pick a model in the model list (or with `/model NAME`) and send it again.
+- The "chook did not start" screen of the desktop app now recognizes problems it can fix and offers the fix right there. For a provider without a model it lists that provider's models: pick one and click **Use and remember**, and chook keeps it and starts again. You can also choose another provider that is ready. When the default provider is unknown or cannot be used, the screen offers the providers that are ready instead. **Open Settings** is always there, next to Try again.
+- In Settings, clicking the circle of a provider that has no model no longer does nothing: it opens the provider's form with its models to choose from, and **Save and make default** saves the model and makes it the default in one go.
+- Adding a provider now always ends with its model chosen: Done waits until a model is picked. If you asked for the new provider to become the default, that happens together with its model, never before. The model of the default provider can no longer be emptied.
+- Switching the conversation to another provider that has no model works the same way: chook picks one of its models and says which.
+- A question on the command line (`chook "question"`) still needs a model when the provider has none, and the message now says how: `-m NAME` for this question, or `chook config set providers.NAME.model NAME` to keep one.
+
 ## 0.2.7 — 2026-12-02
 
 The desktop app's provider settings are rebuilt: only the providers you use, clear status, and every change shows up at once.

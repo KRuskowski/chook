@@ -49,6 +49,7 @@ pub(crate) struct Parked {
   alerted: Option<(u64, Option<String>)>,
   open_request: Option<Launch>,
   launch: Option<Launch>,
+  start_fix: super::StartFix,
   folder_input: String,
   folder_read_only: bool,
   close_request: bool,
@@ -97,6 +98,7 @@ impl Parked {
       alerted: None,
       open_request: None,
       launch: None,
+      start_fix: super::StartFix::default(),
       folder_input: String::new(),
       folder_read_only: false,
       close_request: false,
@@ -171,6 +173,7 @@ impl App {
     swap(&mut self.alerted, &mut p.alerted);
     swap(&mut self.open_request, &mut p.open_request);
     swap(&mut self.launch, &mut p.launch);
+    swap(&mut self.start_fix, &mut p.start_fix);
     swap(&mut self.folder_input, &mut p.folder_input);
     swap(&mut self.folder_read_only, &mut p.folder_read_only);
     swap(&mut self.close_request, &mut p.close_request);

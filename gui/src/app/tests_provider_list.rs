@@ -844,7 +844,7 @@ fn the_default_is_set_by_clicking_its_circle() {
     w.app
       .tooltips
       .text_for("cfg-default:a1")
-      .is_some_and(|t| t.contains("needs a key and a model"))
+      .is_some_and(|t| t.contains("needs a key before"))
   );
 }
 

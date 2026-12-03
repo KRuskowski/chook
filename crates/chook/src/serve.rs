@@ -22,7 +22,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chook_core::engine::{Engine, FolderChange, Opening, Start};
 use chook_core::events::Sink;
 use chook_protocol::{
@@ -264,12 +264,10 @@ fn start(cli: Cli) -> Result<ExitCode> {
     Start::Last => crate::store::last_model(&provider.name),
     Start::Id(id) => crate::store::model_of(id, &provider.name),
   });
-  let Some(model) = model else {
-    bail!(
-      "provider `{}` has no default model; pass -m (see `chook -l`)",
-      provider.name
-    );
-  };
+  // No model at all: the engine chooses one from the provider's list,
+  // or runs without one until the client picks one (see chook_core's
+  // engine/no_model.rs). 0.2.7 and earlier refused to start.
+  let model = model.unwrap_or_default();
   let custom =
     std::sync::Arc::new(crate::load_catalog(&file_config, folders.as_ref()));
   let agent = match folders {

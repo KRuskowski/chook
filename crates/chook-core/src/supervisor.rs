@@ -1167,7 +1167,11 @@ impl Supervisor {
         {
           bail!("bad url");
         }
-        workspace::validate_model(&h.default_model)?;
+        // Empty: the session started without a model; it names one
+        // with each helper it starts.
+        if !h.default_model.is_empty() {
+          workspace::validate_model(&h.default_model)?;
+        }
         if let Some(dir) = &h.memory_dir
           && !(dir.is_absolute() && dir.is_dir())
         {

@@ -788,8 +788,9 @@ fn ask_model(
     let answer = answer.trim().to_string();
     if answer.is_empty() {
       ui.say(&format!(
-        "No default model; pass -m when you use {name} (`chook -p {name} -l` \
-         lists them)."
+        "No default model: a chat with {name} chooses one from its list \
+         and says which; `chook config set providers.{name}.model NAME` \
+         keeps one (`chook -p {name} -l` lists them)."
       ));
       return Ok(None);
     }

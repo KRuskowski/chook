@@ -3117,6 +3117,50 @@ fn a_start_that_failed() {
   check("start-failed", &mut app);
 }
 
+/// chook 0.2.7 ended because the default provider had no model: the
+/// screen offers its models, "Use and remember", another provider, and
+/// Open Settings.
+#[test]
+fn a_start_that_failed_for_want_of_a_model() {
+  use chook_gui::app::ConfigJob;
+  let mut app =
+    App::session(Vec2::new(W as f32, H as f32), Path::new("/home/me/shingle"));
+  app.outbox();
+  app.toasts.animate = false;
+  app.pump([
+    Incoming::Log(
+      "error: provider `gateway` has no default model; pass -m (see \
+       `chook -l`)"
+        .into(),
+    ),
+    Incoming::Closed("chook serve ended: exit code: 1".into()),
+  ]);
+  let key = json!({"needed": true, "available": true, "kind": "config",
+                   "source": "config file"});
+  let report = json!({
+    "file": "/home/me/.config/chook/config.toml", "exists": true,
+    "selected": "gateway",
+    "providers": [
+      {"name": "gateway", "url": "https://llm.example.com/v1",
+       "protocol": "openai", "configured": true, "default": true,
+       "key": key},
+      {"name": "work", "url": "https://work.example.com/v1",
+       "protocol": "openai", "configured": true, "model": "big",
+       "key": key}],
+    "settings": []});
+  app.config_done(ConfigJob::Show, Ok(report.to_string()));
+  // The models are asked for once the screen shows the fix.
+  app.frame(Vec2::new(W as f32, H as f32), 0.0);
+  let models = json!({"provider": "gateway", "ok": true, "listed": true,
+    "models": [{"id": "claude-sonnet-5-5"}, {"id": "gemini-2.5-flash"},
+               {"id": "gpt-5-mini"}, {"id": "llama-4-maverick"},
+               {"id": "text-embedding-3-small"}]});
+  app.provider_models_done("gateway".into(), Ok(models.to_string()));
+  app.click("fix-model:gpt-5-mini");
+  app.click("fix-others");
+  check("start-no-model", &mut app);
+}
+
 // The splash in windows of every size: nothing of it may draw outside
 // the conversation's area (over the composer, the status line, the
 // sidebar or a side panel).

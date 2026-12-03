@@ -43,6 +43,7 @@ pub mod rewind;
 pub mod sandbox;
 pub mod settings;
 pub mod sidebar;
+pub mod start_fix;
 pub mod tasks;
 pub mod titles;
 
@@ -3325,12 +3326,21 @@ fn splash_children(app: &App, width: f32) -> Vec<Widget> {
           small_md(theme, c.text_secondary, 12.5),
         ));
       }
+      // A cause the app can fix: the fix, right here.
+      let problem = app.start_problem();
+      if let Some(p) = &problem {
+        children.extend(start_fix::start_fix(app, p, width));
+      }
       let mut buttons = vec![
         ui::icon_button(
           Icon::RotateCcw,
           "Try again",
           "reopen",
-          Look::Primary,
+          if problem.is_some() {
+            Look::Normal
+          } else {
+            Look::Primary
+          },
           theme,
         ),
         ui::icon_button(
@@ -3338,6 +3348,13 @@ fn splash_children(app: &App, width: f32) -> Vec<Widget> {
           "Choose a folder",
           "choose",
           Look::Normal,
+          theme,
+        ),
+        ui::icon_button(
+          Icon::Settings,
+          "Open Settings",
+          "fix-settings",
+          Look::Flat,
           theme,
         ),
       ];

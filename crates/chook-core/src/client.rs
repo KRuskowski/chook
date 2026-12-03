@@ -353,8 +353,10 @@ pub struct Options {
 }
 
 /// How long checking a key may take: generous, since a gateway that
-/// was asleep (Cloud Run scaled to zero) can need ~40 s to answer.
-const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
+/// was asleep (Cloud Run scaled to zero) can need ~40 s to answer. Also
+/// how long a session waits for the model list to choose a model when
+/// its provider has none.
+pub const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// What [`Client::check_key`] found out.
 #[derive(Debug, Clone, PartialEq)]

@@ -42,7 +42,7 @@ The key is typed without being shown. It is never accepted on the command line, 
 - the provider has no model list (HTTP 404): the key is stored with a note, and the first question shows whether it works;
 - the server cannot be reached, or answers with another error: chook explains and asks whether to store the key anyway.
 
-For a provider without a default model, chook asks for one (Enter skips) and writes it to the config file. Finally it offers to make the provider the default (`default = "<name>"`). Changes to the config file keep its comments and layout; if there is no config file yet, it is created from the commented template (`chook --init-config`).
+For a provider without a default model, chook asks for one (Enter skips) and writes it to the config file. A provider left without one still works: an interactive session, `chook serve` and the desktop app choose a chat model from its list when they start and say which one (and how to keep it with `chook config set providers.NAME.model MODEL`); only a question on the command line needs `-m` then. Finally it offers to make the provider the default (`default = "<name>"`). Changes to the config file keep its comments and layout; if there is no config file yet, it is created from the commented template (`chook --init-config`).
 
 Without a terminal, `chook config login <provider>` takes the key on stdin and does the same without asking (add `--url` for a new server, `--model`, `--default`, `--json` for a report of what happened); the desktop app's Settings use it (see [usage.md](usage.md#settings-from-the-shell-chook-config)).
 
