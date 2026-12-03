@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.8 — 2026-12-03
+
+chook now starts even when the chosen provider has no default model, and the desktop app helps you pick one instead of stopping with an error.
 
 chook now starts even when your provider has no model set, and the desktop app can fix the cause itself.
 
