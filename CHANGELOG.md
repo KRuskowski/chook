@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.9 — 2026-12-03
+
+chook starts at once even when your gateway is still waking up, and when it has to choose a model itself it now picks a sensible general one (and you can tell it which you prefer).
 
 - **Faster start with a provider that is slow to answer.** When a provider has no model set and its server first has to wake up, the desktop app used to wait up to 20 seconds before it showed anything. It now opens at once; the list of models fills in as soon as the server answers, and chook then chooses the model as before.
 - **A better model chosen for a provider without a default model.** chook used to choose an odd one from a long list (for example a Mistral model from a gateway that offers Gemini, Claude, GPT and many more). It now prefers a well-known, fast general model (such as Gemini Flash or Claude Sonnet, or an alias like `gemini` that the provider keeps current), then the most capable ones, and small or special-purpose models last; models for embeddings, speech or pictures are never chosen. The full order is in the provider guide (docs/providers.md).

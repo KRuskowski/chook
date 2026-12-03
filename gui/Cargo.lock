@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "chook-gui"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "chook-protocol",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "chook-protocol"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "serde",
  "serde_json",
