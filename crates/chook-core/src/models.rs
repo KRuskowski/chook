@@ -16,6 +16,14 @@
 //!
 //! A model that matches nothing has no tier, no effort and no price:
 //! chook then sends no effort and shows none.
+//!
+//! `prefer` in the same section lists the models to choose first when a
+//! provider has no default model (see [`pick_chat_model`]):
+//!
+//! ```toml
+//! [models]
+//! prefer = ["gemini", "claude-sonnet*"]
+//! ```
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -84,6 +92,50 @@ pub struct ModelConfig {
   pub vision: Option<bool>,
   /// The context window in tokens: how much one request may hold.
   pub context: Option<u64>,
+}
+
+/// The config file's `[models]`: `prefer`, and a `[models."pattern"]`
+/// section per model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelsConfig {
+  /// The models to choose first for a provider without a default model,
+  /// by name or glob, the most wanted first.
+  pub prefer: Vec<String>,
+  /// What chook should know about models, by name or glob.
+  pub sections: BTreeMap<String, ModelConfig>,
+}
+
+impl<'de> Deserialize<'de> for ModelsConfig {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    use serde::de::Error;
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    let mut out = ModelsConfig::default();
+    for (key, value) in raw {
+      match value {
+        // `prefer = [...]` (a model called `prefer` is a table).
+        toml::Value::Array(list) if key == "prefer" => {
+          for v in list {
+            match v {
+              toml::Value::String(p) => out.prefer.push(p),
+              other => {
+                return Err(D::Error::custom(format!(
+                  "models.prefer: {other} is not a model name in quotes"
+                )));
+              }
+            }
+          }
+        }
+        toml::Value::String(p) if key == "prefer" => out.prefer.push(p),
+        value => {
+          let section = value
+            .try_into::<ModelConfig>()
+            .map_err(|e| D::Error::custom(format!("models.{key}: {e}")))?;
+          out.sections.insert(key, section);
+        }
+      }
+    }
+    Ok(out)
+  }
 }
 
 /// What is known about one model.
@@ -317,9 +369,13 @@ const KNOWN: &[Known] = &[
 /// The config file's `[models]` sections, installed at startup.
 static CONFIGURED: RwLock<Vec<(String, ModelConfig)>> = RwLock::new(Vec::new());
 
+/// The config file's `[models] prefer`, installed at startup.
+static PREFERRED: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
 /// Uses `[models]` from the config file from now on.
-pub fn install(configured: &BTreeMap<String, ModelConfig>) {
-  *CONFIGURED.write().expect("models lock") = sorted(configured);
+pub fn install(configured: &ModelsConfig) {
+  *CONFIGURED.write().expect("models lock") = sorted(&configured.sections);
+  *PREFERRED.write().expect("models lock") = configured.prefer.clone();
 }
 
 /// Exact names first, then globs, the most specific (most literal
@@ -489,36 +545,124 @@ pub fn chat_model(model: &str) -> bool {
   !base.is_empty() && !NOT_FOR_CHAT.iter().any(|w| base.contains(w))
 }
 
-/// The model to chat with when a provider has no default model: one of
-/// `listed` (the provider's list), the same one for the same list. Only
-/// models to chat with; those chook knows a tier of first (the config
-/// file's `[models]` included), standard before frontier before light;
-/// a name without a date before a dated one; then the highest name (the
-/// newest version, as names go).
+/// Well-known general models of the standard tier, after any `vendor/`
+/// prefix: fast, able and not expensive. The first choice for a
+/// provider without a default model (when the catalog, or the config
+/// file, says they are of the standard tier).
+const GENERAL: &[&str] = &[
+  "gemini",
+  "gemini*flash*",
+  "claude-sonnet*",
+  "gpt-*mini*",
+  "o4-mini*",
+];
+
+/// Words of a name that make a model a last choice: small ones, and
+/// those made for one kind of work.
+const SPECIALTY: &[&str] = &["lite", "nano", "tiny", "vision", "ocr"];
+
+/// The model to chat with when a provider has no default model, and the
+/// one the model lists recommend: one of `listed` (the provider's list,
+/// in its order), or None when it has no model to chat with. Models for
+/// embeddings, speech, pictures and moderation are never chosen. First
+/// the user's `[models] prefer` (the first pattern that matches a
+/// model), then by kind (see [`class`]); among equals a name without a
+/// version number (an alias the provider keeps current, `gemini`)
+/// before versioned ones, an undated name before a dated snapshot, the
+/// newest version of a family, and then the one the provider lists
+/// first.
 pub fn pick_chat_model(listed: &[String]) -> Option<String> {
-  pick_from(listed, &CONFIGURED.read().expect("models lock"))
+  pick_from(
+    listed,
+    &CONFIGURED.read().expect("models lock"),
+    &PREFERRED.read().expect("models lock"),
+  )
 }
 
 fn pick_from(
   listed: &[String],
   configured: &[(String, ModelConfig)],
+  prefer: &[String],
 ) -> Option<String> {
-  let rank = |m: &str| match lookup(m, configured).tier {
-    Some(Tier::Standard) => 0,
-    Some(Tier::Frontier) => 1,
-    Some(Tier::Light) => 2,
-    None => 3,
+  let wanted = |m: &str| {
+    prefer
+      .iter()
+      .position(|p| glob(p, m) || glob(p, base_name(m)))
+      .unwrap_or(prefer.len())
   };
-  listed
+  let key = |m: &str| {
+    (
+      wanted(m),
+      class(m, configured),
+      base_name(m).chars().any(|c| c.is_ascii_digit()),
+      dated(m),
+    )
+  };
+  let chat: Vec<&String> = listed.iter().filter(|m| chat_model(m)).collect();
+  let best = chat.iter().map(|m| key(m)).min()?;
+  let tied: Vec<&String> =
+    chat.into_iter().filter(|m| key(m) == best).collect();
+  // The newest of each family; then the provider's order.
+  tied
     .iter()
-    .filter(|m| chat_model(m))
-    .min_by(|a, b| {
-      (rank(a), dated(a))
-        .cmp(&(rank(b), dated(b)))
-        .then_with(|| base_name(b).cmp(base_name(a)))
-        .then_with(|| b.cmp(a))
+    .find(|m| {
+      !tied
+        .iter()
+        .any(|o| family(o) == family(m) && version(o) > version(m))
     })
-    .cloned()
+    .map(|m| m.to_string())
+}
+
+/// What kind of model `model` is, the first choice lowest: 0 a general
+/// model of the standard tier ([`GENERAL`]), 1 a frontier model, 2
+/// another model of the standard tier, 3 one chook knows no tier of, 4
+/// a light one or one for a special purpose ([`SPECIALTY`]).
+fn class(model: &str, configured: &[(String, ModelConfig)]) -> u8 {
+  let base = base_name(model).to_lowercase();
+  let tier = lookup(model, configured).tier;
+  if tier == Some(Tier::Light) || SPECIALTY.iter().any(|w| base.contains(w)) {
+    return 4;
+  }
+  match tier {
+    Some(Tier::Standard) if GENERAL.iter().any(|p| glob(p, &base)) => 0,
+    Some(Tier::Frontier) => 1,
+    Some(Tier::Standard) => 2,
+    _ => 3,
+  }
+}
+
+/// The name with its version numbers left out (`claude-sonnet-#-#`,
+/// `gemini-#-flash`): the models of one family share it.
+fn family(model: &str) -> String {
+  let base = base_name(model).to_lowercase();
+  let mut out = String::new();
+  let mut chars = base.chars().peekable();
+  while let Some(c) = chars.next() {
+    if !c.is_ascii_digit() {
+      out.push(c);
+      continue;
+    }
+    // A number, with the dots inside it (`3.7`).
+    while let Some(&n) = chars.peek() {
+      if n.is_ascii_digit() || n == '.' {
+        chars.next();
+      } else {
+        break;
+      }
+    }
+    out.push('#');
+  }
+  out
+}
+
+/// The numbers in the name, in order: a higher one is a newer version
+/// of the same family.
+fn version(model: &str) -> Vec<u64> {
+  base_name(model)
+    .split(|c: char| !c.is_ascii_digit())
+    .filter(|p| !p.is_empty())
+    .map(|p| p.parse().unwrap_or(u64::MAX))
+    .collect()
 }
 
 /// True when the name ends in a date (`-20251001`, `-2025-08-07`,
@@ -616,7 +760,7 @@ mod tests {
   fn the_model_picked_for_a_provider_without_one() {
     let names =
       |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
-    let pick = |v: &[&str]| pick_from(&names(v), &[]);
+    let pick = |v: &[&str]| pick_from(&names(v), &[], &[]);
     // A chat model, never the embedding model before it.
     assert_eq!(
       pick(&["text-embedding-3-small", "chat-model"]).as_deref(),
@@ -649,10 +793,35 @@ mod tests {
       pick(&["claude-sonnet-4-6", "claude-sonnet-5-5"]).as_deref(),
       Some("claude-sonnet-5-5")
     );
-    // The order of the list does not matter.
-    let a = pick(&["b-model", "a-model", "c-model"]);
-    let b = pick(&["c-model", "b-model", "a-model"]);
-    assert_eq!(a, b);
+    // Among equals, the one the provider lists first.
+    assert_eq!(
+      pick(&["b-model", "a-model", "c-model"]).as_deref(),
+      Some("b-model")
+    );
+    assert_eq!(
+      pick(&["c-model", "b-model", "a-model"]).as_deref(),
+      Some("c-model")
+    );
+    // The newest of a family, wherever it is listed.
+    assert_eq!(
+      pick(&["gemini-3.5-flash", "gemini-3.7-flash", "gemini-2.5-flash"])
+        .as_deref(),
+      Some("gemini-3.7-flash")
+    );
+    // A general model of the standard tier before other standard ones,
+    // and before frontier ones; light and special ones last.
+    assert_eq!(
+      pick(&["mistral-medium", "llama-4", "gpt-oss", "gpt-5-mini"]).as_deref(),
+      Some("gpt-5-mini")
+    );
+    assert_eq!(
+      pick(&["mistral-medium", "claude-opus-5-5"]).as_deref(),
+      Some("claude-opus-5-5")
+    );
+    assert_eq!(
+      pick(&["gpt-5-nano", "zz-unknown", "llama-3.2-vision"]).as_deref(),
+      Some("zz-unknown")
+    );
     // A tier from the config file counts like a built-in one.
     let configured = sorted(&BTreeMap::from([(
       "house-chat".to_string(),
@@ -662,9 +831,129 @@ mod tests {
       },
     )]));
     assert_eq!(
-      pick_from(&names(&["zz-unknown", "house-chat"]), &configured).as_deref(),
+      pick_from(&names(&["zz-unknown", "house-chat"]), &configured, &[])
+        .as_deref(),
       Some("house-chat")
     );
+  }
+
+  /// A LiteLLM gateway's list as it came, in its order.
+  const GATEWAY: &[&str] = &[
+    "gemini",
+    "gemini-pro",
+    "gemini-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.7-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-embedding",
+    "gemma-4",
+    "claude-sonnet-4-6",
+    "claude-opus-4-7",
+    "claude-haiku-4-5",
+    "gpt-oss",
+    "llama-4-maverick",
+    "deepseek-v3.2",
+    "glm-4.7",
+    "grok-4",
+    "mistral-medium",
+    "mistral-small",
+    "text-embedding-005",
+  ];
+
+  #[test]
+  fn a_gateway_with_many_models_gets_its_general_one() {
+    let names =
+      |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    let listed = names(GATEWAY);
+    assert_eq!(pick_chat_model(&listed).as_deref(), Some("gemini"));
+    // In any order.
+    let mut reversed = listed.clone();
+    reversed.reverse();
+    assert_eq!(pick_chat_model(&reversed).as_deref(), Some("gemini"));
+    // Without the alias: the newest general one.
+    let without: Vec<String> =
+      listed.iter().filter(|m| *m != "gemini").cloned().collect();
+    assert_eq!(
+      pick_from(&without, &[], &[]).as_deref(),
+      Some("gemini-3.7-flash")
+    );
+  }
+
+  #[test]
+  fn the_users_preference_comes_first() {
+    let listed: Vec<String> = GATEWAY.iter().map(|s| s.to_string()).collect();
+    let prefer = |p: &[&str]| -> Option<String> {
+      let p: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+      pick_from(&listed, &[], &p)
+    };
+    assert_eq!(
+      prefer(&["claude-sonnet*"]).as_deref(),
+      Some("claude-sonnet-4-6")
+    );
+    // The first pattern that matches a model wins.
+    assert_eq!(
+      prefer(&["nothing-like-it", "GLM*", "gemini"]).as_deref(),
+      Some("glm-4.7")
+    );
+    // Several models match: chook's own order among them.
+    assert_eq!(prefer(&["gemini-*"]).as_deref(), Some("gemini-3.7-flash"));
+    // A vendor prefix is matched with or without it.
+    let routed = ["openrouter/x-chat".to_string(), "vendor/y-chat".into()];
+    let p = ["y-chat".to_string()];
+    assert_eq!(
+      pick_from(&routed, &[], &p).as_deref(),
+      Some("vendor/y-chat")
+    );
+    // Nothing matches: the built-in order.
+    assert_eq!(prefer(&["gpt-9*"]).as_deref(), Some("gemini"));
+  }
+
+  #[test]
+  fn an_embedding_model_is_never_chosen() {
+    let only = |v: &[&str], p: &[&str]| -> Option<String> {
+      let v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+      let p: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+      pick_from(&v, &[], &p)
+    };
+    let embeddings = ["gemini-embedding", "text-embedding-005"];
+    assert_eq!(only(&embeddings, &[]), None);
+    // Not even when asked for.
+    assert_eq!(only(&embeddings, &["*embedding*"]), None);
+    assert_eq!(
+      only(&["gemini-embedding", "zz-chat"], &["gemini*"]).as_deref(),
+      Some("zz-chat")
+    );
+    for m in ["tts-1", "whisper-1", "gpt-image-1", "imagen-4", "veo-3"] {
+      assert_eq!(only(&[m], &["*"]), None, "{m}");
+    }
+  }
+
+  #[test]
+  fn the_models_section_takes_prefer() {
+    #[derive(Deserialize)]
+    struct File {
+      models: ModelsConfig,
+    }
+    let text = r#"
+      [models]
+      prefer = ["gemini", "claude-sonnet*"]
+
+      [models."my-frontier"]
+      tier = "frontier"
+    "#;
+    let f: File = toml::from_str(text).unwrap();
+    assert_eq!(f.models.prefer, ["gemini", "claude-sonnet*"]);
+    assert_eq!(f.models.sections["my-frontier"].tier, Some(Tier::Frontier));
+    let one: File = toml::from_str("[models]\nprefer = \"gemini\"").unwrap();
+    assert_eq!(one.models.prefer, ["gemini"]);
+    assert!(toml::from_str::<File>("[models]\nprefer = [1]").is_err());
+    let bad = toml::from_str::<File>("[models.x]\neffort = [\"huge\"]");
+    let e = bad.err().expect("a bad section").to_string();
+    assert!(e.contains("models.x"), "{e}");
   }
 
   #[test]

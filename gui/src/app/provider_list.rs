@@ -20,8 +20,9 @@ use chook_protocol::{
 pub enum Reach {
   /// Its key is being tried.
   Checking,
-  /// It answered with its list of models.
-  Works(Vec<String>),
+  /// It answered with its list of models (sorted), and the one chook
+  /// recommends among them.
+  Works(Vec<String>, Option<String>),
   /// It answered, but lists no models: the key could not be tried.
   Unlisted,
   /// It did not work: `rejected`, `unreachable`, `unexpected` or
@@ -191,7 +192,7 @@ pub fn status_chip(
   }
   match reach {
     Some(Reach::Checking) => ("checking…".into(), Tone::Busy),
-    Some(Reach::Works(models)) => {
+    Some(Reach::Works(models, _)) => {
       let n = chat_models(models, "").len();
       let words = match n {
         0 => "works".to_string(),
@@ -384,7 +385,7 @@ impl App {
       })
     });
     let reach = match report {
-      Ok(r) if r.ok && r.checked => Reach::Works(r.models),
+      Ok(r) if r.ok && r.checked => Reach::Works(r.models, r.recommended),
       Ok(r) if r.ok => Reach::Unlisted,
       Ok(r) => match r.problem {
         Some(p) => Reach::Problem {
@@ -403,10 +404,12 @@ impl App {
     };
     if let Some(v) = &mut self.settings_view {
       v.busy.remove(provider);
-      if let (Some(e), Reach::Works(models)) = (&mut v.edit, &reach)
+      if let (Some(e), Reach::Works(models, recommended)) =
+        (&mut v.edit, &reach)
         && e.provider == provider
       {
         e.models = models.clone();
+        e.recommended = recommended.clone();
       }
     }
     self.set_reach(provider, reach, false);
@@ -423,9 +426,13 @@ impl App {
         kind: p.kind.clone(),
         detail: p.detail.clone(),
       },
-      None if r.listed => {
-        Reach::Works(r.models.iter().map(|m| m.id.clone()).collect())
-      }
+      None if r.listed => Reach::Works(
+        r.models.iter().map(|m| m.id.clone()).collect(),
+        r.models
+          .iter()
+          .find(|m| m.recommended)
+          .map(|m| m.id.clone()),
+      ),
       None => Reach::Unlisted,
     };
     self.set_reach(name, reach, false);

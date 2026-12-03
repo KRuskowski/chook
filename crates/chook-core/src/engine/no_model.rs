@@ -45,7 +45,7 @@ pub(super) async fn listed(
   provider: &str,
   say: impl Fn(String),
 ) -> Result<Vec<String>, String> {
-  match models.get(PATIENCE, false).await {
+  match models.listed(PATIENCE, false).await {
     Ok(names) => return Ok(names),
     Err(_) if models.pending() => say(format!(
       "{provider} has no default model; asking it for its models to choose \
@@ -53,7 +53,7 @@ pub(super) async fn listed(
     )),
     Err(e) => return Err(e),
   }
-  models.get(KEY_CHECK_TIMEOUT - PATIENCE, false).await
+  models.listed(KEY_CHECK_TIMEOUT - PATIENCE, false).await
 }
 
 /// [`listed`] for a provider the session does not use yet (`client`).

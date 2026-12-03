@@ -62,6 +62,11 @@
           ],
           "default": null
         },
+        "recommended": {
+          "default": false,
+          "description": "The model chook recommends from this list: the one it chooses for\na provider without a default model (the user's `[models] prefer`\nfirst, see docs/providers.md). At most one in a list; a client\nshows it first.",
+          "type": "boolean"
+        },
         "start_level": {
           "anyOf": [
             {

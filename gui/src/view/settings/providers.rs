@@ -676,7 +676,13 @@ fn edit_card(app: &App, e: &EditForm, width: f32) -> Widget {
       .into_iter()
       .filter(|m| *m != e.model.trim())
       .collect();
-    lines.extend(model_chips(app, &models, "cfg-edit-model", width));
+    lines.extend(model_chips(
+      app,
+      &models,
+      e.recommended.as_deref(),
+      "cfg-edit-model",
+      width,
+    ));
   }
   let (words, color) = match p {
     Some(p) => key_words(p, theme),
@@ -799,7 +805,13 @@ fn added_card(app: &App, added: &Added, width: f32) -> Widget {
         ],
       ));
       let matching = added.matching();
-      lines.extend(model_chips(app, &matching, "cfg-added-model", width));
+      lines.extend(model_chips(
+        app,
+        &matching,
+        added.recommended.as_deref(),
+        "cfg-added-model",
+        width,
+      ));
     }
   }
   if let Some(e) = app

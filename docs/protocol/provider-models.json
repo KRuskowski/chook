@@ -80,6 +80,11 @@
           ],
           "default": null
         },
+        "recommended": {
+          "default": false,
+          "description": "The model chook recommends from this list: the one it chooses for\na provider without a default model (the user's `[models] prefer`\nfirst, see docs/providers.md). At most one in a list; a client\nshows it first.",
+          "type": "boolean"
+        },
         "start_level": {
           "anyOf": [
             {
@@ -162,7 +167,7 @@
     },
     "models": {
       "default": [],
-      "description": "Its models, sorted; `current` is never set.",
+      "description": "Its models, sorted; `current` is never set, `recommended` on the\none chook would choose.",
       "items": {
         "$ref": "#/$defs/ModelInfo"
       },

@@ -1802,7 +1802,7 @@ impl Repl {
       }
       Event::ContinueResolved { .. } => Ok(()),
       // Only `chook serve` says so; the terminal's commands come here.
-      Event::RequestWaiting { .. } => Ok(()),
+      Event::RequestWaiting { .. } | Event::ModelsChanged { .. } => Ok(()),
       Event::Notice { kind, text } => {
         print_notice(kind, &text);
         Ok(())

@@ -135,6 +135,11 @@ fn path() -> Result<std::path::PathBuf> {
 }
 
 fn run(command: ConfigCommand) -> Result<String> {
+  // What the config says about models, for the one chook recommends
+  // (an unreadable config is reported by the command itself).
+  if let Ok(file) = config::load_file_config() {
+    chook_core::models::install(&file.models);
+  }
   match command {
     ConfigCommand::Show { json } => {
       let report = config_edit::report(config::config_path().as_deref());
@@ -305,7 +310,8 @@ fn login(
     Ok((Some(done), was_default)) => {
       report.ok = true;
       report.url = Some(done.provider.url.clone());
-      report.models = done.models;
+      report.recommended = chook_core::models::pick_chat_model(&done.models);
+      report.models = sorted(done.models);
       report.model = done.provider.model.clone();
       report.stored = done.stored.map(|p| p.label().to_string());
       report.default = done.made_default || was_default;
@@ -373,7 +379,8 @@ fn check(provider: &str) -> LoginReport {
     Ok(KeyCheck::Works(models)) => {
       report.ok = true;
       report.checked = true;
-      report.models = models;
+      report.recommended = chook_core::models::pick_chat_model(&models);
+      report.models = sorted(models);
     }
     Ok(KeyCheck::NoModelList) => report.ok = true,
     Ok(KeyCheck::Rejected(d)) => report.problem = Some(problem("rejected", &d)),
@@ -388,12 +395,15 @@ fn check(provider: &str) -> LoginReport {
   report
 }
 
+/// `names` by name.
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+  names.sort();
+  names
+}
+
 /// `chook config models`: the provider's models as its list says now,
 /// with what chook knows about each ([models] of the config included).
 fn models(provider: &str) -> ProviderModels {
-  if let Ok(file) = config::load_file_config() {
-    chook_core::models::install(&file.models);
-  }
   let checked = check(provider);
   ProviderModels {
     provider: checked.provider,
@@ -402,7 +412,11 @@ fn models(provider: &str) -> ProviderModels {
     models: checked
       .models
       .iter()
-      .map(|id| chook_core::proto::model_info(id, false))
+      .map(|id| {
+        let mut info = chook_core::proto::model_info(id, false);
+        info.recommended = checked.recommended.as_ref() == Some(id);
+        info
+      })
       .collect(),
     model: checked.model,
     problem: checked.problem,

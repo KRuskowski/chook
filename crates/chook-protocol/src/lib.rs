@@ -684,6 +684,12 @@ pub struct ModelInfo {
   /// The session uses this model.
   #[serde(default)]
   pub current: bool,
+  /// The model chook recommends from this list: the one it chooses for
+  /// a provider without a default model (the user's `[models] prefer`
+  /// first, see docs/providers.md). At most one in a list; a client
+  /// shows it first.
+  #[serde(default)]
+  pub recommended: bool,
 }
 
 /// Spend and limit of the key, when the provider reports them.
@@ -1988,6 +1994,15 @@ pub enum Event {
   /// client can show "after this turn" instead of a spinner. Reads never
   /// wait and never get this.
   RequestWaiting { id: Id, method: String },
+  /// The provider's model list came (`models`, with the session's model
+  /// `current` and chook's choice `recommended`), or could not be read
+  /// (`error`, `models` empty). Sent after `initialize` when its result
+  /// said `models_pending`.
+  ModelsChanged {
+    models: Vec<ModelInfo>,
+    #[serde(default)]
+    error: Option<String>,
+  },
   /// A newer chook release is published (the daily look, see
   /// docs/updates.md): `version` (e.g. `0.2.0`), the running `current`
   /// one, and the release page. Sent at most once per new version and
@@ -2271,12 +2286,18 @@ pub struct InitializeResult {
   /// chook's own version.
   pub server_version: String,
   pub capabilities: Capabilities,
-  /// The provider's models; empty when it did not list them in time.
+  /// The provider's models, when they were there already; else empty
+  /// and `models_pending`.
   #[serde(default)]
   pub models: Vec<ModelInfo>,
-  /// Why `models` is empty, if it is.
+  /// Why `models` is empty, if the list could not be read.
   #[serde(default)]
   pub models_error: Option<String>,
+  /// The list was asked for and has not come yet: a `models_changed`
+  /// event brings it (or why there is none). `initialize` never waits
+  /// for it; chook 0.2.8 and earlier waited up to 20 s.
+  #[serde(default)]
+  pub models_pending: bool,
   pub status: Status,
   pub sandbox: SandboxReport,
   /// A chicken fact for the client's start screen, one of those the
@@ -5077,6 +5098,10 @@ pub struct LoginReport {
   /// The provider's models, sorted (empty when it lists none).
   #[serde(default)]
   pub models: Vec<String>,
+  /// The one of `models` chook recommends (and chooses when the
+  /// provider has no default model); a client shows it first.
+  #[serde(default)]
+  pub recommended: Option<String>,
   /// The provider's default model now.
   #[serde(default)]
   pub model: Option<String>,
@@ -5121,7 +5146,8 @@ pub struct ProviderModels {
   /// The provider answered with a list of models.
   #[serde(default)]
   pub listed: bool,
-  /// Its models, sorted; `current` is never set.
+  /// Its models, sorted; `current` is never set, `recommended` on the
+  /// one chook would choose.
   #[serde(default)]
   pub models: Vec<ModelInfo>,
   /// Its default model, from the config.

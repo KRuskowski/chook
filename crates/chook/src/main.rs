@@ -1911,7 +1911,8 @@ async fn info(cli: Cli, provider: Provider) -> Result<ExitCode> {
     let task =
       anim::Task::start(&format!("asking {} for its models", provider.name));
     match client.models().await {
-      Ok(names) => {
+      Ok(mut names) => {
+        names.sort();
         task.done(&format!("{} models from {}", names.len(), provider.name));
         for name in names {
           ui::print_text(&name, "");

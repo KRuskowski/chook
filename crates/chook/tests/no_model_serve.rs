@@ -8,6 +8,9 @@
 //! - its list cannot be read (nothing listens): `initialize` succeeds, a
 //!   question is refused with what to do and comes back, and a model
 //!   picked with `model/set` answers;
+//! - its list takes 20 s (a gateway waking up): `initialize` answers at
+//!   once with the list pending, `models_changed` brings it later, and
+//!   the session then chooses its model and answers;
 //! - a question on the command line (`chook "..."`) cannot ask anybody:
 //!   it ends with an error that says how to give a model.
 //!
@@ -21,6 +24,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::Server;
 use serde_json::{Value, json};
@@ -31,6 +35,12 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// A gateway on a port of its own: lists `models` (`GET .../models`)
 /// and answers each chat request with `answer`.
 fn gateway(models: &[&str]) -> (String, Log) {
+  slow_gateway(models, Duration::ZERO)
+}
+
+/// [`gateway`] that takes `delay` to send its list, like a gateway that
+/// was asleep (a cold start).
+fn slow_gateway(models: &[&str], delay: Duration) -> (String, Log) {
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   let base = format!("http://{}", listener.local_addr().unwrap());
   let list: Vec<Value> = models.iter().map(|m| json!({"id": m})).collect();
@@ -68,6 +78,7 @@ fn gateway(models: &[&str]) -> (String, Log) {
           return;
         }
         if first.starts_with("GET") {
+          std::thread::sleep(delay);
           let _ = write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -170,6 +181,47 @@ fn a_provider_without_a_model_starts_with_a_chat_model_of_its_list() {
   let text = changed["notices"].to_string();
   assert!(text.contains("chose chat-model"), "{text}");
   assert!(text.contains("providers.two.model"), "{text}");
+}
+
+#[test]
+fn initialize_does_not_wait_for_a_slow_model_list() {
+  let (home, project) = world();
+  let (base, log) = slow_gateway(
+    &["text-embedding-3-small", "chat-model"],
+    Duration::from_secs(20),
+  );
+  write_config(home.path(), &base, "");
+  let (mut server, init) =
+    Server::launch_args(home.path(), &project, &[], &[], json!({}));
+  // 0.2.8 waited up to 20 s here for the list.
+  assert!(
+    server.init_took < Duration::from_secs(1),
+    "initialize took {:?}",
+    server.init_took
+  );
+  assert_eq!(init["models_pending"], true, "{init}");
+  assert_eq!(init["models"], json!([]), "{init}");
+  assert!(init["models_error"].is_null(), "{init}");
+  assert_eq!(init["status"]["model"], "", "{init}");
+  common::fits("initialize-result.json", &init);
+
+  let events = server.turn(json!({"text": "hello"}));
+  let end = finished(&events);
+  assert!(end["error"].is_null(), "{end}");
+  assert_eq!(end["model"], "chat-model", "{end}");
+  assert_eq!(log.lock().unwrap().as_slice(), ["chat-model"]);
+  let listed = common::of(&events, "models_changed");
+  assert_eq!(listed.len(), 1, "{events:?}");
+  let models = listed[0]["models"].as_array().expect("models");
+  let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+  assert_eq!(ids, ["chat-model", "text-embedding-3-small"]);
+  let recommended: Vec<&str> = models
+    .iter()
+    .filter(|m| m["recommended"] == true)
+    .filter_map(|m| m["id"].as_str())
+    .collect();
+  assert_eq!(recommended, ["chat-model"]);
+  common::fits("event.json", listed[0]);
 }
 
 #[test]

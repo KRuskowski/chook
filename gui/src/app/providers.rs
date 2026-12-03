@@ -140,6 +140,7 @@ impl App {
               vision: None,
               context: None,
               current: false,
+              recommended: false,
             });
           }
           (GroupState::Ready, list)

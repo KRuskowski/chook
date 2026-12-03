@@ -621,25 +621,36 @@ fn waiting_note(app: &App, waited: f32) -> Widget {
 }
 
 /// Models as buttons that pick one (`action:MODEL`), as many as fit in
-/// `width`, and how many more there are.
+/// `width`, and how many more there are. The one chook recommends comes
+/// first, marked so.
 pub(crate) fn model_chips(
   app: &App,
   models: &[&str],
+  recommended: Option<&str>,
   action: &str,
   width: f32,
 ) -> Vec<Widget> {
   let theme = &app.theme;
   let mut chips = Vec::new();
   let mut used = 0.0;
-  for m in models.iter().take(MODEL_CHOICES) {
-    let text = ui::fit(m, FontFace::Sans, 12.5, 220.0);
+  for m in recommended_first(models, recommended)
+    .iter()
+    .take(MODEL_CHOICES)
+  {
+    let best = Some(*m) == recommended;
+    let text = if best {
+      format!("{} · recommended", ui::fit(m, FontFace::Sans, 12.5, 200.0))
+    } else {
+      ui::fit(m, FontFace::Sans, 12.5, 220.0)
+    };
     let w = ui::button_width(&text) - 6.0;
     if used + w > width - 40.0 && !chips.is_empty() {
       break;
     }
     used += w + 6.0;
     let action = format!("{action}:{m}");
-    let mut b = ui::button_sized(&text, &action, Look::Flat, theme, w, 28.0);
+    let look = if best { Look::Normal } else { Look::Flat };
+    let mut b = ui::button_sized(&text, &action, look, theme, w, 28.0);
     ui::ease_hover(&mut b, app.hover(&action));
     chips.push(b);
   }
@@ -656,6 +667,16 @@ pub(crate) fn model_chips(
     ));
   }
   out
+}
+
+/// `models` with `recommended` (when among them) first.
+pub(crate) fn recommended_first<'a>(
+  models: &[&'a str],
+  recommended: Option<&str>,
+) -> Vec<&'a str> {
+  let (first, rest): (Vec<&str>, Vec<&str>) =
+    models.iter().partition(|m| Some(**m) == recommended);
+  first.into_iter().chain(rest).collect()
 }
 
 /// How many models the card offers to choose from at once.

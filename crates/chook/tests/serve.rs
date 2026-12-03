@@ -330,14 +330,14 @@ fn a_whole_turn_over_json_rpc() {
   let result = &init["result"];
   assert_eq!(result["protocol_version"], 1, "{init}");
   assert_eq!(result["capabilities"]["approvals"], true);
-  let models: Vec<&str> = result["models"]
-    .as_array()
-    .unwrap()
-    .iter()
-    .map(|m| m["id"].as_str().unwrap())
-    .collect();
-  assert_eq!(models, ["mock-a", "mock-b"]);
-  assert_eq!(result["models"][0]["current"], true);
+  // The model list never holds up the answer: `models_changed` brings
+  // it (it is in the answer only when it was there already).
+  let mut listed = None;
+  if result["models_pending"] == true {
+    assert_eq!(result["models"], json!([]), "{init}");
+  } else {
+    listed = Some(result["models"].clone());
+  }
   assert_eq!(result["status"]["mode"], "ask");
   assert_eq!(result["status"]["model"], "mock-a");
   let root = result["sandbox"]["root"].as_str().unwrap();
@@ -400,6 +400,28 @@ fn a_whole_turn_over_json_rpc() {
     }
   };
   assert!(answered, "no approval request in {events:#?}");
+  let listed = match listed {
+    Some(models) => models,
+    None => {
+      let seen = events.iter().find(|e| e["type"] == "models_changed");
+      let event = match seen {
+        Some(e) => e.clone(),
+        None => wait_event(&server, &mut events, "models_changed", |e| {
+          e["type"] == "models_changed"
+        }),
+      };
+      assert!(event["error"].is_null(), "{event}");
+      event["models"].clone()
+    }
+  };
+  let models: Vec<&str> = listed
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|m| m["id"].as_str().unwrap())
+    .collect();
+  assert_eq!(models, ["mock-a", "mock-b"]);
+  assert_eq!(listed[0]["current"], true);
   let kinds: Vec<&str> =
     events.iter().map(|e| e["type"].as_str().unwrap()).collect();
   assert_eq!(kinds[0], "session_started", "{kinds:?}");

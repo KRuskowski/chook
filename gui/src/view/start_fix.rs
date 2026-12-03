@@ -24,7 +24,7 @@ pub fn start_fix(app: &App, p: &StartProblem, width: f32) -> Vec<Widget> {
         ),
         small_md(theme, c.text, 14.0),
       ));
-      let (models, why) = app.fix_models(name);
+      let (models, recommended, why) = app.fix_models(name);
       let hint = if models.is_empty() {
         "the model's name"
       } else {
@@ -64,7 +64,13 @@ pub fn start_fix(app: &App, p: &StartProblem, width: f32) -> Vec<Widget> {
             .label(12.5),
         );
       }
-      lines.extend(model_chips(app, &matching, "fix-model", width));
+      lines.extend(model_chips(
+        app,
+        &matching,
+        recommended.as_deref(),
+        "fix-model",
+        width,
+      ));
       if let Some(why) = why {
         lines.push(ui::label(
           &ui::fit(

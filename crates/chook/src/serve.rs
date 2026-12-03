@@ -40,9 +40,8 @@ use tokio::sync::mpsc;
 use crate::Cli;
 use crate::permissions::Mode;
 
-/// How long `initialize` waits for the provider's model list.
-const MODELS_WAIT: Duration = Duration::from_secs(20);
-/// `model/list` waits this long unless told otherwise.
+/// `model/list` waits this long unless told otherwise; also how long
+/// the list is waited for after `initialize` (`models_changed`).
 const LIST_WAIT: Duration = Duration::from_secs(90);
 
 /// The first argument that starts the server.
@@ -467,12 +466,15 @@ async fn serve(
       return Err(e);
     }
   };
-  let (models, models_error) = if !params.list_models {
-    (Vec::new(), None)
+  // The model list never holds up the answer (a gateway waking up takes
+  // a minute): what is there, else `models_changed` brings it.
+  let (models, models_error, models_pending) = if !params.list_models {
+    (Vec::new(), None, false)
   } else {
-    match engine.list_models(false, MODELS_WAIT).await {
-      Ok(list) => (list.models, None),
-      Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    match engine.models_now() {
+      Some(Ok(list)) => (list.models, None, false),
+      Some(Err(e)) => (Vec::new(), Some(format!("{e:#}")), false),
+      None => (Vec::new(), None, true),
     }
   };
   let sandbox = engine.sandbox();
@@ -495,6 +497,7 @@ async fn serve(
     },
     models,
     models_error,
+    models_pending,
     status: engine.status(),
     sandbox,
     fact: crate::fun::enabled().then(|| crate::fun::cluck().to_string()),
@@ -508,6 +511,22 @@ async fn serve(
     chook_core::updates::spawn(check, engine.sink());
   }
   events.release();
+  if models_pending {
+    let engine = engine.clone();
+    tokio::spawn(async move {
+      let event = match engine.list_models(false, LIST_WAIT).await {
+        Ok(list) => Event::ModelsChanged {
+          models: list.models,
+          error: None,
+        },
+        Err(e) => Event::ModelsChanged {
+          models: Vec::new(),
+          error: Some(format!("{e:#}")),
+        },
+      };
+      engine.sink().emit(event);
+    });
+  }
 
   loop {
     let text = match lines.next_line().await {

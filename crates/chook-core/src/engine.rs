@@ -1522,16 +1522,40 @@ impl Engine {
     let names = self
       .shared
       .models
-      .get(wait, refresh)
+      .listed(wait, refresh)
       .await
       .map_err(|e| anyhow!(e))?;
+    Ok(self.model_list(&names))
+  }
+
+  /// The provider's models if they are there already; never waits (the
+  /// request starts, and [`Engine::list_models`] waits for it). None
+  /// while it is on its way.
+  pub fn models_now(&self) -> Option<Result<p::ModelList>> {
+    self.shared.models.start(false);
+    let listed = self.shared.models.poll_listed()?;
+    Some(
+      listed
+        .map(|names| self.model_list(&names))
+        .map_err(|e| anyhow!(e)),
+    )
+  }
+
+  /// `names` (in the provider's order) as the protocol lists them: by
+  /// name, with the session's model and the one chook recommends.
+  fn model_list(&self, names: &[String]) -> p::ModelList {
     let current = self.status().model;
-    Ok(p::ModelList {
-      models: names
-        .iter()
-        .map(|n| crate::proto::model_info(n, *n == current))
-        .collect(),
-    })
+    let recommended = crate::models::pick_chat_model(names);
+    let mut models: Vec<p::ModelInfo> = names
+      .iter()
+      .map(|n| {
+        let mut info = crate::proto::model_info(n, *n == current);
+        info.recommended = Some(n) == recommended.as_ref();
+        info
+      })
+      .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    p::ModelList { models }
   }
 
   /// Spend and budget of the key (LiteLLM gateways).
@@ -6123,15 +6147,19 @@ pub fn preview(text: &str, max: usize) -> String {
 
 // The model list, fetched once in the background on first use.
 
+/// The request for the list, which every caller waits on together.
+type Fetch =
+  futures_util::future::Shared<BoxFuture<'static, Result<Vec<String>, String>>>;
+
 enum ModelState {
   Idle,
-  Loading(JoinHandle<Result<Vec<String>, String>>),
+  Loading(Fetch, tokio::task::AbortHandle),
   Ready(Vec<String>),
   Failed(String),
 }
 
 /// The provider's model list: asked for once, in the background, and
-/// kept.
+/// kept, in the provider's order.
 pub struct Models {
   client: Mutex<Client>,
   state: Mutex<ModelState>,
@@ -6148,59 +6176,85 @@ impl Models {
   /// Forgets the list and asks `client` from now on (after /login).
   fn reset(&self, client: Client) {
     *self.client.lock().unwrap() = client;
-    if let ModelState::Loading(handle) =
+    if let ModelState::Loading(_, abort) =
       std::mem::replace(&mut *self.state.lock().unwrap(), ModelState::Idle)
     {
-      handle.abort();
+      abort.abort();
     }
   }
 
-  /// The provider's models. Starts the request on first use and waits up
-  /// to `wait` for it; a request still running is kept for the next call.
-  /// After a failure, only `retry` asks again.
+  /// Starts the request (the state must be locked by the caller).
+  fn fetch(&self, state: &mut ModelState) -> Fetch {
+    let client = self.client.lock().unwrap().clone();
+    let task = tokio::spawn(async move {
+      client.models().await.map_err(|e| format!("{e:#}"))
+    });
+    let abort = task.abort_handle();
+    let fetch = async move {
+      match task.await {
+        Ok(result) => result,
+        Err(e) => Err(format!("cannot list models: {e}")),
+      }
+    }
+    .boxed()
+    .shared();
+    *state = ModelState::Loading(fetch.clone(), abort);
+    fetch
+  }
+
+  /// Keeps what `fetch` came to, unless the list was asked anew since.
+  fn settle(&self, fetch: &Fetch, result: &Result<Vec<String>, String>) {
+    let mut state = self.state.lock().unwrap();
+    if let ModelState::Loading(current, _) = &*state
+      && current.ptr_eq(fetch)
+    {
+      *state = match result {
+        Ok(names) => ModelState::Ready(names.clone()),
+        Err(e) => ModelState::Failed(e.clone()),
+      };
+    }
+  }
+
+  /// The provider's models, sorted by name. Starts the request on first
+  /// use and waits up to `wait` for it; a request still running is kept
+  /// for the next call (and every caller waits for the same one). After
+  /// a failure, only `retry` asks again.
   pub async fn get(
     &self,
     wait: Duration,
     retry: bool,
   ) -> Result<Vec<String>, String> {
-    let mut handle = {
+    let mut names = self.listed(wait, retry).await?;
+    names.sort();
+    Ok(names)
+  }
+
+  /// [`Models::get`] in the order the provider lists them (which says
+  /// which model chook recommends among equals).
+  pub async fn listed(
+    &self,
+    wait: Duration,
+    retry: bool,
+  ) -> Result<Vec<String>, String> {
+    let fetch = {
       let mut state = self.state.lock().unwrap();
-      match std::mem::replace(&mut *state, ModelState::Idle) {
-        ModelState::Ready(names) => {
-          *state = ModelState::Ready(names.clone());
-          return Ok(names);
-        }
-        ModelState::Failed(e) if !retry => {
-          *state = ModelState::Failed(e.clone());
-          return Err(e);
-        }
-        ModelState::Loading(handle) => handle,
-        ModelState::Idle | ModelState::Failed(_) => {
-          let client = self.client.lock().unwrap().clone();
-          tokio::spawn(async move {
-            client.models().await.map_err(|e| format!("{e:#}"))
-          })
-        }
+      match &*state {
+        ModelState::Ready(names) => return Ok(names.clone()),
+        ModelState::Failed(e) if !retry => return Err(e.clone()),
+        ModelState::Loading(fetch, _) => fetch.clone(),
+        ModelState::Idle | ModelState::Failed(_) => self.fetch(&mut state),
       }
     };
-    let result = match tokio::time::timeout(wait, &mut handle).await {
-      Ok(Ok(result)) => result,
-      Ok(Err(e)) => Err(format!("cannot list models: {e}")),
-      Err(_) => {
-        *self.state.lock().unwrap() = ModelState::Loading(handle);
-        return Err("the provider has not sent its model list yet".into());
-      }
+    let Ok(result) = tokio::time::timeout(wait, fetch.clone()).await else {
+      return Err("the provider has not sent its model list yet".into());
     };
-    *self.state.lock().unwrap() = match &result {
-      Ok(names) => ModelState::Ready(names.clone()),
-      Err(e) => ModelState::Failed(e.clone()),
-    };
+    self.settle(&fetch, &result);
     result
   }
 
   /// Whether the request for the list is still on its way.
   pub fn pending(&self) -> bool {
-    matches!(&*self.state.lock().unwrap(), ModelState::Loading(_))
+    matches!(&*self.state.lock().unwrap(), ModelState::Loading(..))
   }
 
   /// Starts the request unless the list is there (or failed, unless
@@ -6210,32 +6264,34 @@ impl Models {
     let start = match &*state {
       ModelState::Idle => true,
       ModelState::Failed(_) => retry,
-      ModelState::Loading(_) | ModelState::Ready(_) => false,
+      ModelState::Loading(..) | ModelState::Ready(_) => false,
     };
     if start {
-      let client = self.client.lock().unwrap().clone();
-      *state = ModelState::Loading(tokio::spawn(async move {
-        client.models().await.map_err(|e| format!("{e:#}"))
-      }));
+      // The request runs on its own; nobody waits for it here.
+      drop(self.fetch(&mut state));
     }
   }
 
-  /// The list, or the error, once the request has finished; never waits.
+  /// The list (sorted by name), or the error, once the request has
+  /// finished; never waits.
   pub fn poll(&self) -> Option<Result<Vec<String>, String>> {
-    let mut state = self.state.lock().unwrap();
-    let result = match &mut *state {
+    let mut result = self.poll_listed()?;
+    if let Ok(names) = &mut result {
+      names.sort();
+    }
+    Some(result)
+  }
+
+  /// [`Models::poll`] in the provider's order.
+  pub fn poll_listed(&self) -> Option<Result<Vec<String>, String>> {
+    let fetch = match &*self.state.lock().unwrap() {
       ModelState::Ready(names) => return Some(Ok(names.clone())),
       ModelState::Failed(e) => return Some(Err(e.clone())),
       ModelState::Idle => return None,
-      ModelState::Loading(handle) => match handle.now_or_never()? {
-        Ok(result) => result,
-        Err(e) => Err(format!("cannot list models: {e}")),
-      },
+      ModelState::Loading(fetch, _) => fetch.clone(),
     };
-    *state = match &result {
-      Ok(names) => ModelState::Ready(names.clone()),
-      Err(e) => ModelState::Failed(e.clone()),
-    };
+    let result = fetch.clone().now_or_never()?;
+    self.settle(&fetch, &result);
     Some(result)
   }
 }

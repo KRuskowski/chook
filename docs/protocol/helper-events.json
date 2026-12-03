@@ -2048,6 +2048,33 @@
           "type": "object"
         },
         {
+          "description": "The provider's model list came (`models`, with the session's model\n`current` and chook's choice `recommended`), or could not be read\n(`error`, `models` empty). Sent after `initialize` when its result\nsaid `models_pending`.",
+          "properties": {
+            "error": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "models": {
+              "items": {
+                "$ref": "#/$defs/ModelInfo"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "models_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "models"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A newer chook release is published (the daily look, see\ndocs/updates.md): `version` (e.g. `0.2.0`), the running `current`\none, and the release page. Sent at most once per new version and\nsession, and only when the client asked with `update_check` in\n`initialize`.",
           "properties": {
             "current": {
@@ -2654,6 +2681,98 @@
         }
       ]
     },
+    "ModelInfo": {
+      "description": "One model the provider offers, with what chook knows about it.",
+      "properties": {
+        "context": {
+          "description": "The context window in tokens, when chook knows it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "current": {
+          "default": false,
+          "description": "The session uses this model.",
+          "type": "boolean"
+        },
+        "default_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level it uses when none is sent, where documented."
+        },
+        "id": {
+          "type": "string"
+        },
+        "levels": {
+          "default": [],
+          "description": "Effort levels it takes, lowest first; empty for none.",
+          "items": {
+            "$ref": "#/$defs/Effort"
+          },
+          "type": "array"
+        },
+        "price": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Price"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "recommended": {
+          "default": false,
+          "description": "The model chook recommends from this list: the one it chooses for\na provider without a default model (the user's `[models] prefer`\nfirst, see docs/providers.md). At most one in a list; a client\nshows it first.",
+          "type": "boolean"
+        },
+        "start_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level the picker starts from for this model."
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "vision": {
+          "description": "The model sees images: true, false, or none when chook does not\nknow.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
     "NoticeKind": {
       "description": "The kind of a [`Event::Notice`].",
       "oneOf": [
@@ -2710,6 +2829,24 @@
           "type": "string"
         }
       ]
+    },
+    "Price": {
+      "description": "Dollars per million tokens.",
+      "properties": {
+        "input": {
+          "format": "double",
+          "type": "number"
+        },
+        "output": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "type": "object"
     },
     "QuestionEnd": {
       "description": "Who settled a helper's question.",
@@ -3304,6 +3441,15 @@
           "type": "string"
         }
       ]
+    },
+    "Tier": {
+      "description": "Model tier, from chook's model table or the config file.",
+      "enum": [
+        "light",
+        "standard",
+        "frontier"
+      ],
+      "type": "string"
     },
     "TurnOutcome": {
       "description": "How a turn ended.",

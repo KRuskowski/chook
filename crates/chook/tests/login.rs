@@ -287,7 +287,9 @@ fn login_in_a_terminal_then_ask_then_logout() {
   let at = pty.expect_from(at, "API key for mock");
   pty.send(GOOD);
   let at = pty.expect_from(at, "The key works (2 models available).");
-  let at = pty.expect_from(at, "Default model for mock, e.g. mock-a, mock-b");
+  // The one chook would choose first: among equals, the one listed
+  // first.
+  let at = pty.expect_from(at, "Default model for mock, e.g. mock-b, mock-a");
   pty.send("mock-a");
   let at = pty.expect_from(at, "Key saved to");
   let at = pty.expect_from(at, "Use mock by default from now on? [Y/n]");

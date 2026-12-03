@@ -1606,14 +1606,22 @@ fn a_provider_is_changed_tried_and_removed_from_its_row() {
     .unwrap()
     .push_back(login_answer(json!({
     "provider": "work", "ok": true, "checked": true,
-    "models": ["big", "bigger", "text-embedding-3"]})));
+    "models": ["a-big", "big", "bigger", "text-embedding-3"],
+    "recommended": "bigger"})));
   rig.run(&mut app);
   let (args, _) = rig.cli.changes().last().cloned().unwrap();
   assert_eq!(args, ["config", "check", "work", "--json"]);
   let text = all_text(&app);
-  assert!(text.contains("works · 2 models"), "{text}");
+  assert!(text.contains("works · 3 models"), "{text}");
   press(&mut app, "cfg-edit:work", &mut clip);
-  assert!(spot(&app, "cfg-edit-model:bigger").is_some());
+  // The one chook recommends first, marked so.
+  let bigger = spot(&app, "cfg-edit-model:bigger").expect("bigger");
+  let other = spot(&app, "cfg-edit-model:a-big").expect("a-big");
+  assert!(
+    bigger.y <= other.y && bigger.x < other.x,
+    "{bigger:?} {other:?}"
+  );
+  assert!(all_text(&app).contains("bigger · recommended"));
   assert!(!has_action(&app.ui, "cfg-edit-model:text-embedding-3"));
   press(&mut app, "cfg-edit-model:bigger", &mut clip);
   assert_eq!(
@@ -1824,6 +1832,30 @@ fn a_start_without_a_model_offers_the_providers_models_and_starts_again() {
   assert_eq!(app.model.current_model(), Some("chat-b"));
   assert_eq!(app.start_problem(), None);
   assert!(!has_action(&app.ui, "fix-use"));
+}
+
+#[test]
+fn the_start_fix_shows_the_recommended_model_first() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut rig = Rig::new();
+  *rig.cli.report.lock().unwrap() = report_without_model();
+  rig.cli.answers.lock().unwrap().push_back(Ok(
+    json!({
+    "provider": "test", "ok": true, "listed": true,
+    "models": [{"id": "chat-a"}, {"id": "chat-b", "recommended": true},
+               {"id": "text-embedding-3"}]})
+    .to_string(),
+  ));
+  let mut clip = MemoryClipboard::new();
+  let mut app = failed_with(&mut rig, dir.path(), NO_MODEL);
+  let text = all_text(&app);
+  assert!(text.contains("chat-b · recommended"), "{text}");
+  assert!(!text.contains("chat-a · recommended"), "{text}");
+  let b = spot(&app, "fix-model:chat-b").expect("chat-b");
+  let a = spot(&app, "fix-model:chat-a").expect("chat-a");
+  assert!(b.y <= a.y && b.x < a.x, "chat-b first: {b:?} {a:?}");
+  press(&mut app, "fix-model:chat-b", &mut clip);
+  assert_eq!(app.start_fix.model, "chat-b");
 }
 
 #[test]

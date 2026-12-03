@@ -75,6 +75,14 @@
     "provider": {
       "type": "string"
     },
+    "recommended": {
+      "default": null,
+      "description": "The one of `models` chook recommends (and chooses when the\nprovider has no default model); a client shows it first.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "stored": {
       "default": null,
       "description": "Where the key is kept: `keyring` or `file`.",

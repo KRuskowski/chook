@@ -678,6 +678,8 @@ pub struct EditForm {
   pub model: String,
   /// The models the provider listed when last asked, for its model.
   pub models: Vec<String>,
+  /// The one of them chook recommends (shown first).
+  pub recommended: Option<String>,
 }
 
 /// After this many seconds of a key's check, the form says that it
@@ -742,6 +744,8 @@ pub struct Added {
   pub keyless: bool,
   /// The provider's models, as its list said.
   pub models: Vec<String>,
+  /// The one of them chook recommends (shown first).
+  pub recommended: Option<String>,
   /// The model being typed: it narrows the list, Enter keeps it.
   pub filter: String,
   /// It becomes the default once its model is chosen (asked for in the
@@ -1743,6 +1747,7 @@ impl App {
           new,
           checked: r.checked,
           models: r.models,
+          recommended: r.recommended,
           ..Added::default()
         }),
         Ok(r) => Err(login_problem(&r)),
@@ -1789,7 +1794,10 @@ impl App {
     match outcome {
       Ok(added) => {
         let reach = if added.checked {
-          provider_list::Reach::Works(added.models.clone())
+          provider_list::Reach::Works(
+            added.models.clone(),
+            added.recommended.clone(),
+          )
         } else {
           provider_list::Reach::Unlisted
         };
@@ -1838,9 +1846,9 @@ impl App {
       .and_then(|v| v.edit.as_ref())
       .is_some_and(|e| e.provider == provider);
     // The models it listed when last asked, to pick from.
-    let models = match self.provider_reach(provider) {
-      Some(provider_list::Reach::Works(m)) => m.clone(),
-      _ => Vec::new(),
+    let (models, recommended) = match self.provider_reach(provider) {
+      Some(provider_list::Reach::Works(m, r)) => (m.clone(), r.clone()),
+      _ => (Vec::new(), None),
     };
     if let Some(v) = &mut self.settings_view {
       v.login = None;
@@ -1863,6 +1871,7 @@ impl App {
         url: p.url.clone(),
         model: p.model.clone().unwrap_or_default(),
         models,
+        recommended,
       });
     }
     self.interaction.focused_id = Some(SET_EDIT_MODEL_ID.into());

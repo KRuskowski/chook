@@ -42,11 +42,33 @@ The key is typed without being shown. It is never accepted on the command line, 
 - the provider has no model list (HTTP 404): the key is stored with a note, and the first question shows whether it works;
 - the server cannot be reached, or answers with another error: chook explains and asks whether to store the key anyway.
 
-For a provider without a default model, chook asks for one (Enter skips) and writes it to the config file. A provider left without one still works: an interactive session, `chook serve` and the desktop app choose a chat model from its list when they start and say which one (and how to keep it with `chook config set providers.NAME.model MODEL`); only a question on the command line needs `-m` then. Finally it offers to make the provider the default (`default = "<name>"`). Changes to the config file keep its comments and layout; if there is no config file yet, it is created from the commented template (`chook --init-config`).
+For a provider without a default model, chook asks for one (Enter skips) and writes it to the config file. A provider left without one still works: an interactive session, `chook serve` and the desktop app choose a chat model from its list when they start and say which one (and how to keep it with `chook config set providers.NAME.model MODEL`); only a question on the command line needs `-m` then. Which one, and how to steer it, is in [The model chook chooses](#the-model-chook-chooses). Finally it offers to make the provider the default (`default = "<name>"`). Changes to the config file keep its comments and layout; if there is no config file yet, it is created from the commented template (`chook --init-config`).
 
 Without a terminal, `chook config login <provider>` takes the key on stdin and does the same without asking (add `--url` for a new server, `--model`, `--default`, `--json` for a report of what happened); the desktop app's Settings use it (see [usage.md](usage.md#settings-from-the-shell-chook-config)).
 
 In the chat, `/login [provider]` (also `/api`) does the same, with the provider list in the chat's own picker (type to filter, Enter to choose, Escape to cancel), and then continues the conversation with that provider and key; `/logout [provider]` removes a stored key after asking.
+
+### The model chook chooses
+
+When a provider has no default model, chook chooses one from the provider's model list. The same model is the one marked *recommended* in the desktop app (on the start screen and in Settings, where it comes first), in `model/list` and in `chook config models --json`. The order:
+
+1. Only models to chat with: models for embeddings, speech, pictures, video or moderation are never chosen.
+2. Your own preference first: `prefer` in the `[models]` section of the config file lists names, most wanted first, with `*` as a wildcard. The first entry that matches a model of the list wins; when it matches several, the order below decides among them.
+
+   ```toml
+   [models]
+   prefer = ["gemini", "claude-sonnet*", "gpt-*-mini"]
+   ```
+
+3. Otherwise by kind:
+   1. well-known general models of the standard tier: fast, able and not expensive (`gemini`, Gemini Flash, Claude Sonnet, GPT mini, o4-mini);
+   2. frontier models (Claude Opus, Gemini Pro, GPT-5, o3);
+   3. other models of the standard tier (gpt-oss, Llama, Mistral);
+   4. models chook knows nothing about;
+   5. last, light models and those made for one kind of work (names with `lite`, `nano`, `tiny`, `vision` or `ocr`; Claude Haiku, Mistral Small).
+4. Among equals: a name without a version number before versioned ones (an alias such as `gemini` that the provider keeps pointing at its current model), a name without a date before a dated snapshot, the newest version of a family (`gemini-3.7-flash` before `gemini-3.5-flash`), and then the model the provider lists first.
+
+The tiers are chook's built-in table, corrected or extended by `[models."NAME"]` sections (see [effort.md](effort.md)). To stop guessing altogether, give the provider a default model: `chook config set providers.NAME.model MODEL`, or choose it in Settings › Providers.
 
 ### Where the key is kept
 

@@ -425,6 +425,11 @@
           ],
           "default": null
         },
+        "recommended": {
+          "default": false,
+          "description": "The model chook recommends from this list: the one it chooses for\na provider without a default model (the user's `[models] prefer`\nfirst, see docs/providers.md). At most one in a list; a client\nshows it first.",
+          "type": "boolean"
+        },
         "start_level": {
           "anyOf": [
             {
@@ -1065,7 +1070,7 @@
     },
     "models": {
       "default": [],
-      "description": "The provider's models; empty when it did not list them in time.",
+      "description": "The provider's models, when they were there already; else empty\nand `models_pending`.",
       "items": {
         "$ref": "#/$defs/ModelInfo"
       },
@@ -1073,11 +1078,16 @@
     },
     "models_error": {
       "default": null,
-      "description": "Why `models` is empty, if it is.",
+      "description": "Why `models` is empty, if the list could not be read.",
       "type": [
         "string",
         "null"
       ]
+    },
+    "models_pending": {
+      "default": false,
+      "description": "The list was asked for and has not come yet: a `models_changed`\nevent brings it (or why there is none). `initialize` never waits\nfor it; chook 0.2.8 and earlier waited up to 20 s.",
+      "type": "boolean"
     },
     "protocol_version": {
       "format": "uint32",

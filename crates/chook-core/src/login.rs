@@ -158,8 +158,8 @@ pub struct LoggedIn {
   pub provider: Provider,
   /// The provider is now the default in the config file.
   pub made_default: bool,
-  /// The provider's models, as its list said (empty when it lists
-  /// none or the key was kept untried).
+  /// The provider's models, as its list said, in its order (empty when
+  /// it lists none or the key was kept untried).
   pub models: Vec<String>,
   /// Where chook kept the key; none when it was not kept (a locked
   /// session) or a supervisor kept it.
@@ -775,7 +775,20 @@ fn ask_model(
   let prompt = if models.is_empty() {
     format!("Default model for {name} (Enter to skip): ")
   } else {
-    let some: Vec<&str> = models.iter().take(3).map(String::as_str).collect();
+    // The one chook recommends first, then by name.
+    let first = crate::models::pick_chat_model(models);
+    let mut others: Vec<&str> = models
+      .iter()
+      .map(String::as_str)
+      .filter(|m| Some(*m) != first.as_deref())
+      .collect();
+    others.sort();
+    let some: Vec<&str> = first
+      .iter()
+      .map(String::as_str)
+      .chain(others)
+      .take(3)
+      .collect();
     format!(
       "Default model for {name}, e.g. {} (Enter to skip): ",
       some.join(", ")

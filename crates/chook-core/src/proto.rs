@@ -113,6 +113,7 @@ pub fn model_info(id: &str, current: bool) -> p::ModelInfo {
     vision: info.vision,
     context: info.context,
     current,
+    recommended: false,
   }
 }
 

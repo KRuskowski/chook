@@ -110,9 +110,13 @@ impl App {
     }
   }
 
-  /// The chat models of the provider without one, as far as known, and
-  /// why there are none (still asking, or the list failed).
-  pub fn fix_models(&self, provider: &str) -> (Vec<String>, Option<String>) {
+  /// The chat models of the provider without one, as far as known, the
+  /// one chook recommends among them, and why there are none (still
+  /// asking, or the list failed).
+  pub fn fix_models(
+    &self,
+    provider: &str,
+  ) -> (Vec<String>, Option<String>, Option<String>) {
     match self.provider_models.get(provider) {
       Some(ModelsState::Ready(list)) => {
         let models: Vec<String> = list
@@ -120,13 +124,15 @@ impl App {
           .map(|m| m.id.clone())
           .filter(|m| !crate::model::embedding_model(m))
           .collect();
+        let recommended =
+          list.iter().find(|m| m.recommended).map(|m| m.id.clone());
         let why = models
           .is_empty()
           .then(|| format!("{provider} lists no models to chat with"));
-        (models, why)
+        (models, recommended, why)
       }
-      Some(ModelsState::Failed(why)) => (Vec::new(), Some(why.clone())),
-      _ => (Vec::new(), None),
+      Some(ModelsState::Failed(why)) => (Vec::new(), None, Some(why.clone())),
+      _ => (Vec::new(), None, None),
     }
   }
 

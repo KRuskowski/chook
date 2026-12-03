@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Faster start with a provider that is slow to answer.** When a provider has no model set and its server first has to wake up, the desktop app used to wait up to 20 seconds before it showed anything. It now opens at once; the list of models fills in as soon as the server answers, and chook then chooses the model as before.
+- **A better model chosen for a provider without a default model.** chook used to choose an odd one from a long list (for example a Mistral model from a gateway that offers Gemini, Claude, GPT and many more). It now prefers a well-known, fast general model (such as Gemini Flash or Claude Sonnet, or an alias like `gemini` that the provider keeps current), then the most capable ones, and small or special-purpose models last; models for embeddings, speech or pictures are never chosen. The full order is in the provider guide (docs/providers.md).
+- **Your own choice first.** A new setting lists the models you want chook to choose first, most wanted first, with `*` as a wildcard: `prefer = ["gemini", "claude-sonnet*"]` in the `[models]` section of the config file.
+- The desktop app shows the model chook recommends first, marked "recommended": on the start screen when a model has to be chosen, and in Settings when you choose a provider's model. Signing in with `chook --login` suggests it first too.
+
 ## 0.2.8 — 2026-12-03
 
 chook now starts even when the chosen provider has no default model, and the desktop app helps you pick one instead of stopping with an error.

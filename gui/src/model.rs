@@ -1587,6 +1587,15 @@ impl Model {
       Event::TeamCall { .. } => {}
       // This window's ids are numbers.
       Event::RequestWaiting { .. } => {}
+      // The list `initialize` did not wait for (`models_pending`).
+      Event::ModelsChanged { models, error } => {
+        if !models.is_empty() || self.models.is_empty() {
+          self.models = models;
+        }
+        if let Some(s) = &mut self.server {
+          s.models_error = error;
+        }
+      }
       Event::Rewound(r) => self.rewound(&r),
       Event::McpServer(info) => self.mcp_server(info),
       other => {
@@ -2125,7 +2134,14 @@ impl Model {
     if !self.ready() {
       return;
     }
-    let selected = self.models.iter().position(|m| m.current).unwrap_or(0);
+    // The session's model: its list may have come before the model was
+    // chosen (a provider without a default model).
+    let current = self.current_model().map(str::to_string);
+    let selected = self
+      .models
+      .iter()
+      .position(|m| m.current || Some(&m.id) == current.as_ref())
+      .unwrap_or(0);
     self.dialog = Some(Dialog::Models(Picker {
       selected,
       effort: self.status.as_ref().and_then(|s| s.effort),
@@ -3115,6 +3131,50 @@ mod tests {
 
   pub(super) fn methods(out: &[Request]) -> Vec<&str> {
     out.iter().map(|r| r.method.as_str()).collect()
+  }
+
+  #[test]
+  fn a_model_list_that_comes_after_initialize_fills_the_picker() {
+    let mut m = Model::new();
+    m.take_outbox();
+    // chook 0.2.9 answers at once; the list follows as an event.
+    m.line(
+      &json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "protocol_version": 1, "server_version": "0.2.9",
+        "capabilities": {"approvals": true, "helpers": false,
+                         "reasoning": false},
+        "models": [], "models_pending": true,
+        "status": {"model": "", "provider": "gw", "mode": "ask",
+                   "tools": true, "busy": false, "helpers": []},
+        "sandbox": {"root": "/p", "locked": true, "lock": "Landlock",
+                    "helpers": false}}})
+      .to_string(),
+    );
+    assert!(m.ready());
+    assert!(m.models.is_empty());
+    m.line(&event(json!({"type": "models_changed", "models": [
+      {"id": "big", "levels": [], "current": false, "recommended": true},
+      {"id": "small", "levels": [], "current": false}
+    ]})));
+    assert_eq!(m.models.len(), 2);
+    assert!(m.models[0].recommended);
+    // The model chosen after the list came: the picker starts on it.
+    let mut status = m.status.clone().unwrap();
+    status.model = "small".into();
+    m.line(&event(
+      serde_json::to_value(Event::StatusChanged(Box::new(status))).unwrap(),
+    ));
+    m.open_models();
+    match &m.dialog {
+      Some(Dialog::Models(p)) => assert_eq!(p.selected, 1),
+      other => panic!("{other:?}"),
+    }
+    // A list that could not be read says why.
+    m.line(&event(json!({"type": "models_changed", "models": [],
+                         "error": "no answer within 90 s"})));
+    assert_eq!(m.models.len(), 2, "the list is kept");
+    let error = m.server.as_ref().unwrap().models_error.clone();
+    assert_eq!(error.as_deref(), Some("no answer within 90 s"));
   }
 
   #[test]

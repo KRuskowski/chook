@@ -1255,6 +1255,7 @@ impl Transcript {
       | Event::MemoryChanged { .. }
       | Event::Notice { .. }
       | Event::RequestWaiting { .. }
+      | Event::ModelsChanged { .. }
       | Event::UpdateAvailable { .. }
       | Event::DocumentIndexing { .. }
       | Event::DocumentIndexed { .. }

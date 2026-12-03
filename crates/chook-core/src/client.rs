@@ -361,7 +361,7 @@ pub const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 /// What [`Client::check_key`] found out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyCheck {
-  /// The key works; these are the provider's models, sorted.
+  /// The key works; these are the provider's models, in its order.
   Works(Vec<String>),
   /// 401 or 403: the provider refused the key.
   Rejected(String),
@@ -529,6 +529,7 @@ impl Client {
     }
   }
 
+  /// The provider's models, in the order it lists them.
   pub async fn models(&self) -> Result<Vec<String>> {
     if self.protocol == Protocol::Anthropic {
       return self.anthropic_models().await;
@@ -544,9 +545,7 @@ impl Client {
       );
     }
     let body: Value = check(resp).await?.json().await?;
-    let mut names = model_ids(&body);
-    names.sort();
-    Ok(names)
+    Ok(unique(model_ids(&body)))
   }
 
   /// All pages of `GET /v1/models` of the Claude API.
@@ -568,9 +567,7 @@ impl Client {
       }
       after = last;
     }
-    names.sort();
-    names.dedup();
-    Ok(names)
+    Ok(unique(names))
   }
 
   /// Tries the key with the model list, the cheapest request every
@@ -595,11 +592,10 @@ impl Client {
     let text = resp.text().await.unwrap_or_default();
     match status {
       200..=299 => {
-        let mut models = serde_json::from_str::<Value>(&text)
+        let models = serde_json::from_str::<Value>(&text)
           .map(|v| model_ids(&v))
           .unwrap_or_default();
-        models.sort();
-        KeyCheck::Works(models)
+        KeyCheck::Works(unique(models))
       }
       401 | 403 => KeyCheck::Rejected(status_line(status, &text)),
       404 => KeyCheck::NoModelList,
@@ -850,6 +846,15 @@ impl std::fmt::Display for IdsRefused {
 impl std::error::Error for IdsRefused {}
 
 /// The `id`s of a model list (`{"data": [{"id": ...}, ...]}`).
+/// `names` without repeats, in their order.
+fn unique(names: Vec<String>) -> Vec<String> {
+  let mut seen = std::collections::HashSet::new();
+  names
+    .into_iter()
+    .filter(|n| seen.insert(n.clone()))
+    .collect()
+}
+
 fn model_ids(body: &Value) -> Vec<String> {
   body["data"]
     .as_array()

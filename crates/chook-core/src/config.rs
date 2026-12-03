@@ -589,9 +589,10 @@ pub struct FileConfig {
   #[serde(default)]
   pub providers: BTreeMap<String, ProviderConfig>,
   /// What chook should know about models (tier, effort levels, price),
-  /// by name or glob; see [`crate::models`].
+  /// by name or glob, and which to choose first (`prefer`); see
+  /// [`crate::models`].
   #[serde(default)]
-  pub models: BTreeMap<String, crate::models::ModelConfig>,
+  pub models: crate::models::ModelsConfig,
   pub permissions: Option<PermissionsConfig>,
   pub sandbox: Option<SandboxConfig>,
   pub run: Option<RunConfig>,
@@ -1864,6 +1865,11 @@ pub const TEMPLATE: &str = r#"# chook configuration.
 # tier = "frontier"
 # effort = ["low", "medium", "high", "xhigh"]
 # price = { input = 5.0, output = 25.0 }
+#
+# The models to choose first when a provider has no default model, by
+# name or with * as a wildcard (else chook chooses, see providers.md):
+# [models]
+# prefer = ["gemini", "claude-sonnet*"]
 "#;
 
 /// Changes the config file at `path` with `edit`, keeping its comments
@@ -2856,7 +2862,7 @@ auth = \"none\"
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# chook configuration."), "{text}");
     let tail = text
-      .split("# price = { input = 5.0, output = 25.0 }")
+      .split("# prefer = [\"gemini\", \"claude-sonnet*\"]")
       .nth(1)
       .unwrap();
     assert_eq!(

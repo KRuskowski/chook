@@ -138,6 +138,8 @@ pub struct Server {
   /// reads: an event the request caused may come before its response.
   backlog: RefCell<VecDeque<Value>>,
   next_id: i64,
+  /// How long the `initialize` request took to be answered.
+  pub init_took: Duration,
 }
 
 impl Server {
@@ -233,13 +235,16 @@ impl Server {
       lines: rx,
       backlog: RefCell::default(),
       next_id: 1,
+      init_took: Duration::ZERO,
     };
     let mut params = json!({"protocol_version": 1,
                             "client_name": "commands test"});
     if let (Some(p), Some(more)) = (params.as_object_mut(), init.as_object()) {
       p.extend(more.clone());
     }
+    let asked = Instant::now();
     let init = server.call("initialize", params, &mut Vec::new());
+    server.init_took = asked.elapsed();
     assert!(init.get("result").is_some(), "{init}");
     (server, init["result"].clone())
   }

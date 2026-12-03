@@ -259,6 +259,10 @@ fn a_turn_with_an_approval_through_the_app() {
     "{server:?}"
   );
   assert_eq!(app.model.current_model(), Some("mock-a"));
+  // The model list follows the initialize answer (`models_changed`).
+  run_until(&mut app, &mut conn, "the model list", |a| {
+    !a.model.models.is_empty()
+  });
   let ids: Vec<&str> = app.model.models.iter().map(|m| m.id.as_str()).collect();
   assert_eq!(ids, ["mock-a", "mock-b"]);
 
