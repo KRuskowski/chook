@@ -1607,7 +1607,11 @@ fn agent_delegates_to_a_helper_and_merges_after_approval() {
   );
   assert_eq!(
     tgit(&project, &["log", "-1", "--format=%s", "HEAD^2"]),
-    format!("{HELPER_TASK} (chook subagent, m)")
+    "project-fix-add: in calc.py make add return a + b"
+  );
+  assert!(
+    tgit(&project, &["log", "-1", "--format=%b", "HEAD^2"])
+      .ends_with("(chook subagent, m)")
   );
   assert_eq!(tgit(&project, &["status", "--porcelain"]), "");
 
@@ -2053,15 +2057,21 @@ fn ctrl_c_stops_the_wait_and_the_helpers() {
     "{}",
     stderr(&out)
   );
-  // The helper was stopped, its workspace kept.
+  // The helper was stopped. It had changed nothing, so its workspace
+  // went once it had ended; its record stays and says so.
   let meta: serde_json::Value = serde_json::from_str(
     &std::fs::read_to_string(
-      sb.workspaces().join("project-slow").join("workspace.json"),
+      sb.workspaces().join(".registry").join("project-slow.json"),
     )
     .unwrap(),
   )
   .unwrap();
-  assert_eq!(meta["state"], "interrupted", "{meta}");
+  assert_eq!(meta["state"], "dropped", "{meta}");
+  assert!(
+    meta["error"].as_str().unwrap_or("").contains("stopped"),
+    "{meta}"
+  );
+  assert!(!sb.workspaces().join("project-slow").exists());
 }
 
 /// The `reasoning_effort` of a request, if it has one.

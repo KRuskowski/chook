@@ -452,24 +452,33 @@ fn stop_ends_the_turn_and_every_helper_and_nothing_starts_again() {
   assert_eq!(end["outcome"], "stopped", "{end}");
   assert_eq!(script.count("main"), 2, "the model went on after the stop");
 
-  // All three stopped, their workspaces kept; alpha's change committed.
+  // All three stopped. alpha's change is committed in its workspace,
+  // which stays; beta and gamma changed nothing and leave no workspace
+  // behind (docs/subagents.md, "Cleaning up").
   let now = settled(&mut server);
   let states: Vec<(&str, &str)> = now
     .iter()
     .map(|(n, s, _)| (n.as_str(), s.as_str()))
     .collect();
-  assert_eq!(
-    states,
-    [
-      ("alpha", "interrupted"),
-      ("beta", "interrupted"),
-      ("gamma", "interrupted")
-    ]
-  );
+  assert_eq!(states, [("alpha", "interrupted")]);
   for (name, _, path) in &now {
     assert!(
       Path::new(path).is_dir(),
       "{name}'s workspace is gone: {path}"
+    );
+  }
+  let list = server.ok("workspaces/list", json!({}));
+  for short in ["beta", "gamma"] {
+    let w = list["workspaces"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|w| w["short_name"] == short)
+      .unwrap_or_else(|| panic!("no record of {short}: {list:#}"));
+    assert_eq!(w["state"], "dropped", "{w:#}");
+    assert!(
+      w["path"].is_null() || !Path::new(w["path"].as_str().unwrap()).exists(),
+      "{w:#}"
     );
   }
   let alpha = Path::new(&now[0].2);

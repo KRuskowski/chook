@@ -834,8 +834,20 @@ fn a_workspace_of_two_repositories_from_spawn_to_prune() {
   assert_eq!(w["short_name"], "pricing");
   assert_eq!(w["this_session"], true);
   assert_eq!(w["last_task"], RESUME_TASK);
-  assert_eq!(w["repos"][0]["ahead"], 2, "{w:#}");
+  // Its earlier commit and the new change are one commit again, whose
+  // subject is not the message it was resumed with.
+  assert_eq!(w["repos"][0]["ahead"], 1, "{w:#}");
   assert_eq!(w["repos"][1]["ahead"], 1, "{w:#}");
+  let web_clone = PathBuf::from(w["repos"][0]["path"].as_str().unwrap());
+  let subject = tgit(&web_clone, &["log", "-1", "--format=%s"]);
+  assert!(
+    !subject.contains(RESUME_TASK.lines().next().unwrap()),
+    "{subject}"
+  );
+  assert!(
+    tgit(&web_clone, &["log", "-1", "--format=%b"])
+      .ends_with("(chook subagent, m)")
+  );
   let reqs = seen.lock().unwrap().clone();
   let resumed_helper: Vec<&Value> = reqs
     .iter()

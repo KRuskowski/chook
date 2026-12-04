@@ -1293,6 +1293,14 @@ fn a_short_name_passes_on_after_a_merge_or_a_drop_with_its_agent_layer() {
                    "new_text": "{ 100 }"}),
           ),
         ]),
+        // The later ones change a file too: a helper that changed
+        // nothing leaves no workspace behind at the end of its turn.
+        (false, 0) => calls(&[(
+          "h_edit2",
+          "edit_file",
+          json!({"path": "lib.rs", "old_text": "{ 100 }",
+                 "new_text": "{ 200 }"}),
+        )]),
         _ => text("Done."),
       };
     }

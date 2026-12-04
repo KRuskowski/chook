@@ -214,7 +214,7 @@ fn unmerged(w: &WorkspaceInfo) -> bool {
     && w.files_changed.is_some_and(|n| n > 0)
 }
 
-/// `delete 2 merged · 1 unchanged · forget 1 dropped`, when there is
+/// `delete 2 merged, 1 unchanged · forget 1 dropped`, when there is
 /// anything to prune (workspaces whose work turns out to be in the
 /// project already go too).
 pub fn prune_about(list: &[WorkspaceInfo]) -> Option<String> {
@@ -232,12 +232,16 @@ pub fn prune_about(list: &[WorkspaceInfo]) -> Option<String> {
     .iter()
     .filter(|w| w.state == HelperState::Dropped)
     .count();
-  let mut parts = Vec::new();
+  let mut delete = Vec::new();
   if merged > 0 {
-    parts.push(format!("delete {merged} merged"));
+    delete.push(format!("{merged} merged"));
   }
   if unchanged > 0 {
-    parts.push(format!("{unchanged} unchanged"));
+    delete.push(format!("{unchanged} unchanged"));
+  }
+  let mut parts = Vec::new();
+  if !delete.is_empty() {
+    parts.push(format!("delete {}", delete.join(", ")));
   }
   if dropped > 0 {
     parts.push(format!("forget {dropped} dropped"));
@@ -775,11 +779,35 @@ mod tests {
       ws("c", HelperState::Dropped, vec![]),
       ws("d", HelperState::Done, vec![]),
     ];
+    // d finished without changes: it goes too.
     assert_eq!(
       prune_about(&list).as_deref(),
-      Some("delete 1 merged · forget 2 dropped")
+      Some("delete 1 merged, 1 unchanged · forget 2 dropped")
     );
-    assert_eq!(prune_about(&list[3..]), None);
+    assert_eq!(
+      prune_about(&list[3..]).as_deref(),
+      Some("delete 1 unchanged")
+    );
+    let busy = [ws("e", HelperState::Running, vec![])];
+    assert_eq!(prune_about(&busy), None);
+  }
+
+  #[test]
+  fn prune_all_is_offered_while_unmerged_work_is_left() {
+    let mut list = WorkspaceList {
+      workspaces: vec![
+        ws("a", HelperState::Done, vec![repo("app", 1, 5)]),
+        ws("b", HelperState::Merged, vec![repo("app", 1, 1)]),
+        ws("c", HelperState::Running, vec![repo("app", 1, 1)]),
+      ],
+      ..WorkspaceList::default()
+    };
+    assert_eq!(
+      prune_all_about(&list).as_deref(),
+      Some("delete all 2 (unmerged work of 1 kept as a copy for 14 days)")
+    );
+    list.workspaces.remove(0);
+    assert_eq!(prune_all_about(&list), None);
   }
 
   #[test]
