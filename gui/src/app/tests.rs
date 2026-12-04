@@ -2173,6 +2173,43 @@ fn project_session() -> App {
   app
 }
 
+/// A folder inside one of the session's: the engine says it is there
+/// already; the note shows, nothing restarts and the project stays.
+#[test]
+fn a_folder_the_session_reaches_already_is_a_note_not_a_restart() {
+  let mut app = project_session();
+  assert!(app.click("folders"));
+  let docs = if cfg!(windows) {
+    r"C:\w\api\docs"
+  } else {
+    "/w/api/docs"
+  };
+  app.folder_input = docs.into();
+  assert!(app.click("folder-add"));
+  let sent = app.outbox();
+  assert_eq!(sent[0].method, "folders/add");
+  let id = sent[0].id.clone();
+  app.pump([line(json!({"jsonrpc": "2.0", "id": id, "result": {
+    "project": "shop", "conversation": "c-1", "restart": "{\"r\":1}",
+    "unchanged": true,
+    "notices": [{"kind": "note",
+                 "text": "/w/api/docs is already inside /w/api (`api`)"}],
+    "folders": [{"name": "api", "path": "/w/api", "writable": true},
+                {"name": "notes", "path": "/n", "writable": false}]}}))]);
+  assert!(app.open_request.is_none());
+  assert!(app.take_project_ops().is_empty());
+  assert!(app.model.dialog.is_none());
+  assert!(
+    app
+      .toasts
+      .toasts()
+      .iter()
+      .any(|t| t.text.contains("already inside"))
+  );
+  // The popover works again.
+  assert!(app.model.folders_add("/w/x", false));
+}
+
 #[test]
 fn a_folder_added_in_the_popover_restarts_chook_and_saves_the_project() {
   let mut app = project_session();

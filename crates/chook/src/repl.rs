@@ -3700,12 +3700,18 @@ impl Repl {
   }
 
   /// `/add-dir`, `/remove-dir`: plans the change with the engine and asks
-  /// the launcher to start the session again with it.
+  /// the launcher to start the session again with it. What the change
+  /// does to the folders the new session says with its notes; a folder
+  /// the session reaches already changes nothing and is a note now.
   async fn change_folders(&mut self, change: FolderChange) {
     let changed = match self.engine.change_folders(change).await {
       Ok(c) => c,
       Err(e) => return print_error(&e),
     };
+    print_notices(&changed.notices);
+    if changed.unchanged {
+      return;
+    }
     let restart =
       match chook_core::projects::Restart::from_env(&changed.restart) {
         Ok(r) => r,
@@ -3717,6 +3723,9 @@ impl Repl {
       .map(|f| f.summary())
       .unwrap_or_default();
     if !chook_core::relaunch::available() {
+      for n in &restart.notices {
+        note(n);
+      }
       let resume = changed
         .conversation
         .as_ref()

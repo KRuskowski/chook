@@ -191,6 +191,7 @@ impl State {
         run,
         provider: Some(name.to_string()),
         model: provider.model.clone(),
+        notices: Vec::new(),
       };
       // The new session starts with it, and so do later ones.
       if effort.is_some() {

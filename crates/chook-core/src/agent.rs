@@ -320,6 +320,9 @@ pub struct Agent {
   /// The session's folders: the root, or the folders of a multi-root
   /// project (see [`crate::projects`]).
   pub folders: crate::projects::Folders,
+  /// What the session tells about its folders when it starts (one given
+  /// twice, inside another, or restarted with the ones before).
+  pub folder_notes: Vec<String>,
   /// While `/init` runs: the instruction file it writes. Only that file
   /// may change then, and every change to it asks.
   pub init: Option<PathBuf>,
@@ -393,6 +396,7 @@ impl Agent {
       catalog: None,
       limit: None,
       folders: crate::projects::Folders::single(&root),
+      folder_notes: Vec::new(),
       init: None,
       limits: settings.limits,
       events: SharedSink::default(),
@@ -458,6 +462,12 @@ impl Agent {
   /// The session's folders, as the sandbox got them.
   pub fn with_folders(mut self, folders: crate::projects::Folders) -> Agent {
     self.folders = folders;
+    self
+  }
+
+  /// What the session tells about its folders when it starts.
+  pub fn with_folder_notes(mut self, notes: Vec<String>) -> Agent {
+    self.folder_notes = notes;
     self
   }
 

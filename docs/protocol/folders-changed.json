@@ -21,10 +21,50 @@
         "writable"
       ],
       "type": "object"
+    },
+    "NoticeKind": {
+      "description": "The kind of a [`Event::Notice`].",
+      "oneOf": [
+        {
+          "const": "note",
+          "description": "Information, shown dim in the terminal UI.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something worth attention (yellow).",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed (red).",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "A short line from an approval prompt (rule added, ...).",
+          "type": "string"
+        }
+      ]
+    },
+    "NoticeLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "The answer to `folders/add` and `folders/remove`. Nothing has changed\nyet: the engine is idle and its conversation saved, and the client\nnow starts `chook serve` again with the environment variable\n`CHOOK_RESTART` set to [`FoldersChanged::restart`] (other arguments as\nbefore; `--continue` and `--resume` are overridden), then shuts this\none down. The new engine opens the same conversation with the new\nfolders, after checking them itself.",
+  "description": "The answer to `folders/add` and `folders/remove`. Nothing has changed\nyet: the engine is idle and its conversation saved, and the client\nnow starts `chook serve` again with the environment variable\n`CHOOK_RESTART` set to [`FoldersChanged::restart`] (other arguments as\nbefore; `--continue` and `--resume` are overridden), then shuts this\none down. The new engine opens the same conversation with the new\nfolders, after checking them itself, and says what became of them in\nthe notes of its `session_started`.\n\nUnless [`FoldersChanged::unchanged`]: the folder can be reached\nalready (it lies inside a folder of the session, or is one), the\nfolders stay as they are, and the client shows the notices instead\nof restarting. (A client that restarts anyway gets the same folders\nagain.)",
   "properties": {
     "conversation": {
       "default": null,
@@ -41,6 +81,13 @@
       },
       "type": "array"
     },
+    "notices": {
+      "description": "What to tell the user (why nothing changes).",
+      "items": {
+        "$ref": "#/$defs/NoticeLine"
+      },
+      "type": "array"
+    },
     "project": {
       "default": null,
       "type": [
@@ -51,6 +98,10 @@
     "restart": {
       "description": "The value for `CHOOK_RESTART`.",
       "type": "string"
+    },
+    "unchanged": {
+      "description": "Nothing to change: no restart is needed.",
+      "type": "boolean"
     }
   },
   "required": [

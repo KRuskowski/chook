@@ -48,9 +48,25 @@ Every folder is checked when the project is saved and again whenever a session s
 - it must exist and be a folder;
 - it may be neither the whole file system nor your whole home folder;
 - it may neither hold nor lie inside chook's config file, key folder or project definitions;
-- folders may not overlap: none may lie inside another (a link to a folder counts as that folder).
+- folders may not overlap: none may lie inside another (a link to a folder counts as that folder). Giving one that does is no error, though; see the next section.
 
 The folder chook is started in, the root of a session without a saved project, keeps the rules it always had (it only has to exist), so that `chook` in any folder works as before.
+
+### Folders inside each other
+
+A folder inside one of the session's or project's folders can be reached already, and a folder that holds some of them reaches them too. So when you add one, chook does what that means instead of refusing it. The same rules hold for `/add-dir` in the chat, `--add-dir` and `--add-dir-read-only` at the start, `chook project new` and `add`, and the desktop app's folder list:
+
+| You add | chook |
+| --- | --- |
+| a folder inside a writable folder (`~/proj/docs` in a session in `~/proj`) | says "~/proj/docs is already inside ~/proj (`proj`), which chook can read and change" and changes nothing; nothing restarts |
+| a folder inside a read-only folder, read-only | says that it is there already, as above |
+| a folder inside a read-only folder, writable | refuses: a part of a read-only folder cannot be writable on its own. It says how to make the whole folder writable instead: `/add-dir ~/notes` (`--add-dir ~/notes` at the start, `chook project add NAME ~/notes` for a project), which works, see the next row |
+| a folder that is already one of them | says so; asked writable where it is read-only, it becomes writable |
+| a folder that holds some of them (`~/dev` in a project of `~/dev/api` and `~/notes`) | puts it in their place, where the first of them was, and says so for each: "~/dev/api (`api`) is inside ~/dev, which takes its place: its files are now at dev/api". A read-only folder inside it becomes writable along with it when you add it writable |
+| a folder that holds some of them, read-only, while one of those is writable | refuses: read-only it would take away changing files there. It says how to add it writable instead |
+| a folder that holds the folder chook was started in (without a saved project) | refuses: that folder stays the main one. It says how to start chook in the outer folder instead (`chook --root ~/dev`) |
+
+What chook says at the start (`--add-dir`, a restart after `/add-dir`) is among the first lines of the chat.
 
 ## Folders for one session
 
@@ -77,7 +93,7 @@ The kernel sandbox can only ever narrow what a running process may reach; it can
 
 - It is only possible while chook is idle: no answer running, no helper working. Otherwise chook says so and nothing changes. Helpers that are done keep their workspaces; after the restart they are under `/workspaces`, where they can be merged or resumed as usual.
 - The conversation is saved first and opened again in the new session, with the model, effort and mode of the command line. A permission given with `s` for this session (session rules) does not carry over.
-- The new folders are checked like at any start. If one cannot be used, the session starts again with the folders it had and says why.
+- The new folders are checked before the restart, as far as the running session can tell (on Linux all of it: a folder that is missing, or chook's own config, is refused right away), and again like at any start. If one cannot be used then, the session starts again with the folders it had and says why, as the first lines of the chat.
 
 In the terminal, an interactive chook therefore runs under a small *launcher*: the process you started waits while the session runs in a child, and starts the child again when it asks for new folders. The launcher holds no key and is never locked; it only starts and waits. Ctrl+C goes to the session as before. `CHOOK_LAUNCHER=never` keeps everything in one process (then `/add-dir` tells you the command to start again with), `CHOOK_LAUNCHER=always` uses the launcher also without a terminal (for scripts and tests). A one-shot question (`chook "..."`) never needs it.
 

@@ -1612,6 +1612,7 @@ fn start_tools(
   .with_documents(documents)
   .with_web(web)
   .with_folders(folders)
+  .with_folder_notes(session.notes)
   .with_run(run);
   if let (Some(m), Some(plan)) = (mcp, mcp_plan) {
     // Inside the Windows sandbox: the host the unconfined chook started.

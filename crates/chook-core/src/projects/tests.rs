@@ -34,6 +34,29 @@ fn dirs() -> Dirs {
   }
 }
 
+/// `set` with `path` added in a chat: the folders after it, and what
+/// the user is told.
+fn added(
+  set: &Folders,
+  path: &Path,
+  access: FolderAccess,
+) -> (Folders, Vec<String>) {
+  match set.adding(path, access, None, Via::Chat).unwrap() {
+    Addition::Changed { folders, notes } => (folders, notes),
+    Addition::Reachable(note) => panic!("nothing added: {note}"),
+  }
+}
+
+/// What adding `path` to `set` in a chat says, when it changes nothing.
+fn reachable(set: &Folders, path: &Path, access: FolderAccess) -> String {
+  match set.adding(path, access, None, Via::Chat).unwrap() {
+    Addition::Reachable(note) => note,
+    Addition::Changed { folders, .. } => {
+      panic!("changed to {}", folders.summary())
+    }
+  }
+}
+
 fn folder(name: &str, path: &Path, access: FolderAccess) -> Folder {
   Folder {
     name: name.into(),
@@ -175,21 +198,24 @@ fn folders_added_for_a_session_get_unique_names() {
   let api = d.base.join("home/dev/api");
   let set = Folders::single(&api);
   let other_api = d.base.join("home/other/api");
-  let next = set
-    .with_added(&other_api, FolderAccess::Read, None)
-    .unwrap()
-    .with_added(&d.base.join("home/x/../notes"), FolderAccess::Write, None)
-    .unwrap();
+  let (next, _) = added(&set, &other_api, FolderAccess::Read);
+  let (next, notes) =
+    added(&next, &d.base.join("home/x/../notes"), FolderAccess::Write);
+  assert!(notes.is_empty(), "{notes:?}");
   assert_eq!(next.names(), ["api", "api-2", "notes"]);
   assert_eq!(next.list[2].path, d.base.join("home/notes"));
-  assert!(next.with_added(&api, FolderAccess::Write, None).is_err());
   assert!(
     next
-      .with_added(Path::new("rel"), FolderAccess::Write, None)
+      .adding(Path::new("rel"), FolderAccess::Write, None, Via::Chat)
       .is_err()
   );
   let e = next
-    .with_added(&d.base.join("q"), FolderAccess::Write, Some("NOTES"))
+    .adding(
+      &d.base.join("q"),
+      FolderAccess::Write,
+      Some("NOTES"),
+      Via::Chat,
+    )
     .unwrap_err()
     .to_string();
   assert!(e.contains("already"), "{e}");
@@ -210,10 +236,172 @@ fn folders_added_for_a_session_get_unique_names() {
 }
 
 #[test]
+fn a_folder_inside_a_folder_of_the_session_is_there_already() {
+  let d = dirs();
+  let home = d.base.join("home");
+  let api = home.join("dev/api");
+  let (w, r) = (FolderAccess::Write, FolderAccess::Read);
+  let set = Folders::single(&api);
+  let n = reachable(&set, &api.join("src"), w);
+  assert!(n.contains("is already inside"), "{n}");
+  assert!(n.contains("`api`") && n.contains("read and change"), "{n}");
+  assert!(reachable(&set, &api.join("src"), r).contains("already inside"));
+  // Written another way, or through a link.
+  let n = reachable(&set, &home.join("dev/web/../api/src"), w);
+  assert!(n.contains("already inside"), "{n}");
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(api.join("src"), home.join("src-link")).unwrap();
+    let n = reachable(&set, &home.join("src-link"), w);
+    assert!(n.contains("already inside"), "{n}");
+  }
+  // The same folder again: nothing to add; asked read-only, it stays
+  // writable.
+  let n = reachable(&set, &api, w);
+  assert!(n.contains("already a folder of this session"), "{n}");
+  assert!(reachable(&set, &api, r).contains("stays writable"));
+  // In a read-only folder: reading is there already; writing is not,
+  // and the hint says how to make the whole folder writable.
+  let (set, _) = added(&set, &home.join("notes"), r);
+  std::fs::create_dir_all(home.join("notes/todo")).unwrap();
+  let n = reachable(&set, &home.join("notes/todo"), r);
+  assert!(n.contains("can only read"), "{n}");
+  let refused = |via: Via| {
+    set
+      .adding(&home.join("notes/todo"), w, None, via)
+      .unwrap_err()
+      .to_string()
+  };
+  let e = refused(Via::Chat);
+  assert!(e.contains("cannot be made writable on its own"), "{e}");
+  let notes = crate::config::tilde(&home.join("notes"));
+  assert!(e.contains(&format!("/add-dir {notes}")), "{e}");
+  let e = refused(Via::CommandLine);
+  assert!(e.contains(&format!("--add-dir {notes}")), "{e}");
+  let e = refused(Via::Project("stack"));
+  assert!(
+    e.contains(&format!("chook project add stack {notes}")),
+    "{e}"
+  );
+  // Which works: the same folder asked writable becomes writable.
+  let (up, said) = added(&set, &home.join("notes"), w);
+  assert_eq!(up.summary(), "api (rw) · notes (rw)");
+  assert!(said[0].contains("can now change files in it"), "{said:?}");
+}
+
+#[test]
+fn a_folder_that_holds_folders_of_the_session_takes_their_place() {
+  let d = dirs();
+  let home = d.base.join("home");
+  let dev = home.join("dev");
+  let api = dev.join("api");
+  let (w, r) = (FolderAccess::Write, FolderAccess::Read);
+  let project = Folders {
+    project: Some("p".into()),
+    list: vec![
+      folder("api", &api, w),
+      folder("notes", &home.join("notes"), r),
+      folder("web", &dev.join("web"), r),
+    ],
+  };
+  let (next, said) = added(&project, &dev, w);
+  // In the place of the first, with the stronger access.
+  assert_eq!(next.summary(), "dev (rw) · notes (ro)");
+  assert_eq!(next.list[0].path, dev);
+  assert_eq!(said.len(), 2, "{said:?}");
+  let at = Path::new("dev").join("api");
+  assert!(said[0].contains("`api`"), "{said:?}");
+  assert!(said[0].contains(&at.display().to_string()), "{said:?}");
+  assert!(said[1].contains("`web`"), "{said:?}");
+  assert!(said[1].contains("was read-only"), "{said:?}");
+  // Read-only, it would take away changing files in `api`: refused,
+  // with how to add it writable.
+  let e = project
+    .adding(&dev, r, None, Via::Chat)
+    .unwrap_err()
+    .to_string();
+  assert!(e.contains("take that away"), "{e}");
+  assert!(
+    e.contains(&format!("/add-dir {}", crate::config::tilde(&dev))),
+    "{e}"
+  );
+  // Read-only around read-only folders is fine.
+  let (ro, _) = added(&Folders::single(&api), &home.join("notes"), r);
+  std::fs::create_dir_all(home.join("notes/todo")).unwrap();
+  let inner = Folders {
+    project: None,
+    list: vec![
+      folder("api", &api, w),
+      folder("todo", &home.join("notes/todo"), r),
+    ],
+  };
+  let (next, said) = added(&inner, &home.join("notes"), r);
+  assert_eq!(next.summary(), ro.summary());
+  assert_eq!(said.len(), 1, "{said:?}");
+  // The folder chook was started in stays the main folder: a folder
+  // around it is refused, with how to start there instead.
+  let e = Folders::single(&api)
+    .adding(&dev, w, None, Via::Chat)
+    .unwrap_err()
+    .to_string();
+  assert!(e.contains("the folder chook was started in"), "{e}");
+  assert!(e.contains("--root"), "{e}");
+}
+
+#[test]
+fn a_project_made_of_nested_folders_keeps_the_outer_ones() {
+  let d = dirs();
+  let home = d.base.join("home");
+  let dev = home.join("dev");
+  let (p, said) = create(
+    &d.projects,
+    "nest",
+    &[
+      (dev.join("api"), FolderAccess::Write),
+      (dev.join("api/src"), FolderAccess::Write),
+      (dev.clone(), FolderAccess::Write),
+    ],
+    &d.guard,
+  )
+  .unwrap();
+  assert_eq!(p.folders.summary(), "dev (rw)");
+  assert_eq!(said.len(), 2, "{said:?}");
+  assert!(said[0].contains("already inside"), "{said:?}");
+  assert!(said[1].contains("takes its place"), "{said:?}");
+  // The merge order loses the folders another one took the place of.
+  create(
+    &d.projects,
+    "order",
+    &[
+      (dev.join("api"), FolderAccess::Write),
+      (home.join("notes"), FolderAccess::Read),
+    ],
+    &d.guard,
+  )
+  .unwrap();
+  let file = d.projects.join("order.toml");
+  let text = std::fs::read_to_string(&file).unwrap();
+  std::fs::write(&file, format!("{text}order = [\"notes\", \"api\"]\n"))
+    .unwrap();
+  let (p, said) = add(
+    &d.projects,
+    "order",
+    &dev,
+    FolderAccess::Write,
+    None,
+    &d.guard,
+  )
+  .unwrap();
+  assert_eq!(p.folders.summary(), "dev (rw) · notes (ro)");
+  assert_eq!(p.order, ["notes"]);
+  assert!(said[0].contains("takes its place"), "{said:?}");
+}
+
+#[test]
 fn projects_are_created_extended_and_shrunk() {
   let d = dirs();
   let home = d.base.join("home");
-  let p = create(
+  let (p, notes) = create(
     &d.projects,
     "stack",
     &[
@@ -224,6 +412,7 @@ fn projects_are_created_extended_and_shrunk() {
   )
   .unwrap();
   assert_eq!(p.folders.names(), ["api", "web"]);
+  assert!(notes.is_empty(), "{notes:?}");
   assert!(
     create(
       &d.projects,
@@ -240,7 +429,7 @@ fn projects_are_created_extended_and_shrunk() {
   let file = d.projects.join("stack.toml");
   let text = std::fs::read_to_string(&file).unwrap();
   std::fs::write(&file, format!("{text}# mine\nmode = \"ask\"\n")).unwrap();
-  let p = add(
+  let (p, _) = add(
     &d.projects,
     "stack",
     &home.join("notes"),
@@ -263,7 +452,9 @@ fn projects_are_created_extended_and_shrunk() {
   .unwrap_err()
   .to_string();
   assert!(e.contains("home folder"), "{e}");
-  let e = add(
+  // A folder inside one of the project's: there already, the file stays.
+  let before = std::fs::read_to_string(&file).unwrap();
+  let (p, notes) = add(
     &d.projects,
     "stack",
     &home.join("dev/api/src"),
@@ -271,9 +462,35 @@ fn projects_are_created_extended_and_shrunk() {
     Some("src"),
     &d.guard,
   )
+  .unwrap();
+  assert_eq!(p.folders.names(), ["api", "web", "notes"]);
+  assert!(notes[0].contains("already inside"), "{notes:?}");
+  assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+  // Part of the read-only `notes` cannot be writable on its own; the
+  // hint says how to make all of it writable, which works.
+  std::fs::create_dir_all(home.join("notes/todo")).unwrap();
+  let e = add(
+    &d.projects,
+    "stack",
+    &home.join("notes/todo"),
+    FolderAccess::Write,
+    None,
+    &d.guard,
+  )
   .unwrap_err()
   .to_string();
-  assert!(e.contains("overlap"), "{e}");
+  assert!(e.contains("chook project add stack"), "{e}");
+  let (p, notes) = add(
+    &d.projects,
+    "stack",
+    &home.join("notes"),
+    FolderAccess::Write,
+    None,
+    &d.guard,
+  )
+  .unwrap();
+  assert_eq!(p.folders.summary(), "api (rw) · web (rw) · notes (rw)");
+  assert!(notes[0].contains("can now change"), "{notes:?}");
   let p = remove(&d.projects, "stack", "web").unwrap();
   assert_eq!(p.folders.names(), ["api", "notes"]);
   let p = remove(&d.projects, "stack", &home.join("notes").to_string_lossy())
@@ -292,9 +509,12 @@ fn a_restart_carries_folders_and_conversation() {
   let r = Restart {
     resume: Some("2026-01-01-abc".into()),
     folders: Some(
-      Folders::single(&api)
-        .with_added(&d.base.join("home/notes"), FolderAccess::Read, None)
-        .unwrap(),
+      added(
+        &Folders::single(&api),
+        &d.base.join("home/notes"),
+        FolderAccess::Read,
+      )
+      .0,
     ),
     mode: Some("yolo".into()),
     run: Some(crate::run::SessionRun {
@@ -304,6 +524,7 @@ fn a_restart_carries_folders_and_conversation() {
     }),
     provider: Some("work".into()),
     model: Some("gemini".into()),
+    notices: vec!["`docs` is inside ~/dev".into()],
   };
   let back = Restart::from_env(&r.to_env()).unwrap();
   assert_eq!(back, r);

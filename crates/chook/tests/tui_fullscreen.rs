@@ -753,3 +753,99 @@ fn a_helper_picked_in_the_agents_tab_is_watched_while_the_lead_works() {
   drop(tmux);
   let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The row of the chat's box on `screen`.
+fn box_row(screen: &[String]) -> usize {
+  find(screen, "Ask anything")
+    .map(|(_, y)| y)
+    .unwrap_or_else(|| panic!("no box:\n{}", screen.join("\n")))
+}
+
+/// The full screen is whole: the tab bar on top, the keys at the bottom,
+/// the chat's box in the pane.
+fn assert_whole(screen: &[String]) {
+  let text = screen.join("\n");
+  assert!(
+    screen
+      .first()
+      .is_some_and(|l| l.contains("Chat") && l.contains("Memory")),
+    "the tab bar: {text}"
+  );
+  assert!(
+    screen.last().is_some_and(|l| l.contains("PgUp scroll")),
+    "the keys: {text}"
+  );
+  box_row(screen);
+}
+
+/// `/add-dir` that changes nothing or cannot be done, in the full
+/// screen: what it says is a line of the conversation, above the box,
+/// and the screen stays whole. (The folder lay in the project, which
+/// the launcher refused after a restart with a line on the terminal
+/// itself, drawn over the full screen.)
+#[test]
+fn what_a_slash_command_says_is_a_line_of_the_conversation() {
+  let Some((tmux, home)) = start("adddir", "") else {
+    return;
+  };
+  let project = home.join("project");
+  std::fs::create_dir_all(project.join("docs")).unwrap();
+  // A folder in the project: there already, nothing to do.
+  tmux.type_text(&format!("/add-dir {}", project.join("docs").display()));
+  tmux.keys(&["Enter"]);
+  let screen = tmux.wait("the note", |s| {
+    shows(s, "already inside") && shows(s, "Ask anything")
+  });
+  let text = screen.join("\n");
+  let (_, note) = find(&screen, "already inside").unwrap();
+  assert!(note > 0 && note < box_row(&screen), "{text}");
+  assert_whole(&screen);
+  assert!(!shows(&screen, "starting again"), "{text}");
+  assert!(!shows(&screen, "chook: "), "{text}");
+  // A folder that is not there: an error, in the same place.
+  let nope = home.join("nope");
+  tmux.type_text(&format!("/add-dir {}", nope.display()));
+  tmux.keys(&["Enter"]);
+  let screen = tmux.wait("the error", |s| {
+    shows(s, "cannot be used") && shows(s, "Ask anything")
+  });
+  let text = screen.join("\n");
+  let (x, row) = find(&screen, "cannot be used").unwrap();
+  assert!(row > note && row < box_row(&screen), "{text}");
+  let before: String = screen[row].chars().take(x).collect();
+  assert!(before.contains("error:"), "{text}");
+  assert_whole(&screen);
+  assert!(!shows(&screen, "chook: "), "{text}");
+  // A folder around one of the session's takes its place: chook starts
+  // again, and says so among the first lines of the chat.
+  let shared = home.join("shared");
+  std::fs::create_dir_all(shared.join("a")).unwrap();
+  tmux.type_text(&format!("/add-dir -r {}", shared.join("a").display()));
+  tmux.keys(&["Enter"]);
+  tmux.wait("the restart", |s| {
+    shows(s, "folders: project (rw) · a (ro)") && shows(s, "Ask anything")
+  });
+  tmux.type_text(&format!("/add-dir -r {}", shared.display()));
+  tmux.keys(&["Enter"]);
+  let screen = tmux.wait("the note after the restart", |s| {
+    shows(s, "which takes its place") && shows(s, "Ask anything")
+  });
+  let text = screen.join("\n");
+  let (_, row) = find(&screen, "which takes its place").unwrap();
+  let (_, folders) =
+    find(&screen, "folders: project (rw) · shared (ro)").expect(&text);
+  assert!(folders < row && row < box_row(&screen), "{text}");
+  assert_whole(&screen);
+  assert!(!shows(&screen, "chook: "), "{text}");
+  // And the chat goes on as before.
+  tmux.type_text("count to eighty");
+  tmux.keys(&["Enter"]);
+  let screen = tmux.wait("the answer", |s| shows(s, "Answer line 80."));
+  assert_whole(&screen);
+  tmux.send(b"\x04");
+  let text = tmux.ended();
+  assert!(text.contains("ENDED 0"), "{text}");
+  tmux.assert_restored(&text);
+  drop(tmux);
+  let _ = std::fs::remove_dir_all(&home);
+}

@@ -3432,12 +3432,14 @@ impl State {
       let memory = agent.memory.as_ref();
       if !one_shot || helpers::is_helper() {
         intro.push(agent.status());
+        intro.extend(agent.folder_notes.iter().cloned());
         intro.extend(agent.broad_root_note());
         intro.extend(memory.and_then(|m| m.note()));
         intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
         intro.extend(agent.hooks.iter().flat_map(|h| h.startup_note()));
       } else if !opening.quiet {
         intro.extend(agent.notable_status());
+        intro.extend(agent.folder_notes.iter().cloned());
         intro.extend(agent.mcp.iter().flat_map(|m| m.startup_notes()));
         intro.extend(agent.hooks.iter().flat_map(|h| h.startup_note()));
         intro.extend(
@@ -6243,14 +6245,17 @@ impl State {
     &mut self,
     change: FolderChange,
   ) -> Result<p::FoldersChanged> {
-    use crate::projects::{FolderAccess, Restart};
+    use crate::projects::{Addition, FolderAccess, Restart, Via};
     let Some(agent) = &self.session.agent else {
       bail!("this chat has no file tools, so it has no folders");
     };
     if helpers::is_helper() {
       bail!("a helper works in its own workspace; its folders stay");
     }
-    let folders = match &change {
+    // Reachable already: the folders stay, and the answer says so (with
+    // a restart to the same folders for a client that restarts anyway).
+    let mut reachable = None;
+    let (folders, notices) = match &change {
       FolderChange::Add {
         path,
         read_only,
@@ -6261,9 +6266,25 @@ impl State {
         } else {
           FolderAccess::Write
         };
-        agent.folders.with_added(path, access, name.as_deref())?
+        // What a start would refuse is refused now, rather than by the
+        // restart. Not on Windows: the locked session cannot look at
+        // folders outside its own there; the restart checks them.
+        #[cfg(not(windows))]
+        if path.is_absolute() {
+          crate::projects::Guard::system().check(path)?;
+        }
+        match agent
+          .folders
+          .adding(path, access, name.as_deref(), Via::Chat)?
+        {
+          Addition::Changed { folders, notes } => (folders, notes),
+          Addition::Reachable(note) => {
+            reachable = Some(note);
+            (agent.folders.clone(), Vec::new())
+          }
+        }
       }
-      FolderChange::Remove(name) => agent.folders.without(name)?,
+      FolderChange::Remove(name) => (agent.folders.without(name)?, Vec::new()),
     };
     let mode = agent.mode().name().to_string();
     // What the session changed of its commands' sandbox stays too.
@@ -6289,12 +6310,21 @@ impl State {
       run,
       provider,
       model,
+      notices,
     };
     Ok(p::FoldersChanged {
       project: folders.project.clone(),
       folders: folder_infos(&folders),
       conversation: resume,
       restart: restart.to_env(),
+      unchanged: reachable.is_some(),
+      notices: reachable
+        .into_iter()
+        .map(|text| p::NoticeLine {
+          kind: NoticeKind::Note,
+          text,
+        })
+        .collect(),
     })
   }
 

@@ -1050,7 +1050,14 @@ pub struct FolderRemoveParams {
 /// `CHOOK_RESTART` set to [`FoldersChanged::restart`] (other arguments as
 /// before; `--continue` and `--resume` are overridden), then shuts this
 /// one down. The new engine opens the same conversation with the new
-/// folders, after checking them itself.
+/// folders, after checking them itself, and says what became of them in
+/// the notes of its `session_started`.
+///
+/// Unless [`FoldersChanged::unchanged`]: the folder can be reached
+/// already (it lies inside a folder of the session, or is one), the
+/// folders stay as they are, and the client shows the notices instead
+/// of restarting. (A client that restarts anyway gets the same folders
+/// again.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct FoldersChanged {
@@ -1064,6 +1071,12 @@ pub struct FoldersChanged {
   pub conversation: Option<String>,
   /// The value for `CHOOK_RESTART`.
   pub restart: String,
+  /// Nothing to change: no restart is needed.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub unchanged: bool,
+  /// What to tell the user (why nothing changes).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub notices: Vec<NoticeLine>,
 }
 
 /// The network of the model's commands, from none to all of it.
@@ -3071,7 +3084,7 @@ pub struct Changed {
   pub notices: Vec<NoticeLine>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct NoticeLine {
   pub kind: NoticeKind,

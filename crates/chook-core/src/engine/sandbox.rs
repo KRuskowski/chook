@@ -456,6 +456,7 @@ impl State {
       run: Some(run),
       provider,
       model,
+      notices: Vec::new(),
     };
     Ok(p::SandboxChanged {
       notices,

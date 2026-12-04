@@ -434,7 +434,6 @@ fn folders_that_may_not_be_used_stop_the_start() {
   for (args, why) in [
     (vec!["--add-dir", "/"], "whole file system"),
     (vec!["--add-dir", "../nope"], "cannot be used"),
-    (vec!["--add-dir", "src"], "overlap"),
     (vec!["-P", "nope"], "there is no project `nope`"),
   ] {
     let mut cmd = home.command(&url);
@@ -452,6 +451,96 @@ fn folders_that_may_not_be_used_stop_the_start() {
   let out = cmd.stdin(Stdio::null()).output().unwrap();
   let err = String::from_utf8_lossy(&out.stderr);
   assert!(err.contains("chook's own config"), "{err}");
+}
+
+impl Server {
+  /// Waits for the event of `kind`, also among those read already.
+  fn event(&mut self, kind: &str) -> Value {
+    let backlog = self.backlog.get_mut();
+    if let Some(i) = backlog.iter().position(|m| m["params"]["type"] == kind) {
+      return backlog.remove(i).unwrap();
+    }
+    let deadline = Instant::now() + LIMIT;
+    loop {
+      assert!(Instant::now() < deadline, "no {kind}");
+      let msg = self.lines.recv_timeout(LIMIT).expect("an event");
+      if msg["params"]["type"] == kind {
+        return msg;
+      }
+    }
+  }
+}
+
+/// A folder inside the session's, given at the start or added later:
+/// there already, a note and no restart; a folder around the one chook
+/// started in is refused with how to start there; and a restart whose
+/// folders went meanwhile goes on with the command line's, saying why.
+#[test]
+fn folders_inside_the_session_folders_are_there_already() {
+  let (url, _) = mock_provider();
+  let home = Home::new("inside");
+  let api = home.home().join("api");
+  let mut cmd = home.command(&url);
+  cmd.args(["serve", "--stdio", "-m", "mock-a", "--add-dir", "src"]);
+  let mut server = Server::start(cmd);
+  let init = server.call(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(names(&init["result"]["status"]["folders"]), ["api rw"]);
+  let started = server.event("session_started");
+  let notes = started["params"]["notes"].to_string();
+  assert!(notes.contains("is already inside"), "{started}");
+  // Added in the chat: the same, as a note, and no restart.
+  let src = api.join("src");
+  let r = server.call("folders/add", json!({"path": src}));
+  let r = &r["result"];
+  assert_eq!(r["unchanged"], true, "{r}");
+  assert_eq!(names(&r["folders"]), ["api rw"]);
+  let text = r["notices"][0]["text"].as_str().unwrap();
+  assert!(
+    text.contains("already inside") && text.contains("`api`"),
+    "{r}"
+  );
+  // Around the folder chook started in.
+  let r = server.call("folders/add", json!({"path": home.home()}));
+  let e = r["error"]["message"].as_str().unwrap_or_default();
+  assert!(e.contains("home folder") || e.contains("--root"), "{r}");
+  let outer = home.home().join("outer");
+  std::fs::create_dir_all(&outer).unwrap();
+  // A folder that is not there, at once rather than at the restart.
+  let r = server.call("folders/add", json!({"path": outer.join("nope")}));
+  if !cfg!(windows) {
+    let e = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(e.contains("cannot be used"), "{r}");
+  }
+  server.stop();
+
+  // A restart whose folder went meanwhile.
+  let restart = json!({
+    "resume": null,
+    "folders": {"project": null, "list": [
+      {"name": "api", "path": api, "access": "write"},
+      {"name": "gone", "path": outer.join("gone"), "access": "read"}]},
+  })
+  .to_string();
+  let mut cmd = home.command(&url);
+  cmd
+    .args(["serve", "--stdio", "-m", "mock-a"])
+    .env("CHOOK_RESTART", restart);
+  let mut server = Server::start(cmd);
+  let init = server.call(
+    "initialize",
+    json!({"protocol_version": 1, "list_models": false}),
+  );
+  assert_eq!(names(&init["result"]["status"]["folders"]), ["api rw"]);
+  let started = server.event("session_started");
+  let notes = started["params"]["notes"].to_string();
+  assert!(
+    notes.contains("cannot be used") && notes.contains("command line"),
+    "{started}"
+  );
+  server.stop();
 }
 
 #[test]

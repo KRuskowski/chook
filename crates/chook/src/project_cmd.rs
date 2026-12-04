@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use chook_core::projects::{self, FolderAccess, Folders, Guard, Project};
+use chook_core::projects::{
+  self, Addition, FolderAccess, Folders, Guard, Project, Via,
+};
 use clap::{Parser, Subcommand};
 
 use crate::Cli;
@@ -116,9 +118,10 @@ fn run(command: ProjectCommand) -> Result<String> {
         .map(|d| (d, FolderAccess::Write))
         .chain(read_only.into_iter().map(|d| (d, FolderAccess::Read)))
         .collect();
-      let p = projects::create(&dir()?, &name, &folders, &guard)?;
+      let (p, notes) = projects::create(&dir()?, &name, &folders, &guard)?;
       Ok(format!(
-        "made project {} ({})\n{}open it with: chook -P {}\n",
+        "{}made project {} ({})\n{}open it with: chook -P {}\n",
+        lines(&notes),
         p.name,
         crate::config::tilde(&p.file),
         describe(&p),
@@ -136,7 +139,7 @@ fn run(command: ProjectCommand) -> Result<String> {
       } else {
         FolderAccess::Write
       };
-      let p = projects::add(
+      let (p, notes) = projects::add(
         &dir()?,
         &name,
         &path,
@@ -145,7 +148,8 @@ fn run(command: ProjectCommand) -> Result<String> {
         &guard,
       )?;
       Ok(format!(
-        "project {} now has these folders:\n{}",
+        "{}project {} now has these folders:\n{}",
+        lines(&notes),
         p.name,
         describe(&p)
       ))
@@ -192,6 +196,11 @@ fn run(command: ProjectCommand) -> Result<String> {
   }
 }
 
+/// `notes`, one per line.
+fn lines(notes: &[String]) -> String {
+  notes.iter().map(|n| format!("{n}\n")).collect()
+}
+
 /// The folders of a project, one per line.
 fn describe(p: &Project) -> String {
   let width = p
@@ -227,6 +236,10 @@ pub struct SessionFolders {
   /// What the session changed of its commands' sandbox before a
   /// restart: it keeps it too.
   pub run: Option<chook_core::run::SessionRun>,
+  /// What to tell about the folders at the start: one given that the
+  /// others reach already or that took others' place, or why a restart
+  /// goes on with other folders than it asked for.
+  pub notes: Vec<String>,
 }
 
 /// The folders of the session the command line asks for: a restart's,
@@ -240,21 +253,33 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
     .and_then(|r| r.mode.as_deref())
     .and_then(|m| crate::settings::parse_mode(m).ok());
   let run = restart.as_ref().and_then(|r| r.run.clone());
-  if let Some(r) = &restart
-    && let Some(folders) = r.checked(&guard)?
-  {
-    let project = folders
-      .project
-      .as_ref()
-      .and_then(|name| projects::load(&dir().ok()?, name).ok());
-    return Ok(SessionFolders {
-      folders,
-      project,
-      resume: r.resume.clone(),
-      restarted: true,
-      mode,
-      run,
-    });
+  let mut notes = Vec::new();
+  if let Some(r) = &restart {
+    match r.checked(&guard) {
+      Ok(Some(folders)) => {
+        let project = folders
+          .project
+          .as_ref()
+          .and_then(|name| projects::load(&dir().ok()?, name).ok());
+        return Ok(SessionFolders {
+          folders,
+          project,
+          resume: r.resume.clone(),
+          restarted: true,
+          mode,
+          run,
+          notes: r.notices.clone(),
+        });
+      }
+      Ok(None) => notes.extend(r.notices.iter().cloned()),
+      // Changed on the disk since the session asked (the terminal's
+      // launcher checks them before): the conversation goes on with the
+      // folders of the command line, and says why.
+      Err(e) => notes.push(format!(
+        "the folders cannot be used ({e:#}); going on with those of the \
+         command line"
+      )),
+    }
   }
   // A helper that reads some repositories of its project where they
   // are: its clones and those, as the supervisor named them.
@@ -266,6 +291,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
       restarted: false,
       mode: None,
       run: None,
+      notes: Vec::new(),
     });
   }
   let (resume, restarted) = match restart {
@@ -286,7 +312,18 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
     for d in list {
       let path = std::path::absolute(d)
         .with_context(|| format!("cannot use {}", d.display()))?;
-      folders = folders.with_added(&path, access, None)?;
+      // What may not be a folder at all says so first.
+      guard.check(&path)?;
+      match folders.adding(&path, access, None, Via::CommandLine)? {
+        Addition::Changed {
+          folders: next,
+          notes: said,
+        } => {
+          folders = next;
+          notes.extend(said);
+        }
+        Addition::Reachable(note) => notes.push(note),
+      }
     }
   }
   if folders.list.is_empty() {
@@ -301,6 +338,7 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
     restarted,
     mode,
     run,
+    notes,
   })
 }
 

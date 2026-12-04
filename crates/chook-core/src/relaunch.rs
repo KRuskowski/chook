@@ -147,25 +147,31 @@ pub fn watch(pid: u32) {
 /// The restart to start with after a session asked for `asked`: as asked
 /// when its folders pass the checks of a start; otherwise the folders of
 /// `before` (none: those of the command line) with the conversation
-/// asked for, and a line on the terminal that says why.
+/// asked for, and a notice that says why. The launcher never writes on
+/// the terminal: the full screen owns it while the session runs, and
+/// anything written there would land over it. The new session tells
+/// the notice with its notes instead, where it belongs.
 fn next(asked: &str, before: Option<&str>) -> String {
   let asked = match Restart::from_env(asked) {
     Ok(r) => r,
     Err(e) => {
-      eprintln!("chook: {e:#}; starting again as before");
-      return before.unwrap_or_default().to_string();
+      let mut again = before
+        .and_then(|b| Restart::from_env(b).ok())
+        .unwrap_or_default();
+      again.notices = vec![format!("{e:#}; started again as before")];
+      return again.to_env();
     }
   };
   match asked.checked(&Guard::system()) {
     Ok(_) => asked.to_env(),
     Err(e) => {
-      eprintln!(
-        "chook: the folders cannot be used ({e:#}); going on with the \
-         ones before"
-      );
       let folders = before
         .and_then(|b| Restart::from_env(b).ok())
         .and_then(|b| b.folders);
+      // What the session said about the folders it asked for is void.
+      let notices = vec![format!(
+        "the folders cannot be used ({e:#}); going on with the ones before"
+      )];
       Restart {
         resume: asked.resume,
         folders,
@@ -173,6 +179,7 @@ fn next(asked: &str, before: Option<&str>) -> String {
         run: asked.run,
         provider: asked.provider,
         model: asked.model,
+        notices,
       }
       .to_env()
     }
@@ -327,20 +334,34 @@ mod tests {
     let restart = |resume: &str, f: Option<Folders>| Restart {
       resume: Some(resume.into()),
       folders: f,
-      mode: None,
-      run: None,
-      provider: None,
-      model: None,
+      ..Restart::default()
     };
     let good = restart("c1", Some(folders(&["api", "web"]))).to_env();
     assert_eq!(next(&good, None), good);
     // A folder that does not exist: the conversation goes on, with the
-    // folders it had.
-    let bad = restart("c2", Some(folders(&["api", "gone"]))).to_env();
+    // folders it had; the new session says why (the launcher itself
+    // writes nothing on the terminal, which the full screen owns).
+    let mut bad = restart("c2", Some(folders(&["api", "gone"])));
+    bad.notices = vec!["`gone` is new".into()];
+    let bad = bad.to_env();
     let after = Restart::from_env(&next(&bad, Some(&good))).unwrap();
-    assert_eq!(after, restart("c2", Some(folders(&["api", "web"]))));
+    let said = |r: &Restart| r.notices.join("\n");
+    assert_eq!(after.folders, Some(folders(&["api", "web"])));
+    assert_eq!(after.resume.as_deref(), Some("c2"));
+    assert_eq!(after.notices.len(), 1, "{}", said(&after));
+    assert!(
+      said(&after).contains("cannot be used")
+        && said(&after).contains("going on with the ones before"),
+      "{}",
+      said(&after)
+    );
     let after = Restart::from_env(&next(&bad, None)).unwrap();
-    assert_eq!(after, restart("c2", None));
-    assert_eq!(next("{", Some(&good)), good);
+    assert_eq!(after.folders, None);
+    assert_eq!(after.resume.as_deref(), Some("c2"));
+    assert_eq!(after.notices.len(), 1);
+    // Not a restart at all: as before, and why.
+    let after = Restart::from_env(&next("{", Some(&good))).unwrap();
+    assert_eq!(after.folders, Some(folders(&["api", "web"])));
+    assert!(said(&after).contains("started again as before"));
   }
 }

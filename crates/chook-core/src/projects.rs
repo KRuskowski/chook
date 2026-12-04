@@ -25,7 +25,9 @@
 //! Every folder is checked like an extra folder of `[sandbox]`: it must
 //! exist, may be neither the whole file system nor the whole home folder,
 //! must not hold (or lie in) chook's config, keys or project definitions,
-//! and folders may not overlap.
+//! and folders may not overlap: a folder inside one of the session's is
+//! reachable already, and one that holds some takes their place (see
+//! [`Folders::adding`]).
 //!
 //! The kernel lock can only narrow what a process reaches, never widen it,
 //! so a session whose folders change is restarted with the new set and
@@ -166,40 +168,166 @@ impl Folders {
       .join(" · ")
   }
 
-  /// Adds `path` (absolute) for this session, named `name` or after the
-  /// folder (made unique). Checks only what can be told without looking
-  /// at the disk; [`Folders::checked`] does the rest at the restart.
-  pub fn with_added(
+  /// Adds `path` (absolute), named `name` or after the folder (made
+  /// unique), the way the user means it when it lies in a folder of the
+  /// session or holds some (folders never overlap):
+  ///
+  /// - the same folder again, or one inside a folder of the session:
+  ///   reachable already, nothing changes ([`Addition::Reachable`]);
+  ///   asked writable while that folder is read-only, the same folder
+  ///   becomes writable, and a folder inside it is refused with how to
+  ///   make the whole folder writable (a part of a read-only folder
+  ///   cannot be writable on its own);
+  /// - a folder that holds folders of the session takes their place,
+  ///   with a note for each; refused when that would take away the
+  ///   access to change files there (asked read-only), or replace the
+  ///   folder a session without a named project was started in.
+  ///
+  /// Folders are compared as the disk names them where it can tell, as
+  /// written elsewhere; [`Folders::checked`] does the other checks, at the
+  /// start or restart. `via` says how the user adds folders, for the
+  /// hints.
+  pub fn adding(
     &self,
     path: &Path,
     access: FolderAccess,
     name: Option<&str>,
-  ) -> Result<Folders> {
+    via: Via,
+  ) -> Result<Addition> {
     if !path.is_absolute() {
       bail!("{} is not an absolute path", path.display());
     }
     let path = lexical(path);
-    if let Some(f) = self.list.iter().find(|f| lexical(&f.path) == path) {
-      bail!(
-        "{} is already in the session, as `{}`",
-        path.display(),
-        f.name
-      );
+    let shown = crate::config::tilde(&path);
+    let key = compared(&path);
+    let keys: Vec<PathBuf> =
+      self.list.iter().map(|f| compared(&f.path)).collect();
+    let described =
+      |f: &Folder| format!("{} (`{}`)", crate::config::tilde(&f.path), f.name);
+    // The same folder, or one inside a folder of the session.
+    let outer = self
+      .list
+      .iter()
+      .zip(&keys)
+      .find(|(_, k)| crate::paths::below(&key, k).is_some());
+    if let Some((f, k)) = outer {
+      let same = crate::paths::below(&key, k)
+        .is_some_and(|rest| rest.as_os_str().is_empty());
+      let can = match f.access {
+        FolderAccess::Write => "which chook can read and change",
+        FolderAccess::Read => "which chook can only read",
+      };
+      if same {
+        if access == FolderAccess::Write && !f.writable() {
+          let mut next = self.clone();
+          if let Some(g) = next.list.iter_mut().find(|g| g.name == f.name) {
+            g.access = FolderAccess::Write;
+          }
+          return Ok(Addition::Changed {
+            folders: next,
+            notes: vec![format!(
+              "{} was read-only; chook can now change files in it too",
+              described(f)
+            )],
+          });
+        }
+        let stays = if access == FolderAccess::Read && f.writable() {
+          " (it stays writable)"
+        } else {
+          ""
+        };
+        return Ok(Addition::Reachable(format!(
+          "{shown} is already a folder of this session, `{}`, {can}{stays}; \
+           nothing to add",
+          f.name
+        )));
+      }
+      if access == FolderAccess::Write && !f.writable() {
+        bail!(
+          "{shown} is inside {}, which chook can only read, and a part of \
+           a read-only folder cannot be made writable on its own. To let \
+           chook change files there, make the whole folder writable: {}",
+          described(f),
+          via.add(&f.path)
+        );
+      }
+      return Ok(Addition::Reachable(format!(
+        "{shown} is already inside {}, {can}; nothing to add",
+        described(f)
+      )));
+    }
+    // Folders of the session inside this one.
+    let inner: Vec<usize> = keys
+      .iter()
+      .enumerate()
+      .filter(|(_, k)| crate::paths::below(k, &key).is_some())
+      .map(|(i, _)| i)
+      .collect();
+    if let Some(&first) = inner.first() {
+      let names = inner
+        .iter()
+        .map(|&i| described(&self.list[i]))
+        .collect::<Vec<_>>()
+        .join(", ");
+      if first == 0 && self.project.is_none() {
+        bail!(
+          "{shown} holds {names}, the folder chook was started in, which \
+           stays the session's main folder. To work in all of {shown}, {}",
+          via.start_in(&path)
+        );
+      }
+      if access == FolderAccess::Read
+        && let Some(&w) = inner.iter().find(|&&i| self.list[i].writable())
+      {
+        bail!(
+          "{shown} holds {}, which chook can change; read-only, it would \
+           take that away. To let chook change all of {shown}, add it \
+           writable: {}",
+          described(&self.list[w]),
+          via.add(&path)
+        );
+      }
+      let mut next = self.clone();
+      let left: Vec<Folder> = self
+        .list
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !inner.contains(i))
+        .map(|(_, f)| f.clone())
+        .collect();
+      let taken: Vec<&str> = left.iter().map(|f| f.name.as_str()).collect();
+      let name = pick_name(name, &path, &taken)?;
+      let mut notes = Vec::new();
+      for &i in &inner {
+        let f = &self.list[i];
+        let rest = crate::paths::below(&keys[i], &key).unwrap_or_default();
+        let at = Path::new(&name).join(rest);
+        let mut line = format!(
+          "{} is inside {shown}, which takes its place: its files are \
+           now at {}",
+          described(f),
+          at.display()
+        );
+        if !f.writable() && access == FolderAccess::Write {
+          line.push_str(" (it was read-only; chook can now change them)");
+        }
+        notes.push(line);
+      }
+      next.list = left;
+      next.list.insert(first, Folder { name, path, access });
+      return Ok(Addition::Changed {
+        folders: next,
+        notes,
+      });
     }
     let taken: Vec<&str> = self.list.iter().map(|f| f.name.as_str()).collect();
-    let name = match name {
-      Some(n) => {
-        validate_folder_name(n)?;
-        if taken.iter().any(|t| t.eq_ignore_ascii_case(n)) {
-          bail!("there is a folder named `{n}` already");
-        }
-        n.to_string()
-      }
-      None => unique_name(&default_name(&path), &taken),
-    };
+    let name = pick_name(name, &path, &taken)?;
     let mut next = self.clone();
     next.list.push(Folder { name, path, access });
-    Ok(next)
+    Ok(Addition::Changed {
+      folders: next,
+      notes: Vec::new(),
+    })
   }
 
   /// Leaves the folder `name` out for this session. The primary folder
@@ -271,8 +399,8 @@ impl Folders {
         .find(|o| o.path.starts_with(&path) || path.starts_with(&o.path))
       {
         bail!(
-          "the folders `{}` ({}) and `{}` ({}) overlap; a folder cannot be \
-           part of another one",
+          "the folders `{}` ({}) and `{}` ({}) overlap: one lies inside \
+           the other (leave out the inner one; the outer one covers it)",
           o.name,
           o.path.display(),
           f.name,
@@ -289,6 +417,76 @@ impl Folders {
       project: self.project.clone(),
       list: out,
     })
+  }
+}
+
+/// What adding a folder comes to (see [`Folders::adding`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Addition {
+  /// The folders from now on, and what to tell the user about them (a
+  /// folder the new one took the place of, one that became writable).
+  Changed {
+    folders: Folders,
+    notes: Vec<String>,
+  },
+  /// The folder can be reached already; nothing changes. Says so.
+  Reachable(String),
+}
+
+/// How the user adds folders, for the hints of [`Folders::adding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via<'a> {
+  /// In a chat (`/add-dir`, the desktop app's folders).
+  Chat,
+  /// On the command line, at the start (`--add-dir`).
+  CommandLine,
+  /// To the project named so (`chook project add`).
+  Project(&'a str),
+}
+
+impl Via<'_> {
+  /// How to add `path` writable.
+  fn add(self, path: &Path) -> String {
+    let path = crate::config::tilde(path);
+    match self {
+      Via::Chat => format!("add {path} itself, writable (/add-dir {path})"),
+      Via::CommandLine => format!("start chook with --add-dir {path}"),
+      Via::Project(name) => format!("chook project add {name} {path}"),
+    }
+  }
+
+  /// How to work in `path` as the main folder.
+  fn start_in(self, path: &Path) -> String {
+    let path = crate::config::tilde(path);
+    match self {
+      Via::Chat => format!("leave and start chook there: chook --root {path}"),
+      _ => format!("start chook there: chook --root {path}"),
+    }
+  }
+}
+
+/// `path` as folders are compared: as the disk names it where it can
+/// tell (a locked session may not look everywhere), else as written.
+fn compared(path: &Path) -> PathBuf {
+  crate::paths::canonical(path).unwrap_or_else(|_| lexical(path))
+}
+
+/// The name of a folder added at `path`: `name` when free, else the
+/// folder's own name made unique among `taken`.
+fn pick_name(
+  name: Option<&str>,
+  path: &Path,
+  taken: &[&str],
+) -> Result<String> {
+  match name {
+    Some(n) => {
+      validate_folder_name(n)?;
+      if taken.iter().any(|t| t.eq_ignore_ascii_case(n)) {
+        bail!("there is a folder named `{n}` already");
+      }
+      Ok(n.to_string())
+    }
+    None => Ok(unique_name(&default_name(path), taken)),
   }
 }
 
@@ -718,13 +916,15 @@ fn set_folders(doc: &mut toml_edit::DocumentMut, list: &[Folder]) {
   doc.insert("folders", toml_edit::Item::Value(array.into()));
 }
 
-/// `chook project new`: a project of `folders` (checked) in `dir`.
+/// `chook project new`: a project of `folders` (checked) in `dir`, and
+/// what to tell about them (a folder inside another one given, see
+/// [`Folders::adding`]).
 pub fn create(
   dir: &Path,
   name: &str,
   folders: &[(PathBuf, FolderAccess)],
   guard: &Guard,
-) -> Result<Project> {
+) -> Result<(Project, Vec<String>)> {
   let file = file_of(dir, name)?;
   if file.exists() {
     bail!(
@@ -740,17 +940,28 @@ pub fn create(
     project: Some(name.to_string()),
     list: Vec::new(),
   };
+  let mut notes = Vec::new();
   for (path, access) in folders {
     let path = std::path::absolute(path)
       .with_context(|| format!("cannot use {}", path.display()))?;
     let base = default_name(&path);
-    if set.list.iter().any(|f| f.name.eq_ignore_ascii_case(&base)) {
-      bail!(
-        "two folders would be called `{base}`; add the second with `chook \
-         project add {name} DIR --name OTHER`"
-      );
+    // What may not be a folder at all says so first.
+    guard.check(&path)?;
+    let addition = set.adding(&path, *access, None, Via::Project(name))?;
+    match addition {
+      Addition::Changed { folders, notes: n } => {
+        // Named otherwise than after itself: another folder has its name.
+        if new_folder(&set, &folders).is_some_and(|f| f.name != base) {
+          bail!(
+            "two folders would be called `{base}`; add the second with \
+             `chook project add {name} DIR --name OTHER`"
+          );
+        }
+        set = folders;
+        notes.extend(n);
+      }
+      Addition::Reachable(n) => notes.push(n),
     }
-    set = set.with_added(&path, *access, Some(&base))?;
   }
   let set = set.checked(guard, false)?;
   let mut doc = toml_edit::DocumentMut::new();
@@ -763,7 +974,7 @@ pub fn create(
   ));
   set_folders(&mut doc, &set.list);
   write_doc(name, &file, &doc)?;
-  load(dir, name)
+  Ok((load(dir, name)?, notes))
 }
 
 /// The project's file as a document, and the project.
@@ -780,7 +991,19 @@ fn open_doc(
   Ok((project, doc))
 }
 
-/// `chook project add`: adds a folder to project `name`.
+/// The folder of `after` that `before` does not have.
+fn new_folder<'a>(before: &Folders, after: &'a Folders) -> Option<&'a Folder> {
+  after.list.iter().find(|f| {
+    !before
+      .list
+      .iter()
+      .any(|g| g.name == f.name && g.path == f.path)
+  })
+}
+
+/// `chook project add`: adds a folder to project `name` (see
+/// [`Folders::adding`]); returns the project and what to tell about it.
+/// A folder the project reaches already leaves the file as it is.
 pub fn add(
   dir: &Path,
   name: &str,
@@ -788,24 +1011,39 @@ pub fn add(
   access: FolderAccess,
   folder_name: Option<&str>,
   guard: &Guard,
-) -> Result<Project> {
+) -> Result<(Project, Vec<String>)> {
   let (project, mut doc) = open_doc(dir, name)?;
   let path = std::path::absolute(path)
     .with_context(|| format!("cannot use {}", path.display()))?;
-  let base = folder_name
-    .map(str::to_string)
-    .unwrap_or_else(|| default_name(&path));
-  if project.folders.get(&base).is_some() && folder_name.is_none() {
+  // What may not be a folder at all says so first.
+  guard.check(&path)?;
+  let (next, notes) = match project.folders.adding(
+    &path,
+    access,
+    folder_name,
+    Via::Project(name),
+  )? {
+    Addition::Changed { folders, notes } => (folders, notes),
+    Addition::Reachable(note) => return Ok((project, vec![note])),
+  };
+  // Named otherwise than after itself: another folder has its name.
+  let base = default_name(&path);
+  if folder_name.is_none()
+    && new_folder(&project.folders, &next).is_some_and(|f| f.name != base)
+  {
     bail!(
       "the project has a folder named `{base}` already; give this one \
        another name with --name"
     );
   }
-  let next = project.folders.with_added(&path, access, Some(&base))?;
   let next = next.checked(guard, false)?;
   set_folders(&mut doc, &next.list);
+  // The folders the new one took the place of leave the merge order.
+  if let Some(order) = doc.get_mut("order").and_then(|o| o.as_array_mut()) {
+    order.retain(|v| v.as_str().is_some_and(|n| next.get(n).is_some()));
+  }
   write_doc(name, &project.file, &doc)?;
-  load(dir, name)
+  Ok((load(dir, name)?, notes))
 }
 
 /// `chook project rm`: removes a folder (by name or path) from project
@@ -855,7 +1093,7 @@ pub fn remove(dir: &Path, name: &str, which: &str) -> Result<Project> {
 
 /// What a restarted session takes over from the one before (see
 /// [`RESTART_ENV`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restart {
   /// The conversation to go on with; none when it was still empty.
   #[serde(default)]
@@ -878,6 +1116,12 @@ pub struct Restart {
   /// The model the session used: a restart keeps it.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub model: Option<String>,
+  /// What the restarted session tells first, with its other notes: what
+  /// became of the folders, or why they are the ones before (the
+  /// launcher writes nothing on the terminal itself, which the full
+  /// screen owns).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub notices: Vec<String>,
 }
 
 impl Restart {

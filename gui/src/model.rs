@@ -1101,7 +1101,13 @@ impl Model {
         match parse::<p::FoldersChanged>(result) {
           Ok(changed) => {
             self.dialog = None;
-            self.restart = Some((change, changed));
+            for n in &changed.notices {
+              self.notice(n.kind, n.text.clone());
+            }
+            // Reachable already: nothing to restart for.
+            if !changed.unchanged {
+              self.restart = Some((change, changed));
+            }
           }
           Err(e) => self.notice(NoticeKind::Error, format!("folders: {e}")),
         }
