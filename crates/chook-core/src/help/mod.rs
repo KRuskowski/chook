@@ -7,14 +7,15 @@
 //!   (about a third of their size) and unpacked on first use; the slash
 //!   commands and topics of `/help` ([`chook_protocol::commands`]) are
 //!   sections too, under [`CATALOGUE`].
-//! - The index lives in memory, built on first use in a few
-//!   milliseconds: BM25 ([`muninn::text`], English stemming and stop
-//!   words, as the conversations' search) over the headings and over the
-//!   text, the headings weighing more. A query takes well under a
-//!   millisecond.
+//! - The index lives in memory, built on first use (under 0.1 s even in
+//!   a debug build): BM25 ([`muninn::text`], English stemming and stop
+//!   words) over each section's heading, the headings above it and its
+//!   text, plus the documentation's words for what people often call
+//!   otherwise ([`SYNONYMS`]). A query takes about half a millisecond.
 //! - When the memory's local model is loaded already, the sections get
-//!   vectors too (once per process, about a second) and the search
-//!   fuses words and meaning as documents do ([`crate::retrieval`]).
+//!   vectors too (once per process, some 20 ms for all of them) and the
+//!   search fuses words and meaning as documents do
+//!   ([`crate::retrieval`]).
 //!   The help never loads or downloads the model itself.
 //!
 //! The help is read-only and separate from everything else: it is not

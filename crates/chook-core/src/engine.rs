@@ -3552,11 +3552,7 @@ impl State {
   fn help_offered(&self) -> bool {
     !helpers::is_helper()
       && !self.help_refused
-      && !self
-        .session
-        .agent
-        .as_ref()
-        .is_some_and(|a| a.init.is_some())
+      && self.session.agent.as_ref().is_none_or(|a| a.init.is_none())
   }
 
   /// Whether the agent offers its tools now (not without file tools,

@@ -8,7 +8,7 @@
 - **Look it up yourself:** `/help` followed by a question (for example `/help add a folder to the project`) in the terminal chat, or `chook help "add a folder to the project"` in a shell, shows the best matching parts of the documentation, where to read on, and where chook keeps its files on this computer. It works offline and without the model. `/help model` and the other command and topic names work as before; `chook help` alone lists the commands. A question for the model that starts with the word "help" now needs quotes around all of it: `chook "help me with this"`.
 - **A new guide to the desktop app** (docs/desktop-app.md) says where everything is in the app: Settings and its sections, the text size, turning off animations, adding folders, the model picker, the sandbox, the memory screen and more. The model uses it for questions about the app too.
 - The documentation now also says where saved conversations are kept, and how to give helpers a model of their own.
-- chook's program is about 0.2 MB larger, for the documentation it carries.
+- chook's program is about 0.3 MB larger, for the documentation it carries.
 
 chook now remembers the model you were using, so after a restart you are back where you left off, and the chat in the terminal is calmer and easier to read: your own messages stand out, the start is a short overview instead of one long line, helpers say what they are doing, and the screen no longer keeps bits of old text after the side pane opens or closes.
 
