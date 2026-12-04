@@ -261,6 +261,9 @@ struct Shared {
   /// The agent's mode and the user's editor while a turn runs.
   outside: Option<agent::Outside>,
   sandbox: p::SandboxReport,
+  /// [`SandboxReport::summary`](p::SandboxReport) as it is now (the mode
+  /// and the helpers change), kept with the status.
+  summary: Mutex<Vec<p::StatusRow>>,
   /// What reads answer from while a long job holds the session's task
   /// (see [`live`]); replaced whole, never changed.
   live: Mutex<Arc<Live>>,
@@ -495,6 +498,7 @@ impl Engine {
       steering: Mutex::new(Steering::default()),
       stopping: AtomicBool::new(false),
       outside: session.agent.as_ref().map(|a| a.outside()),
+      summary: Mutex::new(sandbox.summary.clone()),
       sandbox,
       live: Mutex::new(Arc::new(live)),
       long: AtomicUsize::new(0),
@@ -662,6 +666,13 @@ impl Engine {
   /// How the engine is confined, for `initialize`.
   pub fn sandbox(&self) -> p::SandboxReport {
     self.shared.sandbox.clone()
+  }
+
+  /// The session's setup in short rows (see
+  /// [`SandboxReport::summary`](p::SandboxReport)), as it is now; never
+  /// waits for a turn.
+  pub fn summary(&self) -> Vec<p::StatusRow> {
+    self.shared.summary.lock().expect("summary").clone()
   }
 
   /// The provider's model list, fetched once in the background.
@@ -3073,6 +3084,7 @@ fn sandbox_report(
       helpers_note: helpers_error.map(str::to_string),
       project: None,
       folders: Vec::new(),
+      summary: Vec::new(),
     },
     Some(a) => p::SandboxReport {
       root: Some(a.sandbox.root().display().to_string()),
@@ -3087,6 +3099,7 @@ fn sandbox_report(
       helpers_note: helpers_error.map(str::to_string),
       project: a.folders.project.clone(),
       folders: folder_infos(&a.folders),
+      summary: a.summary(),
     },
   }
 }
@@ -3901,6 +3914,9 @@ impl State {
       .as_ref()
       .is_some_and(|a| a.documents_on().is_some());
     self.shared.indexing.store(indexing, Ordering::SeqCst);
+    if let Some(agent) = &self.session.agent {
+      *self.shared.summary.lock().expect("summary") = agent.summary();
+    }
     let mut status = self.status();
     let changed = {
       let mut stored = self.shared.status.lock().expect("status");

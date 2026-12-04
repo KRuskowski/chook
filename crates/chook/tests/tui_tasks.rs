@@ -311,6 +311,12 @@ fn the_task_list_is_pinned_above_the_box_and_folds_when_short() {
   // Tall again, and the answer done: the list stays for the next
   // question, since it is not done.
   tmux.run(&["resize-window", "-t", "chat", "-x", "100", "-y", "40"]);
+  // tmux shows the taller window before it tells chook the new size; an
+  // answer printed in between is drawn for the old size. Wait until chook
+  // has drawn the whole list again.
+  tmux.wait("the whole list again", |s| {
+    s.len() == 40 && s.iter().any(|l| l.contains("Tasks · 1/3 done"))
+  });
   release.store(true, Ordering::SeqCst);
   let screen = tmux.wait("the answer with the list", |s| {
     s.iter().any(|l| l.contains("Planned."))

@@ -1,16 +1,22 @@
 //! The helper panel: one row per helper agent of the session, under the
 //! status line. Each row has the helper's number (for Alt+1 to Alt+9), a
-//! dot in the colour of its state, its short name, what it does right
-//! now, its tokens and cost, and how long it has run:
+//! mark of its state, its short name, what it was asked to do, what it
+//! does right now, its rounds, tokens and cost, and how long it has run:
 //!
 //! ```text
-//!    1 ● login  (•> Pecking · reading src/auth.rs     4.1k tok $0.0031  41s
-//!    2 ● docs   done                                  2.0k tok $0.0012  1m02s
+//!    1 ● login  Review the login · editing src/auth.rs   3 rounds  4.1k tok  41s
+//!    2 ● api    Add the price API · thinking · last: ran `cargo test`  2.0k  38s
+//!    3 ✓ docs   finished · 1 file changed · Wrote the usage section    1m02s
 //! ```
 //!
-//! A helper that waits for the answer to its question has a `?` for a
-//! dot and the question as its activity; one that reported a warning or
-//! a blocker the user has not looked at yet has a `!` and the report.
+//! A finished helper's row is one line of its result: the engine's final
+//! line and the first line of its answer. A helper that waits for the
+//! answer to its question has a `?` for a mark and the question as its
+//! activity; one that reported a warning or a blocker the user has not
+//! looked at yet has a `!` and the report.
+//!
+//! Nothing in a row moves by itself: the time goes on and the activity
+//! changes with what the helper does.
 //!
 //! With no helpers the panel takes no rows at all. It is never taller
 //! than [`MAX_ROWS`] (and less on a short terminal); the rows that do not
@@ -39,6 +45,11 @@ const BOX_ROWS: usize = 4;
 const SPARE_ROWS: usize = 2;
 /// Widest name column.
 const MAX_NAME_W: usize = 16;
+/// Widest task in a row that also shows an activity.
+const MAX_TASK_W: usize = 36;
+/// Least room for a task next to the activity; narrower rows leave the
+/// task out.
+const MIN_TASK_ROOM: usize = 44;
 
 /// An agent the chat can show.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,7 +59,7 @@ pub enum Target {
   Helper(String),
 }
 
-/// The state a row's dot shows.
+/// The state a row's mark shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dot {
   Queued,
@@ -76,9 +87,11 @@ pub struct Entry {
   pub index: Option<usize>,
   pub name: String,
   pub dot: Dot,
+  /// What it was asked to do (a short title), or empty.
+  pub task: String,
   pub activity: String,
-  /// A running helper: the little chick pecks in front of the activity.
-  pub chick: bool,
+  /// `3 rounds`, or empty.
+  pub rounds: String,
   /// `4.1k tok $0.0031`, or empty.
   pub usage: String,
   /// `41s`, or empty.
@@ -133,6 +146,34 @@ fn dot_of(h: &Helper) -> Dot {
   }
 }
 
+/// What a running helper does: the tool it runs, else what it waits
+/// for, with what it did last.
+fn running(h: &Helper) -> String {
+  let waiting = match h.activity.as_str() {
+    "" if h.rounds() == 0 && h.last.is_none() => return "starting".into(),
+    "" | "thinking" => "thinking",
+    "writing" => return "writing its answer".into(),
+    other => return other.to_string(),
+  };
+  match &h.last {
+    Some(last) => format!("{waiting} · last: {last}"),
+    None => waiting.to_string(),
+  }
+}
+
+/// A finished helper in one line: the engine's final line (or the
+/// state) and the first line of its answer.
+fn finished(h: &Helper, word: &str) -> String {
+  let mut line = h.result.clone().unwrap_or_else(|| word.to_string());
+  if matches!(h.state, HelperState::Done | HelperState::Merged)
+    && let Some(summary) = h.summary()
+  {
+    line.push_str(" · ");
+    line.push_str(&summary);
+  }
+  line
+}
+
 fn activity_of(h: &Helper) -> String {
   if let Some(r) = &h.asking {
     return format!("asks: {} {}", r.verb, r.title);
@@ -149,14 +190,10 @@ fn activity_of(h: &Helper) -> String {
   }
   match h.state {
     HelperState::Created | HelperState::Queued => "queued".into(),
-    HelperState::Running if h.activity.is_empty() => format!("{}…", h.verb),
-    HelperState::Running if h.activity == "writing" => {
-      format!("{} · writing", h.verb)
-    }
-    HelperState::Running => h.activity.clone(),
-    HelperState::Done => "done".into(),
-    HelperState::Failed => "failed".into(),
-    HelperState::Timeout => "timed out".into(),
+    HelperState::Running => running(h),
+    HelperState::Done => finished(h, "done"),
+    HelperState::Failed => finished(h, "failed"),
+    HelperState::Timeout => finished(h, "timed out"),
     HelperState::Interrupted => "stopped".into(),
     HelperState::Merged => "merged".into(),
     HelperState::Dropped => "dropped".into(),
@@ -183,23 +220,33 @@ pub fn entries(
       index: Some(0),
       name: "main".into(),
       dot,
+      task: String::new(),
       activity: activity.into(),
-      chick: false,
+      rounds: String::new(),
       usage: String::new(),
       elapsed: String::new(),
     });
   }
   for (i, h) in book.helpers().iter().enumerate() {
     let secs = h.elapsed(now).as_secs() as i64;
+    let rounds = match h.rounds() {
+      0 => String::new(),
+      1 => "1 round".to_string(),
+      n => format!("{n} rounds"),
+    };
     out.push(Entry {
       target: Target::Helper(h.workspace.clone()),
       index: (i < 9).then_some(i + 1),
       name: h.name.clone(),
       dot: dot_of(h),
+      // A finished helper's row is its result.
+      task: if h.active() {
+        h.task.clone().unwrap_or_default()
+      } else {
+        String::new()
+      },
       activity: activity_of(h),
-      chick: h.state == HelperState::Running
-        && h.asking.is_none()
-        && h.question.is_none(),
+      rounds,
       usage: usage_text(h),
       elapsed: chook_core::helpers::duration(secs),
     });
@@ -249,28 +296,17 @@ pub(crate) fn dot_style(dot: Dot, t: &theme::Theme) -> Style {
   }
 }
 
-/// The dot itself: a spinning glyph for a running helper when animations
-/// are on and the chick is off, else `●`.
-fn dot_glyph(dot: Dot, frame: usize, spin: bool) -> &'static str {
+/// The mark itself: it never moves, the colour and the activity say
+/// what goes on.
+fn dot_glyph(dot: Dot) -> &'static str {
   match dot {
-    Dot::Running if spin => {
-      crate::anim::FRAMES[frame % crate::anim::FRAMES.len()]
-    }
     Dot::Asking => "◆",
     Dot::Question => "?",
     Dot::Warned => "!",
+    Dot::Done | Dot::Merged => "✓",
+    Dot::Failed => "✗",
     _ => "●",
   }
-}
-
-/// How the panel moves: the animation frame, the chick.
-#[derive(Debug, Clone, Copy)]
-pub struct Anim {
-  pub frame: usize,
-  /// The poultry is on (`fun`).
-  pub fun: bool,
-  /// Animations are on.
-  pub animate: bool,
 }
 
 /// The panel's lines (at most `cap`), each a footer row starting with
@@ -282,7 +318,6 @@ pub fn lines(
   cap: usize,
   selected: Option<usize>,
   viewing: &Target,
-  how: Anim,
 ) -> Vec<String> {
   let t = theme::current();
   let (range, more) = window(entries.len(), cap, selected);
@@ -297,7 +332,7 @@ pub fn lines(
   for i in range {
     let e = &entries[i];
     let picked = selected == Some(i);
-    let r = row(e, picked, viewing, name_w, look, how, t);
+    let r = row(e, picked, viewing, name_w, look, t);
     out.push(format!(" {}", look.segments(&r, width)));
   }
   if more > 0 {
@@ -315,13 +350,33 @@ pub fn lines(
   out
 }
 
+/// The right side of a row, as much as fits in `room`: the time while
+/// the rest keeps 12 columns, then the tokens and cost, then the rounds,
+/// each only while the rest still fits whole (`want` columns).
+fn right_side(e: &Entry, room: usize, want: usize) -> String {
+  let mut parts: Vec<&str> = Vec::new();
+  for (i, part) in [&e.elapsed, &e.usage, &e.rounds].into_iter().enumerate() {
+    if part.is_empty() {
+      continue;
+    }
+    let mut more = parts.clone();
+    more.insert(0, part.as_str());
+    let w = wrap::width(&more.join("  ")) + 2;
+    let keep = if i == 0 { want.min(12) } else { want };
+    if w + keep > room {
+      break;
+    }
+    parts = more;
+  }
+  parts.join("  ")
+}
+
 fn row(
   e: &Entry,
   selected: bool,
   viewing: &Target,
   name_w: usize,
   look: &Look,
-  how: Anim,
   t: &theme::Theme,
 ) -> Row {
   let width = look.box_width();
@@ -338,11 +393,7 @@ fn row(
   row.push(t.heading, marker);
   let index = e.index.map_or("  ".to_string(), |i| format!("{i} "));
   row.push(t.dim, index);
-  let spin = how.animate && !how.fun;
-  row.push(
-    dot_style(e.dot, t),
-    format!("{} ", dot_glyph(e.dot, how.frame, spin)),
-  );
+  row.push(dot_style(e.dot, t), format!("{} ", dot_glyph(e.dot)));
   let name = wrap::truncate(&e.name, name_w.max(1));
   let pad = " ".repeat(name_w.saturating_sub(wrap::width(&name)));
   let name_style = if on_screen {
@@ -352,25 +403,28 @@ fn row(
   };
   row.push(name_style, name);
   row.push(Style::new(), format!("{pad}  "));
-  // The right side: usage and time, if they fit.
-  let right = match (e.usage.is_empty(), e.elapsed.is_empty()) {
-    (true, true) => String::new(),
-    (true, false) => e.elapsed.clone(),
-    (false, true) => e.usage.clone(),
-    (false, false) => format!("{}  {}", e.usage, e.elapsed),
-  };
+  // The right side: time, tokens and cost, rounds, as far as they fit
+  // next to the task and the activity.
   let used: usize = row.segments.iter().map(|(_, s)| wrap::width(s)).sum();
   let mut room = width.saturating_sub(used);
-  let right_w = wrap::width(&right);
-  let show_right = !right.is_empty() && room >= right_w + 12;
-  if show_right {
-    room -= right_w + 2;
+  let task_want = match wrap::width(&e.task) {
+    0 => 0,
+    w => w.min(MAX_TASK_W) + 3,
+  };
+  let right = right_side(e, room, task_want + wrap::width(&e.activity));
+  if !right.is_empty() {
+    room -= wrap::width(&right) + 2;
   }
-  if e.chick && how.fun && room > 6 {
-    let chick = crate::fun::pecking(how.frame, crate::fun::ascii(look.colors));
-    room -= wrap::width(&chick) + 1;
-    row.push(t.inline_code, chick);
-    row.push(Style::new(), " ");
+  // The task, where there is room for it next to the activity.
+  if !e.task.is_empty() && room >= MIN_TASK_ROOM {
+    // As much of the task as leaves the activity whole, at least two
+    // fifths of the room.
+    let left = room.saturating_sub(wrap::width(&e.activity) + 3);
+    let task_w = left.max(room * 2 / 5).min(MAX_TASK_W);
+    let task = wrap::truncate(&e.task, task_w);
+    room -= wrap::width(&task) + 3;
+    row.push(Style::new(), task);
+    row.push(t.dim, " · ");
   }
   let activity_style = match e.dot {
     Dot::Asking | Dot::Question => t.inline_code,
@@ -380,7 +434,7 @@ fn row(
   let activity = wrap::truncate(&e.activity, room);
   let gap = room.saturating_sub(wrap::width(&activity));
   row.push(activity_style, activity);
-  if show_right {
+  if !right.is_empty() {
     row.push(Style::new(), " ".repeat(gap + 2));
     row.push(t.dim, right);
   }
@@ -400,12 +454,6 @@ mod tests {
     }
   }
 
-  const STILL: Anim = Anim {
-    frame: 0,
-    fun: false,
-    animate: false,
-  };
-
   fn book(names: &[&str]) -> Book {
     let mut b = Book::default();
     let now = Instant::now();
@@ -420,7 +468,7 @@ mod tests {
     let b = Book::default();
     let e = entries(&b, None, Main::default(), Instant::now());
     assert!(e.is_empty());
-    let l = lines(&look(60), &e, 6, None, &Target::Main, STILL);
+    let l = lines(&look(60), &e, 6, None, &Target::Main);
     assert!(l.is_empty());
   }
 
@@ -434,22 +482,13 @@ mod tests {
     // The panel is as tall as its rows, up to the cap.
     let b = book(&["a", "b", "c"]);
     let e = entries(&b, None, Main::default(), Instant::now());
-    assert_eq!(
-      lines(&look(60), &e, cap(24), None, &Target::Main, STILL).len(),
-      3
-    );
+    assert_eq!(lines(&look(60), &e, cap(24), None, &Target::Main).len(), 3);
     let names: Vec<String> = (0..12).map(|i| format!("h{i}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let b = book(&refs);
     let e = entries(&b, None, Main::default(), Instant::now());
-    assert_eq!(
-      lines(&look(60), &e, cap(24), None, &Target::Main, STILL).len(),
-      6
-    );
-    assert_eq!(
-      lines(&look(60), &e, cap(12), None, &Target::Main, STILL).len(),
-      3
-    );
+    assert_eq!(lines(&look(60), &e, cap(24), None, &Target::Main).len(), 6);
+    assert_eq!(lines(&look(60), &e, cap(12), None, &Target::Main).len(), 3);
   }
 
   #[test]
@@ -479,7 +518,7 @@ mod tests {
     );
     b.update("docs", "app-docs", HelperState::Done, None, now);
     let e = entries(&b, None, Main::default(), now);
-    let l = lines(&look(60), &e, 6, None, &Target::Main, STILL);
+    let l = lines(&look(60), &e, 6, None, &Target::Main);
     assert_eq!(l.len(), 2);
     assert_eq!(
       l[0],
@@ -487,7 +526,7 @@ mod tests {
     );
     assert_eq!(
       l[1],
-      "   2 ● docs   done                                       0s"
+      "   2 ✓ docs   done                                       0s"
     );
     for line in &l {
       assert!(line.starts_with(' '));
@@ -501,11 +540,11 @@ mod tests {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let b = book(&refs);
     let e = entries(&b, None, Main::default(), Instant::now());
-    let l = lines(&look(60), &e, 4, None, &Target::Main, STILL);
+    let l = lines(&look(60), &e, 4, None, &Target::Main);
     assert_eq!(l.len(), 4);
     assert!(l[3].contains("+6 more · Alt+↓ to browse"), "{:?}", l[3]);
     // Scrolled to the selection.
-    let l = lines(&look(60), &e, 4, Some(8), &Target::Main, STILL);
+    let l = lines(&look(60), &e, 4, Some(8), &Target::Main);
     assert!(l[2].contains("❯ 9 ● h8"), "{l:?}");
     assert!(l[3].contains("↑↓ to scroll"));
   }
@@ -525,7 +564,7 @@ mod tests {
     );
     let e = entries(&b, None, Main::default(), Instant::now());
     for cols in [24, 40, 80] {
-      let l = lines(&look(cols), &e, 6, None, &Target::Main, STILL);
+      let l = lines(&look(cols), &e, 6, None, &Target::Main);
       for line in &l {
         assert!(wrap::width(line) < cols, "{cols}: {line:?}");
       }
@@ -544,7 +583,7 @@ mod tests {
     assert_eq!(e[0].dot, Dot::Asking);
     assert_eq!(e[1].index, Some(1));
     let viewing = Target::Helper("app-login".into());
-    let l = lines(&look(60), &e, 6, None, &viewing, STILL);
+    let l = lines(&look(60), &e, 6, None, &viewing);
     assert!(l[0].contains("0 ◆ main   asks for your approval"), "{l:?}");
     assert!(l[1].starts_with(" ▸ 1 ● login"), "{l:?}");
   }
@@ -586,7 +625,6 @@ mod tests {
     let e = entries(&b, None, Main::default(), now);
     assert_eq!(e[0].dot, Dot::Question);
     assert_eq!(e[0].activity, "asks the orchestrator: cents or euros?");
-    assert!(!e[0].chick);
     b.question(
       "api",
       "app-api",
@@ -597,7 +635,7 @@ mod tests {
     );
     let e = entries(&b, None, Main::default(), now);
     assert_eq!(e[0].activity, "asks you: cents or euros? · /answer api …");
-    let l = lines(&look(70), &e, 6, None, &Target::Main, STILL);
+    let l = lines(&look(70), &e, 6, None, &Target::Main);
     assert!(l[0].contains("? api"), "{l:?}");
     b.question_resolved(
       "api",
@@ -618,7 +656,7 @@ mod tests {
     let e = entries(&b, None, Main::default(), now);
     assert_eq!(e[0].dot, Dot::Warned);
     assert_eq!(e[0].activity, "blocker: no access to the price list");
-    let l = lines(&look(70), &e, 6, None, &Target::Main, STILL);
+    let l = lines(&look(70), &e, 6, None, &Target::Main);
     assert!(l[0].contains("! api"), "{l:?}");
     b.seen("app-api");
     let e = entries(&b, None, Main::default(), now);
@@ -626,32 +664,107 @@ mod tests {
   }
 
   #[test]
-  fn the_chick_pecks_for_running_helpers_only() {
-    let b = book(&["a"]);
-    let e = entries(&b, None, Main::default(), Instant::now());
-    let fun = Anim {
-      frame: 0,
-      fun: true,
-      animate: true,
+  fn rows_say_the_task_what_the_helper_does_and_how_it_ended() {
+    use chook_protocol::{Event, HelperReport, ReportKind};
+    let mut b = book(&["login", "api", "docs"]);
+    let now = Instant::now();
+    let tool = |id: &str, tool: &str, label: &str| Event::ToolStarted {
+      id: id.into(),
+      tool: tool.into(),
+      label: label.into(),
+      step: false,
     };
-    let l = lines(&look(60), &e, 6, None, &Target::Main, fun);
-    assert!(l[0].contains("(o> ") || l[0].contains("(•> "), "{l:?}");
-    let l2 = lines(
-      &look(60),
-      &e,
-      6,
-      None,
-      &Target::Main,
-      Anim { frame: 6, ..fun },
+    let done = |id: &str| Event::ToolFinished {
+      id: id.into(),
+      outcome: chook_protocol::Outcome::Done,
+      title: None,
+      detail: None,
+      tool: None,
+    };
+    let model = || Event::RequestStarted { model: "m".into() };
+    b.set_task("app-login", Some("Review the login flow".into()));
+    b.set_task("app-api", Some("Add the price API".into()));
+    b.set_task("app-docs", Some("Document the API".into()));
+    // login edits a file right now.
+    b.event("login", "app-login", model());
+    b.event(
+      "login",
+      "app-login",
+      tool("1", "edit_file", "edit_file src/auth.rs"),
     );
-    assert_ne!(l, l2, "it moves");
-    let spin = Anim {
-      frame: 1,
-      fun: false,
-      animate: true,
-    };
-    let l = lines(&look(60), &e, 6, None, &Target::Main, spin);
-    assert!(l[0].contains("◠ a"), "{l:?}");
+    // api ran the tests and waits for its model.
+    b.event("api", "app-api", model());
+    b.event(
+      "api",
+      "app-api",
+      tool("2", "run_command", "run `cargo test`"),
+    );
+    b.event("api", "app-api", done("2"));
+    b.event("api", "app-api", model());
+    // docs wrote its answer and is done.
+    b.event("docs", "app-docs", model());
+    b.event(
+      "docs",
+      "app-docs",
+      Event::AssistantDelta {
+        text: "## Wrote the usage section\n\nDetails follow.".into(),
+      },
+    );
+    b.update("docs", "app-docs", HelperState::Done, None, now);
+    b.set_result("app-docs", "app-docs finished · 1 file changed");
+    let e = entries(&b, None, Main::default(), now);
+    assert_eq!(e[0].task, "Review the login flow");
+    assert_eq!(e[0].activity, "editing src/auth.rs");
+    assert_eq!(e[0].rounds, "1 round");
+    assert_eq!(e[1].activity, "thinking · last: ran `cargo test`");
+    assert_eq!(e[1].rounds, "2 rounds");
+    // A finished helper is one line: its result and its answer's start.
+    assert_eq!(e[2].task, "");
+    assert_eq!(
+      e[2].activity,
+      "finished · 1 file changed · Wrote the usage section"
+    );
+    assert_eq!(e[2].dot, Dot::Done);
+    let l = lines(&look(100), &e, 6, None, &Target::Main);
+    assert_eq!(
+      l,
+      [
+        "   1 ● login  Review the login flow · editing src/auth.rs                               \
+         1 round  0s",
+        "   2 ● api    Add the price API · thinking · last: ran `cargo test`                    \
+         2 rounds  0s",
+        "   3 ✓ docs   finished · 1 file changed · Wrote the usage section                       \
+         1 round  0s",
+      ]
+    );
+    // Narrow: the activity stays, the task goes first.
+    let l = lines(&look(40), &e, 6, None, &Target::Main);
+    assert!(l[0].contains("editing src/auth.rs"), "{l:#?}");
+    assert!(!l[0].contains("Review"), "{l:#?}");
+    // A progress report is what it did last.
+    b.report(
+      "api",
+      "app-api",
+      HelperReport {
+        kind: ReportKind::Progress,
+        text: "tests pass, now the docs".into(),
+        at: 0,
+      },
+    );
+    let e = entries(&b, None, Main::default(), now);
+    assert_eq!(e[1].activity, "thinking · last: “tests pass, now the docs”");
+  }
+
+  #[test]
+  fn rows_never_move_by_themselves() {
+    let b = book(&["a"]);
+    let now = Instant::now();
+    let e = entries(&b, None, Main::default(), now);
+    let first = lines(&look(60), &e, 6, None, &Target::Main);
+    for _ in 0..20 {
+      assert_eq!(lines(&look(60), &e, 6, None, &Target::Main), first);
+    }
+    assert!(first[0].contains("● a  starting"), "{first:?}");
   }
 
   #[test]
@@ -665,12 +778,12 @@ mod tests {
       colors: true,
     };
     let t = theme::current();
-    let l = lines(&colored, &e, 6, Some(0), &Target::Main, STILL);
+    let l = lines(&colored, &e, 6, Some(0), &Target::Main);
     let paint = |s: Style, text: &str| format!("{s}{text}{}", anstyle::Reset);
     let on = |s: Style| s.bg_color(t.ui.selection);
     assert!(l[0].contains(&paint(on(t.diff_added), "● ")), "{:?}", l[0]);
-    assert!(l[1].contains(&paint(t.diff_removed, "● ")), "{:?}", l[1]);
-    let plain = lines(&look(60), &e, 6, Some(0), &Target::Main, STILL);
+    assert!(l[1].contains(&paint(t.diff_removed, "✗ ")), "{:?}", l[1]);
+    let plain = lines(&look(60), &e, 6, Some(0), &Target::Main);
     for (a, b) in plain.iter().zip(&l) {
       assert!(!a.contains('\x1b'));
       assert_eq!(&wrap::strip_ansi(b), a);

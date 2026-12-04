@@ -256,8 +256,8 @@ fn the_list(name: &str, inline: bool) {
   let url = provider(Arc::clone(&go));
   let tmux = start(name, &home, &url, inline);
 
-  // The start line begins with the version.
-  let version = format!("chook {} ·", env!("CARGO_PKG_VERSION"));
+  // The header's first line begins with the version.
+  let version = format!(" chook {}  ", env!("CARGO_PKG_VERSION"));
   tmux.wait("the version on the start line", |s| has(s, &version));
   // `/version`: the details, at once.
   tmux.type_text("/version");

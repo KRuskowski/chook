@@ -24,6 +24,8 @@ const MAX_EVENTS: usize = 3000;
 const KEEP_FRESH: usize = 500;
 /// Reports kept per helper.
 const REPORTS_KEPT: usize = 5;
+/// The start of a helper's answer kept for its summary once it is done.
+const ANSWER_KEPT: usize = 400;
 
 /// One helper of the session.
 #[derive(Debug, Clone)]
@@ -33,10 +35,22 @@ pub struct Helper {
   pub name: String,
   pub state: HelperState,
   pub model: Option<String>,
-  /// What it does right now: `reading src/main.rs`, `writing`, ...
+  /// What it was asked to do, as a short title (from chook 0.2.10's
+  /// engine on).
+  pub task: Option<String>,
+  /// What it does right now: `reading src/main.rs`, `writing`, ...;
+  /// empty while it waits for its model.
   pub activity: String,
-  /// A silly verb for its current request (stays for the request).
-  pub verb: &'static str,
+  /// The tool call it runs now (the id of its `tool_started`).
+  tool_id: Option<String>,
+  /// What it did last: its latest tool call done (`read src/main.rs`),
+  /// or its latest progress report, in quotes.
+  pub last: Option<String>,
+  /// The start of its latest answer, for the summary once it is done.
+  answer: String,
+  /// The engine's final line without the name (`finished · 2 files
+  /// changed`, `failed: ...`).
+  pub result: Option<String>,
   /// Prompt plus completion tokens of its turns so far, the running one
   /// up to its last request.
   pub tokens: u64,
@@ -72,8 +86,12 @@ impl Helper {
       name: name.to_string(),
       state: HelperState::Queued,
       model: None,
+      task: None,
       activity: String::new(),
-      verb: verb_for(workspace, 0),
+      tool_id: None,
+      last: None,
+      answer: String::new(),
+      result: None,
       tokens: 0,
       cost: None,
       finished: (0, None),
@@ -97,6 +115,20 @@ impl Helper {
       self.state,
       HelperState::Created | HelperState::Queued | HelperState::Running
     )
+  }
+
+  /// Its requests to the model so far: the rounds of its turns.
+  pub fn rounds(&self) -> u64 {
+    self.requests
+  }
+
+  /// The first line of its latest answer, without Markdown marks.
+  pub fn summary(&self) -> Option<String> {
+    let line = self.answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.trim_start_matches(['#', '*', '-', '>', ' ']);
+    let line = line.replace("**", "").replace('`', "");
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
   }
 
   /// How long it ran (so far).
@@ -177,16 +209,43 @@ impl Helper {
   }
 }
 
-/// A verb for a helper's `n`-th request: the same every time for the
-/// same helper and request, so redrawing never changes it, and without
-/// using up the spinner's own sequence of verbs (see `CHOOK_SEED`).
-fn verb_for(workspace: &str, n: u64) -> &'static str {
-  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-  for b in workspace.bytes().chain(n.to_le_bytes()) {
-    h ^= u64::from(b);
-    h = h.wrapping_mul(0x0100_0000_01b3);
+/// Tool calls as what a helper does: the first word of a call's line
+/// (see `chook_core::agent::describe`), as going on and as done.
+const DOING: &[(&str, &str, &str)] = &[
+  ("read", "reading", "read"),
+  ("list", "listing", "listed"),
+  ("search", "searching", "searched"),
+  ("run", "running", "ran"),
+  ("edit_file", "editing", "edited"),
+  ("multi_edit", "editing", "edited"),
+  ("write_file", "writing", "wrote"),
+  ("create_dir", "creating", "created"),
+  ("delete_file", "deleting", "deleted"),
+  ("move_file", "moving", "moved"),
+  ("update", "updating", "updated"),
+  ("web_fetch", "fetching", "fetched"),
+  (
+    "web_search",
+    "searching the web for",
+    "searched the web for",
+  ),
+];
+
+/// A tool call's line as an activity: `edit_file src/a.rs` becomes
+/// `editing src/a.rs` (`done`: `edited src/a.rs`); other lines stay.
+pub fn doing(label: &str, done: bool) -> String {
+  let (word, rest) = label.split_once(' ').unwrap_or((label, ""));
+  match DOING.iter().find(|(w, ..)| *w == word) {
+    Some((_, ing, past)) => {
+      let verb = if done { past } else { ing };
+      if rest.is_empty() {
+        verb.to_string()
+      } else {
+        format!("{verb} {rest}")
+      }
+    }
+    None => label.to_string(),
   }
-  crate::verbs::VERBS[(h % crate::verbs::VERBS.len() as u64) as usize]
 }
 
 /// The helpers of this session, in the order they were started.
@@ -276,11 +335,13 @@ impl Book {
     }
     if h.active() {
       h.ended = None;
+      h.result = None;
     } else {
       h.ended.get_or_insert(now);
       h.asking = None;
       h.question = None;
       h.activity.clear();
+      h.tool_id = None;
     }
   }
 
@@ -348,6 +409,9 @@ impl Book {
     } else if r.kind == ReportKind::DoneEarly {
       h.warning = None;
     }
+    if r.kind == ReportKind::Progress {
+      h.last = Some(format!("“{}”", r.text));
+    }
     h.reports.push_back(r);
     while h.reports.len() > REPORTS_KEPT {
       h.reports.pop_front();
@@ -379,20 +443,36 @@ impl Book {
     match &event {
       Event::RequestStarted { model } => {
         h.requests += 1;
-        h.verb = verb_for(workspace, h.requests);
         h.model = Some(model.clone());
         h.activity = String::new();
+        h.tool_id = None;
+        h.answer.clear();
         if h.state == HelperState::Queued {
           h.state = HelperState::Running;
           h.started = now;
         }
       }
       Event::ReasoningDelta { .. } => h.activity = "thinking".into(),
-      Event::AssistantDelta { .. } => h.activity = "writing".into(),
+      Event::AssistantDelta { text } => {
+        h.activity = "writing".into();
+        if h.answer.len() < ANSWER_KEPT {
+          h.answer.push_str(text);
+        }
+      }
       Event::ToolPreparing { name } => {
         h.activity = format!("preparing {name}");
       }
-      Event::ToolStarted { label, .. } => h.activity = label.clone(),
+      Event::ToolStarted { id, label, .. } => {
+        h.activity = doing(label, false);
+        h.tool_id = Some(id.clone());
+        h.last = Some(doing(label, true));
+      }
+      Event::ToolFinished { id, .. } | Event::ToolCleared { id }
+        if h.tool_id.as_ref() == Some(id) =>
+      {
+        h.activity.clear();
+        h.tool_id = None;
+      }
       Event::ApprovalRequested(r) => {
         h.asking = Some(r.clone());
         h.asked = false;
@@ -423,6 +503,27 @@ impl Book {
   pub fn remove(&mut self, workspace: &str) {
     self.version += 1;
     self.helpers.retain(|h| h.workspace != workspace);
+  }
+
+  /// What a helper was asked to do (`helper_update`'s `task`).
+  pub fn set_task(&mut self, workspace: &str, task: Option<String>) {
+    if let Some(h) = self.get_mut(workspace)
+      && task.is_some()
+      && h.task != task
+    {
+      h.task = task;
+      self.version += 1;
+    }
+  }
+
+  /// A helper's final line from the engine, e.g. `app-login finished ·
+  /// 2 files changed`: kept without the name.
+  pub fn set_result(&mut self, workspace: &str, text: &str) {
+    if let Some(h) = self.get_mut(workspace) {
+      let rest = text.strip_prefix(workspace).unwrap_or(text).trim_start();
+      h.result = Some(rest.to_string());
+      self.version += 1;
+    }
   }
 
   /// A helper got a new short name.
@@ -788,13 +889,5 @@ mod tests {
     assert_eq!(b.get("app-login").unwrap().state, HelperState::Merged);
     b.remove("app-login");
     assert!(b.is_empty());
-  }
-
-  #[test]
-  fn verbs_stay_put_per_request() {
-    assert_eq!(verb_for("a", 1), verb_for("a", 1));
-    let several: std::collections::HashSet<_> =
-      (0..20).map(|n| verb_for("a", n)).collect();
-    assert!(several.len() > 5);
   }
 }

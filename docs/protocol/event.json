@@ -3107,6 +3107,13 @@
         "state": {
           "$ref": "#/$defs/HelperState"
         },
+        "task": {
+          "description": "What it was asked to do, as a short title: the first line of its\ntask, at most 100 characters. Sent from chook 0.2.10 on; older\nengines leave it out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "text": {
           "default": null,
           "description": "The final line once it finished, e.g. `x finished · 1 file\nchanged`.",

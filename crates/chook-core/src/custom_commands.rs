@@ -188,6 +188,7 @@ pub struct Catalog {
 /// Names a custom command cannot take: the built-in commands.
 pub const RESERVED: &[&str] = &[
   "help",
+  "status",
   "model",
   "models",
   "effort",

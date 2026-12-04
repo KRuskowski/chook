@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+The chat in the terminal is calmer and easier to read: your own messages stand out, the start is a short overview instead of one long line, helpers say what they are doing, and the screen no longer keeps bits of old text after the side pane opens or closes.
+
+- **Your messages stand out.** What you send now has a blank line before it, the `›` mark in the accent colour and a light band behind the whole line, so you find your questions at a glance between answers and tool output. The same goes for messages typed while chook works and for the last question of a conversation you continue. Without colours, the mark and the blank line set them apart.
+- **A proper start.** Instead of one long line ("agent mode · root … · yolo (no questions for …) · Landlock … · network … · commands … · no helpers: …") the chat starts with a short overview: chook's version, the provider, the model and the folder, then a few rows (`mode`, `sandbox`, `network`, `commands`, `helpers`) with a few words each, and one line that says how to turn on what is off (for example how to get helpers). On a narrow window the rows wrap neatly. The new command `/status` shows the same rows with what each one means. (A custom command of your own named `status` has to be renamed: that name is now taken.)
+- **Helpers say what they do.** Each helper's line under the input box now shows what it was asked to do, what it is doing right now (`editing src/auth.rs`, `running cargo test`, or what it did last while it thinks), how many rounds it has worked, its tokens and cost, and how long it has been running. A finished helper's line sums up its result in one line ("finished · 2 files changed · " and the start of its answer). The made-up words ("Pecking…") and the pecking chicks are gone from these lines.
+- **A calm mascot.** The hatching chick at the start is gone, and the little chicken in the status line no longer wiggles: it holds still, blinks now and then, and never changes while you type. With `fun = false` or `CHOOK_ANIMATIONS=off` nothing moves at all.
+- **Fixed: leftover text on the screen in the full-screen view.** After the side pane opened or closed (or the window changed size) while an answer came in, bits of text could stay in the left margin, the input box could lose its borders, and old text could show through in the helper lines under the box. The chat now always redraws the box after a size change, the text above it can no longer run into it, and a line that no longer fits continues under its own text instead of in the margin.
+- **Fixed: the time on the working line started over at every step.** During a long piece of work it showed only the time of the current step (often `0s`); it now counts the whole turn.
+- **Clearer token count while chook works.** The status line said `this answer 36M→15k`, which looked like a mistake. It now says `this turn 36M in (34M cached) → 15k out`: every step of a long turn sends the whole conversation to the model again, so the tokens going in add up, and most of them come from the provider's cache, which costs less.
+- For programs: the engine's `helper_update` event has the helper's task as a short title (`task`), and the sandbox report of `initialize` has the overview's rows (`summary`); see docs/protocol.md.
+
 ## 0.2.9 — 2026-12-03
 
 chook starts at once even when your gateway is still waking up, and when it has to choose a model itself it now picks a sensible general one (and you can tell it which you prefer).

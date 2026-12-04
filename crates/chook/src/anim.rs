@@ -271,8 +271,10 @@ pub struct Spinner {
 }
 
 impl Spinner {
-  /// `detail` says what we wait for, e.g. the model name.
-  pub fn start(detail: &str, quiet: bool) -> Spinner {
+  /// `detail` says what we wait for, e.g. the model name; the time
+  /// shown counts from `since` (the start of the turn, so that it goes
+  /// on over the turn's rounds instead of starting over at each).
+  pub fn start(detail: &str, quiet: bool, since: Instant) -> Spinner {
     let state = Arc::new(Mutex::new(State {
       verb: verbs::random(),
       verb_since: Instant::now(),
@@ -294,7 +296,10 @@ impl Spinner {
     // Otherwise the cursor sits at the end of the spinner's line, a block
     // at the right edge of the window, for as long as chook waits.
     let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Hide);
-    let pb = multi().add(ProgressBar::new_spinner());
+    let pb = multi().add(
+      ProgressBar::new_spinner()
+        .with_elapsed(Instant::now().saturating_duration_since(since)),
+    );
     pb.set_style(
       ProgressStyle::with_template(" {prefix} {msg} {elapsed:.dim}")
         .expect("valid template"),
