@@ -166,6 +166,18 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Request>>, router: &Router) {
       send(&mut stream, "200 OK", "application/json", &body.to_string());
     }
     ("POST", "/v1/chat/completions") => {
+      let reply = router(&req).unwrap_or_else(|| {
+        ["Hello", " from", " the mock"]
+          .map(|piece| serde_json::json!({"content": piece}))
+          .to_vec()
+      });
+      // A scripted refusal: `{"__status": "400 Bad Request", "__body":
+      // {...}}`.
+      if let Some(status) = reply.first().and_then(|d| d["__status"].as_str()) {
+        let body = reply[0]["__body"].to_string();
+        send(&mut stream, status, "application/json", &body);
+        return;
+      }
       // Streamed like the real thing: server-sent events, written in
       // pieces, ended by [DONE] and the connection closing.
       let _ = write!(
@@ -173,11 +185,6 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Request>>, router: &Router) {
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
          Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
       );
-      let reply = router(&req).unwrap_or_else(|| {
-        ["Hello", " from", " the mock"]
-          .map(|piece| serde_json::json!({"content": piece}))
-          .to_vec()
-      });
       for delta in reply {
         let chunk = serde_json::json!({
           "object": "chat.completion.chunk",
@@ -1156,7 +1163,8 @@ fn read_only_agent_offers_no_write_tools() {
       "update_tasks",
       "recall",
       "memory_get",
-      "web_fetch"
+      "web_fetch",
+      "chook_help"
     ]
   );
   let result = tool_result(&reqs[1], "call_e1");
@@ -1196,18 +1204,12 @@ fn agent_conversation_continues_without_agent_mode() {
   assert_ok(&out);
   let reqs = mock.requests();
   assert_eq!(reqs.len(), 3);
-  // Without tools on offer, the earlier calls are sent as plain text.
+  // Without file tools only chook_help is on offer; the earlier calls
+  // stay calls with their results (as when a mode offers fewer tools).
   let third = body(&reqs[2]);
-  assert!(third.get("tools").is_none());
-  let messages = third["messages"].as_array().unwrap();
+  assert_eq!(tool_names(&reqs[2]), ["chook_help"]);
   assert!(
-    messages
-      .iter()
-      .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()),
-    "{third:#}"
-  );
-  assert!(
-    third.to_string().contains("[result of read_file]"),
+    tool_result(&reqs[2], "call_r1").contains("hello"),
     "{third:#}"
   );
 }
@@ -1225,7 +1227,7 @@ fn audit_lines(sb: &Sandbox) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn file_tools_are_the_default_and_chat_has_none() {
+fn file_tools_are_the_default_and_chat_has_only_chook_help() {
   let mock = MockServer::start();
   let sb = Sandbox::new("default-tools");
   let project = sb.project("notes.txt", "hi\n");
@@ -1260,17 +1262,102 @@ fn file_tools_are_the_default_and_chat_has_none() {
       "link_memories",
       "forget_memory",
       "supersede_memory",
-      "web_fetch"
+      "web_fetch",
+      "chook_help"
     ]
   );
-  assert!(body(&reqs[1]).get("tools").is_none(), "{}", reqs[1].body);
-  // `--mode chat` keeps the sandbox but sends no tools either.
+  assert_eq!(tool_names(&reqs[1]), ["chook_help"], "{}", reqs[1].body);
+  // `--mode chat` keeps the sandbox and sends only chook_help too.
   assert_ok(&sb.run_detached(
     &project,
     &agent_args(&mock.url, &["--mode", "chat", "hi"]),
     &env,
   ));
-  assert!(body(&mock.requests()[2]).get("tools").is_none());
+  assert_eq!(tool_names(&mock.requests()[2]), ["chook_help"]);
+}
+
+/// A model without tools (a local server refuses any) still chats in
+/// chat mode: the question goes again without chook_help, which the
+/// session no longer offers.
+#[test]
+fn a_model_without_tools_still_chats_without_chook_help() {
+  let mock = MockServer::routed(|req| {
+    if body(req).get("tools").is_some() {
+      Some(vec![serde_json::json!({
+        "__status": "400 Bad Request",
+        "__body": {"error": {"message": "m does not support tools"}},
+      })])
+    } else {
+      Some(text_reply("Hi there."))
+    }
+  });
+  let sb = Sandbox::new("help-refused");
+  let project = sb.project("notes.txt", "hi\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--chat", "hi"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Hi there.\n");
+  assert!(stderr(&out).contains("takes no tools"), "{}", stderr(&out));
+  let reqs: Vec<Request> = mock
+    .requests()
+    .into_iter()
+    .filter(|r| r.method == "POST")
+    .collect();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  assert_eq!(tool_names(&reqs[0]), ["chook_help"]);
+  assert!(body(&reqs[1]).get("tools").is_none());
+}
+
+/// In a plain chat the model looks chook itself up: chook_help answers
+/// with the documentation's section and this installation's real paths
+/// (here the test's config file, below its home folder).
+#[test]
+fn the_model_looks_chook_up_with_chook_help() {
+  let mock = MockServer::scripted(vec![
+    tool_call_reply(
+      "call_h1",
+      "chook_help",
+      serde_json::json!({"query": "how do I add a folder to the project"}),
+    ),
+    text_reply("Type /add-dir PATH."),
+  ]);
+  let sb = Sandbox::new("chook-help");
+  let project = sb.project("notes.txt", "hi\n");
+  let out = sb.run_detached(
+    &project,
+    &agent_args(&mock.url, &["--chat", "how do I add a folder?"]),
+    &[("CHOOK_API_KEY", "sk-x")],
+  );
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Type /add-dir PATH.\n");
+  let reqs = mock.requests();
+  assert_eq!(reqs.len(), 2, "{reqs:#?}");
+  assert_eq!(tool_names(&reqs[0]), ["chook_help"]);
+  let first = body(&reqs[0]);
+  assert!(
+    first["messages"][0]["content"]
+      .as_str()
+      .unwrap()
+      .contains("call chook_help"),
+    "{first:#}"
+  );
+  let result = tool_result(&reqs[1], "call_h1");
+  assert!(
+    result.contains("(docs/projects.md#folders-for-one-session)"),
+    "{result}"
+  );
+  let config = format!("~{}config.toml", std::path::MAIN_SEPARATOR);
+  assert!(
+    result.contains(&format!("{config} (chosen by CHOOK_CONFIG)")),
+    "{result}"
+  );
+  assert!(result.contains("no file tools (a plain chat)"), "{result}");
+  // Never the provider's address or key.
+  assert!(!result.contains(&mock.url), "{result}");
+  assert!(!result.contains("sk-x"), "{result}");
 }
 
 #[test]
@@ -2329,7 +2416,9 @@ fn conversations_get_titles_and_can_be_resumed_by_id() {
   ask(&["--resume", &id, "and in YAML?"]);
   let req = mock.requests().pop().unwrap();
   let messages = body(&req)["messages"].as_array().unwrap().clone();
-  let texts: Vec<&str> = messages
+  // The system prompt (chook_help's line) first, then the conversation.
+  assert_eq!(messages[0]["role"], "system");
+  let texts: Vec<&str> = messages[1..]
     .iter()
     .map(|m| m["content"].as_str().unwrap())
     .collect();

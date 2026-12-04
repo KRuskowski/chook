@@ -31,6 +31,7 @@ pub mod editor;
 pub mod effort;
 pub mod engine;
 pub mod events;
+pub mod help;
 pub mod helpers;
 pub mod hooks;
 pub mod hygiene;

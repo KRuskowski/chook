@@ -18,6 +18,7 @@ mod fullscreen;
 mod fun;
 mod header;
 mod headless;
+mod help_cmd;
 mod instructions_cmd;
 mod mcp_dialog;
 mod memory_cli;
@@ -79,6 +80,7 @@ Examples:
   chook --permissions                what the model may do in this folder
   chook --providers                  what is configured, and which keys exist
   chook memory search \"tabs\"         what chook remembers (memory --help)
+  chook help \"add a folder\"          look it up in chook's documentation
   chook --login                      enter an API key and keep it
   chook config set effort high       change a setting (config --help)";
 
@@ -483,6 +485,10 @@ fn main() -> ExitCode {
   // `chook sessions ...`: the saved conversations.
   if sessions_cmd::wanted(&args) {
     return sessions_cmd::main(args[2..].to_vec());
+  }
+  // `chook help [NAME|QUESTION]`: the help, as `/help` (see `help_cmd`).
+  if help_cmd::wanted(&args) {
+    return help_cmd::main(args[2..].to_vec());
   }
   // Older Windows consoles print colour codes as text unless asked to
   // interpret them. If that cannot be switched on, fall back to plain

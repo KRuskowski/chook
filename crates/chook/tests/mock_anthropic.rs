@@ -480,9 +480,17 @@ fn preset_streams_text_with_x_api_key_and_no_sampling() {
   assert_eq!(body["max_tokens"], 64000);
   assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
   assert_eq!(body["thinking"], json!({"type": "adaptive"}));
-  for absent in ["temperature", "top_p", "top_k", "system", "tools"] {
+  for absent in ["temperature", "top_p", "top_k"] {
     assert!(body.get(absent).is_none(), "{absent}: {body:#}");
   }
+  // A plain chat offers only chook_help, with its line in the system
+  // prompt.
+  assert_eq!(body["tools"][0]["name"], "chook_help", "{body:#}");
+  assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{body:#}");
+  assert!(
+    body["system"].to_string().contains("chook_help"),
+    "{body:#}"
+  );
   assert_eq!(
     body["messages"],
     json!([{"role": "user", "content": [{"type": "text", "text": "say hi"}]}])

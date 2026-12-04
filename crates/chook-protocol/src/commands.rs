@@ -743,17 +743,27 @@ pub const COMMANDS: &[Command] = &[
   cmd(
     "/help",
     Group::Display,
-    "[command|topic]",
-    "the commands; /help NAME for one command or topic",
+    "[command|topic|question]",
+    "the commands; /help NAME for one command or topic, /help QUESTION \
+     looks it up in chook's documentation",
   )
   .alias(&["/?"])
   .values(Values::Help)
   .now()
-  .help("/help all lists every command with what it does.")
+  .help(
+    "/help all lists every command with what it does. Words that are no \
+     command or topic are looked up in chook's documentation, without the \
+     model: the best sections, where to read on, and where this computer \
+     keeps chook's files (chook help QUESTION in the shell does the same).",
+  )
   .examples(&[
     ("/help model", "the details of /model"),
     ("/help keys", "the keys of the input box"),
     ("/help all", "every command in one list"),
+    (
+      "/help add a folder to the project",
+      "the documentation on it",
+    ),
   ]),
   cmd(
     "/theme",

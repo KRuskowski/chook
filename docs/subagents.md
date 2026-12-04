@@ -244,7 +244,7 @@ Not confined anywhere: the supervisor itself. With `network = "provider"`, helpe
 
 ## Settings
 
-In the config file (`chook --init-config` writes a commented one):
+Helpers work with the model you are chatting with, unless you give them a model of their own (a faster or cheaper one) with `subagent_model`; the model can also choose a model for one helper when it starts it. In the config file (`chook --init-config` writes a commented one):
 
 ```toml
 # Where workspaces live (default: the "workspaces" folder in chook's data folder).

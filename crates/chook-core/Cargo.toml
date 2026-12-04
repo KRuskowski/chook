@@ -67,6 +67,10 @@ arboard = { workspace = true, features = ["image-data"] }
 rpassword.workspace = true
 windows-sys.workspace = true
 
+# Packs the user documentation into the program for its help (build.rs).
+[build-dependencies]
+flate2.workspace = true
+
 [dev-dependencies]
 minisign.workspace = true
 tempfile.workspace = true
