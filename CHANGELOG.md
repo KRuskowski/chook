@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+chook now remembers the model you were using: after a restart you are back where you left off.
+
+- **chook starts with the model you chose last.** When you pick a model in a chat (the model list or `/model`), in the desktop app's model list, or switch to another provider there, the next start of chook, the desktop app and `chook "question"` use that provider and model again, with the thinking level you picked. Before, every new start went back to the default provider and its model. Your choice is kept in chook's own data folder; your settings file is not touched.
+- Options on the command line (`-p`, `-m`) and a project's own model still come first, and they are not remembered. When you change the default provider or a provider's model in the settings (by hand, with `chook config set`, or in the desktop app's Settings), that change wins and new sessions start with it.
+- If the provider you chose last is no longer in your settings, or no longer offers the model, chook starts with your default provider or another model of that provider instead, and says so.
+- The desktop app's start screen marks the provider new sessions will start with, which is now the one you chose last.
+- **Fixed: a continued conversation went back to the wrong provider.** After switching a conversation to another provider in the desktop app, it was saved with the old provider's name next to the new model. Continuing it later (`chook -c`, resuming it from the list) then used the default provider and model instead. Conversations are now always saved with the provider they actually use, and continuing one brings back both its provider and its model, also when you resume it from within a running session. Conversations saved with the wrong provider by earlier versions go on with the provider that offers their model, with a short note.
+
 ## 0.2.9 — 2026-12-03
 
 chook starts at once even when your gateway is still waking up, and when it has to choose a model itself it now picks a sensible general one (and you can tell it which you prefer).

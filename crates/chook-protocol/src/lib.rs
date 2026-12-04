@@ -5036,6 +5036,22 @@ pub struct ConfigReport {
   /// The settings `chook config set` changes.
   #[serde(default)]
   pub settings: Vec<SettingReport>,
+  /// The provider and model the user chose last in a session (the model
+  /// picker, `provider/set`, `model/set`): a new session without
+  /// `--provider` or `--model` starts with them. None when nothing was
+  /// chosen since the settings last changed `default`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_choice: Option<LastChoice>,
+}
+
+/// The provider and model of [`ConfigReport::last_choice`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct LastChoice {
+  pub provider: String,
+  /// The model chosen last with it; none: its model in the settings.
+  #[serde(default)]
+  pub model: Option<String>,
 }
 
 /// One provider in a [`ConfigReport`].

@@ -49,6 +49,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::{self, Agent, ClassRow, Lock};
 use crate::chat::{self, Session, Turn};
+use crate::choice::Origin;
 use crate::client::{Budget, Client, KeyInfo, Message};
 use crate::config::{self, Provider};
 use crate::context::archive::{self, Archive};
@@ -67,6 +68,7 @@ mod live;
 use live::Live;
 mod no_model;
 mod provider;
+mod remember;
 mod sandbox;
 pub use sandbox::{command_sandbox, sandbox_status};
 
@@ -279,6 +281,9 @@ struct Shared {
   /// A name for the current conversation given while a long job ran; it
   /// goes into the conversation at the job's next step.
   rename: Mutex<Option<String>>,
+  /// The session's queue of jobs, for work that comes back later (the
+  /// check of a remembered model once the provider's list is in).
+  jobs: mpsc::WeakUnboundedSender<Job>,
 }
 
 /// Counts a long job from when it is queued until it is done (or
@@ -450,6 +455,7 @@ impl Engine {
     };
     let history = open_history(&session, store.as_ref());
     let saver = store.as_ref().map(crate::store::Saver::new);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     let live = Live {
       conv: conv.clone(),
       context: live::ContextInputs {
@@ -506,6 +512,7 @@ impl Engine {
         .as_ref()
         .map(|a| Arc::new(crate::user_files::Viewer::of(a))),
       rename: Mutex::new(None),
+      jobs: tx.downgrade(),
     });
     shared_sink.set(logging_sink(Arc::downgrade(&shared), sink));
     if let Some(agent) = &mut session.agent {
@@ -537,9 +544,9 @@ impl Engine {
       spent: 0.0,
       argument_repairs: 0,
       provider_switched: false,
+      effort_chosen: false,
       shared: Arc::clone(&shared),
     };
-    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     shared.sink.emit(Event::SessionStarted {
       id: st.conv.id.clone(),
       title: st.conv.title.clone(),
@@ -556,6 +563,19 @@ impl Engine {
     st.publish_live();
     st.note_session();
     st.start_history();
+    st.effort_chosen = st.session.chosen.effort_remembered;
+    // A remembered model, or a continued conversation's: checked against
+    // the provider's list once it is in.
+    let origin = match st.session.chosen.origin {
+      Origin::Conversation if !st.conv.messages.is_empty() => {
+        Some(Origin::Conversation)
+      }
+      Origin::Remembered => Some(Origin::Remembered),
+      _ => None,
+    };
+    if let Some(origin) = origin {
+      st.watch_model(origin);
+    }
     // A provider without a default model: one from its list, before
     // anything else (commands sent meanwhile wait for it).
     let choose = st.session.model.is_empty().then(|| LongJob::new(&shared));
@@ -1071,7 +1091,7 @@ impl Engine {
     &self,
     id: Option<String>,
   ) -> impl Future<Output = Result<SessionInfo>> + Send + 'static {
-    let f = self.call_sync(move |st| st.resume(id));
+    let f = self.call_long(move |st| Box::pin(st.resume(id)));
     async move { f.await? }
   }
 
@@ -1400,21 +1420,35 @@ impl Engine {
   }
 
   /// Switches the model and sets the effort (`effort`, else the level in
-  /// use fitted to the model).
+  /// use fitted to the model). It is the user's choice: the next session
+  /// starts with it too (see [`crate::choice`]).
   pub fn set_model(
     &self,
     model: String,
     effort: Option<Effort>,
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
-    self.call_long(move |st| Box::pin(st.set_model(model, effort)))
+    self.call_long(move |st| {
+      Box::pin(async move {
+        let changed = st.set_model(model, effort).await;
+        st.effort_chosen |= effort.is_some();
+        st.remember_choice();
+        changed
+      })
+    })
   }
 
-  /// The effort for the current model, moved to a level it takes.
+  /// The effort for the current model, moved to a level it takes. The
+  /// next session starts with it too.
   pub fn set_effort(
     &self,
     effort: Effort,
   ) -> impl Future<Output = Result<Changed>> + Send + 'static {
-    self.call_sync(move |st| st.set_effort(effort))
+    self.call_sync(move |st| {
+      let changed = st.set_effort(effort);
+      st.effort_chosen = true;
+      st.remember_choice();
+      changed
+    })
   }
 
   /// Switches the mode for the rest of the session. While a turn runs,
@@ -3266,6 +3300,10 @@ struct State {
   /// The user switched the provider (`provider/set`): a restart keeps
   /// it (see `engine/provider.rs`).
   provider_switched: bool,
+  /// The user picked the effort level in use (or it came with the model
+  /// they chose last): their choice of a model keeps it (see
+  /// [`crate::choice`]).
+  effort_chosen: bool,
   shared: Arc<Shared>,
 }
 
@@ -3303,6 +3341,10 @@ impl State {
             .map(|why| format!("memory off: {why}")),
         );
       }
+    }
+    // Why the provider or model is not the one chosen last.
+    if !(one_shot && opening.quiet) {
+      intro.extend(session.chosen.notes.iter().cloned());
     }
     let loaded = match &opening.start {
       Start::New => None,
@@ -4009,6 +4051,8 @@ impl State {
   fn save(&mut self) {
     self.take_rename();
     if let Some(saver) = &mut self.saver {
+      // What the session uses now, together.
+      self.conv.provider = self.session.provider.name.clone();
       self.conv.model = self.session.model.clone();
       let saved = saver.save(&mut self.conv);
       if let Some(rec) = &self.checkpoints {
@@ -5575,7 +5619,7 @@ impl State {
 
   /// Makes the saved conversation `id` (the latest without one) the
   /// current one; the current one stays saved.
-  fn resume(&mut self, id: Option<String>) -> Result<SessionInfo> {
+  async fn resume(&mut self, id: Option<String>) -> Result<SessionInfo> {
     self.flush();
     let Some(store) = &self.store else {
       bail!("this system has no data folder for conversations");
@@ -5593,8 +5637,14 @@ impl State {
       self.save();
     }
     self.history_index(true);
-    let mut lines = adopt(&mut self.session, &mut conv);
+    // Its provider, when the session can switch to it here.
+    let mut lines = self.provider_of(&conv).await;
+    let model_before = self.session.model.clone();
+    lines.extend(adopt(&mut self.session, &mut conv));
     self.session.fit_effort();
+    if self.session.model != model_before || !lines.is_empty() {
+      self.publish_status();
+    }
     lines.extend(recap(&conv, &self.session.model));
     if let Some(m) = &self.shared.memory {
       m.refresh();
@@ -5606,6 +5656,9 @@ impl State {
     }
     self.started(true, lines.clone());
     self.session_start_hooks("resume");
+    if !self.session.model_given {
+      self.watch_model(Origin::Conversation);
+    }
     Ok(self.info(lines))
   }
 
@@ -5767,7 +5820,7 @@ impl State {
     };
     let text = if first {
       let keep =
-        no_model::keep_hint(&self.session.provider.name, &self.session.model);
+        no_model::picked_hint(&self.session.provider.name, &self.session.model);
       format!("{text}; {keep}")
     } else {
       text
@@ -5930,6 +5983,8 @@ impl State {
     }
     self.conv.provider = provider.name.clone();
     self.session.provider = provider;
+    self.provider_switched = true;
+    self.remember_choice();
     changed = changed.and(
       NoticeKind::Note,
       format!(
@@ -6112,6 +6167,9 @@ fn adopt(session: &mut Session, conv: &mut Conversation) -> Vec<String> {
       "this conversation was with {} ({}); continuing with {} ({})",
       conv.provider, conv.model, session.provider.name, session.model
     ));
+    // It goes on with this provider and model, and is saved so.
+    conv.provider = session.provider.name.clone();
+    conv.model = session.model.clone();
   }
   if session.system_given {
     conv.system = session.system.clone();

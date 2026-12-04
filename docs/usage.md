@@ -109,6 +109,8 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/usage` (also `/cost`) | what the key has spent and its limit |
 | `/version` (also `/about`) | chook's version and commit, the protocol, how chook was installed, whether a newer release is known, and the config file and data folder (see [Which version you have](#which-version-you-have)) |
 
+The model you pick with `/model` (and its effort level) is remembered: the next chat, `chook "question"` and the desktop app start with it, until you pick another one, pass `-m` or `-p`, or change the default provider or that provider's model in the settings. The details are in [providers.md](providers.md#the-provider-and-model-you-chose-last).
+
 Type `/` and a list of the commands opens under the box: typing filters it, Up and Down (or Ctrl+P and Ctrl+N) choose, Tab completes, Enter runs, Esc closes; after a command's name it lists the values of its argument (models, modes, themes, conversations, helpers). See [tui.md](tui.md#the-list-of-commands). A mistyped command is never sent to the model; to send a message that starts with `/`, write `//` or a space first.
 
 Press **Ctrl+G** to write the message in your own editor (`$VISUAL` or `$EDITOR`); the text comes back into the box for you to send. Up and Down bring back earlier messages, Ctrl+R searches them, Tab completes commands and model names, Ctrl+C empties the box, Ctrl+L clears the screen, and Ctrl+D leaves.
@@ -200,7 +202,7 @@ Details: [docs/memory.md](memory.md).
 
 ## Resuming conversations
 
-Every conversation is saved after each answer. `chook -c` continues the most recent one, and `chook -c "and in German?"` asks a follow-up in it without opening the chat.
+Every conversation is saved after each answer. `chook -c` continues the most recent one, and `chook -c "and in German?"` asks a follow-up in it without opening the chat. A continued conversation goes on with the provider and model it was saved with (unless `-p` or `-m` says otherwise), also when that is not the provider you started with; resuming one inside a session switches to its provider too, where the session's sandbox can reach it. Conversations that chook 0.2.9 and earlier saved with the wrong provider after a switch go on with the provider that offers their model, with a note.
 
 `chook --resume` (or `-r`) lists all saved conversations, newest first: the first question (or the name given with `/rename`), when, the model and provider, how many messages, and the folder it was in. Type to filter by title or folder, Enter resumes, Esc leaves. The conversation continues exactly like with `-c`, in the same file. `chook --resume ID` resumes one directly; the ID is the file name, as `chook --resume | cat` prints it. Inside the chat, `/resume` opens the same list.
 

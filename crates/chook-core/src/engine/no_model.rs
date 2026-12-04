@@ -38,6 +38,20 @@ pub fn keep_hint(provider: &str, model: &str) -> String {
   }
 }
 
+/// What a model the user picked for a session that had none means for
+/// later: new sessions start with it (see [`crate::choice`]), and how to
+/// make it the provider's model in the settings.
+pub fn picked_hint(provider: &str, model: &str) -> String {
+  if provider == "custom" {
+    return keep_hint(provider, model);
+  }
+  format!(
+    "new sessions start with it too (to make it {provider}'s model in \
+     your settings, choose it in Settings › Providers or run `chook config \
+     set providers.{provider}.model {model}`)"
+  )
+}
+
 /// The provider's models from `models`, waiting as long as a server that
 /// was asleep may take; the user hears about a long wait from `say`.
 pub(super) async fn listed(

@@ -2,9 +2,9 @@
 //! or the Claude Messages API.
 
 use chook_core::{
-  agent, audit, client, config, editor, effort, helpers, instruction_files,
-  keystore, lockdown, login, models, permissions, providers, sandbox, settings,
-  store, supervisor, trace, updates,
+  agent, audit, choice, client, config, editor, effort, helpers,
+  instruction_files, keystore, lockdown, login, models, permissions, providers,
+  sandbox, settings, store, supervisor, trace, updates,
 };
 
 mod anim;
@@ -792,21 +792,10 @@ fn start(cli: Cli) -> Result<ExitCode> {
     return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
   }
 
-  // Runs key_cmd, if any: impossible after the lockdown.
   let project_model = folders
     .as_ref()
     .and_then(|f| f.project.as_ref())
     .and_then(|p| p.model.clone());
-  let provider = Provider::load(Overrides {
-    provider: cli.provider.clone(),
-    url: cli.url.clone(),
-    model: cli.model.clone().or(project_model),
-    system: cli.system.clone(),
-  })?;
-  if cli.list_models || cli.usage {
-    return runtime()?.block_on(info(cli, provider));
-  }
-
   let restarted = folders.as_ref().is_some_and(|f| f.restarted);
   // The files of the command line went with the first start's question.
   let mut cli = cli;
@@ -827,12 +816,13 @@ fn start(cli: Cli) -> Result<ExitCode> {
       Some(Some(id)) => Start::Id(id.clone()),
     }
   };
-  // A continued conversation brings its own model.
-  let model = provider.model.clone().or_else(|| match &start {
-    Start::New => None,
-    Start::Last | Start::Pick => store::last_model(&provider.name),
-    Start::Id(id) => store::model_of(id, &provider.name),
-  });
+  // Runs key_cmd, if any: impossible after the lockdown.
+  let (provider, plan, chosen) =
+    start_provider(&mut cli, &file_config, project_model, &start)?;
+  if cli.list_models || cli.usage {
+    return runtime()?.block_on(info(cli, provider));
+  }
+  let model = provider.model.clone();
   // A restarted session goes on with its conversation; the question and
   // piped input of the command line were for the first start.
   let stream_in = cli.input == headless::InputFormat::StreamJson;
@@ -921,7 +911,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
       .with_catalog(Arc::clone(&custom)),
     ),
   };
-  let effort = cli.effort.or_else(|| {
+  let effort = cli.effort.or(plan.effort).or_else(|| {
     file_config
       .providers
       .get(&provider.name)
@@ -950,8 +940,47 @@ fn start(cli: Cli) -> Result<ExitCode> {
     files,
     update,
     custom,
+    chosen,
   };
   runtime()?.block_on(run(cli, provider, model, opening, agent))
+}
+
+/// The provider of a start with its model, and how they were chosen
+/// (see chook_core::choice): a restart's provider and model, else the
+/// command line's, the continued conversation's, the project's model,
+/// the provider and model the user chose last, the settings'. Runs
+/// key_cmd, if any: before the lockdown.
+pub(crate) fn start_provider(
+  cli: &mut Cli,
+  file: &FileConfig,
+  project_model: Option<String>,
+  start: &Start,
+) -> Result<(Provider, choice::Plan, choice::StartModel)> {
+  // A restart goes on with the provider the session switched to and the
+  // model it used (`provider/set`), whatever the command line says.
+  if let Some(r) = chook_core::relaunch::restart_state().and_then(Result::ok) {
+    if let Some(name) = r.provider {
+      cli.provider = Some(name);
+      cli.url = None;
+    }
+    if r.model.is_some() {
+      cli.model = r.model;
+    }
+  }
+  let asked = choice::Asked {
+    provider: cli.provider.clone(),
+    url: cli.url.clone(),
+    model: cli.model.clone(),
+    project_model,
+    system: cli.system.clone(),
+    conversation: match start {
+      Start::Last => store::last_head(),
+      Start::Id(id) => store::head_of(id),
+      Start::New | Start::Pick => None,
+    },
+  };
+  let kept = choice::Choice::current(file);
+  choice::load(&asked, file, &kept)
 }
 
 /// Why a question on the command line cannot go out: `provider` has no
@@ -1029,6 +1058,8 @@ struct Opening {
   update: Option<updates::Check>,
   /// Custom commands and skills.
   custom: Arc<chook_core::custom_commands::Catalog>,
+  /// How the provider and model were chosen.
+  chosen: choice::StartModel,
 }
 
 /// The custom commands and skills of the session, read now (the config
@@ -1937,6 +1968,7 @@ fn build_session(
   effort: Option<effort::Effort>,
   agent: Option<Agent>,
   custom: Arc<chook_core::custom_commands::Catalog>,
+  chosen: choice::StartModel,
 ) -> Result<Session> {
   let client = Client::new(&provider)?;
   if cli.temperature.is_some()
@@ -1948,6 +1980,9 @@ fn build_session(
       provider.name
     );
   }
+  // `-m`, or a restart's model.
+  let model_given =
+    chosen.origin == choice::Origin::Command && !model.is_empty();
   Ok(Session {
     client,
     system: provider.system.clone(),
@@ -1960,12 +1995,13 @@ fn build_session(
       reasoning: cli.reasoning,
       whole: false,
     },
-    model_given: cli.model.is_some(),
+    model_given,
     system_given: cli.system.is_some(),
     effort_wanted: effort,
     effort: None,
     agent,
     custom: Some(custom),
+    chosen,
   })
 }
 
@@ -1983,6 +2019,7 @@ async fn run(
     opening.effort,
     agent,
     Arc::clone(&opening.custom),
+    opening.chosen.clone(),
   )?;
   let opts = TurnOptions {
     raw: cli.raw,

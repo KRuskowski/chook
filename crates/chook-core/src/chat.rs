@@ -39,6 +39,9 @@ pub struct Session {
   pub agent: Option<crate::agent::Agent>,
   /// Custom commands and skills (see [`crate::custom_commands`]).
   pub custom: Option<std::sync::Arc<crate::custom_commands::Catalog>>,
+  /// How the provider and model of the start were chosen (see
+  /// [`crate::choice`]).
+  pub chosen: crate::choice::StartModel,
 }
 
 impl Session {

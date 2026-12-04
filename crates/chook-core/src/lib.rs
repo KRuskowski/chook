@@ -20,6 +20,7 @@ pub mod callids;
 pub mod capture;
 pub mod chat;
 pub mod checkpoints;
+pub mod choice;
 pub mod client;
 pub mod config;
 pub mod config_edit;

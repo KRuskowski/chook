@@ -36,6 +36,26 @@
       ],
       "type": "object"
     },
+    "LastChoice": {
+      "description": "The provider and model of [`ConfigReport::last_choice`].",
+      "properties": {
+        "model": {
+          "default": null,
+          "description": "The model chosen last with it; none: its model in the settings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "ProviderReport": {
       "description": "One provider in a [`ConfigReport`].",
       "properties": {
@@ -164,6 +184,17 @@
         "string",
         "null"
       ]
+    },
+    "last_choice": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LastChoice"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The provider and model the user chose last in a session (the model\npicker, `provider/set`, `model/set`): a new session without\n`--provider` or `--model` starts with them. None when nothing was\nchosen since the settings last changed `default`."
     },
     "providers": {
       "default": [],

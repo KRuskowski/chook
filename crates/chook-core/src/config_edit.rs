@@ -573,6 +573,23 @@ fn use_ant_in(doc: &mut toml_edit::DocumentMut, provider: &str) -> Result<()> {
   Ok(())
 }
 
+/// The provider and model a new session starts with because the user
+/// chose them last (see [`crate::choice`]), as far as the settings `file`
+/// leave them standing; never written here.
+fn last_choice(file: &FileConfig) -> Option<chook_protocol::LastChoice> {
+  let root = config::data_dir()?;
+  let mut choice = crate::choice::Choice::load(&root);
+  choice.reconcile(file);
+  let provider = choice.provider.clone()?;
+  let known = config::all_providers(file)
+    .iter()
+    .any(|d| d.name == provider);
+  known.then(|| chook_protocol::LastChoice {
+    model: choice.models.get(&provider).map(|k| k.model.clone()),
+    provider,
+  })
+}
+
 /// The report of `chook config show`: the file at `path` (its text, or
 /// why it could not be read), the providers and the settings.
 pub fn report(path: Option<&Path>) -> ConfigReport {
@@ -603,6 +620,7 @@ pub fn report(path: Option<&Path>) -> ConfigReport {
     Ok(sel) => out.selected = Some(sel.def.name),
     Err(e) => out.selection_error = Some(format!("{e:#}")),
   }
+  out.last_choice = last_choice(&file);
   let builtin: Vec<String> = crate::presets::presets()
     .into_iter()
     .map(|d| d.name)

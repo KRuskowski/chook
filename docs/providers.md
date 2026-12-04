@@ -12,8 +12,10 @@ chook -p groq -l         # list its models
 
 1. `-p NAME` on the command line
 2. else the environment variable `CHOOK_PROVIDER`
-3. else `default = "NAME"` in the config file
-4. else the first built-in provider with a key (its key variable is set, or a key was stored with `chook --login`), in the order of the table below
+3. else, for a continued conversation (`-c`, `--resume`), the provider it was saved with
+4. else the provider you chose last in a session (see [The provider and model you chose last](#the-provider-and-model-you-chose-last))
+5. else `default = "NAME"` in the config file
+6. else the first built-in provider with a key (its key variable is set, or a key was stored with `chook --login`), in the order of the table below
 
 `--url URL` (or `CHOOK_URL`) skips all of this and sends the key from `CHOOK_API_KEY` as a Bearer token. Handy for a quick test:
 
@@ -21,7 +23,20 @@ chook -p groq -l         # list its models
 CHOOK_API_KEY=... chook --url https://llm.example.com/v1 -m some-model "hi"
 ```
 
-`chook --providers` marks the provider in use with `*` and says which of these rules picked it.
+`chook --providers` marks the provider in use with `*` and says which of these rules picked it (rules 1, 2, 5 and 6; it does not look at conversations or at your last choice).
+
+### The provider and model you chose last
+
+When you pick a model in a session (the model picker, `/model`, `/login`, or the desktop app's model list, also a model of another provider), chook remembers the provider, the model and, if you picked one, the effort level, and the next session starts with them: a new chat, `chook "question"`, `chook serve` and the desktop app alike. They are kept in `choice.json` in chook's data folder; the config file is not changed. What a session starts with, from the most binding to the least:
+
+1. `-p`, `--url`, `CHOOK_PROVIDER` and `-m` on the command line (they are not remembered);
+2. for a continued conversation, the provider and model it was saved with;
+3. a project's `model` (see [projects.md](projects.md));
+4. the provider and model you chose last (for `-p NAME`, the model you chose last with that provider);
+5. `default` and the provider's `model` in the config file;
+6. a model chosen from the provider's list (see [The model chook chooses](#the-model-chook-chooses)).
+
+Your settings win again as soon as you change them: after `default` changes (by hand, `chook config set default NAME` or Settings in the desktop app) a new session starts with the new default, and after a provider's `model` changes, with that model. A provider you chose that is no longer in the settings (or has no key now) is passed over with a note, and so is a model the provider no longer lists: chook then uses the provider's model from the settings, or chooses one from its list, and says so. `chook config show` says what new sessions start with (`chosen last: ...`).
 
 ## Logging in
 
