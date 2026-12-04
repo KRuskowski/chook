@@ -63,10 +63,10 @@ In the chat, type `/` for the list of commands, Shift+Tab to switch the mode, an
 
 ## Documentation
 
-- [docs/usage.md](docs/usage.md): the full guide: the chat and its keys, files, helpers, memory, settings, troubleshooting
+- [docs/usage.md](docs/usage.md): the full guide: the chat and its keys, files, helpers, memory, settings, troubleshooting; chook also answers questions about itself (`/help QUESTION`, `chook help "QUESTION"`, or just ask the model)
 - [docs/install.md](docs/install.md) and [docs/updates.md](docs/updates.md): installing, checking downloads, updates
 - [docs/tui.md](docs/tui.md): the terminal screen, its keys and the mouse
-- [gui/README.md](gui/README.md): the desktop app
+- [docs/desktop-app.md](docs/desktop-app.md): where everything is in the desktop app; [gui/README.md](gui/README.md): how it works and is built
 - [docs/windows.md](docs/windows.md): what differs on Windows
 - [docs/themes.md](docs/themes.md), [docs/effort.md](docs/effort.md), [docs/evals.md](docs/evals.md), [docs/architecture.md](docs/architecture.md)
 - [CHANGELOG.md](CHANGELOG.md): what is new

@@ -546,6 +546,7 @@ impl Engine {
       max_cost: opening.max_cost,
       hard_limits: opening.hard_limits,
       spent: 0.0,
+      help_refused: false,
       argument_repairs: 0,
       provider_switched: false,
       effort_chosen: false,
@@ -3381,6 +3382,9 @@ struct State {
   /// What the session's requests cost, as the provider says or as the
   /// model's price makes it, for the cost limit.
   spent: f64,
+  /// The provider refused a request whose only tool was `chook_help`
+  /// (a model without tools, in chat mode): it is not offered again.
+  help_refused: bool,
   /// Calls whose arguments' format was repaired (see
   /// [`crate::arguments`]).
   argument_repairs: u64,
@@ -3579,8 +3583,22 @@ impl State {
   }
 
   /// The tools of the next request: the agent's, and once the
-  /// conversation was compacted, the ones that look back into it.
+  /// conversation was compacted, the ones that look back into it; and in
+  /// every mode, the plain chat too, `chook_help` (see
+  /// [`Self::help_offered`]).
   fn tools_now(&self) -> Option<serde_json::Value> {
+    let mut tools = self.agent_tools();
+    if self.help_offered() {
+      let list = tools.get_or_insert_with(|| serde_json::json!([]));
+      if let serde_json::Value::Array(list) = list {
+        list.push(crate::help::tool::definition());
+      }
+    }
+    tools
+  }
+
+  /// The agent's tools (none without file tools, and in chat mode).
+  fn agent_tools(&self) -> Option<serde_json::Value> {
     let agent = self.session.agent.as_ref()?;
     let mut tools = agent.tools()?;
     let compacted = !self.conv.compactions.is_empty();
@@ -3599,6 +3617,92 @@ impl State {
       list.push(search);
     }
     Some(tools)
+  }
+
+  /// Whether the model gets `chook_help`: in every session but a
+  /// helper's (they work on a task the orchestrator gave them), unless
+  /// the provider refused it (see `help_refused`); not while `/init`
+  /// writes CHOOK.md with its few tools.
+  fn help_offered(&self) -> bool {
+    !helpers::is_helper()
+      && !self.help_refused
+      && self.session.agent.as_ref().is_none_or(|a| a.init.is_none())
+  }
+
+  /// Whether the agent offers its tools now (not without file tools,
+  /// not in chat mode).
+  fn agent_offers_tools(&self) -> bool {
+    self
+      .session
+      .agent
+      .as_ref()
+      .is_some_and(|a| a.mode() != Mode::Chat)
+  }
+
+  /// What `chook_help` tells of this session (never a secret: the
+  /// provider by its name, not its address).
+  fn help_session(&self) -> crate::help::install::Session {
+    let agent = self.session.agent.as_ref();
+    crate::help::install::Session {
+      provider: self.session.provider.name.clone(),
+      model: self.session.model.clone(),
+      mode: agent.map(|a| a.mode().name().to_string()),
+      project: agent.and_then(|a| a.folders.project.clone()),
+      folders: agent.map(|a| a.folders.list.clone()).unwrap_or_default(),
+      sandbox: agent.map(|a| a.lock.describe()),
+    }
+  }
+
+  /// Runs the `chook_help` calls, each with its line: their results by
+  /// call id. Meaning search only with a local model that is loaded
+  /// already (the memory's or the documents'); never a download.
+  fn run_help_calls(
+    &self,
+    calls: &[crate::client::ToolCall],
+  ) -> Vec<(String, String)> {
+    if calls.is_empty() {
+      return Vec::new();
+    }
+    let session = self.help_session();
+    let embedder = self
+      .shared
+      .memory
+      .as_ref()
+      .and_then(|m| m.local_embedder())
+      .or_else(|| {
+        self
+          .session
+          .agent
+          .as_ref()
+          .and_then(|a| a.documents_on())
+          .and_then(|d| d.embedder())
+      })
+      .filter(|e| e.ready());
+    calls
+      .iter()
+      .map(|c| {
+        let task = crate::events::Task::start(
+          &self.shared.sink,
+          &c.name,
+          "looking in chook's documentation",
+        );
+        let done = crate::help::tool::run(
+          &c.arguments,
+          Some(&session),
+          embedder.as_deref(),
+        );
+        task.finish(
+          if done.failed {
+            p::Outcome::Failed
+          } else {
+            p::Outcome::Done
+          },
+          Some(&done.title),
+          Some(&done.detail),
+        );
+        (c.id.clone(), done.result)
+      })
+      .collect()
   }
 
   /// Repairs the format of the calls' arguments against their tools'
@@ -3700,12 +3804,20 @@ impl State {
   /// What goes in front of the conversation's system prompt: the agent's
   /// instructions with tools, the instruction files without.
   fn front(&self, with_tools: bool) -> Option<String> {
-    self.session.agent.as_ref().and_then(|a| {
-      if with_tools {
+    let base = self.session.agent.as_ref().and_then(|a| {
+      if with_tools && self.agent_offers_tools() {
         Some(a.system_prompt())
       } else {
         a.instructions_prompt()
       }
+    });
+    if !(with_tools && self.help_offered()) {
+      return base;
+    }
+    let help = crate::help::tool::PROMPT;
+    Some(match base {
+      Some(text) => format!("{text}\n\n{help}"),
+      None => help.to_string(),
     })
   }
 
@@ -4557,6 +4669,25 @@ impl State {
             Err(again) => break Err(again),
           }
         }
+        // A model without tools refuses even chook_help, the only tool of
+        // a plain chat: the question goes again without it, and it is not
+        // offered again in this session.
+        Err(e)
+          if !self.help_refused
+            && only_help(tools.as_ref())
+            && format!("{e:#}").to_lowercase().contains("tool") =>
+        {
+          self.help_refused = true;
+          self.notice(
+            NoticeKind::Note,
+            format!(
+              "{} takes no tools, so it cannot look things up in chook's \
+               documentation (chook_help); asking without it",
+              self.session.model
+            ),
+          );
+          continue;
+        }
         Err(e) => break Err(e),
       };
       overflowed = false;
@@ -4728,11 +4859,14 @@ impl State {
           );
         }
       }
-      let runnable: Vec<crate::client::ToolCall> = calls
+      let (help_calls, runnable): (Vec<_>, Vec<_>) = calls
         .iter()
         .filter(|c| !invalid.iter().any(|(id, _)| id == &c.id))
         .cloned()
-        .collect();
+        .partition(|c| crate::help::tool::is_tool(&c.name));
+      // chook_help runs here, in every mode (it needs the session).
+      let helped =
+        tokio::task::block_in_place(|| self.run_help_calls(&help_calls));
       let conv = &mut self.conv;
       let shared = &self.shared;
       let history = self.shared.history.clone();
@@ -4781,6 +4915,7 @@ impl State {
         ran.attachments.into_iter().collect();
       let mut failed = ran.failed;
       let mut ran_results = ran.results;
+      ran_results.extend(helped);
       let mut results = Vec::with_capacity(calls.len());
       for c in &calls {
         if let Some((_, error)) = invalid.iter().find(|(id, _)| id == &c.id) {
@@ -6536,6 +6671,15 @@ fn memory_browse(
 
 /// The largest page of `memory/list`.
 const MEMORY_PAGE_MAX: u32 = 500;
+
+/// Whether `tools` is `chook_help` alone.
+fn only_help(tools: Option<&serde_json::Value>) -> bool {
+  let Some(serde_json::Value::Array(list)) = tools else {
+    return false;
+  };
+  list.len() == 1
+    && list[0]["function"]["name"].as_str() == Some(crate::help::tool::NAME)
+}
 
 #[cfg(test)]
 mod tests {

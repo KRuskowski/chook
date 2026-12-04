@@ -105,7 +105,7 @@ The box and the status line stay on the bottom rows of the window; the conversat
 | `/permissions` | what the model may do: classes, rules and their sources; change a class for this session |
 | `/helpers` | this session's helper agents: state, what they do, tokens, cost, time |
 | `/watch <name>` | watch a helper live and talk to it; `/main` goes back |
-| `/help [name]` | the commands by group; `/help model` explains one command, `/help keys` (or `modes`, `helpers`, `memory`, `commands`, `limits`, `steering`) a topic, `/help all` lists every command |
+| `/help [name]` | the commands by group; `/help model` explains one command, `/help keys` (or `modes`, `helpers`, `memory`, `commands`, `limits`, `steering`) a topic, `/help all` lists every command; any other words look it up in chook's documentation (see [Help about chook](#help-about-chook)) |
 | `/usage` (also `/cost`) | what the key has spent and its limit |
 | `/version` (also `/about`) | chook's version and commit, the protocol, how chook was installed, whether a newer release is known, and the config file and data folder (see [Which version you have](#which-version-you-have)) |
 
@@ -339,6 +339,15 @@ chook 0.2.2 (abc1234, 2026-11-30)
 | `CHOOK_NO_MODEL_DOWNLOAD` | `1`: a chat does not download the local model for meaning search by itself; `chook memory fetch-model` still does (see [docs/memory.md](memory.md)). Also the case when `CI` is set |
 | `CHOOK_UPDATE_FEED` | a URL: releases come from there instead of GitHub (a mirror, a test server); they must be signed with chook's release key all the same |
 | `HTTPS_PROXY`, `NO_PROXY` | proxy settings, honoured automatically |
+
+## Help about chook
+
+chook carries its own documentation (these pages, without the ones for developers and programs, and the help of every slash command), so it can answer questions about itself on any computer, also offline:
+
+- **Ask the model.** In every mode, the plain chat too, the model can look things up with its `chook_help` tool and answers with the exact command, menu or file, with the real paths of your computer (the config file, the data folder, the folders of the session) instead of guessing: "how do I add a folder to the project?", "where is the config file?", "what does Landlock ABI 7 mean?". The tool only reads; it never changes a setting, so the model tells you the command or the place in the desktop app to use. It gets the provider's name, the model, the mode and the sandbox of the session, never a key or a provider's address. A model that takes no tools at all (some local servers) chats on without it.
+- **Look it up yourself**, without the model: `/help add a folder to the project` in the chat, or `chook help "add a folder to the project"` in a shell, shows the three best sections, where to read on, and where this computer keeps chook's files. A command or topic name still shows its help as before (`/help model`, `chook help modes`); `chook help` alone lists the commands. To ask the model a question that starts with the word *help*, quote all of it: `chook "help me with this"`.
+
+The search matches words (and words people often use for what the documentation calls otherwise, such as "helper" for subagent, "font" for text size); when the memory's local model for meaning search is loaded already, it also matches the meaning. The help never downloads that model by itself. The help is read-only and separate from your memory: it never shows among your remembered facts. The desktop app's `/help` opens the list of commands; ask the model there.
 
 ## Troubleshooting
 

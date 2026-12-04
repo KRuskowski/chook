@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+**chook can now help you with chook itself.** Ask the model "how do I add a folder to my project?" or "where is the config file?" and it looks the answer up in chook's own documentation, which now comes with chook, and answers with the exact command, menu or file for your computer. You can look things up yourself too, without the model.
+
+- **The model knows chook.** In every mode, also the plain chat, the model has a new read-only tool to search chook's documentation. It answers questions about chook with the right command, the place in the desktop app, or the file, and with the real paths of your computer (your config file, chook's data folder, the folders of your project), instead of guessing. It never changes a setting itself; it tells you what to type or where to click. It does not see your keys or your provider's address. Models that cannot use tools at all chat on as before.
+- **Look it up yourself:** `/help` followed by a question (for example `/help add a folder to the project`) in the terminal chat, or `chook help "add a folder to the project"` in a shell, shows the best matching parts of the documentation, where to read on, and where chook keeps its files on this computer. It works offline and without the model. `/help model` and the other command and topic names work as before; `chook help` alone lists the commands. A question for the model that starts with the word "help" now needs quotes around all of it: `chook "help me with this"`.
+- **A new guide to the desktop app** (docs/desktop-app.md) says where everything is in the app: Settings and its sections, the text size, turning off animations, adding folders, the model picker, the sandbox, the memory screen and more. The model uses it for questions about the app too.
+- The documentation now also says where saved conversations are kept, and how to give helpers a model of their own.
+- chook's program is about 0.3 MB larger, for the documentation it carries.
+
 chook now remembers the model you were using, so after a restart you are back where you left off, and the chat in the terminal is calmer and easier to read: your own messages stand out, the start is a short overview instead of one long line, helpers say what they are doing, and the screen no longer keeps bits of old text after the side pane opens or closes.
 
 - **chook starts with the model you chose last.** When you pick a model in a chat (the model list or `/model`), in the desktop app's model list, or switch to another provider there, the next start of chook, the desktop app and `chook "question"` use that provider and model again, with the thinking level you picked. Before, every new start went back to the default provider and its model. Your choice is kept in chook's own data folder; your settings file is not touched.
