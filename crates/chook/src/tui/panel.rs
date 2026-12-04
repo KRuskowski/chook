@@ -10,7 +10,9 @@
 //! ```
 //!
 //! A finished helper's row is one line of its result: the engine's final
-//! line and the first line of its answer. A helper that waits for the
+//! line and the first line of its answer. It stays for [`LINGER`], then
+//! leaves the panel (the full screen's side pane and Agents tab, and
+//! `/helpers`, still list it). A helper that waits for the
 //! answer to its question has a `?` for a mark and the question as its
 //! activity; one that reported a warning or a blocker the user has not
 //! looked at yet has a `!` and the report.
@@ -50,6 +52,11 @@ const MAX_TASK_W: usize = 36;
 /// Least room for a task next to the activity; narrower rows leave the
 /// task out.
 const MIN_TASK_ROOM: usize = 44;
+/// How long a finished helper's result stays in the panel; then the
+/// panel holds only the helpers that work or wait, and the finished ones
+/// are in the full screen's side pane and Agents tab, `/helpers` and
+/// `/agents`.
+pub const LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An agent the chat can show.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,7 +234,15 @@ pub fn entries(
       elapsed: String::new(),
     });
   }
-  for (i, h) in book.helpers().iter().enumerate() {
+  let shown = book.helpers().iter().filter(|h| {
+    let gone = !h.active()
+      && h.warning.is_none()
+      && h
+        .ended
+        .is_some_and(|e| now.saturating_duration_since(e) >= LINGER);
+    !gone || viewing == Some(h.workspace.as_str())
+  });
+  for (i, h) in shown.enumerate() {
     let secs = h.elapsed(now).as_secs() as i64;
     let rounds = match h.rounds() {
       0 => String::new(),
@@ -753,6 +768,42 @@ mod tests {
     );
     let e = entries(&b, None, Main::default(), now);
     assert_eq!(e[1].activity, "thinking · last: “tests pass, now the docs”");
+  }
+
+  #[test]
+  fn finished_helpers_leave_the_panel_after_a_while() {
+    let mut b = book(&["login", "docs", "api"]);
+    let t0 = Instant::now();
+    b.update("docs", "app-docs", HelperState::Done, None, t0);
+    b.update("api", "app-api", HelperState::Failed, None, t0);
+    let names = |e: &[Entry]| -> Vec<String> {
+      e.iter()
+        .map(|e| format!("{:?} {}", e.index, e.name))
+        .collect()
+    };
+    // Its result shows for a while.
+    let e = entries(&b, None, Main::default(), t0 + LINGER / 2);
+    assert_eq!(names(&e), ["Some(1) login", "Some(2) docs", "Some(3) api"]);
+    // Then only what works or waits is left, numbered from 1.
+    let later = t0 + LINGER;
+    let e = entries(&b, None, Main::default(), later);
+    assert_eq!(names(&e), ["Some(1) login"]);
+    // A helper on screen keeps its row; so does an unseen warning.
+    let e = entries(&b, Some("app-docs"), Main::default(), later);
+    assert_eq!(names(&e), ["Some(0) main", "Some(1) login", "Some(2) docs"]);
+    b.report(
+      "api",
+      "app-api",
+      chook_protocol::HelperReport {
+        kind: chook_protocol::ReportKind::Blocker,
+        text: "no access".into(),
+        at: 0,
+      },
+    );
+    let e = entries(&b, None, Main::default(), later);
+    assert_eq!(names(&e), ["Some(1) login", "Some(2) api"]);
+    // The book still knows them all (the views, /helpers, the side pane).
+    assert_eq!(b.helpers().len(), 3);
   }
 
   #[test]
