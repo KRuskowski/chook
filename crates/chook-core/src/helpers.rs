@@ -106,6 +106,27 @@ impl Unavailable {
   }
 }
 
+impl Unavailable {
+  /// The helpers' row of a header ([`crate::agent::Agent::summary`]):
+  /// a short value, the explanation, and whether the explanation says
+  /// how to turn them on; none for a helper itself.
+  pub fn row(&self) -> Option<(String, String, bool)> {
+    if is_helper() {
+      return None;
+    }
+    Some(if self.0.contains(NOT_A_REPO) {
+      (
+        "off · they need a git repository".to_string(),
+        "run git init, or start chook in the repository's top folder"
+          .to_string(),
+        true,
+      )
+    } else {
+      ("off".to_string(), self.0.clone(), false)
+    })
+  }
+}
+
 /// True when this process is itself a helper.
 pub fn is_helper() -> bool {
   std::env::var_os(HELPER_ENV).is_some_and(|v| !v.is_empty())
@@ -211,6 +232,9 @@ struct Shared {
   aliases: Mutex<HashMap<String, String>>,
   /// Workspaces started in this session.
   started: Mutex<Vec<String>>,
+  /// What each helper of this session was asked to do last, as a short
+  /// title (see [`task_title`]), by workspace.
+  tasks: Mutex<HashMap<String, String>>,
   stop: AtomicBool,
   /// Stopped already (see [`Helpers::stop`]).
   stopped: AtomicBool,
@@ -254,6 +278,7 @@ impl Shared {
       Some((o, t)) => (Some(o), Some(t)),
       None => (None, None),
     };
+    let task = self.tasks.lock().expect("tasks").get(workspace).cloned();
     self.emit(Event::HelperUpdate {
       name: self.display_name(workspace),
       workspace: workspace.to_string(),
@@ -261,8 +286,27 @@ impl Shared {
       model: Some(model.to_string()),
       text,
       outcome,
+      task,
     });
   }
+
+  /// Notes what `workspace` was asked to do, for its updates.
+  fn set_task(&self, workspace: &str, task: &str) {
+    let title = task_title(task);
+    let mut tasks = self.tasks.lock().expect("tasks");
+    if title.is_empty() {
+      tasks.remove(workspace);
+    } else {
+      tasks.insert(workspace.to_string(), title);
+    }
+  }
+}
+
+/// A task as a short title: its first line that is not empty, at most
+/// 100 characters.
+pub fn task_title(task: &str) -> String {
+  let line = task.lines().map(str::trim).find(|l| !l.is_empty());
+  clip(line.unwrap_or(""), 100)
 }
 
 /// Helper agents of one session.
@@ -341,6 +385,7 @@ impl Helpers {
       short_names: Mutex::new(HashMap::new()),
       aliases: Mutex::new(HashMap::new()),
       started: Mutex::new(Vec::new()),
+      tasks: Mutex::new(HashMap::new()),
       stop: AtomicBool::new(false),
       stopped: AtomicBool::new(false),
       halted: AtomicBool::new(false),
@@ -1047,6 +1092,7 @@ impl Helpers {
     } else {
       State::Running
     };
+    self.shared.set_task(&workspace, task);
     self.shared.watched.lock().expect("watched").insert(
       workspace.clone(),
       Watched {
@@ -1467,6 +1513,7 @@ impl Helpers {
     } else {
       State::Running
     };
+    self.shared.set_task(&workspace, text);
     self.shared.watched.lock().expect("watched").insert(
       workspace.clone(),
       Watched {

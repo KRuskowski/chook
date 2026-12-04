@@ -16,6 +16,7 @@ mod config_cmd;
 mod documents_cmd;
 mod fullscreen;
 mod fun;
+mod header;
 mod headless;
 mod instructions_cmd;
 mod mcp_dialog;

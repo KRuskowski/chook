@@ -411,8 +411,8 @@ pub fn menu_rows(look: &Look, menu: &Menu, room: usize) -> Vec<String> {
   lines
 }
 
-/// What waits for the model above the box, dim: a row per queued message
-/// (`› text`), commands that wait for the end of the turn marked so, and
+/// What waits for the model above the box: a row per queued message
+/// (`› text`, the mark as on the user's messages, the text dim), commands that wait for the end of the turn marked so, and
 /// a line that says when they go and how to edit them. `items` are the
 /// text and whether it waits for the end of the turn.
 pub fn queued_rows(look: &Look, items: &[(String, bool)]) -> Vec<String> {
@@ -435,8 +435,14 @@ pub fn queued_rows(look: &Look, items: &[(String, bool)]) -> Vec<String> {
       ""
     };
     let when = if *after { "  (after this turn)" } else { "" };
-    let row = truncate(&format!("› {first}{more}{when}"), width);
-    rows.push(format!("  {}", look.paint(t.dim, &row)));
+    let row = truncate(&format!("{first}{more}{when}"), width - 2);
+    // The user's mark, as on their messages; dim text: not sent yet.
+    let mark = t.heading.get_fg_color();
+    rows.push(format!(
+      "  {}{}",
+      look.paint(Style::new().fg_color(mark).bold(), "› "),
+      look.paint(t.dim, &row)
+    ));
   }
   if items.len() > shown {
     let row = format!("+ {} more queued", items.len() - shown);

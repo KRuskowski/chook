@@ -205,6 +205,28 @@ fn snapshot_chat_100x30() {
   snapshot("chat-100x30", &frame(&mut ui, &term));
 }
 
+/// The chat's own helper rows keep only what works or waits; a finished
+/// helper stays in the side pane (and the Agents tab).
+#[test]
+fn finished_helpers_stay_in_the_side_pane() {
+  let (mut ui, term) = setup(
+    120,
+    32,
+    Prefs {
+      side: true,
+      ..Prefs::default()
+    },
+  );
+  with_data(&mut ui);
+  let screen = frame(&mut ui, &term);
+  let side: Vec<&str> = screen
+    .lines()
+    .filter_map(|l| l.split_once('│').map(|(_, r)| r))
+    .collect();
+  assert!(side.iter().any(|l| l.contains("Agents · 2")), "{screen}");
+  assert!(side.iter().any(|l| l.contains("api")), "{screen}");
+}
+
 #[test]
 fn snapshot_chat_with_side_pane_120x32() {
   let (mut ui, term) = setup(

@@ -1546,7 +1546,8 @@ impl Model {
         state,
         model,
         text,
-        outcome: _,
+        // `helpers/list` has the whole task.
+        ..
       } => self.helper_update(&name, &workspace, state, model, text),
       Event::Helper {
         name,

@@ -1854,6 +1854,11 @@ pub enum Event {
     text: Option<String>,
     #[serde(default)]
     outcome: Option<Outcome>,
+    /// What it was asked to do, as a short title: the first line of its
+    /// task, at most 100 characters. Sent from chook 0.2.10 on; older
+    /// engines leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
   },
   /// An event of a helper agent, as that helper's own engine sent it.
   Helper {
@@ -2245,6 +2250,33 @@ pub struct SandboxReport {
   /// The session's folders, as in [`Status::folders`].
   #[serde(default)]
   pub folders: Vec<FolderInfo>,
+  /// The same as `status_line`, as short rows for a header (`mode`,
+  /// `sandbox`, `network`, `commands`, `helpers`, ...), each with its
+  /// longer explanation. Sent from chook 0.2.10 on; empty in a chat
+  /// without file tools and from older engines.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub summary: Vec<StatusRow>,
+}
+
+/// One row of [`SandboxReport::summary`]: `sandbox` · `Landlock fully
+/// enforced (ABI 7)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct StatusRow {
+  /// A short lower-case word: `mode`, `folders`, `also`, `sandbox`,
+  /// `network`, `commands`, `helpers`.
+  pub label: String,
+  /// A few words, e.g. `yolo` or `off: needs a git repository`.
+  pub value: String,
+  /// What the value means or how to change it, in a sentence, e.g. `no
+  /// questions for changes, commands, ...` or `run git init, or start
+  /// chook in the repository's top folder`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub detail: Option<String>,
+  /// The detail is something to do (how to turn a missing part on); a
+  /// header shows it even where it leaves the other details out.
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub fix: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

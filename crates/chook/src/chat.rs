@@ -120,11 +120,18 @@ pub struct Request {
 }
 
 impl Request {
-  pub fn start(opts: &TurnOptions, model: &str, provider: &str) -> Request {
+  /// A request of a turn that started at `turn` (the working line
+  /// counts the turn's time).
+  pub fn start(
+    opts: &TurnOptions,
+    model: &str,
+    provider: &str,
+    turn: Instant,
+  ) -> Request {
     Request {
       opts: opts.clone(),
       provider: provider.to_string(),
-      spinner: Some(anim::Spinner::start(model, opts.quiet)),
+      spinner: Some(anim::Spinner::start(model, opts.quiet, turn)),
       out: Output::new(opts.raw),
       content: String::new(),
       in_reasoning: false,
@@ -306,16 +313,27 @@ pub fn footer_text(
   parts.join(" · ")
 }
 
-/// The running answer's tokens so far, for the chat's status line while
-/// the model works: `this answer 41k→2.1k` (all its requests together,
-/// updated after each of them).
+/// The running turn's tokens so far, for the chat's status line while
+/// the model works: `this turn 36M in (34M cached) → 15k out`. They are
+/// all its requests together, updated after each of them; every request
+/// of a round of tool calls sends the whole conversation again, so the
+/// tokens in add up over a long turn (most of them from the provider's
+/// prompt cache, which costs less).
 pub fn turn_text(usage: &Usage) -> String {
   use chook_core::context::short_count;
   match (usage.prompt_tokens, usage.completion_tokens) {
     (Some(p), Some(c)) => {
-      format!("this answer {}→{}", short_count(p), short_count(c))
+      let cached = match usage.cache_read.filter(|n| *n > 0) {
+        Some(n) => format!(" ({} cached)", short_count(n)),
+        None => String::new(),
+      };
+      format!(
+        "this turn {} in{cached} → {} out",
+        short_count(p),
+        short_count(c)
+      )
     }
-    _ => "this answer".to_string(),
+    _ => "this turn".to_string(),
   }
 }
 
