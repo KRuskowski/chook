@@ -981,7 +981,9 @@ pub(crate) fn dispatch(engine: &Engine, name: &str, raw: Value) -> Reply {
       )
     }),
     method::WORKSPACES_PRUNE => with_params!(p::WorkspacePruneParams, |p| {
-      off_thread(engine, move |e| e.prune_workspaces(p.stale).map_err(failed))
+      off_thread(engine, move |e| {
+        e.prune_workspaces_with(p.stale, p.all).map_err(failed)
+      })
     }),
     method::WORKSPACES_RESUME => with_params!(p::WorkspaceResumeParams, |p| {
       if p.text.trim().is_empty() {

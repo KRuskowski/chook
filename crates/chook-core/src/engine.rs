@@ -564,6 +564,7 @@ impl Engine {
         st.choose_start_model().await;
       }
       st.session_start_hooks("start");
+      st.sweep_helpers(crate::hygiene::Scope::Earlier);
       st.publish_live();
       while let Some(job) = rx.recv().await {
         job(&mut st).await;
@@ -995,7 +996,17 @@ impl Engine {
       return Vec::new();
     };
     match h.stop_all() {
-      Ok(names) => names,
+      Ok(names) => {
+        // Once they have ended, those that changed nothing go (queued
+        // now; it runs after a turn that is still ending).
+        if !names.is_empty() {
+          drop(
+            self
+              .call_sync(|st| st.sweep_helpers(crate::hygiene::Scope::Session)),
+          );
+        }
+        names
+      }
       Err(e) => {
         self.shared.sink.notice(
           NoticeKind::Warning,
@@ -2084,22 +2095,7 @@ impl Engine {
   /// Updates the status's workspace numbers (see [`workspace_usage`])
   /// without waiting for a busy supervisor, and reports a change.
   pub fn refresh_workspace_usage(&self) {
-    let Some(h) = &self.shared.helpers else {
-      return;
-    };
-    let usage = h.usage_now().map(|all| Box::new(workspace_usage(h, &all)));
-    let status = {
-      let mut stored = self.shared.status.lock().expect("status");
-      if stored.workspaces == usage || usage.is_none() {
-        return;
-      }
-      stored.workspaces = usage;
-      stored.clone()
-    };
-    self
-      .shared
-      .sink
-      .emit(Event::StatusChanged(Box::new(status)));
+    refresh_workspace_usage(&self.shared);
   }
 
   /// Shows a finished helper's changes (an approval request) and merges
@@ -2230,19 +2226,46 @@ impl Engine {
     )))
   }
 
-  /// Drops every merged workspace (folder and memory notes) and forgets
-  /// the dropped ones (`workspaces/prune`); with `stale`, also the stale
-  /// ones, unmerged work included. The client asks first.
+  /// Deletes every workspace that holds nothing unmerged (folder and
+  /// memory notes: merged ones, those whose work the project has
+  /// already, and finished ones that changed nothing) and forgets the
+  /// dropped ones (`workspaces/prune`); with `stale`, the merged and the
+  /// stale ones instead, unmerged work included. The client asks first.
   pub fn prune_workspaces(&self, stale: bool) -> Result<p::WorkspacePruned> {
+    self.prune_workspaces_with(stale, false)
+  }
+
+  /// [`Engine::prune_workspaces`]; with `all`, every workspace whose
+  /// helper is not at work goes, a copy of unmerged work kept first (see
+  /// [`crate::hygiene::prune_all`]). The client asks first.
+  pub fn prune_workspaces_with(
+    &self,
+    stale: bool,
+    all: bool,
+  ) -> Result<p::WorkspacePruned> {
+    use crate::hygiene::{self, Scope};
     let h = self.helpers()?;
+    let mem = self.shared.memory.as_ref();
+    let mut changed = Changed::default();
+    let swept = if all {
+      hygiene::prune_all(h, mem)?
+    } else if stale {
+      hygiene::Swept::default()
+    } else {
+      let mut swept = hygiene::sweep(h, mem, Scope::Session, true)?;
+      let earlier = hygiene::sweep(h, mem, Scope::Earlier, true)?;
+      swept.dropped.extend(earlier.dropped);
+      swept.failed.extend(earlier.failed);
+      swept.notes_kept.extend(earlier.notes_kept);
+      swept
+    };
     let crate::helpers::Pruned {
-      dropped,
+      dropped: pruned,
       removed,
       freed,
     } = h.prune(stale)?;
-    let mut changed = Changed::default();
     let mut notes = 0;
-    for name in &dropped {
+    for name in &pruned {
       if let Some(m) = self.shared.memory.as_ref().filter(|m| m.is_on()) {
         let ws = m.helper_workspace(name, &h.workspaces_dir);
         if let Some(mut mem) = m.lock() {
@@ -2258,15 +2281,18 @@ impl Engine {
         }
       }
     }
+    let mut dropped: Vec<String> =
+      swept.dropped.iter().map(|d| d.workspace.clone()).collect();
+    notes += swept.dropped.iter().map(|d| d.notes).sum::<usize>();
+    let freed = freed + swept.freed();
+    dropped.extend(pruned.iter().cloned());
     let forgotten = removed.iter().filter(|n| !dropped.contains(n)).count();
     let mut text = match (dropped.len(), forgotten) {
       (0, 0) => "nothing to prune".to_string(),
-      (d, 0) if stale => format!("deleted {d} workspace{}", plural(d)),
-      (d, 0) => format!("deleted {d} merged workspace{}", plural(d)),
+      (d, 0) => format!("deleted {d} workspace{}", plural(d)),
       (0, f) => format!("forgot {f} dropped workspace{}", plural(f)),
       (d, f) => format!(
-        "deleted {d} {}workspace{} and forgot {f} dropped one{}",
-        if stale { "" } else { "merged " },
+        "deleted {d} workspace{} and forgot {f} dropped one{}",
         plural(d),
         plural(f)
       ),
@@ -2279,6 +2305,35 @@ impl Engine {
         .push_str(&format!(", freed {}", crate::workspace::human_size(freed)));
     }
     let mut notices = Changed::note(text).notices;
+    for d in &swept.dropped {
+      if let Some(dir) = &d.kept {
+        changed = changed.and(
+          NoticeKind::Note,
+          format!(
+            "kept a copy of the unmerged work of {} for {} days in {} \
+             (its README.txt says how to get it back)",
+            d.name,
+            crate::permissions::DISCARD_KEEP_DAYS,
+            dir.display()
+          ),
+        );
+      }
+    }
+    for (name, n) in &swept.notes_kept {
+      changed = changed.and(
+        NoticeKind::Note,
+        format!(
+          "kept {n} memory note{} of {name} for the project",
+          plural(*n)
+        ),
+      );
+    }
+    for (name, why) in &swept.failed {
+      changed = changed.and(
+        NoticeKind::Warning,
+        format!("could not delete the workspace of {name}: {why}"),
+      );
+    }
     notices.extend(changed.notices);
     self.refresh_workspace_usage();
     Ok(p::WorkspacePruned {
@@ -2784,6 +2839,24 @@ fn publish_tasks(shared: &Shared, tasks: &[p::TaskItem]) {
   shared.sink.emit(Event::StatusChanged(Box::new(status)));
 }
 
+/// Updates the status's workspace numbers (see [`workspace_usage`])
+/// without waiting for a busy supervisor, and reports a change.
+fn refresh_workspace_usage(shared: &Shared) {
+  let Some(h) = &shared.helpers else {
+    return;
+  };
+  let usage = h.usage_now().map(|all| Box::new(workspace_usage(h, &all)));
+  let status = {
+    let mut stored = shared.status.lock().expect("status");
+    if stored.workspaces == usage || usage.is_none() {
+      return;
+    }
+    stored.workspaces = usage;
+    stored.clone()
+  };
+  shared.sink.emit(Event::StatusChanged(Box::new(status)));
+}
+
 /// The status's numbers about the workspaces in `all`.
 fn workspace_usage(
   h: &crate::helpers::Helpers,
@@ -2797,6 +2870,7 @@ fn workspace_usage(
     merged: s.merged.len() as u64,
     stale: s.stale,
     stale_days: s.stale_days,
+    unmerged: s.unmerged,
   }
 }
 
@@ -4075,6 +4149,8 @@ impl State {
       self.leave_command(saved);
     }
     self.stop_hooks(&summary);
+    // Finished helpers that hold nothing unmerged leave no workspace.
+    self.sweep_helpers(crate::hygiene::Scope::Session);
     // `q` at an approval stops the work: what waited for it goes back to
     // the client, as with a cancel.
     if summary.outcome == TurnOutcome::Quit {
@@ -6014,6 +6090,22 @@ impl State {
     }
   }
 
+  /// Deletes the helper workspaces in `scope` that hold nothing
+  /// unmerged (see [`crate::agent::Agent::sweep_helpers`]), then updates
+  /// the status's workspace numbers.
+  fn sweep_helpers(&mut self, scope: crate::hygiene::Scope) {
+    let Some(agent) = self.session.agent.as_ref() else {
+      return;
+    };
+    if self.shared.helpers.is_none() {
+      return;
+    }
+    let swept = tokio::task::block_in_place(|| agent.sweep_helpers(scope));
+    if swept.is_some_and(|s| !s.dropped.is_empty()) {
+      refresh_workspace_usage(&self.shared);
+    }
+  }
+
   /// Waits until the saves handed over are on disk (before the saved
   /// conversations are read).
   fn flush(&self) {
@@ -6025,6 +6117,7 @@ impl State {
   fn stop(&mut self) {
     self.flush();
     self.history_index(true);
+    self.sweep_helpers(crate::hygiene::Scope::Session);
     if let Some(h) = &self.shared.helpers {
       h.stop();
     }

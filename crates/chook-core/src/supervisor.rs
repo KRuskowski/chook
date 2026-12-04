@@ -229,6 +229,10 @@ pub enum Request {
     /// The repositories to clone (default: all of the project's).
     #[serde(default)]
     repos: Option<Vec<String>>,
+    /// Repositories the helper only reads: not copied, the helper reads
+    /// the project's own (see [`workspace::RepoMeta::shared`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<Vec<String>>,
     /// The conversation that asks for it.
     #[serde(default)]
     session: Option<String>,
@@ -276,6 +280,13 @@ pub enum Request {
   Prune {
     #[serde(default)]
     stale_days: Option<u32>,
+  },
+  /// Marks as merged the finished workspaces (those named, else all of
+  /// the project's) whose work the project has already without a merge
+  /// through chook (see [`workspace::Workspaces::integrated`]).
+  Settle {
+    #[serde(default)]
+    workspaces: Option<Vec<String>>,
   },
   /// The user's shell in a workspace folder, on the user's terminal.
   Shell {
@@ -447,6 +458,7 @@ impl Request {
         | Request::Inspect { .. }
         | Request::Usage { .. }
         | Request::Prune { .. }
+        | Request::Settle { .. }
         | Request::Shell { .. }
     )
   }
@@ -508,6 +520,10 @@ pub struct RepoStatus {
   /// Per file, when asked for.
   #[serde(default)]
   pub files: Vec<workspace::FileStat>,
+  /// Not copied: the helper reads the repository itself (see
+  /// [`workspace::RepoMeta::shared`]); `path` is the source.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub shared: bool,
 }
 
 /// A workspace as the manager shows it.
@@ -627,6 +643,11 @@ pub enum Reply {
     /// What the deleted folders took.
     #[serde(default)]
     freed: u64,
+  },
+  /// `settle`: the workspaces now marked merged, because the project
+  /// had their work already.
+  Settled {
+    merged: Vec<String>,
   },
   /// The shell ended.
   ShellDone {
@@ -1291,8 +1312,16 @@ impl Supervisor {
         name_hint,
         short_name,
         repos,
+        shared,
         session,
-      } => self.create(&task, name_hint.as_deref(), short_name, repos, session),
+      } => self.create(
+        &task,
+        name_hint.as_deref(),
+        short_name,
+        repos,
+        shared.unwrap_or_default(),
+        session,
+      ),
       Request::Resume {
         workspace,
         text,
@@ -1303,6 +1332,7 @@ impl Supervisor {
         self.inspect(workspace.as_deref(), files)
       }
       Request::Prune { stale_days } => self.prune(stale_days),
+      Request::Settle { workspaces } => self.settle(workspaces.as_deref()),
       Request::Usage { budget_ms } => self.usage(budget_ms),
       Request::Shell { workspace } => self.shell(&workspace),
       Request::StartAgent {
@@ -1460,6 +1490,7 @@ impl Supervisor {
     hint: Option<&str>,
     short_name: Option<String>,
     repos: Option<Vec<String>>,
+    shared: Vec<String>,
     session: Option<String>,
   ) -> Result<Reply> {
     if task.trim().is_empty() {
@@ -1480,6 +1511,7 @@ impl Supervisor {
       task,
       hint,
       repos.as_deref(),
+      &shared,
       short_name.clone(),
       session,
     );
@@ -1827,6 +1859,18 @@ impl Supervisor {
     let gone = folder.is_none() || meta.state == State::Dropped;
     let mut repos = Vec::new();
     for r in meta.repo_list() {
+      if r.shared {
+        repos.push(RepoStatus {
+          name: r.name.clone(),
+          source: r.source.clone(),
+          path: r.source.clone(),
+          base_commit: r.base_commit.clone(),
+          base_branch: r.base_branch.clone(),
+          shared: true,
+          ..RepoStatus::default()
+        });
+        continue;
+      }
       let path = ws.clone_path(&meta, &r.name).unwrap_or_default();
       let mut status = RepoStatus {
         name: r.name.clone(),
@@ -1939,6 +1983,54 @@ impl Supervisor {
       removed,
       freed,
     })
+  }
+
+  /// `settle`: finished workspaces (not one a helper works in) whose
+  /// work the project has already become merged, with the project's
+  /// commits that have it.
+  fn settle(&self, names: Option<&[String]>) -> Result<Reply> {
+    let live: Vec<String> =
+      self.sched.lock().unwrap().runs.keys().cloned().collect();
+    let metas = {
+      let _guard = self.meta_lock.lock().unwrap();
+      match names {
+        Some(names) => names
+          .iter()
+          .filter_map(|n| self.ws().load(n).ok())
+          .collect(),
+        None => self.ws().list(),
+      }
+    };
+    let mut merged = Vec::new();
+    for meta in metas {
+      if !meta.state.finished() || live.contains(&meta.name) {
+        continue;
+      }
+      // git looks at each clone; a workspace git cannot read stays.
+      let Ok(Some(found)) = self.ws().integrated(&meta) else {
+        continue;
+      };
+      let _guard = self.meta_lock.lock().unwrap();
+      let Ok(mut now) = self.ws().load(&meta.name) else {
+        continue;
+      };
+      if !now.state.finished() {
+        continue;
+      }
+      for (repo, commit) in &found {
+        if let Some(r) = now.repos.iter_mut().find(|r| &r.name == repo) {
+          r.merged = Some(commit.clone());
+        }
+      }
+      now.state = State::Merged;
+      if self.ws().save(&now).is_ok() {
+        if let Some(s) = &now.short_name {
+          self.short_names.lock().unwrap().remove(s);
+        }
+        merged.push(now.name.clone());
+      }
+    }
+    Ok(Reply::Settled { merged })
   }
 
   /// What a folder about to be deleted takes: the size known, else
@@ -2318,6 +2410,14 @@ impl Supervisor {
         self.hs().question_timeout_secs.to_string().into(),
       ));
     }
+    // Shared repositories: the helper's folders are its clones and the
+    // project's own repositories it only reads.
+    if let Some(folders) = self.ws().helper_folders(meta)? {
+      env.push((
+        crate::projects::HELPER_FOLDERS_ENV.into(),
+        serde_json::to_string(&folders)?.into(),
+      ));
+    }
     let memory_dir = self.hs().memory_dir.clone();
     match &memory_dir {
       // The helper opens the parent's memory in its workspace's region.
@@ -2408,8 +2508,8 @@ impl Supervisor {
           "list_models": false,
         }),
       );
-      let first = meta.last_task.as_deref().unwrap_or(&meta.task);
-      if init.and_then(|()| l.send(first)).is_err() {
+      let first = first_message(self.ws(), &meta, resume);
+      if init.and_then(|()| l.send(&first)).is_err() {
         l.stdin = None;
       }
     }
@@ -2493,16 +2593,20 @@ impl Supervisor {
       self.ws().load(name).ok()
     };
     let Some(meta) = meta else { return };
-    let model = meta.model.clone().unwrap_or_default();
-    let task = meta.last_task.as_deref().unwrap_or(&meta.task);
-    let mut message = format!(
-      "{} (chook subagent, {model})",
-      workspace::task_summary(task)
+    // The subject says what the change does: the helper's own line, else
+    // its task; never a later message to it (see commit_message).
+    let mut pending = self.ws().changed_files(&meta).unwrap_or_default();
+    pending.extend(self.ws().uncommitted(&meta).unwrap_or_default());
+    pending.sort();
+    pending.dedup();
+    let previous = self.ws().branch_subject(&meta);
+    let message = workspace::commit_message(
+      &meta,
+      outcome.summary.as_deref(),
+      previous.as_deref(),
+      &pending,
+      (outcome.state != State::Done).then_some(outcome.state),
     );
-    if outcome.state != State::Done {
-      message
-        .push_str(&format!("\n\nThe helper ended: {}.", outcome.state.name()));
-    }
     let commit_error = self.ws().commit_changes(&meta, &message).err();
     let files = self.ws().changed_files(&meta).ok().map(|f| f.len());
     let lock = lock_line(&self.ws().data_path(name).unwrap_or_default());
@@ -2524,6 +2628,29 @@ impl Supervisor {
       m.lock = lock;
     });
   }
+}
+
+/// The helper's first message: its task, or the message it was resumed
+/// with. A helper that reads some repositories where they are has no
+/// workspace folder it could read its instruction file from, so that
+/// text comes in front of its task (once: a resumed helper has it in
+/// its conversation).
+fn first_message(ws: &Workspaces, meta: &Meta, resume: bool) -> String {
+  let text = meta.last_task.as_deref().unwrap_or(&meta.task);
+  if resume || !meta.has_shared() {
+    return text.to_string();
+  }
+  let notes = ws
+    .path(&meta.name)
+    .ok()
+    .and_then(|p| {
+      std::fs::read_to_string(p.join(workspace::INSTRUCTIONS_FILE)).ok()
+    })
+    .unwrap_or_default();
+  if notes.trim().is_empty() {
+    return text.to_string();
+  }
+  format!("{}\n\n# Your task\n\n{text}", notes.trim())
 }
 
 struct Outcome {
@@ -3350,7 +3477,11 @@ mod tests {
         name_hint: Some("fix".into()),
         short_name: Some("fix".into()),
         repos: Some(vec!["api".into(), "web".into()]),
+        shared: Some(vec!["web".into()]),
         session: Some("20261128-1".into()),
+      },
+      Request::Settle {
+        workspaces: Some(vec!["p-fix".into()]),
       },
       Request::Resume {
         workspace: "p-fix".into(),

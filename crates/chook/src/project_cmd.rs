@@ -256,6 +256,18 @@ pub fn resolve(cli: &Cli) -> Result<SessionFolders> {
       run,
     });
   }
+  // A helper that reads some repositories of its project where they
+  // are: its clones and those, as the supervisor named them.
+  if let Some(folders) = projects::helper_folders().transpose()? {
+    return Ok(SessionFolders {
+      folders: folders.checked(&guard, true)?,
+      project: None,
+      resume: None,
+      restarted: false,
+      mode: None,
+      run: None,
+    });
+  }
   let (resume, restarted) = match restart {
     Some(r) => (r.resume, true),
     None => (None, false),

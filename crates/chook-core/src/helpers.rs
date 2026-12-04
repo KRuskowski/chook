@@ -183,6 +183,12 @@ pub fn connect(
     Duration::from_secs(secs),
   );
   h.repos = setup.repos.iter().map(|r| r.name.clone()).collect();
+  h.read_only_repos = setup
+    .repos
+    .iter()
+    .filter(|r| r.read_only)
+    .map(|r| r.name.clone())
+    .collect();
   h
 }
 
@@ -274,6 +280,9 @@ pub struct Helpers {
   pub workspaces_dir: PathBuf,
   /// The project's repositories, in merge order.
   pub repos: Vec<String>,
+  /// Those of [`Helpers::repos`] in a read-only folder of the project:
+  /// helpers read them where they are, never a copy.
+  pub read_only_repos: Vec<String>,
   /// The conversation helpers are started from (recorded in their
   /// workspace).
   session: Mutex<Option<String>>,
@@ -354,6 +363,7 @@ impl Helpers {
       confinement,
       workspaces_dir,
       repos: Vec::new(),
+      read_only_repos: Vec::new(),
       session: Mutex::new(None),
       poller: Mutex::new(None),
       keep_merged: false,
@@ -756,6 +766,30 @@ impl Helpers {
     )
   }
 
+  /// After a stop of everything ([`Helpers::halted`]): waits up to
+  /// `limit` until none of this session's helpers is queued or running
+  /// any more (a stopped helper commits what it changed before it ends).
+  /// Returns at once without a stop.
+  pub fn wait_ended(&self, limit: Duration) {
+    if !self.halted() {
+      return;
+    }
+    let mine = self.session_names();
+    let deadline = Instant::now() + limit;
+    loop {
+      let busy = match self.list(None) {
+        Ok(all) => all
+          .iter()
+          .any(|i| i.meta.state.active() && mine.contains(&i.meta.name)),
+        Err(_) => false,
+      };
+      if !busy || Instant::now() >= deadline {
+        return;
+      }
+      std::thread::sleep(Duration::from_millis(200));
+    }
+  }
+
   /// The first, instant part of [`Helpers::stop_all`]: from now on the
   /// model starts and continues no helper until the next turn.
   pub fn halt(&self) {
@@ -873,12 +907,18 @@ impl Helpers {
               .filter_map(|v| v.as_str().map(|r| r.trim().to_string()))
               .collect::<Vec<_>>()
           });
-          self.spawn_in(
+          let read_only = args["read_only"].as_array().map(|a| {
+            a.iter()
+              .filter_map(|v| v.as_str().map(|r| r.trim().to_string()))
+              .collect::<Vec<_>>()
+          });
+          self.spawn_shared(
             &task,
             text("name"),
             text("model"),
             text("short_name"),
             repos,
+            read_only.unwrap_or_default(),
           )
         }
         None => Err(anyhow!("spawn_agent needs a task")),
@@ -904,7 +944,12 @@ impl Helpers {
         }
       }
       "agent_diff" => match text("name") {
-        Some(name) => self.find(&name).and_then(|w| self.describe_diff(&w)),
+        Some(name) => {
+          let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+          self
+            .find(&name)
+            .and_then(|w| self.describe_diff(&w, text("file"), offset))
+        }
         None => Err(anyhow!("agent_diff needs a name")),
       },
       "message_agent" => match (text("name"), text("text")) {
@@ -963,18 +1008,40 @@ impl Helpers {
     short_name: Option<String>,
     repos: Option<Vec<String>>,
   ) -> Result<String> {
+    self.spawn_shared(task, hint, model, short_name, repos, Vec::new())
+  }
+
+  /// [`Helpers::spawn_in`], with the repositories the helper only reads
+  /// (`read_only`): it reads the project's own, without a copy.
+  pub fn spawn_shared(
+    &self,
+    task: &str,
+    hint: Option<String>,
+    model: Option<String>,
+    short_name: Option<String>,
+    repos: Option<Vec<String>>,
+    read_only: Vec<String>,
+  ) -> Result<String> {
     let repos = repos.filter(|r| !r.is_empty());
-    if let Some(list) = &repos {
-      for r in list {
-        if !self.repos.contains(r) {
-          bail!(
-            "`{}` is not a repository of this project; it has {}",
-            clip(r, 64),
-            self.repos.join(", ")
-          );
-        }
+    for r in repos.iter().flatten().chain(&read_only) {
+      if !self.repos.contains(r) {
+        bail!(
+          "`{}` is not a repository of this project; it has {}",
+          clip(r, 64),
+          self.repos.join(", ")
+        );
       }
     }
+    // A repository only to be read is given, whether named in repos or
+    // not.
+    let repos = repos.map(|mut list| {
+      for r in &read_only {
+        if !list.contains(r) {
+          list.push(r.clone());
+        }
+      }
+      list
+    });
     if let Some(s) = &short_name {
       workspace::validate_short_name(s)?;
     }
@@ -987,6 +1054,7 @@ impl Helpers {
       name_hint: hint.clone(),
       short_name: short_name.clone(),
       repos: repos.clone(),
+      shared: (!read_only.is_empty()).then(|| read_only.clone()),
       session,
     })?;
     let Reply::Created {
@@ -1074,10 +1142,21 @@ impl Helpers {
     };
     let copy = if self.repos.len() > 1 {
       let list = repos.unwrap_or_else(|| self.repos.clone());
-      format!(
+      let (shared, copied): (Vec<String>, Vec<String>) =
+        list.into_iter().partition(|r| {
+          read_only.contains(r) || self.read_only_repos.contains(r)
+        });
+      let mut text = format!(
         "its own copies of the repositories {} (one folder each)",
-        list.join(", ")
-      )
+        copied.join(", ")
+      );
+      if !shared.is_empty() {
+        text.push_str(&format!(
+          ", reading {} where they are (read-only, not copied)",
+          shared.join(", ")
+        ));
+      }
+      text
     } else {
       "its own copy of the project".to_string()
     };
@@ -1171,11 +1250,19 @@ impl Helpers {
     }
     let workspace = self.resume(&workspace, text, None)?;
     self.stop_if_halted(&workspace);
-    Ok(format!(
+    let mut out = format!(
       "`{workspace}` continues its work with your message, in its own \
        workspace on top of its earlier changes. Call wait_agents to wait \
        for it, then agent_diff to review all of its changes."
-    ))
+    );
+    if asks_for_its_changes(text) {
+      out.push_str(
+        " Note: you do not need the helper to print its changes or files: \
+         agent_diff shows them (`file` for one file's whole patch, \
+         `offset` for the rest of a long one).",
+      );
+    }
+    Ok(out)
   }
 
   /// Workspaces of this project, or one of them.
@@ -1359,40 +1446,95 @@ impl Helpers {
     }
   }
 
-  fn describe_diff(&self, name: &str) -> Result<String> {
+  /// `agent_diff`: the summary of a helper's changes and its patch, or
+  /// with `file` the patch of the files whose path is or ends with it
+  /// (the whole content of a new file), from byte `offset` of the patch
+  /// on; a long patch is cut, and the text says how to get the rest.
+  fn describe_diff(
+    &self,
+    name: &str,
+    file: Option<String>,
+    offset: usize,
+  ) -> Result<String> {
     let d = self.diff(name)?;
     if d.diff.files.is_empty() {
-      return Ok(format!("`{name}` changed nothing."));
+      let mut text = format!("`{name}` changed nothing.");
+      if !d.uncommitted.is_empty() {
+        text.push_str(&format!(
+          " Its clone has uncommitted changes to {}.",
+          workspace::list_files(&d.uncommitted)
+        ));
+      }
+      return Ok(text);
     }
-    let mut out = format!(
-      "`{name}` changed {} file{} (+{} -{}):\n{}\n",
-      d.diff.files.len(),
-      if d.diff.files.len() == 1 { "" } else { "s" },
-      d.diff.added,
-      d.diff.removed,
-      clip(&d.diff.stat, STAT_LIMIT)
-    );
-    if !d.blocking.is_empty() {
-      out.push_str(&format!(
-        "\nNote: a merge is not possible right now, the project has \
-         uncommitted changes to {}.\n",
-        workspace::list_files(&d.blocking)
+    let mut out = String::new();
+    let patch = match &file {
+      Some(f) => {
+        let part = patch_of_files(&d.diff.patch, f);
+        if part.is_empty() {
+          return Ok(format!(
+            "`{name}` changed no file `{f}`. Its changed files:\n{}",
+            clip(&d.diff.stat, STAT_LIMIT)
+          ));
+        }
+        part
+      }
+      None => {
+        out = format!(
+          "`{name}` changed {} file{} (+{} -{}):\n{}\n",
+          d.diff.files.len(),
+          if d.diff.files.len() == 1 { "" } else { "s" },
+          d.diff.added,
+          d.diff.removed,
+          clip(&d.diff.stat, STAT_LIMIT)
+        );
+        if !d.blocking.is_empty() {
+          out.push_str(&format!(
+            "\nNote: a merge is not possible right now, the project has \
+             uncommitted changes to {}.\n",
+            workspace::list_files(&d.blocking)
+          ));
+        }
+        out.push('\n');
+        d.diff.patch.clone()
+      }
+    };
+    if offset >= patch.len() && offset > 0 {
+      return Ok(format!(
+        "The patch has {} bytes; offset {offset} is past its end.",
+        patch.len()
       ));
     }
-    out.push('\n');
-    if d.diff.patch.len() > PATCH_LIMIT {
+    let mut start = offset;
+    while !patch.is_char_boundary(start) {
+      start -= 1;
+    }
+    if start > 0 {
+      out
+        .push_str(&format!("[… patch from byte {start} of {}]\n", patch.len()));
+    }
+    let rest = &patch[start..];
+    if rest.len() > PATCH_LIMIT {
       let mut end = PATCH_LIMIT;
-      while !d.diff.patch.is_char_boundary(end) {
+      while !rest.is_char_boundary(end) {
         end -= 1;
       }
-      out.push_str(&d.diff.patch[..end]);
+      out.push_str(&rest[..end]);
       out.push_str(&format!(
-        "\n[… patch cut after {PATCH_LIMIT} bytes of {}; the user sees all \
-         of it when you call request_merge]",
-        d.diff.patch.len()
+        "\n[… patch cut after byte {} of {}: call agent_diff again with \
+         offset {} for the rest{}; the user sees all of it when you call \
+         request_merge]",
+        start + end,
+        patch.len(),
+        start + end,
+        if file.is_none() {
+          ", or with file for the patch of one file"
+        } else {
+          ""
+        }
       ));
     } else {
-      out.push_str(&d.diff.patch);
+      out.push_str(rest);
     }
     Ok(out)
   }
@@ -1523,6 +1665,17 @@ impl Helpers {
           freed,
         })
       }
+      _ => bail!("unexpected answer from the supervisor"),
+    }
+  }
+
+  /// Marks as merged the finished workspaces (those named, else all of
+  /// the project's) whose work the project has already, merged or
+  /// applied another way (see [`workspace::Workspaces::integrated`]);
+  /// their names.
+  pub fn settle(&self, names: Option<Vec<String>>) -> Result<Vec<String>> {
+    match self.call(&Request::Settle { workspaces: names })? {
+      Reply::Settled { merged } => Ok(merged),
       _ => bail!("unexpected answer from the supervisor"),
     }
   }
@@ -1706,6 +1859,55 @@ fn poll_once(shared: &Shared) {
     let end = final_text(info);
     shared.update(&name, &w.model, state, Some(end));
   }
+}
+
+/// Whether a message to a helper asks it to show its work (a patch, a
+/// diff, the contents of files), which agent_diff does without it.
+fn asks_for_its_changes(text: &str) -> bool {
+  let t = text.to_lowercase();
+  [
+    "git diff",
+    "patch",
+    "contents of",
+    "print the full",
+    "output the",
+  ]
+  .iter()
+  .any(|w| t.contains(w))
+}
+
+/// The parts of a patch (`git diff`) for the files whose path (`a/` or
+/// `b/` side) is `file` or ends with `/<file>`, in order; empty when
+/// none is.
+fn patch_of_files(patch: &str, file: &str) -> String {
+  let file = file.trim().trim_start_matches("./");
+  let matches = |line: &str| {
+    line
+      .strip_prefix("diff --git ")
+      .map(|rest| {
+        rest.split(' ').any(|side| {
+          let path = side
+            .strip_prefix("a/")
+            .or_else(|| side.strip_prefix("b/"))
+            .unwrap_or(side);
+          path == file || path.ends_with(&format!("/{file}"))
+        })
+      })
+      .unwrap_or(false)
+  };
+  let mut out = String::new();
+  let mut keep = false;
+  for line in patch.split_inclusive('\n') {
+    if line.starts_with("diff --git ") {
+      keep = matches(line.trim_end());
+    } else if line.starts_with("# repository ") {
+      keep = false;
+    }
+    if keep {
+      out.push_str(line);
+    }
+  }
+  out
 }
 
 /// `✓ name finished · 2 files changed`, `✗ name failed: ...`.
@@ -2095,10 +2297,19 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
           "type": "array",
           "items": {"type": "string", "enum": repos},
           "description": format!(
-            "The repositories the helper gets a copy of, from: {}. \
-             Optional; default: all of them.",
+            "The repositories the helper gets, from: {}. Optional; \
+             default: all of them.",
             repos.join(", ")
           )
+        },
+        "read_only": {
+          "type": "array",
+          "items": {"type": "string", "enum": repos},
+          "description": "Repositories the helper only needs to read \
+                          (for reference): it reads the project's own, \
+                          read-only, instead of getting a copy, which \
+                          saves time and disk space. It cannot change \
+                          them. Optional."
         }
       }),
       &["task"],
@@ -2134,11 +2345,26 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
     ),
     function(
       "agent_diff",
-      "The changes a finished helper made: a summary per file and the \
-       patch (long patches are cut). Review them before request_merge."
+      "The changes a finished helper made, read straight from its \
+       workspace: a summary per file and the patch. This is the way to \
+       see a helper's work: never ask a helper (message_agent) to print \
+       its changes, a patch or the contents of files it wrote. A long \
+       patch is cut; call again with `offset` for the rest, or with \
+       `file` for the whole patch of one file (for a new file, its whole \
+       content). Review the changes before request_merge."
         .to_string(),
       json!({
-        "name": {"type": "string", "description": "The helper's name."}
+        "name": {"type": "string", "description": "The helper's name."},
+        "file": {
+          "type": "string",
+          "description": "Only the patch of this file (its path, or the \
+                          end of it). Optional."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Start at this byte of the patch, as the cut \
+                          patch says. Optional."
+        }
       }),
       &["name"],
     ),
@@ -2150,7 +2376,9 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
        the answer at once. Otherwise a running helper takes it in a turn \
        of its own after its current one; a finished one that is not \
        merged continues its conversation in its workspace, on top of its \
-       changes. Then wait_agents again. A merged helper cannot continue."
+       changes. Then wait_agents again. A merged helper cannot continue. \
+       Not for looking at its work: agent_diff shows its changes and \
+       files at once, without a turn of the helper."
         .to_string(),
       json!({
         "name": {"type": "string", "description": "The helper's name."},
@@ -2196,9 +2424,12 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
     function(
       "cleanup_agents",
       "Delete the workspaces that hold nothing unmerged: merged helpers' \
-       and those of this session's finished helpers that changed nothing. \
-       Returns what was deleted, the disk space freed, and the helpers \
-       whose unmerged work stays."
+       (also those whose changes are in the project already, applied \
+       another way) and those of this session's finished helpers that \
+       changed nothing. chook does this by itself at the end of each of \
+       your answers; call it when you want it now. Returns what was \
+       deleted, the disk space freed, and the helpers whose unmerged \
+       work stays."
         .to_string(),
       json!({}),
       &[],
@@ -2209,6 +2440,7 @@ pub fn definitions(max_agents: usize, repos: &[String]) -> Vec<Value> {
       defs[0]["function"]["parameters"]["properties"].as_object_mut()
   {
     props.remove("repos");
+    props.remove("read_only");
   }
   defs
 }
@@ -2350,6 +2582,10 @@ pub struct Summary {
   /// Finished, never merged, older than `stale_days` (display names).
   pub stale: Vec<String>,
   pub stale_days: u32,
+  /// Finished with changes that were never merged (display names).
+  pub unmerged: Vec<String>,
+  /// What the folders of [`Summary::unmerged`] take, as far as known.
+  pub unmerged_bytes: u64,
 }
 
 /// The [`Summary`] of `all` at `now`.
@@ -2379,6 +2615,10 @@ pub fn summarize(
     if workspace::is_stale(m, stale_days, now) {
       s.stale.push(m.display_name().to_string());
     }
+    if m.state.finished() && m.files_changed.unwrap_or(0) > 0 {
+      s.unmerged.push(m.display_name().to_string());
+      s.unmerged_bytes += u.disk_bytes.unwrap_or(0);
+    }
   }
   s
 }
@@ -2391,6 +2631,27 @@ pub fn stale_note(s: &Summary) -> Option<String> {
     1 => Some("1 stale workspace (/prune stale)".to_string()),
     n => Some(format!("{n} stale workspaces (/prune stale)")),
   }
+}
+
+/// `2 workspaces with unmerged work, 1.2 GB: docs, api (/workspaces)`:
+/// what earlier helpers left that chook keeps until it is merged or
+/// dropped; none without such workspaces.
+pub fn unmerged_note(s: &Summary) -> Option<String> {
+  let n = s.unmerged.len();
+  if n == 0 {
+    return None;
+  }
+  let size = if s.unmerged_bytes > 0 {
+    format!(", {}", workspace::human_size(s.unmerged_bytes))
+  } else {
+    String::new()
+  };
+  let names = crate::hygiene::join_and(&s.unmerged);
+  Some(format!(
+    "{n} workspace{} with unmerged work{size}: {names} (/workspaces to \
+     merge or drop, /prune all to delete with a copy kept)",
+    if n == 1 { "" } else { "s" }
+  ))
 }
 
 /// What a helper is told about its role.
@@ -2406,7 +2667,9 @@ pub const HELPER_PROMPT: &str = " You are a helper agent: the orchestrator, \
   done-early). Its later messages are follow-up instructions or \
   corrections for the same task. End each answer with a short summary for \
   review: what you changed and in which files, which commands (build, \
-  tests) you ran and what they reported, and what is still open.";
+  tests) you ran and what they reported, and what is still open. If you \
+  changed files, end with `Commit: <what all your changes do, in at most \
+  72 characters>`.";
 
 /// What a helper is told about the team board, when there is one.
 pub const HELPER_BOARD_PROMPT: &str = " Other helpers work at the same \
@@ -2556,6 +2819,59 @@ mod tests {
     assert!(without.contains("escalate: true"), "{without}");
   }
 
+  /// The orchestrator sees a helper's work itself: agent_diff takes one
+  /// file and an offset into a long patch, and its description and
+  /// message_agent's say not to ask the helper to print its changes.
+  #[test]
+  fn the_orchestrator_reads_a_helpers_changes_itself() {
+    let defs = definitions(3, &["api".into(), "web".into()]);
+    let tool = |name: &str| {
+      defs
+        .iter()
+        .find(|d| d["function"]["name"] == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .clone()
+    };
+    let diff = tool("agent_diff");
+    let props = &diff["function"]["parameters"]["properties"];
+    assert!(props["file"].is_object(), "{diff:#}");
+    assert!(props["offset"].is_object(), "{diff:#}");
+    let text = diff["function"]["description"].as_str().unwrap();
+    assert!(text.contains("never ask a helper"), "{text}");
+    let message = tool("message_agent");
+    let text = message["function"]["description"].as_str().unwrap();
+    assert!(text.contains("agent_diff shows its changes"), "{text}");
+    let spawn = tool("spawn_agent");
+    assert!(
+      spawn["function"]["parameters"]["properties"]["read_only"].is_object()
+    );
+    assert!(asks_for_its_changes(
+      "Please print the full git patch of your changes (`git diff 991d477 \
+       HEAD`)"
+    ));
+    assert!(asks_for_its_changes(
+      "Please output the exact contents of cmake/install.cmake"
+    ));
+    assert!(!asks_for_its_changes(
+      "Also update the tests for the parser."
+    ));
+    let patch = "# repository api (1 file, +1 -1)\n\
+      diff --git a/api/src/lib.rs b/api/src/lib.rs\n\
+      -old\n+new\n\
+      # repository web (1 file, +1 -0)\n\
+      diff --git a/web/index.html b/web/index.html\n\
+      +<p>new</p>\n";
+    assert_eq!(
+      patch_of_files(patch, "web/index.html"),
+      "diff --git a/web/index.html b/web/index.html\n+<p>new</p>\n"
+    );
+    assert_eq!(
+      patch_of_files(patch, "lib.rs"),
+      "diff --git a/api/src/lib.rs b/api/src/lib.rs\n-old\n+new\n"
+    );
+    assert_eq!(patch_of_files(patch, "b.rs"), "");
+  }
+
   #[test]
   fn without_orchestrating_the_agent_does_most_of_the_work_itself() {
     let text = helper_text(2, &[], false, true);
@@ -2601,6 +2917,7 @@ mod tests {
       "which commands (build, tests) you ran and what they reported",
       "run the relevant tests in your copy",
       "what is still open",
+      "end with `Commit: <what all your changes do",
     ] {
       assert!(HELPER_PROMPT.contains(part), "{part}: {HELPER_PROMPT}");
     }
@@ -2610,9 +2927,11 @@ mod tests {
         "{part}: {HELPER_BOARD_PROMPT}"
       );
     }
-    // Both go into every request of a helper: kept short.
+    // Both go into every request of a helper: kept short (the commit
+    // line, which gives its commit a subject of its own, is worth its
+    // hundred characters).
     let len = HELPER_PROMPT.len() + HELPER_BOARD_PROMPT.len();
-    assert!(len < 1_150, "{len} characters");
+    assert!(len < 1_250, "{len} characters");
   }
 
   #[test]

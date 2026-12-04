@@ -3869,6 +3869,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "unmerged": {
+          "description": "Finished workspaces whose changes were never merged, by display\nname: chook keeps them until they are merged or dropped;\n`workspaces/prune` with `all` deletes them (keeping a copy).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [

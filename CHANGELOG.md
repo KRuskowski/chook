@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Helpers now clean up after themselves, their copies of your project take far less room, and their commits say what they changed.
+
+- **Fixed: helper workspaces were left behind.** When the main model brought a helper's changes into your project itself (instead of merging them), or when a helper changed nothing, its copy of the project stayed on disk, often hundreds of megabytes each. chook now deletes a helper's workspace by itself as soon as nothing in it is needed any more: right after a merge, at the end of every answer (also one you stopped) for helpers that changed nothing or whose changes your project already has, and at the next start for leftovers of earlier sessions. A note says what was deleted and how much room it freed.
+- **Unmerged work is never thrown away.** A workspace whose changes are not in your project stays until you merge it or delete it, also after chook ends. The next start lists such workspaces with their size, and `/prune all` (or the `prune all` row in `/workspaces`) deletes all of them at once after asking, keeping a copy of the unmerged work for 14 days from which it can be brought back.
+- **Fixed: a helper could not be looked at, merged or deleted any more after a folder left the project.** If chook was started again without one of the project's folders, the main model got "is no longer part of this project" for every helper that had a copy of it, and had to ask the helpers to print their changes. Such helpers can now be looked at, cleaned up and deleted as usual.
+- **Reference folders are no longer copied for every helper.** A folder you added as read-only (for example a second project the work only refers to) is now read by the helpers where it is, without a copy, and they cannot change it. The main model can also mark folders a helper only needs to read. This saves the time and disk space of a full copy per helper (in one project, around 600 MB each).
+- **Helper commits say what they changed.** A helper's commit used to take the main model's last message to it as its title, such as "Please resume and complete your task as assigned". It now has a real title: the one the helper writes for its changes, or else the helper's name and task. Who made it ("chook subagent" and the model) moves below the title. Each helper's work arrives as exactly one commit, without the in-between steps.
+- **The main model sees a helper's changes itself.** It reads them in full, file by file, and continues a long change where it was cut, instead of asking the helper to print its changes. It is also told not to ask helpers for that.
+- `/prune` now also deletes workspaces of helpers that changed nothing, and those whose changes are already in your project.
+
 ## 0.2.9 — 2026-12-03
 
 chook starts at once even when your gateway is still waking up, and when it has to choose a model itself it now picks a sensible general one (and you can tell it which you prefer).

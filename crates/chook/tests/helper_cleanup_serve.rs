@@ -434,10 +434,19 @@ fn a_merged_helper_goes_with_the_merge_and_its_commits_stay() {
   assert!(fix["disk_bytes"].is_null());
   assert!(!home.join("ws").join(fix["name"].as_str().unwrap()).exists());
   assert_eq!(list["keep_merged"], false);
-  // The helper's commit is the merge's second parent, no branch needed.
+  // The helper's commit is the merge's second parent, no branch needed;
+  // its subject names the helper and its task, the attribution follows.
   assert_eq!(
     tgit(&app, &["log", "-1", "--format=%s", "HEAD^2"]),
-    "FIX (chook subagent, m)"
+    "fix: FIX"
+  );
+  assert!(
+    tgit(&app, &["log", "-1", "--format=%b", "HEAD^2"])
+      .ends_with("(chook subagent, m)")
+  );
+  assert_eq!(
+    tgit(&app, &["log", "-1", "--format=%b", "HEAD"]),
+    "fix: FIX (m)"
   );
   assert_eq!(
     tgit(&app, &["for-each-ref", "--format=%(refname)"]),
@@ -583,4 +592,355 @@ fn in_yolo_a_helpers_network_question_is_answered_without_the_user() {
   let reqs: Vec<Value> = seen.lock().unwrap().clone();
   let ran = tool_result(&reqs, "net");
   assert!(ran.contains("ran again"), "{ran}");
+}
+
+/// No tool calls of the helper since its last message: the first request
+/// of a turn.
+fn fresh_turn(req: &Value) -> bool {
+  let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+  let last_user = msgs.iter().rposition(|m| m["role"] == "user");
+  last_user.is_some_and(|i| msgs[i..].iter().all(|m| m["role"] != "tool"))
+}
+
+/// What the helpers of the lifecycle test do, by their task: FIX and
+/// KEEP change a file (KEEP names its commit, and changes it again when
+/// asked for its patch), OTHER writes a new file, LOOK changes nothing.
+fn lifecycle_helper(req: &Value) -> Vec<Value> {
+  let task = task(req);
+  let asked = common::last_user(req);
+  let fresh = fresh_turn(req);
+  let edit = |id: &str, path: &str, old: &str, new: &str| {
+    calls(&[(
+      id,
+      "edit_file",
+      json!({"path": path, "old_text": old, "new_text": new}),
+    )])
+  };
+  match task.as_str() {
+    _ if asked.starts_with("Please print") && fresh => {
+      edit("k2", "c.txt", "gamma kept", "gamma kept twice")
+    }
+    _ if asked.starts_with("Please print") => {
+      text("Here is the patch:\n+gamma kept twice")
+    }
+    "FIX" if fresh => edit("f1", "a.txt", "alpha", "alpha fixed"),
+    "KEEP" if fresh => edit("k1", "c.txt", "gamma", "gamma kept"),
+    "KEEP" => text("Kept gamma.\n\nCommit: Keep gamma for later"),
+    "OTHER" if fresh => calls(&[(
+      "o1",
+      "write_file",
+      json!({"path": "new.txt", "content": "other\n"}),
+    )]),
+    _ => text("Done."),
+  }
+}
+
+/// The notices among `events`.
+fn notices(events: &[Value]) -> Vec<String> {
+  events
+    .iter()
+    .filter(|e| e["type"] == "notice")
+    .map(|e| e["text"].as_str().unwrap_or("").to_string())
+    .collect()
+}
+
+/// Events until one notice contains `part` (or panics after a minute:
+/// the start sends it right away).
+fn notice_with(server: &mut Server, part: &str) -> String {
+  let deadline = Instant::now() + Duration::from_secs(60);
+  let mut seen = Vec::new();
+  loop {
+    assert!(
+      Instant::now() < deadline,
+      "no notice with {part}: {seen:#?}"
+    );
+    let Some(msg) = server.next_within(Duration::from_millis(500)) else {
+      continue;
+    };
+    if msg["method"] == "event" && msg["params"]["type"] == "notice" {
+      let text = msg["params"]["text"].as_str().unwrap_or("").to_string();
+      if text.contains(part) {
+        return text;
+      }
+      seen.push(text);
+    }
+  }
+}
+
+/// A clone's commits since the workspace started: their subjects.
+fn subjects(clone: &Path, base: &str) -> String {
+  tgit(clone, &["log", "--format=%s", &format!("{base}..HEAD")])
+}
+
+/// Sets back the times of a workspace's record by `hours`.
+fn age_record(home: &Path, name: &str, hours: i64) {
+  let record = home.join("ws/.registry").join(format!("{name}.json"));
+  let mut meta: Value =
+    serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+  let old =
+    (chrono::Local::now() - chrono::Duration::hours(hours)).to_rfc3339();
+  meta["updated"] = json!(old);
+  meta["finished"] = json!(old);
+  std::fs::write(&record, meta.to_string()).unwrap();
+}
+
+/// A helper's whole life in one project (docs/subagents.md, "Cleaning
+/// up"): at the end of an answer the workspace of a helper that changed
+/// nothing goes, and so does one whose changes the project has already
+/// (here applied by hand); unmerged work stays, with one commit whose
+/// subject is the helper's own, not the orchestrator's message to it. The
+/// orchestrator reads a helper's changes with agent_diff. At the next
+/// start, workspaces of the earlier session go only when their work is
+/// in the project; the one with unmerged work is listed, and `prune`
+/// with `all` deletes it, keeping a copy.
+#[test]
+fn helpers_leave_no_workspace_behind_except_unmerged_work() {
+  let (_tmp, home, app) = world("");
+  let (url, seen) = provider(move |req| {
+    if is_helper(req) {
+      return lifecycle_helper(req);
+    }
+    if common::last_user(req) == "next" {
+      return text("Ok.");
+    }
+    match results(req) {
+      0 => calls(&[
+        (
+          "s_fix",
+          "spawn_agent",
+          json!({"task": "FIX", "short_name": "fix"}),
+        ),
+        (
+          "s_look",
+          "spawn_agent",
+          json!({"task": "LOOK", "short_name": "look"}),
+        ),
+        (
+          "s_keep",
+          "spawn_agent",
+          json!({"task": "KEEP", "short_name": "keep"}),
+        ),
+        (
+          "s_other",
+          "spawn_agent",
+          json!({"task": "OTHER", "short_name": "other"}),
+        ),
+      ]),
+      4 => calls(&[("w1", "wait_agents", json!({}))]),
+      5 => calls(&[(
+        "diff",
+        "agent_diff",
+        json!({"name": "keep", "file": "c.txt"}),
+      )]),
+      6 => calls(&[(
+        "patch",
+        "message_agent",
+        json!({"name": "keep", "text": "Please print the full git patch of \
+               your changes (`git diff`) in your response"}),
+      )]),
+      7 => calls(&[("w2", "wait_agents", json!({}))]),
+      _ => text("Done."),
+    }
+  });
+  let flags = ["--mode", "auto-edit", "--allow", "spawn"];
+  let mut server = Server::start(&home, &app, &url, &flags);
+  server.ok("turn/send", json!({"text": "go"}));
+  let (events, asked) = finish_turn(&mut server, &mut |e| {
+    panic!("nothing asks here: {e:#}");
+  });
+  assert!(asked.is_empty());
+  let reqs: Vec<Value> = seen.lock().unwrap().clone();
+  // The orchestrator reads keep's change itself, one file at a time.
+  let diff = tool_result(&reqs, "diff");
+  assert!(diff.starts_with("diff --git a/c.txt b/c.txt"), "{diff}");
+  assert!(diff.contains("+gamma kept"), "{diff}");
+  let patch = tool_result(&reqs, "patch");
+  assert!(patch.contains("agent_diff shows them"), "{patch}");
+  // look changed nothing: its workspace went at the end of the answer.
+  let said = notices(&events);
+  assert!(
+    said.iter().any(
+      |n| n.starts_with("deleted 1 helper workspace") && n.contains("look")
+    ),
+    "{said:#?}"
+  );
+  let list = server.ok("workspaces/list", json!({}));
+  assert_eq!(find(&list, "look")["state"], "dropped");
+  let ws_of = |list: &Value, short: &str| {
+    home
+      .join("ws")
+      .join(find(list, short)["name"].as_str().unwrap())
+  };
+  for short in ["fix", "keep", "other"] {
+    assert_eq!(find(&list, short)["state"], "done", "{list:#}");
+    assert!(ws_of(&list, short).is_dir(), "{short}");
+  }
+  let base = find(&list, "keep")["repos"][0]["base_commit"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  // One commit each, with a subject that says what it does: keep's own
+  // line (kept through the turn that printed its patch), else the
+  // helper's name and task.
+  let keep_clone = ws_of(&list, "keep").join("app");
+  assert_eq!(subjects(&keep_clone, &base), "Keep gamma for later");
+  assert_eq!(
+    tgit(&keep_clone, &["show", "HEAD:c.txt"]),
+    "gamma kept twice"
+  );
+  let body = tgit(&keep_clone, &["log", "-1", "--format=%b"]);
+  assert!(body.contains("(chook subagent, m)"), "{body}");
+  assert!(!body.contains("Please"), "{body}");
+  let fix_clone = ws_of(&list, "fix").join("app");
+  assert_eq!(subjects(&fix_clone, &base), "fix: FIX");
+
+  // The user applies fix's change by hand; at the end of the next
+  // answer its workspace goes too.
+  let fix_dir = ws_of(&list, "fix");
+  std::fs::write(app.join("a.txt"), "alpha fixed\n").unwrap();
+  tgit(&app, &["commit", "-q", "-am", "fix a by hand"]);
+  server.ok("turn/send", json!({"text": "next"}));
+  let (events, _) = finish_turn(&mut server, &mut |e| {
+    panic!("nothing asks here: {e:#}");
+  });
+  let said = notices(&events);
+  assert!(
+    said
+      .iter()
+      .any(|n| n.contains("already has the changes of fix")),
+    "{said:#?}"
+  );
+  assert!(!fix_dir.exists());
+  let list = server.ok("workspaces/list", json!({}));
+  assert_eq!(find(&list, "fix")["state"], "dropped");
+  assert_eq!(find(&list, "keep")["state"], "done");
+  let keep_dir = ws_of(&list, "keep");
+  let other_dir = ws_of(&list, "other");
+  let other_name = find(&list, "other")["name"].as_str().unwrap().to_string();
+  let keep_name = find(&list, "keep")["name"].as_str().unwrap().to_string();
+  drop(server);
+
+  // Later, other's change reaches the project another way. At the next
+  // start, the earlier session's other goes; keep stays and is named.
+  std::fs::write(app.join("new.txt"), "other\n").unwrap();
+  tgit(&app, &["add", "-A"]);
+  tgit(&app, &["commit", "-q", "-m", "add new.txt"]);
+  age_record(&home, &other_name, 2);
+  age_record(&home, &keep_name, 2);
+  let mut server = Server::start(&home, &app, &url, &flags);
+  let note = notice_with(&mut server, "with unmerged work");
+  assert!(note.starts_with("1 workspace with unmerged work"), "{note}");
+  assert!(note.contains("keep"), "{note}");
+  assert!(note.contains("/prune all"), "{note}");
+  assert!(!other_dir.exists(), "other was not cleaned up");
+  assert!(keep_dir.is_dir());
+  let list = server.ok("workspaces/list", json!({}));
+  assert_eq!(find(&list, "other")["state"], "dropped");
+  let status = server.ok("status", json!({}));
+  fits("status.json", &status);
+  assert_eq!(
+    status["workspaces"]["unmerged"],
+    json!(["keep"]),
+    "{status:#}"
+  );
+
+  // One command deletes the rest, keeping a copy of the unmerged work.
+  let params = json!({"all": true});
+  fits("workspace-prune-params.json", &params);
+  let pruned = server.ok("workspaces/prune", params);
+  fits("workspace-pruned.json", &pruned);
+  assert_eq!(pruned["dropped"], json!([keep_name]), "{pruned:#}");
+  assert!(!keep_dir.exists());
+  let copies: Vec<PathBuf> = std::fs::read_dir(home.join("data/discarded"))
+    .expect("a folder for the copies")
+    .flatten()
+    .map(|e| e.path())
+    .collect();
+  assert_eq!(copies.len(), 1, "{copies:?}");
+  assert!(copies[0].join("app.bundle").is_file());
+}
+
+/// A read-only folder of the project is not copied into a helper's
+/// workspace: the helper reads the folder itself, under the same name,
+/// and cannot change it; only the writable repository is cloned.
+#[test]
+fn a_read_only_repository_is_read_where_it_is() {
+  let (_tmp, home, app) = world("");
+  let sdk = home.join("sdk");
+  std::fs::create_dir_all(&sdk).unwrap();
+  tgit(&sdk, &["init", "-q", "-b", "main"]);
+  tgit(&sdk, &["config", "user.name", "Test Person"]);
+  tgit(&sdk, &["config", "user.email", "test@example.com"]);
+  tgit(&sdk, &["config", "commit.gpgsign", "false"]);
+  std::fs::write(sdk.join("api.h"), "int sdk_answer(void);\n").unwrap();
+  tgit(&sdk, &["add", "-A"]);
+  tgit(&sdk, &["commit", "-q", "-m", "sdk"]);
+  let (url, seen) = provider(move |req| {
+    if is_helper(req) {
+      return match results(req) {
+        0 => calls(&[("r1", "read_file", json!({"path": "sdk/api.h"}))]),
+        1 => calls(&[(
+          "w1",
+          "edit_file",
+          json!({"path": "sdk/api.h", "old_text": "int", "new_text": "long"}),
+        )]),
+        2 => calls(&[(
+          "e1",
+          "edit_file",
+          json!({"path": "app/a.txt", "old_text": "alpha",
+                 "new_text": "alpha uses sdk"}),
+        )]),
+        _ => text("Read it.\nCommit: Use the sdk"),
+      };
+    }
+    match results(req) {
+      0 => calls(&[(
+        "s",
+        "spawn_agent",
+        json!({"task": "READ", "short_name": "reader"}),
+      )]),
+      1 => calls(&[("w", "wait_agents", json!({}))]),
+      _ => text("Done."),
+    }
+  });
+  let sdk_arg = sdk.display().to_string();
+  let flags = [
+    "--mode",
+    "auto-edit",
+    "--allow",
+    "spawn",
+    "--add-dir-read-only",
+    sdk_arg.as_str(),
+  ];
+  let mut server = Server::start(&home, &app, &url, &flags);
+  server.ok("turn/send", json!({"text": "go"}));
+  finish_turn(&mut server, &mut |e| panic!("nothing asks here: {e:#}"));
+  let reqs: Vec<Value> = seen.lock().unwrap().clone();
+  let helper: Vec<Value> =
+    reqs.iter().filter(|r| is_helper(r)).cloned().collect();
+  let read = tool_result(&helper, "r1");
+  assert!(read.contains("int sdk_answer(void);"), "{read}");
+  let write = tool_result(&helper, "w1");
+  assert!(!write.contains("Edited"), "{write}");
+  assert_eq!(
+    std::fs::read_to_string(sdk.join("api.h")).unwrap(),
+    "int sdk_answer(void);\n"
+  );
+  // The helper was told what is where.
+  let first = task(&helper[0]);
+  assert!(first.contains("`sdk/` (read-only"), "{first}");
+  assert!(first.ends_with("READ"), "{first}");
+  let list = server.ok("workspaces/list", json!({}));
+  let w = find(&list, "reader");
+  let dir = home.join("ws").join(w["name"].as_str().unwrap());
+  assert!(dir.join("app/a.txt").is_file());
+  assert!(!dir.join("sdk").exists(), "the read-only folder was copied");
+  let repos = w["repos"].as_array().unwrap();
+  let shared: Vec<&Value> =
+    repos.iter().filter(|r| r["shared"] == true).collect();
+  assert_eq!(shared.len(), 1, "{w:#}");
+  assert_eq!(shared[0]["name"], "sdk");
+  assert_eq!(w["files_changed"], 1, "{w:#}");
+  let clone = dir.join("app");
+  assert_eq!(tgit(&clone, &["log", "-1", "--format=%s"]), "Use the sdk");
 }

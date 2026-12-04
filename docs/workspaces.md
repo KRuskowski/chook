@@ -17,6 +17,7 @@ A project can also consist of several git repositories, for example an `api` and
 │   ● cache   done · stale  api       shop-cache   ↑1 ↓9  +8 -1 (1 file)    –       19d        │
 │     prune        delete 1 merged                                                             │
 │     prune stale  delete 1 stale (unmerged work, unchanged for 14 days or more)               │
+│     prune all    delete all 3 (unmerged work of 2 kept as a copy for 14 days)                │
 ╰─ Enter: look at it, act on it · Esc closes ──────────────────────────────────────────────────╯
 ```
 
@@ -45,7 +46,7 @@ Type to filter (the filter also looks at the task). Enter on a workspace prints 
 | path | print the folder |
 | drop | delete the folder and the memory notes the helper kept there, after asking, as `/drop` |
 
-The title says what all workspaces take together. The row `prune` appears when there are merged or dropped workspaces: after one question it deletes the folders (and memory notes) of all merged workspaces and forgets the dropped ones. The row `prune stale` appears when there are stale workspaces: it lists them and, after one question, deletes them with their unmerged work. `/prune` and `/prune stale` in the chat do the same.
+The title says what all workspaces take together. The row `prune` appears when there are merged, unchanged or dropped workspaces: after one question it deletes the folders (and memory notes) of all workspaces that hold nothing unmerged (merged ones, finished ones without changes, and those whose changes chook finds in the project already) and forgets the dropped ones. The row `prune stale` appears when there are stale workspaces: it lists them and, after one question, deletes them with their unmerged work. The row `prune all` appears when some workspace keeps unmerged work: it lists every workspace whose helper is not at work and, after one question, deletes them all, keeping a copy of the unmerged work for 14 days (see [subagents.md](subagents.md#cleaning-up)). `/prune`, `/prune stale` and `/prune all` in the chat do the same. Most of the time there is little left to prune: chook deletes workspaces that hold nothing unmerged by itself.
 
 Esc goes back, and closes the list at the top. Without the input box (`chook < script`), `/workspaces` prints the rows.
 
@@ -64,7 +65,7 @@ Each workspace has a record in `<workspaces_dir>/.registry/<name>.json`, which t
 
 So a later chook session in the same project lists the workspaces of earlier sessions in `/workspaces` (and `/agents`, `chook --workspaces`), and can merge, resume, rename and drop them. A helper that was still running when its session ended is marked *interrupted* (`stopped`); whatever it changed until then is committed in its workspace.
 
-Dropping a workspace deletes its folder but keeps its record, as `dropped`, until you prune; its name is not given to a new workspace before that. A merged workspace is dropped right after the merge, unless `[helpers] keep_merged = true` ([subagents.md](subagents.md#cleaning-up)).
+Dropping a workspace deletes its folder but keeps its record, as `dropped`, until you prune; its name is not given to a new workspace before that. A merged workspace is dropped right after the merge, unless `[helpers] keep_merged = true`; one that holds nothing unmerged (its helper changed nothing, or its changes reached the project another way) is dropped at the end of the answer, or at the next start for one of an earlier session. A workspace with unmerged work outlives the session until it is merged or dropped, and the next start names it ([subagents.md](subagents.md#cleaning-up)).
 
 Workspaces made by an older chook have only `workspace.json`. The first session after the update takes them in (they are marked "from an older chook"): every field is checked (names, commit ids, the project), and where its repositories are comes from your project, never from the file. A workspace folder without a usable `workspace.json` is taken in when it holds clones of your repositories; its changes are then counted from where its clones started.
 
@@ -113,6 +114,8 @@ A helper of such a project is locked into its workspace folder (Landlock on Linu
 
 The model can give a helper only some of the repositories: `spawn_agent` then takes `repos`, a list of their names (by default all of them). A helper with only `web` gets only a clone of `web`.
 
+**Repositories only to be read are not copied.** A repository in a read-only folder of the project (`--add-dir-read-only`, `access = "read"` in a saved project), and one the model names in `spawn_agent`'s `read_only` (a reference the task only looks at), gets no clone in the workspace. The helper reads your repository itself instead, under the same name (`sdk/include/api.h`), read-only: its file tools, its commands and the kernel sandbox (Landlock, the AppContainer) refuse every change there. Nothing of it is copied, so a large reference repository costs no disk space and no time per helper. Such a helper is locked into its clones and these folders, not into the workspace folder, so the text of `CHOOK.md` comes in front of its task instead. `/workspaces` and `workspaces/get` mark the repository as shared; it has no changes and is never merged. A helper still gets at least one repository it may change.
+
 ### Merging
 
 `request_merge`, `/merge` and `merge` in `/workspaces` show the changes of all repositories in one diff, grouped by repository, and ask once:
@@ -148,4 +151,4 @@ A rule with `@` matches a helper's repositories; a rule without one matches its 
 
 ## For programs
 
-A desktop app or a script drives all of this through `chook serve`: `workspaces/list` (with each workspace's size and whether it is stale, and the total), `workspaces/get`, `workspaces/merge`, `workspaces/drop`, `workspaces/rename`, `workspaces/resume` and `workspaces/prune` (`{"stale": true}` for the stale ones) ([protocol.md](protocol.md#workspaces)); the status carries the same numbers in `workspaces`. `helpers/*` keep working on the helpers of the session.
+A desktop app or a script drives all of this through `chook serve`: `workspaces/list` (with each workspace's size and whether it is stale, and the total), `workspaces/get`, `workspaces/merge`, `workspaces/drop`, `workspaces/rename`, `workspaces/resume` and `workspaces/prune` (`{"stale": true}` for the stale ones, `{"all": true}` for all of them, with a copy of unmerged work kept) ([protocol.md](protocol.md#workspaces)); the status carries the same numbers in `workspaces`. `helpers/*` keep working on the helpers of the session.

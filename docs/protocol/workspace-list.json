@@ -339,6 +339,10 @@
             "null"
           ]
         },
+        "shared": {
+          "description": "Not copied: the helper reads the project's own repository,\nread-only (a read-only folder of the project, or one the model\nnamed as only to be read); `path` is the repository itself. It has\nno changes and nothing to merge.",
+          "type": "boolean"
+        },
         "source": {
           "description": "The repository it was cloned from.",
           "type": "string"

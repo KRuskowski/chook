@@ -4,8 +4,10 @@
 //! commits ahead and behind, changed lines, the room it takes and its age.
 //! Enter on one prints it in full and offers what can be done with it:
 //! watch, merge, resume, rename, open (a shell there, or its path), drop.
-//! The list ends with `prune` when there are merged or dropped leftovers,
-//! and `prune stale` when finished helpers' unmerged work went stale.
+//! The list ends with `prune` when there are merged, unchanged or
+//! dropped leftovers, `prune stale` when finished helpers' unmerged work
+//! went stale, and `prune all` (everything whose helper is not at work,
+//! with a copy of unmerged work kept) when unmerged work is left.
 //!
 //! The dialog only chooses; what it chose comes back as an [`Action`],
 //! which the chat carries out (a merge needs the chat's event loop for
@@ -31,6 +33,7 @@ const DIM: Style = Style::new().effects(Effects::DIMMED);
 const BOLD: Style = Style::new().effects(Effects::BOLD);
 const PRUNE: &str = "\u{1}prune";
 const PRUNE_STALE: &str = "\u{1}prune-stale";
+const PRUNE_ALL: &str = "\u{1}prune-all";
 
 /// What the user chose to do with a workspace (by its workspace name).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +56,9 @@ pub enum Action {
   Prune,
   /// Drop the stale ones, unmerged work included (asks first).
   PruneStale,
+  /// Drop every one whose helper is not at work, keeping a copy of
+  /// unmerged work (asks first).
+  PruneAll,
 }
 
 /// `/workspaces`: the dialog. `pick` is `None` without an input box: the
@@ -97,6 +103,9 @@ pub fn run(
     if chosen == PRUNE_STALE {
       return Some(Action::PruneStale);
     }
+    if chosen == PRUNE_ALL {
+      return Some(Action::PruneAll);
+    }
     match workspace(engine, &chosen, pick, shell) {
       Ok(Some(action)) => return Some(action),
       Ok(None) => {}
@@ -129,6 +138,9 @@ fn choose(list: &WorkspaceList, pick: &mut Pick) -> Result<Option<String>> {
   }
   if let Some(about) = stale_about(list) {
     items.push(Item::new("prune stale", &about).with_id(PRUNE_STALE));
+  }
+  if let Some(about) = prune_all_about(list) {
+    items.push(Item::new("prune all", &about).with_id(PRUNE_ALL));
   }
   let n = list.workspaces.len();
   let mut picker = Picker::new(
@@ -185,11 +197,36 @@ pub fn stale_about(list: &WorkspaceList) -> Option<String> {
   })
 }
 
-/// `delete 2 merged · forget 1 dropped`, when there is anything to prune.
+/// A workspace whose helper finished (or never started, or was merged)
+/// and is not at work: `prune all` deletes it.
+pub fn idle(w: &WorkspaceInfo) -> bool {
+  !w.live
+    && !matches!(
+      w.state,
+      HelperState::Queued | HelperState::Running | HelperState::Dropped
+    )
+}
+
+/// A finished workspace whose changes were never merged.
+fn unmerged(w: &WorkspaceInfo) -> bool {
+  idle(w)
+    && w.state != HelperState::Merged
+    && w.files_changed.is_some_and(|n| n > 0)
+}
+
+/// `delete 2 merged · 1 unchanged · forget 1 dropped`, when there is
+/// anything to prune (workspaces whose work turns out to be in the
+/// project already go too).
 pub fn prune_about(list: &[WorkspaceInfo]) -> Option<String> {
   let merged = list
     .iter()
     .filter(|w| w.state == HelperState::Merged && !w.live)
+    .count();
+  let unchanged = list
+    .iter()
+    .filter(|w| {
+      idle(w) && w.state != HelperState::Merged && w.files_changed == Some(0)
+    })
     .count();
   let dropped = list
     .iter()
@@ -199,10 +236,27 @@ pub fn prune_about(list: &[WorkspaceInfo]) -> Option<String> {
   if merged > 0 {
     parts.push(format!("delete {merged} merged"));
   }
+  if unchanged > 0 {
+    parts.push(format!("{unchanged} unchanged"));
+  }
   if dropped > 0 {
     parts.push(format!("forget {dropped} dropped"));
   }
   (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// `delete all 3 (unmerged work of 2 kept as a copy for 14 days)`,
+/// when some workspace keeps unmerged work.
+pub fn prune_all_about(list: &WorkspaceList) -> Option<String> {
+  let all = list.workspaces.iter().filter(|w| idle(w)).count();
+  let kept = list.workspaces.iter().filter(|w| unmerged(w)).count();
+  (kept > 0).then(|| {
+    format!(
+      "delete all {all} (unmerged work of {kept} kept as a copy for {} \
+       days)",
+      chook_core::permissions::DISCARD_KEEP_DAYS
+    )
+  })
 }
 
 /// The dot of a workspace's state.
@@ -586,6 +640,7 @@ mod tests {
       added: Some(added),
       removed: Some(1),
       merged_commit: None,
+      shared: false,
       files: Vec::new(),
     }
   }

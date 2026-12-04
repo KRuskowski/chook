@@ -827,6 +827,11 @@ pub struct WorkspaceUsage {
   pub stale: Vec<String>,
   /// After how many days a finished, unmerged workspace is stale.
   pub stale_days: u32,
+  /// Finished workspaces whose changes were never merged, by display
+  /// name: chook keeps them until they are merged or dropped;
+  /// `workspaces/prune` with `all` deletes them (keeping a copy).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub unmerged: Vec<String>,
 }
 
 /// How full the model's context window is, for the status line's meter.
@@ -3577,6 +3582,12 @@ pub struct WorkspaceRepo {
   /// The merge commit in the source, once this repository is merged.
   #[serde(default)]
   pub merged_commit: Option<String>,
+  /// Not copied: the helper reads the project's own repository,
+  /// read-only (a read-only folder of the project, or one the model
+  /// named as only to be read); `path` is the repository itself. It has
+  /// no changes and nothing to merge.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub shared: bool,
   /// The changed files; only from `workspaces/get`.
   #[serde(default)]
   pub files: Vec<WorkspaceFile>,
@@ -3702,6 +3713,12 @@ pub struct WorkspacePruneParams {
   /// client asks the user first.
   #[serde(default)]
   pub stale: bool,
+  /// Delete every workspace whose helper is not at work, unmerged
+  /// changes included; a copy of the unmerged work is kept for 14 days
+  /// in chook's data folder (a git bundle per repository and how to get
+  /// it back). The client asks the user first.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub all: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

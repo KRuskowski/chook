@@ -2,6 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "`workspaces/prune`; no params is the plain prune.",
   "properties": {
+    "all": {
+      "description": "Delete every workspace whose helper is not at work, unmerged\nchanges included; a copy of the unmerged work is kept for 14 days\nin chook's data folder (a git bundle per repository and how to get\nit back). The client asks the user first.",
+      "type": "boolean"
+    },
     "stale": {
       "default": false,
       "description": "Also delete the stale workspaces, unmerged changes included. The\nclient asks the user first.",

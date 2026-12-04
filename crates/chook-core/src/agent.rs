@@ -3792,6 +3792,81 @@ impl Agent {
     }
   }
 
+  /// Deletes, without asking, the helper workspaces in `scope` that hold
+  /// nothing unmerged (see [`crate::hygiene::sweep`]), and says so: at
+  /// the end of each answer and after a stop (this session's helpers;
+  /// helpers just stopped get a few seconds to end first), and at the
+  /// start (earlier sessions', also listing the workspaces that keep
+  /// unmerged work). Only where deleting such a workspace goes without
+  /// asking (`helpers:drop`, allowed unless a rule says otherwise);
+  /// `keep_merged` keeps merged ones. Returns what it did.
+  pub fn sweep_helpers(
+    &self,
+    scope: crate::hygiene::Scope,
+  ) -> Option<crate::hygiene::Swept> {
+    use crate::hygiene::Scope;
+    let h = self.helpers.as_ref().ok()?;
+    if self
+      .decide(Class::Helpers, &Subject::Name(HELPERS_DROP))
+      .policy
+      != Policy::Allow
+    {
+      return None;
+    }
+    if scope == Scope::Session {
+      // Stopped helpers commit what they changed before they end.
+      h.wait_ended(std::time::Duration::from_secs(10));
+    }
+    let keep_notes = self
+      .decide(Class::Memory, &Subject::Name(MEMORY_WRITE))
+      .policy
+      == Policy::Allow;
+    let swept =
+      crate::hygiene::sweep(h, self.memory_on(), scope, keep_notes).ok()?;
+    if let Some(line) = swept.line() {
+      let mut line = line;
+      if !swept.found_merged.is_empty() {
+        line.push_str(&format!(
+          "; the project already has the changes of {}",
+          crate::hygiene::join_and(&swept.found_merged)
+        ));
+      }
+      self.events.notice(NoticeKind::Note, &line);
+      let names: Vec<String> =
+        swept.dropped.iter().map(|d| d.workspace.clone()).collect();
+      self.sandbox.record(
+        "drop_agent",
+        names,
+        audit::Outcome::Approved,
+        Some("nothing unmerged: deleted automatically"),
+      );
+    }
+    for (name, n) in &swept.notes_kept {
+      self.events.notice(
+        NoticeKind::Note,
+        format!(
+          "kept {n} memory note{} of {name} for the project, like a merge",
+          if *n == 1 { "" } else { "s" }
+        ),
+      );
+    }
+    for (name, why) in &swept.failed {
+      self.events.notice(
+        NoticeKind::Warning,
+        format!("could not delete the workspace of {name}: {why}"),
+      );
+    }
+    if scope == Scope::Earlier
+      && let Some(all) = h.usage_now()
+    {
+      let s = helpers::summarize(&all, h.stale_days, chrono::Local::now());
+      if let Some(note) = helpers::unmerged_note(&s) {
+        self.events.notice(NoticeKind::Note, note);
+      }
+    }
+    Some(swept)
+  }
+
   /// `drop_agent`: deletes a finished helper's workspace. Without asking
   /// when nothing unmerged is lost (`helpers:drop`); with unmerged work
   /// it asks (`helpers:discard`, which asks in every mode unless a rule

@@ -643,6 +643,7 @@ pub fn workspace_info(
       added: r.added.map(|n| n as u64),
       removed: r.removed.map(|n| n as u64),
       merged_commit: r.merged.clone(),
+      shared: r.shared,
       files: r
         .files
         .iter()
@@ -655,7 +656,11 @@ pub fn workspace_info(
     })
     .collect();
   let sum = |f: fn(&p::WorkspaceRepo) -> Option<u64>| -> Option<u64> {
-    repos.iter().map(f).sum::<Option<u64>>()
+    repos
+      .iter()
+      .filter(|r| !r.shared)
+      .map(f)
+      .sum::<Option<u64>>()
   };
   let files_changed =
     sum(|r| r.files_changed).or(m.files_changed.map(|n| n as u64));

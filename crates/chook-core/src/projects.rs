@@ -50,6 +50,32 @@ pub const RESTART_ENV: &str = "CHOOK_RESTART";
 pub const PROJECT_ENV: &str = "CHOOK_PROJECT_NAME";
 /// Longest project or folder name.
 const MAX_NAME: usize = 64;
+/// The environment variable that hands a helper its folders when it
+/// reads some of the project's repositories where they are instead of a
+/// copy (JSON of a list of [`Folder`]: its clones, writable, then those
+/// repositories, read-only; see
+/// [`crate::workspace::Workspaces::helper_folders`]). Only the
+/// supervisor sets it, and only a helper reads it.
+pub const HELPER_FOLDERS_ENV: &str = "CHOOK_HELPER_FOLDERS";
+
+/// A helper's folders from [`HELPER_FOLDERS_ENV`], not checked yet;
+/// `None` outside a helper or without the variable.
+pub fn helper_folders() -> Option<Result<Folders>> {
+  if !crate::helpers::is_helper() {
+    return None;
+  }
+  let text = std::env::var(HELPER_FOLDERS_ENV)
+    .ok()
+    .filter(|t| !t.trim().is_empty())?;
+  Some(
+    serde_json::from_str::<Vec<Folder>>(&text)
+      .map(|list| Folders {
+        project: None,
+        list,
+      })
+      .with_context(|| format!("{HELPER_FOLDERS_ENV} is not a folder list")),
+  )
+}
 
 /// What the model may do in a folder.
 #[derive(
