@@ -535,6 +535,14 @@ fn one(
   }
   if out.is_empty() {
     let close = catalogue::closest(bare);
+    // Not a command or topic: words to look up in the documentation,
+    // unless a single word looks like a mistyped command.
+    let one_word = !name.trim().contains(char::is_whitespace);
+    if (!one_word || close.is_empty())
+      && let Some(lines) = search(name, paint)
+    {
+      return Ok(lines);
+    }
     let hint = if close.is_empty() {
       String::new()
     } else {
@@ -548,6 +556,56 @@ fn one(
     ));
   }
   Ok(out)
+}
+
+/// How many sections `/help QUESTION` shows, and how much of each.
+const SEARCH_SECTIONS: usize = 3;
+const SEARCH_BYTES: usize = 900;
+
+/// `/help QUESTION` (and `chook help QUESTION`): the documentation's
+/// best sections for it, each with its title, where to read on and the
+/// start of its text, then where this computer keeps chook's files. By
+/// words, offline, without the model; None when nothing matches.
+pub fn search(
+  question: &str,
+  paint: &dyn Fn(&str) -> String,
+) -> Option<Vec<(String, usize)>> {
+  let help = chook_core::help::help();
+  let found = help.search(question, None, SEARCH_SECTIONS, None);
+  if found.is_empty() {
+    return None;
+  }
+  let mut out = vec![(
+    format!(
+      "chook's documentation on {:?}, best first:",
+      question.trim()
+    ),
+    0,
+  )];
+  for (i, f) in found.iter().enumerate() {
+    out.push((String::new(), 0));
+    out.push((
+      format!("{} {}", paint(&format!("[{}]", i + 1)), f.section.title()),
+      4,
+    ));
+    out.push((format!("    {}", f.section.reference()), 4));
+    let text = chook_core::help::trimmed(&f.section.text, SEARCH_BYTES);
+    for line in text.lines() {
+      let lead = line.len() - line.trim_start().len();
+      out.push((format!("    {line}"), 4 + lead));
+    }
+  }
+  out.push((String::new(), 0));
+  out.push((chook_core::help::install::paths_line(), 2));
+  out.push((
+    format!(
+      "Ask the model about chook too: it looks things up with chook_help. \
+       {} lists the commands.",
+      paint("/help")
+    ),
+    0,
+  ));
+  Some(out)
 }
 
 fn command_help(
@@ -817,6 +875,20 @@ mod tests {
     assert!(review.contains("/review FILE"));
     let err = help(Some("modle"), &[], &plain).unwrap_err();
     assert!(err.contains("Did you mean /mode"), "{err}");
+    // Words that are no command or topic: the documentation's sections.
+    let found = joined(
+      &help(Some("how do I add a folder to the project"), &[], &plain).unwrap(),
+    );
+    assert!(
+      found.contains("docs/projects.md#folders-for-one-session"),
+      "{found}"
+    );
+    assert!(found.contains("This computer: config file"), "{found}");
+    let yolo = joined(&help(Some("yolo"), &[], &plain).unwrap());
+    assert!(yolo.contains("docs/permissions.md"), "{yolo}");
+    // Nothing matches: the old answer.
+    let none = help(Some("xylophone zebra"), &[], &plain).unwrap_err();
+    assert!(none.starts_with("no command or topic"), "{none}");
     let all = joined(&help(Some("all"), &custom, &plain).unwrap());
     assert!(all.contains("/add-dir [--read-only] PATH"));
     assert!(all.contains("Ctrl+D"));
