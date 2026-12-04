@@ -77,6 +77,8 @@ If a request is refused because it does not fit the window (the Claude API's `pr
 
 ## Saved conversations
 
+Conversations are stored as files in the `conversations` folder of chook's data folder: `~/.local/share/chook/conversations/` on Linux, `~/Library/Application Support/chook/conversations/` on macOS, `%APPDATA%\chook\conversations\` on Windows (`CHOOK_DATA_DIR` moves the data folder). They stay on your computer.
+
 The saved conversation keeps every message as it was, and notes where it was compacted. `/resume` and `chook -c` continue with the compacted state, so the next request is as small as the last one before. The desktop app shows the whole conversation with a divider where it was summarized: "conversation summarized here · show summary". `/save` writes the whole conversation too.
 
 `chook sessions rm ID` (or `/sessions rm ID` in the chat, after a question) deletes a saved conversation with everything that belongs to it: its archive, its [documents](documents.md#keeping-documents), its passages in the conversation history and its [checkpoints](agent.md#undoing-changes-checkpoints) (its task list is part of the conversation's file). `chook sessions list` (or `/sessions`) lists them. A conversation's file deleted by hand takes its archive with it too: chook removes archives without a conversation when it next starts.
