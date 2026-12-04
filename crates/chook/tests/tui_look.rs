@@ -13,7 +13,10 @@
 //!   nothing happens;
 //! - in the full screen, opening and closing the side pane while an
 //!   answer streams in leaves nothing behind: the chat's left margin
-//!   stays empty and the input box keeps its borders.
+//!   stays empty and the input box keeps its borders;
+//! - in the full screen, a command's working line and its last lines
+//!   of output are drawn in place (one copy, each line in its column),
+//!   and no cursor shows in the conversation while the box has the keys.
 //!
 //! Skipped (with a note) where tmux is not installed.
 
@@ -700,6 +703,80 @@ fn the_side_pane_leaves_nothing_behind_while_an_answer_streams() {
     if done || Instant::now() > deadline {
       break;
     }
+  }
+  assert!(
+    seen.is_empty(),
+    "{} broken screens:\n{}",
+    seen.len(),
+    seen[0]
+  );
+  drop(tmux);
+  let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_running_command_is_drawn_in_place_without_a_cursor() {
+  if !tmux_available() {
+    eprintln!("tmux is not installed; the terminal test is skipped");
+    return;
+  }
+  let home = scratch("tail", "fun = false\n");
+  let command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo \"  out $i\"; \
+                 sleep 0.4; done";
+  let script = Script::new(vec![
+    Step {
+      delay: Duration::from_millis(300),
+      chunks: vec!["Running it.".into()],
+      call: Some(("run_command".into(), json!({"command": command}))),
+      ..Step::default()
+    },
+    Step {
+      chunks: vec!["All ran.".into()],
+      ..Step::default()
+    },
+  ]);
+  let url = provider(Arc::clone(&script));
+  let tmux = start(&Start {
+    name: "tail",
+    home: &home,
+    url: &url,
+    cols: 100,
+    rows: 30,
+    args: &[],
+    colors: false,
+    animations: true,
+  });
+  tmux.type_text("run it");
+  tmux.keys(&["Enter"]);
+  tmux.wait("the command", |s| s.iter().any(|l| l.contains("running `")));
+  let mut seen = Vec::new();
+  let deadline = Instant::now() + LIMIT;
+  loop {
+    let screen = tmux.screen();
+    if screen.iter().any(|l| l.contains("All ran.")) {
+      break;
+    }
+    let running = screen.iter().filter(|l| l.contains("running `")).count();
+    // The last lines of the output under the working line, each where
+    // the chat put it: five columns in, plus the two of the output.
+    let drifted: Vec<&String> = screen
+      .iter()
+      .skip_while(|l| !l.contains("running `"))
+      .skip(1)
+      .take_while(|l| l.contains("out "))
+      .filter(|l| !l.starts_with("       out "))
+      .collect();
+    // The full screen shows the chat's cursor only where it has one.
+    let cursor = tmux.run(&["display", "-p", "-t", "chat", "#{cursor_flag}"]);
+    if running > 1 || !drifted.is_empty() || cursor.trim() != "0" {
+      seen.push(format!(
+        "{running} working lines, drifted {drifted:?}, cursor {}:\n{}",
+        cursor.trim(),
+        screen.join("\n")
+      ));
+    }
+    assert!(Instant::now() < deadline, "the answer never came");
+    thread::sleep(Duration::from_millis(150));
   }
   assert!(
     seen.is_empty(),

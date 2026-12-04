@@ -1,6 +1,6 @@
  (•> chook proj   Cha  Age  Mem  Wor  Tas  Boa  Fil  ◧ side
  Helper agents · 2
- ● login   running               review the se…2 files  41s
+ ● login   running               review the …  2 files  41s
  ✓ api     asks: cents or euro…  document the API     5m00s
 
 

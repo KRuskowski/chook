@@ -133,6 +133,18 @@ static PANEL: AtomicBool = AtomicBool::new(false);
 /// True while a helper's view (the alternate screen) is open.
 static VIEW: AtomicBool = AtomicBool::new(false);
 
+/// True while the box takes keys during a turn (see [`Tui::live_start`]).
+/// The box draws its own cursor; the terminal's stays hidden meanwhile,
+/// or it would show as a second one in the conversation, where the
+/// output goes on.
+static LIVE_BOX: AtomicBool = AtomicBool::new(false);
+
+/// Whether the box takes keys during a turn: the terminal's cursor is
+/// not shown then.
+pub fn box_live() -> bool {
+  LIVE_BOX.load(Ordering::Relaxed)
+}
+
 /// Whether the helper panel is on screen.
 pub fn panel_active() -> bool {
   PANEL.load(Ordering::Relaxed)
@@ -400,6 +412,7 @@ impl Footer {
       self.last.clear();
     }
     PANEL.store(false, Ordering::Relaxed);
+    LIVE_BOX.store(false, Ordering::Relaxed);
     buf.push_str("\x1b[?25h");
   }
 }
@@ -1311,6 +1324,8 @@ impl Tui {
     }
     let _ = execute!(io::stdout(), event::EnableBracketedPaste);
     self.footer.lock().expect("footer").input = true;
+    LIVE_BOX.store(true, Ordering::Relaxed);
+    let _ = emit("\x1b[?25l");
     let mut input = Input::new(&text);
     input.busy = true;
     self.live = Some(Live {
@@ -1345,6 +1360,8 @@ impl Tui {
     let _ = execute!(io::stdout(), event::DisableBracketedPaste);
     self.turn_keys_off();
     self.footer.lock().expect("footer").input = false;
+    LIVE_BOX.store(false, Ordering::Relaxed);
+    let _ = emit("\x1b[?25h");
     self.show_idle((hooks.status)())
   }
 

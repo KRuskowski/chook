@@ -381,7 +381,10 @@ impl Spinner {
       multi().remove(&pb);
       // The answer streams in next: nothing may draw over it.
       background_hide();
-      let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
+      // The box that takes keys meanwhile draws a cursor of its own.
+      if !crate::tui::box_live() {
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
+      }
     }
   }
 }

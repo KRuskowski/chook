@@ -1119,6 +1119,24 @@ fn the_current_tab_and_the_selection_are_marked() {
   );
 }
 
+/// A task cut to its column in the Agents tab keeps two spaces before
+/// the files and the time, and one file is "1 file".
+#[test]
+fn the_agents_tab_keeps_a_cut_task_off_the_files_and_time() {
+  let (mut ui, term) = setup(60, 16, Prefs::default());
+  with_data(&mut ui);
+  ui.panels.data.helpers = serde_json::from_value(json!([
+    {"workspace": "proj-docs", "short_name": "docs", "state": "done",
+     "task": "Add a Usage section with one example to README.md",
+     "elapsed_secs": 10, "files_changed": 1}
+  ]))
+  .unwrap();
+  press(&mut ui, &term, Code::Char('2'), ALT);
+  let screen = frame(&mut ui, &term);
+  let row = screen.lines().find(|l| l.contains("docs ")).unwrap();
+  assert!(row.contains("…  1 file  10s"), "{row:?}\n{screen}");
+}
+
 #[test]
 fn a_tabs_keys_go_under_its_list_when_the_hint_bar_has_no_room() {
   // Wide enough: the keys are in the hint bar only.

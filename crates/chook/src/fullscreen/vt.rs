@@ -117,6 +117,9 @@ pub struct Term {
   y: usize,
   /// The cursor is past the last column: the next character wraps.
   pending: bool,
+  /// Spaces printed one after the other just now, with nothing else in
+  /// between (see [`Term::wrap_indent`]).
+  blanks: usize,
   style: Style,
   saved: Saved,
   saved_alt: Saved,
@@ -155,6 +158,7 @@ impl Term {
       x: 0,
       y: 0,
       pending: false,
+      blanks: 0,
       style: Style::PLAIN,
       saved: Saved::default(),
       saved_alt: Saved::default(),
@@ -311,6 +315,7 @@ impl Term {
     self.x = self.x.min(cols - 1);
     self.y = self.y.min(rows - 1);
     self.pending = false;
+    self.blanks = 0;
     self.dirty = true;
   }
 
@@ -429,6 +434,7 @@ impl Term {
   }
 
   fn control(&mut self, b: u8) {
+    self.blanks = 0;
     match b {
       0x08 => {
         self.pending = false;
@@ -449,6 +455,7 @@ impl Term {
   }
 
   fn escape(&mut self, b: u8) -> State {
+    self.blanks = 0;
     match b {
       b'[' => State::Csi(Vec::new()),
       b']' => State::Osc(Vec::new()),
@@ -505,8 +512,9 @@ impl Term {
     self.pending = false;
     if w == 2 && self.x + 1 >= self.cols {
       if self.autowrap && self.cols > 1 {
+        let indent = self.wrap_indent();
         self.blank_cells(self.y, self.x, self.cols);
-        self.x = self.wrap_indent();
+        self.x = indent;
         self.linefeed();
       } else {
         return;
@@ -540,6 +548,11 @@ impl Term {
       self.x = self.cols - 1;
       self.pending = true;
     }
+    if c == ' ' {
+      self.blanks += 1;
+    } else {
+      self.blanks = 0;
+    }
     self.dirty = true;
   }
 
@@ -548,7 +561,17 @@ impl Term {
   /// out its lines itself, with a margin; a line wider than the screen
   /// was laid out for a wider pane (the side pane opened while it was
   /// written), and its rest stays out of the margin this way.
+  ///
+  /// A row that was just filled up to the edge with spaces (two or more
+  /// printed one after the other) was padded on purpose: the animated
+  /// lines (indicatif) pad each line with spaces to the width and let
+  /// the terminal's wrap start the next line, which has to start in the
+  /// first column, as on any terminal. One space is the one between two
+  /// words of a line that was too long.
   fn wrap_indent(&self) -> usize {
+    if self.blanks >= 2 {
+      return 0;
+    }
     let line = &self.screen().lines[self.y];
     let blank = line.iter().take_while(|c| c.ch == ' ' && c.width == 1);
     let n = blank.count();
@@ -663,6 +686,7 @@ impl Term {
   }
 
   fn csi(&mut self, buf: &[u8], fin: u8) {
+    self.blanks = 0;
     let private = buf.first().copied().filter(|b| b"<=>?".contains(b));
     let body = if private.is_some() { &buf[1..] } else { buf };
     let inter: Vec<u8> = body
@@ -1363,6 +1387,43 @@ mod tests {
     assert_eq!(t.text(), "abcdef\ngh\n\n");
     let t = term(6, 3, "         x");
     assert_eq!(t.text(), "\n   x\n\n");
+  }
+
+  /// indicatif draws its lines (a running command and the last lines of
+  /// its output) by padding each line with spaces to the width and
+  /// letting the wrap start the next one. Each must start in the first
+  /// column: under the indent, every redraw drifted to the right, wrapped
+  /// once more than indicatif counted, and left a copy of the lines in
+  /// the conversation.
+  #[test]
+  fn lines_padded_to_the_edge_wrap_to_the_first_column() {
+    let pad = |s: &str| format!("{s:<12}");
+    let lines = [pad(" * running"), pad("     out 1"), pad("     out 2")];
+    let mut t = term(12, 5, &lines.concat());
+    assert_eq!(
+      t.text(),
+      " * running\n     out 1\n     out 2\n\n\n",
+      "{:?}",
+      t.text()
+    );
+    // The next frame: up two rows, back to the start, the same again.
+    t.feed(format!("\x1b[2A\r{}", lines.concat()).as_bytes());
+    assert_eq!(t.text(), " * running\n     out 1\n     out 2\n\n\n");
+    // A wide character that does not fit after the padding wraps the
+    // same way; after text, it keeps the indent.
+    let t = term(7, 3, "  ab  \u{4e00}x");
+    assert_eq!(t.text(), "  ab\n\u{4e00}x\n\n");
+    let t = term(6, 3, "  abc\u{4e00}x");
+    assert_eq!(t.text(), "  abc\n  \u{4e00}x\n\n");
+    // A line too long for the screen that breaks after a word keeps its
+    // indent too (one blank is the space between two words), also where
+    // the row ends in blanks written before (the screen got narrower).
+    let t = term(10, 3, "   one tw three");
+    assert_eq!(t.text(), "   one tw\n   three\n\n");
+    let mut t = term(20, 3, "   one   two");
+    t.resize(9, 3);
+    t.feed(b" x");
+    assert_eq!(t.text(), "   one\n   x\n\n");
   }
 
   #[test]

@@ -617,13 +617,17 @@ impl Panels {
         what = format!("{what}: {}", one_line(e));
       }
       let mut right = String::new();
-      if let Some(n) = h.files_changed.filter(|n| *n > 0) {
-        right.push_str(&format!("{n} files  "));
+      match h.files_changed {
+        Some(1) => right.push_str("1 file  "),
+        Some(n) if n > 0 => right.push_str(&format!("{n} files  ")),
+        _ => {}
       }
       if let Some(t) = h.elapsed_secs {
         right.push_str(&secs(t));
       }
-      let fixed = 2 + name_w + 2 + 20 + 2 + text_width(&right);
+      // The task is cut to its column; two spaces keep it off the right
+      // part.
+      let fixed = 2 + name_w + 2 + 20 + 2 + 2 + text_width(&right);
       let task_w = width.saturating_sub(fixed).max(8);
       s.rows.push(vec![
         (format!("{dot} "), role),
@@ -632,6 +636,7 @@ impl Panels {
         (pad(&what, 20), role),
         ("  ".into(), Role::Text),
         (pad(&one_line(&h.task), task_w), Role::Text),
+        ("  ".into(), Role::Text),
         (right, Role::Dim),
       ]);
     }
