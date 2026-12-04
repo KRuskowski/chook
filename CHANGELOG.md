@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.10 — 2026-12-04
+
+chook can now answer questions about itself, starts with the model you used last, has a calmer and easier-to-read terminal chat, cleans up after its helpers, and on Windows now uses a provider you set up in the desktop app or with `chook --login`.
 
 **chook can now help you with chook itself.** Ask the model "how do I add a folder to my project?" or "where is the config file?" and it looks the answer up in chook's own documentation, which now comes with chook, and answers with the exact command, menu or file for your computer. You can look things up yourself too, without the model.
 
