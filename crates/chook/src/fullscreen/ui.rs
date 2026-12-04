@@ -230,6 +230,10 @@ pub struct Ui {
   pub side_sel: usize,
   /// chook's version (and commit), dim at the foot of the side pane.
   pub version: String,
+  /// The whole conversation is wanted (Home or a search in scroll mode):
+  /// the earlier messages of a continued one that are not drawn yet are
+  /// asked for (see `crate::past`).
+  pub earlier_all: bool,
   pal: Palette,
   hits: Vec<(Rect, Target)>,
   drag: Option<Pos>,
@@ -253,6 +257,7 @@ impl Ui {
       focus: Focus::Main,
       side_sel: 0,
       version: format!("chook {}", crate::version_cmd::VERSION_TEXT),
+      earlier_all: false,
       pal: Palette::new(colors),
       hits: Vec::new(),
       drag: None,
@@ -1355,9 +1360,13 @@ impl Ui {
       Code::PageDown | Code::Char(' ') | Code::Char('f') => {
         self.viewer.scroll(term, -page)
       }
-      Code::Home | Code::Char('g') => self.viewer.jump_top(term),
+      Code::Home | Code::Char('g') => {
+        self.viewer.jump_top(term);
+        self.earlier_all = true;
+      }
       Code::End | Code::Char('G') => self.leave_scroll(),
       Code::Char('/') => {
+        self.earlier_all = true;
         self.mode = Mode::Search;
         let s = self.viewer.search.get_or_insert_with(Default::default);
         s.editing = true;

@@ -18,6 +18,10 @@
 //! - `host/bye` (chat → full screen): the chat ends; its last status.
 //! - `host/picker` (chat → full screen): a list is open (`/model`), and
 //!   takes PgUp and PgDn; or not any more.
+//! - `host/earlier` (full screen → chat, a request): the part of a
+//!   continued conversation before the one drawn last, for the mark
+//!   `token` on its line, drawn `cols` wide (all of it with `all`); the
+//!   answer is `{"text"}` (see `crate::past`).
 //!
 //! One compact JSON message per line, as `chook serve` frames them.
 
@@ -40,6 +44,7 @@ pub const TYPE: &str = "host/type";
 pub const EXCLUSIVE: &str = "host/exclusive";
 pub const PICKER: &str = "host/picker";
 pub const BYE: &str = "host/bye";
+pub const EARLIER: &str = "host/earlier";
 
 /// A message that came over the link.
 #[derive(Debug, Clone, PartialEq)]
@@ -324,6 +329,22 @@ fn guest_reader(stream: UnixStream, handle: tokio::runtime::Handle) {
           if let Some(id) = id {
             guest_write(&response_line(id, Ok(json!({}))));
           }
+          continue;
+        }
+        if method == EARLIER {
+          handle.spawn_blocking(move || {
+            let num = |k: &str| params[k].as_u64().unwrap_or(0) as usize;
+            let result = crate::past::earlier(
+              params["token"].as_str().unwrap_or_default(),
+              num("cols"),
+              num("rows"),
+              params["all"].as_bool().unwrap_or(false),
+            )
+            .map(|text| json!({"text": text}));
+            if let Some(id) = id {
+              guest_write(&response_line(id, result));
+            }
+          });
           continue;
         }
         let engine = guest().and_then(|g| g.engine.lock().ok()?.clone());

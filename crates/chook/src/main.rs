@@ -24,6 +24,7 @@ mod mcp_dialog;
 mod memory_cli;
 mod memory_dialog;
 mod nvim_theme;
+mod past;
 mod project_cmd;
 mod render;
 mod repl;

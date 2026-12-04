@@ -109,6 +109,15 @@ impl Viewer {
     }
   }
 
+  /// Lines were put into the scrollback above what the view shows (the
+  /// earlier part of a continued conversation): the view stays on the
+  /// same lines, which are as far from the end as before. A new search
+  /// or selection is up to the caller.
+  pub fn grew(&mut self, term: &Term) {
+    self.pushed = term.pushed();
+    self.offset = self.offset.min(term.history_len());
+  }
+
   pub fn following(&self) -> bool {
     self.offset == 0
   }

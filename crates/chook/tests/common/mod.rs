@@ -587,3 +587,118 @@ pub fn tool_names(req: &Value) -> Vec<String> {
 pub fn of<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
   events.iter().filter(|e| e["type"] == kind).collect()
 }
+
+// Saved conversations.
+
+/// A saved conversation like a long agent session, as chook writes it:
+/// `turns` questions (`Question N: ...`), each followed by `calls` tool
+/// calls (commands with a few lines of output, an explanation before
+/// every other one) and a final answer in Markdown (`Final answer of
+/// turn N`). Each call's answer carries a thinking block with a
+/// signature of `pad` bytes, as Claude's answers do, which is what
+/// makes real conversations large. With `compacted`, it was compacted
+/// once: the first turn summarized (`The summary of turn 0.`) when the
+/// third question came.
+pub fn long_conversation(
+  id: &str,
+  turns: usize,
+  calls: usize,
+  pad: usize,
+  compacted: bool,
+) -> Value {
+  let mut messages = Vec::new();
+  let mut questions = Vec::new();
+  let signature = "S".repeat(pad);
+  for t in 0..turns {
+    questions.push(messages.len());
+    messages.push(json!({
+      "role": "user",
+      "content": format!("Question {t}: what about part {t}?"),
+    }));
+    for c in 0..calls {
+      let id = format!("toolu_{t}_{c}");
+      let command = format!("cargo test -p part{c}");
+      let lines: Vec<String> = (0..10 + c % 7)
+        .map(|i| format!("test case_{i} ... ok"))
+        .collect();
+      let output = lines.join("\n");
+      let explain = if c % 2 == 0 {
+        format!("Looking at step {c} of turn {t}.")
+      } else {
+        String::new()
+      };
+      messages.push(json!({
+        "role": "assistant",
+        "content": explain,
+        "model": "m",
+        "tool_calls": [{
+          "id": id,
+          "type": "function",
+          "function": {
+            "name": "run_command",
+            "arguments": json!({"command": command}).to_string(),
+          },
+        }],
+        "blocks": [{
+          "type": "thinking",
+          "thinking": "thinking it over",
+          "signature": signature,
+        }],
+      }));
+      messages.push(json!({
+        "role": "tool",
+        "tool_call_id": id,
+        "content": format!(
+          "$ {command}\nexit 0 · 1.2 s · {} lines, {} B\n```\n{output}\n```",
+          lines.len(),
+          output.len()
+        ),
+      }));
+    }
+    messages.push(json!({
+      "role": "assistant",
+      "model": "m",
+      "content": format!(
+        "## Turn {t}\n\nFinal answer of turn {t}: part {t} is **done**.\n\n\
+         - checked\n- tested\n"
+      ),
+    }));
+  }
+  let compactions = if compacted && turns > 2 {
+    json!([{
+      "upto": questions[1],
+      "at": questions[2],
+      "summary": "The summary of turn 0.",
+      "reason": "manual",
+      "created": "2026-12-01T16:02:26+01:00",
+      "tokens_before": 145323,
+      "tokens_after": 40665,
+      "archived": true,
+    }])
+  } else {
+    json!([])
+  };
+  json!({
+    "id": id,
+    "created": "2026-12-01T15:43:40+01:00",
+    "updated": "2026-12-04T16:33:00+01:00",
+    "provider": "custom",
+    "model": "m",
+    "title": "a long session",
+    "messages": messages,
+    "compactions": compactions,
+  })
+}
+
+/// Saves `conversation` where chook keeps them in its data folder
+/// `data` (`CHOOK_DATA_DIR`).
+pub fn save_conversation(data: &Path, conversation: &Value) {
+  let dir = data.join("conversations");
+  std::fs::create_dir_all(&dir).unwrap();
+  let id = conversation["id"].as_str().unwrap();
+  std::fs::write(
+    dir.join(format!("{id}.json")),
+    serde_json::to_vec(conversation).unwrap(),
+  )
+  .unwrap();
+}

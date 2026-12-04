@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: a continued conversation showed nothing of what was said before.** After `/resume`, `chook -c` or `chook --resume`, the chat only showed a note ("continuing … · 1727 earlier messages") and your last question, so you could not read up on what the model had said last. Now the conversation is there as it looked when it happened: your questions, the answers, each tool call as its line with its result (with the last lines of a command's output; Ctrl+O shows the whole output of the last command), and where the conversation was compacted, the summary the model got from there on. This also works when chook starts again by itself, after adding a folder for example, and without a terminal (`chook -c` with its output going to a file).
+- **Long conversations open quickly.** chook shows the most recent part at once (the last questions with their answers, a few screens of them) and a line saying how many earlier messages there are. In the full-screen chat, scroll up and the earlier parts appear as you get near them; Home in scroll mode brings all of it and goes to the start, and the search (`/`) looks through all of it. A conversation of 1,700 messages (7 MB) shows its last answer within a twentieth of a second after you pick it. In the inline chat, the line says that the earlier messages are not shown there; `/save` writes the whole conversation to a file.
+
 ## 0.2.10 — 2026-12-04
 
 chook can now answer questions about itself, starts with the model you used last, has a calmer and easier-to-read terminal chat, cleans up after its helpers, and on Windows now uses a provider you set up in the desktop app or with `chook --login`.

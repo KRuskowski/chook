@@ -769,12 +769,15 @@ fn note(text: impl Display) {
   styled(DIM, text);
 }
 
+/// How the recap of a continued conversation starts its last question.
+const LAST_QUESTION: &str = "last question: ";
+
 /// A note about the conversation at its start: the last question of a
 /// continued conversation looks like the user's own message, the rest
 /// like any note.
 fn intro_note(text: impl Display) {
   let text = text.to_string();
-  match text.strip_prefix("last question: ") {
+  match text.strip_prefix(LAST_QUESTION) {
     Some(question) => ui::echo(question),
     None => note(text),
   }
@@ -811,6 +814,30 @@ fn print_status(header: &crate::header::Header) {
     eprintln!("{line}");
   }
   ui::wrote();
+}
+
+/// The output of the continued conversation's last command, as the
+/// model got it (Ctrl+O before this session ran a command).
+fn show_saved_output(line: &str, output: &str) {
+  let ran = chook_core::run::read_result(output);
+  let status = ran.as_ref().map_or("", |r| r.status);
+  note(format!(
+    "the last command of this conversation, `{}`: {status}",
+    clip_line(line, 70)
+  ));
+  let lines: Vec<&str> = match &ran {
+    Some(r) => r.output.clone(),
+    None => output.lines().collect(),
+  };
+  if lines.is_empty() {
+    note("(no output)");
+    return;
+  }
+  let th = theme::current();
+  let colors = stdout_colors();
+  for line in lines {
+    println!("{}", ui::paint(th.dim, &format!("  {line}"), colors));
+  }
 }
 
 /// The first line of `text`, at most `max` characters.
@@ -1246,6 +1273,12 @@ struct Repl {
   header_shown: bool,
   /// The session's first `session_started` was seen.
   started: bool,
+  /// The session started with a saved conversation (`chook -c`, `chook
+  /// --resume ID`, a restart): it is drawn under the header.
+  resumed_at_start: bool,
+  /// The last command of the continued conversation and its saved
+  /// output, for Ctrl+O before this session ran one.
+  past_output: Option<(String, String)>,
   /// The approval keys were explained once.
   legend_shown: bool,
   /// The answer of the request that runs.
@@ -1346,6 +1379,8 @@ impl Repl {
       intro_done: false,
       header_shown: false,
       started: false,
+      resumed_at_start: false,
+      past_output: None,
       legend_shown: false,
       request: None,
       turn_started: None,
@@ -1760,11 +1795,17 @@ impl Repl {
   /// Draws one event.
   fn on_event(&mut self, event: Event) {
     let result: Result<()> = match event {
-      Event::SessionStarted { notes, .. } => {
+      Event::SessionStarted {
+        notes,
+        resumed,
+        messages,
+        ..
+      } => {
         // Later conversations report their notes in the command's
         // result.
         if !self.started {
           self.started = true;
+          self.resumed_at_start = resumed && messages > 0;
           self.intro.extend(notes);
         }
         Ok(())
@@ -2704,7 +2745,14 @@ impl Repl {
   async fn interact(&mut self, first: String, pick: bool) -> Result<()> {
     let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     if !(stdin_tty && ui::stdout_layout()) {
+      let past = std::mem::take(&mut self.resumed_at_start);
+      if past {
+        self.drop_last_question();
+      }
       self.flush_intro();
+      if past {
+        self.show_past().await;
+      }
       if !first.is_empty() {
         self.handle(Input::Text(first)).await;
       }
@@ -2732,6 +2780,7 @@ impl Repl {
           Ok(info) => {
             self.drain();
             self.intro.extend(info.notes);
+            self.resumed_at_start = true;
           }
           Err(e) => {
             self.tui = None;
@@ -2743,8 +2792,22 @@ impl Repl {
       tui = self.tui.take().expect("set above");
       tokio::task::block_in_place(|| tui.suspend())?;
     }
+    let past = std::mem::take(&mut self.resumed_at_start);
+    // A restart in the full screen draws the conversation anew: what the
+    // chat before it showed goes, so that it is not there twice.
+    if past
+      && crate::fullscreen::guest::hosted()
+      && chook_core::relaunch::restart_state().is_some()
+    {
+      print!("\x1b[2J\x1b[3J\x1b[H");
+      ui::set_gap_state(true);
+    }
     tui.header(&self.header());
     self.header_shown = true;
+    if past {
+      self.drop_last_question();
+      self.show_past().await;
+    }
     self.flush_intro();
     self.tui = Some(tui);
     if !first.is_empty() {
@@ -3122,9 +3185,68 @@ impl Repl {
       },
     };
     match self.engine.resume(Some(id)).await {
-      Ok(info) => info.notes.into_iter().for_each(intro_note),
+      Ok(info) => {
+        self.show_past().await;
+        info
+          .notes
+          .into_iter()
+          .filter(|n| !n.starts_with(LAST_QUESTION))
+          .for_each(intro_note);
+      }
       Err(e) => print_error(&e),
     }
+  }
+
+  /// The recap's last question goes: the conversation itself is drawn
+  /// (see [`Repl::show_past`]).
+  fn drop_last_question(&mut self) {
+    self.intro.retain(|n| !n.starts_with(LAST_QUESTION));
+  }
+
+  /// Draws the conversation that goes on as it looked: its most recent
+  /// part, and above it a line about the earlier messages, which the
+  /// full screen loads as the view comes near (see [`crate::past`]).
+  async fn show_past(&mut self) {
+    let started = Instant::now();
+    let past = match self.engine.read_conversation(crate::past::build).await {
+      Ok(past) => past,
+      Err(e) => {
+        print_error(&e);
+        return;
+      }
+    };
+    self.past_output = past.last_output.clone();
+    if past.items.is_empty() {
+      return;
+    }
+    let look = crate::past::Look::now();
+    let (text, from) = crate::past::recent(&past, &look);
+    crate::anim::suspend(|| {
+      if look.layout {
+        ui::gap();
+      }
+      // A blank line between it and what follows (the notes).
+      if look.layout {
+        println!("{text}");
+      } else {
+        print!("{text}");
+      }
+      use std::io::Write;
+      let _ = std::io::stdout().flush();
+    });
+    if look.layout {
+      ui::set_gap_state(true);
+    }
+    let items = past.items.len();
+    if look.hosted && from > 0 {
+      crate::past::set_shown(Arc::new(past), from);
+    }
+    chook_core::trace::event(|| {
+      format!(
+        "conversation drawn: items {from}..{items} in {} us",
+        started.elapsed().as_micros()
+      )
+    });
   }
 
   /// `/history [search WORDS]`.
@@ -4788,7 +4910,10 @@ impl Repl {
       .or(self.last_command)
       .or_else(|| self.engine.list_commands().commands.first().map(|c| c.id))
     else {
-      note("no command has run yet");
+      match &self.past_output {
+        Some((line, output)) => show_saved_output(line, output),
+        None => note("no command has run yet"),
+      }
       return;
     };
     match self.engine.command_output(id, None) {
@@ -5513,7 +5638,9 @@ fn resume_items(
 }
 
 /// The final line of a compaction: what it did, and what it means.
-fn compacted_lines(c: &chook_protocol::Compacted) -> (String, String) {
+pub(crate) fn compacted_lines(
+  c: &chook_protocol::Compacted,
+) -> (String, String) {
   use chook_core::context::short_tokens;
   let mut what = Vec::new();
   if c.summarized > 0 {
@@ -5541,7 +5668,7 @@ fn compacted_lines(c: &chook_protocol::Compacted) -> (String, String) {
 }
 
 /// `recalled 3 passages from earlier (#12, #40)`.
-fn recalled_line(
+pub(crate) fn recalled_line(
   passages: u32,
   messages: &[u64],
   conversations: &[chook_protocol::RecalledConversation],

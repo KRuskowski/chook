@@ -142,6 +142,18 @@ pub struct Term {
   passthrough: Vec<u8>,
   /// Something on the screen changed since [`Term::take_dirty`].
   dirty: bool,
+  /// The line that stands for the earlier messages of a continued
+  /// conversation (see `crate::past`), on the main screen.
+  earlier: Option<Earlier>,
+}
+
+/// Where the earlier part of a continued conversation goes: the line
+/// the chat marked (its absolute number, as [`Term::pushed`] counts),
+/// and the mark's token, which asks the chat for that part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+  pub line: u64,
+  pub token: String,
 }
 
 impl Term {
@@ -177,6 +189,7 @@ impl Term {
       replies: Vec::new(),
       passthrough: Vec::new(),
       dirty: true,
+      earlier: None,
     }
   }
 
@@ -228,6 +241,81 @@ impl Term {
   /// Lines ever scrolled into the scrollback of the screen in use.
   pub fn pushed(&self) -> u64 {
     self.screen().pushed
+  }
+
+  /// The mark of the earlier messages, once its line is in the
+  /// scrollback of the main screen (see [`Term::put_earlier`]).
+  pub fn earlier(&self) -> Option<&Earlier> {
+    let e = self.earlier.as_ref()?;
+    let first = self.main.pushed - self.main.history.len() as u64;
+    (e.line >= first && e.line < self.main.pushed).then_some(e)
+  }
+
+  /// Puts `text`, the earlier part the chat drew for the mark `token`,
+  /// in place of the mark's line (in the scrollback). The part's own
+  /// mark, if it has one, is the next. The lines after it keep their
+  /// place on the screen ([`Term::pushed`] grows by the lines added),
+  /// so a view scrolled back stays on what it shows. False when the
+  /// mark is not there any more.
+  pub fn put_earlier(&mut self, token: &str, text: &str) -> bool {
+    let Some(e) = self.earlier().filter(|e| e.token == token).cloned() else {
+      return false;
+    };
+    let mut part = Term::new(self.cols, 1);
+    part.max_history = usize::MAX;
+    part.feed(text.replace('\n', "\r\n").as_bytes());
+    let mut rows: Vec<Vec<Cell>> = part.main.history.drain(..).collect();
+    // What is left on its screen, unless the text ended with a newline.
+    let last = part.main.lines.remove(0);
+    if part.x > 0 || rows.is_empty() {
+      rows.push(last);
+    }
+    for row in &mut rows {
+      while row.last().is_some_and(|c| *c == Cell::BLANK) {
+        row.pop();
+      }
+    }
+    let next = part.earlier.map(|p| Earlier {
+      line: e.line + p.line,
+      token: p.token,
+    });
+    let first = self.main.pushed - self.main.history.len() as u64;
+    let at = (e.line - first) as usize;
+    let added = rows.len() as u64 - 1;
+    let mut tail = self.main.history.split_off(at);
+    tail.pop_front();
+    self.main.history.extend(rows);
+    self.main.history.append(&mut tail);
+    self.main.pushed += added;
+    // The conversation stays whole: the scrollback grows to hold it.
+    self.max_history = self.max_history.max(self.main.history.len());
+    self.earlier = next;
+    self.dirty = true;
+    true
+  }
+
+  /// The mark `token` leads nowhere (the chat went on to another
+  /// conversation): its line is emptied.
+  pub fn drop_earlier(&mut self, token: &str) {
+    if self.earlier.as_ref().is_some_and(|e| e.token == token) {
+      self.clear_earlier();
+    }
+  }
+
+  fn clear_earlier(&mut self) {
+    let Some(e) = self.earlier.take() else { return };
+    let first = self.main.pushed - self.main.history.len() as u64;
+    if e.line < first {
+      return;
+    }
+    let i = (e.line - first) as usize;
+    let h = self.main.history.len();
+    if i < h {
+      self.main.history[i].clear();
+    } else if let Some(row) = self.main.lines.get_mut(i - h) {
+      row.fill(Cell::BLANK);
+    }
+    self.dirty = true;
   }
 
   /// True once since the screen changed.
@@ -1090,6 +1178,18 @@ impl Term {
       // The clipboard, and the questions about the terminal's colours.
       "52" => self.pass_osc(buf),
       "4" | "10" | "11" | "12" if rest.contains('?') => self.pass_osc(buf),
+      // The chat's mark of the earlier messages (`crate::past`): the
+      // line the cursor is on. A new one replaces the one before, whose
+      // line is emptied.
+      crate::past::ANCHOR if !self.alt_on => {
+        if let Some(token) = rest.strip_prefix("earlier;") {
+          self.clear_earlier();
+          self.earlier = Some(Earlier {
+            line: self.main.pushed + self.y as u64,
+            token: token.to_string(),
+          });
+        }
+      }
       _ => {}
     }
   }
@@ -1207,6 +1307,71 @@ mod tests {
     assert_eq!(t.text(), "three\nfour\nfive\nfooter\n");
     assert_eq!(history(&t), ["one", "two"]);
     assert_eq!(t.region(), (0, 2));
+  }
+
+  /// The chat's layout (rows 1-3 scroll, row 4 is the footer) after a
+  /// continued conversation: a header, the line of the earlier messages
+  /// with its mark, two questions and answers.
+  fn continued() -> Term {
+    let mut t = term(20, 4, "\x1b[1;3r\x1b[4;1Hfooter\x1b[1;1H");
+    t.feed(b"header\r\n\x1b]7717;earlier;c:5\x07^ 5 earlier\r\n");
+    t.feed(b"q1\r\na1\r\nq2\r\na2");
+    t
+  }
+
+  #[test]
+  fn the_earlier_part_goes_in_place_of_its_mark() {
+    use super::super::scroll::Viewer;
+    let mut t = continued();
+    assert_eq!(history(&t), ["header", "^ 5 earlier", "q1"]);
+    let mark = t.earlier().cloned().unwrap();
+    assert_eq!(mark.token, "c:5");
+    assert_eq!(
+      line_text(Viewer::line(&t, mark.line).unwrap()),
+      "^ 5 earlier"
+    );
+    // A view scrolled back to `q1` stays on it.
+    let mut view = Viewer::default();
+    view.sync(&t);
+    view.scroll(&t, 1);
+    let top = |v: &Viewer, t: &Term| {
+      line_text(Viewer::line(t, v.line_at_row(t, 0)).unwrap())
+    };
+    assert_eq!(top(&view, &t), "q1");
+    assert!(!t.put_earlier("c:4", "q0\n"), "not the latest mark");
+    let part = "\x1b]7717;earlier;c:2\x07^ 2 earlier\n\nq0\na0\n";
+    assert!(t.put_earlier("c:5", part));
+    assert_eq!(history(&t), ["header", "^ 2 earlier", "", "q0", "a0", "q1"]);
+    view.grew(&t);
+    assert_eq!(top(&view, &t), "q1");
+    assert_eq!(t.text(), "a1\nq2\na2\nfooter\n");
+    // The part's own mark is next; the last part has none.
+    let next = t.earlier().cloned().unwrap();
+    assert_eq!(next.token, "c:2");
+    assert_eq!(
+      line_text(Viewer::line(&t, next.line).unwrap()),
+      "^ 2 earlier"
+    );
+    assert!(t.put_earlier("c:2", "q-1\na-1\n"));
+    assert_eq!(history(&t), ["header", "q-1", "a-1", "", "q0", "a0", "q1"]);
+    assert_eq!(t.earlier(), None);
+    assert_eq!(top(&view, &t), "q1", "the view keeps its distance");
+  }
+
+  #[test]
+  fn a_mark_that_leads_nowhere_is_emptied() {
+    let mut t = continued();
+    // Another conversation: its mark replaces the one before.
+    t.feed(b"\r\n\x1b]7717;earlier;d:9\x07^ 9 earlier\r\nx\r\ny\r\nz");
+    assert_eq!(t.earlier().map(|e| e.token.as_str()), Some("d:9"));
+    assert!(!history(&t).contains(&"^ 5 earlier".to_string()));
+    t.drop_earlier("d:9");
+    assert_eq!(t.earlier(), None);
+    assert!(!history(&t).contains(&"^ 9 earlier".to_string()));
+    // Gone with the scrollback (Ctrl+L).
+    let mut t = continued();
+    t.feed(b"\x1b[2J\x1b[3J");
+    assert_eq!(t.earlier(), None);
   }
 
   #[test]

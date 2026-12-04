@@ -196,6 +196,18 @@ struct Host {
   signals: (OwnedFd, OwnedFd),
   /// The terminal went away (the window was closed).
   gone: bool,
+  /// The request for the earlier part of a continued conversation that
+  /// is on its way.
+  earlier: Option<Asked>,
+}
+
+/// A request for the earlier part of a continued conversation.
+struct Asked {
+  id: u64,
+  /// The mark's token.
+  token: String,
+  /// For Home: the view goes to the top once it is there.
+  top: bool,
 }
 
 /// Runs the chat in the full screen, for every restart it asks for, and
@@ -222,6 +234,7 @@ pub fn run(data_dir: &Path, prefs: Prefs, colors: bool) -> Result<i32> {
     exclusive: false,
     signals,
     gone: false,
+    earlier: None,
   };
   let result =
     chook_core::relaunch::run_with(data_dir, &mut |cmd| host.run_chat(cmd));
@@ -302,6 +315,8 @@ impl Host {
         Ok(())
       });
     }
+    // A request of the chat before (a restart) gets no answer.
+    self.earlier = None;
     let mut child = cmd.spawn().context("cannot start the session")?;
     drop(theirs);
     chook_core::relaunch::watch(child.id());
@@ -437,6 +452,7 @@ impl Host {
         self.dirty = true;
       }
       self.fit_chat();
+      self.ask_earlier(link);
       self.render(false);
     }
   }
@@ -609,6 +625,61 @@ impl Host {
     self.dirty = true;
   }
 
+  /// Asks the chat for the earlier part of a continued conversation
+  /// when the view comes within a screen of its mark, or the whole
+  /// conversation is wanted (Home, a search).
+  fn ask_earlier(&mut self, link: &mut HostLink) {
+    if self.earlier.is_some() || self.exclusive || link.closed {
+      return;
+    }
+    let Some(mark) = self.term.earlier() else {
+      self.ui.earlier_all = false;
+      return;
+    };
+    let (cols, rows) = self.term.size();
+    let top = self.ui.viewer.line_at_row(&self.term, 0);
+    let all = std::mem::take(&mut self.ui.earlier_all);
+    if !all && mark.line + (rows as u64) < top {
+      return;
+    }
+    let token = mark.token.clone();
+    let id = link.request(
+      link::EARLIER,
+      json!({"token": token, "cols": cols, "rows": rows, "all": all}),
+    );
+    let top = all && self.ui.viewer.offset >= self.term.history_len();
+    self.earlier = Some(Asked { id, token, top });
+  }
+
+  /// The earlier part came: in place of its mark, the view where it was
+  /// (a search finds in it too).
+  fn put_earlier(&mut self, asked: Asked, result: Result<Value, String>) {
+    let text = match result {
+      Ok(v) => v["text"].as_str().unwrap_or_default().to_string(),
+      Err(_) => {
+        self.term.drop_earlier(&asked.token);
+        self.dirty = true;
+        return;
+      }
+    };
+    if !self.term.put_earlier(&asked.token, &text) {
+      return;
+    }
+    let viewer = &mut self.ui.viewer;
+    viewer.grew(&self.term);
+    if asked.top {
+      viewer.jump_top(&self.term);
+    }
+    viewer.selection = None;
+    if let Some(s) = viewer.search.clone() {
+      viewer.find(&self.term, &s.query);
+      if let Some(found) = &mut viewer.search {
+        found.editing = s.editing;
+      }
+    }
+    self.dirty = true;
+  }
+
   fn on_link(
     &mut self,
     msg: Incoming,
@@ -616,6 +687,12 @@ impl Host {
     wants: &mut HashMap<u64, Want>,
   ) {
     match msg {
+      Incoming::Response { id, result }
+        if self.earlier.as_ref().is_some_and(|a| a.id == id) =>
+      {
+        let asked = self.earlier.take().expect("checked");
+        self.put_earlier(asked, result);
+      }
       Incoming::Response { id, result } => {
         let Some(want) = wants.remove(&id) else {
           return;

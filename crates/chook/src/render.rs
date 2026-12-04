@@ -108,7 +108,6 @@ impl<W: Write> Renderer<W> {
     self.out.set_block(marker, base);
   }
 
-  #[cfg(test)]
   pub fn into_inner(self) -> W {
     self.out.into_inner()
   }

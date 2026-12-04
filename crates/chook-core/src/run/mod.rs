@@ -1070,6 +1070,67 @@ pub fn result_text(info: &Info, limit: usize) -> String {
   out
 }
 
+/// A command's result as [`result_text`] wrote it for the model, read
+/// back from a saved conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRun<'a> {
+  pub command: &'a str,
+  /// How it ended, its time and its output's size: `exit 0 · 0.2 s · 47
+  /// lines, 1.7 KB`; or why it did not start.
+  pub status: &'a str,
+  /// It ended with exit code 0.
+  pub success: bool,
+  /// The output the model got (the middle of a long one is left out).
+  pub output: Vec<&'a str>,
+  /// How many lines it printed, as the status says.
+  pub lines: Option<u64>,
+}
+
+/// Reads a result of [`result_text`]; None for anything else (a command
+/// started in the background, a refusal).
+pub fn read_result(text: &str) -> Option<SavedRun<'_>> {
+  let mut lines = text.lines();
+  let command = lines.next()?.strip_prefix("$ ")?;
+  let mut status = lines.next()?;
+  if status.starts_with("(in ") && status.ends_with(')') {
+    status = lines.next()?;
+  }
+  if let Some(why) = status.strip_prefix("Not started: ") {
+    return Some(SavedRun {
+      command,
+      status: why,
+      success: false,
+      output: Vec::new(),
+      lines: None,
+    });
+  }
+  let mut output = Vec::new();
+  let mut inside = false;
+  for line in lines {
+    if !inside {
+      inside = line == "```";
+      continue;
+    }
+    if line == "```" {
+      break;
+    }
+    output.push(line);
+  }
+  // `exit 0 · 0.2 s · 47 lines, 1.7 KB`, `... · no output`.
+  let size = status.split(" · ").nth(2).unwrap_or("");
+  let lines = match size.split_once(" line") {
+    Some((n, _)) => n.parse().ok(),
+    None => (size == "no output").then_some(0),
+  };
+  Some(SavedRun {
+    command,
+    status,
+    success: status.starts_with("exit 0 ") || status == "exit 0",
+    output,
+    lines,
+  })
+}
+
 /// `1.2 s`, `2 min 5 s`.
 pub fn seconds(d: Duration) -> String {
   let s = d.as_secs_f64();
@@ -1131,6 +1192,29 @@ mod tests {
 
   fn policy(p: &Permissions, mode: Mode, line: &str) -> Policy {
     decide(p, mode, Origin::Default, &cmdline::parse(line), true).policy
+  }
+
+  #[test]
+  fn saved_results_are_read_back() {
+    let r = read_result(
+      "$ cargo test\n(in api)\nexit 101 · 4.2 s · 38 lines, 1.2 KB\n```\n\
+       running 3 tests\ntest result: FAILED\n```",
+    )
+    .unwrap();
+    assert_eq!(r.command, "cargo test");
+    assert_eq!(r.status, "exit 101 · 4.2 s · 38 lines, 1.2 KB");
+    assert!(!r.success);
+    assert_eq!(r.output, ["running 3 tests", "test result: FAILED"]);
+    assert_eq!(r.lines, Some(38));
+    let quiet = read_result("$ true\nexit 0 · 0.0 s · no output\n").unwrap();
+    assert!(quiet.success);
+    assert!(quiet.output.is_empty());
+    assert_eq!(quiet.lines, Some(0));
+    let one = read_result("$ echo\nexit 0 · 0.0 s · 1 line, 1 B\n```\n\n```");
+    assert_eq!(one.unwrap().lines, Some(1));
+    let refused = read_result("$ nope\nNot started: no such program\n");
+    assert_eq!(refused.unwrap().status, "no such program");
+    assert_eq!(read_result("Started in the background as command 3"), None);
   }
 
   #[test]

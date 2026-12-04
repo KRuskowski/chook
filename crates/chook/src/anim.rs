@@ -570,6 +570,16 @@ pub fn final_text(
   }
 }
 
+/// The final line of a piece of work without a terminal (see
+/// [`final_line`]).
+pub fn plain_lines(
+  outcome: Outcome,
+  title: Option<&str>,
+  detail: Option<&str>,
+) -> String {
+  final_line(outcome, &plain_text(outcome, title, detail))
+}
+
 /// The text of a final line where there is no room for a detail line.
 fn plain_text(
   outcome: Outcome,

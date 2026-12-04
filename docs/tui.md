@@ -84,7 +84,7 @@ The rows are the mode, the sandbox (the kernel's lock), the network the session 
 
 ### Your messages
 
-What you send is set apart from everything chook prints: a blank line before it, the `›` mark in the accent colour, and a light tint behind the whole row, from margin to margin (a band a little lighter than the background on dark themes, a little darker on light ones; the colours come from the theme). This holds for messages typed while chook works, when they reach the model, and for the last question of a conversation you continue. Messages that wait for the model are listed above the box with the same mark. On a terminal with only 16 colours there is no tint, and with `NO_COLOR` the mark and the blank line set your messages apart.
+What you send is set apart from everything chook prints: a blank line before it, the `›` mark in the accent colour, and a light tint behind the whole row, from margin to margin (a band a little lighter than the background on dark themes, a little darker on light ones; the colours come from the theme). This holds for messages typed while chook works, when they reach the model, and for the questions of a conversation you continue. Messages that wait for the model are listed above the box with the same mark. On a terminal with only 16 colours there is no tint, and with `NO_COLOR` the mark and the blank line set your messages apart.
 
 ### The chat's own parts
 
@@ -164,6 +164,8 @@ In the Chat tab the input box keeps the keys: typing, editing, history and Tab c
 | `↓ new output` | the end of the conversation; it shows while output came below what you look at |
 
 In scroll mode: Up and Down (`k`, `j`) a line, PgUp and PgDn (`b`, Space) a page, Ctrl+U and Ctrl+D half a page, Home (`g`) the start, End (`G`) the end. `/` searches (ignoring case, as you type; Enter keeps the hits, Esc drops them); `n` goes to the hit before, `N` to the one after, and the corner says which hit of how many is shown. Esc, `q` or Enter go back to the end. Typing anything else also goes back and types into the box. While a list is open in the chat (`/model`, `/resume`), PgUp and PgDn are the list's.
+
+A continued conversation (`/resume`, `chook -c`, `chook --resume`) starts with its most recent part; the line above it (`↑ 1,612 earlier messages · scroll up to see them`) is where the earlier messages go. When you scroll up to within a screen of it, chook draws the next earlier part in its place, a few screens at a time, and what you look at stays where it is. Home brings everything that is left and goes to the start; `/` brings it too, so the search finds text from the whole conversation. The scrollback grows to hold the whole conversation (beyond its usual 10,000 lines).
 
 Drag over the conversation to select it; when you let go, chook copies it with OSC 52, the terminal's own way to set the clipboard, which also works over ssh and in tmux (with `set -g set-clipboard on`), and says `copied N characters`. A double click copies a word (a path, a name). Hold Shift while dragging for your terminal's own selection; it is there in all of the terminals named below.
 
@@ -421,6 +423,8 @@ Without a terminal (`chook -i` with redirected input), `/watch NAME` prints the 
 ## Long conversations
 
 When the conversation fills the model's context window, chook compacts it: a line spins while it does (`the context window is filling up: compacting the conversation`) and then says what came of it, for example `compacted the conversation: 812k tokens → 96k tokens`, with `214 messages summarized · 9 old outputs cut down · still searchable · the prompt cache starts over once` under it. When chook finds passages of the summarized part that fit a new question, a dim line says so under the question: `recalled 2 passages from earlier in this conversation (#12, #40)`.
+
+A conversation you continue shows the same line where it was compacted, and, before the first message the model still got word for word, the summary it got in place of the messages above (`── earlier part summarised · 2026-12-01 15:56 ──`, the summary, `── end of the summary ──`). The summarized messages themselves are still there above it, as they were.
 
 - `/compact [focus]` compacts now; the words after it tell the summary what to keep in mind. Ctrl+C stops it.
 - `/context` shows what fills the window: the system prompt, instructions, memory index, tools, summary, messages, tool results, attachments and recalled passages, each with its tokens and a bar, then how often the conversation was compacted and what its archive holds.

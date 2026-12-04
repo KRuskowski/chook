@@ -1251,6 +1251,21 @@ impl Engine {
     })
   }
 
+  /// Reads the current conversation with `f`, without copying it; during
+  /// a turn, as of its last step. A client that draws a continued
+  /// conversation takes what it needs from it this way.
+  pub fn read_conversation<R: Send + 'static>(
+    &self,
+    f: impl FnOnce(&Conversation) -> R + Send + 'static,
+  ) -> impl Future<Output = Result<R>> + Send + 'static {
+    use futures_util::future::Either;
+    if !self.occupied() {
+      return Either::Left(self.call_sync(move |st| f(&st.conv)));
+    }
+    let live = self.live();
+    Either::Right(async move { Ok(f(&live.conv)) })
+  }
+
   /// Compacts the conversation now (`/compact`): old outputs become
   /// stubs and the model summarizes all but the last questions, with
   /// `focus` in mind. Waits for a running turn.
