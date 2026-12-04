@@ -95,6 +95,15 @@ team board:
 - `#2 decision` we say *eggs*, never *ova* (docs, after asking me)
 """
 
+# The answer to a question about chook itself, after a look into chook's
+# documentation with the chook_help tool.
+HELP_QUERY = "add a folder to the project"
+HELP_ANSWER = """\
+For this session: `/add-dir ~/notes` (with `-r` to only read it). To \
+keep it, save a project: `chook project new coop ~/projects/coop ~/notes`, \
+then start with `chook -P coop`.
+"""
+
 # The helper's change to the README.
 README_OLD = "Counts the eggs of the coop.\n"
 README_NEW = """\
@@ -229,9 +238,19 @@ def helper_lead(tail):
     return THINK_TOOLS, "", [wait]
   return THINK_ANSWER, HATCHED_ANSWER, []
 
+def help_session(step):
+  """A question about chook: look it up with chook_help, then answer."""
+  if step == 0:
+    return THINK_TOOLS, "", [
+      call("chook_help", {"query": HELP_QUERY}, 1),
+    ]
+  return THINK_ANSWER, HELP_ANSWER, []
+
 def main_session(user, tail):
   """The next step of the main chat: (think seconds, text, tool calls)."""
   low = user.lower()
+  if "folder" in low:
+    return help_session(rounds(tail))
   if "helper" in low or "hatch" in low:
     return helper_lead(tail)
   if "fail" in low or "fix" in low:

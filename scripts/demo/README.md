@@ -8,7 +8,7 @@ The two animations in the README are recorded from scripts, so they can be made 
 scripts/demo/record.sh
 ```
 
-That builds chook (release), records every `*.tape` in this folder and writes the shrunk GIFs to `docs/assets/`. Recording takes about a minute (plus the build). The GIF runs for about 40 seconds and is about 1.6 MB. To record a single tape: `scripts/demo/record.sh scripts/demo/demo.tape`.
+That builds chook (release), records every `*.tape` in this folder and writes the shrunk GIFs to `docs/assets/`. Recording takes about a minute (plus the build). The GIF runs for about 40 seconds and is about 1.5 MB. To record a single tape: `scripts/demo/record.sh scripts/demo/demo.tape`.
 
 Needs [vhs](https://github.com/charmbracelet/vhs) (with `ttyd` and a Chromium it can find), `gifsicle`, `python3`, `git` and the Fira Code font. Linux only, since the demo shows the Landlock lock. vhs records with a headless Chromium: no window opens.
 
@@ -33,17 +33,17 @@ Needs [vhs](https://github.com/charmbracelet/vhs) (with `ttyd` and a Chromium it
 
 ### The story
 
-1. `chook` takes the whole window: the tab bar on top, the chick and a chicken fact, the side pane (helpers, tasks, memory, context and cost; `setup.sh` has it open from the start), the input box, the status line and the hint bar.
-2. `/` opens the menu of all commands, `mo` narrows it, Tab fills in `/model` and the menu lists the models with their context sizes; Esc.
-3. "the egg tests fail, fix them please": the model writes a task list of four steps, shown above the input box and in the side pane, and ticks it off; `python3 check.py` runs with its lines going by live (one test fails), the model reads `coop/eggs.py`, fixes the off-by-one (the diff is shown), runs the tests again. "and keep the answer short", typed meanwhile, is queued and reaches the model after its current step, which answers in one line.
-4. "hatch a helper to write the usage docs": the helper `docs` starts in its own copy, claims the README on the team board and asks the lead "eggs or ova?". Alt+2 opens the Agents tab with the helper and its question; Enter watches it: it reads the README, posts the decision on the board and writes the section. Esc goes back to the lead, which lists the board entries.
-5. Alt+4: the Workspaces tab, with the helper's copy, its size, age and changes. Esc.
+1. `chook` takes the whole window: the tab bar on top, the start header (version, provider, model, folder, and the rows `mode`, `sandbox`, `network`, `commands`, `helpers`), the side pane (helpers, tasks, memory, context and cost; `setup.sh` has it open from the start), the input box, the status line and the hint bar.
+2. "the egg tests fail, fix them please": the model writes a task list of four steps, shown above the input box and in the side pane, and ticks it off; `python3 check.py` runs with its lines going by live (one test fails), the model reads `coop/eggs.py`, fixes the off-by-one (the diff is shown), runs the tests again. "and keep the answer short", typed meanwhile, is queued and reaches the model after its current step, which answers in one line. Both messages stand out with the accent `›` and a tinted band.
+3. "hatch a helper to write the usage docs": the helper `docs` starts in its own copy. Its row under the status line shows its task and what it does right now: it claims the README on the team board and asks the lead "eggs or ova?" (`?`), the lead answers, it reads the README, posts the decision on the board and writes the section. Its row then sums up the result (`finished · 1 file changed · ...`), and the lead lists the board entries.
+4. "how do I add a folder to this project?": the model looks it up with `chook_help` and answers with `/add-dir` and `chook project new`. Meanwhile, ten seconds after it finished, the helper's row leaves the list under the box.
+5. Alt+2: the Agents tab still lists the finished helper with its changed file. Esc.
 
 ### Changing the story
 
-The answers live in `mock_server.py`. Which one comes next depends only on the request: the words of the last question pick the script (`hatch` or `helper`, `fail` or `fix`), and the number of tool rounds since that question picks the step. A message typed while chook works arrives as a user message with chook's mark in front (`STEERED_MARK`); it does not start a new script, it only changes the answer (`short`). The helper is recognised by its tools (`ask_orchestrator`, no `spawn_agent`). The texts of `edit_file` calls must match the files `setup.sh` writes, exactly.
+The answers live in `mock_server.py`. Which one comes next depends only on the request: the words of the last question pick the script (`folder`, `hatch` or `helper`, `fail` or `fix`), and the number of tool rounds since that question picks the step. A message typed while chook works arrives as a user message with chook's mark in front (`STEERED_MARK`); it does not start a new script, it only changes the answer (`short`). The helper is recognised by its tools (`ask_orchestrator`, no `spawn_agent`). The texts of `edit_file` calls must match the files `setup.sh` writes, exactly.
 
-Timing is in two places: the server's pauses before an answer (`THINK_*`) and the tape. chook takes the whole window, so vhs's `Wait+Screen` sees what is on show, and the tape waits for the screen (`4/4 pass.`, `hatched`, the helper's `Nothing open.`) wherever an answer ends; the `Sleep`s after that are how long a moment stays. The helper is slowed down on purpose (`THINK_HELPER`, `THINK_QUESTION`) so that it is still at work when the tape opens the Agents tab.
+Timing is in two places: the server's pauses before an answer (`THINK_*`) and the tape. chook takes the whole window, so vhs's `Wait+Screen` sees what is on show, and the tape waits for the screen (`4/4 pass.`, `#2 decision`, `then start with`) wherever an answer ends; the `Sleep`s after that are how long a moment stays. The helper is slowed down on purpose (`THINK_HELPER`, `THINK_QUESTION`) so that its row can be read while it works, and the tape waits long enough after the last answer for the finished helper's row to leave the list (ten seconds after it finished).
 
 vhs wants the key after Alt quoted: `Alt+"2"`. The side pane is opened by the config (`[tui] side = true`) rather than by Alt+S: lines printed before the pane opens are cut at its edge, not wrapped again.
 

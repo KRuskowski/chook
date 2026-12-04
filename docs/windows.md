@@ -24,10 +24,11 @@ Use Windows Terminal (the default on Windows 11) for the best rendering. Helper 
 
 ## The sandbox (AppContainer)
 
-On Linux the kernel (Landlock) locks chook into the project folder. On Windows an **AppContainer** does the same: a program in an AppContainer can open none of your files unless they have been opened to it explicitly. The startup line says so:
+On Linux the kernel (Landlock) locks chook into the project folder. On Windows an **AppContainer** does the same: a program in an AppContainer can open none of your files unless they have been opened to it explicitly. The header at the start of the chat says so (`/status` explains each row):
 
 ```
-agent mode · root C:\src\app · auto-edit · AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders) · network not limited to the provider: an AppContainer gets the whole network or none
+     sandbox   AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders)
+     network   not limited to the provider: an AppContainer gets the whole network or none
 ```
 
 Windows can only put a program into an AppContainer when it starts, so chook starts itself a second time: the chook you started stays outside, opens exactly the folders Landlock allows on Linux to the sandbox, starts the sandboxed chook, waits for it and takes everything back when it ends. You do not see the difference; the chat, Ctrl+C, Ctrl+G, `/login`, piped input and helpers all work as before.

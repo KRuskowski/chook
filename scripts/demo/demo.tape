@@ -34,31 +34,20 @@ Enter
 Wait+Screen@90s /(?m)^\$\s*$/
 Show
 
-# chook takes the window: the tab bar on top, the chick and a chicken
-# fact, the side pane, the input box, the status line and the hint bar.
+# chook takes the window: the tab bar on top, the start header (version,
+# provider, model, folder and a few aligned rows), the side pane, the
+# input box, the status line and the hint bar.
 Sleep 300ms
 Type "chook"
 Sleep 200ms
 Enter
 Wait+Screen@60s /Ask anything/
-Sleep 1.8s
-
-# The / menu: every command with a line on what it does, narrowed as
-# you type; Tab fills in /model and the menu lists the models.
-Type "/"
-Sleep 1.6s
-Type "mo"
-Sleep 1.4s
-Tab
-Sleep 2.2s
-Escape
-Sleep 300ms
-Ctrl+U
-Sleep 400ms
+Sleep 2.6s
 
 # A job of several steps: the task list ticks off while chook runs the
 # tests, reads, fixes and runs them again. What is typed meanwhile is
-# queued and reaches the model after its current step.
+# queued and reaches the model after its current step; both messages
+# stand out with the accent mark and a tinted band.
 Type "the egg tests fail, fix them please"
 Sleep 300ms
 Enter
@@ -67,30 +56,28 @@ Type "and keep the answer short"
 Sleep 300ms
 Enter
 Wait+Screen@30s /4\/4 pass\./
-Sleep 2.6s
+Sleep 2.4s
 
-# A helper hatches in its own copy of the project, claims the README on
-# the team board and asks the lead a question.
+# A helper hatches in its own copy of the project. Its row under the
+# status line says what it was asked to do and what it does right now:
+# it asks the lead a question, reads, writes, and finishes.
 Type "hatch a helper to write the usage docs"
 Sleep 300ms
 Enter
-Wait+Screen@30s /hatched/
-Sleep 1.2s
+Wait+Screen@30s /#2 decision/
+Sleep 1.6s
 
-# The Agents tab lists it with what it does; Enter watches it work.
+# chook answers a question about itself from its own documentation
+# (the chook_help tool). Meanwhile the finished helper's row leaves the
+# list under the box after ten seconds.
+Type "how do I add a folder to this project?"
+Sleep 300ms
+Enter
+Wait+Screen@30s /then start with/
+Sleep 7s
+
+# The Agents tab still lists the finished helper with its changes.
 Alt+"2"
 Sleep 2.6s
-Enter
-Wait+Screen@30s /Nothing open\./
-Sleep 2s
-
-# Back to the lead, which reports what the helper did.
 Escape
-Wait+Screen@30s /#2 decision/
-Sleep 2.4s
-
-# The Workspaces tab: the helper's copy, its size and its changes.
-Alt+"4"
-Sleep 3.2s
-Escape
-Sleep 1.5s
+Sleep 1s

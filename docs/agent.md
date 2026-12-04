@@ -233,12 +233,17 @@ What checkpoints do not cover:
 
 1. **Path confinement.** Every path is resolved (links followed) and must lie inside the folder, or an extra folder from `[sandbox]`. Files that look like secrets are refused unless you pass `--allow-secrets`; `.git` is never changed; chook's own config, keys and data folder are out of reach even inside the folder.
 2. **Modes and rules** decide what runs, what asks and what is refused, as above.
-3. **The kernel sandbox** locks the whole process into the folder, chook's data folder and the extra folders and forbids starting programs (commands run in a sandbox of their own, see [commands.md](commands.md#the-sandbox)): Landlock on Linux, which with `network = "provider"` also limits TCP connections to the provider's port, and an AppContainer with a job object on Windows. The startup line says how much of it holds:
+3. **The kernel sandbox** locks the whole process into the folder, chook's data folder and the extra folders and forbids starting programs (commands run in a sandbox of their own, see [commands.md](commands.md#the-sandbox)): Landlock on Linux, which with `network = "provider"` also limits TCP connections to the provider's port, and an AppContainer with a job object on Windows. The header at the start of the chat says how much of it holds (`/status` explains each row):
 
    ```
-   agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · network: TCP only to ports 443, 53 · commands: Landlock ABI 7, no network
-   agent mode · root C:\src\app · auto-edit · AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders) · network not limited to the provider: an AppContainer gets the whole network or none · commands: AppContainer chook.run.4321.5d0e1f22, no network
+    (•> chook 0.2.10  work · gemini-2.5-flash · ~/src/app
+        mode      auto-edit · edits without asking
+        sandbox   Landlock fully enforced (ABI 7)
+        network   TCP only to ports 443, 53
+        commands  Landlock ABI 7, no network
    ```
+
+   On Windows the same rows read `sandbox   AppContainer fully enforced (profile chook.session.4321.9f3a0c12, 2 folders)`, `network   not limited to the provider: an AppContainer gets the whole network or none` and `commands  AppContainer chook.run.4321.5d0e1f22, no network`. Helpers' logs and `chook serve` print the same as one line (`agent mode · root ~/src/app · auto-edit · Landlock fully enforced (ABI 7) · ...`).
 
 4. **The audit log** records every call with its outcome and the rule (or mode) that decided it; for a command also the command line, its folder, the exit code and how long it ran.
 

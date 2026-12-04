@@ -144,7 +144,7 @@ The memory's project knowledge belongs to the project: a saved project keeps one
 
 ## The terminal and the desktop app
 
-- The startup line lists the folders: `agent mode · project shop · folders: api (rw) · web (rw) · notes (ro) · auto-edit · Landlock fully enforced ...`.
+- The header at the start of the chat names the project and its folders: `project: shop · folders: api (rw) · web (rw) · notes (ro)`.
 - The status line shows the project (`▣ shop`), or `3 folders` for folders added ad hoc.
 - The desktop app offers the saved projects on its start page next to the recent folders, and makes a new one from several folders: type a path (Tab completes it), add it to the new project, repeat, give the project a name, and create it; "Open without saving" opens the folders for this session only. In a session, the button with the folders in the header opens a list of them with their access and path, where folders are added (optionally read-only) and removed. In a saved project these changes are saved to the project. Either way the app restarts its chook and goes on with the conversation.
 
