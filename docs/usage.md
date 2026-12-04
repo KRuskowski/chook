@@ -336,7 +336,7 @@ chook 0.2.2 (abc1234, 2026-11-30)
 | `CHOOK_CONFIG` | use this config file instead of the default location (its folder also holds your `CHOOK.md`) |
 | `CHOOK_DATA_DIR` | use this folder for saved conversations, the audit log and the memory |
 | `CHOOK_SEED` | a number: the silly words and chicken facts come out the same way every run (for demos) |
-| `CHOOK_TRACE` | a file path: chook writes a timing trace of the input box there (for reporting a slow or laggy terminal) |
+| `CHOOK_TRACE` | a file path: chook writes a timing trace there, one line per event with the time and the process id: in the terminal how the input box reacts (for reporting a slow or laggy terminal); in `chook serve` (the desktop app's engine), its helper supervisor and its helpers every message they exchange (for reporting a request or a helper that never gets an answer) |
 | `CHOOK_NO_UPDATE_CHECK` | `1`: chook does not look for a newer release and installs none at the start (see [docs/updates.md](updates.md)) |
 | `CHOOK_NO_MODEL_DOWNLOAD` | `1`: a chat does not download the local model for meaning search by itself; `chook memory fetch-model` still does (see [docs/memory.md](memory.md)). Also the case when `CI` is set |
 | `CHOOK_UPDATE_FEED` | a URL: releases come from there instead of GitHub (a mirror, a test server); they must be signed with chook's release key all the same |

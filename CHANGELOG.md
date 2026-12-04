@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A trace for hangs between the engine and its helpers.** With `CHOOK_TRACE` set to a file name, `chook serve` (the engine behind the desktop app), the program that runs the helpers and the helpers themselves now write every message they exchange into that file, each line with the time and the process it came from. If a request or a helper ever stops getting an answer, the file shows where the message got stuck. Without `CHOOK_TRACE` nothing changes.
+
 ## 0.2.11 — 2026-12-04
 
 A continued conversation shows what was said before again, and adding a folder that is already part of the session no longer fails.

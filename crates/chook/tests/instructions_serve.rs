@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "common/diag.rs"]
+mod diag;
+
 /// How long a step may take, and chook may stay silent meanwhile. A turn
 /// or a helper starts slowly on a busy machine or a slow disk (helpers
 /// create their memory layers first), so this only stops a test that
@@ -119,9 +122,12 @@ struct Server {
   /// reads: an event the request caused may come before its response.
   backlog: std::cell::RefCell<std::collections::VecDeque<Value>>,
   next_id: i64,
+  /// What chook said, for the report when it stops answering.
+  watch: diag::Watch,
 }
 
 impl Server {
+  #[track_caller]
   fn start(home: &Path, project: &Path, url: &str, extra: &[&str]) -> Server {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
     cmd
@@ -132,8 +138,8 @@ impl Server {
       .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .stderr(Stdio::null());
+      .stdout(Stdio::piped());
+    let watch = diag::Watch::attach(&mut cmd, home);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);
@@ -149,6 +155,7 @@ impl Server {
       .env("CHOOK_CONFIG", home.join("config.toml"))
       .env("CHOOK_API_KEY", "sk-test");
     let mut child = cmd.spawn().expect("start chook serve");
+    watch.follow_stderr(child.stderr.take());
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = channel();
     thread::spawn(move || {
@@ -167,6 +174,7 @@ impl Server {
       lines: rx,
       backlog: Default::default(),
       next_id: 1,
+      watch,
     };
     let init = server.call(
       "initialize",
@@ -188,19 +196,26 @@ impl Server {
     id
   }
 
+  #[track_caller]
   fn next(&self) -> Value {
     if let Some(v) = self.backlog.borrow_mut().pop_front() {
       return v;
     }
     match self.lines.recv_timeout(LIMIT) {
-      Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
-      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+      Ok(v) => {
+        self.watch.saw(&v);
+        v
+      }
+      Err(RecvTimeoutError::Timeout) => panic!("{}", self.watch.silent(LIMIT)),
+      Err(RecvTimeoutError::Disconnected) => {
+        panic!("{}", self.watch.report("chook serve stopped"))
+      }
     }
   }
 
   /// Sends a request and reads until its response; events on the way go
   /// to `events`.
+  #[track_caller]
   fn call(
     &mut self,
     method: &str,
@@ -223,6 +238,7 @@ impl Server {
 
   /// Sends a request and reads until its response, expecting a result.
   /// What comes on the way is read again by the next reads.
+  #[track_caller]
   fn ok(&mut self, method: &str, params: Value) -> Value {
     let mut passed: Vec<Value> = self.backlog.get_mut().drain(..).collect();
     let id = self.send(method, params);
@@ -242,6 +258,7 @@ impl Server {
 
   /// Reads events until the turn is over; approvals are answered with
   /// `answer`, which returns the `approval/answer` params.
+  #[track_caller]
   fn finish_turn(&mut self, answer: &mut dyn FnMut(&Value) -> Value) {
     let deadline = Instant::now() + LIMIT;
     loop {
@@ -419,6 +436,7 @@ fn system(req: &Value) -> String {
 
 /// Sends `text` as a turn and returns the system prompt the provider got
 /// for it.
+#[track_caller]
 fn turn(server: &mut Server, seen: &Mutex<Vec<Value>>, text: &str) -> String {
   let before = seen.lock().unwrap().len();
   server.ok("turn/send", json!({"text": text}));

@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "common/diag.rs"]
+mod diag;
+
 /// How long a step may take, and chook may stay silent meanwhile. A turn
 /// or a helper starts slowly on a busy machine or a slow disk (helpers
 /// create their memory layers first), so this only stops a test that
@@ -116,8 +119,8 @@ struct Server {
   /// What [`Server::ok`] read on the way to its response, for the next
   /// reads: an event the request caused may come before its response.
   backlog: std::cell::RefCell<std::collections::VecDeque<Value>>,
-  /// What chook wrote to stderr, for the message when it stops.
-  stderr: Arc<Mutex<String>>,
+  /// What chook said (its stderr too), for the message when it stops.
+  watch: diag::Watch,
   next_id: i64,
 }
 
@@ -127,6 +130,7 @@ impl Server {
   }
 
   /// [`Server::start`] with more environment variables.
+  #[track_caller]
   fn start_env(
     home: &Path,
     project: &Path,
@@ -143,8 +147,8 @@ impl Server {
       .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .stderr(Stdio::piped());
+      .stdout(Stdio::piped());
+    let watch = diag::Watch::attach(&mut cmd, home);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);
@@ -189,19 +193,7 @@ impl Server {
     }
     let mut child = cmd.spawn().expect("start chook serve");
     let stdout = child.stdout.take().unwrap();
-    let stderr = Arc::new(Mutex::new(String::new()));
-    let mut err = child.stderr.take().unwrap();
-    let into = Arc::clone(&stderr);
-    thread::spawn(move || {
-      let mut buf = [0u8; 4096];
-      while let Ok(n) = err.read(&mut buf) {
-        if n == 0 {
-          break;
-        }
-        let text = String::from_utf8_lossy(&buf[..n]).to_string();
-        into.lock().unwrap().push_str(&text);
-      }
-    });
+    watch.follow_stderr(child.stderr.take());
     let (tx, rx) = channel();
     thread::spawn(move || {
       for line in BufReader::new(stdout).lines() {
@@ -218,7 +210,7 @@ impl Server {
       child,
       lines: rx,
       backlog: Default::default(),
-      stderr,
+      watch,
       next_id: 1,
     };
     let init = server.call(
@@ -241,13 +233,17 @@ impl Server {
     id
   }
 
+  #[track_caller]
   fn next(&mut self) -> Value {
     if let Some(v) = self.backlog.borrow_mut().pop_front() {
       return v;
     }
     match self.lines.recv_timeout(LIMIT) {
-      Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
+      Ok(v) => {
+        self.watch.saw(&v);
+        v
+      }
+      Err(RecvTimeoutError::Timeout) => panic!("{}", self.watch.silent(LIMIT)),
       Err(RecvTimeoutError::Disconnected) => {
         // How it ended and what it said, so that a failure elsewhere (CI)
         // explains itself.
@@ -261,14 +257,15 @@ impl Server {
         };
         // Its last lines may still be on their way to the reader.
         thread::sleep(Duration::from_millis(200));
-        let stderr = self.stderr.lock().unwrap().clone();
-        panic!("chook serve stopped ({status}); its stderr:\n{stderr}")
+        let stopped = format!("chook serve stopped ({status})");
+        panic!("{}", self.watch.report(&stopped))
       }
     }
   }
 
   /// Sends a request and reads until its response; events on the way go
   /// to `events`.
+  #[track_caller]
   fn call(
     &mut self,
     method: &str,
@@ -291,6 +288,7 @@ impl Server {
 
   /// Sends a request and reads until its response, expecting a result.
   /// What comes on the way is read again by the next reads.
+  #[track_caller]
   fn ok(&mut self, method: &str, params: Value) -> Value {
     let mut passed: Vec<Value> = self.backlog.get_mut().drain(..).collect();
     let id = self.send(method, params);
@@ -721,6 +719,7 @@ fn network_turn(
 /// [`network_turn`] with these flags, and the project's
 /// `.chook/config.toml` when given.
 #[cfg(target_os = "linux")]
+#[track_caller]
 fn network_turn_with(
   home: &Path,
   decision: &str,
@@ -1036,6 +1035,7 @@ fn without_anyone_to_ask_the_network_stays_off() {
 /// `path` by its abbreviated Windows name (an "8.3" name such as
 /// `RUNNER~1`); None where the volume gives none.
 #[cfg(windows)]
+#[track_caller]
 fn short_name(path: &Path) -> Option<std::path::PathBuf> {
   use std::os::windows::process::CommandExt;
   let out = Command::new("cmd")
@@ -1126,6 +1126,7 @@ fn remote_router(
 /// One question; network questions are answered with no. Returns the
 /// events and the questions.
 #[cfg(target_os = "linux")]
+#[track_caller]
 fn ask_once(server: &mut Server, text: &str) -> (Vec<Value>, Vec<Value>) {
   server.ok("turn/send", json!({ "text": text }));
   let mut events = Vec::new();

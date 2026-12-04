@@ -913,6 +913,9 @@ impl Link {
     ))?;
     writeln!(stdin, "{line}")?;
     stdin.flush()?;
+    crate::trace::event(|| {
+      format!("supervisor to helper: {}", crate::trace::clip(&line, 160))
+    });
     Ok(())
   }
 
@@ -972,6 +975,9 @@ fn follow(
   let mut wrote = false;
   for line in BufReader::new(stdout).lines() {
     let Ok(line) = line else { break };
+    crate::trace::event(|| {
+      format!("supervisor from helper: {}", crate::trace::clip(&line, 160))
+    });
     let Ok(msg) = serde_json::from_str::<p::Message>(&line) else {
       continue;
     };
@@ -1086,6 +1092,7 @@ const SIZE_BUDGET: Duration = Duration::from_millis(150);
 
 /// `chook __supervisor`: serves requests on stdin until it closes.
 pub fn main() -> ExitCode {
+  crate::trace::init();
   let stdin = std::io::stdin();
   let mut input = stdin.lock();
   let out: Out = Arc::new(Mutex::new(std::io::stdout()));
@@ -1130,6 +1137,9 @@ pub fn main() -> ExitCode {
     if line.trim().is_empty() {
       continue;
     }
+    crate::trace::event(|| {
+      format!("supervisor in: {}", crate::trace::clip(&line, 200))
+    });
     let reply = match serde_json::from_str::<Request>(&line) {
       Ok(Request::Shutdown) => {
         sup.shutdown();
@@ -1151,7 +1161,11 @@ fn send(out: &Out, reply: &Reply) -> std::io::Result<()> {
   let text = serde_json::to_string(reply).map_err(std::io::Error::other)?;
   let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
   writeln!(out, "{text}")?;
-  out.flush()
+  out.flush()?;
+  crate::trace::event(|| {
+    format!("supervisor out: {}", crate::trace::clip(&text, 200))
+  });
+  Ok(())
 }
 
 fn error(e: anyhow::Error) -> Reply {
@@ -3213,12 +3227,19 @@ impl Client {
             && let Ok(Reply::HelperEvent { workspace, event }) =
               serde_json::from_str::<Reply>(&line)
           {
+            crate::trace::event(|| {
+              format!("client event: {}", crate::trace::clip(&line, 200))
+            });
             let sink = sink.lock().unwrap().clone();
             if let Some(sink) = sink {
               sink(workspace, *event);
             }
+            crate::trace::event(|| "client event passed on".to_string());
             continue;
           }
+          crate::trace::event(|| {
+            format!("client reply: {}", crate::trace::clip(&line, 200))
+          });
           if tx.send(line).is_err() {
             break;
           }
@@ -3230,6 +3251,9 @@ impl Client {
   }
 
   fn exchange(&mut self, line: &str) -> Result<Reply> {
+    crate::trace::event(|| {
+      format!("client call: {}", crate::trace::clip(line, 200))
+    });
     let stdin = self
       .stdin
       .as_mut()

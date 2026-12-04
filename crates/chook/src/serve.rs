@@ -331,7 +331,10 @@ impl Events {
     // Under the lock, so that the held ones go first.
     let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
     match held.as_mut() {
-      Some(waiting) => waiting.push(text),
+      Some(waiting) => {
+        chook_core::trace::event(|| "serve event held".to_string());
+        waiting.push(text)
+      }
       None => {
         let _ = self.out.send(text);
       }
@@ -358,6 +361,9 @@ fn writer(mut rx: mpsc::UnboundedReceiver<Out>) -> std::thread::JoinHandle<()> {
           if writeln!(lock, "{text}").and_then(|_| lock.flush()).is_err() {
             return;
           }
+          chook_core::trace::event(|| {
+            format!("serve out: {}", chook_core::trace::clip(&text, 240))
+          });
         }
         Out::Close => return,
       }
@@ -520,6 +526,9 @@ async fn serve(
     if text.trim().is_empty() {
       continue;
     }
+    chook_core::trace::event(|| {
+      format!("serve in: {}", chook_core::trace::clip(&text, 240))
+    });
     let request = match serde_json::from_str::<Message>(&text) {
       Ok(Message::Request(r)) => r,
       // Notifications and responses from the client mean nothing yet.
@@ -553,6 +562,9 @@ async fn serve(
       let _ = out_tx.send(line(&Notification::event(&event)));
     }
     let reply = dispatch(&engine, &request.method, request.params);
+    chook_core::trace::event(|| {
+      format!("serve dispatched: {} {id:?}", request.method)
+    });
     let out_tx = out_tx.clone();
     tokio::spawn(async move {
       let response = match reply.await {

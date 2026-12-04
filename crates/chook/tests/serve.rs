@@ -4,6 +4,8 @@
 //! message, receive streamed deltas, answer the approval request for a
 //! file write, and get `turn_finished` with the token counts.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -15,11 +17,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "common/diag.rs"]
+mod diag;
+
 /// How long a step may take, and chook may stay silent meanwhile. A turn
 /// or a helper starts slowly on a busy machine or a slow disk (helpers
 /// create their memory layers first), so this only stops a test that
-/// hangs; chook ending fails at once.
-const LIMIT: Duration = Duration::from_secs(600);
+/// hangs; chook ending fails at once. See [`diag::limit`].
+static LIMIT: std::sync::LazyLock<Duration> =
+  std::sync::LazyLock::new(|| diag::limit(Duration::from_secs(600)));
 
 /// The bodies of the chat requests the mock got.
 type Seen = Arc<Mutex<Vec<Value>>>;
@@ -188,6 +194,13 @@ struct Server {
   stdin: Option<ChildStdin>,
   lines: Receiver<Value>,
   next_id: i64,
+  /// What it said, for the report when it stops answering.
+  watch: diag::Watch,
+  /// The events [`Server::response`] read on the way to a response, for
+  /// [`wait_event`]: a response comes in any order with the events, so
+  /// what it caused may come before it (a helper reads its file before
+  /// the answer to `helpers/approve` is out).
+  passed: RefCell<VecDeque<Value>>,
 }
 
 impl Server {
@@ -214,8 +227,8 @@ impl Server {
       .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .stderr(Stdio::piped());
+      .stdout(Stdio::piped());
+    let watch = diag::Watch::attach(&mut cmd, home);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);
@@ -234,6 +247,7 @@ impl Server {
     #[cfg(windows)]
     cmd.env("CHOOK_DATA_DIR", home.join("appdata").join("chook"));
     let mut child = cmd.spawn().expect("start chook serve");
+    watch.follow_stderr(child.stderr.take());
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = channel();
     thread::spawn(move || {
@@ -251,6 +265,8 @@ impl Server {
       child,
       lines: rx,
       next_id: 1,
+      watch,
+      passed: RefCell::default(),
     }
   }
 
@@ -266,26 +282,49 @@ impl Server {
     id
   }
 
+  #[track_caller]
   fn next(&self) -> Value {
-    match self.lines.recv_timeout(LIMIT) {
-      Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
-      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+    match self.lines.recv_timeout(*LIMIT) {
+      Ok(v) => {
+        self.watch.saw(&v);
+        v
+      }
+      Err(RecvTimeoutError::Timeout) => {
+        panic!("{}", self.watch.silent(*LIMIT))
+      }
+      Err(RecvTimeoutError::Disconnected) => {
+        panic!("{}", self.watch.report("chook serve stopped"))
+      }
     }
   }
 
-  /// Reads until the response to `id`; the events on the way are kept.
+  /// Names the step the next reads are for, for the report when chook
+  /// stops answering.
+  fn step(&self, what: impl Into<String>) {
+    self.watch.step(what);
+  }
+
+  /// Reads until the response to `id`; the events on the way are kept,
+  /// in `events` and for the next [`wait_event`].
+  #[track_caller]
   fn response(&self, id: i64, events: &mut Vec<Value>) -> Value {
-    let deadline = Instant::now() + LIMIT;
+    self.step(format!("the response to request {id}"));
+    let deadline = Instant::now() + *LIMIT;
     loop {
-      assert!(Instant::now() < deadline, "no response to {id}");
+      assert!(
+        Instant::now() < deadline,
+        "{}",
+        self.watch.report(&format!("no response to {id}"))
+      );
       let msg = self.next();
       assert_eq!(msg["jsonrpc"], "2.0", "{msg}");
       if msg["id"] == id {
+        self.watch.step_done();
         return msg;
       }
       if msg["method"] == "event" {
         events.push(msg["params"].clone());
+        self.passed.borrow_mut().push_back(msg["params"].clone());
       }
     }
   }
@@ -361,7 +400,7 @@ fn a_whole_turn_over_json_rpc() {
 
   // Events until the turn is over; the approval is answered on the way.
   let mut answered = false;
-  let deadline = Instant::now() + LIMIT;
+  let deadline = Instant::now() + *LIMIT;
   let summary = loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();
@@ -516,7 +555,7 @@ fn a_whole_turn_over_json_rpc() {
   assert_eq!(server.response(bad, &mut events)["error"]["code"], -32601);
   let bye = server.send("shutdown", json!({}));
   assert_eq!(server.response(bye, &mut events)["result"], json!({}));
-  let deadline = Instant::now() + LIMIT;
+  let deadline = Instant::now() + *LIMIT;
   let status = loop {
     if let Some(s) = server.child.try_wait().unwrap() {
       break s;
@@ -525,14 +564,7 @@ fn a_whole_turn_over_json_rpc() {
     thread::sleep(Duration::from_millis(50));
   };
   assert!(status.success());
-  let mut log = String::new();
-  server
-    .child
-    .stderr
-    .take()
-    .unwrap()
-    .read_to_string(&mut log)
-    .unwrap();
+  let log = server.watch.stderr();
   // The log starts with the agent status line, like a helper's.
   assert!(log.starts_with("agent mode · root "), "{log}");
   let _ = std::fs::remove_dir_all(&dir);
@@ -551,7 +583,7 @@ fn a_declined_write_is_not_applied_and_the_reason_reaches_the_model() {
   let init = server.response(init, &mut events);
   assert_eq!(init["result"]["fact"], Value::Null, "{init}");
   server.send("turn/send", json!({"text": "write the notes"}));
-  let deadline = Instant::now() + LIMIT;
+  let deadline = Instant::now() + *LIMIT;
   loop {
     assert!(Instant::now() < deadline);
     let msg = server.next();
@@ -594,15 +626,28 @@ fn a_declined_write_is_not_applied_and_the_reason_reaches_the_model() {
 }
 
 /// Reads messages until `pred` holds for an event; returns that event.
+/// The events a response was read past (already in `events`) come first.
+#[track_caller]
 fn wait_event(
   server: &Server,
   events: &mut Vec<Value>,
   what: &str,
   pred: impl Fn(&Value) -> bool,
 ) -> Value {
-  let deadline = Instant::now() + LIMIT;
+  server.step(what);
+  while let Some(event) = server.passed.borrow_mut().pop_front() {
+    if pred(&event) {
+      server.watch.step_done();
+      return event;
+    }
+  }
+  let deadline = Instant::now() + *LIMIT;
   loop {
-    assert!(Instant::now() < deadline, "no {what} in {events:#?}");
+    assert!(
+      Instant::now() < deadline,
+      "{}",
+      server.watch.report(&format!("no {what} in {events:#?}"))
+    );
     let msg = server.next();
     if msg["method"] != "event" {
       continue;
@@ -610,6 +655,7 @@ fn wait_event(
     let event = msg["params"].clone();
     events.push(event.clone());
     if pred(&event) {
+      server.watch.step_done();
       return event;
     }
   }
@@ -885,8 +931,9 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 /// Runs one turn to its end, answering nothing (yolo).
+#[track_caller]
 fn finish_turn(server: &Server, events: &mut Vec<Value>) -> Value {
-  let deadline = Instant::now() + LIMIT;
+  let deadline = Instant::now() + *LIMIT;
   loop {
     assert!(Instant::now() < deadline, "the turn never finished");
     let msg = server.next();
@@ -1127,6 +1174,7 @@ fn chrono_like_now() -> String {
 
 /// Initializes with `params`, then asks for the status; the events seen
 /// until its answer, and the initialize result.
+#[track_caller]
 fn start_and_settle(server: &mut Server, params: Value) -> (Value, Vec<Value>) {
   let mut events = Vec::new();
   let init = server.send("initialize", params);

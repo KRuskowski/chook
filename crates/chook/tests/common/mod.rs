@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+pub mod diag;
+
 /// How long a step may take, and chook may stay silent meanwhile. A turn
 /// or a helper starts slowly on a busy machine or a slow disk (helpers
 /// create their memory layers first), so this only stops a test that
@@ -140,6 +142,8 @@ pub struct Server {
   next_id: i64,
   /// How long the `initialize` request took to be answered.
   pub init_took: Duration,
+  /// What chook said, for the report when it stops answering.
+  watch: diag::Watch,
 }
 
 impl Server {
@@ -181,6 +185,7 @@ impl Server {
 
   /// `chook serve --stdio ARGS` (no `--url`: the providers of the
   /// config), also returning the initialize result.
+  #[track_caller]
   pub fn launch_args(
     home: &Path,
     project: &Path,
@@ -197,8 +202,8 @@ impl Server {
       .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
       .current_dir(project)
       .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .stderr(Stdio::null());
+      .stdout(Stdio::piped());
+    let watch = diag::Watch::attach(&mut cmd, home);
     for var in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
       if let Some(v) = std::env::var_os(var) {
         cmd.env(var, v);
@@ -217,6 +222,7 @@ impl Server {
       cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("start chook serve");
+    watch.follow_stderr(child.stderr.take());
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = channel();
     thread::spawn(move || {
@@ -236,6 +242,7 @@ impl Server {
       backlog: RefCell::default(),
       next_id: 1,
       init_took: Duration::ZERO,
+      watch,
     };
     let mut params = json!({"protocol_version": 1,
                             "client_name": "commands test"});
@@ -260,6 +267,7 @@ impl Server {
     id
   }
 
+  #[track_caller]
   pub fn next(&self) -> Value {
     if let Some(v) = self.backlog.borrow_mut().pop_front() {
       return v;
@@ -268,28 +276,41 @@ impl Server {
   }
 
   /// The next message from chook, past the backlog.
+  #[track_caller]
   fn receive(&self) -> Value {
     match self.lines.recv_timeout(LIMIT) {
-      Ok(v) => v,
-      Err(RecvTimeoutError::Timeout) => panic!("no message for {LIMIT:?}"),
-      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+      Ok(v) => {
+        self.watch.saw(&v);
+        v
+      }
+      Err(RecvTimeoutError::Timeout) => panic!("{}", self.watch.silent(LIMIT)),
+      Err(RecvTimeoutError::Disconnected) => {
+        panic!("{}", self.watch.report("chook serve stopped"))
+      }
     }
   }
 
   /// The next message, if one comes within `wait`.
+  #[track_caller]
   pub fn next_within(&self, wait: Duration) -> Option<Value> {
     if let Some(v) = self.backlog.borrow_mut().pop_front() {
       return Some(v);
     }
     match self.lines.recv_timeout(wait) {
-      Ok(v) => Some(v),
+      Ok(v) => {
+        self.watch.saw(&v);
+        Some(v)
+      }
       Err(RecvTimeoutError::Timeout) => None,
-      Err(RecvTimeoutError::Disconnected) => panic!("chook serve stopped"),
+      Err(RecvTimeoutError::Disconnected) => {
+        panic!("{}", self.watch.report("chook serve stopped"))
+      }
     }
   }
 
   /// Sends a request and reads until its response; events on the way go
   /// to `events`.
+  #[track_caller]
   pub fn call(
     &mut self,
     method: &str,
@@ -312,6 +333,7 @@ impl Server {
 
   /// Sends a request and reads until its response, expecting a result.
   /// What comes on the way is read again by the next reads.
+  #[track_caller]
   pub fn ok(&mut self, method: &str, params: Value) -> Value {
     let id = self.send(method, params);
     let deadline = Instant::now() + LIMIT;
@@ -497,6 +519,7 @@ pub fn fits(name: &str, v: &Value) {
 impl Server {
   /// Sends `turn/send` with `params` and reads until its `turn_finished`:
   /// the events of the turn.
+  #[track_caller]
   pub fn turn(&mut self, params: Value) -> Vec<Value> {
     let mut events = Vec::new();
     let reply = self.call("turn/send", params, &mut events);
@@ -505,6 +528,7 @@ impl Server {
   }
 
   /// Reads events until the turn ends; `events` came already.
+  #[track_caller]
   pub fn finish(&mut self, mut events: Vec<Value>) -> Vec<Value> {
     if events.iter().any(|e| e["type"] == "turn_finished") {
       return events;
