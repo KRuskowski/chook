@@ -1251,6 +1251,59 @@ fn providers_stay_and_are_changed_tried_and_removed_in_the_settings() {
   let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A provider named with capital letters, against the real `chook
+/// config`: added with its key (kept in a file of its own, apart from
+/// one named the same in lowercase), its model changed, removed with
+/// its key.
+#[test]
+fn a_provider_named_with_capitals_is_added_changed_and_removed() {
+  use chook_gui::app::{SET_NAME_ID, SET_URL_ID};
+  let chook = chook_bin();
+  let server = models_server();
+  let dir = scratch("capitals");
+  let home = dir.join("home");
+  std::fs::create_dir_all(&home).unwrap();
+  let config = home.join("config.toml");
+  std::fs::write(&config, "# Mine.\n").unwrap();
+  let (mut app, mut jobs) = settings_app(&chook, &home);
+  let mut clip = MemoryClipboard::new();
+  click_on(&mut app, "cfg-add", &mut clip);
+  click_on(&mut app, "cfg-add-own", &mut clip);
+  type_into(&mut app, SET_NAME_ID, "OpenAI-Test", &mut clip);
+  type_into(&mut app, SET_URL_ID, &format!("{server}/v1"), &mut clip);
+  click_on(&mut app, "cfg-key", &mut clip);
+  for c in GOOD_KEY.chars() {
+    app.input(&InputEvent::typed(c), &mut clip);
+  }
+  type_into(&mut app, "settings-login-model", "model-01", &mut clip);
+  click_on(&mut app, "cfg-login-go", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let text = shown(&app);
+  assert!(text.contains("Added OpenAI-Test — 12 models"), "{text}");
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("[providers.OpenAI-Test]"), "{file}");
+  let keys = home.join("keys");
+  let kept = std::fs::read_to_string(keys.join("+open+a+i-+test"));
+  assert_eq!(kept.unwrap().trim(), GOOD_KEY);
+  assert!(text.contains("key in a private file"), "{text}");
+  click_on(&mut app, "cfg-added-done", &mut clip);
+  // Its model changed from its row.
+  click_on(&mut app, "cfg-edit:OpenAI-Test", &mut clip);
+  click_on(&mut app, "cfg-edit-model:model-00", &mut clip);
+  click_on(&mut app, "cfg-edit-save", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(file.contains("model = \"model-00\""), "{file}");
+  // Removed, with its key.
+  click_on(&mut app, "cfg-remove:OpenAI-Test", &mut clip);
+  click_on(&mut app, "cfg-remove-yes:OpenAI-Test", &mut clip);
+  settle_jobs(&mut app, &mut jobs);
+  let file = std::fs::read_to_string(&config).unwrap();
+  assert!(!file.contains("OpenAI-Test"), "{file}");
+  assert!(!keys.join("+open+a+i-+test").exists());
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What chook 0.2.7 and earlier did when the default provider had no
 /// model: one line on stderr, exit code 1, before `initialize`.
 fn chook_of_0_2_7() -> Command {

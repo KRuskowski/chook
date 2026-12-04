@@ -6,7 +6,9 @@
 //! `chook` with the provider's name as the account. Otherwise they go into
 //! a file of their own, `<config folder>/keys/<provider>`, readable only by
 //! the user (folder 0700, file 0600 on Unix; on Windows the user profile's
-//! permissions apply).
+//! permissions apply). A name with capital letters is marked up for both
+//! (`Work` → `+work`, see [`account`]), since case does not count in every
+//! one of these places.
 //!
 //! On Linux, chook only uses a Secret Service that is already running. It
 //! asks the session bus whether `org.freedesktop.secrets` has an owner
@@ -36,7 +38,7 @@ pub const SERVICE: &str = "chook";
 /// The D-Bus name a running Secret Service owns.
 pub const SECRETS_NAME: &str = "org.freedesktop.secrets";
 /// Longest provider name that can hold a stored key.
-pub const NAME_MAX: usize = 40;
+pub const NAME_MAX: usize = chook_protocol::provider_name::MAX;
 
 /// The `key_store` setting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -153,37 +155,32 @@ pub fn secret_service_running(bus: &dyn SessionBus) -> bool {
 }
 
 /// Checks a provider name used for a stored key (and for a new provider):
-/// lowercase letters, digits, `-` and `_`, starting with a letter or a
-/// digit, at most [`NAME_MAX`] characters. Such a name is a plain TOML
-/// key and a safe file name on every system.
+/// letters, digits, `-` and `_`, starting with a letter or a digit, at
+/// most [`NAME_MAX`] characters (see [`chook_protocol::provider_name`],
+/// the rule the desktop app checks too). Such a name is a plain TOML key;
+/// [`account`] makes it a safe file name on every system.
 pub fn check_name(name: &str) -> Result<(), String> {
-  if name.is_empty() {
-    return Err("the name is empty".into());
+  chook_protocol::provider_name::check(name)
+}
+
+/// The account under which the key of provider `name` is kept: in the
+/// credential store and as the name of its key file. A name in lowercase
+/// is its own account, as before names could have capital letters; in
+/// another one each capital letter becomes `+` and the letter in
+/// lowercase (`OpenAI-Test` → `+open+a+i-+test`). So no two names share a
+/// key where case does not count: file names on Windows and macOS, the
+/// Windows Credential Manager. `+` is in no name.
+pub fn account(name: &str) -> String {
+  let mut out = String::with_capacity(name.len() + 4);
+  for c in name.chars() {
+    if c.is_ascii_uppercase() {
+      out.push('+');
+      out.push(c.to_ascii_lowercase());
+    } else {
+      out.push(c);
+    }
   }
-  if name.chars().count() > NAME_MAX {
-    return Err(format!("the name is longer than {NAME_MAX} characters"));
-  }
-  let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
-  if !name.chars().next().is_some_and(ok) {
-    return Err(
-      "the name must start with a lowercase letter or a digit".into(),
-    );
-  }
-  if !name.chars().all(|c| ok(c) || c == '-' || c == '_') {
-    return Err(
-      "use only lowercase letters, digits, - and _ in the name".into(),
-    );
-  }
-  const RESERVED: &[&str] = &["con", "prn", "aux", "nul"];
-  let device = |prefix: &str| {
-    name
-      .strip_prefix(prefix)
-      .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-  };
-  if RESERVED.contains(&name) || device("com") || device("lpt") {
-    return Err(format!("`{name}` is a reserved file name on Windows"));
-  }
-  Ok(())
+  out
 }
 
 /// How the store finds out about the credential store.
@@ -262,20 +259,27 @@ impl Store {
     self.mode != Mode::Keyring
   }
 
-  /// The key file of `account`.
-  pub fn file_path(&self, account: &str) -> Option<PathBuf> {
-    check_name(account).ok()?;
+  /// The account of provider `name` ([`account`]); `None` for a name
+  /// that cannot have a stored key.
+  fn account_of(name: &str) -> Option<String> {
+    check_name(name).ok().map(|()| account(name))
+  }
+
+  /// The key file of provider `name`.
+  pub fn file_path(&self, name: &str) -> Option<PathBuf> {
+    let account = Self::account_of(name)?;
     self.dir.as_ref().map(|d| d.join(account))
   }
 
-  /// Where the key of `account` is, if there is one. Never asks for a
-  /// password or unlocks anything.
-  pub fn locate(&self, account: &str) -> Option<Place> {
-    if self.keyring_ok() && system::exists(account) {
+  /// Where the key of provider `name` is, if there is one. Never asks
+  /// for a password or unlocks anything.
+  pub fn locate(&self, name: &str) -> Option<Place> {
+    let account = Self::account_of(name)?;
+    if self.keyring_ok() && system::exists(&account) {
       return Some(Place::Keyring);
     }
     if self.files_ok() {
-      let path = self.file_path(account)?;
+      let path = self.file_path(name)?;
       if path.is_file() {
         return Some(Place::File(path));
       }
@@ -283,18 +287,21 @@ impl Store {
     None
   }
 
-  /// The key of `account` and where it came from. Reading from a locked
-  /// keyring may make the keyring ask its owner to unlock it.
-  pub fn get(&self, account: &str) -> Result<Option<(String, Place)>> {
+  /// The key of provider `name` and where it came from. Reading from a
+  /// locked keyring may make the keyring ask its owner to unlock it.
+  pub fn get(&self, name: &str) -> Result<Option<(String, Place)>> {
+    let Some(account) = Self::account_of(name) else {
+      return Ok(None);
+    };
     if self.keyring_ok()
-      && let Some(key) = system::get(account)?
+      && let Some(key) = system::get(&account)?
     {
       return Ok(Some((key, Place::Keyring)));
     }
     if !self.files_ok() {
       return Ok(None);
     }
-    let Some(path) = self.file_path(account) else {
+    let Some(path) = self.file_path(name) else {
       return Ok(None);
     };
     match std::fs::read_to_string(&path) {
@@ -311,34 +318,37 @@ impl Store {
     }
   }
 
-  /// Stores `key` for `account`: in the credential store if it is used,
-  /// else in a file. Returns where it went.
-  pub fn save(&self, account: &str, key: &str) -> Result<Place> {
-    check_name(account).map_err(|e| anyhow!("cannot store a key: {e}"))?;
+  /// Stores `key` for provider `name`: in the credential store if it is
+  /// used, else in a file. Returns where it went.
+  pub fn save(&self, name: &str, key: &str) -> Result<Place> {
+    check_name(name).map_err(|e| anyhow!("cannot store a key: {e}"))?;
     if self.keyring().map_err(|e| anyhow!(e))? {
-      system::set(account, key)?;
+      system::set(&account(name), key)?;
       return Ok(Place::Keyring);
     }
-    self.save_to_file(account, key)
+    self.save_to_file(name, key)
   }
 
-  /// Stores `key` for `account` in its key file.
-  pub fn save_to_file(&self, account: &str, key: &str) -> Result<Place> {
-    check_name(account).map_err(|e| anyhow!("cannot store a key: {e}"))?;
+  /// Stores `key` for provider `name` in its key file.
+  pub fn save_to_file(&self, name: &str, key: &str) -> Result<Place> {
+    check_name(name).map_err(|e| anyhow!("cannot store a key: {e}"))?;
     let path = self
-      .file_path(account)
+      .file_path(name)
       .context("this system has no config folder to keep the key in")?;
     write_private(&path, key)?;
     Ok(Place::File(path))
   }
 
-  /// Removes the key of `account` from every place it is in.
-  pub fn delete(&self, account: &str) -> Result<Vec<Place>> {
+  /// Removes the key of provider `name` from every place it is in.
+  pub fn delete(&self, name: &str) -> Result<Vec<Place>> {
     let mut removed = Vec::new();
-    if self.keyring_ok() && system::delete(account)? {
+    let Some(account) = Self::account_of(name) else {
+      return Ok(removed);
+    };
+    if self.keyring_ok() && system::delete(&account)? {
       removed.push(Place::Keyring);
     }
-    if let Some(path) = self.file_path(account)
+    if let Some(path) = self.file_path(name)
       && path.is_file()
     {
       std::fs::remove_file(&path)
@@ -624,18 +634,56 @@ mod tests {
 
   #[test]
   fn names() {
-    for good in ["work", "my-gateway", "llm_2", "0x"] {
+    for good in ["work", "my-gateway", "llm_2", "0x", "Work", "OpenAI-Test"] {
       assert_eq!(check_name(good), Ok(()), "{good}");
     }
     for bad in [
-      "", "Work", "-x", "_x", "a b", "a/b", "..", "a.b", "ä", "con", "nul",
-      "com1", "lpt9",
+      "", "-x", "_x", "a b", "a/b", "..", "a.b", "ä", "con", "nul", "com1",
+      "lpt9", "CON",
     ] {
       assert!(check_name(bad).is_err(), "{bad:?} accepted");
     }
     assert!(check_name(&"a".repeat(NAME_MAX)).is_ok());
     assert!(check_name(&"a".repeat(NAME_MAX + 1)).is_err());
     assert!(check_name("com10").is_ok());
+  }
+
+  #[test]
+  fn accounts_tell_capital_letters_apart_without_case() {
+    // A name in lowercase is its own account, as keys were stored before.
+    assert_eq!(account("work"), "work");
+    assert_eq!(account("my-gateway_2"), "my-gateway_2");
+    // Each capital letter is marked, so that no two names share a key
+    // where file names (Windows, macOS) or the Credential Manager
+    // ignore case.
+    assert_eq!(account("Work"), "+work");
+    assert_eq!(account("OpenAI-Test"), "+open+a+i-+test");
+    let names = ["work", "Work", "WORK", "wOrk", "worK"];
+    let mut folded: Vec<String> = names.iter().map(|n| account(n)).collect();
+    folded.sort();
+    folded.dedup();
+    assert_eq!(folded.len(), names.len(), "{folded:?}");
+  }
+
+  #[test]
+  fn a_name_with_capital_letters_keeps_a_key_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let store = Store::files(&keys);
+    // A key stored before, under a name in lowercase, is still found.
+    store.save("work", "sk-lower").unwrap();
+    assert_eq!(
+      std::fs::read_to_string(keys.join("work")).unwrap(),
+      "sk-lower\n"
+    );
+    let place = store.save("Work", "sk-upper").unwrap();
+    assert_eq!(place, Place::File(keys.join("+work")));
+    assert_eq!(store.locate("Work"), Some(place.clone()));
+    assert_eq!(store.get("Work").unwrap().unwrap().0, "sk-upper");
+    assert_eq!(store.get("work").unwrap().unwrap().0, "sk-lower");
+    assert_eq!(store.locate("WORK"), None);
+    assert_eq!(store.delete("Work").unwrap(), vec![place]);
+    assert_eq!(store.get("work").unwrap().unwrap().0, "sk-lower");
   }
 
   #[test]

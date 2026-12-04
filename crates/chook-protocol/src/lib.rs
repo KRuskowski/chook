@@ -4,9 +4,10 @@
 //! This crate holds the types: the JSON-RPC envelope, the method names
 //! with their parameters and results, and the events the engine sends
 //! while it works. A client depends on this crate alone; it never needs
-//! chook's engine. Two pieces the clients share with the terminal chat
-//! are here too: the catalogue of slash commands ([`commands`]) and the
-//! input history file ([`history`]).
+//! chook's engine. Pieces the clients share with the terminal chat are
+//! here too: the catalogue of slash commands ([`commands`]), the input
+//! history file ([`history`]) and the rule for a provider's name
+//! ([`provider_name`]).
 //!
 //! Framing: one JSON-RPC message per line (UTF-8, compact JSON, `\n` at
 //! the end). See `docs/protocol.md` for the method and event tables, an
@@ -84,6 +85,7 @@ pub struct RpcError {
 
 pub mod commands;
 pub mod history;
+pub mod provider_name;
 
 /// The error codes chook uses: the JSON-RPC ones and two of its own.
 pub mod error_code {
