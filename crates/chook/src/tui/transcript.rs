@@ -117,9 +117,8 @@ impl Transcript {
     match event {
       Event::UserMessage { text, attachments } => {
         self.block(&mut out);
-        let marker = paint(t.dim, &format!("{} ", ui::PROMPT), colors);
-        let text = paint(t.dim, text, colors);
-        let laid = wrap::block(&text, &marker, "  ", columns, colors);
+        let look = t.user(theme::Depth::of_terminal());
+        let laid = ui::user_block(text, columns, colors, &look);
         self.line(&mut out, &laid);
         // A helper's view shows its files as lines: no pictures there.
         for a in attachments {

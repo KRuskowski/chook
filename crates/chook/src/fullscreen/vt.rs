@@ -254,7 +254,7 @@ impl Term {
 
   /// A new size. Rows that no longer fit go into the scrollback from the
   /// top (blank rows below the cursor go first), as terminals do; the
-  /// scroll region becomes the whole screen.
+  /// scroll region moves with its rows (see below).
   pub fn resize(&mut self, cols: usize, rows: usize) {
     let cols = cols.max(1);
     let rows = rows.max(1);
@@ -262,6 +262,9 @@ impl Term {
       return;
     }
     let max = self.max_history;
+    let whole = self.top == 0 && self.bottom + 1 == self.rows;
+    // Rows of the screen in use that left at the top.
+    let mut gone = 0;
     for (alt, screen) in [(false, &mut self.main), (true, &mut self.alt)] {
       let in_use = alt == self.alt_on;
       for line in &mut screen.lines {
@@ -279,6 +282,9 @@ impl Term {
           let line = screen.lines.remove(0);
           screen.keep(line, max);
           y = y.saturating_sub(1);
+          if in_use {
+            gone += 1;
+          }
         }
       }
       while screen.lines.len() < rows {
@@ -290,8 +296,18 @@ impl Term {
     }
     self.cols = cols;
     self.rows = rows;
-    self.top = 0;
-    self.bottom = rows - 1;
+    // The scroll region stays where its rows went (terminals reset it,
+    // but then output that comes before the program has set it again
+    // scrolls over what was below it); a whole screen stays whole.
+    let top = self.top.saturating_sub(gone);
+    let bottom = self.bottom.saturating_sub(gone).min(rows - 1);
+    if whole || top >= bottom {
+      self.top = 0;
+      self.bottom = rows - 1;
+    } else {
+      self.top = top;
+      self.bottom = bottom;
+    }
     self.x = self.x.min(cols - 1);
     self.y = self.y.min(rows - 1);
     self.pending = false;
@@ -483,14 +499,14 @@ impl Term {
       return;
     }
     if self.pending && self.autowrap {
-      self.x = 0;
+      self.x = self.wrap_indent();
       self.linefeed();
     }
     self.pending = false;
     if w == 2 && self.x + 1 >= self.cols {
       if self.autowrap && self.cols > 1 {
         self.blank_cells(self.y, self.x, self.cols);
-        self.x = 0;
+        self.x = self.wrap_indent();
         self.linefeed();
       } else {
         return;
@@ -525,6 +541,18 @@ impl Term {
       self.pending = true;
     }
     self.dirty = true;
+  }
+
+  /// Where a line the terminal wraps goes on: under its own text (the
+  /// blank cells it starts with, at most half the width). The chat lays
+  /// out its lines itself, with a margin; a line wider than the screen
+  /// was laid out for a wider pane (the side pane opened while it was
+  /// written), and its rest stays out of the margin this way.
+  fn wrap_indent(&self) -> usize {
+    let line = &self.screen().lines[self.y];
+    let blank = line.iter().take_while(|c| c.ch == ' ' && c.width == 1);
+    let n = blank.count();
+    if n >= self.cols / 2 { 0 } else { n }
   }
 
   fn linefeed(&mut self) {
@@ -1289,6 +1317,52 @@ mod tests {
     assert_eq!(t.cursor(), (5, 1));
     t.resize(4, 3);
     assert_eq!(t.text(), "two\nthre\n\n");
+  }
+
+  /// The chat keeps its input box below a scroll region. The side pane
+  /// opening or closing resizes its screen; output that comes before
+  /// the chat has drawn the box anew must stay in the region, never land
+  /// in the rows of the box (they showed transcript text in the helper
+  /// rows and lost the box's borders).
+  #[test]
+  fn a_resize_keeps_the_scroll_region_so_output_stays_above_the_box() {
+    // Ten rows: output in rows 1 to 7, the box in rows 8 to 10.
+    let mut t = term(30, 10, "\x1b[1;7r\x1b[8;1H BOX TOP\r\n BOX\r\n STATUS");
+    t.feed(b"\x1b[7;1H");
+    let footer = |t: &Term| -> Vec<String> {
+      (7..10).map(|y| line_text(t.line(y))).collect()
+    };
+    for (cols, rows) in [(20, 10), (30, 10), (25, 10)] {
+      t.resize(cols, rows);
+      t.feed(b" more output\r\n more\r\n and more\r\n");
+      assert_eq!(footer(&t), [" BOX TOP", " BOX", " STATUS"], "{cols}x{rows}");
+      assert_eq!(t.region(), (0, 6), "{cols}x{rows}");
+    }
+    // Fewer rows: the box moves up with the rows that leave at the top,
+    // and so does the region.
+    t.resize(25, 8);
+    t.feed(b" after\r\n after\r\n");
+    let footer: Vec<String> = (5..8).map(|y| line_text(t.line(y))).collect();
+    assert_eq!(footer, [" BOX TOP", " BOX", " STATUS"]);
+    assert_eq!(t.region(), (0, 4));
+    // A region of the whole screen stays the whole screen.
+    let mut t = term(10, 5, "a");
+    t.resize(12, 7);
+    assert_eq!(t.region(), (0, 6));
+  }
+
+  /// A line that is longer than the screen (it was laid out for a wider
+  /// pane just before the side pane opened) goes on in the next row
+  /// under its own text, not in the margin.
+  #[test]
+  fn a_line_wrapped_by_the_terminal_keeps_its_indent() {
+    let t = term(12, 4, "   one two three four\r\nnext");
+    assert_eq!(t.text(), "   one two t\n   hree four\nnext\n\n");
+    // Without an indent (or all of it blank), as before.
+    let t = term(6, 3, "abcdefgh");
+    assert_eq!(t.text(), "abcdef\ngh\n\n");
+    let t = term(6, 3, "         x");
+    assert_eq!(t.text(), "\n   x\n\n");
   }
 
   #[test]

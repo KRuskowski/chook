@@ -181,8 +181,9 @@ mod tests {
       index: Some(index),
       name,
       dot: Dot::Running,
+      task: String::new(),
       activity: String::new(),
-      chick: false,
+      rounds: String::new(),
       usage: String::new(),
       elapsed: String::new(),
     }

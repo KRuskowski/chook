@@ -266,7 +266,7 @@ fn the_status_line_shows_the_cost_while_the_model_works() {
     status_line(s).is_some_and(|l| l.contains("session $0.25"))
   });
   let line = status_line(&screen).unwrap();
-  assert!(line.contains("this answer 41k→2.1k"), "{line}");
+  assert!(line.contains("this turn 41k in → 2.1k out"), "{line}");
   assert_eq!(script.asked.load(Ordering::SeqCst), 2);
 
   // Done: both requests, and the last answer instead.

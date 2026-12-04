@@ -229,24 +229,6 @@ fn start(cli: Cli) -> Result<ExitCode> {
     .as_ref()
     .and_then(|f| f.project.as_ref())
     .and_then(|p| p.model.clone());
-  // A restart goes on with the provider the session switched to and the
-  // model it used (`provider/set`), whatever the command line says.
-  let restart = chook_core::relaunch::restart_state().and_then(Result::ok);
-  let mut cli = cli;
-  let mut restart_model = None;
-  if let Some(r) = restart {
-    if let Some(name) = r.provider {
-      cli.provider = Some(name);
-      cli.url = None;
-    }
-    restart_model = r.model;
-  }
-  let provider = crate::config::Provider::load(crate::config::Overrides {
-    provider: cli.provider.clone(),
-    url: cli.url.clone(),
-    model: restart_model.or(cli.model.clone()).or(project_model),
-    system: cli.system.clone(),
-  })?;
   let start = match folders.as_ref().filter(|f| f.restarted) {
     Some(f) => match &f.resume {
       Some(id) => Start::Id(id.clone()),
@@ -258,11 +240,13 @@ fn start(cli: Cli) -> Result<ExitCode> {
       _ => Start::New,
     },
   };
-  let model = provider.model.clone().or_else(|| match &start {
-    Start::New | Start::Pick => None,
-    Start::Last => crate::store::last_model(&provider.name),
-    Start::Id(id) => crate::store::model_of(id, &provider.name),
-  });
+  // A restart's provider and model, the command line's, the continued
+  // conversation's, the project's model, the ones the user chose last,
+  // the settings' (see chook_core::choice).
+  let mut cli = cli;
+  let (provider, plan, chosen) =
+    crate::start_provider(&mut cli, &file_config, project_model, &start)?;
+  let model = provider.model.clone();
   // No model at all: the engine chooses one from the provider's list,
   // or runs without one until the client picks one (see chook_core's
   // engine/no_model.rs). 0.2.7 and earlier refused to start.
@@ -280,7 +264,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
   if let Some(a) = &agent {
     eprintln!("{}", a.status());
   }
-  let effort = cli.effort.or_else(|| {
+  let effort = cli.effort.or(plan.effort).or_else(|| {
     file_config
       .providers
       .get(&provider.name)
@@ -294,7 +278,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
     agent.as_ref(),
   );
   let session =
-    crate::build_session(&cli, provider, model, effort, agent, custom)?;
+    crate::build_session(&cli, provider, model, effort, agent, custom, chosen)?;
   let opening = Opening {
     start,
     one_shot: false,

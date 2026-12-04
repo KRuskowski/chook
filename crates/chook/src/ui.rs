@@ -5,7 +5,7 @@
 //! by a blank line, like this:
 //!
 //! ```text
-//!  › what is in src?               your message, echoed (dim)
+//!  › what is in src?               your message, on a tint (see echo)
 //!
 //!  ● list src                      a tool call
 //!    ⎿ 12 entries                  and its result (dim)
@@ -121,25 +121,101 @@ pub fn print_text(text: &str, hang: &str) {
   }
 }
 
-/// Echoes a message the user sent, above the answer: `› text`, dim.
+/// Echoes a message the user sent, above the answer, after a blank line
+/// (see [`user_block`]).
 pub fn echo(text: &str) {
   if !stdout_layout() {
     return;
   }
   gap();
-  let colors = stdout_colors();
-  let dim = theme::current().dim;
-  let marker = paint(dim, &format!("{PROMPT} "), colors);
-  print!(
-    "{}",
-    wrap::block(&paint(dim, text, colors), &marker, "  ", columns(), colors)
-  );
+  let look = theme::current().user(theme::Depth::of_terminal());
+  print!("{}", user_block(text, columns(), stdout_colors(), &look));
   wrote();
+}
+
+/// The user's own message, set apart from everything chook prints: `›`
+/// in the accent colour, the text in the theme's foreground, and a tint
+/// behind every row of it from margin to margin. Without colour it is
+/// the `›` and the text.
+pub fn user_block(
+  text: &str,
+  columns: usize,
+  colors: bool,
+  look: &theme::UserLook,
+) -> String {
+  let laid = wrap::block(text, &format!("{PROMPT} "), "  ", columns, false);
+  if !colors {
+    return laid;
+  }
+  let width = columns.max(wrap::MIN_COLUMNS) - wrap::MARGIN;
+  let mut out = String::new();
+  for line in laid.lines() {
+    let pad = " ".repeat(width.saturating_sub(wrap::width(line)));
+    let (lead, rest) = match line.strip_prefix(&format!(" {PROMPT} ")) {
+      Some(rest) => (
+        format!(
+          "{}{}",
+          paint(look.text, " ", true),
+          paint(look.marker, &format!("{PROMPT} "), true)
+        ),
+        rest,
+      ),
+      None => (String::new(), line),
+    };
+    out.push_str(&lead);
+    out.push_str(&paint(look.text, &format!("{rest}{pad}"), true));
+    out.push('\n');
+  }
+  out
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use anstyle::Color;
+
+  #[test]
+  fn the_users_messages_stand_out() {
+    let t = theme::current();
+    let rgb = t.user(theme::Depth::Rgb);
+    let bg = rgb.background.expect("psychotropic has a tint");
+    let block = user_block("check the tests too", 40, true, &rgb);
+    let lines: Vec<&str> = block.lines().collect();
+    assert_eq!(lines.len(), 1);
+    // The mark in the accent colour, the tint across the whole row.
+    assert!(
+      lines[0].contains(&paint(rgb.marker, &format!("{PROMPT} "), true)),
+      "{block:?}"
+    );
+    assert_eq!(rgb.marker.get_bg_color(), Some(bg));
+    assert_eq!(rgb.text.get_bg_color(), Some(bg));
+    assert_eq!(wrap::width(lines[0]), 39, "margin to margin: {block:?}");
+    assert_eq!(
+      wrap::strip_ansi(lines[0]).trim_end(),
+      " › check the tests too"
+    );
+    // Long messages: every row is tinted, the text hangs under itself.
+    let long = user_block(&"word ".repeat(20), 40, true, &rgb);
+    for line in long.lines() {
+      assert_eq!(wrap::width(line), 39, "{line:?}");
+      assert!(line.contains(&format!("{}", rgb.text)), "{line:?}");
+    }
+    assert!(
+      wrap::strip_ansi(long.lines().nth(1).unwrap()).starts_with("   word")
+    );
+    // 256 colours: the nearest of them; 16 colours: no tint, the mark.
+    let c256 = t.user(theme::Depth::Ansi256);
+    assert!(matches!(c256.background, Some(Color::Ansi256(_))));
+    let c16 = t.user(theme::Depth::Ansi16);
+    assert_eq!(c16.background, None);
+    let block16 = user_block("hi", 40, true, &c16);
+    assert!(
+      block16.contains(&paint(c16.marker, "› ", true)),
+      "{block16:?}"
+    );
+    // NO_COLOR: the mark and the text, nothing else.
+    assert_eq!(user_block("hi", 40, false, &rgb), " › hi\n");
+  }
 
   #[test]
   fn paint_only_with_colours() {

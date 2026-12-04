@@ -425,6 +425,15 @@ pub const COMMANDS: &[Command] = &[
   )
   .see("/mode"),
   cmd(
+    "/status",
+    Group::Model,
+    "",
+    "the session's setup: model, folder, mode, sandbox, network, commands \
+     and helpers, each with what it means",
+  )
+  .now()
+  .see("/agent, /mode, /permissions"),
+  cmd(
     "/agent",
     Group::Model,
     "[on|off]",

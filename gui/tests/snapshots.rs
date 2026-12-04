@@ -3881,6 +3881,48 @@ fn find_in(app: &App, action: &str, size: Vec2) -> Option<Vec2> {
     .find(|p| app.hit(*p).as_deref() == Some(action))
 }
 
+/// The pixels for which `set` holds that belong to a connected (4-way)
+/// area of at least `min` such pixels.
+fn connected_areas(
+  w: u32,
+  h: u32,
+  set: impl Fn(u32, u32) -> bool,
+  min: usize,
+) -> Vec<(u32, u32)> {
+  let mut seen = vec![false; (w * h) as usize];
+  let mut kept = Vec::new();
+  for y in 0..h {
+    for x in 0..w {
+      if seen[(y * w + x) as usize] || !set(x, y) {
+        continue;
+      }
+      seen[(y * w + x) as usize] = true;
+      let mut area = vec![(x, y)];
+      let mut next = 0;
+      while next < area.len() {
+        let (cx, cy) = area[next];
+        next += 1;
+        let around = [
+          (cx.wrapping_sub(1), cy),
+          (cx + 1, cy),
+          (cx, cy.wrapping_sub(1)),
+          (cx, cy + 1),
+        ];
+        for (nx, ny) in around {
+          if nx < w && ny < h && !seen[(ny * w + nx) as usize] && set(nx, ny) {
+            seen[(ny * w + nx) as usize] = true;
+            area.push((nx, ny));
+          }
+        }
+      }
+      if area.len() >= min {
+        kept.extend(area);
+      }
+    }
+  }
+  kept
+}
+
 /// At 150 % a click lands on the button drawn under the pointer: the
 /// pixels that change when the pointer rests on a button (its hover
 /// colour), taken back to the app's logical pixels the way the window
@@ -3905,14 +3947,18 @@ fn at_150_percent_a_click_lands_on_the_button_drawn_there() {
     return;
   };
   assert_eq!(plain.dimensions(), (W, H));
+  let (w, h) = plain.dimensions();
+  let differs = |x: u32, y: u32| {
+    let (p, q) = (hovered.get_pixel(x, y), plain.get_pixel(x, y));
+    (0..3).any(|i| p[i].abs_diff(q[i]) > 8)
+  };
+  // The software renderer may draw a few pixels of the same text a
+  // little differently from one frame to the next: scattered specks,
+  // not the hover. Only connected areas of changed pixels count.
+  let hover = connected_areas(w, h, differs, 200);
   let mut changed = 0;
   let mut on_it = 0;
-  for (x, y, p) in hovered.enumerate_pixels() {
-    let q = plain.get_pixel(x, y);
-    let differs = (0..3).any(|i| p[i].abs_diff(q[i]) > 8);
-    if !differs {
-      continue;
-    }
+  for (x, y) in hover {
     changed += 1;
     let at = gloomy_app::physical_to_logical(
       x as f64 + 0.5,

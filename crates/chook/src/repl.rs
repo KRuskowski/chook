@@ -268,6 +268,8 @@ enum Command {
   RemoveDir(String),
   /// `/version` (`/about`).
   Version,
+  /// `/status`: the session's setup with what each part means.
+  Status,
   Cluck,
   Egg,
   Exit,
@@ -572,6 +574,7 @@ fn parse_command(text: &str) -> Input {
       }
     }
     "/version" | "/about" => plain(Command::Version),
+    "/status" => plain(Command::Status),
     "/cluck" => plain(Command::Cluck),
     // Not in the list on purpose.
     "/egg" => plain(Command::Egg),
@@ -766,6 +769,50 @@ fn note(text: impl Display) {
   styled(DIM, text);
 }
 
+/// A note about the conversation at its start: the last question of a
+/// continued conversation looks like the user's own message, the rest
+/// like any note.
+fn intro_note(text: impl Display) {
+  let text = text.to_string();
+  match text.strip_prefix("last question: ") {
+    Some(question) => ui::echo(question),
+    None => note(text),
+  }
+}
+
+/// How wide the header is drawn on stderr: the terminal's width, or 100
+/// columns when stderr is not a terminal.
+fn stderr_header_look() -> crate::header::Look<'static> {
+  crate::header::Look {
+    columns: if ui::stderr_layout() {
+      ui::columns()
+    } else {
+      100
+    },
+    colors: stderr_colors(),
+    logo: None,
+  }
+}
+
+/// The header without the input box (`chook -i` with redirected input or
+/// output): on stderr with the notes, plain text unless that is a
+/// terminal.
+fn print_header_plain(header: &crate::header::Header) {
+  for line in crate::header::lines(header, &stderr_header_look()) {
+    eprintln!("{line}");
+  }
+  ui::wrote();
+}
+
+/// `/status`: the session's setup, each part with what it means.
+fn print_status(header: &crate::header::Header) {
+  ui::gap();
+  for line in crate::header::details(header, &stderr_header_look()) {
+    eprintln!("{line}");
+  }
+  ui::wrote();
+}
+
 /// The first line of `text`, at most `max` characters.
 fn clip_line(text: &str, max: usize) -> String {
   let first = text.lines().next().unwrap_or("");
@@ -926,15 +973,24 @@ fn chat_sink(tx: mpsc::UnboundedSender<Event>, book: Arc<Mutex<Book>>) -> Sink {
       model,
       text,
       outcome,
+      task,
     } => {
-      book.lock().expect("book").update(
-        &name,
-        &workspace,
+      {
+        let mut book = book.lock().expect("book");
+        book.update(&name, &workspace, state, model.as_deref(), Instant::now());
+        book.set_task(&workspace, task.clone());
+        if let Some(text) = &text {
+          book.set_result(&workspace, text);
+        }
+      }
+      let line = HelperLine {
+        name: &name,
+        workspace: &workspace,
         state,
-        model.as_deref(),
-        Instant::now(),
-      );
-      helper_line(&name, &workspace, state, model.as_deref(), text, outcome)
+        model: model.as_deref(),
+        task: task.as_deref(),
+      };
+      helper_line(&line, text, outcome)
     }
     Event::Helper {
       name,
@@ -1023,17 +1079,30 @@ fn limit_note(s: &chook_protocol::TurnSummary) -> String {
   }
 }
 
+/// What a helper's line in the conversation says (without the panel).
+struct HelperLine<'a> {
+  name: &'a str,
+  workspace: &'a str,
+  state: HelperState,
+  model: Option<&'a str>,
+  task: Option<&'a str>,
+}
+
 /// The line of a helper agent beside the conversation. While the helper
 /// panel is on screen it shows the running helpers, so only the final
 /// lines are printed.
 fn helper_line(
-  name: &str,
-  workspace: &str,
-  state: HelperState,
-  model: Option<&str>,
+  line: &HelperLine,
   text: Option<String>,
   outcome: Option<Outcome>,
 ) {
+  let HelperLine {
+    name,
+    workspace,
+    state,
+    model,
+    task,
+  } = *line;
   let active = matches!(
     state,
     HelperState::Created | HelperState::Queued | HelperState::Running
@@ -1052,11 +1121,18 @@ fn helper_line(
         format!("{name} · {workspace}")
       };
       let model = model.unwrap_or("?");
-      let label = if state == HelperState::Queued {
+      let mut label = if state == HelperState::Queued {
         format!("{shown} ({model}) queued")
       } else {
         format!("{shown} ({model}) working…")
       };
+      if let Some(task) = task {
+        label.push_str(&format!(" · {task}"));
+      }
+      // One row: a line the terminal wraps would throw the animated
+      // lines' count of rows off.
+      let label =
+        crate::wrap::truncate(&label, ui::columns().saturating_sub(16));
       crate::anim::background_set(workspace, &label);
     }
   }
@@ -1166,12 +1242,17 @@ struct Repl {
   /// The notes under the banner are out; later ones are printed as they
   /// come.
   intro_done: bool,
+  /// The header is out (it stands for the agent's status line).
+  header_shown: bool,
   /// The session's first `session_started` was seen.
   started: bool,
   /// The approval keys were explained once.
   legend_shown: bool,
   /// The answer of the request that runs.
   request: Option<chat::Request>,
+  /// When the running turn started (its first request), for the time on
+  /// the working line.
+  turn_started: Option<Instant>,
   /// Lines of tool calls that are still running, by id.
   tasks: HashMap<String, crate::anim::Task>,
   /// The line of a compaction that runs.
@@ -1263,9 +1344,11 @@ impl Repl {
       tui: None,
       intro: Vec::new(),
       intro_done: false,
+      header_shown: false,
       started: false,
       legend_shown: false,
       request: None,
+      turn_started: None,
       tasks: HashMap::new(),
       compacting: None,
       commands: HashMap::new(),
@@ -1295,11 +1378,32 @@ impl Repl {
     Ok((repl, task))
   }
 
-  /// Prints the notes for the start of the session.
+  /// What the header at the start shows (see [`crate::header`]).
+  fn header(&self) -> crate::header::Header {
+    let status = self.engine.status();
+    crate::header::Header {
+      version: env!("CARGO_PKG_VERSION").to_string(),
+      provider: status.provider,
+      model: status.model,
+      rows: self.engine.summary(),
+    }
+  }
+
+  /// Prints the notes for the start of the session. The agent's status
+  /// line is the header (printed before them in the input box's chat,
+  /// here in the plain one); a question on the command line keeps its
+  /// short line.
   fn flush_intro(&mut self) {
     self.drain();
     for line in std::mem::take(&mut self.intro) {
-      note(line);
+      if !self.one_shot && line.starts_with("agent mode") {
+        if !self.header_shown {
+          self.header_shown = true;
+          print_header_plain(&self.header());
+        }
+        continue;
+      }
+      intro_note(line);
     }
     self.intro_done = true;
   }
@@ -1619,6 +1723,7 @@ impl Repl {
       }
       if let Event::TurnFinished(summary) = event {
         self.end_request();
+        self.turn_started = None;
         return Some(summary);
       }
       self.on_event(event);
@@ -1668,8 +1773,9 @@ impl Repl {
         self.end_request();
         self.compacting = None;
         let provider = self.engine.status().provider;
+        let turn = *self.turn_started.get_or_insert_with(Instant::now);
         self.request =
-          Some(chat::Request::start(&self.opts, &model, &provider));
+          Some(chat::Request::start(&self.opts, &model, &provider, turn));
         Ok(())
       }
       Event::ToolPreparing { name } => {
@@ -1925,6 +2031,7 @@ impl Repl {
       }
       Event::TurnFinished(_) => {
         self.compacting = None;
+        self.turn_started = None;
         Ok(())
       }
       Event::CommandStarted {
@@ -2636,15 +2743,8 @@ impl Repl {
       tui = self.tui.take().expect("set above");
       tokio::task::block_in_place(|| tui.suspend())?;
     }
-    let status = self.engine.status();
-    let details = format!(
-      "{} via {} · /help for commands · Ctrl+D to leave",
-      status.model, status.provider
-    );
-    let kept = tokio::task::block_in_place(|| tui.splash(&details))?;
-    if self.prefill.is_empty() {
-      self.prefill = kept;
-    }
+    tui.header(&self.header());
+    self.header_shown = true;
     self.flush_intro();
     self.tui = Some(tui);
     if !first.is_empty() {
@@ -3022,7 +3122,7 @@ impl Repl {
       },
     };
     match self.engine.resume(Some(id)).await {
-      Ok(info) => info.notes.into_iter().for_each(note),
+      Ok(info) => info.notes.into_iter().for_each(intro_note),
       Err(e) => print_error(&e),
     }
   }
@@ -3209,12 +3309,12 @@ impl Repl {
       Command::Models => self.list_models().await,
       Command::System(arg) => self.system(arg).await,
       Command::Clear => match self.engine.new_session().await {
-        Ok(info) => info.notes.into_iter().for_each(note),
+        Ok(info) => info.notes.into_iter().for_each(intro_note),
         Err(e) => print_error(&e),
       },
       Command::Resume(id) => self.resume_command(id).await,
       Command::Rename(name) => match self.engine.rename(name).await {
-        Ok(info) => info.notes.into_iter().for_each(note),
+        Ok(info) => info.notes.into_iter().for_each(intro_note),
         Err(e) => print_error(&e),
       },
       Command::Retry => self.retry().await,
@@ -3286,6 +3386,7 @@ impl Repl {
       Command::Login(name) => self.login(name).await,
       Command::Logout(name) => self.logout(name),
       Command::Theme(name) => self.theme(name),
+      Command::Status => print_status(&self.header()),
       Command::Version => {
         let r = crate::version_cmd::report_async(false).await;
         ui::print_text(crate::version_cmd::text(&r).trim_end(), "");
@@ -5654,7 +5755,15 @@ mod tests {
     let during = status_line(&s).line(200);
     assert!(during.contains("session $0.05"), "{during}");
     assert!(during.contains("ctx 35%"), "{during}");
-    assert!(during.contains("this answer 41k→2.1k"), "{during}");
+    // The turn's requests together: each sent the whole conversation
+    // again, so the tokens in add up; the cached part is said.
+    assert!(during.contains("this turn 41k in → 2.1k out"), "{during}");
+    s.turn.as_mut().unwrap().cache_read = Some(36_000);
+    let during = status_line(&s).line(200);
+    assert!(
+      during.contains("this turn 41k in (36k cached) → 2.1k out"),
+      "{during}"
+    );
     assert!(!during.contains("last"), "{during}");
   }
 

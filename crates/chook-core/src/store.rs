@@ -1044,27 +1044,24 @@ impl Store {
     Ok(out)
   }
 
-  /// The model of saved conversation `id`, if it was with `provider`.
-  /// Reads only those two fields: a long conversation is megabytes.
-  pub fn model_of(&self, id: &str, provider: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Head {
-      provider: String,
-      model: String,
-    }
+  /// The provider and model of saved conversation `id`. Reads only
+  /// those two fields: a long conversation is megabytes.
+  pub fn head(&self, id: &str) -> Option<(String, String)> {
     if !plain_id(id) {
       return None;
     }
     let path = self.conversations().join(format!("{id}.json"));
-    let text = fs::read_to_string(path).ok()?;
-    let head: Head = serde_json::from_str(&text).ok()?;
-    (head.provider == provider).then_some(head.model)
+    read_head(&path)
   }
 
-  /// The model of the latest conversation, if it was with `provider`.
-  pub fn last_model(&self, provider: &str) -> Option<String> {
+  /// The provider and model of the latest conversation (see
+  /// [`Store::load_last`]).
+  pub fn last_head(&self) -> Option<(String, String)> {
+    if let Some(head) = read_head(&self.last_path()) {
+      return Some(head);
+    }
     let conv = self.load_last().ok()??;
-    (conv.provider == provider).then_some(conv.model)
+    Some((conv.provider, conv.model))
   }
 
   /// The most recently saved conversation: `last.json`, or if that is
@@ -1312,14 +1309,26 @@ fn write_forever(
   }
 }
 
-/// The model of the latest saved conversation, if it was with `provider`.
-pub fn last_model(provider: &str) -> Option<String> {
-  Store::open()?.last_model(provider)
+/// The provider and model of the latest saved conversation.
+pub fn last_head() -> Option<(String, String)> {
+  Store::open()?.last_head()
 }
 
-/// The model of the saved conversation `id`, if it was with `provider`.
-pub fn model_of(id: &str, provider: &str) -> Option<String> {
-  Store::open()?.model_of(id, provider)
+/// The provider and model of the saved conversation `id`.
+pub fn head_of(id: &str) -> Option<(String, String)> {
+  Store::open()?.head(id)
+}
+
+/// The provider and model of the conversation file at `path`.
+fn read_head(path: &Path) -> Option<(String, String)> {
+  #[derive(Deserialize)]
+  struct Head {
+    provider: String,
+    model: String,
+  }
+  let text = fs::read_to_string(path).ok()?;
+  let head: Head = serde_json::from_str(&text).ok()?;
+  Some((head.provider, head.model))
 }
 
 /// Writes via a temporary file and a rename, so a crash never leaves a
@@ -1478,10 +1487,10 @@ mod tests {
     let mut conv = sample("m1");
     store.save(&mut conv).unwrap();
     let id = conv.id.unwrap();
-    assert_eq!(store.model_of(&id, "acme").as_deref(), Some("m1"));
-    assert_eq!(store.model_of(&id, "other"), None);
-    assert_eq!(store.model_of("../x", "acme"), None);
-    assert_eq!(store.model_of("missing", "acme"), None);
+    let head = Some(("acme".to_string(), "m1".to_string()));
+    assert_eq!(store.head(&id), head);
+    assert_eq!(store.head("../x"), None);
+    assert_eq!(store.head("missing"), None);
   }
 
   #[test]
@@ -1511,13 +1520,16 @@ mod tests {
   }
 
   #[test]
-  fn last_model_only_for_the_same_provider() {
+  fn the_head_of_the_latest_conversation() {
     let tmp = TempDir::new();
     let store = Store::new(&tmp.0);
-    assert_eq!(store.last_model("acme"), None);
+    assert_eq!(store.last_head(), None);
     store.save(&mut sample("mistral-small")).unwrap();
-    assert_eq!(store.last_model("acme").as_deref(), Some("mistral-small"));
-    assert_eq!(store.last_model("openai"), None);
+    let head = Some(("acme".to_string(), "mistral-small".to_string()));
+    assert_eq!(store.last_head(), head);
+    // Without last.json: the newest conversation file.
+    std::fs::remove_file(store.last_path()).unwrap();
+    assert_eq!(store.last_head(), head);
   }
 
   #[test]

@@ -354,6 +354,43 @@ impl Theme {
     }
   }
 
+  /// How the user's own messages stand out (see `ui::echo`): the
+  /// prompt mark in the heading colour, and the text in the theme's own
+  /// foreground on a tint of its background (a tenth of the way to the
+  /// foreground: a light band on a dark theme, a grey one on a light
+  /// theme), where the theme has both colours and the terminal shows
+  /// more than 16 colours (`depth`).
+  pub fn user(&self, depth: Depth) -> UserLook {
+    let marker = Style::new()
+      .fg_color(self.heading.get_fg_color())
+      .effects(Effects::BOLD);
+    let settings = &self.code.settings;
+    let tint = match (settings.background, settings.foreground) {
+      (Some(bg), Some(fg)) => {
+        let m = |b: u8, f: u8| {
+          (f32::from(b) + (f32::from(f) - f32::from(b)) * 0.1).round() as u8
+        };
+        let band = RgbColor(m(bg.r, fg.r), m(bg.g, fg.g), m(bg.b, fg.b));
+        depth
+          .color(band)
+          .map(|c| (c, depth.color(RgbColor(fg.r, fg.g, fg.b))))
+      }
+      _ => None,
+    };
+    match tint {
+      Some((bg, fg)) => UserLook {
+        marker: marker.bg_color(Some(bg)),
+        text: Style::new().fg_color(fg).bg_color(Some(bg)),
+        background: Some(bg),
+      },
+      None => UserLook {
+        marker,
+        text: Style::new(),
+        background: None,
+      },
+    }
+  }
+
   /// Terminal style for a fragment of highlighted code: its colour and
   /// bold/italic/underline, never its background.
   pub fn code_style(&self, style: &hl::Style) -> Style {
@@ -365,6 +402,91 @@ impl Theme {
       _ => Some(rgb(blend(style.foreground, settings.background))),
     };
     Style::new().fg_color(fg).effects(effects(style.font_style))
+  }
+}
+
+/// The styles of the user's own messages (see [`Theme::user`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserLook {
+  /// The `›` in front of the message.
+  pub marker: Style,
+  /// The message.
+  pub text: Style,
+  /// The tint behind the whole row, if any.
+  pub background: Option<Color>,
+}
+
+/// How many colours the terminal shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+  /// The 16 colours of the terminal's palette: no tints.
+  Ansi16,
+  /// The 256 indexed colours: tints become the nearest of them.
+  Ansi256,
+  /// Any RGB colour.
+  Rgb,
+}
+
+impl Depth {
+  /// What the terminal says of itself: `COLORTERM=truecolor` (or
+  /// `24bit`), terminals known to show RGB colours, `TERM` with `256`
+  /// in it; else 16 colours.
+  pub fn of_terminal() -> Depth {
+    let var = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
+    let colorterm = var("COLORTERM");
+    let term = var("TERM");
+    let program = var("TERM_PROGRAM");
+    if colorterm.contains("truecolor")
+      || colorterm.contains("24bit")
+      || std::env::var_os("WT_SESSION").is_some()
+      || ["kitty", "wezterm", "alacritty", "foot", "ghostty"]
+        .iter()
+        .any(|t| term.contains(t))
+      || ["iterm.app", "wezterm", "vscode", "ghostty"]
+        .contains(&program.as_str())
+    {
+      Depth::Rgb
+    } else if term.contains("256") {
+      Depth::Ansi256
+    } else {
+      Depth::Ansi16
+    }
+  }
+
+  /// `rgb` as this terminal can show it; none with 16 colours.
+  pub fn color(self, rgb: RgbColor) -> Option<Color> {
+    match self {
+      Depth::Rgb => Some(Color::Rgb(rgb)),
+      Depth::Ansi256 => {
+        Some(Color::Ansi256(anstyle::Ansi256Color(nearest_256(rgb))))
+      }
+      Depth::Ansi16 => None,
+    }
+  }
+}
+
+/// The index of the xterm 256-colour palette nearest to `c`: from the
+/// 6×6×6 cube or the grey ramp.
+fn nearest_256(c: RgbColor) -> u8 {
+  const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+  let level = |v: u8| {
+    (0..6)
+      .min_by_key(|&i| (i32::from(LEVELS[i]) - i32::from(v)).abs())
+      .unwrap_or(0)
+  };
+  let (r, g, b) = (level(c.0), level(c.1), level(c.2));
+  let cube = (LEVELS[r], LEVELS[g], LEVELS[b]);
+  let dist = |x: (u8, u8, u8)| {
+    let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+    d(x.0, c.0) + d(x.1, c.1) + d(x.2, c.2)
+  };
+  let avg = (u32::from(c.0) + u32::from(c.1) + u32::from(c.2)) / 3;
+  let grey_i = ((avg.saturating_sub(8)) / 10).min(23) as u8;
+  let grey_v = 8 + 10 * grey_i;
+  if dist((grey_v, grey_v, grey_v)) < dist(cube) {
+    232 + grey_i
+  } else {
+    16 + 36 * r as u8 + 6 * g as u8 + b as u8
   }
 }
 

@@ -586,6 +586,13 @@
             "string",
             "null"
           ]
+        },
+        "summary": {
+          "description": "The same as `status_line`, as short rows for a header (`mode`,\n`sandbox`, `network`, `commands`, `helpers`, ...), each with its\nlonger explanation. Sent from chook 0.2.10 on; empty in a chat\nwithout file tools and from older engines.",
+          "items": {
+            "$ref": "#/$defs/StatusRow"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -850,6 +857,35 @@
         "mode",
         "tools",
         "busy"
+      ],
+      "type": "object"
+    },
+    "StatusRow": {
+      "description": "One row of [`SandboxReport::summary`]: `sandbox` · `Landlock fully\nenforced (ABI 7)`.",
+      "properties": {
+        "detail": {
+          "description": "What the value means or how to change it, in a sentence, e.g. `no\nquestions for changes, commands, ...` or `run git init, or start\nchook in the repository's top folder`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "description": "The detail is something to do (how to turn a missing part on); a\nheader shows it even where it leaves the other details out.",
+          "type": "boolean"
+        },
+        "label": {
+          "description": "A short lower-case word: `mode`, `folders`, `also`, `sandbox`,\n`network`, `commands`, `helpers`.",
+          "type": "string"
+        },
+        "value": {
+          "description": "A few words, e.g. `yolo` or `off: needs a git repository`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
       ],
       "type": "object"
     },

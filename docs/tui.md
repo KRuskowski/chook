@@ -34,7 +34,7 @@ The full screen (the current tab in the accent colour and underlined):
  │ > Ask anything · /help for commands                                          │ │ 14 facts in the index
  ╰──────────────────────────────────────────────────────────────────────────────╯ │
   (•> gemini · ▂▄▆ high · work · auto-edit · chicks: 1 · session $0.0021          │ session $0.0021
-   1 ● login  (•> Pecking · reading src/auth.rs     4.1k tok $0.0031  41s         │
+   1 ● login  Review the login · reading src/auth.rs        4.1k tok  41s         │
  Alt+1…7 tabs  PgUp scroll  Alt+W into the side pane  drag copies  Ctrl+Z suspend                              ×
 ```
 
@@ -66,6 +66,26 @@ side = false    # the side pane is open
 hints = true    # the hint bar
 ```
 
+### The start
+
+The chat starts with a short header instead of one long line: chook's name and version, the provider, the model and the folder, then a few aligned rows with what the session may do, and one dim hint:
+
+```
+ (•> chook 0.2.10  work · gemini-2.5-flash · ~/src/app
+     mode      yolo · no questions
+     sandbox   Landlock fully enforced (ABI 7)
+     network   TCP only to ports 443, 53
+     commands  Landlock ABI 7, network not restricted
+     helpers   off · they need a git repository
+     helpers: run git init, or start chook in the repository's top folder · /status for details
+```
+
+The rows are the mode, the sandbox (the kernel's lock), the network the session may use, extra folders it may read or write (`also`), the commands' sandbox and the helpers. On a narrow window the values wrap under their own column. The hint says how to turn on what is off; when nothing is, it names `/help`, `/status` and Ctrl+D. `/status` prints the same rows with what each one means (what `yolo` still asks, why helpers are off), also later in the session. Without a terminal (`chook -i` with redirected input or output) the header is plain text on stderr, without colours.
+
+### Your messages
+
+What you send is set apart from everything chook prints: a blank line before it, the `›` mark in the accent colour, and a light tint behind the whole row, from margin to margin (a band a little lighter than the background on dark themes, a little darker on light ones; the colours come from the theme). This holds for messages typed while chook works, when they reach the model, and for the last question of a conversation you continue. Messages that wait for the model are listed above the box with the same mark. On a terminal with only 16 colours there is no tint, and with `NO_COLOR` the mark and the blank line set your messages apart.
+
 ### The chat's own parts
 
 In both looks, everything below the conversation is pinned to the bottom (of the pane in the full screen, of the window inline), in this order:
@@ -86,14 +106,14 @@ In both looks, everything below the conversation is pinned to the bottom (of the
  │ > Ask anything · /help for commands                      │
  ╰──────────────────────────────────────────────────────────╯
   (•> gemini · ▂▄▆ high · work · auto-edit · chicks: 1 · session $0.0021   status and usage
-   1 ● login  (•> Pecking · reading src/auth.rs     4.1k tok $0.0031  41s  helper panel
+   1 ● login  Review the login · reading src/auth.rs        41s  helper panel
 ```
 
 - **The conversation** uses the rest of the pane or window. Lines that leave its top go into the pane's scrollback (full screen) or the terminal's own (inline), so nothing printed disappears.
 - **The task list** is the model's plan for a request of several steps (see [agent.md](agent.md#the-task-list)): a heading with how many steps are done, then a row per step, `✓` done, `▸` in progress (highlighted), `○` open, `!` blocked, with the helper working on it (`· login`) and a note. It is pinned like the box and takes no rows while there is no list. A long list shows the steps around the current one and says how many more there are. When the window is short, it folds to one line, `▸ 1/3 done · current: Review the session handling · login`; when there is no room even for that (and in a helper's view), it is not shown. Once every step is done it stays for 20 seconds, then goes until the model writes a new list.
 - **The input box** grows with long text (up to ten rows) and scrolls inside after that. It stays yours while chook works: what you send then is queued for the model's next step and listed dimmed above the box (see [Typing while chook works](#typing-while-chook-works)).
-- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent (with the session's helpers), how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. While the model works these move on after each of its requests, and the tokens of the answer so far (`this answer 41k→2.1k`) take the place of the last answer's. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
-- **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a dot in the colour of its state, its short name, what it does right now (a silly verb while it waits for its model, the file it reads, `asks: apply? edit_file a.rs` when it needs your yes, or `done`, `failed`, `merged`), its tokens and cost so far, and how long it has run. With the poultry on, a little chick pecks in front of every running helper. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
+- **The status line** shows the model, its effort meter, the provider, the mode, helpers at work, what the key and this session have spent (with the session's helpers), how full the model's context window is (`ctx 62%`: khaki from 60 %, coral from 80 %, where chook compacts the conversation by itself; see [context.md](context.md)), and the tokens and time of the last answer. While the model works these move on after each of its requests, and the tokens of the turn so far take the place of the last answer's: `this turn 36M in (34M cached) → 15k out`. They are the turn's requests together: each round of tool calls sends the whole conversation again, so on a long turn the tokens in add up to many times the size of the conversation, most of them from the provider's prompt cache (which costs less); the cost next to them is what counts. Each part has its own colour from the theme; when the line is too long, the least important parts go first.
+- **The helper panel** has one row per helper agent of this session and takes no room at all while there are none. Each row has the helper's number (for Alt+1 to Alt+9), a mark of its state in its colour (`●` at work, `◆` asks for your yes, `?` asks a question, `!` warns, `✓` done, `✗` failed), its short name, what it was asked to do (a short title, where the window is wide enough), what it does right now (`editing src/auth.rs`, `running `cargo test``, `thinking · last: read src/auth.rs` while it waits for its model, its latest progress report, `asks: apply? edit_file a.rs` when it needs your yes), and on the right its rounds, tokens and cost, and how long it has run (the time first, the rest where there is room). A finished helper's row is one line of its result: `finished · 2 files changed · ` and the first line of its answer, or why it failed. After 10 seconds it leaves the panel, so the panel only holds the helpers that work or wait (one you watch, or one with a warning you have not seen, stays); the finished ones are still in the full screen's side pane and Agents tab (Alt+2), in `/helpers` and in `/agents`. Nothing in a row moves by itself. The panel is at most six rows high (less on a short window); further helpers are summed up in a last `+3 more` row, and the rows scroll with the selection.
 
 On a pane or window shorter than 10 rows the box is drawn right under the conversation instead, without the panel; from 14 rows on there is a status line.
 

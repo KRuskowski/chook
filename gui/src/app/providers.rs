@@ -222,20 +222,36 @@ impl App {
   }
 
   /// The provider a new session starts with: the one picked on the start
-  /// screen, else the default (None: chook decides).
+  /// screen, else the one chook starts with by itself.
   pub fn start_provider_name(&self) -> Option<String> {
     if let Some(p) = &self.start_provider {
       return Some(p.clone());
     }
-    self.default_provider().map(|p| p.name.clone())
+    self.implicit_provider()
+  }
+
+  /// The provider chook starts a session with when it is not told one:
+  /// the one the user chose last (the model picker of a session), as
+  /// long as it has a key, else the default (None: chook decides).
+  pub fn implicit_provider(&self) -> Option<String> {
+    let report = self.config.report.as_ref()?;
+    let last = report.last_choice.as_ref().and_then(|c| {
+      report
+        .providers
+        .iter()
+        .find(|p| p.name == c.provider && has_key(p))
+    });
+    last
+      .or_else(|| self.default_provider())
+      .map(|p| p.name.clone())
   }
 
   /// `launch` with the provider picked on the start screen (`-p`), when
-  /// it is not the default.
+  /// it is not the one chook starts with by itself.
   pub(super) fn with_start_provider(&self, mut launch: Launch) -> Launch {
-    let default = self.default_provider().map(|p| p.name.clone());
+    let implicit = self.implicit_provider();
     if let Some(p) = &self.start_provider
-      && Some(p) != default.as_ref()
+      && Some(p) != implicit.as_ref()
       && !launch.args.iter().any(|a| a == "-p")
     {
       launch.args.push("-p".into());
@@ -268,9 +284,9 @@ impl App {
           self.open_login(arg, false);
           return true;
         }
-        let default = self.default_provider().map(|p| p.name.clone());
+        let implicit = self.implicit_provider();
         self.start_provider =
-          (default.as_deref() != Some(arg)).then(|| arg.to_string());
+          (implicit.as_deref() != Some(arg)).then(|| arg.to_string());
       }
       _ => return false,
     }

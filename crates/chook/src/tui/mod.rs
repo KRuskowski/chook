@@ -72,9 +72,7 @@ const REFRESH: Duration = Duration::from_millis(250);
 /// While a running helper is on screen (its output, its panel row), the
 /// box looks for news this often; keys are still handled at once.
 const LIVE: Duration = Duration::from_millis(50);
-/// A frame of the panel's animations.
-const PANEL_FRAME: Duration = Duration::from_millis(100);
-/// Animation speed of the mascot and the picker's spinner.
+/// Animation speed of the picker's spinner.
 const TICK: Duration = Duration::from_millis(80);
 /// While the model works, the live box is drawn at least this often
 /// (the status line, the panel), and at once after a key.
@@ -224,6 +222,11 @@ struct Footer {
   /// What the footer shows while chook prints, for redrawing it after a
   /// resize then.
   idle: Option<Idle>,
+  /// The terminal was resized since the footer was laid out, maybe more
+  /// than once and back to the same size (the full screen's side pane
+  /// opened and closed between two frames): the rows on screen may have
+  /// been cut or moved, so the next layout starts over.
+  resized: bool,
 }
 
 /// The footer while chook prints: the status, the mascot's face, the
@@ -254,7 +257,6 @@ impl Idle {
       panel::cap(rows),
       self.selected,
       &self.viewing,
-      panel_anim(),
     );
     let look = Look {
       columns,
@@ -288,19 +290,6 @@ fn with_tasks(v: &mut View, look: &Look, list: &[chook_protocol::TaskItem]) {
   v.lines.splice(0..0, rows);
 }
 
-/// The panel's animation frame, from the clock: the same between two
-/// keys typed quickly, so typing never redraws it.
-fn panel_anim() -> panel::Anim {
-  static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-  let start = *EPOCH.get_or_init(Instant::now);
-  let frame = (start.elapsed().as_millis() / PANEL_FRAME.as_millis()) as usize;
-  panel::Anim {
-    frame,
-    fun: fun::enabled(),
-    animate: crate::anim::animations_wanted(),
-  }
-}
-
 impl Footer {
   fn top(&self) -> usize {
     self.rows - self.height
@@ -310,7 +299,9 @@ impl Footer {
   /// up the scroll region, making room below the output first.
   fn layout(&mut self, k: usize, cols: usize, rows: usize, buf: &mut String) {
     let k = k.min(rows.saturating_sub(MIN_OUTPUT_ROWS)).max(1);
-    if self.on && (cols != self.cols || rows != self.rows) {
+    let moved = cols != self.cols || rows != self.rows || self.resized;
+    self.resized = false;
+    if self.on && moved {
       // Resized: the old footer may have moved or been rewrapped, but it
       // is below the output; clear from there and start over.
       buf.push_str(&format!("{SAVE}\x1b[r{RESTORE}\x1b[J"));
@@ -1010,46 +1001,21 @@ impl Tui {
     self.show_idle(status)
   }
 
-  /// The splash at the start: a chick hatching, under a second, skipped
-  /// by any key (a typed character is kept for the box). Leaves the
-  /// one-line banner behind, with a chicken fact under it (with `fun`).
-  pub fn splash(&mut self, details: &str) -> io::Result<String> {
-    let version = env!("CARGO_PKG_VERSION");
+  /// The header at the start (see [`crate::header`]): still, with the
+  /// mascot's face as its logo when the poultry is on.
+  pub fn header(&mut self, header: &crate::header::Header) {
     let colors = stdout_colors();
-    let mut kept = String::new();
-    if fun::enabled() {
-      let _raw = Raw::enter()?;
-      let mut out = io::stdout();
-      for i in 0..fun::splash_frames() {
-        let lines = fun::splash(i, version, ui::columns(), colors);
-        self.region.draw(
-          &mut out,
-          &View {
-            lines,
-            cursor: None,
-          },
-        )?;
-        if let Some(e) = next_event(fun::SPLASH_FRAME)? {
-          if let Event::Key(k) = e
-            && let event::KeyCode::Char(c) = k.code
-            && k
-              .modifiers
-              .difference(event::KeyModifiers::SHIFT)
-              .is_empty()
-          {
-            kept.push(c);
-          }
-          break;
-        }
-      }
-      self.region.clear(&mut out)?;
+    let face = fun::face(colors);
+    let look = crate::header::Look {
+      columns: ui::columns(),
+      colors,
+      logo: fun::enabled().then_some(face.as_str()),
+    };
+    ui::gap();
+    for line in crate::header::lines(header, &look) {
+      println!("{line}");
     }
-    let banner = fun::banner(version, details, colors, fun::enabled());
-    ui::print_text(&banner, "");
-    if fun::enabled() {
-      ui::print_text(&fun::banner_fact(fun::cluck(), colors), "    ");
-    }
-    Ok(kept)
+    ui::wrote();
   }
 
   /// Shows the box with `prefill` (or the text left from a switch) in it
@@ -1120,11 +1086,7 @@ impl Tui {
       if let Some(ws) = asking {
         break Read::Ask(ws);
       }
-      let wait = match &self.mascot {
-        Some(m) if m.animating(Instant::now()) => TICK,
-        _ if self.lively() => LIVE,
-        _ => REFRESH,
-      };
+      let wait = if self.lively() { LIVE } else { REFRESH };
       let event = match self.typeahead.pop_front() {
         Some(e) => Some(e),
         None => next_event(wait)?,
@@ -1280,7 +1242,6 @@ impl Tui {
         panel::cap(rows),
         self.focus.selected,
         &viewing,
-        panel_anim(),
       ),
     };
     *last_panel = Some((size.0, size.1, panel.clone()));
@@ -2044,6 +2005,8 @@ fn watch_resizes(
       let mut buf = String::new();
       {
         let Ok(mut f) = footer.lock() else { return };
+        // Whoever lays the footer out next starts over.
+        f.resized = true;
         if !f.on || f.input {
           continue;
         }
@@ -2134,6 +2097,26 @@ mod tests {
   }
 
   #[test]
+  fn a_resize_back_to_the_same_size_still_starts_over() {
+    let mut f = Footer::default();
+    let mut buf = String::new();
+    f.layout(4, 80, 24, &mut buf);
+    f.paint(&lines(4), None, &mut buf);
+    buf.clear();
+    // Narrower and back between two frames: the size is the same, but
+    // the rows on screen were cut meanwhile.
+    f.resized = true;
+    f.layout(4, 80, 24, &mut buf);
+    assert!(buf.starts_with("\x1b7\x1b[r\x1b8\x1b[J"), "{buf:?}");
+    buf.clear();
+    f.paint(&lines(4), None, &mut buf);
+    assert!(buf.contains("\x1b[21;1H\x1b[2K"), "every row anew: {buf:?}");
+    buf.clear();
+    f.layout(4, 80, 24, &mut buf);
+    assert_eq!(buf, "", "once");
+  }
+
+  #[test]
   fn a_resize_starts_over_below_the_output() {
     let mut f = Footer::default();
     let mut buf = String::new();
@@ -2164,6 +2147,124 @@ mod tests {
       selected: None,
       viewing: Target::Main,
     }
+  }
+
+  /// Two helpers at work and one done, under the box: each row says
+  /// what the helper was asked to do and what it does now; the done one
+  /// is its result.
+  #[test]
+  fn the_footer_shows_what_each_helper_does() {
+    use chook_protocol::{Event, HelperState, Usage, UsageUpdate};
+    use std::time::Duration;
+    let now = Instant::now();
+    let ago = |s: u64| now - Duration::from_secs(s);
+    let mut b = Book::default();
+    let usage = |p: u64, c: u64, cost: f64| {
+      Event::UsageUpdated(Box::new(UsageUpdate {
+        source: chook_protocol::UsageSource::Answer,
+        request: Usage::default(),
+        turn: Some(Usage {
+          prompt_tokens: Some(p),
+          completion_tokens: Some(c),
+          cost: Some(cost),
+          ..Usage::default()
+        }),
+        session_cost: None,
+        helpers_cost: None,
+        context: Default::default(),
+        budget: Default::default(),
+      }))
+    };
+    let model = || Event::RequestStarted { model: "m".into() };
+    let tool = |id: &str, label: &str| Event::ToolStarted {
+      id: id.into(),
+      tool: String::new(),
+      label: label.into(),
+      step: false,
+    };
+    b.update(
+      "packaging",
+      "app-packaging",
+      HelperState::Running,
+      None,
+      ago(252),
+    );
+    b.set_task(
+      "app-packaging",
+      Some("CMake install, CPack, udev rules".into()),
+    );
+    for _ in 0..7 {
+      b.event("packaging", "app-packaging", model());
+    }
+    b.event(
+      "packaging",
+      "app-packaging",
+      tool("1", "edit_file CMakeLists.txt"),
+    );
+    b.event("packaging", "app-packaging", usage(48_200, 3_100, 0.031));
+    b.update("tests", "app-tests", HelperState::Running, None, ago(130));
+    b.set_task("app-tests", Some("Run the test suites".into()));
+    b.event("tests", "app-tests", model());
+    b.event(
+      "tests",
+      "app-tests",
+      tool("2", "run `ctest --output-on-failure`"),
+    );
+    b.event(
+      "tests",
+      "app-tests",
+      Event::ToolFinished {
+        id: "2".into(),
+        outcome: chook_protocol::Outcome::Done,
+        title: None,
+        detail: None,
+        tool: None,
+      },
+    );
+    b.event("tests", "app-tests", model());
+    b.event("tests", "app-tests", usage(12_400, 900, 0.008));
+    b.update("docs", "app-docs", HelperState::Running, None, ago(62));
+    b.set_task("app-docs", Some("THIRD_PARTY.md and guides".into()));
+    b.event("docs", "app-docs", model());
+    b.event(
+      "docs",
+      "app-docs",
+      Event::AssistantDelta {
+        text: "Wrote THIRD_PARTY.md and the install guide.".into(),
+      },
+    );
+    b.update("docs", "app-docs", HelperState::Done, None, now);
+    b.set_result("app-docs", "app-docs finished · 2 files changed");
+    let idle = Idle {
+      status: Status {
+        model: "gemini".into(),
+        mode: "yolo".into(),
+        ..Status::default()
+      },
+      tasks: Vec::new(),
+      face: Some("(o>".into()),
+      to: None,
+      entries: panel::entries(&b, None, panel::Main::default(), now),
+      selected: None,
+      viewing: Target::Main,
+    };
+    let v = idle.view(100, 30, false);
+    println!("{}", v.lines.join("\n"));
+    let rows = &v.lines[v.lines.len() - 3..];
+    assert!(rows[0].contains("1 ● packaging"), "{rows:#?}");
+    assert!(rows[0].contains("CMake install, CPack"), "{rows:#?}");
+    assert!(rows[0].contains("editing CMakeLists.txt"), "{rows:#?}");
+    assert!(rows[0].trim_end().ends_with("4m12s"), "{rows:#?}");
+    assert!(
+      rows[1].contains("Run the test suites · thinking"),
+      "{rows:#?}"
+    );
+    assert!(rows[1].contains("last: ran `ctest"), "{rows:#?}");
+    assert!(rows[2].contains("3 ✓ docs"), "{rows:#?}");
+    assert!(
+      rows[2].contains("finished · 2 files changed · Wrote THIRD_PARTY.md"),
+      "{rows:#?}"
+    );
   }
 
   #[test]

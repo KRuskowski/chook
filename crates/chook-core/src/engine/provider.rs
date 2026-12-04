@@ -65,7 +65,7 @@ fn allowed_ports(lock: &Lock) -> Option<&[u16]> {
 
 /// The ports of `url` the lock keeps this process from: empty when it
 /// can reach them.
-fn blocked_ports(lock: &Lock, url: &str) -> Vec<u16> {
+pub(super) fn blocked_ports(lock: &Lock, url: &str) -> Vec<u16> {
   let Some(allowed) = allowed_ports(lock) else {
     return Vec::new();
   };
@@ -95,7 +95,11 @@ fn same_requests(a: &Provider, b: &Provider) -> bool {
 impl State {
   /// Provider `name` of the user's config as it is now, with its key:
   /// through the supervisor when the session has one, else read here.
-  fn load_provider(&self, name: &str, model: Option<&str>) -> Result<Provider> {
+  pub(super) fn load_provider(
+    &self,
+    name: &str,
+    model: Option<&str>,
+  ) -> Result<Provider> {
     let agent = self.session.agent.as_ref();
     if let Some(sup) = agent.and_then(|a| a.supervisor.clone()) {
       return tokio::task::block_in_place(|| {
@@ -188,6 +192,16 @@ impl State {
         provider: Some(name.to_string()),
         model: provider.model.clone(),
       };
+      // The new session starts with it, and so do later ones.
+      if effort.is_some() {
+        self.effort_chosen = true;
+      }
+      let effort = if self.effort_chosen {
+        effort.or(self.session.effort)
+      } else {
+        None
+      };
+      self.remember(name, &model, effort);
       let what = match &provider.model {
         Some(m) => format!("{m} via {name}"),
         None => name.to_string(),
@@ -205,18 +219,12 @@ impl State {
         restart: Some(restart.to_env()),
       });
     }
-    let client = Client::new(&provider)?;
-    self.shared.models.reset(client.clone());
-    self.session.client = client;
-    self.session.model = model.clone();
     if effort.is_some() {
       self.session.effort = effort;
+      self.effort_chosen = true;
     }
-    self.session.fit_effort();
-    self.fill_helper_model();
-    self.conv.provider = provider.name.clone();
-    self.session.provider = provider;
-    self.provider_switched = true;
+    self.use_provider(provider)?;
+    self.remember_choice();
     let at = match self.session.effort {
       Some(e) => format!(" at effort {e}"),
       None => String::new(),
@@ -257,6 +265,21 @@ impl State {
       model,
       restart: None,
     })
+  }
+
+  /// Goes on with `provider` (and its model, none: none yet) in this
+  /// process; the conversation goes with it.
+  pub(super) fn use_provider(&mut self, provider: Provider) -> Result<()> {
+    let client = Client::new(&provider)?;
+    self.shared.models.reset(client.clone());
+    self.session.client = client;
+    self.session.model = provider.model.clone().unwrap_or_default();
+    self.session.fit_effort();
+    self.fill_helper_model();
+    self.conv.provider = provider.name.clone();
+    self.session.provider = provider;
+    self.provider_switched = true;
+    Ok(())
   }
 
   fn reload_provider(&mut self) -> Result<Changed> {

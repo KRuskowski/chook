@@ -1,5 +1,5 @@
-//! The poultry: the hatching chick at the start with a chicken fact under
-//! the banner, the mascot in the status line, and chicken facts.
+//! The poultry: the chick's face in front of the name at the start, the
+//! mascot in the status line, and chicken facts.
 //!
 //! None of it is in the way: it only shows on a terminal, never delays
 //! input, and is off with `CHOOK_ANIMATIONS=off` or `fun = false` in the
@@ -14,7 +14,6 @@ use anstyle::{Color, Effects, Reset, RgbColor, Style};
 
 use crate::theme::{self, Theme};
 use crate::verbs;
-use crate::wrap;
 
 static FUN_OFF: AtomicBool = AtomicBool::new(false);
 
@@ -63,54 +62,80 @@ pub enum Mood {
 pub const ASLEEP_AFTER: Duration = Duration::from_secs(60);
 pub const HAPPY_FOR: Duration = Duration::from_millis(1800);
 pub const DIZZY_FOR: Duration = Duration::from_secs(4);
-/// How fast the happy wiggle goes.
-const WIGGLE: Duration = Duration::from_millis(150);
+/// The mascot blinks this long after the user last did something, and
+/// then again every this long, while it is awake.
+pub const BLINK_EVERY: Duration = Duration::from_secs(9);
+/// How long a blink lasts.
+pub const BLINK_FOR: Duration = Duration::from_millis(400);
+/// After a key the face holds still this long: no blink, no mood, so
+/// nothing moves while the user types.
+pub const TYPING_QUIET: Duration = Duration::from_secs(3);
 
-/// The mascot in the status line; its mood follows what happens.
+/// The mascot in the status line. It is still: the same face, with a
+/// short blink now and then while nothing happens, and a face of its
+/// mood (pleased after an answer, dizzy after an error, asleep after a
+/// minute without a key). Every face is three columns wide, so nothing
+/// after it moves, and none changes while the user types.
 #[derive(Debug, Clone)]
 pub struct Mascot {
   awake_since: Instant,
-  /// A mood that lasts until the instant, and when it started.
-  passing: Option<(Mood, Instant, Instant)>,
+  /// The user's last key (or click).
+  last_key: Option<Instant>,
+  /// A mood that lasts until the instant.
+  passing: Option<(Mood, Instant)>,
 }
 
 impl Mascot {
   pub fn new(now: Instant) -> Mascot {
     Mascot {
       awake_since: now,
+      last_key: None,
       passing: None,
     }
   }
 
-  /// The user did something: wakes the mascot up.
+  /// The user did something: wakes the mascot up and holds its face
+  /// still for a while.
   pub fn poke(&mut self, now: Instant) {
     self.awake_since = now;
+    self.last_key = Some(now);
   }
 
   /// An answer arrived (or a merge went through).
   pub fn cheer(&mut self, now: Instant) {
-    self.poke(now);
-    self.passing = Some((Mood::Happy, now, now + HAPPY_FOR));
+    self.awake_since = now;
+    self.passing = Some((Mood::Happy, now + HAPPY_FOR));
   }
 
   /// Something went wrong.
   pub fn stumble(&mut self, now: Instant) {
-    self.poke(now);
-    self.passing = Some((Mood::Dizzy, now, now + DIZZY_FOR));
+    self.awake_since = now;
+    self.passing = Some((Mood::Dizzy, now + DIZZY_FOR));
   }
 
   pub fn mood(&self, now: Instant) -> Mood {
     match self.passing {
-      Some((mood, _, until)) if now < until => mood,
+      Some((mood, until)) if now < until => mood,
       _ if now.duration_since(self.awake_since) >= ASLEEP_AFTER => Mood::Asleep,
       _ => Mood::Idle,
     }
   }
 
-  /// True while the face changes by itself (the wiggle), so the caller
-  /// redraws often.
-  pub fn animating(&self, now: Instant) -> bool {
-    self.mood(now) == Mood::Happy
+  /// True while the user types (a key within [`TYPING_QUIET`]).
+  fn typing(&self, now: Instant) -> bool {
+    self
+      .last_key
+      .is_some_and(|k| now.saturating_duration_since(k) < TYPING_QUIET)
+  }
+
+  /// True during a blink: [`BLINK_FOR`] every [`BLINK_EVERY`] of rest.
+  fn blinking(&self, now: Instant) -> bool {
+    let rest = now.saturating_duration_since(self.awake_since);
+    let Some(since) = rest.checked_sub(BLINK_EVERY) else {
+      return false;
+    };
+    let every = BLINK_EVERY.as_millis();
+    (since.as_millis() % every) < BLINK_FOR.as_millis()
   }
 
   /// The face to show now; `focused` (a high effort level) narrows the
@@ -121,19 +146,15 @@ impl Mascot {
     } else {
       eye(ascii)
     };
+    if self.typing(now) {
+      return format!("({e}>");
+    }
     match self.mood(now) {
+      Mood::Idle if self.blinking(now) => "(->".to_string(),
       Mood::Idle => format!("({e}>"),
-      Mood::Asleep => "(-> zZ".to_string(),
-      Mood::Dizzy => "(x_x)".to_string(),
-      Mood::Happy => {
-        let since = self.passing.map_or(now, |(_, start, _)| start);
-        let step = now.duration_since(since).as_millis() / WIGGLE.as_millis();
-        if step.is_multiple_of(2) {
-          "(^>".to_string()
-        } else {
-          "<^)".to_string()
-        }
-      }
+      Mood::Asleep => "(->".to_string(),
+      Mood::Dizzy => "(x>".to_string(),
+      Mood::Happy => "(^>".to_string(),
     }
   }
 }
@@ -203,112 +224,9 @@ pub fn gradient(word: &str, phase: f32, colors: bool) -> String {
   out
 }
 
-/// Frames of the chick hatching, each at most 5 lines.
-const SPLASH: &[&[&str]] = &[
-  &["   .--.", "  /    \\", " |      |", "  \\    /", "   '--'"],
-  &[
-    "   .--.",
-    "  /\\/\\/\\",
-    " |      |",
-    "  \\    /",
-    "   '--'",
-  ],
-  &[
-    "   _/\\_",
-    "  ( {e}> )",
-    " |      |",
-    "  \\    /",
-    "   '--'",
-  ],
-  &["    __", "   ({e}>", "  \\/\\/\\/", " |      |", "  '----'"],
-  &[
-    "    __",
-    "   ({e}>  !",
-    "  \\/\\/\\/",
-    " |      |",
-    "  '----'",
-  ],
-];
-
-/// How long each splash frame shows.
-pub const SPLASH_FRAME: Duration = Duration::from_millis(160);
-
-pub fn splash_frames() -> usize {
-  SPLASH.len()
-}
-
-/// Splash frame `i` for a terminal `columns` wide: the egg, and the name
-/// in a moving gradient beside it. Every line keeps the margins.
-pub fn splash(
-  i: usize,
-  version: &str,
-  columns: usize,
-  colors: bool,
-) -> Vec<String> {
-  let e = eye(ascii(colors));
-  let t = theme::current();
-  let phase = i as f32 / SPLASH.len() as f32;
-  let art = SPLASH[i.min(SPLASH.len() - 1)];
-  let room = columns.saturating_sub(2);
-  art
-    .iter()
-    .enumerate()
-    .map(|(row, line)| {
-      let line = line.replace("{e}", e);
-      let mut text = format!("{line:<12}");
-      let mut styled = paint(t.inline_code, &text, colors);
-      let extra = match row {
-        2 => Some(gradient("chook", phase, colors)),
-        3 => Some(paint(t.dim, &format!("v{version}"), colors)),
-        _ => None,
-      };
-      if let Some(extra) = extra {
-        text.push_str(&wrap::strip_ansi(&extra));
-        styled.push_str(&extra);
-      }
-      if wrap::width(&text) > room {
-        // Too narrow for the name: the egg alone, cut to fit.
-        styled = paint(t.inline_code, &wrap::truncate(&line, room), colors);
-      }
-      format!(" {styled}")
-    })
-    .collect()
-}
-
-fn paint(style: Style, text: &str, colors: bool) -> String {
-  if colors {
-    format!("{style}{text}{Reset}")
-  } else {
-    text.to_string()
-  }
-}
-
 /// The chick's face for one-off lines such as `/cluck`.
 pub fn face(colors: bool) -> String {
   format!("({}>", eye(ascii(colors)))
-}
-
-/// The one line the splash leaves behind: `(•> chook 0.1.0 · details`;
-/// without `fun`, just the name in the heading colour.
-pub fn banner(version: &str, details: &str, colors: bool, fun: bool) -> String {
-  let t = theme::current();
-  let rest = paint(t.dim, &format!("{version} · {details}"), colors);
-  if !fun {
-    return format!("{} {rest}", paint(t.heading, "chook", colors));
-  }
-  let face = format!("({}>", eye(ascii(colors)));
-  format!(
-    "{} {} {rest}",
-    paint(t.inline_code, &face, colors),
-    gradient("chook", 0.0, colors),
-  )
-}
-
-/// The line under the banner: `(•> Did you know: <fact>`, dim.
-pub fn banner_fact(fact: &str, colors: bool) -> String {
-  let t = theme::current();
-  let face = format!("({}>", eye(ascii(colors)));
-  paint(t.dim, &format!("{face} Did you know: {fact}"), colors)
 }
 
 /// The mascot now and then tells a fact in the status line while the box
@@ -453,6 +371,7 @@ pub fn egg() -> &'static str {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::wrap;
 
   #[test]
   fn moods_follow_what_happens() {
@@ -465,9 +384,7 @@ mod tests {
     let t1 = t0 + Duration::from_secs(100);
     m.cheer(t1);
     assert_eq!(m.mood(t1), Mood::Happy);
-    assert!(m.animating(t1));
     assert_eq!(m.mood(t1 + HAPPY_FOR), Mood::Idle);
-    assert!(!m.animating(t1 + HAPPY_FOR));
     m.stumble(t1);
     assert_eq!(m.mood(t1 + Duration::from_secs(1)), Mood::Dizzy);
     assert_eq!(m.mood(t1 + DIZZY_FOR), Mood::Idle);
@@ -507,13 +424,9 @@ mod tests {
     assert_eq!(m.face(t0, true, false), "(o>");
     m.cheer(t0);
     assert_eq!(m.face(t0, false, false), "(^>");
-    assert_eq!(m.face(t0 + WIGGLE, false, false), "<^)");
     m.stumble(t0);
-    assert_eq!(m.face(t0, false, false), "(x_x)");
-    assert_eq!(
-      Mascot::new(t0).face(t0 + ASLEEP_AFTER, true, false),
-      "(-> zZ"
-    );
+    assert_eq!(m.face(t0, false, false), "(x>");
+    assert_eq!(Mascot::new(t0).face(t0 + ASLEEP_AFTER, true, false), "(->");
     let frames: Vec<String> = (0..10).map(|f| pecking(f, true)).collect();
     assert_eq!(frames[0], "(o>");
     assert_eq!(frames[5], "(ov");
@@ -528,24 +441,6 @@ mod tests {
   }
 
   #[test]
-  fn splash_fits_and_falls_back_to_ascii() {
-    for columns in [20, 24, 40, 100] {
-      for i in 0..splash_frames() {
-        let lines = splash(i, "0.1.0", columns, true);
-        assert!(lines.len() <= 6);
-        for line in &lines {
-          assert!(wrap::width(line) < columns, "{columns}: {line:?}");
-          assert!(line.starts_with(' '));
-        }
-      }
-    }
-    let last = splash(splash_frames() - 1, "0.1.0", 80, false);
-    assert!(last.iter().all(|l| !l.contains('\x1b') && !l.contains('•')));
-    assert!(last[2].ends_with("chook"), "{last:?}");
-    assert!(last[1].contains("(o>"), "{last:?}");
-  }
-
-  #[test]
   fn gradients_keep_the_word() {
     let g = gradient("chook", 0.3, true);
     assert_eq!(wrap::strip_ansi(&g), "chook");
@@ -555,30 +450,44 @@ mod tests {
   }
 
   #[test]
-  fn banner_without_colour() {
-    assert_eq!(
-      banner("0.1.0", "gemini via work", false, true),
-      "(o> chook 0.1.0 · gemini via work"
+  fn the_mascot_is_still_and_never_moves_while_the_user_types() {
+    let t0 = Instant::now();
+    let ms = |n: u64| Duration::from_millis(n);
+    // Every face of a minute without a key, a frame each 50 ms: one
+    // face nearly all the time, a short blink every few seconds.
+    let m = Mascot::new(t0);
+    let frames: Vec<String> = (0..1200)
+      .map(|i| m.face(t0 + ms(i * 50), true, false))
+      .collect();
+    let changes = frames.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(
+      changes <= 2 * (60 / BLINK_EVERY.as_secs() as usize),
+      "{changes}"
     );
-    assert_eq!(
-      banner("0.1.0", "gemini via work", false, false),
-      "chook 0.1.0 · gemini via work"
-    );
-  }
-
-  #[test]
-  fn banner_fact_line() {
-    assert_eq!(
-      banner_fact("Chickens dream.", false),
-      "(o> Did you know: Chickens dream."
-    );
-    let t = theme::current();
-    // The Windows console gets the ASCII eye even with colours.
-    let eye = if cfg!(windows) { "o" } else { "•" };
-    assert_eq!(
-      banner_fact("Chickens dream.", true),
-      format!("{}({eye}> Did you know: Chickens dream.{Reset}", t.dim)
-    );
+    let still = frames.iter().filter(|f| *f == "(o>").count();
+    assert!(still * 100 / frames.len() >= 90, "{still} of 1200");
+    assert!(frames.iter().all(|f| f.chars().count() == 3), "{frames:?}");
+    // Typing: a key every 300 ms for half a minute, an answer arriving
+    // and an error meanwhile; the face never changes between frames.
+    let mut m = Mascot::new(t0);
+    let mut seen = Vec::new();
+    for i in 0..600 {
+      let now = t0 + ms(i * 50);
+      if i % 6 == 0 {
+        m.poke(now);
+      }
+      if i == 100 {
+        m.cheer(now);
+      }
+      if i == 300 {
+        m.stumble(now);
+      }
+      seen.push(m.face(now, true, false));
+    }
+    assert!(seen.iter().all(|f| f == "(o>"), "{seen:?}");
+    // Once the typing pauses, the face may show the mood again.
+    m.cheer(t0 + ms(32_000));
+    assert_eq!(m.face(t0 + ms(32_800), true, false), "(^>");
   }
 
   #[test]
@@ -608,10 +517,7 @@ mod tests {
     // Moods win over focus.
     m.cheer(t0);
     assert_eq!(m.face(t0, false, true), "(^>");
-    assert_eq!(
-      Mascot::new(t0).face(t0 + ASLEEP_AFTER, false, true),
-      "(-> zZ"
-    );
+    assert_eq!(Mascot::new(t0).face(t0 + ASLEEP_AFTER, false, true), "(->");
   }
 
   #[test]

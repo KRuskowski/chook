@@ -135,6 +135,17 @@ fn path() -> Result<std::path::PathBuf> {
 }
 
 fn run(command: ConfigCommand) -> Result<String> {
+  let show = matches!(command, ConfigCommand::Show { .. });
+  let out = run_command(command);
+  // A changed `default` or model wins over the provider and model chosen
+  // last before (see chook_core::choice).
+  if !show && let Ok(file) = config::load_file_config() {
+    chook_core::choice::Choice::current(&file);
+  }
+  out
+}
+
+fn run_command(command: ConfigCommand) -> Result<String> {
   // What the config says about models, for the one chook recommends
   // (an unreadable config is reported by the command itself).
   if let Ok(file) = config::load_file_config() {
@@ -465,6 +476,17 @@ fn show_text(r: &chook_protocol::ConfigReport) -> String {
     (Some(p), _) => out.push_str(&format!("provider in use: {p}\n")),
     (None, Some(e)) => out.push_str(&format!("no provider: {e}\n")),
     _ => {}
+  }
+  if let Some(c) = &r.last_choice {
+    let model = c
+      .model
+      .as_deref()
+      .map(|m| format!(" with {m}"))
+      .unwrap_or_default();
+    out.push_str(&format!(
+      "chosen last: {}{model} (new sessions start with it)\n",
+      c.provider
+    ));
   }
   out.push_str("\nproviders:\n");
   for p in &r.providers {

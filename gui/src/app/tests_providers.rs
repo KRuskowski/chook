@@ -365,6 +365,43 @@ fn a_provider_of_the_settings_shows_in_the_popover_start_screen_and_settings() {
 }
 
 #[test]
+fn the_start_screen_starts_with_the_provider_chosen_last() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut report = user_like(true);
+  report["last_choice"] = json!({"provider": "a2", "model": "llama"});
+  let mut rig = Rig::new(report);
+  let mut start = App::choose(size(), Vec::new());
+  start.load_config();
+  rig.run(&mut start);
+  // a2 is marked as the provider new sessions start with, and a folder
+  // opens without `-p`: chook starts with it by itself.
+  assert_eq!(start.start_provider_name().as_deref(), Some("a2"));
+  start.open(dir.path());
+  let launch = start.open_request.take().expect("a launch");
+  assert!(launch.args.is_empty(), "{launch:?}");
+  // The default picked on the start screen is passed on, since chook
+  // would otherwise start with a2.
+  assert!(start.click("start-provider:office"));
+  assert_eq!(start.start_provider_name().as_deref(), Some("office"));
+  start.open(dir.path());
+  let launch = start.open_request.take().expect("a launch");
+  assert_eq!(launch.args, ["-p", "office"], "{launch:?}");
+  // Back to a2: nothing to pass.
+  assert!(start.click("start-provider:a2"));
+  start.open(dir.path());
+  let launch = start.open_request.take().expect("a launch");
+  assert!(launch.args.is_empty(), "{launch:?}");
+  // A provider chosen last that lost its key: the default again.
+  let mut report = user_like(true);
+  report["last_choice"] = json!({"provider": "a1"});
+  rig.set_report(report);
+  let mut start = App::choose(size(), Vec::new());
+  start.load_config();
+  rig.run(&mut start);
+  assert_eq!(start.start_provider_name().as_deref(), Some("office"));
+}
+
+#[test]
 fn a_provider_without_a_key_is_greyed_and_leads_to_settings() {
   let dir = tempfile::tempdir().unwrap();
   let mut rig = Rig::new(user_like(true));

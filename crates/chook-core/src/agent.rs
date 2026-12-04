@@ -1041,6 +1041,116 @@ impl Agent {
     parts.join(" · ")
   }
 
+  /// What [`Agent::status`] says, as short rows for a header: the
+  /// folder, the mode, the kernel lock, the network, extra folders, the
+  /// commands and the helpers, each with its longer explanation.
+  pub fn summary(&self) -> Vec<chook_protocol::StatusRow> {
+    let row = |label: &str, value: String, detail: Option<String>| {
+      chook_protocol::StatusRow {
+        label: label.to_string(),
+        value,
+        detail,
+        fix: false,
+      }
+    };
+    let mode = self.mode();
+    let mut rows = Vec::new();
+    if let Some(name) = &self.folders.project {
+      rows.push(row("project", name.clone(), None));
+    }
+    if self.folders.multi() {
+      rows.push(row("folders", self.folders.summary(), None));
+    } else {
+      let root = crate::config::tilde(self.sandbox.root());
+      rows.push(row("folder", root, None));
+    }
+    let unconfined = self.unconfined_commands();
+    let (value, detail) = match mode {
+      Mode::Chat => (
+        "chat · no file tools".to_string(),
+        "no tools are offered to the model; Shift+Tab or /mode switches"
+          .to_string(),
+      ),
+      // A helper is in yolo for its tools whatever the user's mode.
+      Mode::Yolo if !helpers::is_helper() => (
+        if unconfined {
+          "yolo · only commands ask".to_string()
+        } else {
+          "yolo · no questions".to_string()
+        },
+        yolo_questions(&self.limits, unconfined),
+      ),
+      Mode::Plan => ("plan · read only".to_string(), mode.about().into()),
+      Mode::Ask => ("ask · every change asks".to_string(), mode.about().into()),
+      Mode::AutoEdit => (
+        "auto-edit · edits without asking".to_string(),
+        if unconfined {
+          format!(
+            "{}; commands still ask: they run without the sandbox here",
+            mode.about()
+          )
+        } else {
+          mode.about().to_string()
+        },
+      ),
+      Mode::Yolo => (mode.name().to_string(), mode.about().into()),
+    };
+    rows.push(row("mode", value, Some(detail)));
+    rows.push(row("sandbox", self.lock.describe(), None));
+    if let Lock::Applied(report) = &self.lock
+      && report.level != Level::NotEnforced
+    {
+      let net = report.network.describe();
+      let net = net
+        .strip_prefix("network: ")
+        .or_else(|| net.strip_prefix("network "))
+        .unwrap_or(&net)
+        .to_string();
+      rows.push(row("network", net, None));
+    }
+    let extra: Vec<String> = self
+      .sandbox
+      .extra()
+      .iter()
+      .map(|(path, writable)| {
+        let what = if *writable { "writes" } else { "reads" };
+        format!("{what} {}", path.display())
+      })
+      .collect();
+    if !extra.is_empty() {
+      rows.push(row("also", extra.join(" · "), None));
+    }
+    match &self.run {
+      Ok(r) if r.settings.enabled => {
+        let line = r.describe();
+        let value = line.strip_prefix("commands: ").unwrap_or(&line);
+        let value = value.replace(", network: ", ", network ");
+        rows.push(row("commands", value, None));
+      }
+      Ok(_) => {}
+      Err(why) => rows.push(row("commands", "off".into(), Some(why.clone()))),
+    }
+    match &self.helpers {
+      Ok(h) => {
+        let line = h.status(self.orchestrate());
+        let value = line.strip_prefix("helpers: ").unwrap_or(&line);
+        rows.push(row("helpers", value.to_string(), None));
+      }
+      Err(why) if mode != Mode::Chat => {
+        if let Some((value, detail, fix)) = why.row() {
+          rows.push(chook_protocol::StatusRow {
+            label: "helpers".into(),
+            value,
+            detail: Some(detail),
+            fix,
+          });
+        }
+      }
+      Err(_) => {}
+    }
+    rows
+  }
+
   /// Instructions added in front of the user's own system prompt.
   pub fn system_prompt(&self) -> String {
     let name = self
