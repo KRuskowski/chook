@@ -70,7 +70,7 @@ chook --login mistral      # or name it
 chook --logout mistral     # forget the stored key again
 ```
 
-`chook --login` lists the built-in providers and those in your config file, plus "another OpenAI-compatible server", which asks for the server's base URL and a short name (lowercase letters, digits, `-` and `_`) and adds a `[providers.<name>]` section to the config file. A base URL without a path (`http://localhost:8080`) gets `/v1` when the server lists its models only there. Naming a provider chook does not know (`chook --login work`) offers the same.
+`chook --login` lists the built-in providers and those in your config file, plus "another OpenAI-compatible server", which asks for the server's base URL and a short name (letters, digits, `-` and `_`, starting with a letter or a digit, at most 40 characters; capital letters are fine, e.g. `work` or `OpenAI-Test`) and adds a `[providers.<name>]` section to the config file. A base URL without a path (`http://localhost:8080`) gets `/v1` when the server lists its models only there. Naming a provider chook does not know (`chook --login work`) offers the same.
 
 The key is typed without being shown. It is never accepted on the command line, never logged, and never written into the config file. chook tries it right away with `GET <url>/models`, which costs nothing:
 
@@ -115,6 +115,8 @@ The tiers are chook's built-in table, corrected or extended by `[models."NAME"]`
 | macOS | the login Keychain (service `chook`, account = provider name) |
 | Linux with a running Secret Service (GNOME Keyring, KWallet with its Secret Service, KeePassXC) | that keyring (attributes `service` = `chook`, `username` = provider name) |
 | Linux without one | the file `keys/<provider>` next to the config file, e.g. `~/.config/chook/keys/mistral`, readable only by you (folder 0700, file 0600) |
+
+For a provider name with capital letters, chook writes each capital as `+` and the letter in lowercase, both in the keyring and in the file name: the key of `OpenAI-Test` is kept as `+open+a+i-+test`, so `Work` and `work` never share a key, also where the system ignores case in names (Windows, macOS). Names in lowercase are used as they are. The same name rule applies in `chook --login`, `chook config login NAME` and the desktop app's Settings › Providers.
 
 On Linux chook only uses a Secret Service that is already running. It asks the session bus whether `org.freedesktop.secrets` has an owner, which never starts anything; it does not let D-Bus start a keyring for it, because that can open a "create a new wallet" window in the middle of your desktop. chook says where it put the key. A key stored in a file is found later even when a keyring runs by then.
 

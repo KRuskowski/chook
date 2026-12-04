@@ -13,7 +13,9 @@ use std::collections::HashMap;
 
 use super::provider_list::{self, RowBusy};
 use super::*;
-use chook_protocol::{ConfigReport, LoginReport, ProviderReport};
+use chook_protocol::{
+  ConfigReport, LoginReport, ProviderReport, provider_name,
+};
 
 /// The sections of the view, in the rail's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2046,17 +2048,13 @@ impl App {
     let url = form.url.trim().to_string();
     let model = form.model.trim().to_string();
     let key = clean_key(&form.key);
+    // The rule `chook config login` checks too, so that a name the
+    // form takes can keep its key.
+    let bad_name = provider_name::check(&name).err();
     let error = if name.is_empty() {
       Some("give the provider a short name, e.g. work".to_string())
-    } else if !name
-      .chars()
-      .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-      || name.len() > 40
-    {
-      Some(
-        "a provider's name has letters, digits, - and _ only (at most 40)"
-          .to_string(),
-      )
+    } else if let Some(why) = bad_name {
+      Some(format!("{why} (e.g. work or OpenAI-Test)"))
     } else if form.new && known.contains(&name) {
       Some(format!(
         "there is a provider called {name} already: change it with Edit \

@@ -1517,7 +1517,10 @@ mod tests {
     let text = ui.text();
     assert!(text.contains(OTHER_SERVER), "{text}");
     assert!(text.contains("must start with http://"), "{text}");
-    assert!(text.contains("lowercase"), "{text}");
+    assert!(
+      text.contains("use only letters, digits, - and _ in the name"),
+      "{text}"
+    );
     assert!(text.contains("`openai` is taken"), "{text}");
     assert!(
       text.contains("does not list a model called `model-c`"),
@@ -1737,6 +1740,61 @@ mod tests {
     assert!(done.unwrap().is_none());
     assert_eq!(s.stored("gone"), None);
     assert!(ui.warned.last().unwrap().contains("Could not check"));
+  }
+
+  #[tokio::test]
+  async fn a_name_with_capital_letters_is_logged_in_and_keeps_its_key() {
+    let url = mock(false);
+    let s = Setup::new("# Mine.\n", false);
+    // A new server named with capitals, as `chook config login Work`.
+    let mut ui = Scripted {
+      url: Some(url.clone()),
+      key: Some(GOOD.into()),
+      model: Some("model-a".into()),
+      ..Scripted::default()
+    };
+    let done = login(&s.file(), Some("Work"), &mut ui, &s.env).await;
+    assert!(done.unwrap().is_some(), "{:?}", ui.warned);
+    assert_eq!(s.stored("Work").as_deref(), Some(GOOD));
+    assert_eq!(s.stored("work"), None);
+    let cfg = s.file();
+    assert_eq!(cfg.providers["Work"].url.as_deref(), Some(url.as_str()));
+    // The same through the name prompt of `chook --login`.
+    let mut ui = Script::new(vec![
+      Answer::Yes, // set it up as a new server
+      Answer::Line(url.clone()),
+      Answer::Secret(GOOD.into()),
+      Answer::Line("".into()), // no default model
+      Answer::No,              // not the default
+    ]);
+    let done = login(&s.file(), Some("OpenAI-Test"), &mut ui, &s.env)
+      .await
+      .unwrap();
+    ui.done();
+    assert!(done.is_some());
+    assert_eq!(s.stored("OpenAI-Test").as_deref(), Some(GOOD));
+    // A provider of the config file with capitals that has its key
+    // from a file of its own keeps it; a new key is stored beside it.
+    let key_file = s.dir.path().join("lab-key");
+    std::fs::write(&key_file, "sk-from-file\n").unwrap();
+    let text = format!(
+      "[providers.Lab]\nurl = \"{url}\"\nmodel = \"model-a\"\n\
+       key_file = '{}'\n",
+      key_file.display()
+    );
+    std::fs::write(s.dir.path().join("config.toml"), text).unwrap();
+    let lab = config::all_providers(&s.file())
+      .into_iter()
+      .find(|d| d.name == "Lab")
+      .unwrap();
+    assert_eq!(lab.key.resolve().unwrap().as_deref(), Some("sk-from-file"));
+    let mut ui = Scripted {
+      key: Some(GOOD.into()),
+      ..Scripted::default()
+    };
+    let done = login(&s.file(), Some("Lab"), &mut ui, &s.env).await;
+    assert!(done.unwrap().is_some(), "{:?}", ui.warned);
+    assert_eq!(s.stored("Lab").as_deref(), Some(GOOD));
   }
 
   #[test]

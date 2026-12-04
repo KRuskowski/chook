@@ -741,6 +741,54 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
   );
 }
 
+/// The form takes the names chook can keep a key for, capital letters
+/// too, and says why another one cannot be, before chook is asked: the
+/// same rule as `chook config login NAME`.
+#[test]
+fn a_new_provider_takes_the_names_chook_takes() {
+  let mut rig = Rig::new();
+  let mut app = App::choose(size(), Vec::new());
+  app.open_settings(Section::Providers);
+  rig.run(&mut app);
+  app.click("cfg-add");
+  app.click("cfg-add-own");
+  app.frame(size(), 0.0);
+  let error_for = |app: &mut App, name: &str| {
+    if let Some(f) = app.login_form() {
+      f.provider = name.into();
+      f.url = "https://llm.example.com/v1".into();
+      f.key = "sk-test".into();
+    }
+    app.click("cfg-login-go");
+    app
+      .settings_view
+      .as_ref()
+      .unwrap()
+      .login
+      .clone()
+      .unwrap()
+      .error
+  };
+  for (name, why) in [
+    ("-work", "must start with a letter or a digit"),
+    ("my work", "use only letters, digits, - and _"),
+    ("Con", "reserved file name on Windows"),
+    ("a.b", "use only letters, digits, - and _"),
+  ] {
+    let e = error_for(&mut app, name).unwrap_or_default();
+    assert!(e.contains(why), "{name}: {e}");
+  }
+  assert!(rig.cli.changes().is_empty(), "nothing was sent");
+  // Capital letters are fine: the name goes to chook as typed.
+  assert_eq!(error_for(&mut app, "OpenAI-Test"), None);
+  rig.run(&mut app);
+  let (args, _) = rig.cli.changes().last().cloned().unwrap();
+  assert!(
+    args.windows(2).any(|w| w == ["login", "OpenAI-Test"]),
+    "{args:?}"
+  );
+}
+
 #[test]
 fn the_commands_settings_are_written_by_chook() {
   let mut rig = Rig::new();
