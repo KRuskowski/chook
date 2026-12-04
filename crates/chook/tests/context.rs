@@ -308,13 +308,22 @@ impl Drop for Server {
 #[cfg(windows)]
 fn hold(path: &Path) -> Option<std::fs::File> {
   use std::os::windows::fs::OpenOptionsExt;
-  // FILE_SHARE_READ only.
-  let file = std::fs::OpenOptions::new()
-    .read(true)
-    .share_mode(0x1)
-    .open(path)
-    .unwrap();
-  Some(file)
+  // FILE_SHARE_READ only. While chook itself still writes the file, such
+  // an open is refused (sharing violation); a reader then tries again.
+  let deadline = Instant::now() + Duration::from_secs(10);
+  loop {
+    match std::fs::OpenOptions::new()
+      .read(true)
+      .share_mode(0x1)
+      .open(path)
+    {
+      Ok(file) => return Some(file),
+      Err(e) if e.raw_os_error() == Some(32) && Instant::now() < deadline => {
+        thread::sleep(Duration::from_millis(20));
+      }
+      Err(e) => panic!("cannot open {}: {e}", path.display()),
+    }
+  }
 }
 
 #[cfg(not(windows))]
