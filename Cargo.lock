@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "chook"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "chook-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "chook-protocol"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "schemars",
  "serde",
