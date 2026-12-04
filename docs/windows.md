@@ -118,7 +118,9 @@ An editor that hands the file to an already open window and returns at once must
 
 `/login` and `chook --login` keep keys in the Windows Credential Manager (service `chook`, the provider's name as the account). Windows does not offer the Credential Manager to every kind of login: after an ssh login with a key, in a service, or in a scheduled task that runs without a saved password it cannot be reached. With `key_store = "auto"` (the default) chook then keeps the key in a file of its own in `%APPDATA%\chook\keys\` and finds it there later; `/login` says so when it saves. With `key_store = "keyring"` chook refuses instead and says why.
 
-The sandboxed chook never reads the Credential Manager, the key file or the config file itself: the chook outside reads them (and runs a `key_cmd`) and hands the result in, as chook on Linux reads them before the lock goes on. `/login` saves through the supervisor.
+The sandboxed chook never reads the Credential Manager, the key file or the config file itself: the chook outside reads them (and runs a `key_cmd`) and hands the result in, as chook on Linux reads them before the lock goes on; it also hands in which provider it chose, so a provider whose key only the chook outside can see is used without being the default. `/login` saves through the supervisor.
+
+chook 0.2.9 and earlier did not hand in the provider: with no `default` in the config file, the sandboxed chook looked for a key itself, found none, and stopped with "no provider is set up", although `chook --providers` showed the provider with its key (see [providers.md](providers.md#no-provider-is-set-up)).
 
 ## The desktop app
 

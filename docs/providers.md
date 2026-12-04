@@ -15,7 +15,9 @@ chook -p groq -l         # list its models
 3. else, for a continued conversation (`-c`, `--resume`), the provider it was saved with
 4. else the provider you chose last in a session (see [The provider and model you chose last](#the-provider-and-model-you-chose-last))
 5. else `default = "NAME"` in the config file
-6. else the first built-in provider with a key (its key variable is set, or a key was stored with `chook --login`), in the order of the table below
+6. else the first provider with a key (its key variable is set, a key was stored with `chook --login`, or its section names a `key_file` that is there or a `key_cmd`): the built-in ones in the order of the table below, then those of the config file by name
+7. else the first provider of the config file that needs no key (`auth = "none"`, a local server)
+8. else, when the config file has exactly one provider section, that one: chook then says exactly what its key lacks (that `chook --login NAME` stores one, or which key file it cannot read) instead of "no provider is set up"
 
 `--url URL` (or `CHOOK_URL`) skips all of this and sends the key from `CHOOK_API_KEY` as a Bearer token. Handy for a quick test:
 
@@ -23,7 +25,27 @@ chook -p groq -l         # list its models
 CHOOK_API_KEY=... chook --url https://llm.example.com/v1 -m some-model "hi"
 ```
 
-`chook --providers` marks the provider in use with `*` and says which of these rules picked it (rules 1, 2, 5 and 6; it does not look at conversations or at your last choice).
+`chook --providers` marks the provider in use with `*` and says which of these rules picked it (rules 1, 2 and 5 to 8; it does not look at conversations or at your last choice).
+
+On Windows the sandboxed chook (see [windows.md](windows.md#the-sandbox-appcontainer)) cannot read the Credential Manager or key files. It uses the provider the chook outside chose with them, and the key that one handed over.
+
+### "no provider is set up"
+
+chook says this when none of the rules above found a provider. The message says which config file it read, or that there is none at the place it looked, and, when the file has providers, why each one cannot be used, for example:
+
+```
+error: no provider is set up. The config file ~\AppData\Roaming\chook\config.toml has providers, but none can be used here:
+  home: key_file ~\keys\home not found
+  work: no key; `chook --login work` stores one
+Run `chook --login home` to store its key, or choose one with `chook config set default home`; `chook --providers` shows every provider
+```
+
+What to check:
+
+- **The config file is not the one you edited.** The message and `chook --providers` (last line, `config:`) name the file chook reads: `CHOOK_CONFIG` if it is set, otherwise `~/.config/chook/config.toml` on Linux, `~/Library/Application Support/chook/config.toml` on macOS and `%APPDATA%\chook\config.toml` on Windows. The desktop app reads and writes the same file, through chook.
+- **The key is somewhere chook does not look.** `chook --providers` shows for each provider where its key comes from, or why there is none (`✗ $WORK_KEY (not set)`, `✗ ~/keys/home (file not found)`). A variable set in one terminal is not set in another one, nor for the desktop app started from the Start menu or the desktop; `chook --login NAME` stores the key so that every chook finds it.
+- **Several providers, none of them the default.** `chook config set default NAME` (or the circle next to the provider in the desktop app's Settings › Providers) makes one the default; it is then used, and if its key is missing the message says so for that provider.
+- **chook 0.2.9 and earlier on Windows**: a provider set up with `chook --login` or the desktop app's Settings, without making it the default, gave this message although `chook --providers` showed it with a key: the sandboxed chook looked for a key itself and found none. Update chook, or make the provider the default (`chook config set default NAME`), or pass `-p NAME`.
 
 ### The provider and model you chose last
 

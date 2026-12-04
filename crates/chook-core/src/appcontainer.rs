@@ -1902,6 +1902,11 @@ struct Handoff {
   config: Option<(PathBuf, String)>,
   /// The provider chosen and its key.
   provider: Option<(String, Option<String>)>,
+  /// The provider the warden's settings choose when nothing names one
+  /// (no `-p`, `$CHOOK_PROVIDER` or `default`): the first with a key it
+  /// could see.
+  #[serde(default)]
+  auto_provider: Option<String>,
   /// Piped input, read by the warden.
   stdin: Option<String>,
   /// The supervisor's pipes (inherited handles) and the helpers'
@@ -1987,6 +1992,14 @@ pub fn handed_key(provider: &str) -> Option<Option<String>> {
   (name == provider).then(|| key.clone())
 }
 
+/// The provider the warden's settings choose when nothing names one.
+/// The confined copy chooses again from the same settings, but cannot
+/// see the keys the warden saw (stored keys, key files): without `-p`,
+/// `$CHOOK_PROVIDER` or `default`, it takes this one.
+pub fn handed_provider() -> Option<String> {
+  HANDOFF.get()?.auto_provider.clone()
+}
+
 /// The piped input the warden read (`Some(None)`: there was none).
 pub fn handed_stdin() -> Option<Option<String>> {
   HANDOFF.get().map(|h| h.stdin.clone())
@@ -2025,6 +2038,9 @@ pub struct Carry {
   pub config: Option<(PathBuf, String)>,
   pub provider: String,
   pub key: Option<String>,
+  /// What the settings choose when nothing names a provider (see
+  /// [`handed_provider`]).
+  pub auto_provider: Option<String>,
   pub provider_url: String,
   /// Proxy URLs from the environment.
   pub proxies: Vec<String>,
@@ -2270,6 +2286,7 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
   let handoff = Handoff {
     config: carry.config,
     provider: Some((carry.provider, carry.key)),
+    auto_provider: carry.auto_provider,
     stdin: carry.stdin,
     supervisor: pipes
       .zip(carry.confinement)

@@ -1851,6 +1851,11 @@ fn carry(
       .map(|p| (p, file.text.as_deref().unwrap_or_default().to_string())),
     provider: provider.name.clone(),
     key: provider.key.clone(),
+    // The sandboxed copy cannot see stored keys and key files: what the
+    // settings choose with them, for when nothing names a provider.
+    auto_provider: config::choose_provider(file, &config::Overrides::default())
+      .ok()
+      .map(|s| s.def.name),
     provider_url: provider.url.clone(),
     proxies: settings::proxy_urls(),
     stdin: piped.map(str::to_string),

@@ -656,6 +656,10 @@ pub struct LoginForm {
   pub model: String,
   /// Make it the default provider.
   pub default: bool,
+  /// The login makes it the default at once, without a model: no
+  /// provider was the default (a session then picks a model from its
+  /// list).
+  pub default_now: bool,
   /// `chook config login` runs.
   pub busy: bool,
   /// Seconds it has run: a server that was asleep can take a while.
@@ -1220,7 +1224,9 @@ impl App {
                 provider: f.provider.trim().to_string(),
                 new: f.new || f.service,
                 keyless: true,
-                make_default: f.default && f.model.trim().is_empty(),
+                make_default: f.default
+                  && !f.default_now
+                  && f.model.trim().is_empty(),
                 ..Added::default()
               };
               v.saved =
@@ -1773,7 +1779,9 @@ impl App {
       .settings_view
       .as_ref()
       .and_then(|v| v.login.as_ref())
-      .is_some_and(|f| f.default && f.model.trim().is_empty());
+      .is_some_and(|f| {
+        f.default && !f.default_now && f.model.trim().is_empty()
+      });
     let outcome = outcome.map(|a| Added {
       new,
       make_default,
@@ -2018,6 +2026,15 @@ impl App {
       .as_ref()
       .map(|r| r.providers.iter().map(|p| p.name.clone()).collect())
       .unwrap_or_default();
+    // No provider is the default: this one becomes it at once, with or
+    // without a model. Otherwise nothing chooses it when its key is out
+    // of chook's reach (the Windows sandbox), and other programs reading
+    // the config file see no provider at all.
+    let none_default = self
+      .config
+      .report
+      .as_ref()
+      .is_some_and(|r| !r.providers.iter().any(|p| p.default));
     let Some(form) = self.login_form() else {
       return;
     };
@@ -2078,9 +2095,10 @@ impl App {
     // The key leaves the form for chook's stdin.
     form.key.clear();
     let model = (!model.is_empty()).then_some(model);
-    // The default only with a model: chosen after the login otherwise
-    // (see Added::make_default).
-    let default = default && model.is_some();
+    // The default only with a model, unless there is none: chosen after
+    // the login otherwise (see Added::make_default).
+    let default = default && (model.is_some() || none_default);
+    form.default_now = default && model.is_none();
     let job = if key.is_empty() {
       // A server without a key (a local one): only its settings.
       let mut changes = vec![(format!("providers.{name}.url"), Some(url))];

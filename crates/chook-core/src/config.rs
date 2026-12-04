@@ -742,6 +742,10 @@ pub enum Reason {
   Config,
   /// The first provider whose key is available.
   Auto,
+  /// The first provider of the config file that takes no key.
+  Keyless,
+  /// The only provider in the config file.
+  Only,
 }
 
 impl Reason {
@@ -752,6 +756,12 @@ impl Reason {
       Reason::Env => format!("${PROVIDER_ENV}"),
       Reason::Config => "default in the config file".into(),
       Reason::Auto => "auto-detected: first provider with a key".into(),
+      Reason::Keyless => {
+        "auto-detected: first provider in the config file that needs no \
+         key"
+          .into()
+      }
+      Reason::Only => "the only provider in the config file".into(),
     }
   }
 }
@@ -1499,20 +1509,136 @@ pub fn choose_provider(
         })?;
     return Ok(Selection { def, reason });
   }
-  // Preset order is the preference order for auto-detection.
-  match defs.into_iter().find(|d| d.key.looks_available()) {
-    Some(def) => Ok(Selection {
-      def,
-      reason: Reason::Auto,
-    }),
-    None => bail!(
-      "no provider is set up. Run `chook --login` to enter an API key, set \
-       an API key variable ({}), or add a provider to the config file \
-       (`chook --init-config` writes a commented one); `chook --providers` \
-       shows what is available",
-      preset_key_vars().join(", ")
-    ),
+  match auto_detect(file, &defs) {
+    Some((def, reason)) => Ok(Selection { def, reason }),
+    None => bail!(no_provider_text(file, &defs, config_path().as_deref())),
   }
+}
+
+/// The provider a run without `-p`, `$CHOOK_PROVIDER` or `default` uses,
+/// and why:
+///
+/// 1. in the Windows sandbox, the one the warden's settings choose: it
+///    read the keys that the sandbox cannot (stored keys, key files);
+/// 2. the first provider whose key is available, in preset order (the
+///    built-in ones first, then those of the config file by name);
+/// 3. the first provider of the config file that takes no key;
+/// 4. the only provider of the config file, whatever its key: its own
+///    error then says what is missing.
+fn auto_detect(
+  file: &FileConfig,
+  defs: &[ProviderDef],
+) -> Option<(ProviderDef, Reason)> {
+  #[cfg(windows)]
+  if let Some(name) = crate::appcontainer::handed_provider()
+    && let Some(def) = defs.iter().find(|d| d.name == name)
+  {
+    return Some((def.clone(), Reason::Auto));
+  }
+  if let Some(def) = defs.iter().find(|d| d.key.looks_available()) {
+    return Some((def.clone(), Reason::Auto));
+  }
+  let in_file = |d: &&ProviderDef| file.providers.contains_key(&d.name);
+  if let Some(def) = defs
+    .iter()
+    .filter(in_file)
+    .find(|d| d.auth == Auth::None && !d.url.is_empty())
+  {
+    return Some((def.clone(), Reason::Keyless));
+  }
+  if file.providers.len() == 1 {
+    return defs.iter().find(in_file).map(|d| (d.clone(), Reason::Only));
+  }
+  None
+}
+
+/// Why a provider cannot be used: what its key source lacks, or its
+/// missing address.
+pub fn unusable_why(def: &ProviderDef) -> String {
+  if def.url.is_empty() {
+    return "no url in its section".into();
+  }
+  let status = def.key.status();
+  match (&def.key.key_file, &def.key.key_env, status.note) {
+    (Some(f), _, Some("file not found")) => {
+      format!("key_file {} not found", tilde(&expand_tilde(f)))
+    }
+    (None, Some(var), Some("not set")) => {
+      format!("${var} is not set and no key is stored")
+    }
+    _ if inside_sandbox() => format!(
+      "no key that chook can read in its sandbox; `chook --login {}` \
+       stores one",
+      def.name
+    ),
+    _ => format!("no key; `chook --login {}` stores one", def.name),
+  }
+}
+
+/// This process is chook's confined copy in the Windows sandbox, which
+/// cannot read stored keys or key files.
+#[cfg(windows)]
+fn inside_sandbox() -> bool {
+  crate::appcontainer::inside()
+}
+
+#[cfg(not(windows))]
+fn inside_sandbox() -> bool {
+  false
+}
+
+/// The error when no provider can be chosen: which config file was read
+/// (or that there is none), why each of its providers cannot be used,
+/// and what to do. Never shows a key.
+fn no_provider_text(
+  file: &FileConfig,
+  defs: &[ProviderDef],
+  path: Option<&Path>,
+) -> String {
+  let vars = preset_key_vars().join(", ");
+  let shown = path.map(tilde);
+  let mut out = String::from("no provider is set up");
+  let configured: Vec<&ProviderDef> = defs
+    .iter()
+    .filter(|d| file.providers.contains_key(&d.name))
+    .collect();
+  match (&shown, file.text.is_some()) {
+    (Some(path), true) if configured.is_empty() => {
+      out.push_str(&format!(" (the config file {path} names no provider)"));
+    }
+    (Some(path), true) => {
+      out.push_str(&format!(
+        ". The config file {path} has providers, but none can be used \
+         here:"
+      ));
+      for def in &configured {
+        out.push_str(&format!("\n  {}: {}", def.name, unusable_why(def)));
+      }
+      let first = configured[0].name.as_str();
+      out.push_str(&format!(
+        "\nRun `chook --login {first}` to store its key, or choose one with \
+         `chook config set default {first}`"
+      ));
+      if inside_sandbox() {
+        out.push_str(
+          " (chook runs in its Windows sandbox here, where stored keys \
+           and key files cannot be read)",
+        );
+      }
+      out.push_str("; `chook --providers` shows every provider");
+      return out;
+    }
+    (Some(path), false) => {
+      out.push_str(&format!(" (there is no config file at {path})"));
+    }
+    (None, _) => out.push_str(" (this system has no config folder)"),
+  }
+  out.push_str(&format!(
+    ". Run `chook --login` to enter an API key, set an API key variable \
+     ({vars}), or add a provider to the config file (`chook --init-config` \
+     writes a commented one); `chook --providers` shows what is available"
+  ));
+  out
 }
 
 impl Provider {
