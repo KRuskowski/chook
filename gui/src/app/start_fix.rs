@@ -8,6 +8,9 @@
 //!   `providers.NAME.model` and starts chook again; or another provider.
 //! - The default provider is unknown or cannot be used (no address, no
 //!   key): another provider that is ready becomes the default.
+//! - No provider was chosen ("no provider is set up": no default, and
+//!   none that chook could see a key for): one that is ready becomes the
+//!   default.
 //!
 //! "Open Settings" is always there, and Try again stays.
 
@@ -30,6 +33,8 @@ pub enum StartProblem {
   /// The default provider (when named) is unknown, or has no address or
   /// no key.
   Provider(Option<String>),
+  /// chook chose no provider at all.
+  NoProvider,
 }
 
 /// Where the start-failed screen's fix is.
@@ -71,8 +76,13 @@ pub fn diagnose<'a>(
         return Some(StartProblem::Provider(Some(name)));
       }
     }
-    if line.contains("has no url in the config file") {
+    if line.contains("has no url in the config file")
+      || line.contains("needs a key")
+    {
       return Some(StartProblem::Provider(named(line, "provider ")));
+    }
+    if line.contains("no provider is set up") {
+      return Some(StartProblem::NoProvider);
     }
   }
   None
@@ -276,6 +286,20 @@ mod tests {
       diagnose("", key.iter()),
       Some(StartProblem::Provider(Some("z".into())))
     );
+    let needs = log(&[
+      "error: provider `w` needs a key: run `chook --login w`, or set \
+       key_env, key_file, key_cmd or key in its config section",
+    ]);
+    assert_eq!(
+      diagnose("", needs.iter()),
+      Some(StartProblem::Provider(Some("w".into())))
+    );
+    let none = log(&[
+      "error: no provider is set up. The config file ~/x/config.toml has \
+       providers, but none can be used here:",
+      "  work: no key; `chook --login work` stores one",
+    ]);
+    assert_eq!(diagnose("", none.iter()), Some(StartProblem::NoProvider));
     assert_eq!(
       diagnose("exit status 1", log(&["error: disk full"]).iter()),
       None

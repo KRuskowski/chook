@@ -118,14 +118,28 @@ pub fn start_fix(app: &App, p: &StartProblem, width: f32) -> Vec<Widget> {
       ));
       let others = app.fix_providers(name.as_deref());
       if others.is_empty() {
+        lines.push(no_other_provider(app));
+      } else {
+        lines.extend(provider_choices(app, &others));
+      }
+    }
+    StartProblem::NoProvider => {
+      lines.push(ui::markdown(
+        Some("fix".into()),
+        "**chook found no provider to use.** Choose one: it becomes the \
+         default, and chook starts again.",
+        small_md(theme, c.text, 14.0),
+      ));
+      let ready = app.fix_providers(None);
+      if ready.is_empty() {
         lines.push(ui::label(
-          "No other provider is ready (with its key and model): add one \
-           in Settings.",
+          "No provider is ready (with its key and model): add one in \
+           Settings.",
           12.5,
           c.text_secondary,
         ));
       } else {
-        lines.extend(provider_choices(app, &others));
+        lines.extend(provider_choices(app, &ready));
       }
     }
   }
@@ -141,6 +155,16 @@ pub fn start_fix(app: &App, p: &StartProblem, width: f32) -> Vec<Widget> {
     lines.push(problem(app, e));
   }
   lines
+}
+
+/// The line when no other provider is ready.
+fn no_other_provider(app: &App) -> Widget {
+  ui::label(
+    "No other provider is ready (with its key and model): add one in \
+     Settings.",
+    12.5,
+    app.theme.colors.text_secondary,
+  )
 }
 
 /// A button per provider that can take over.

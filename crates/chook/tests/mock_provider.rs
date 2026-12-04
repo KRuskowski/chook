@@ -529,6 +529,134 @@ fn none_auth_without_any_key() {
   assert_no_auth(&mock.only_request());
 }
 
+/// A server without a key, the only thing in the config file, without
+/// `default`: it is what the user set up, so a plain `chook` uses it
+/// (it once said "no provider is set up").
+#[test]
+fn a_keyless_server_in_the_config_file_is_used_without_default() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("keyless-auto");
+  sb.write_config(&format!(
+    "[providers.local]\nurl = \"{}\"\nauth = \"none\"\nmodel = \"m\"\n",
+    mock.url
+  ));
+  let out = sb.run(&["-q", "hi"], &[]);
+  assert_ok(&out);
+  assert_eq!(stdout(&out), "Hello from the mock\n");
+  assert_no_auth(&mock.only_request());
+  let out = sb.run(&["--providers"], &[]);
+  assert!(
+    stdout(&out).contains(
+      "* local is used (auto-detected: first provider in the config file \
+       that needs no key)"
+    ),
+    "{}",
+    stdout(&out)
+  );
+}
+
+/// The only provider of the config file, without `default` and without
+/// a key chook can find: chook takes it and says what its key lacks,
+/// not "no provider is set up".
+#[test]
+fn the_only_provider_in_the_config_file_says_what_its_key_lacks() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("only-provider");
+  sb.write_config(&format!(
+    "key_store = \"file\"\n\n[providers.work]\nurl = \"{}\"\n\
+     model = \"m\"\n",
+    mock.url
+  ));
+  let out = sb.run(&["-q", "hi"], &[]);
+  assert!(!out.status.success());
+  let err = stderr(&out);
+  assert!(!err.contains("no provider is set up"), "{err}");
+  assert!(
+    err.contains("provider `work` needs a key: run `chook --login work`"),
+    "{err}"
+  );
+  let out = sb.run(&["--providers"], &[]);
+  assert!(
+    stdout(&out).contains("* work is used (the only provider in the config"),
+    "{}",
+    stdout(&out)
+  );
+  // A key file that is not there: named.
+  sb.write_config(&format!(
+    "key_store = \"file\"\n\n[providers.work]\nurl = \"{}\"\n\
+     model = \"m\"\nkey_file = \"~/missing-key\"\n",
+    mock.url
+  ));
+  let err = stderr(&sb.run(&["-q", "hi"], &[]));
+  assert!(err.contains("no key for provider `work`"), "{err}");
+  assert!(err.contains("cannot read key file"), "{err}");
+  assert!(mock.requests().is_empty());
+}
+
+/// When no provider can be chosen, the error says which config file was
+/// read, why each of its providers cannot be used and what to run;
+/// `--providers` says the same. No key in it.
+#[test]
+fn no_provider_names_the_config_file_and_what_each_provider_lacks() {
+  let mock = MockServer::start();
+  let sb = Sandbox::new("none-usable");
+  sb.write_config(&format!(
+    "key_store = \"file\"\n\n[providers.home]\nurl = \"{u}\"\n\
+     key_file = \"~/missing-key\"\n\n[providers.work]\nurl = \"{u}\"\n\
+     key_env = \"WORK_KEY\"\n",
+    u = mock.url
+  ));
+  let out = sb.run(&["-q", "hi"], &[]);
+  assert!(!out.status.success());
+  let err = stderr(&out);
+  let sep = std::path::MAIN_SEPARATOR;
+  assert!(
+    err.contains(&format!(
+      "no provider is set up. The config file ~{sep}config.toml has \
+       providers, but none can be used here:"
+    )),
+    "{err}"
+  );
+  assert!(
+    err.contains(&format!("\n  home: key_file ~{sep}missing-key not found")),
+    "{err}"
+  );
+  assert!(
+    err.contains("\n  work: $WORK_KEY is not set and no key is stored"),
+    "{err}"
+  );
+  assert!(
+    err.contains(
+      "Run `chook --login home` to store its key, or choose one with \
+       `chook config set default home`"
+    ),
+    "{err}"
+  );
+  let out = sb.run(&["--providers"], &[]);
+  let text = stdout(&out);
+  assert!(text.contains("No provider can be used yet"), "{text}");
+  assert!(
+    text.contains(&format!("  home: key_file ~{sep}missing-key not found")),
+    "{text}"
+  );
+  assert!(
+    text.contains("`chook --login home` to store its key"),
+    "{text}"
+  );
+  assert!(mock.requests().is_empty());
+
+  // Without a config file: said so, with its place.
+  let empty = Sandbox::new("none-at-all");
+  let err = stderr(&empty.run(&["-q", "hi"], &[]));
+  assert!(
+    err.contains(&format!(
+      "no provider is set up (there is no config file at ~{sep}config.toml)"
+    )),
+    "{err}"
+  );
+  assert!(err.contains("chook --login"), "{err}");
+}
+
 #[test]
 fn list_models_uses_the_same_auth() {
   let mock = MockServer::start();

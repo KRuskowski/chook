@@ -1220,29 +1220,25 @@ fn no_release_news_unless_asked_for_and_switched_on() {
   assert!(update_events(&events).is_empty(), "{events:#?}");
 }
 
-/// Windows' default: the config folder is the data folder
-/// (`%APPDATA%\chook`), and without a config file the sandbox's warden
-/// seals an empty one there. The sandboxed engine must start anyway, as
-/// with no config file at all (it once failed with "cannot read
-/// config.toml: Access is denied").
+/// Starts `chook serve` in `project` as the desktop app does on Windows,
+/// with chook's config folder being its data folder (`%APPDATA%\chook`,
+/// under `appdata`), sends `initialize` and returns its result, or what
+/// chook said when it stopped. `args` come after `serve --stdio`.
 #[cfg(windows)]
-#[test]
-fn a_locked_engine_starts_without_a_config_file_in_the_data_folder() {
-  let dir = scratch("no-config");
-  let project = dir.join("project");
-  let appdata = dir.join("appdata");
-  std::fs::create_dir_all(&appdata).unwrap();
+fn locked_engine(
+  project: &Path,
+  appdata: &Path,
+  args: &[&str],
+  env: &[(&str, &str)],
+) -> Result<Value, String> {
   let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
-  // A provider elsewhere than on this computer, so the lock goes on (a
-  // local one keeps the session out of the AppContainer); it is never
-  // asked anything here.
   cmd
-    .args(["serve", "--stdio", "--url", "https://provider.invalid/v1"])
-    .args(["-m", "mock-a"])
+    .args(["serve", "--stdio"])
+    .args(args)
     // Tests never download the local model.
     .env_clear()
     .env("CHOOK_NO_MODEL_DOWNLOAD", "1")
-    .current_dir(&project)
+    .current_dir(project)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
@@ -1272,11 +1268,13 @@ fn a_locked_engine_starts_without_a_config_file_in_the_data_folder() {
   // The config folder is the data folder, as by default on Windows.
   let data = appdata.join("chook");
   cmd
-    .env("HOME", &dir)
-    .env("APPDATA", &appdata)
+    .env("HOME", appdata.parent().unwrap_or(appdata))
+    .env("APPDATA", appdata)
     .env("CHOOK_DATA_DIR", &data)
-    .env("CHOOK_CONFIG", data.join("config.toml"))
-    .env("CHOOK_API_KEY", "sk-test");
+    .env("CHOOK_CONFIG", data.join("config.toml"));
+  for (k, v) in env {
+    cmd.env(k, v);
+  }
   let mut child = cmd.spawn().expect("start chook serve");
   let mut stdin = child.stdin.take().unwrap();
   let stdout = child.stdout.take().unwrap();
@@ -1290,20 +1288,74 @@ fn a_locked_engine_starts_without_a_config_file_in_the_data_folder() {
   stdin.flush().unwrap();
   let mut line = String::new();
   let read = BufReader::new(stdout).read_line(&mut line).unwrap_or(0);
-  let mut err = String::new();
   if read == 0 {
     let _ = child.wait();
+    let mut err = String::new();
     let _ = child.stderr.take().unwrap().read_to_string(&mut err);
-  } else {
-    let _ = child.kill();
-    let _ = child.wait();
+    return Err(format!("the engine stopped: {err}"));
   }
-  assert!(read > 0, "the engine stopped: {err}");
+  let _ = child.kill();
+  let _ = child.wait();
   let answer: Value = serde_json::from_str(&line).unwrap();
   assert_eq!(answer["id"], 1, "{answer}");
-  assert!(answer["result"].is_object(), "{answer}");
-  assert_eq!(answer["result"]["sandbox"]["locked"], true, "{answer}");
+  Ok(answer["result"].clone())
+}
+
+/// Windows' default: the config folder is the data folder
+/// (`%APPDATA%\chook`), and without a config file the sandbox's warden
+/// seals an empty one there. The sandboxed engine must start anyway, as
+/// with no config file at all (it once failed with "cannot read
+/// config.toml: Access is denied").
+#[cfg(windows)]
+#[test]
+fn a_locked_engine_starts_without_a_config_file_in_the_data_folder() {
+  let dir = scratch("no-config");
+  let project = dir.join("project");
+  let appdata = dir.join("appdata");
+  std::fs::create_dir_all(&appdata).unwrap();
+  // A provider elsewhere than on this computer, so the lock goes on (a
+  // local one keeps the session out of the AppContainer); it is never
+  // asked anything here.
+  let result = locked_engine(
+    &project,
+    &appdata,
+    &["--url", "https://provider.invalid/v1", "-m", "mock-a"],
+    &[("CHOOK_API_KEY", "sk-test")],
+  )
+  .unwrap();
+  assert!(result.is_object(), "{result}");
+  assert_eq!(result["sandbox"]["locked"], true, "{result}");
   // The warden sealed an empty config file in place of the missing one.
-  assert!(data.join("config.toml").exists());
+  assert!(appdata.join("chook").join("config.toml").exists());
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A provider set up the way the desktop app's Settings and `chook
+/// --login` do it: a section with its address, the key in chook's key
+/// store, no `default`. The warden finds the key; the sandboxed engine
+/// cannot read the key store, and once chose again by itself and found
+/// no provider at all ("no provider is set up", chook 0.2.9 on Windows).
+/// It must use the warden's provider and the key the warden handed over.
+#[cfg(windows)]
+#[test]
+fn a_locked_engine_uses_the_provider_whose_key_only_the_warden_can_read() {
+  let dir = scratch("stored-key");
+  let project = dir.join("project");
+  let appdata = dir.join("appdata");
+  let data = appdata.join("chook");
+  std::fs::create_dir_all(data.join("keys")).unwrap();
+  // The key store's file, where `chook --login` keeps a key when the
+  // Credential Manager is out of reach; in the sandbox, both are.
+  std::fs::write(
+    data.join("config.toml"),
+    "key_store = \"file\"\n\n[providers.work]\n\
+     url = \"https://provider.invalid/v1\"\nmodel = \"mock-a\"\n",
+  )
+  .unwrap();
+  std::fs::write(data.join("keys").join("work"), "sk-stored\n").unwrap();
+  let result = locked_engine(&project, &appdata, &[], &[]).unwrap();
+  assert_eq!(result["sandbox"]["locked"], true, "{result}");
+  assert_eq!(result["status"]["provider"], "work", "{result}");
+  assert_eq!(result["status"]["model"], "mock-a", "{result}");
   let _ = std::fs::remove_dir_all(&dir);
 }

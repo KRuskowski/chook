@@ -41,6 +41,9 @@ struct Report {
   selection: Result<(String, Reason, String), String>,
   /// The config file and whether it exists.
   config: Option<(PathBuf, bool)>,
+  /// When none is chosen: the config file's providers and why each
+  /// cannot be used.
+  unusable: Vec<(String, String)>,
 }
 
 /// Prints the provider table. `provider` and `url` are -p and --url.
@@ -63,6 +66,15 @@ pub fn print(
     defs.push(sel.def.clone());
   }
   let chosen = selection.as_ref().ok().map(|s| s.def.name.clone());
+  let unusable = if selection.is_err() {
+    defs
+      .iter()
+      .filter(|d| file.providers.contains_key(&d.name))
+      .map(|d| (d.name.clone(), config::unusable_why(d)))
+      .collect()
+  } else {
+    Vec::new()
+  };
   let rows = defs
     .iter()
     .map(|def| Row {
@@ -103,6 +115,7 @@ pub fn print(
       let exists = p.is_file();
       (p, exists)
     }),
+    unusable,
   };
   print!("{}", render(&report, colors));
   Ok(())
@@ -247,7 +260,11 @@ fn render(report: &Report, colors: bool) -> String {
       out.push_str(&format!("  {}\n", paint(p.dim, url)));
     }
     Err(e) if e.starts_with("no provider is set up") => {
-      out.push_str(&nothing_set_up_hint());
+      if report.unusable.is_empty() {
+        out.push_str(&nothing_set_up_hint());
+      } else {
+        out.push_str(&unusable_hint(&report.unusable));
+      }
     }
     Err(e) => {
       out.push_str(&format!("{} {e}\n", paint(p.bad, "!")));
@@ -266,6 +283,23 @@ fn render(report: &Report, colors: bool) -> String {
     }
     None => out.push_str("config: no config directory on this system\n"),
   }
+  out
+}
+
+/// The config file has providers, but none can be used: why, and what
+/// to do.
+fn unusable_hint(unusable: &[(String, String)]) -> String {
+  let mut out = String::from(
+    "No provider can be used yet. The config file has these, but:\n",
+  );
+  for (name, why) in unusable {
+    out.push_str(&format!("  {name}: {why}\n"));
+  }
+  let first = &unusable[0].0;
+  out.push_str(&format!(
+    "Run `chook --login {first}` to store its key, or choose one with\n\
+     `chook config set default {first}`.\n"
+  ));
   out
 }
 
@@ -346,6 +380,7 @@ mod tests {
         "https://api.openai.com/v1".into(),
       )),
       config: Some((PathBuf::from("/home/u/.config/chook/config.toml"), true)),
+      unusable: Vec::new(),
     }
   }
 
@@ -422,6 +457,29 @@ mod tests {
     assert!(text.contains("export OPENAI_API_KEY=..."));
     assert!(text.contains("chook --init-config"));
     assert!(text.contains("\n        not created yet;"));
+    for line in text.lines() {
+      assert!(line.chars().count() <= WIDTH, "too wide: {line:?}");
+    }
+  }
+
+  #[test]
+  fn providers_that_cannot_be_used_say_why() {
+    let mut report = sample();
+    report.rows.iter_mut().for_each(|r| r.selected = false);
+    report.selection = Err("no provider is set up. ...".into());
+    report.unusable = vec![
+      ("home".into(), "key_file ~/keys/home not found".into()),
+      (
+        "work".into(),
+        "no key; `chook --login work` stores one".into(),
+      ),
+    ];
+    let text = render(&report, false);
+    assert!(text.contains("No provider can be used yet"), "{text}");
+    assert!(text.contains("  home: key_file ~/keys/home not found\n"));
+    assert!(text.contains("  work: no key; `chook --login work`"));
+    assert!(text.contains("`chook --login home` to store its key"));
+    assert!(text.contains("`chook config set default home`"), "{text}");
     for line in text.lines() {
       assert!(line.chars().count() <= WIDTH, "too wide: {line:?}");
     }

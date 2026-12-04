@@ -700,7 +700,9 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
   let form = app.settings_view.as_ref().unwrap().login.clone().unwrap();
   assert!(form.error.unwrap().contains("http://"));
   assert!(rig.cli.changes().is_empty(), "nothing was sent");
-  // A local server without a key: its settings only.
+  // A local server without a key: its settings only. No provider is
+  // the default, so this one becomes it at once, also without a model
+  // (a session picks one from its list).
   if let Some(f) = app.login_form() {
     f.url = "http://localhost:8080/v1".into();
   }
@@ -715,22 +717,18 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
       "providers.local.url",
       "http://localhost:8080/v1",
       "providers.local.auth",
-      "none"
+      "none",
+      "default",
+      "local"
     ]
   );
   assert_eq!(stdin, None);
-  // Said where the form was; its model is asked for there, and only
-  // with it does it become the default (0.2.7 made a default without a
-  // model, and then chook did not start at all).
+  // Said where the form was; its model is asked for there.
   let added = app.settings_view.as_ref().unwrap().added.clone().unwrap();
   assert_eq!(added.headline(), "Added local (no key needed)");
-  assert!(added.make_default);
+  assert!(!added.make_default, "the default already");
   let text = all_text(&app);
   assert!(text.contains("has no default model yet"), "{text}");
-  assert!(
-    text.contains("New sessions use it once its model"),
-    "{text}"
-  );
   if let Some(a) = app.settings_view.as_mut().and_then(|v| v.added.as_mut()) {
     a.filter = "llama-local".into();
   }
@@ -739,14 +737,7 @@ fn a_new_provider_is_checked_before_chook_is_asked() {
   let (args, _) = rig.cli.changes().last().cloned().unwrap();
   assert_eq!(
     args,
-    [
-      "config",
-      "set",
-      "providers.local.model",
-      "llama-local",
-      "default",
-      "local"
-    ]
+    ["config", "set", "providers.local.model", "llama-local"]
   );
 }
 
@@ -1461,6 +1452,53 @@ fn a_new_server_is_added_with_a_typed_and_pasted_key_then_its_model() {
   assert!(all_text(&app).contains("New sessions use "));
   press(&mut app, "cfg-added-done", &mut clip);
   assert!(app.settings_view.as_ref().unwrap().added.is_none());
+}
+
+/// The first provider added while none is the default becomes the
+/// default at once, also without a model (a session then picks one from
+/// its list): left without `default`, the Windows sandbox, which cannot
+/// read the key store, once found no provider at all.
+#[test]
+fn the_first_provider_becomes_the_default_at_once_without_a_model() {
+  let mut rig = Rig::new();
+  let mut app = providers_open(&mut rig, report(false));
+  let mut clip = MemoryClipboard::new();
+  add_own(&mut app, &mut clip);
+  click_field(&mut app, SET_NAME_ID, &mut clip);
+  typed(&mut app, "gateway", &mut clip);
+  click_field(&mut app, SET_URL_ID, &mut clip);
+  typed(&mut app, "https://llm.example.org/v1", &mut clip);
+  press(&mut app, "cfg-key", &mut clip);
+  typed(&mut app, "sk-gw", &mut clip);
+  rig
+    .cli
+    .answers
+    .lock()
+    .unwrap()
+    .push_back(login_answer(json!({
+    "provider": "gateway", "ok": true, "checked": true,
+    "url": "https://llm.example.org/v1", "models": ["a", "b"],
+    "stored": "keyring", "default": true})));
+  press(&mut app, "cfg-login-go", &mut clip);
+  rig.run(&mut app);
+  let (args, stdin) = rig.cli.changes().last().cloned().unwrap();
+  assert_eq!(
+    args,
+    [
+      "config",
+      "login",
+      "gateway",
+      "--url",
+      "https://llm.example.org/v1",
+      "--default",
+      "--json"
+    ]
+  );
+  assert_eq!(stdin.as_deref(), Some("sk-gw"));
+  // It is the default already: choosing its model does not make it so
+  // again.
+  let added = app.settings_view.as_ref().unwrap().added.clone().unwrap();
+  assert!(!added.make_default, "{added:?}");
 }
 
 #[test]
