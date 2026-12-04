@@ -2424,7 +2424,14 @@ fn conversations_get_titles_and_can_be_resumed_by_id() {
 
   // --resume ID with a question continues that conversation, in its file.
   ask(&["--resume", &id, "and in YAML?"]);
-  let req = mock.requests().pop().unwrap();
+  // The last question to the model: a look at the model list may come
+  // in after it.
+  let req = mock
+    .requests()
+    .into_iter()
+    .rev()
+    .find(|r| r.method == "POST" && r.target.contains("chat/completions"))
+    .expect("a question to the model");
   let messages = body(&req)["messages"].as_array().unwrap().clone();
   // The system prompt (chook_help's line) first, then the conversation.
   assert_eq!(messages[0]["role"], "system");
