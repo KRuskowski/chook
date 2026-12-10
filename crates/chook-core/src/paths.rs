@@ -26,6 +26,65 @@ pub fn home_dir() -> Option<PathBuf> {
   dirs::home_dir().map(|h| long(&h))
 }
 
+/// The folder for settings (`dirs::config_dir`). On Windows the roaming
+/// AppData folder; when Windows does not say where that is (it does not
+/// inside chook's sandbox), `%APPDATA%`, else `AppData\Roaming` in the
+/// home folder.
+pub fn config_base() -> Option<PathBuf> {
+  if cfg!(windows) {
+    windows_folder(dirs::config_dir(), "APPDATA", r"AppData\Roaming")
+  } else {
+    dirs::config_dir()
+  }
+}
+
+/// The folder for data (`dirs::data_dir`). On Windows the roaming
+/// AppData folder, found as for [`config_base`].
+pub fn data_base() -> Option<PathBuf> {
+  if cfg!(windows) {
+    windows_folder(dirs::data_dir(), "APPDATA", r"AppData\Roaming")
+  } else {
+    dirs::data_dir()
+  }
+}
+
+/// The folder for data that stays on this computer
+/// (`dirs::data_local_dir`). On Windows the local AppData folder, else
+/// `%LOCALAPPDATA%`, else `AppData\Local` in the home folder.
+pub fn local_data_base() -> Option<PathBuf> {
+  if cfg!(windows) {
+    windows_folder(dirs::data_local_dir(), "LOCALAPPDATA", r"AppData\Local")
+  } else {
+    dirs::data_local_dir()
+  }
+}
+
+fn windows_folder(
+  known: Option<PathBuf>,
+  var: &str,
+  in_home: &str,
+) -> Option<PathBuf> {
+  folder_or(
+    known,
+    std::env::var_os(var).map(PathBuf::from),
+    home_dir(),
+    in_home,
+  )
+}
+
+/// `known` if Windows said where the folder is, else the variable's
+/// value if it is an absolute path, else `in_home` in the home folder.
+fn folder_or(
+  known: Option<PathBuf>,
+  var: Option<PathBuf>,
+  home: Option<PathBuf>,
+  in_home: &str,
+) -> Option<PathBuf> {
+  known
+    .or_else(|| var.filter(|v| v.is_absolute()))
+    .or_else(|| home.map(|h| h.join(in_home)))
+}
+
 /// `std::fs::canonicalize`, on Windows without the verbatim prefix where
 /// the path names the same file without it, and with abbreviated parts
 /// spelled out first (see [`long`]). Elsewhere exactly
@@ -428,6 +487,30 @@ fn reserved_name(part: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_folder_windows_does_not_name_comes_from_the_variable_or_home() {
+    let known = PathBuf::from(r"C:\Users\u\AppData\Roaming");
+    let var = PathBuf::from(r"D:\Profiles\u\Roaming");
+    let home = PathBuf::from(r"C:\Users\u");
+    let pick =
+      |k: &Option<PathBuf>, v: &Option<PathBuf>, h: &Option<PathBuf>| {
+        folder_or(k.clone(), v.clone(), h.clone(), "AppData")
+      };
+    assert_eq!(
+      pick(&Some(known.clone()), &Some(var.clone()), &None),
+      Some(known)
+    );
+    if cfg!(windows) {
+      assert_eq!(pick(&None, &Some(var.clone()), &None), Some(var));
+    }
+    // A relative value is not a folder to keep settings in.
+    assert_eq!(
+      pick(&None, &Some(PathBuf::from("Roaming")), &Some(home.clone())),
+      Some(home.join("AppData"))
+    );
+    assert_eq!(pick(&None, &None, &None), None);
+  }
 
   #[test]
   fn drive_paths_lose_the_prefix() {

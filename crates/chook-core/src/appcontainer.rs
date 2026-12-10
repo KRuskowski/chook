@@ -747,7 +747,7 @@ fn delete_profile(name: &str) -> Result<()> {
 /// The folder Windows keeps for a profile (it holds the process's
 /// temporary folder), for checks and tests.
 pub fn profile_folder(name: &str) -> Option<PathBuf> {
-  dirs::data_local_dir().map(|d| d.join("Packages").join(name))
+  crate::paths::local_data_base().map(|d| d.join("Packages").join(name))
 }
 
 // Records of what was granted, so that a crash leaves nothing behind for
@@ -1924,6 +1924,11 @@ struct Handoff {
   runner_error: Option<String>,
   /// For the startup line.
   detail: String,
+  /// chook's data folder as the warden found it: Windows does not tell
+  /// the sandboxed copy where the AppData folder is (the config file's
+  /// path comes with `config`).
+  #[serde(default)]
+  data_dir: Option<PathBuf>,
   /// Paths spelled out and made canonical (see [`crate::paths::long`]).
   #[serde(default)]
   paths: crate::paths::Known,
@@ -1984,6 +1989,16 @@ pub fn receive_handoff() {
 pub fn handed_config(path: &Path) -> Option<String> {
   let (p, text) = HANDOFF.get()?.config.as_ref()?;
   (p == path).then(|| text.clone())
+}
+
+/// The config file the warden read, in the sandboxed copy.
+pub fn handed_config_path() -> Option<PathBuf> {
+  Some(HANDOFF.get()?.config.as_ref()?.0.clone())
+}
+
+/// chook's data folder as the warden found it, in the sandboxed copy.
+pub fn handed_data_dir() -> Option<PathBuf> {
+  HANDOFF.get()?.data_dir.clone()
 }
 
 /// The key the warden got for `provider`.
@@ -2302,6 +2317,7 @@ pub fn confine(rules: &Rules, carry: Carry) -> Result<Report> {
     }),
     runner_error,
     detail,
+    data_dir: crate::config::data_dir(),
     paths: crate::paths::known(),
   };
   let (reader, mut writer) = std::io::pipe().context("cannot create a pipe")?;

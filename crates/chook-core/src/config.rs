@@ -774,29 +774,58 @@ pub struct Selection {
 }
 
 /// The config file: `$CHOOK_CONFIG`, else `<config dir>/chook/config.toml`.
+/// In chook's Windows sandbox the one the unconfined chook found: Windows
+/// does not tell the sandboxed copy where the AppData folder is.
 pub fn config_path() -> Option<PathBuf> {
   let path = if let Some(path) =
     std::env::var_os(CONFIG_ENV).filter(|p| !p.is_empty())
   {
     expand_tilde(&path.to_string_lossy())
+  } else if let Some(path) = handed_config_path() {
+    return Some(path);
   } else {
-    dirs::config_dir()?.join("chook").join("config.toml")
+    crate::paths::config_base()?
+      .join("chook")
+      .join("config.toml")
   };
   // Spelled out, so that chook's sandbox can use it (see paths::long).
   Some(crate::paths::long(&path))
 }
 
-/// chook's data folder: `$CHOOK_DATA_DIR`, else `<data dir>/chook`.
+/// chook's data folder: `$CHOOK_DATA_DIR`, else `<data dir>/chook`; in
+/// chook's Windows sandbox the one the unconfined chook found.
 pub fn data_dir() -> Option<PathBuf> {
   let dir = if let Some(dir) =
     std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty())
   {
     expand_tilde(&dir.to_string_lossy())
+  } else if let Some(dir) = handed_data_dir() {
+    return Some(dir);
   } else {
-    dirs::data_dir()?.join("chook")
+    crate::paths::data_base()?.join("chook")
   };
   // Spelled out, so that chook's sandbox can use it (see paths::long).
   Some(crate::paths::long(&dir))
+}
+
+#[cfg(windows)]
+fn handed_config_path() -> Option<PathBuf> {
+  crate::appcontainer::handed_config_path()
+}
+
+#[cfg(not(windows))]
+fn handed_config_path() -> Option<PathBuf> {
+  None
+}
+
+#[cfg(windows)]
+fn handed_data_dir() -> Option<PathBuf> {
+  crate::appcontainer::handed_data_dir()
+}
+
+#[cfg(not(windows))]
+fn handed_data_dir() -> Option<PathBuf> {
+  None
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
@@ -1631,7 +1660,10 @@ fn no_provider_text(
     (Some(path), false) => {
       out.push_str(&format!(" (there is no config file at {path})"));
     }
-    (None, _) => out.push_str(" (this system has no config folder)"),
+    (None, _) => out.push_str(
+      " (this system has no config folder; `CHOOK_CONFIG` can name the \
+       config file)",
+    ),
   }
   out.push_str(&format!(
     ". Run `chook --login` to enter an API key, set an API key variable \

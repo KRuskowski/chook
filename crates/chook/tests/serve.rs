@@ -1432,10 +1432,10 @@ fn a_locked_engine_uses_the_provider_whose_key_only_the_warden_can_read() {
 
 /// The same, with chook's folders where an installed chook has them: no
 /// `CHOOK_CONFIG` or `CHOOK_DATA_DIR`, so that both chook and its
-/// sandboxed copy ask Windows for the AppData folder. On a user's
-/// computer the sandboxed copy got no answer, read no config file and
-/// said "no provider is set up (this system has no config folder)". It
-/// must use the folders the warden found. Only on CI: it writes to the
+/// sandboxed copy ask Windows for the AppData folder. The sandboxed copy
+/// gets no answer; it read no config file and said "no provider is set
+/// up (this system has no config folder)" (chook 0.2.11). It must use the
+/// folders the warden found. Only on CI: it writes to the
 /// user's own `%APPDATA%\chook`.
 #[cfg(windows)]
 #[test]
