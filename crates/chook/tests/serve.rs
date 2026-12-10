@@ -1279,6 +1279,19 @@ fn locked_engine(
   args: &[&str],
   env: &[(&str, &str)],
 ) -> Result<Value, String> {
+  locked_engine_in(project, Some(appdata), args, env)
+}
+
+/// [`locked_engine`]; with `appdata` `None` in the user's own folders, as
+/// an installed chook runs: no `CHOOK_CONFIG` or `CHOOK_DATA_DIR`, so that
+/// chook asks Windows where they are.
+#[cfg(windows)]
+fn locked_engine_in(
+  project: &Path,
+  appdata: Option<&Path>,
+  args: &[&str],
+  env: &[(&str, &str)],
+) -> Result<Value, String> {
   let mut cmd = Command::new(env!("CARGO_BIN_EXE_chook"));
   cmd
     .args(["serve", "--stdio"])
@@ -1313,13 +1326,22 @@ fn locked_engine(
       cmd.env(var, v);
     }
   }
-  // The config folder is the data folder, as by default on Windows.
-  let data = appdata.join("chook");
-  cmd
-    .env("HOME", appdata.parent().unwrap_or(appdata))
-    .env("APPDATA", appdata)
-    .env("CHOOK_DATA_DIR", &data)
-    .env("CHOOK_CONFIG", data.join("config.toml"));
+  match appdata {
+    // The config folder is the data folder, as by default on Windows.
+    Some(appdata) => {
+      let data = appdata.join("chook");
+      cmd
+        .env("HOME", appdata.parent().unwrap_or(appdata))
+        .env("APPDATA", appdata)
+        .env("CHOOK_DATA_DIR", &data)
+        .env("CHOOK_CONFIG", data.join("config.toml"));
+    }
+    None => {
+      if let Some(v) = std::env::var_os("APPDATA") {
+        cmd.env("APPDATA", v);
+      }
+    }
+  }
   for (k, v) in env {
     cmd.env(k, v);
   }
@@ -1406,4 +1428,44 @@ fn a_locked_engine_uses_the_provider_whose_key_only_the_warden_can_read() {
   assert_eq!(result["status"]["provider"], "work", "{result}");
   assert_eq!(result["status"]["model"], "mock-a", "{result}");
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same, with chook's folders where an installed chook has them: no
+/// `CHOOK_CONFIG` or `CHOOK_DATA_DIR`, so that both chook and its
+/// sandboxed copy ask Windows for the AppData folder. On a user's
+/// computer the sandboxed copy got no answer, read no config file and
+/// said "no provider is set up (this system has no config folder)". It
+/// must use the folders the warden found. Only on CI: it writes to the
+/// user's own `%APPDATA%\chook`.
+#[cfg(windows)]
+#[test]
+fn a_locked_engine_finds_the_config_in_the_users_own_appdata() {
+  if std::env::var_os("GITHUB_ACTIONS").is_none() {
+    eprintln!("skipped: writes to %APPDATA%\\chook; runs on CI only");
+    return;
+  }
+  let appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+  let data = appdata.join("chook");
+  assert!(
+    !data.join("config.toml").exists(),
+    "{} already has a config file",
+    data.display()
+  );
+  let dir = scratch("own-appdata");
+  let project = dir.join("project");
+  std::fs::create_dir_all(data.join("keys")).unwrap();
+  std::fs::write(
+    data.join("config.toml"),
+    "key_store = \"file\"\n\n[providers.work]\n\
+     url = \"https://provider.invalid/v1\"\nmodel = \"mock-a\"\n",
+  )
+  .unwrap();
+  std::fs::write(data.join("keys").join("work"), "sk-stored\n").unwrap();
+  let result = locked_engine_in(&project, None, &[], &[]);
+  let _ = std::fs::remove_dir_all(&data);
+  let _ = std::fs::remove_dir_all(&dir);
+  let result = result.unwrap();
+  assert_eq!(result["sandbox"]["locked"], true, "{result}");
+  assert_eq!(result["status"]["provider"], "work", "{result}");
+  assert_eq!(result["status"]["model"], "mock-a", "{result}");
 }
