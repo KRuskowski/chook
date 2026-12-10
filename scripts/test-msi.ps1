@@ -15,7 +15,7 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File test-msi.ps1 `
-    -Msi chook-0.2.11-x86_64.msi -OldMsi chook-0.2.10-x86_64.msi
+    -Msi chook-0.2.12-x86_64.msi -OldMsi chook-0.2.11-x86_64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,

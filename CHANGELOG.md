@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.12 — 2026-12-10
+
+On Windows, agent mode now works with a provider set up in the desktop app or with `chook --login`.
 
 - **Fixed on Windows: "no provider is set up (this system has no config folder)".** On Windows, chook found its settings and keys, but the protected copy of chook that does the work in agent mode (the sandbox) could not find the settings folder: Windows does not tell it where the AppData folder is. It read no settings and said that no provider is set up, even with a provider set up in the desktop app or with `chook --login`. That copy now uses the folders that chook found before it started the sandbox. Where Windows does not say where the AppData folder is, chook now uses `%APPDATA%` (and `%LOCALAPPDATA%`) instead. With older versions, setting the environment variables `CHOOK_CONFIG` to the config file (`%APPDATA%\chook\config.toml`) and `CHOOK_DATA_DIR` to chook's folder (`%APPDATA%\chook`) avoids the problem.
 - **A trace for hangs between the engine and its helpers.** With `CHOOK_TRACE` set to a file name, `chook serve` (the engine behind the desktop app), the program that runs the helpers and the helpers themselves now write every message they exchange into that file, each line with the time and the process it came from. If a request or a helper ever stops getting an answer, the file shows where the message got stuck. Without `CHOOK_TRACE` nothing changes.

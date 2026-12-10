@@ -15,7 +15,7 @@ Download from the [releases page](https://github.com/KRuskowski/chook/releases):
 | System | Download |
 |---|---|
 | Windows | `chook-<version>-x86_64.msi`: no administrator rights needed, adds **chook** (terminal) and **chook desktop** to the Start menu, keeps itself up to date |
-| Debian, Ubuntu | chook's apt repository, so `apt upgrade` updates it ([four setup lines](docs/install.md#debian-and-ubuntu)), or the packages: `sudo apt install ./chook_0.2.11-1_amd64.deb ./chook-gui_0.2.11-1_amd64.deb` |
+| Debian, Ubuntu | chook's apt repository, so `apt upgrade` updates it ([four setup lines](docs/install.md#debian-and-ubuntu)), or the packages: `sudo apt install ./chook_0.2.12-1_amd64.deb ./chook-gui_0.2.12-1_amd64.deb` |
 | Any Linux | `chook-<version>-x86_64.AppImage`: chook and the desktop app in one file that updates itself (`aarch64` for ARM64); `chook-<version>-x86_64-linux.tar.gz`: one static binary for scripts and servers |
 | From source (also macOS) | `cargo install --git https://github.com/KRuskowski/chook chook` with Rust 1.91 or newer; the desktop app: `cd gui && cargo build --release` |
 
